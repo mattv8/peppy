@@ -68,6 +68,25 @@ const draft = (overrides: Partial<Draft> = {}): Draft => ({
 const events = { changed: () => {}, rekeyed: () => {} };
 
 describe("DraftStore authoritative coordination", () => {
+  it.each(["snapshot then event", "event then snapshot"] as const)("preserves an observed rotation across %s", async order => {
+    const before = draft({ id: "D1", revision: "7", text: "" });
+    const cleared = { ...before, revision: "8" };
+    const replacement = draft({ id: "D2", revision: "9", text: "F" });
+    const store = new DraftStore(async input => draft(input), events, async () => replacement);
+    store.adopt("conversation-one", before);
+    const readAt = store.mark();
+    if (order === "snapshot then event") {
+      store.adopt("conversation-one", replacement, readAt);
+      store.applyAuthoritative(cleared);
+    } else {
+      store.applyAuthoritative(replacement);
+      store.applyAuthoritative(cleared, readAt);
+    }
+    await Promise.resolve();
+    expect(store.get("conversation-one")).toMatchObject({ id: "D2", revision: "9", content: { text: "F" } });
+    expect(store.retainedTexts("conversation-one")).toEqual([]);
+  });
+
   it("verifies a displaced identity before reversing an observed replacement", async () => {
     const replacement = draft({ id: "D2", revision: "9", text: "F" });
     const load = vi.fn(async () => replacement);
