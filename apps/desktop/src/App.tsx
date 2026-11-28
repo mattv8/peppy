@@ -2990,13 +2990,13 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     searchReadGate.current = false;
   };
   const currentSearchSessionKey = () => createSearchSessionKey(snapshotRef.current, Boolean(appLockRef.current?.locked));
-  const applyAuthoritativeDraft = (draft: Draft) => {
+  const applyAuthoritativeDraft = (draft: Draft, readAt?: number) => {
     rememberHostDraft(draft);
-    store.applyAuthoritative(draft);
+    store.applyAuthoritative(draft, readAt);
   };
-  const adoptHostDraft = (conversationId: string, draft?: Draft) => {
+  const adoptHostDraft = (conversationId: string, draft?: Draft, readAt?: number) => {
     if (draft) rememberHostDraft(draft);
-    store.adopt(conversationId, draft);
+    store.adopt(conversationId, draft, readAt);
   };
   /**
    * The reply chip moves only when the source draft becomes the survivor's draft (followMerge says so). When the survivor keeps
@@ -3004,7 +3004,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
    * A held source does not follow (followMerge leaves it), so its reply stays put too. A moved reply keeps the draft identity it
    * was chosen for; if a host draft later takes that slot over, the reply is removed then (see the effect below the composer state).
    */
-  const followMergedDraft = (from: string, to: string, survivorDraft?: Draft) => {
+  const followMergedDraft = (from: string, to: string, survivorDraft?: Draft, readAt?: number) => {
     if (from === to) return;
     const draftFollows = store.followMerge(from, to);
     if (store.resolve(from) !== to) return;
@@ -3017,7 +3017,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     // The host moves a stored source draft under its own id, even when the survivor's empty local slot keeps its place.
     // Install that draft first, so the moved selection matches the survivor's draft in the same synchronous block.
     const hostMovedDraft = Boolean(survivorDraft && moved.draftIdentity.draftId === survivorDraft.id);
-    if (hostMovedDraft) adoptHostDraft(to, survivorDraft);
+    if (hostMovedDraft) adoptHostDraft(to, survivorDraft, readAt);
     const follows = (draftFollows || hostMovedDraft) && !survivorHasReply;
     if (follows) targets[to] = { ...moved, movedByMerge: true };
     setReplyScope({ session, targets });
@@ -3029,8 +3029,8 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
    * A merge redirected a requested conversation to its survivor. The draft moves with it and the selection
    * follows in place; choose() is not called, so scroll, history window and folder view stay as they are.
    */
-  const followRequestedRedirect = (redirect: { from: string; to: string }, survivorDraft?: Draft) => {
-    followMergedDraft(redirect.from, redirect.to, survivorDraft);
+  const followRequestedRedirect = (redirect: { from: string; to: string }, survivorDraft?: Draft, readAt?: number) => {
+    followMergedDraft(redirect.from, redirect.to, survivorDraft, readAt);
     if (latestRequiredConversationRef.current === redirect.from) latestRequiredConversationRef.current = redirect.to;
     // An open gallery keeps its loaded items and cursors, and paginates under the survivor's ID from now on.
     if (sameGalleryConversation(galleryCacheRef.current.conversationId, redirect.from)) {
@@ -3041,7 +3041,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     selectedRef.current = redirect.to;
     setSelected(redirect.to);
   };
-  const reconcileMissingRequestedConversation = (requestedConversationId: string | undefined, state: DesktopSnapshot) => {
+  const reconcileMissingRequestedConversation = (requestedConversationId: string | undefined, state: DesktopSnapshot, readAt: number) => {
     if (
       !requestedConversationId ||
       state.activeConversationId === requestedConversationId ||
@@ -3050,9 +3050,9 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     ) return;
     const missingSlot = store.get(requestedConversationId);
     if (!missingSlot?.id) return;
-    adoptHostDraft(requestedConversationId);
+    adoptHostDraft(requestedConversationId, undefined, readAt);
     const reconciledSlot = store.get(requestedConversationId);
-    if (reconciledSlot && (isDirty(reconciledSlot) || reconciledSlot.held || reconciledSlot.error)) return;
+    if (reconciledSlot && (reconciledSlot.id || isDirty(reconciledSlot) || reconciledSlot.held || reconciledSlot.error)) return;
     if (!composerConversation && selectedRef.current === requestedConversationId) {
       choose(state.activeConversationId ?? "");
       setNewComposeKey((current) => current === requestedConversationId ? null : current);
@@ -3414,6 +3414,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       ? snapshotRef.current.conversations.find((item) => item.id === conversationId)
       : undefined;
     const historyFromMessageId = detached || latestRequired ? undefined : loadedConversation?.messages[0]?.id;
+    const readAt = store.mark();
     const state = detached
       ? await bridge.load_state(requestedConversationId, undefined, { metadataOnly: true })
       : historyFromMessageId
@@ -3438,7 +3439,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     resetDraftAttachmentCache(state.sessionScopeId);
     // Applies the merge's selection and draft move; it must share a flush with the snapshot write.
     const followRedirect = () => {
-      if (redirect) followRequestedRedirect(redirect, survivorDraftOf(state, redirect.to));
+      if (redirect) followRequestedRedirect(redirect, survivorDraftOf(state, redirect.to), readAt);
     };
     const detachedIsCurrent = () => Boolean(detached && detachedHistoryRef.current?.generation === detached.generation);
 
@@ -3460,10 +3461,10 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
         if (redirect && detachedIsCurrent()) setDetached({ ...pendingDetached, conversationId: survivorId });
       });
       if (state.activeConversationId) {
-        if (state.draft && store.isHydrated(state.activeConversationId)) applyAuthoritativeDraft(state.draft);
-        else adoptHostDraft(state.activeConversationId, state.draft);
+        if (state.draft && store.isHydrated(state.activeConversationId)) applyAuthoritativeDraft(state.draft, readAt);
+        else adoptHostDraft(state.activeConversationId, state.draft, readAt);
       }
-      reconcileMissingRequestedConversation(requestedConversationId, state);
+      reconcileMissingRequestedConversation(requestedConversationId, state, readAt);
       setRefreshNotice("");
       return;
     }
@@ -3530,10 +3531,10 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       latestRequiredConversationRef.current = undefined;
     }
     if (state.activeConversationId) {
-      if (state.draft && store.isHydrated(state.activeConversationId)) applyAuthoritativeDraft(state.draft);
-      else adoptHostDraft(state.activeConversationId, state.draft);
+      if (state.draft && store.isHydrated(state.activeConversationId)) applyAuthoritativeDraft(state.draft, readAt);
+      else adoptHostDraft(state.activeConversationId, state.draft, readAt);
     }
-    reconcileMissingRequestedConversation(requestedConversationId, state);
+    reconcileMissingRequestedConversation(requestedConversationId, state, readAt);
     setRefreshNotice("");
     if (!composerConversation && !selectedRef.current && state.activeConversationId) choose(state.activeConversationId);
     const responseHasOlder = refreshedDetached?.hasOlder ?? refreshed?.hasOlderMessages ?? false;
@@ -3593,12 +3594,13 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   const loadLatest = async (conversationId: string, unavailableNotice = "") => {
     const generation = ++navigationGeneration.current;
     const sessionKey = currentSearchSessionKey();
+    const readAt = store.mark();
     const state = await bridge.load_state(conversationId);
     if (!mountedRef.current || generation !== navigationGeneration.current || sessionKey !== currentSearchSessionKey() || selectedRef.current !== conversationId) return;
     clearDetached();
     const redirect = state.requestedRedirect?.from === conversationId ? state.requestedRedirect : undefined;
     const survivorId = redirect?.to ?? conversationId;
-    if (redirect) followRequestedRedirect(redirect, survivorDraftOf(state, redirect.to));
+    if (redirect) followRequestedRedirect(redirect, survivorDraftOf(state, redirect.to), readAt);
     if (state.activeConversationId !== survivorId) {
       latestRequiredConversationRef.current = survivorId;
       setSnapshot({ ...state, activeConversationId: undefined });
@@ -3609,7 +3611,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     latestRequiredConversationRef.current = undefined;
     nearBottom.current = true;
     setSnapshot(state);
-    adoptHostDraft(survivorId, state.draft);
+    adoptHostDraft(survivorId, state.draft, readAt);
     setNewComposeKey(null);
     setNotice(unavailableNotice);
     const conversation = state.conversations.find(item => item.id === survivorId);
@@ -3688,6 +3690,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     setActiveViewNow("conversations");
     setNotice("");
     try {
+      const readAt = store.mark();
       const [metadata, window] = await Promise.all([
         bridge.load_state(hit.conversationId, undefined, { metadataOnly: true }),
         bridge.load_message_window({ direction: "around", conversationId: hit.conversationId, messageId: hit.messageId }),
@@ -3702,7 +3705,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
         setSnapshot({ ...metadata, activeConversationId: hit.conversationId, conversations: metadata.conversations.map(conversation => conversation.id === hit.conversationId ? { ...conversation, messages, hasOlderMessages: window.hasOlder } : conversation) });
         setSearchTargetId(hit.messageId);
       });
-      adoptHostDraft(hit.conversationId, metadata.draft);
+      adoptHostDraft(hit.conversationId, metadata.draft, readAt);
       setNewComposeKey(null);
       hasOlderMessagesRef.current = window.hasOlder;
       setHasOlderMessages(window.hasOlder);
@@ -3933,6 +3936,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
         return;
       }
       const conversationId = destination.kind === "conversation" ? destination.conversationId : undefined;
+      const readAt = store.mark();
       const state = await bridge.load_state(conversationId);
       if (!await valid() || state.encryption.state !== "unlocked" ||
           createSearchSessionKey(state, false) !== session) return;
@@ -3946,7 +3950,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       const targetId = redirect?.to ?? destination.conversationId;
       const found = state.conversations.find(item => item.id === targetId);
       clearDetached();
-      if (redirect) followMergedDraft(redirect.from, redirect.to, survivorDraftOf(state, redirect.to));
+      if (redirect) followMergedDraft(redirect.from, redirect.to, survivorDraftOf(state, redirect.to), readAt);
       flushSync(() => {
         setSnapshot(state);
         setActiveViewNow("conversations");
@@ -3954,7 +3958,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
         setNewComposeKey(null);
         setNotice(found ? "" : "This conversation is no longer available.", "warning");
         if (found) {
-          adoptHostDraft(targetId, state.draft);
+          adoptHostDraft(targetId, state.draft, readAt);
           const hasOlder = found.hasOlderMessages ?? false;
           hasOlderMessagesRef.current = hasOlder;
           setHasOlderMessages(hasOlder);
@@ -4822,8 +4826,9 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     let draftSlot = store.get(conversationId);
     if (!draftSlot && !localDraft) {
       try {
+        const readAt = store.mark();
         const state = await bridge.load_state(conversationId);
-        if (state.activeConversationId === conversationId) adoptHostDraft(conversationId, state.draft);
+        if (state.activeConversationId === conversationId) adoptHostDraft(conversationId, state.draft, readAt);
         draftSlot = store.get(conversationId);
       } catch (error) {
         setNotice(`Draft not deleted: ${errorText(error)}`);
