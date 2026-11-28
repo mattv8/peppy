@@ -28,3 +28,5 @@
 -dontwarn java.awt.HeadlessException
 # JNA's desktop AWT integration is unavailable on Android.
 -dontwarn java.awt.Window
+# Private methods stay private: a widened one becomes virtual and can override a hidden final framework method (Android 17 NotificationListenerService.getHandler()).
+-keepclassmembers,allowshrinking,allowoptimization,allowobfuscation class * { private <methods>; }
