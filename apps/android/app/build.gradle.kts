@@ -9,11 +9,73 @@ import java.util.zip.ZipOutputStream
 import java.util.zip.CRC32
 import javax.xml.parsers.DocumentBuilderFactory
 import groovy.json.JsonSlurper
+import com.android.build.api.artifact.ScopedArtifact
+import com.android.build.api.variant.ScopedArtifacts
+import com.android.build.api.artifact.SingleArtifact
+import javax.inject.Inject
 
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+abstract class VerifyMemberAccess : DefaultTask() {
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val classJars: ListProperty<RegularFile>
+
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val classDirs: ListProperty<Directory>
+
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val archives: ConfigurableFileCollection
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val checker: RegularFileProperty
+
+    @get:Input
+    abstract val requiredClasses: ListProperty<String>
+
+    @get:Internal
+    abstract val repositoryDirectory: DirectoryProperty
+
+    @get:OutputFile
+    abstract val stamp: RegularFileProperty
+
+    @get:Inject
+    abstract val execOperations: ExecOperations
+
+    @TaskAction
+    fun verify() {
+        val inputs = classJars.get().map { it.asFile } + classDirs.get().map { it.asFile }
+        val archiveFiles = archives.files.flatMap { file ->
+            if (file.isDirectory) file.listFiles()?.filter { it.extension == "apk" }.orEmpty() else listOf(file)
+        }.sorted()
+        check(archiveFiles.isNotEmpty()) { "$path: no archives found" }
+        val arguments = mutableListOf(checker.get().asFile.absolutePath)
+        inputs.forEach { arguments.addAll(listOf("--classes", it.absolutePath)) }
+        requiredClasses.get().forEach { arguments.addAll(listOf("--require-class", it)) }
+        arguments.addAll(archiveFiles.map { it.absolutePath })
+        val result = execOperations.exec {
+            workingDir(repositoryDirectory.get().asFile)
+            commandLine(listOf("python3") + arguments)
+            isIgnoreExitValue = true
+        }
+        check(result.exitValue == 0) { "$path failed; see member access checker output above" }
+        stamp.get().asFile.apply { parentFile.mkdirs(); writeText("verified\n") }
+    }
+}
+
+val memberAccessRequiredClasses = listOf(
+    "dev.peppy.mobile.NotificationMirrorService",
+    "dev.peppy.mobile.MainActivity",
+    "dev.peppy.mobile.RemoteMessagingService",
+    "dev.peppy.mobile.PeppyApplication",
+    "dev.peppy.mobile.IncomingSmsReceiver",
+)
 
 fun debugEnabled(): Boolean {
     val value = System.getenv("DEBUG") ?: ""
@@ -435,6 +497,28 @@ androidComponents {
     if (peppyGoogleMessagesLink) {
         onVariants(selector().withBuildType("release")) { variant ->
             variant.sources.manifests.addStaticManifestFile("src/gmlink/AndroidManifest.xml")
+        }
+    }
+    onVariants(selector().all()) { variant ->
+        if (variant.buildType in setOf("sideload", "release")) {
+            val variantName = variant.name.replaceFirstChar(Char::uppercase)
+            fun registerMemberAccess(bundle: Boolean) {
+                val suffix = if (bundle) "BundleMemberAccess" else "MemberAccess"
+                val task = tasks.register<VerifyMemberAccess>("verify$variantName$suffix") {
+                    checker.set(rootProject.layout.projectDirectory.file("../../infra/release/check-android-member-access.py"))
+                    repositoryDirectory.set(rootProject.layout.projectDirectory.dir("../.."))
+                    requiredClasses.set(memberAccessRequiredClasses)
+                    stamp.set(layout.buildDirectory.file("verification/member-access/${variant.name}-$suffix.stamp"))
+                    if (bundle) archives.from(variant.artifacts.get(SingleArtifact.BUNDLE))
+                    else archives.from(variant.artifacts.get(SingleArtifact.APK))
+                }
+                variant.artifacts.forScope(ScopedArtifacts.Scope.ALL).use(task)
+                    .toGet(ScopedArtifact.CLASSES, VerifyMemberAccess::classJars, VerifyMemberAccess::classDirs)
+                val aggregate = if (bundle) "bundle$variantName" else "assemble$variantName"
+                tasks.matching { it.name == aggregate }.configureEach { dependsOn(task) }
+            }
+            registerMemberAccess(false)
+            registerMemberAccess(true)
         }
     }
 }
