@@ -2905,6 +2905,32 @@ describe("new-recipient drafts", () => {
     await waitFor(() => expect(host.drafts.has("empty-draft")).toBe(false));
   });
 
+  it("abandons an offscreen draft deletion when its lookup crosses a session reset", async () => {
+    host.drafts.set("empty-draft", { id: "draft-empty", conversationId: "empty-draft", text: "", recipientIds: [], attachmentIds: [], revision: "1" });
+    const adopt = vi.spyOn(DraftStore.prototype, "adopt");
+    render(<App />);
+    await screen.findByText("Hello from Aurora");
+    const remove = await waitFor(() => {
+      const button = document.querySelector('[data-delete-conversation-id="empty-draft"]');
+      expect(button).toBeInTheDocument();
+      return button!;
+    });
+    const oldSnapshot = host.load("empty-draft");
+    const held = deferred<DesktopSnapshot>();
+    const started = deferred<void>();
+    vi.mocked(bridge.load_state).mockImplementationOnce(() => { started.resolve(); return held.promise; });
+    fireEvent.click(remove);
+    await started.promise;
+    host.connection = { state: "connected", origin: "https://new-session.test" };
+    host.drafts.delete("empty-draft");
+    act(() => broadcastHint());
+    await waitFor(() => expect(document.querySelector('[data-delete-conversation-id="empty-draft"]')).not.toBeInTheDocument());
+    adopt.mockClear();
+    await act(async () => { held.resolve(oldSnapshot); await held.promise; });
+    expect(adopt.mock.calls.some(([id, draft]) => id === "empty-draft" && draft?.id === "draft-empty")).toBe(false);
+    expect(bridge.discard_draft).not.toHaveBeenCalled();
+  });
+
   it("creates the draft with empty IDs, then saves and sends with the host-assigned IDs", async () => {
     const save = vi.mocked(bridge.save_draft);
     render(<App />);
