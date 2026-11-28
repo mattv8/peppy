@@ -466,11 +466,6 @@ export class DraftStore {
       this.retainCopy(slot.key, slot.content);
       this.undoVersions.delete(slot.key);
     }
-    if (slot.id && slot.id !== draft.id) {
-      const displaced = this.displacedDraftIds.get(draft.conversationId) ?? new Set<string>();
-      displaced.add(slot.id);
-      this.displacedDraftIds.set(draft.conversationId, displaced);
-    }
     this.takeOver(slot, draft.id);
     Object.assign(slot, {
       id: draft.id,
@@ -1118,7 +1113,14 @@ export class DraftStore {
 
   /** A host draft with another id (or none) takes the slot over, so reply selections made on the old draft stop matching. */
   private takeOver(slot: DraftSlot, id: string) {
-    if (slot.id !== id) slot.identity = this.nextIdentity();
+    if (slot.id === id) return;
+    if (slot.id) {
+      const displaced = this.displacedDraftIds.get(slot.conversationId) ?? new Set<string>();
+      displaced.add(slot.id);
+      this.displacedDraftIds.set(slot.conversationId, displaced);
+      slot.acknowledgedAt = ++this.acknowledgementCounter;
+    }
+    slot.identity = this.nextIdentity();
   }
 
   private installIdentity(slot: DraftSlot, draft: Draft) {
