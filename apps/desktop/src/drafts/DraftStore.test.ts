@@ -68,6 +68,71 @@ const draft = (overrides: Partial<Draft> = {}): Draft => ({
 const events = { changed: () => {}, rekeyed: () => {} };
 
 describe("DraftStore authoritative coordination", () => {
+  it("verifies a displaced identity before reversing an observed replacement", async () => {
+    const replacement = draft({ id: "D2", revision: "9", text: "F" });
+    const load = vi.fn(async () => replacement);
+    const store = new DraftStore(async input => draft(input), events, load);
+    store.adopt("conversation-one", draft({ id: "D1", revision: "7", text: "" }));
+    store.applyAuthoritative(replacement);
+    expect(store.get("conversation-one")).toMatchObject({ id: "D2", content: { text: "F" } });
+    store.applyAuthoritative(draft({ id: "D1", revision: "8", text: "" }));
+    await vi.waitFor(() => expect(load).toHaveBeenCalledTimes(1));
+    await Promise.resolve();
+    expect(store.get("conversation-one")).toMatchObject({ id: "D2", revision: "9", content: { text: "F" } });
+    expect(store.retainedTexts("conversation-one")).toEqual([]);
+  });
+
+  it("accepts a verified genuine return to a displaced identity", async () => {
+    const restored = draft({ id: "D1", revision: "8", text: "restored" });
+    let resolveLoad!: (value: Draft | undefined) => void;
+    const store = new DraftStore(async input => draft(input), events, () => new Promise(resolve => { resolveLoad = resolve; }));
+    store.adopt("conversation-one", draft({ id: "D1", revision: "7", text: "" }));
+    store.applyAuthoritative(draft({ id: "D2", revision: "1", text: "F" }));
+    store.applyAuthoritative(restored);
+    expect(store.get("conversation-one")?.id).toBe("D2");
+    resolveLoad(restored);
+    await vi.waitFor(() => expect(store.get("conversation-one")?.id).toBe("D1"));
+  });
+
+  it("does not apply a displaced identity verification after a newer event", async () => {
+    let resolveLoad!: (value: Draft | undefined) => void;
+    const store = new DraftStore(async input => draft(input), events, () => new Promise(resolve => { resolveLoad = resolve; }));
+    store.adopt("conversation-one", draft({ id: "D1", revision: "7", text: "" }));
+    store.applyAuthoritative(draft({ id: "D2", revision: "1", text: "F" }));
+    store.applyAuthoritative(draft({ id: "D1", revision: "8", text: "" }));
+    store.applyAuthoritative(draft({ id: "D2", revision: "2", text: "Fo" }));
+    resolveLoad(draft({ id: "D1", revision: "8", text: "" }));
+    await Promise.resolve();
+    expect(store.get("conversation-one")).toMatchObject({ id: "D2", revision: "2", content: { text: "Fo" } });
+  });
+
+  it("does not apply a displaced identity verification after a save", async () => {
+    let resolveLoad!: (value: Draft | undefined) => void;
+    const store = new DraftStore(
+      async input => draft({ ...input, revision: "2" }),
+      events,
+      () => new Promise(resolve => { resolveLoad = resolve; }),
+    );
+    store.adopt("conversation-one", draft({ id: "D1", revision: "7", text: "" }));
+    store.applyAuthoritative(draft({ id: "D2", revision: "1", text: "F" }));
+    store.applyAuthoritative(draft({ id: "D1", revision: "8", text: "" }));
+    await store.edit("conversation-one", { text: "Fo" });
+    resolveLoad(draft({ id: "D1", revision: "8", text: "" }));
+    await Promise.resolve();
+    expect(store.get("conversation-one")).toMatchObject({ id: "D2", revision: "2", content: { text: "Fo" } });
+  });
+
+  it("does not clear a slot moved while buffered identity verification is pending", async () => {
+    let resolveLoad!: (value: Draft | undefined) => void;
+    const store = new DraftStore(async input => draft(input), events, () => new Promise(resolve => { resolveLoad = resolve; }));
+    store.applyAuthoritative(draft({ id: "buffered" }));
+    store.adopt("conversation-one", draft({ id: "D1", revision: "1", text: "source" }));
+    store.followMerge("conversation-one", "conversation-two");
+    resolveLoad(undefined);
+    await Promise.resolve();
+    expect(store.get("conversation-two")).toMatchObject({ id: "D1", revision: "1", content: { text: "source" } });
+  });
+
   it.each(["absent", "different"] as const)("ignores a deferred %s verification after a first save", async result => {
     let resolveLoad!: (value: Draft | undefined) => void;
     const load = vi.fn(() => new Promise<Draft | undefined>(resolve => { resolveLoad = resolve; }));

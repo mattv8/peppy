@@ -129,6 +129,7 @@ export class DraftStore {
   private identitySequence = 0;
   private sessionGeneration = 0;
   private acknowledgementCounter = 0;
+  private displacedDraftIds = new Map<string, Set<string>>();
 
   constructor(
     private readonly persist: (input: DraftInput) => Promise<Draft>,
@@ -136,6 +137,7 @@ export class DraftStore {
     private readonly loadDraft: (conversationId: string) => Promise<Draft | undefined> = async () => undefined,
   ) {}
 
+  /** Capture before a snapshot request; older marks cannot clear or replace a subsequently acknowledged identity. */
   mark(): number {
     return this.acknowledgementCounter;
   }
@@ -245,6 +247,7 @@ export class DraftStore {
     this.aliases.clear();
     this.tombstones.clear();
     this.retiredDraftIds.clear();
+    this.displacedDraftIds.clear();
     this.hydrated.clear();
     this.bufferedAuthoritative.clear();
     this.undoVersions.clear();
@@ -379,7 +382,7 @@ export class DraftStore {
     return this.edit(resolved, { text, attachmentIds });
   }
 
-  /** Applies a snapshot and records that this conversation's initial draft lookup completed. */
+  /** Applies a snapshot and records hydration; readAt is its pre-request mark, or omitted for unordered input. */
   adopt(conversationId: string, draft: Draft | undefined, readAt?: number) {
     if (this.tombstones.has(conversationId)) return;
     const firstHydration = !this.hydrated.has(conversationId);
@@ -436,7 +439,7 @@ export class DraftStore {
     this.events.changed();
   }
 
-  /** Applies a saved-draft notification without allowing an older revision to regress local state. */
+  /** Applies a draft event or snapshot; readAt is its pre-request mark, or omitted for unordered input. */
   applyAuthoritative(draft: Draft, readAt?: number): void {
     this.applyAuthoritativeDraft(draft, readAt, false);
   }
@@ -452,12 +455,21 @@ export class DraftStore {
       return;
     }
     if (!slot || isDirty(slot) || slot.held || !this.shouldAdopt(slot, draft)) return;
+    if (!acknowledged && readAt === undefined && slot.id !== draft.id && this.displacedDraftIds.get(draft.conversationId)?.has(draft.id)) {
+      void this.verifyDisplacedIdentity(slot, draft.conversationId);
+      return;
+    }
     const incomingContent = contentOf(draft);
     const changed = !sameDraftContent(slot.content, incomingContent);
     const structuralReplacement = slot.id !== draft.id || !sameStructure(slot.content, incomingContent);
     if (changed && structuralReplacement) {
       this.retainCopy(slot.key, slot.content);
       this.undoVersions.delete(slot.key);
+    }
+    if (slot.id && slot.id !== draft.id) {
+      const displaced = this.displacedDraftIds.get(draft.conversationId) ?? new Set<string>();
+      displaced.add(slot.id);
+      this.displacedDraftIds.set(draft.conversationId, displaced);
     }
     this.takeOver(slot, draft.id);
     Object.assign(slot, {
@@ -1002,10 +1014,11 @@ export class DraftStore {
   private async verifyBufferedIdentity(conversationId: string, snapshot: Draft | undefined) {
     const session = this.sessionGeneration;
     const slot = this.get(conversationId);
+    const key = slot?.key;
     const readAt = this.mark();
     try {
       const current = await this.loadDraft(conversationId);
-      if (!slot || !this.isCurrent(slot, slot.key, session) || (snapshot && slot.id !== snapshot.id) || isDirty(slot) || slot.held || this.isObsoleteRead(slot, current, readAt)) return;
+      if (!slot || !key || !this.isCurrent(slot, key, session) || (snapshot && slot.id !== snapshot.id) || isDirty(slot) || slot.held || this.isObsoleteRead(slot, current, readAt)) return;
       if (!current) {
         if (snapshot) this.retireDraftIdentity(snapshot.id, conversationId, snapshot.revision);
         this.takeOver(slot, "");
@@ -1023,6 +1036,22 @@ export class DraftStore {
       if (this.shouldAdopt(slot, current)) this.applyAuthoritativeDraft(current, readAt, true);
     } catch {
       // The hydrated snapshot remains authoritative until a later host event arrives.
+    }
+  }
+
+  private async verifyDisplacedIdentity(slot: DraftSlot, conversationId: string) {
+    const session = this.sessionGeneration;
+    const key = slot.key;
+    const identity = slot.identity;
+    const revision = slot.revision;
+    const generation = slot.generation;
+    const readAt = this.mark();
+    try {
+      const current = await this.loadDraft(conversationId);
+      if (!current || !this.isCurrent(slot, key, session) || slot.identity !== identity || slot.revision !== revision || slot.generation !== generation || slot.acknowledgedAt > readAt) return;
+      this.applyAuthoritativeDraft(current, readAt, true);
+    } catch {
+      // Keep the current draft until a later host update can be verified.
     }
   }
 
