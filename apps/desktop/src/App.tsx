@@ -3866,6 +3866,8 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     draftNoticesRef.current.clear();
     setDraftNotice(undefined);
     setDraftSubscriptionError(undefined);
+    setDeletingId(null);
+    setDeleteConfirmationId(null);
     historySequence.current += 1;
     historyLoadingRef.current = false;
     historyAnchorRef.current = null;
@@ -4060,6 +4062,8 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       draftNoticesRef.current.clear();
       setDraftNotice(undefined);
       setDraftSubscriptionError(undefined);
+      setDeletingId(null);
+      setDeleteConfirmationId(null);
     }
     invalidateReactionNavigation();
     const detachedConversationId = detachedHistoryRef.current?.conversationId;
@@ -4823,15 +4827,19 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     const conversation = snapshotRef.current?.conversations.find(item => item.id === conversationId);
     const localDraft = isLocalDraftKey(conversationId);
     if (!localDraft && (!conversation?.draftOnly || !conversation.recipientlessDraft)) return;
+    const session = currentSearchSessionKey();
+    const generation = draftStoreGeneration.current;
+    const isCurrent = () => mountedRef.current && session === currentSearchSessionKey() && generation === draftStoreGeneration.current;
     let draftSlot = store.get(conversationId);
     if (!draftSlot && !localDraft) {
       try {
         const readAt = store.mark();
         const state = await bridge.load_state(conversationId);
+        if (!isCurrent()) return;
         if (state.activeConversationId === conversationId) adoptHostDraft(conversationId, state.draft, readAt);
         draftSlot = store.get(conversationId);
       } catch (error) {
-        setNotice(`Draft not deleted: ${errorText(error)}`);
+        if (isCurrent()) setNotice(`Draft not deleted: ${errorText(error)}`);
         return;
       }
     }
@@ -4844,6 +4852,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     setDeletingId(conversationId);
     try {
       const flushed = await store.flush(conversationId);
+      if (!isCurrent()) return;
       const current = store.get(conversationId);
       if (!flushed.ok && current?.id) throw new Error(flushed.error);
       if (!current || current.content.recipientIds.length) throw new Error("The draft changed elsewhere; reload before deleting it.");
@@ -4859,6 +4868,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       }
       if (current.id)
         await bridge.discard_draft({ id: current.id, conversationId: current.conversationId, expectedRevision: current.revision });
+      if (!isCurrent()) return;
       store.remove(conversationId);
       setDeleteConfirmationId(null);
       setNewComposeKey((current) =>
@@ -4871,14 +4881,14 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       try {
         await refresh();
       } catch (error) {
-        setNotice(`Draft deleted, but refresh failed: ${errorText(error)}`, "warning");
+        if (isCurrent()) setNotice(`Draft deleted, but refresh failed: ${errorText(error)}`, "warning");
         return;
       }
-      setNotice("Draft deleted.", "info");
+      if (isCurrent()) setNotice("Draft deleted.", "info");
     } catch (error) {
-      setNotice(`Draft not deleted: ${errorText(error)}`);
+      if (isCurrent()) setNotice(`Draft not deleted: ${errorText(error)}`);
     } finally {
-      setDeletingId(null);
+      if (isCurrent()) setDeletingId(null);
     }
   };
   const cancelDeleteDraft = () => {
