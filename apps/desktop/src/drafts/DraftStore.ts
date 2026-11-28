@@ -31,6 +31,7 @@ export type DraftSlot = {
   pendingSave?: Promise<SaveOutcome>;
   /** Last host version successfully acknowledged for safe stale-save reconciliation. */
   acknowledgedContent: DraftContent;
+  acknowledgedAt: number;
   /** Captions recovered into this surviving local slot, keyed by their source attachment. */
   recoveredCaptionSources: Set<string>;
   /**
@@ -127,12 +128,17 @@ export class DraftStore {
   private newCount = 0;
   private identitySequence = 0;
   private sessionGeneration = 0;
+  private acknowledgementCounter = 0;
 
   constructor(
     private readonly persist: (input: DraftInput) => Promise<Draft>,
     private readonly events: DraftStoreEvents,
     private readonly loadDraft: (conversationId: string) => Promise<Draft | undefined> = async () => undefined,
   ) {}
+
+  mark(): number {
+    return this.acknowledgementCounter;
+  }
 
   /** Follows `new:` keys to the conversation ID the host assigned. */
   resolve(key: string): string {
@@ -374,11 +380,13 @@ export class DraftStore {
   }
 
   /** Applies a snapshot and records that this conversation's initial draft lookup completed. */
-  adopt(conversationId: string, draft: Draft | undefined) {
+  adopt(conversationId: string, draft: Draft | undefined, readAt?: number) {
     if (this.tombstones.has(conversationId)) return;
     const firstHydration = !this.hydrated.has(conversationId);
     this.hydrated.add(conversationId);
-    const slot = this.get(conversationId) ?? this.ensure(conversationId);
+    const existing = this.get(conversationId);
+    if (existing && this.isObsoleteRead(existing, draft, readAt)) return;
+    const slot = existing ?? this.ensure(conversationId);
     const buffered = this.bufferedAuthoritative.get(conversationId);
     if (buffered && draft && buffered.id === draft.id && this.shouldAdopt(draft, buffered)) draft = buffered;
     if (buffered && (!draft || buffered.id !== draft.id)) void this.verifyBufferedIdentity(conversationId, draft);
@@ -429,15 +437,20 @@ export class DraftStore {
   }
 
   /** Applies a saved-draft notification without allowing an older revision to regress local state. */
-  applyAuthoritative(draft: Draft): void {
+  applyAuthoritative(draft: Draft, readAt?: number): void {
+    this.applyAuthoritativeDraft(draft, readAt, false);
+  }
+
+  private applyAuthoritativeDraft(draft: Draft, readAt: number | undefined, acknowledged: boolean): void {
     if (this.tombstones.has(draft.conversationId) || this.isRetiredInConversation(draft)) return;
+    const slot = this.get(draft.conversationId);
+    if (slot && this.isObsoleteRead(slot, draft, readAt)) return;
     if (!this.hydrated.has(draft.conversationId)) {
       const buffered = this.bufferedAuthoritative.get(draft.conversationId);
       if (!buffered || this.shouldAdopt(buffered, draft))
         this.bufferedAuthoritative.set(draft.conversationId, draft);
       return;
     }
-    const slot = this.get(draft.conversationId);
     if (!slot || isDirty(slot) || slot.held || !this.shouldAdopt(slot, draft)) return;
     const incomingContent = contentOf(draft);
     const changed = !sameDraftContent(slot.content, incomingContent);
@@ -455,6 +468,7 @@ export class DraftStore {
       error: undefined,
       acknowledgedContent: incomingContent,
     });
+    if (acknowledged) slot.acknowledgedAt = ++this.acknowledgementCounter;
     if (changed) slot.recoveredCaptionSources.clear();
     if (changed && structuralReplacement) this.events.notice?.(slot.key, "remote-update");
     this.events.changed();
@@ -576,6 +590,7 @@ export class DraftStore {
       held: false,
       error: undefined,
     });
+    slot.acknowledgedAt = ++this.acknowledgementCounter;
     slot.acknowledgedContent = { ...slot.content, text: "", attachmentIds: [] };
     if (slot.generation > sentGeneration) {
       if (postSendContent) slot.content = { ...slot.acknowledgedContent, ...postSendContent };
@@ -622,6 +637,7 @@ export class DraftStore {
     const hasPostSendEdits = slot.generation > sentGeneration;
     this.pendingSentVerification.delete(slot.key);
     slot.revision = current.revision;
+    slot.acknowledgedAt = ++this.acknowledgementCounter;
     slot.held = false;
     slot.error = undefined;
     this.saveStates.set(slot.key, "idle");
@@ -652,6 +668,7 @@ export class DraftStore {
         held: false,
         queue: Promise.resolve(),
         acknowledgedContent: blankContent(),
+        acknowledgedAt: 0,
         recoveredCaptionSources: new Set(),
         identity: this.nextIdentity(),
       };
@@ -765,12 +782,14 @@ export class DraftStore {
       }
     }
     this.hydrated.add(saved.conversationId || slot.conversationId);
+    if (slot.id && slot.id !== saved.id) this.retireIdentity(slot);
     Object.assign(slot, {
       id: saved.id,
       revision: saved.revision,
       savedGeneration: Math.max(slot.savedGeneration, generation),
       error: undefined,
       acknowledgedContent: contentOf(saved),
+      acknowledgedAt: ++this.acknowledgementCounter,
     });
     this.fenceUndoAfterSave(slot, generation, saved);
     if (slot.held) {
@@ -818,16 +837,19 @@ export class DraftStore {
     }
     if (!this.isCurrent(slot, key, session)) return { ok: true };
     const recoveryKey = slot.key;
+    const oldConversationId = slot.conversationId;
     if (saved.conversationId !== slot.conversationId && !this.rekey(slot, saved.conversationId))
       return this.failSave(slot, "New draft could not be opened safely. Your text is kept.", "not-found");
     if (recoveryKey !== slot.key) this.aliases.set(recoveryKey, slot.key);
 
+    if (slot.id && slot.id !== saved.id) this.retireDraftIdentity(slot.id, oldConversationId, slot.revision);
     Object.assign(slot, {
       id: saved.id,
       revision: saved.revision,
       savedGeneration: Math.max(slot.savedGeneration, generation),
       error: undefined,
       acknowledgedContent: contentOf(saved),
+      acknowledgedAt: ++this.acknowledgementCounter,
     });
     this.reviewRequired.delete(slot.key);
     this.hydrated.add(saved.conversationId);
@@ -873,6 +895,7 @@ export class DraftStore {
       this.events.notice?.(slot.key, "replaced");
     }
     this.installIdentity(slot, current);
+    slot.acknowledgedAt = ++this.acknowledgementCounter;
     slot.acknowledgedContent = hostContent;
     return true;
   }
@@ -913,6 +936,7 @@ export class DraftStore {
       revision: host.revision,
       content: contentOf(host),
       acknowledgedContent: contentOf(host),
+      acknowledgedAt: ++this.acknowledgementCounter,
       savedGeneration: slot.generation,
       error: undefined,
     });
@@ -978,9 +1002,10 @@ export class DraftStore {
   private async verifyBufferedIdentity(conversationId: string, snapshot: Draft | undefined) {
     const session = this.sessionGeneration;
     const slot = this.get(conversationId);
+    const readAt = this.mark();
     try {
       const current = await this.loadDraft(conversationId);
-      if (!slot || !this.isCurrent(slot, slot.key, session) || (snapshot && slot.id !== snapshot.id) || isDirty(slot)) return;
+      if (!slot || !this.isCurrent(slot, slot.key, session) || (snapshot && slot.id !== snapshot.id) || isDirty(slot) || slot.held || this.isObsoleteRead(slot, current, readAt)) return;
       if (!current) {
         if (snapshot) this.retireDraftIdentity(snapshot.id, conversationId, snapshot.revision);
         this.takeOver(slot, "");
@@ -989,12 +1014,13 @@ export class DraftStore {
           revision: "0",
           content: blankContent(),
           acknowledgedContent: blankContent(),
+          acknowledgedAt: ++this.acknowledgementCounter,
           error: undefined,
         });
         this.events.changed();
         return;
       }
-      if (this.shouldAdopt(slot, current)) this.applyAuthoritative(current);
+      if (this.shouldAdopt(slot, current)) this.applyAuthoritativeDraft(current, readAt, true);
     } catch {
       // The hydrated snapshot remains authoritative until a later host event arrives.
     }
@@ -1051,6 +1077,10 @@ export class DraftStore {
     } catch {
       return false;
     }
+  }
+
+  private isObsoleteRead(slot: DraftSlot, draft: Draft | undefined, readAt: number | undefined): boolean {
+    return readAt !== undefined && readAt < slot.acknowledgedAt && (!draft || draft.id !== slot.id);
   }
 
   private nextIdentity(): string {

@@ -68,6 +68,118 @@ const draft = (overrides: Partial<Draft> = {}): Draft => ({
 const events = { changed: () => {}, rekeyed: () => {} };
 
 describe("DraftStore authoritative coordination", () => {
+  it.each(["absent", "different"] as const)("ignores a deferred %s verification after a first save", async result => {
+    let resolveLoad!: (value: Draft | undefined) => void;
+    const load = vi.fn(() => new Promise<Draft | undefined>(resolve => { resolveLoad = resolve; }));
+    const changed = vi.fn();
+    const store = new DraftStore(async input => draft({ ...input, id: "D1", revision: "1" }), { ...events, changed }, load);
+    store.applyAuthoritative(draft({ id: "buffered" }));
+    store.adopt("conversation-one", undefined);
+    expect(load).toHaveBeenCalledTimes(1);
+    await store.edit("conversation-one", { text: "F" });
+    changed.mockClear();
+    resolveLoad(result === "absent" ? undefined : draft({ id: "foreign", revision: "2", text: "old" }));
+    await Promise.resolve();
+    expect(store.get("conversation-one")).toMatchObject({ id: "D1", revision: "1", content: { text: "F" } });
+    expect(changed).not.toHaveBeenCalled();
+  });
+
+  it("does not clear a held slot when buffered identity verification finds no draft", async () => {
+    let resolveLoad!: (value: Draft | undefined) => void;
+    const store = new DraftStore(async input => draft(input), events, () => new Promise(resolve => { resolveLoad = resolve; }));
+    store.applyAuthoritative(draft({ id: "buffered" }));
+    store.adopt("conversation-one", draft({ id: "D1", revision: "1", text: "sent" }));
+    store.hold("conversation-one");
+    resolveLoad(undefined);
+    await Promise.resolve();
+    expect(store.get("conversation-one")).toMatchObject({ id: "D1", revision: "1", held: true, content: { text: "sent" } });
+  });
+
+  it("fences a rotated identity against a late unmarked event", async () => {
+    const persist = vi.fn(async (input: DraftInput) => draft({ ...input, id: "D2", revision: input.text === "F" ? "9" : "10" }));
+    const notice = vi.fn();
+    const store = new DraftStore(persist, { ...events, notice });
+    const old = draft({ id: "D1", revision: "8", text: "" });
+    store.adopt("conversation-one", old);
+    await store.edit("conversation-one", { text: "F" });
+    store.applyAuthoritative(old);
+    expect(store.get("conversation-one")).toMatchObject({ id: "D2", revision: "9", content: { text: "F" } });
+    expect(store.retainedTexts("conversation-one")).toEqual([]);
+    expect(notice).not.toHaveBeenCalledWith("conversation-one", "remote-update");
+    await store.edit("conversation-one", { text: "Fo" });
+    expect(persist).toHaveBeenLastCalledWith(expect.objectContaining({ id: "D2", expectedRevision: "9" }));
+  });
+
+  it.each(["adopt", "event"] as const)("orders marked %s snapshots against saves", async method => {
+    const changed = vi.fn();
+    const notice = vi.fn();
+    const store = new DraftStore(async input => draft({ ...input, id: "D2", revision: "9" }), { ...events, changed, notice });
+    const old = draft({ id: "D1", revision: "8", text: "" });
+    store.adopt("conversation-one", old);
+    const readAt = store.mark();
+    await store.edit("conversation-one", { text: "F" });
+    changed.mockClear();
+    notice.mockClear();
+    const apply = (value: Draft, mark: number) => method === "adopt"
+      ? store.adopt("conversation-one", value, mark)
+      : store.applyAuthoritative(value, mark);
+    apply(old, readAt);
+    const foreign = draft({ id: "DX", revision: "12", text: "remote" });
+    apply(foreign, readAt);
+    expect(store.get("conversation-one")).toMatchObject({ id: "D2", revision: "9", content: { text: "F" } });
+    expect(changed).not.toHaveBeenCalled();
+    expect(notice).not.toHaveBeenCalled();
+    apply(foreign, store.mark());
+    expect(store.get("conversation-one")?.id).toBe("DX");
+  });
+
+  it("ignores an absent snapshot read before the first save, but accepts a later one", async () => {
+    const persist = vi.fn(async (input: DraftInput) => draft({ ...input, id: "D1", revision: input.text === "F" ? "1" : "2" }));
+    const changed = vi.fn();
+    const store = new DraftStore(persist, { ...events, changed });
+    store.adopt("conversation-one", undefined);
+    const readAt = store.mark();
+    await store.edit("conversation-one", { text: "F" });
+    changed.mockClear();
+    store.adopt("conversation-one", undefined, readAt);
+    expect(changed).not.toHaveBeenCalled();
+    expect(store.isHydrated("conversation-one")).toBe(true);
+    expect(store.get("conversation-one")).toMatchObject({ id: "D1", revision: "1", content: { text: "F" } });
+    await store.edit("conversation-one", { text: "Fo" });
+    expect(persist).toHaveBeenLastCalledWith(expect.objectContaining({ id: "D1", expectedRevision: "1" }));
+    store.adopt("conversation-one", undefined, store.mark());
+    expect(store.get("conversation-one")).toMatchObject({ id: "", revision: "0", content: { text: "" } });
+  });
+
+  it.each(["adopt", "event"] as const)("allows newer same-identity marked %s snapshots", async method => {
+    const store = new DraftStore(async input => draft({ ...input, revision: "2" }), events);
+    store.adopt("conversation-one", draft({ text: "", revision: "1" }));
+    const readAt = store.mark();
+    await store.edit("conversation-one", { text: "F" });
+    const apply = (value: Draft) => method === "adopt"
+      ? store.adopt("conversation-one", value, readAt)
+      : store.applyAuthoritative(value, readAt);
+    apply(draft({ text: "old", revision: "1" }));
+    apply(draft({ text: "equal", revision: "2" }));
+    expect(store.get("conversation-one")?.content.text).toBe("F");
+    apply(draft({ text: "newer", revision: "3" }));
+    expect(store.get("conversation-one")).toMatchObject({ revision: "3", content: { text: "newer" } });
+  });
+
+  it("fences the old identity after saving a missing draft as new", async () => {
+    const persist = vi.fn(async (input: DraftInput) => {
+      if (input.id) throw { code: "not-found", message: "missing" };
+      return draft({ ...input, id: "D2", revision: "9" });
+    });
+    const store = new DraftStore(persist, events);
+    const old = draft({ id: "D1", revision: "8", text: "" });
+    store.adopt("conversation-one", old);
+    await store.edit("conversation-one", { text: "F" });
+    await store.saveAsNew("conversation-one");
+    store.applyAuthoritative(old);
+    expect(store.get("conversation-one")).toMatchObject({ id: "D2", revision: "9", content: { text: "F" } });
+  });
+
   it("keeps a recovered caption through delayed persistence, typing, and first native identity assignment", async () => {
     let resolvePersist!: (value: Draft) => void;
     const persist = vi.fn((input: DraftInput) => persist.mock.calls.length === 1
