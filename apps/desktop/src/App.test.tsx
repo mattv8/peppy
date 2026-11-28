@@ -63,6 +63,77 @@ describe("composer draft identity", () => {
     expect(nextComposerDraftIdentity(key, key, rekeyed, candidate => store.resolve(candidate))).toBe(key);
     expect(nextComposerDraftIdentity(rekeyed, key, "conversation-unrelated", candidate => store.resolve(candidate))).toBe("conversation-unrelated");
   });
+
+  it.each(["missing", "missing conversation", "rotated"] as const)("keeps a saved draft after an older %s snapshot", async (scenario) => {
+    if (scenario === "rotated") {
+      host.drafts.set("aurora", { id: "draft-old", conversationId: "aurora", text: "", recipientIds: [], attachmentIds: [], revision: "8" });
+      vi.mocked(bridge.save_draft).mockImplementationOnce(async (input) => {
+        const saved = { ...host.save(input), id: "draft-new" };
+        host.drafts.set("aurora", saved);
+        return saved;
+      });
+    }
+    render(<App />);
+    await screen.findByText("Hello from Aurora");
+    const snapshot = scenario === "missing conversation"
+      ? { ...host.load("river"), conversations: host.load("river").conversations.filter(({ id }) => id !== "aurora") }
+      : host.load("aurora");
+    const held = deferred<DesktopSnapshot>();
+    const started = deferred<void>();
+    vi.mocked(bridge.load_state).mockImplementationOnce(() => { started.resolve(); return held.promise; });
+    act(() => broadcastHint());
+    await started.promise;
+    type("F");
+    await waitFor(() => expect(host.drafts.get("aurora")?.text).toBe("F"));
+    const saved = host.drafts.get("aurora")!;
+    await act(async () => { held.resolve(snapshot); await held.promise; });
+    expect(document.getElementById("composer-textarea")).toHaveValue("F");
+    expect(screen.queryByText("Updated from another window.")).not.toBeInTheDocument();
+    type("Fo");
+    await waitFor(() => expect(host.drafts.get("aurora")?.text).toBe("Fo"));
+    expect(vi.mocked(bridge.save_draft).mock.calls.at(-1)?.[0]).toMatchObject({ id: saved.id, expectedRevision: saved.revision });
+  });
+
+  it("keeps the next head-panel draft across a delayed post-send snapshot and event", async () => {
+    host.drafts.set("aurora", {
+      id: "draft-old", conversationId: "aurora", text: "", recipientIds: [], attachmentIds: [],
+      gatewayId: SMS_ONLY.id, simId: SMS_ONLY.simId, revision: "8",
+    });
+    openComposerWindow("aurora", true);
+    render(<App />);
+    await screen.findByText("Hello from Aurora");
+    type("first message");
+    await waitFor(() => expect(host.drafts.get("aurora")?.text).toBe("first message"));
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(host.sent).toHaveLength(1));
+    await waitFor(() => expect(message()).toHaveValue(""));
+    await act(async () => lifecycle?.({ id: "collapse-after-send", action: "collapse" }));
+    await waitFor(() => expect(bridge.acknowledge_lifecycle).toHaveBeenCalledWith("collapse-after-send", true));
+
+    const cleared = host.drafts.get("aurora")!;
+    const snapshot = host.load("aurora");
+    const held = deferred<DesktopSnapshot>();
+    const started = deferred<void>();
+    vi.mocked(bridge.load_state).mockImplementationOnce(() => { started.resolve(); return held.promise; });
+    vi.mocked(bridge.save_draft).mockImplementationOnce(async (input) => {
+      const saved = { ...host.save(input), id: "draft-new" };
+      host.drafts.set("aurora", saved);
+      return saved;
+    });
+    act(() => broadcastHint());
+    await started.promise;
+    type("F");
+    await waitFor(() => expect(host.drafts.get("aurora")).toMatchObject({ id: "draft-new", text: "F" }));
+    const saved = host.drafts.get("aurora")!;
+    await act(async () => { held.resolve(snapshot); await held.promise; });
+    expect(draftHint).toBeDefined();
+    await act(async () => draftHint!(cleared));
+    expect(message()).toHaveValue("F");
+    expect(document.querySelector("[data-draft-notice='remote-update']")).toBeNull();
+    type("Fo");
+    await waitFor(() => expect(host.drafts.get("aurora")?.text).toBe("Fo"));
+    expect(vi.mocked(bridge.save_draft).mock.calls.at(-1)?.[0]).toMatchObject({ id: saved.id, expectedRevision: saved.revision });
+  });
 });
 
 describe("conversation header", () => {
