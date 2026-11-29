@@ -4451,6 +4451,86 @@
         }
       }
     },
+    "peppy.google_messages_link_signin_error_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign-in stopped"
+          }
+        }
+      }
+    },
+    "peppy.google_messages_link_signin_server_error": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Google's sign-in page did not finish loading. Wait a moment, then try again."
+          }
+        }
+      }
+    },
+    "peppy.google_messages_link_signin_page_closed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Android closed the sign-in page to free up memory. Try again to start sign-in over."
+          }
+        }
+      }
+    },
+    "peppy.google_messages_link_signin_blocked_notice": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Google tried to open a page that Peppy can't show here, so sign-in may be stuck. Start over to begin again."
+          }
+        }
+      }
+    },
+    "peppy.google_messages_link_signin_reload": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reload page"
+          }
+        }
+      }
+    },
+    "peppy.google_messages_link_signin_start_over": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Start over"
+          }
+        }
+      }
+    },
+    "peppy.google_messages_link_signin_dismiss": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dismiss"
+          }
+        }
+      }
+    },
+    "peppy.google_messages_link_signin_host_description": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Page address: %1$@"
+          }
+        }
+      }
+    },
     "peppy.google_messages_link_title": {
       "localizations": {
         "en": {
