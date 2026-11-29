@@ -11851,6 +11851,114 @@ public func FfiConverterTypeNativeRcsResumeHint_lower(_ value: NativeRcsResumeHi
 }
 
 
+public struct NativeRcsTargetReason: Equatable, Hashable {
+    public var kind: String
+    public var code: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(kind: String, code: String) {
+        self.kind = kind
+        self.code = code
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension NativeRcsTargetReason: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeRcsTargetReason: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeRcsTargetReason {
+        return
+            try NativeRcsTargetReason(
+                kind: FfiConverterString.read(from: &buf), 
+                code: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: NativeRcsTargetReason, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.kind, into: &buf)
+        FfiConverterString.write(value.code, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeRcsTargetReason_lift(_ buf: RustBuffer) throws -> NativeRcsTargetReason {
+    return try FfiConverterTypeNativeRcsTargetReason.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeRcsTargetReason_lower(_ value: NativeRcsTargetReason) -> RustBuffer {
+    return FfiConverterTypeNativeRcsTargetReason.lower(value)
+}
+
+
+public struct NativeRcsTargetVerdict: Equatable, Hashable {
+    public var decision: NativeRcsTargetDecision
+    public var reasons: [NativeRcsTargetReason]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(decision: NativeRcsTargetDecision, reasons: [NativeRcsTargetReason]) {
+        self.decision = decision
+        self.reasons = reasons
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension NativeRcsTargetVerdict: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeRcsTargetVerdict: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeRcsTargetVerdict {
+        return
+            try NativeRcsTargetVerdict(
+                decision: FfiConverterTypeNativeRcsTargetDecision.read(from: &buf), 
+                reasons: FfiConverterSequenceTypeNativeRcsTargetReason.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: NativeRcsTargetVerdict, into buf: inout [UInt8]) {
+        FfiConverterTypeNativeRcsTargetDecision.write(value.decision, into: &buf)
+        FfiConverterSequenceTypeNativeRcsTargetReason.write(value.reasons, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeRcsTargetVerdict_lift(_ buf: RustBuffer) throws -> NativeRcsTargetVerdict {
+    return try FfiConverterTypeNativeRcsTargetVerdict.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeRcsTargetVerdict_lower(_ value: NativeRcsTargetVerdict) -> RustBuffer {
+    return FfiConverterTypeNativeRcsTargetVerdict.lower(value)
+}
+
+
 public struct NativeRcsUnlinkCutoverGenerations: Equatable, Hashable {
     public var ownershipGeneration: UInt64
     public var lifecycleGeneration: UInt64
@@ -20189,6 +20297,31 @@ fileprivate struct FfiConverterSequenceTypeNativeRcsReceiveContext: FfiConverter
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeNativeRcsTargetReason: FfiConverterRustBuffer {
+    typealias SwiftType = [NativeRcsTargetReason]
+
+    public static func write(_ value: [NativeRcsTargetReason], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeNativeRcsTargetReason.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [NativeRcsTargetReason] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [NativeRcsTargetReason]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeNativeRcsTargetReason.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeNativeReactionJob: FfiConverterRustBuffer {
     typealias SwiftType = [NativeReactionJob]
 
@@ -20739,6 +20872,18 @@ public func gatewayClassifyRcsTarget(client: NativeClient, conversationId: Strin
     )
 })
 }
+public func gatewayClassifyRcsTargetVerdict(client: NativeClient, conversationId: String, recipient: String, snapshotJson: String, nowMs: Int64)throws  -> NativeRcsTargetVerdict  {
+    return try  FfiConverterTypeNativeRcsTargetVerdict_lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_func_gateway_classify_rcs_target_verdict(
+        FfiConverterTypeNativeClient_lower(client),
+        FfiConverterString.lower(conversationId),
+        FfiConverterString.lower(recipient),
+        FfiConverterString.lower(snapshotJson),
+        FfiConverterInt64.lower(nowMs),uniffiCallStatus
+    )
+})
+}
 /**
  * Records Google's create answer for a begun permit. Anything unrecognised is `Unknown`.
  */
@@ -21234,6 +21379,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_peppy_mobile_bindings_checksum_func_gateway_classify_rcs_target() != 39946) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_peppy_mobile_bindings_checksum_func_gateway_classify_rcs_target_verdict() != 63312) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_peppy_mobile_bindings_checksum_func_gateway_commit_rcs_group_create() != 37187) {

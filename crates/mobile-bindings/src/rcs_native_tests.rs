@@ -1056,6 +1056,54 @@ fn trusted_effectful_wrappers_forward_core_results_without_cross_owner_mutation(
     ));
 }
 
+#[test]
+fn target_verdict_exports_fixed_reasons_without_content() {
+    let recipient = "+12025550123";
+    let fixture = fixture_with_google_conversation_id_and_peer("conversation-found", recipient);
+    let verdict = gateway_classify_rcs_target_verdict(
+        fixture.gateway.clone(),
+        fixture.conversation_id.clone(),
+        recipient.into(),
+        "{".into(),
+        1_000,
+    )
+    .unwrap();
+    assert_eq!(verdict.decision, NativeRcsTargetDecision::Unknown);
+    assert_eq!(
+        verdict.reasons,
+        vec![NativeRcsTargetReason {
+            kind: "target".into(),
+            code: "snapshot_malformed".into(),
+        }]
+    );
+    let found = gateway_classify_rcs_target_verdict(
+        fixture.gateway.clone(),
+        fixture.conversation_id.clone(),
+        recipient.into(),
+        candidate_snapshot("conversation-found", recipient),
+        1_000,
+    )
+    .unwrap();
+    assert!(matches!(
+        found.decision,
+        NativeRcsTargetDecision::Found { .. }
+    ));
+    assert!(found.reasons.is_empty());
+    let mut absence: Value =
+        serde_json::from_str(&candidate_snapshot("unused", recipient)).unwrap();
+    absence["conversations"] = json!([]);
+    let absent = gateway_classify_rcs_target_verdict(
+        fixture.gateway.clone(),
+        fixture.conversation_id.clone(),
+        recipient.into(),
+        absence.to_string(),
+        1_000,
+    )
+    .unwrap();
+    assert_eq!(absent.decision, NativeRcsTargetDecision::NotFoundComplete);
+    assert!(absent.reasons.is_empty());
+}
+
 // Test-only access to the SQLCipher already linked by core. The bindings crate
 // intentionally has no direct rusqlite dependency; keep this read-only inspector
 // here rather than adding a production/test API or changing the dependency surface.

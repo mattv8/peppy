@@ -10,6 +10,7 @@ const SMS_CONVERSATION_TYPE: i32 = 1;
 const RCS_CONVERSATION_TYPE: i32 = 2;
 const ACTIVE_CONVERSATION_STATUS: i32 = 1;
 const PHONE_IDENTIFIER_TYPE: i32 = 1;
+const PROVABLY_NON_PHONE_IDENTIFIER_TYPES: &[i32] = &[2, 3, 5, 6, 7, 11, 12, 13, 14];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidatedCarrierRouteContext {
@@ -80,6 +81,72 @@ pub enum RcsTargetClassification {
 
 pub type RcsTargetDecision = RcsTargetClassification;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RcsTargetDiagnosticReason {
+    pub kind: &'static str,
+    pub code: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RcsTargetVerdict {
+    pub decision: RcsTargetDecision,
+    pub reasons: Vec<RcsTargetDiagnosticReason>,
+}
+
+pub(crate) fn classify_rcs_target_verdict(
+    conn: &Connection,
+    conversation_id: ConversationId,
+    recipient: &str,
+    route: ValidatedCarrierRouteContext,
+    snapshot_json: &str,
+    now_ms: i64,
+) -> RcsTargetVerdict {
+    classify_rcs_target_inner(
+        conn,
+        conversation_id,
+        recipient,
+        route,
+        snapshot_json,
+        now_ms,
+    )
+}
+
+fn unknown_record_reason(
+    record: &ConversationCandidateRecord,
+    region: Option<&str>,
+    confirmed_own_identity: Option<&str>,
+) -> &'static str {
+    if !participant_facts_consistent(record) {
+        "facts_inconsistent"
+    } else if matches!(record.classification, CandidateClassification::Unknown) {
+        "go_unknown"
+    } else if !known_conversation_type(record.conversation_type) {
+        "type_unknown"
+    } else if !known_conversation_status(record.conversation_status) {
+        "status_unknown"
+    } else if !self_participants_confirmed(record, region, confirmed_own_identity) {
+        "self_unconfirmed"
+    } else {
+        let count = record
+            .participants
+            .iter()
+            .filter(|participant| participant.visible && !participant.self_)
+            .count();
+        if count != record.visible_non_self_count || record.group != (count > 1) {
+            "peer_count_mismatch"
+        } else if matches!(record.classification, CandidateClassification::Unsupported)
+            || (record.conversation_type != RCS_CONVERSATION_TYPE
+                || record.conversation_status != ACTIVE_CONVERSATION_STATUS
+                || record.group
+                || count != 1)
+        {
+            "facts_inconsistent"
+        } else {
+            "eligible_not_phone"
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ConversationCandidateSnapshot {
@@ -142,7 +209,8 @@ pub(crate) struct ConversationCandidateParticipant {
 
 /// Classifies one locally supplied Go snapshot without persisting participant facts or parsing
 /// failures. `route_context` is core-validated input, not a JSON caller parameter.
-pub(crate) fn classify_rcs_target(
+#[cfg(test)]
+fn classify_rcs_target(
     conn: &Connection,
     peppy_conversation_id: ConversationId,
     participant_address: &str,
@@ -150,38 +218,80 @@ pub(crate) fn classify_rcs_target(
     snapshot_json: &str,
     now_ms: i64,
 ) -> RcsTargetClassification {
+    classify_rcs_target_inner(
+        conn,
+        peppy_conversation_id,
+        participant_address,
+        route_context,
+        snapshot_json,
+        now_ms,
+    )
+    .decision
+}
+
+fn target_verdict(
+    decision: RcsTargetClassification,
+    code: Option<&'static str>,
+) -> RcsTargetVerdict {
+    RcsTargetVerdict {
+        decision,
+        reasons: code
+            .into_iter()
+            .map(|code| RcsTargetDiagnosticReason {
+                kind: "target",
+                code,
+            })
+            .collect(),
+    }
+}
+
+fn classify_rcs_target_inner(
+    conn: &Connection,
+    peppy_conversation_id: ConversationId,
+    participant_address: &str,
+    route_context: ValidatedCarrierRouteContext,
+    snapshot_json: &str,
+    now_ms: i64,
+) -> RcsTargetVerdict {
     let Ok(snapshot) = serde_json::from_str::<ConversationCandidateSnapshot>(snapshot_json) else {
-        return RcsTargetClassification::Unknown {
-            snapshot_token: None,
-        };
+        return target_verdict(
+            RcsTargetClassification::Unknown {
+                snapshot_token: None,
+            },
+            Some("snapshot_malformed"),
+        );
     };
     let token = snapshot.snapshot_token.clone();
     if !valid_snapshot(&snapshot, &route_context) {
-        return unknown(token);
+        return target_verdict(unknown(token), Some("snapshot_binding"));
     }
 
     let region = match resolved_region(conn) {
         Ok(region) => region,
-        Err(()) => return unknown(token),
+        Err(()) => return target_verdict(unknown(token), Some("region_unavailable")),
     };
     if !participant_address.trim().starts_with('+') && region.is_none() {
-        return unknown(token);
+        return target_verdict(unknown(token), Some("region_unavailable"));
     }
     let canonical_target = canonical_address(participant_address, region.as_deref());
     if is_short_code(participant_address, region.as_deref()) {
-        return RcsTargetClassification::Unsupported {
-            snapshot_token: token,
-        };
+        return target_verdict(
+            RcsTargetClassification::Unsupported {
+                snapshot_token: token,
+            },
+            Some("unsupported_short_code"),
+        );
     }
-    if !is_valid_phone(&canonical_target)
-        || !address_belongs_to_conversation(
-            conn,
-            participant_address,
-            peppy_conversation_id,
-            region.as_deref(),
-        )
-    {
-        return unknown(token);
+    if !is_valid_phone(&canonical_target) {
+        return target_verdict(unknown(token), Some("recipient_invalid"));
+    }
+    if !address_belongs_to_conversation(
+        conn,
+        participant_address,
+        peppy_conversation_id,
+        region.as_deref(),
+    ) {
+        return target_verdict(unknown(token), Some("recipient_not_indexed"));
     }
 
     // A confirmed own-identity target is unsupported, not evidence of carrier-only absence.
@@ -191,52 +301,74 @@ pub(crate) fn classify_rcs_target(
         .as_deref()
         .is_some_and(|own| canonical_address(own, region.as_deref()) == canonical_target)
     {
-        return RcsTargetClassification::Unsupported {
-            snapshot_token: token,
-        };
+        return target_verdict(
+            RcsTargetClassification::Unsupported {
+                snapshot_token: token,
+            },
+            Some("unsupported_own_number"),
+        );
     }
 
     let mut records = BTreeMap::new();
     for record in snapshot.conversations {
         if record.google_conversation_id.is_empty() {
-            return unknown(token);
+            return target_verdict(unknown(token), Some("record_invalid"));
         }
         if let Some(previous) =
             records.insert(record.google_conversation_id.clone(), record.clone())
             && previous != record
         {
-            return unknown(token);
+            return target_verdict(unknown(token), Some("record_invalid"));
         }
     }
 
-    match classify_records(
+    let (summary, causes) = classify_records_with_reasons(
         records.values(),
         &canonical_target,
         region.as_deref(),
         route_context.confirmed_own_identity.as_deref(),
-    ) {
-        RecordSummary::Absent => RcsTargetClassification::NotFoundComplete {
-            carrier_only_proof: CarrierOnlyProof {
-                conversation_id: peppy_conversation_id,
-                recipients: vec![canonical_target.clone()],
-                subscription_id: route_context.subscription_id,
-                observed_at_ms: now_ms,
-                link_generation: route_context.link_generation,
-                session_generation: route_context.session_generation,
-                context_revision: route_context.context_revision,
-                canonical_recipient: canonical_target,
-                identity_region: region.unwrap_or_default(),
-                canonicalizer_revision: route_context.canonicalizer_revision,
+    );
+    match summary {
+        RecordSummary::Absent => target_verdict(
+            RcsTargetClassification::NotFoundComplete {
+                carrier_only_proof: CarrierOnlyProof {
+                    conversation_id: peppy_conversation_id,
+                    recipients: vec![canonical_target.clone()],
+                    subscription_id: route_context.subscription_id,
+                    observed_at_ms: now_ms,
+                    link_generation: route_context.link_generation,
+                    session_generation: route_context.session_generation,
+                    context_revision: route_context.context_revision,
+                    canonical_recipient: canonical_target,
+                    identity_region: region.unwrap_or_default(),
+                    canonicalizer_revision: route_context.canonicalizer_revision,
+                },
             },
-        },
-        RecordSummary::Found(google_conversation_id) => RcsTargetClassification::Found {
-            google_conversation_id,
-            snapshot_token: token,
-        },
-        RecordSummary::Ambiguous => RcsTargetClassification::Ambiguous {
-            snapshot_token: token,
-        },
-        RecordSummary::Unknown => unknown(token),
+            None,
+        ),
+        RecordSummary::Found(google_conversation_id) => target_verdict(
+            RcsTargetClassification::Found {
+                google_conversation_id,
+                snapshot_token: token,
+            },
+            None,
+        ),
+        RecordSummary::Ambiguous => target_verdict(
+            RcsTargetClassification::Ambiguous {
+                snapshot_token: token,
+            },
+            Some("ambiguous"),
+        ),
+        RecordSummary::Unknown => {
+            let mut verdict = target_verdict(unknown(token), Some(causes.0));
+            verdict
+                .reasons
+                .extend(causes.1.into_iter().map(|code| RcsTargetDiagnosticReason {
+                    kind: "target_record",
+                    code,
+                }));
+            verdict
+        }
     }
 }
 
@@ -284,15 +416,27 @@ enum RecordSummary {
     Unknown,
 }
 
+#[cfg(test)]
 fn classify_records<'a>(
     records: impl IntoIterator<Item = &'a ConversationCandidateRecord>,
     target: &str,
     region: Option<&str>,
     confirmed_own_identity: Option<&str>,
 ) -> RecordSummary {
+    classify_records_with_reasons(records, target, region, confirmed_own_identity).0
+}
+
+fn classify_records_with_reasons<'a>(
+    records: impl IntoIterator<Item = &'a ConversationCandidateRecord>,
+    target: &str,
+    region: Option<&str>,
+    confirmed_own_identity: Option<&str>,
+) -> (RecordSummary, (&'static str, BTreeSet<&'static str>)) {
     let mut matches = BTreeSet::new();
     let mut has_unknown = false;
     let mut has_target_capable_unknown = false;
+    let mut unknown_causes = BTreeSet::new();
+    let mut target_capable_causes = BTreeSet::new();
     for record in records {
         match classify_record(record, target, region, confirmed_own_identity) {
             RecordClass::Match => {
@@ -300,22 +444,37 @@ fn classify_records<'a>(
             }
             RecordClass::Unknown => {
                 has_unknown = true;
-                has_target_capable_unknown |= !unknown_record_is_provably_unrelated(
+                let target_capable = !unknown_record_is_provably_unrelated(
                     record,
                     target,
                     region,
                     confirmed_own_identity,
                 );
+                has_target_capable_unknown |= target_capable;
+                let cause = unknown_record_reason(record, region, confirmed_own_identity);
+                unknown_causes.insert(cause);
+                if target_capable {
+                    target_capable_causes.insert(cause);
+                }
             }
             RecordClass::NonMatch | RecordClass::Unsupported => {}
         }
     }
     match matches.len() {
-        0 if has_unknown => RecordSummary::Unknown,
-        0 => RecordSummary::Absent,
-        1 if has_target_capable_unknown => RecordSummary::Unknown,
-        1 => RecordSummary::Found(matches.into_iter().next().unwrap_or_default()),
-        _ => RecordSummary::Ambiguous,
+        0 if has_unknown => (RecordSummary::Unknown, ("record_unknown", unknown_causes)),
+        0 => (RecordSummary::Absent, ("record_unknown", BTreeSet::new())),
+        1 if has_target_capable_unknown => (
+            RecordSummary::Unknown,
+            ("record_target_capable_unknown", target_capable_causes),
+        ),
+        1 => (
+            RecordSummary::Found(matches.into_iter().next().unwrap_or_default()),
+            ("record_unknown", BTreeSet::new()),
+        ),
+        _ => (
+            RecordSummary::Ambiguous,
+            ("record_unknown", BTreeSet::new()),
+        ),
     }
 }
 
@@ -426,6 +585,14 @@ fn classify_record(
     if peers.len() != record.visible_non_self_count || record.group != (peers.len() > 1) {
         return RecordClass::Unknown;
     }
+    if peers.len() == 1
+        && !record.group
+        && record.conversation_type == RCS_CONVERSATION_TYPE
+        && record.conversation_status == ACTIVE_CONVERSATION_STATUS
+        && non_phone_peer(peers[0], region)
+    {
+        return RecordClass::Unsupported;
+    }
     if matches!(record.classification, CandidateClassification::Eligible) {
         if record.conversation_type != RCS_CONVERSATION_TYPE
             || record.conversation_status != ACTIVE_CONVERSATION_STATUS
@@ -503,6 +670,30 @@ fn telephone_peer(participant: &ConversationCandidateParticipant, region: Option
         && is_valid_phone(&canonical_address(&participant.raw_number, region))
 }
 
+fn non_phone_peer(participant: &ConversationCandidateParticipant, region: Option<&str>) -> bool {
+    if !participant.number_present
+        || !PROVABLY_NON_PHONE_IDENTIFIER_TYPES.contains(&participant.identifier_type)
+    {
+        return false;
+    }
+    let fields = [
+        &participant.raw_number,
+        &participant.canonical_address,
+        &participant.formatted_number,
+    ];
+    fields
+        .iter()
+        .all(|value| !is_valid_phone(&canonical_address(value, region)) && !is_phone_shaped(value))
+}
+
+fn is_phone_shaped(value: &str) -> bool {
+    let value = value.trim();
+    value.bytes().any(|byte| byte.is_ascii_digit())
+        && value.bytes().all(|byte| {
+            byte.is_ascii_digit() || matches!(byte, b'+' | b'-' | b'(' | b')' | b'.' | b' ')
+        })
+}
+
 fn is_valid_phone(address: &str) -> bool {
     address.starts_with('+') && parse(None, address).is_ok_and(|number| number.is_valid())
 }
@@ -532,6 +723,258 @@ mod tests {
     use super::*;
 
     const TARGET: &str = "+12025550123";
+
+    #[test]
+    fn regionless_six_digit_international_peer_is_unknown() {
+        let mut peer = participant("312345", false);
+        peer.identifier_type = 5;
+        peer.canonical_address.clear();
+        peer.canonical_address_present = false;
+        let candidate = record("andorra", CandidateClassification::Unsupported, vec![peer]);
+        for region in [None, Some("AD"), Some("US")] {
+            assert!(
+                matches!(
+                    classify_record(&candidate, "+376312345", region, None),
+                    RecordClass::Unknown
+                ),
+                "{region:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn phone_shaped_short_codes_are_unknown_but_non_phone_identifiers_are_unsupported() {
+        for identifier_type in [1, 5, 6] {
+            let mut peer = participant("23456", false);
+            peer.identifier_type = identifier_type;
+            peer.formatted_number = "23456".into();
+            let candidate = record(
+                "short",
+                CandidateClassification::Unsupported,
+                vec![peer.clone()],
+            );
+            assert!(matches!(
+                classify_record(&candidate, TARGET, Some("US"), None),
+                RecordClass::Unknown
+            ));
+            peer.formatted_number = "911".into();
+            let candidate = record(
+                "ambiguous",
+                CandidateClassification::Unsupported,
+                vec![peer],
+            );
+            assert!(matches!(
+                classify_record(&candidate, TARGET, Some("US"), None),
+                RecordClass::Unknown
+            ));
+        }
+        for (identifier_type, value) in [
+            (3, "brand@rbm.goog"),
+            (12, "gemini@rbm.goog"),
+            (2, "alerts@example.com"),
+            (13, "BANKALERT"),
+            (14, "BANKALERT"),
+        ] {
+            let mut peer = participant(value, false);
+            peer.identifier_type = identifier_type;
+            let candidate = record("nonphone", CandidateClassification::Unsupported, vec![peer]);
+            assert!(matches!(
+                classify_record(&candidate, TARGET, None, None),
+                RecordClass::Unsupported
+            ));
+        }
+    }
+
+    #[test]
+    fn malformed_snapshot_has_content_free_refusal_reason() {
+        let conn = Connection::open_in_memory().unwrap();
+        let route = ValidatedCarrierRouteContext::new(
+            "sim".into(),
+            1,
+            2,
+            3,
+            "runtime".into(),
+            1,
+            2,
+            "US".into(),
+            1,
+            None,
+        );
+        let verdict = classify_rcs_target_verdict(
+            &conn,
+            ConversationId::new(),
+            TARGET,
+            route,
+            "{not-json}",
+            1000,
+        );
+        assert!(matches!(
+            verdict.decision,
+            RcsTargetClassification::Unknown { .. }
+        ));
+        assert_eq!(
+            verdict.reasons,
+            vec![RcsTargetDiagnosticReason {
+                kind: "target",
+                code: "snapshot_malformed",
+            }]
+        );
+    }
+
+    #[test]
+    fn provably_non_phone_peers_do_not_block_complete_absence() {
+        for (identifier_type, address) in [
+            (2, "person@example.com"),
+            (3, "brand@rbm.goog"),
+            (12, "penpal@rbm.goog"),
+            (13, "BRAND"),
+        ] {
+            for classification in [
+                CandidateClassification::Eligible,
+                CandidateClassification::Unsupported,
+            ] {
+                let mut peer = participant(address, false);
+                peer.identifier_type = identifier_type;
+                let candidate = record("nonphone", classification, vec![peer]);
+                assert!(
+                    matches!(
+                        classify_record(&candidate, TARGET, Some("US"), None),
+                        RecordClass::Unsupported
+                    ),
+                    "type {identifier_type}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_peers_remain_unknown() {
+        for identifier_type in [8, 9, 10, 15, 16, 17, 18, 19, 20, 21, 22, 23, 1] {
+            let mut peer = participant("not-a-number", false);
+            peer.identifier_type = identifier_type;
+            for classification in [
+                CandidateClassification::Eligible,
+                CandidateClassification::Unsupported,
+            ] {
+                let candidate = record("unknown", classification, vec![peer.clone()]);
+                assert!(
+                    matches!(
+                        classify_record(&candidate, TARGET, Some("US"), None),
+                        RecordClass::Unknown
+                    ),
+                    "type {identifier_type}"
+                );
+            }
+        }
+        for identifier_type in [2, 3] {
+            for phone_in_raw in [true, false] {
+                let mut peer = participant("brand@example.com", false);
+                peer.identifier_type = identifier_type;
+                if phone_in_raw {
+                    peer.raw_number = TARGET.into();
+                } else {
+                    peer.canonical_address = TARGET.into();
+                }
+                for classification in [
+                    CandidateClassification::Eligible,
+                    CandidateClassification::Unsupported,
+                ] {
+                    let candidate = record("unknown", classification, vec![peer.clone()]);
+                    assert!(matches!(
+                        classify_record(&candidate, TARGET, Some("US"), None),
+                        RecordClass::Unknown
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn non_phone_identifiers_preserve_regionless_phone_shaped_fields() {
+        for value in ["2025550123", "(202) 555-0123", "+12025550123"] {
+            let mut peer = participant(value, false);
+            peer.identifier_type = 5;
+            let candidate = record("national", CandidateClassification::Unsupported, vec![peer]);
+            assert!(
+                matches!(
+                    classify_record(&candidate, TARGET, None, None),
+                    RecordClass::Unknown
+                ),
+                "{value}"
+            );
+        }
+        for value in ["brand@rbm.goog", "alerts@example.com", "BANKALERT"] {
+            let mut peer = participant(value, false);
+            peer.identifier_type = 6;
+            peer.formatted_number = value.into();
+            let candidate = record("short", CandidateClassification::Unsupported, vec![peer]);
+            assert!(
+                matches!(
+                    classify_record(&candidate, TARGET, None, None),
+                    RecordClass::Unsupported
+                ),
+                "{value}"
+            );
+        }
+        for value in ["23456", "+12345", "911"] {
+            let mut peer = participant(value, false);
+            peer.identifier_type = 6;
+            peer.formatted_number = value.into();
+            let candidate = record(
+                "ambiguous",
+                CandidateClassification::Unsupported,
+                vec![peer],
+            );
+            assert!(
+                matches!(
+                    classify_record(&candidate, TARGET, None, None),
+                    RecordClass::Unknown
+                ),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn record_unknown_reasons_explain_each_guard() {
+        let base = record(
+            "peer",
+            CandidateClassification::Eligible,
+            vec![participant(TARGET, false)],
+        );
+        let mut cases = Vec::new();
+        let mut value = base.clone();
+        value.participants[0].number_present = false;
+        cases.push((value, "facts_inconsistent"));
+        let mut value = base.clone();
+        value.classification = CandidateClassification::Unknown;
+        cases.push((value, "go_unknown"));
+        let mut value = base.clone();
+        value.conversation_type = 99;
+        cases.push((value, "type_unknown"));
+        let mut value = base.clone();
+        value.conversation_status = 99;
+        cases.push((value, "status_unknown"));
+        let mut value = base.clone();
+        value.participants.push(participant("+12025550999", true));
+        cases.push((value, "self_unconfirmed"));
+        let mut value = base.clone();
+        value.visible_non_self_count = 2;
+        cases.push((value, "peer_count_mismatch"));
+        let mut value = base.clone();
+        value.participants[0].identifier_type = 8;
+        cases.push((value, "eligible_not_phone"));
+        let mut value = base;
+        value.classification = CandidateClassification::Unsupported;
+        cases.push((value, "facts_inconsistent"));
+        for (value, expected) in cases {
+            assert!(matches!(
+                classify_record(&value, TARGET, Some("US"), None),
+                RecordClass::Unknown
+            ));
+            assert_eq!(unknown_record_reason(&value, Some("US"), None), expected);
+        }
+    }
 
     fn participant(number: &str, self_: bool) -> ConversationCandidateParticipant {
         ConversationCandidateParticipant {
@@ -1014,9 +1457,131 @@ mod tests {
         }"#;
 
         assert!(matches!(
-            classify_rcs_target(&conn, conversation_id, TARGET, route, snapshot, 1_000),
+            classify_rcs_target(
+                &conn,
+                conversation_id,
+                TARGET,
+                route.clone(),
+                snapshot,
+                1_000
+            ),
             RcsTargetClassification::Found { .. }
         ));
+        let found = classify_rcs_target_verdict(
+            &conn,
+            conversation_id,
+            TARGET,
+            route.clone(),
+            snapshot,
+            1_000,
+        );
+        assert!(found.reasons.is_empty());
+        let mut value: serde_json::Value = serde_json::from_str(snapshot).unwrap();
+        value["conversations"][0]["classification"] = serde_json::json!("unsupported");
+        let unsupported = classify_rcs_target_verdict(
+            &conn,
+            conversation_id,
+            TARGET,
+            route.clone(),
+            &value.to_string(),
+            1_000,
+        );
+        assert_eq!(unsupported.reasons[1].kind, "target_record");
+        assert_eq!(unsupported.reasons[1].code, "facts_inconsistent");
+        value["conversations"][0]["classification"] = serde_json::json!("unknown");
+        let verdict = classify_rcs_target_verdict(
+            &conn,
+            conversation_id,
+            TARGET,
+            route.clone(),
+            &value.to_string(),
+            1_000,
+        );
+        assert_eq!(
+            verdict.reasons,
+            vec![
+                RcsTargetDiagnosticReason {
+                    kind: "target",
+                    code: "record_unknown"
+                },
+                RcsTargetDiagnosticReason {
+                    kind: "target_record",
+                    code: "go_unknown"
+                },
+            ]
+        );
+        let mut duplicate = value["conversations"][0].clone();
+        duplicate["google_conversation_id"] = serde_json::json!("other");
+        value["conversations"]
+            .as_array_mut()
+            .unwrap()
+            .push(duplicate);
+        let verdict = classify_rcs_target_verdict(
+            &conn,
+            conversation_id,
+            TARGET,
+            route.clone(),
+            &value.to_string(),
+            1_000,
+        );
+        assert_eq!(verdict.reasons.len(), 2);
+        let mut found_record = value["conversations"][0].clone();
+        found_record["google_conversation_id"] = serde_json::json!("found");
+        found_record["classification"] = serde_json::json!("eligible");
+        value["conversations"]
+            .as_array_mut()
+            .unwrap()
+            .push(found_record);
+        let verdict = classify_rcs_target_verdict(
+            &conn,
+            conversation_id,
+            TARGET,
+            route.clone(),
+            &value.to_string(),
+            1_000,
+        );
+        assert_eq!(verdict.reasons[0].code, "record_target_capable_unknown");
+        assert_eq!(verdict.reasons[1].code, "go_unknown");
+        let mut unrelated = value["conversations"][0].clone();
+        unrelated["google_conversation_id"] = serde_json::json!("unrelated");
+        unrelated["classification"] = serde_json::json!("eligible");
+        unrelated["conversation_type"] = serde_json::json!(99);
+        unrelated["participants"][0]["raw_number"] = serde_json::json!("+12025550124");
+        unrelated["participants"][0]["canonical_address"] = serde_json::json!("+12025550124");
+        value["conversations"]
+            .as_array_mut()
+            .unwrap()
+            .push(unrelated);
+        let verdict = classify_rcs_target_verdict(
+            &conn,
+            conversation_id,
+            TARGET,
+            route.clone(),
+            &value.to_string(),
+            1_000,
+        );
+        assert_eq!(
+            verdict
+                .reasons
+                .iter()
+                .map(|reason| reason.code)
+                .collect::<Vec<_>>(),
+            vec!["record_target_capable_unknown", "go_unknown"]
+        );
+        value["conversations"].as_array_mut().unwrap().clear();
+        let absent = classify_rcs_target_verdict(
+            &conn,
+            conversation_id,
+            TARGET,
+            route.clone(),
+            &value.to_string(),
+            1_000,
+        );
+        assert!(matches!(
+            absent.decision,
+            RcsTargetClassification::NotFoundComplete { .. }
+        ));
+        assert!(absent.reasons.is_empty());
         assert!(matches!(
             classify_rcs_target(
                 &conn,

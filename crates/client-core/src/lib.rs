@@ -237,7 +237,10 @@ pub use rcs_receive::{
     RcsRecoveryState, RcsResumeHint, RcsStatusApplication, RcsUnlinkCutoverGenerations,
 };
 pub use rcs_send::{CarrierOnlyProof, RcsPermit};
-pub use rcs_target::{RcsTargetClassification, RcsTargetDecision, ValidatedCarrierRouteContext};
+pub use rcs_target::{
+    RcsTargetClassification, RcsTargetDecision, RcsTargetDiagnosticReason, RcsTargetVerdict,
+    ValidatedCarrierRouteContext,
+};
 use rusqlite::{
     Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
 };
@@ -2435,16 +2438,38 @@ impl Client {
         snapshot_json: &str,
         now_ms: i64,
     ) -> Result<RcsTargetDecision, Error> {
+        self.classify_and_commit_rcs_target_verdict(
+            conversation_id,
+            recipient,
+            snapshot_json,
+            now_ms,
+        )
+        .map(|verdict| verdict.decision)
+    }
+
+    pub fn classify_and_commit_rcs_target_verdict(
+        &self,
+        conversation_id: ConversationId,
+        recipient: &str,
+        snapshot_json: &str,
+        now_ms: i64,
+    ) -> Result<RcsTargetVerdict, Error> {
         let mut store = self.lock()?;
         let transaction = store
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(route) = rcs_mapping::current_carrier_route_context(&transaction, now_ms)? else {
-            return Ok(RcsTargetClassification::Unknown {
-                snapshot_token: None,
+            return Ok(RcsTargetVerdict {
+                decision: RcsTargetClassification::Unknown {
+                    snapshot_token: None,
+                },
+                reasons: vec![RcsTargetDiagnosticReason {
+                    kind: "target",
+                    code: "route_unavailable",
+                }],
             });
         };
-        let decision = rcs_target::classify_rcs_target(
+        let verdict = rcs_target::classify_rcs_target_verdict(
             &transaction,
             conversation_id,
             recipient,
@@ -2452,11 +2477,12 @@ impl Client {
             snapshot_json,
             now_ms,
         );
-        if let RcsTargetClassification::NotFoundComplete { carrier_only_proof } = &decision {
+        if let RcsTargetClassification::NotFoundComplete { carrier_only_proof } = &verdict.decision
+        {
             rcs_target::commit_complete_absence(&transaction, carrier_only_proof, now_ms)?;
         }
         transaction.commit()?;
-        Ok(decision)
+        Ok(verdict)
     }
     /// Returns whether current, content-free RCS evidence permits a typing signal for a
     /// conversation. It is a gate only; it does not create durable state or grant send authority.

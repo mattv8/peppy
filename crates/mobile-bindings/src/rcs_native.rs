@@ -56,6 +56,18 @@ pub enum NativeRcsTargetDecision {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NativeRcsTargetReason {
+    pub kind: String,
+    pub code: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NativeRcsTargetVerdict {
+    pub decision: NativeRcsTargetDecision,
+    pub reasons: Vec<NativeRcsTargetReason>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct NativeRcsEligibilityPublication {
     pub conversation_id: String,
 }
@@ -893,6 +905,18 @@ pub fn gateway_classify_rcs_target(
     snapshot_json: String,
     now_ms: i64,
 ) -> Result<NativeRcsTargetDecision, MobileBindingsError> {
+    gateway_classify_rcs_target_verdict(client, conversation_id, recipient, snapshot_json, now_ms)
+        .map(|verdict| verdict.decision)
+}
+
+#[uniffi::export]
+pub fn gateway_classify_rcs_target_verdict(
+    client: Arc<NativeClient>,
+    conversation_id: String,
+    recipient: String,
+    snapshot_json: String,
+    now_ms: i64,
+) -> Result<NativeRcsTargetVerdict, MobileBindingsError> {
     with_client(&client.client, |core| {
         if snapshot_json.len() > RCS_NATIVE_SNAPSHOT_CAP {
             return Err(peppy_client_core::Error::InvalidRequest(
@@ -902,20 +926,35 @@ pub fn gateway_classify_rcs_target(
         let conversation_id = conversation_id
             .parse()
             .map_err(|_| peppy_client_core::Error::InvalidRequest("invalid conversation id"))?;
-        core.classify_and_commit_rcs_target(conversation_id, &recipient, &snapshot_json, now_ms)
+        core.classify_and_commit_rcs_target_verdict(
+            conversation_id,
+            &recipient,
+            &snapshot_json,
+            now_ms,
+        )
     })
-    .map(|decision| match decision {
-        RcsTargetDecision::Found {
-            google_conversation_id,
-            snapshot_token,
-        } => NativeRcsTargetDecision::Found {
-            google_conversation_id,
-            snapshot_token,
+    .map(|verdict| NativeRcsTargetVerdict {
+        decision: match verdict.decision {
+            RcsTargetDecision::Found {
+                google_conversation_id,
+                snapshot_token,
+            } => NativeRcsTargetDecision::Found {
+                google_conversation_id,
+                snapshot_token,
+            },
+            RcsTargetDecision::Ambiguous { .. } => NativeRcsTargetDecision::Ambiguous,
+            RcsTargetDecision::Unknown { .. } => NativeRcsTargetDecision::Unknown,
+            RcsTargetDecision::Unsupported { .. } => NativeRcsTargetDecision::Unsupported,
+            RcsTargetDecision::NotFoundComplete { .. } => NativeRcsTargetDecision::NotFoundComplete,
         },
-        RcsTargetDecision::Ambiguous { .. } => NativeRcsTargetDecision::Ambiguous,
-        RcsTargetDecision::Unknown { .. } => NativeRcsTargetDecision::Unknown,
-        RcsTargetDecision::Unsupported { .. } => NativeRcsTargetDecision::Unsupported,
-        RcsTargetDecision::NotFoundComplete { .. } => NativeRcsTargetDecision::NotFoundComplete,
+        reasons: verdict
+            .reasons
+            .into_iter()
+            .map(|reason| NativeRcsTargetReason {
+                kind: reason.kind.into(),
+                code: reason.code.into(),
+            })
+            .collect(),
     })
 }
 
