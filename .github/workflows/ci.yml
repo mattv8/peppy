@@ -158,6 +158,8 @@ jobs:
       - run: infra/release/test-elf-alignment.sh
       - run: infra/release/test-android-signing.sh
       - run: infra/release/test-android-distribution.sh
+      - run: infra/release/test-android-member-access.sh
+      - run: infra/release/test-android-smoke.sh
       - run: infra/release/linux-repository/test-linux-repository.sh
       - name: Install Linux package tooling
         timeout-minutes: 30

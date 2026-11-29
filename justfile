@@ -20,6 +20,8 @@ release-test:
     infra/release/test-elf-alignment.sh
     infra/release/test-android-signing.sh
     infra/release/test-android-distribution.sh
+    infra/release/test-android-member-access.sh
+    infra/release/test-android-smoke.sh
     infra/release/linux-repository/test-linux-repository.sh
     bash infra/release/test-testflight.sh
 
@@ -100,6 +102,9 @@ dev-demo:
 
 android-build *args:
     bash infra/dev/android.sh build "$@"
+
+android-release-smoke *apks:
+    bash infra/release/smoke-android-apk.sh "${PEPPY_ANDROID_SERIAL:?set PEPPY_ANDROID_SERIAL to an emulator serial}" "$@"
 
 android-test:
     bash infra/dev/android.sh test

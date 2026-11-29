@@ -75,6 +75,7 @@ android:
   - 'infra/compose/verify-android-native.sh'
   - 'infra/dev/android.sh'
   - 'infra/release/*android*'
+  - 'infra/release/android-link-sweep/**'
   - 'tests/dev/test_android.py'
 
 ios:
