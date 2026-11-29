@@ -391,6 +391,89 @@ fn blocked() -> PermitDecision {
 
 // Guards: 78824404 (finding 1). Unknown facts never become a nonmatch, so no absence is recorded.
 #[test]
+fn us_region_does_not_prove_six_digit_peer_is_non_phone() {
+    let lab = Lab::new("+376312345");
+    lab.book("home", "US");
+    lab.link();
+    let mut peer = participant("312345", false);
+    peer["identifier_type"] = json!(5);
+    peer["canonical_address"] = json!("");
+    peer["canonical_address_present"] = json!(false);
+    peer["formatted_number"] = json!("");
+    let verdict = lab
+        .gateway
+        .classify_and_commit_rcs_target_verdict(
+            lab.conversation,
+            "+376312345",
+            &snapshot(
+                vec![conversation("short", 2, 1, "unsupported", vec![peer])],
+                1,
+            ),
+            1_000,
+        )
+        .unwrap();
+    assert!(matches!(
+        verdict.decision,
+        RcsTargetDecision::Unknown { .. }
+    ));
+    assert!(!lab.proof_stored());
+}
+
+#[test]
+fn regionless_six_digit_international_peer_never_commits_absence() {
+    let lab = Lab::new("+376312345");
+    lab.link();
+    let mut peer = participant("312345", false);
+    peer["identifier_type"] = json!(5);
+    peer["canonical_address"] = json!("");
+    peer["canonical_address_present"] = json!(false);
+    peer["formatted_number"] = json!("");
+    let verdict = lab
+        .gateway
+        .classify_and_commit_rcs_target_verdict(
+            lab.conversation,
+            "+376312345",
+            &snapshot(
+                vec![conversation("short", 2, 1, "unsupported", vec![peer])],
+                1,
+            ),
+            1_000,
+        )
+        .unwrap();
+    assert!(matches!(
+        verdict.decision,
+        RcsTargetDecision::Unknown { .. }
+    ));
+    assert!(!lab.proof_stored());
+}
+
+#[test]
+fn formatted_phone_in_short_identifier_never_commits_absence() {
+    let lab = Lab::new(PEER);
+    lab.link();
+    let mut peer = participant("+12345", false);
+    peer["identifier_type"] = json!(6);
+    peer["formatted_number"] = json!(PEER);
+    let verdict = lab
+        .gateway
+        .classify_and_commit_rcs_target_verdict(
+            lab.conversation,
+            PEER,
+            &snapshot(
+                vec![conversation("short", 2, 1, "unsupported", vec![peer])],
+                1,
+            ),
+            1_000,
+        )
+        .unwrap();
+    assert!(matches!(
+        verdict.decision,
+        RcsTargetDecision::Unknown { .. }
+    ));
+    assert!(!lab.proof_stored());
+}
+
+#[test]
 fn unknown_or_unverifiable_facts_block_absence_without_a_proof() {
     let lab = Lab::new(PEER);
     lab.link();

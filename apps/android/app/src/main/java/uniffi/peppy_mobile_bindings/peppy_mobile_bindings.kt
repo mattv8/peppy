@@ -763,6 +763,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_classify_rcs_target(
     ): Int
+    external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_classify_rcs_target_verdict(
+    ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_commit_rcs_group_create(
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_group_create_state(
@@ -2201,6 +2203,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_func_gateway_classify_rcs_target(`client`: Long,`conversationId`: RustBuffer.ByValue,`recipient`: RustBuffer.ByValue,`snapshotJson`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_classify_rcs_target_verdict(`client`: Long,`conversationId`: RustBuffer.ByValue,`recipient`: RustBuffer.ByValue,`snapshotJson`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_func_gateway_commit_rcs_group_create(`client`: Long,`commandId`: RustBuffer.ByValue,`resultJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_func_gateway_group_create_state(`client`: Long,`conversationId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -2512,6 +2516,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_classify_rcs_target() and 0xFFFF) != 39946) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_classify_rcs_target_verdict() and 0xFFFF) != 63312) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_commit_rcs_group_create() and 0xFFFF) != 37187) {
@@ -16606,6 +16613,82 @@ public object FfiConverterTypeNativeRcsResumeHint: FfiConverterRustBuffer<Native
 
 
 
+data class NativeRcsTargetReason (
+    var `kind`: kotlin.String
+    , 
+    var `code`: kotlin.String
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativeRcsTargetReason: FfiConverterRustBuffer<NativeRcsTargetReason> {
+    override fun read(buf: ByteBuffer): NativeRcsTargetReason {
+        return NativeRcsTargetReason(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: NativeRcsTargetReason) = (
+            FfiConverterString.allocationSize(value.`kind`) +
+            FfiConverterString.allocationSize(value.`code`)
+    )
+
+    override fun write(value: NativeRcsTargetReason, buf: ByteBuffer) {
+            FfiConverterString.write(value.`kind`, buf)
+            FfiConverterString.write(value.`code`, buf)
+    }
+}
+
+
+
+data class NativeRcsTargetVerdict (
+    var `decision`: NativeRcsTargetDecision
+    , 
+    var `reasons`: List<NativeRcsTargetReason>
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativeRcsTargetVerdict: FfiConverterRustBuffer<NativeRcsTargetVerdict> {
+    override fun read(buf: ByteBuffer): NativeRcsTargetVerdict {
+        return NativeRcsTargetVerdict(
+            FfiConverterTypeNativeRcsTargetDecision.read(buf),
+            FfiConverterSequenceTypeNativeRcsTargetReason.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: NativeRcsTargetVerdict) = (
+            FfiConverterTypeNativeRcsTargetDecision.allocationSize(value.`decision`) +
+            FfiConverterSequenceTypeNativeRcsTargetReason.allocationSize(value.`reasons`)
+    )
+
+    override fun write(value: NativeRcsTargetVerdict, buf: ByteBuffer) {
+            FfiConverterTypeNativeRcsTargetDecision.write(value.`decision`, buf)
+            FfiConverterSequenceTypeNativeRcsTargetReason.write(value.`reasons`, buf)
+    }
+}
+
+
+
 data class NativeRcsUnlinkCutoverGenerations (
     var `ownershipGeneration`: kotlin.ULong
     , 
@@ -23098,6 +23181,34 @@ public object FfiConverterSequenceTypeNativeRcsReceiveContext: FfiConverterRustB
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypeNativeRcsTargetReason: FfiConverterRustBuffer<List<NativeRcsTargetReason>> {
+    override fun read(buf: ByteBuffer): List<NativeRcsTargetReason> {
+        val len = buf.getInt()
+        return List<NativeRcsTargetReason>(len) {
+            FfiConverterTypeNativeRcsTargetReason.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<NativeRcsTargetReason>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeNativeRcsTargetReason.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<NativeRcsTargetReason>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeNativeRcsTargetReason.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceTypeNativeReactionJob: FfiConverterRustBuffer<List<NativeReactionJob>> {
     override fun read(buf: ByteBuffer): List<NativeReactionJob> {
         val len = buf.getInt()
@@ -23811,6 +23922,22 @@ public object FfiConverterSequenceTypeNativeRcsBootstrapResolution: FfiConverter
             return FfiConverterTypeNativeRcsTargetDecision.lift(
     uniffiRustCallWithError(MobileBindingsException) { _status ->
     UniffiLib.uniffi_peppy_mobile_bindings_fn_func_gateway_classify_rcs_target(
+    
+        
+        FfiConverterTypeNativeClient.lower(`client`),
+        FfiConverterString.lower(`conversationId`),
+        FfiConverterString.lower(`recipient`),
+        FfiConverterString.lower(`snapshotJson`),
+        FfiConverterLong.lower(`nowMs`),_status)
+}
+    )
+    }
+    
+
+    @Throws(MobileBindingsException::class) fun `gatewayClassifyRcsTargetVerdict`(`client`: NativeClient, `conversationId`: kotlin.String, `recipient`: kotlin.String, `snapshotJson`: kotlin.String, `nowMs`: kotlin.Long): NativeRcsTargetVerdict {
+            return FfiConverterTypeNativeRcsTargetVerdict.lift(
+    uniffiRustCallWithError(MobileBindingsException) { _status ->
+    UniffiLib.uniffi_peppy_mobile_bindings_fn_func_gateway_classify_rcs_target_verdict(
     
         
         FfiConverterTypeNativeClient.lower(`client`),
