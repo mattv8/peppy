@@ -854,7 +854,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         )
         installEngine(OverflowHandle())
 
-        SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, events::add) {
+        SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, events::add, recordingThread = null) {
             val controller = startService()
             awaitWorkerExit(controller.get())
             assertTrue(events.contains("event=27 session=1 timestamp_ms=10 trace=0 29=18"))

@@ -29,24 +29,53 @@ import org.robolectric.annotation.Config
 class SyncDiagnosticsTest : GatewayTestBase() {
     @Test fun scopedSinkRecordsOnlyTheInstallingThread() {
         val events = CopyOnWriteArrayList<String>()
-        SyncDiagnostics.withTestConfiguration(true, { 1L }, { 1L }, events::add, recordingThread = Thread.currentThread()) {
+        SyncDiagnostics.withTestConfiguration(true, { 1L }, { 1L }, events::add) {
             Thread { SyncDiagnostics.record(SyncTraceEvent.GATEWAY_START, SyncTraceField.COUNT to 2L) }.apply { start(); join() }
             SyncDiagnostics.record(SyncTraceEvent.GATEWAY_START, SyncTraceField.COUNT to 1L)
         }
         assertEquals(1L, traceFields(events.single()).getValue(SyncTraceField.COUNT.code.toString()))
     }
 
+    @Test fun defaultScopedSinkSkipsBackgroundMeasurementsAndTimingSuppliers() {
+        val events = CopyOnWriteArrayList<String>()
+        var workerFailed: Throwable? = null
+        SyncDiagnostics.withTestConfiguration(
+            enabled = true,
+            clock = { error("clock should not be read off-thread") },
+            cpuMs = { error("cpu should not be read off-thread") },
+            sink = events::add,
+        ) {
+            Thread {
+                try {
+                    assertFalse(SyncDiagnostics.enabled)
+                    assertEquals(0L, SyncDiagnostics.nowMs())
+                    assertEquals("native", SyncDiagnostics.measureNativeOpen(cold = true) { "native" })
+                    assertEquals("measured", SyncDiagnostics.measure(SyncTraceEvent.HTTP_REQUEST) { "measured" })
+                    assertEquals("phase", SyncDiagnostics.measurePhase(1L) { "phase" })
+                    assertEquals("stage", SyncDiagnostics.measureStage(SyncTraceEvent.CAPTURE_PROGRESS, SyncDiagnosticStage.SMS_LIVE) { "stage" })
+                    assertEquals("fields", SyncDiagnostics.measureWithFields(SyncTraceEvent.MMS_CAPTURE_PASS, { error("fields should not be read off-thread") }) { "fields" })
+                    assertEquals("provider", SyncDiagnostics.measureProvider({ _, _ -> error("callback should not run off-thread") }) { "provider" })
+                } catch (error: Throwable) {
+                    workerFailed = error
+                }
+            }.apply { start(); join() }
+        }
+        assertNull(workerFailed)
+        assertTrue(events.isEmpty())
+    }
+
     @Test fun unscopedSinkRecordsBackgroundThread() {
         val events = CopyOnWriteArrayList<String>()
-        SyncDiagnostics.withTestConfiguration(true, { 1L }, { 1L }, events::add) {
+        SyncDiagnostics.withTestConfiguration(true, { 1L }, { 1L }, events::add, recordingThread = null) {
             Thread { SyncDiagnostics.record(SyncTraceEvent.GATEWAY_START) }.apply { start(); join() }
         }
-        assertEquals(SyncTraceEvent.GATEWAY_START.code, traceFields(events.single()).getValue("event"))
+        val event = events.map(::traceFields).single { it["event"] == SyncTraceEvent.GATEWAY_START.code }
+        assertEquals(SyncTraceEvent.GATEWAY_START.code, event.getValue("event"))
     }
 
     @Test fun nestedScopedConfigurationRestoresOuterSinkAfterFailure() {
         val events = CopyOnWriteArrayList<String>()
-        SyncDiagnostics.withTestConfiguration(true, { 1L }, { 1L }, events::add) {
+        SyncDiagnostics.withTestConfiguration(true, { 1L }, { 1L }, events::add, recordingThread = null) {
             try {
                 SyncDiagnostics.withTestConfiguration(true, { 1L }, { 1L }, { error("inner sink") }, recordingThread = Thread.currentThread()) {
                     throw IllegalStateException("expected")
@@ -55,7 +84,8 @@ class SyncDiagnosticsTest : GatewayTestBase() {
             }
             Thread { SyncDiagnostics.record(SyncTraceEvent.GATEWAY_START) }.apply { start(); join() }
         }
-        assertEquals(SyncTraceEvent.GATEWAY_START.code, traceFields(events.single()).getValue("event"))
+        val event = events.map(::traceFields).single { it["event"] == SyncTraceEvent.GATEWAY_START.code }
+        assertEquals(SyncTraceEvent.GATEWAY_START.code, event.getValue("event"))
     }
 
     @Test fun disabledDiagnosticsDoNotInvokeTheSinkOrSetATrace() {
@@ -276,7 +306,7 @@ class SyncDiagnosticsTest : GatewayTestBase() {
         }
         val events = CopyOnWriteArrayList<String>()
 
-        SyncDiagnostics.withTestConfiguration(true, { 100L }, { 1L }, events::add, sessionToken = 1L) {
+        SyncDiagnostics.withTestConfiguration(true, { 100L }, { 1L }, events::add, sessionToken = 1L, recordingThread = null) {
             assertEquals(androidx.work.ListenableWorker.Result.success(), gatewayWorker(input).startWork().get())
         }
 
@@ -302,7 +332,7 @@ class SyncDiagnosticsTest : GatewayTestBase() {
             ).workSpec.input
         }
         val events = CopyOnWriteArrayList<String>()
-        SyncDiagnostics.withTestConfiguration(true, { 100L }, { 1L }, events::add, sessionToken = 2L) {
+        SyncDiagnostics.withTestConfiguration(true, { 100L }, { 1L }, events::add, sessionToken = 2L, recordingThread = null) {
             assertEquals(androidx.work.ListenableWorker.Result.success(), gatewayWorker(mismatched).startWork().get())
             assertEquals(androidx.work.ListenableWorker.Result.success(), gatewayWorker(Data.EMPTY).startWork().get())
         }

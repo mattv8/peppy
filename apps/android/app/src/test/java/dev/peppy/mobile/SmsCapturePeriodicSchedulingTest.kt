@@ -15,7 +15,7 @@ import com.google.common.util.concurrent.SettableFuture
 import dev.peppy.mobile.diagnostics.SyncDiagnostics
 import dev.peppy.mobile.diagnostics.SyncTraceEvent
 import dev.peppy.mobile.diagnostics.SyncTraceField
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -180,8 +180,8 @@ class SmsCapturePeriodicSchedulingTest {
     }
 
     @Test fun periodicPassEnsuresAOneTimePassWhenTheHintHadNoRequest() {
-        val events = Collections.synchronizedList(mutableListOf<String>())
-        SyncDiagnostics.withTestConfiguration(true, { 100L }, { 1L }, events::add) {
+        val events = CopyOnWriteArrayList<String>()
+        SyncDiagnostics.withTestConfiguration(true, { 100L }, { 1L }, events::add, recordingThread = null) {
             SmsCaptureWork.ensurePeriodic(context)
             assertTrue(entered.await(60, TimeUnit.SECONDS))
             SmsCaptureWork.enqueue(context)

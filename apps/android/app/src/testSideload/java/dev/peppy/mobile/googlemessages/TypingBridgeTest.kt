@@ -484,7 +484,7 @@ class TypingBridgeTest {
             transport.enable(listOf("gateway"), "gateway")
             executor.submit {}.get(5, TimeUnit.SECONDS)
             val records = CopyOnWriteArrayList<String>()
-            SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, records::add) {
+            SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, records::add, recordingThread = null) {
                 bridge.receive("""{"google_conversation_id":"id","state":"started"}""")
                 assertTrue(entered.await(5, TimeUnit.SECONDS))
                 bridge.stop()
