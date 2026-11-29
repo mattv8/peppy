@@ -32,10 +32,6 @@ ignore = [
   # so a crafted -wal without the key fails the open instead of leaking memory.
   # Upgrade rusqlite as soon as a SQLCipher bundle with SQLite 3.54+ is released.
   { id = "RUSTSEC-2026-0459", reason = "Bundled SQLCipher 4.5.7 (SQLite 3.45.3) via rusqlite 0.32; no patched SQLCipher bundle and SQLx 0.8 pins libsqlite3-sys 0.30. Only app-managed databases are opened; browser checkpoints exclude -wal; compatibility-4 page HMAC rejects an unkeyed crafted -wal before decryption. Upgrade when a SQLCipher bundle with SQLite 3.54+ ships. [expires: 2027-01-09]" },
-  # Affects curve25519-dalek 4.0.0-4.1.3 only when compiled with nightly on
-  # AVX-512 CPUs; the documented workaround is building on stable. Peppy pins
-  # stable Rust 1.98.1, and ed25519-dalek 2.2.0 does not support 5.1.0 yet.
-  { id = "RUSTSEC-2026-0620", reason = "Transitive curve25519-dalek 4.1.3 via ed25519-dalek 2.2.0; patched release is >=5.1.0. For 4.0.0-4.1.3 the AVX-512 bug requires nightly compilation and compiling on stable is the documented workaround; Peppy pins stable Rust 1.98.1. Remove once ed25519-dalek supports curve25519-dalek >=5.1.0. [expires: 2027-02-01]" },
 ]
 
 [bans]
