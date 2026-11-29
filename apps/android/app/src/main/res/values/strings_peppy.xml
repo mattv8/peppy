@@ -446,6 +446,14 @@
     <string name="peppy_google_messages_link_signin_loading">Loading Google sign-in…</string>
     <string name="peppy_google_messages_link_signin_finishing">Signed in. Starting the link…</string>
     <string name="peppy_google_messages_link_signin_load_error">Could not load Google\'s sign-in page. Check your connection and try again.</string>
+    <string name="peppy_google_messages_link_signin_error_title">Sign-in stopped</string>
+    <string name="peppy_google_messages_link_signin_server_error">Google\'s sign-in page did not finish loading. Wait a moment, then try again.</string>
+    <string name="peppy_google_messages_link_signin_page_closed">Android closed the sign-in page to free up memory. Try again to start sign-in over.</string>
+    <string name="peppy_google_messages_link_signin_blocked_notice">Google tried to open a page that Peppy can\'t show here, so sign-in may be stuck. Start over to begin again.</string>
+    <string name="peppy_google_messages_link_signin_reload">Reload page</string>
+    <string name="peppy_google_messages_link_signin_start_over">Start over</string>
+    <string name="peppy_google_messages_link_signin_dismiss">Dismiss</string>
+    <string name="peppy_google_messages_link_signin_host_description">Page address: %1$s</string>
     <string name="peppy_google_messages_link_title">Google Messages link</string>
     <string name="peppy_google_messages_link_card_title">Google Messages (RCS)</string>
     <string name="peppy_google_messages_link_card_not_linked_body">Link Google Messages so Peppy can send and receive one-to-one RCS text chats that already have a thread in Google Messages on this phone.</string>
