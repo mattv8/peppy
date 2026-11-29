@@ -92,7 +92,7 @@ peppy-client-core = { path = "../../../crates/client-core", version = "0.1.0", f
 peppy-server = { path = "../../../services/server", version = "0.1.0" }
 sqlx = { version = "=0.8.6", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-native-roots", "migrate", "macros"] }
 axum = "=0.8.6"
-ed25519-dalek = "=2.2.0"
+ed25519-dalek = "=3.0.0"
 tokio = { version = "1", features = ["rt-multi-thread", "net"] }
 tokio-rustls = "0.26"
 
