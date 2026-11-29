@@ -75,12 +75,13 @@ type Link struct {
 	setTyping           func(context.Context, string, *gmproto.SIMPayload) error
 	typingNow           func() time.Time
 
-	outputMu     sync.Mutex
-	outputCond   *sync.Cond
-	outputQueue  []hostOutput
-	outputClosed bool
-	outputActive int
-	closeReady   bool
+	outputMu      sync.Mutex
+	absenceEmitMu sync.Mutex
+	outputCond    *sync.Cond
+	outputQueue   []hostOutput
+	outputClosed  bool
+	outputActive  int
+	closeReady    bool
 
 	changes                      chan any
 	conversationEvents           []conversationEvent
@@ -89,12 +90,16 @@ type Link struct {
 	conversationRecords          map[string]*gmproto.Conversation
 	indexRevision                uint64
 	conversationIndexComplete    bool
+	absenceBlockedKnown          bool
+	absenceBlocked               bool
+	pendingAbsenceEvents         []absenceEvent
 	conversationIndexScannedAt   time.Time
 	conversationFullScanAt       time.Time
 	conversationProbeBasis       *conversationProbeBasis
 	conversationIndexGeneration  uint64
 	conversationIndexStreamEpoch uint64
 	pendingConversationEvents    uint64
+	pendingRoutingUpdate         bool
 	settings                     *gmproto.Settings
 	settingsAt                   time.Time
 	settingsStreamEpoch          uint64
@@ -871,21 +876,26 @@ func (link *Link) GetConversation(googleConversationID string) string {
 		return conversationJSON("m2_verification_required")
 	}
 	link.rpcMu.Lock()
-	defer link.rpcMu.Unlock()
 	client, runCtx, generation, streamEpoch, ok := link.activeRuntime()
 	if !ok {
+		link.rpcMu.Unlock()
 		return conversationJSON("link_unavailable")
 	}
 	if !link.hasM2Verification() {
+		link.rpcMu.Unlock()
 		return conversationJSON("m2_verification_required")
 	}
 	conversation, code := link.getConversation(runCtx, client, googleConversationID)
 	if code != "" {
+		link.rpcMu.Unlock()
 		return conversationJSON(code)
 	}
-	if !link.indexConversationsFor(generation, streamEpoch, []*gmproto.Conversation{conversation}) {
+	indexed := link.indexConversationsForWithoutDrain(generation, streamEpoch, []*gmproto.Conversation{conversation})
+	link.rpcMu.Unlock()
+	if !indexed {
 		return conversationJSON("link_unavailable")
 	}
+	link.drainAbsenceEvents()
 	return conversationJSON("conversation_found")
 }
 
@@ -1886,6 +1896,21 @@ func (link *Link) enqueueOutput(output hostOutput) {
 	if wait {
 		<-output.done
 	}
+}
+
+// enqueueOutputNoWait admits an output without invoking the host or waiting.
+func (link *Link) enqueueOutputNoWait(output hostOutput) bool {
+	link.outputMu.Lock()
+	defer link.outputMu.Unlock()
+	if link.outputCond == nil {
+		return true
+	}
+	if link.outputClosed {
+		return false
+	}
+	link.outputQueue = append(link.outputQueue, output)
+	link.outputCond.Signal()
+	return false
 }
 
 func (link *Link) consumeOutputs() {

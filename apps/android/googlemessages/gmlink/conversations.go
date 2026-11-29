@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"sort"
+	"strings"
 	"time"
 
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
@@ -421,12 +422,22 @@ func (link *Link) beginConversationIndexRefreshLocked(generation, streamEpoch ui
 }
 
 func (link *Link) indexConversationsFor(generation, streamEpoch uint64, conversations []*gmproto.Conversation) bool {
+	ok := link.indexConversationsForWithoutDrain(generation, streamEpoch, conversations)
+	if ok {
+		link.drainAbsenceEvents()
+	}
+	return ok
+}
+
+func (link *Link) indexConversationsForWithoutDrain(generation, streamEpoch uint64, conversations []*gmproto.Conversation) bool {
 	link.mu.Lock()
-	defer link.mu.Unlock()
 	if link.closed || generation != link.generation || link.runGeneration != generation || streamEpoch != link.streamEpoch {
+		link.mu.Unlock()
 		return false
 	}
 	link.applyConversationsLocked(conversations)
+	link.transitionAbsenceBlockedLocked()
+	link.mu.Unlock()
 	return true
 }
 
@@ -498,12 +509,14 @@ func (link *Link) replaceConversationIndexFor(generation, streamEpoch, revision 
 // The scan's bookkeeping shares that critical section: fullScanAt advances and any prior basis is dropped.
 func (link *Link) replaceConversationIndexForContext(ctx context.Context, generation, streamEpoch, revision uint64, conversations []*gmproto.Conversation) bool {
 	link.mu.Lock()
-	defer link.mu.Unlock()
 	if !link.publishConversationIndexLocked(ctx, generation, streamEpoch, revision, conversations) {
+		link.mu.Unlock()
 		return false
 	}
 	link.conversationFullScanAt = link.nowForTicketLocked()
 	link.clearConversationProbeBasisLocked()
+	link.mu.Unlock()
+	link.drainAbsenceEvents()
 	return true
 }
 
@@ -522,18 +535,22 @@ const (
 // fullScanAt. A successful adoption consumes the basis.
 func (link *Link) replaceProbedConversationIndexForContext(ctx context.Context, generation, streamEpoch, revision uint64, basis *conversationProbeBasis, conversations []*gmproto.Conversation) probeOutcome {
 	link.mu.Lock()
-	defer link.mu.Unlock()
 	if link.conversationProbeBasis != basis {
+		link.mu.Unlock()
 		return probeSuperseded
 	}
 	if !fullScanWithinCeiling(basis.fullScanAt, link.nowForTicketLocked()) {
 		link.clearConversationProbeBasisLocked()
+		link.mu.Unlock()
 		return probeExpired
 	}
 	if !link.publishConversationIndexLocked(ctx, generation, streamEpoch, revision, conversations) {
+		link.mu.Unlock()
 		return probeSuperseded
 	}
 	link.clearConversationProbeBasisLocked()
+	link.mu.Unlock()
+	link.drainAbsenceEvents()
 	return probeAdopted
 }
 
@@ -559,6 +576,8 @@ func (link *Link) publishConversationIndexLocked(ctx context.Context, generation
 	link.conversationIndexGeneration = generation
 	link.conversationIndexStreamEpoch = streamEpoch
 	link.conversationEvents = nil
+	link.pendingRoutingUpdate = false
+	link.transitionAbsenceBlockedLocked()
 	return true
 }
 
@@ -648,6 +667,66 @@ func conversationBlocksCompleteAbsence(conversation *gmproto.Conversation) bool 
 	return false
 }
 
+func (link *Link) indexBlocksCompleteAbsenceLocked() bool {
+	for _, conversation := range link.conversationRecords {
+		if conversationBlocksCompleteAbsence(conversation) {
+			return true
+		}
+	}
+	return false
+}
+
+type absenceEvent struct {
+	generation uint64
+	code       string
+}
+
+func (link *Link) transitionAbsenceBlockedLocked() {
+	if !link.conversationIndexCurrentLocked() {
+		return
+	}
+	blocked := link.indexBlocksCompleteAbsenceLocked()
+	code := ""
+	if !link.absenceBlockedKnown {
+		link.absenceBlockedKnown, link.absenceBlocked = true, blocked
+		if blocked {
+			code = "absence_blocked"
+		}
+	} else if link.absenceBlocked != blocked {
+		link.absenceBlocked = blocked
+		if blocked {
+			code = "absence_blocked"
+		} else {
+			code = "absence_clear"
+		}
+	}
+	if code != "" {
+		link.pendingAbsenceEvents = append(link.pendingAbsenceEvents, absenceEvent{generation: link.generation, code: code})
+	}
+}
+
+func (link *Link) drainAbsenceEvents() {
+	link.absenceEmitMu.Lock()
+	link.mu.Lock()
+	events, revision := link.pendingAbsenceEvents, link.stateRevision
+	link.pendingAbsenceEvents = nil
+	link.mu.Unlock()
+	var unmanaged []hostOutput
+	for _, event := range events {
+		if !isEventCode("index", event.code) {
+			continue
+		}
+		output := hostOutput{kind: "index", code: event.code, generation: event.generation, revision: revision, requireGeneration: true, done: make(chan struct{})}
+		if link.enqueueOutputNoWait(output) {
+			unmanaged = append(unmanaged, output)
+		}
+	}
+	link.absenceEmitMu.Unlock()
+	for _, output := range unmanaged {
+		link.deliverUnmanagedOutput(output)
+	}
+}
+
 func (link *Link) currentSupportedRcsConversationLocked(id string, generation, streamEpoch uint64) *gmproto.Conversation {
 	if id == "" || !link.conversationIndexComplete || link.conversationIndexGeneration != generation || link.conversationIndexStreamEpoch != streamEpoch || link.pendingConversationEvents != 0 {
 		return nil
@@ -689,6 +768,32 @@ func (link *Link) eligibleIndexedGoogleConversationCountLocked(id string, genera
 	return 0
 }
 
+func isNonPhoneIdentifierType(t gmproto.IdentifierType) bool {
+	switch t {
+	case gmproto.IdentifierType_EMAIL, gmproto.IdentifierType_BOT,
+		gmproto.IdentifierType_PHONE_SHORT_NO_COUNTRY, gmproto.IdentifierType_PHONE_SHORT_WITH_COUNTRY,
+		gmproto.IdentifierType_PHONE_EMERGENCY, gmproto.IdentifierType_SATELLITE_ESP,
+		gmproto.IdentifierType_PENPAL_BOT, gmproto.IdentifierType_ALPHA_SHORT_NO_COUNTRY,
+		gmproto.IdentifierType_ALPHA_SHORT_WITH_COUNTRY:
+		return true
+	}
+	return false
+}
+
+func isPhoneShaped(value string) bool {
+	digits := 0
+	for _, c := range strings.TrimSpace(value) {
+		switch {
+		case c >= '0' && c <= '9':
+			digits++
+		case c == '+' || c == '-' || c == '(' || c == ')' || c == '.' || c == ' ':
+		default:
+			return false
+		}
+	}
+	return digits > 0
+}
+
 func classifyConversation(conversation *gmproto.Conversation) string {
 	visibleOthers := visibleOtherParticipants(conversation)
 	for _, participant := range visibleOthers {
@@ -710,7 +815,22 @@ func classifyConversation(conversation *gmproto.Conversation) string {
 	if conversation.GetType() != gmproto.ConversationType_RCS || conversation.GetStatus() != gmproto.ConversationStatus_ACTIVE {
 		return conversationClassificationUnsupported
 	}
+	peer := visibleOthers[0]
+	if isNonPhoneIdentifierType(peer.GetID().GetType()) &&
+		!isPhoneShaped(peer.GetID().GetNumber()) && !isPhoneShaped(peer.GetFormattedNumber()) {
+		return conversationClassificationUnsupported
+	}
 	return conversationClassificationEligible
+}
+
+func conversationRoutingChanged(id string, previous, next *gmproto.Conversation) bool {
+	if previous == nil {
+		return true
+	}
+	prevRec := conversationCandidateRecordFor(id, previous)
+	nextRec := conversationCandidateRecordFor(id, next)
+	prevRec.LastMessageMS, nextRec.LastMessageMS = 0, 0
+	return !reflect.DeepEqual(prevRec, nextRec)
 }
 
 // recordConversationEventLocked reports true when the correlation list overflowed and the index
@@ -753,12 +873,28 @@ func (link *Link) recordQueuedConversationEventFor(generation uint64, source lib
 	if pending && link.pendingConversationEvents > 0 {
 		link.pendingConversationEvents--
 	}
+	id := conversation.GetConversationID()
+	routingChanged := conversationRoutingChanged(id, link.conversationRecords[id], conversation)
+	if routingChanged {
+		link.pendingRoutingUpdate = true
+	}
 	link.applyConversationsLocked([]*gmproto.Conversation{conversation})
-	resyncRequired := link.hasIndexVerificationLocked() && link.recordConversationEventLocked(conversation.GetConversationID())
+	resyncRequired := link.hasIndexVerificationLocked() && link.recordConversationEventLocked(id)
+	notifyUpdate := false
+	if resyncRequired {
+		link.pendingRoutingUpdate = false
+	} else if link.conversationIndexCurrentLocked() && link.pendingRoutingUpdate {
+		link.pendingRoutingUpdate = false
+		notifyUpdate = true
+	}
+	link.transitionAbsenceBlockedLocked()
 	link.mu.Unlock()
 	if resyncRequired {
 		link.emitFor(generation, "index", "stale", 0)
+	} else if notifyUpdate {
+		link.emitFor(generation, "conversation", "updated", 0)
 	}
+	link.drainAbsenceEvents()
 }
 
 func (link *Link) invalidateConversationCompletenessLocked() {
@@ -770,6 +906,9 @@ func (link *Link) invalidateConversationCompletenessLocked() {
 
 func (link *Link) invalidateConversationIndexLocked() {
 	link.invalidateConversationCompletenessLocked()
+	link.absenceBlockedKnown, link.absenceBlocked = false, false
+	link.pendingAbsenceEvents = nil
+	link.pendingRoutingUpdate = false
 	link.conversationCandidates = make(map[string][]conversationSummary)
 	link.conversationTargets = make(map[string][]string)
 	link.conversationRecords = make(map[string]*gmproto.Conversation)
@@ -780,6 +919,9 @@ func (link *Link) invalidateConversationIndexLocked() {
 
 func (link *Link) clearConversationIndexLocked() {
 	link.invalidateConversationCompletenessLocked()
+	link.absenceBlockedKnown, link.absenceBlocked = false, false
+	link.pendingAbsenceEvents = nil
+	link.pendingRoutingUpdate = false
 	link.conversationCandidates = make(map[string][]conversationSummary)
 	link.conversationTargets = make(map[string][]string)
 	link.conversationRecords = make(map[string]*gmproto.Conversation)

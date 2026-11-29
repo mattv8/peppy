@@ -33,6 +33,9 @@ func stage2Code(t *testing.T, result string) string {
 func stage2SeedCompleteIndex(t *testing.T, link *Link, conversations ...*gmproto.Conversation) (uint64, uint64) {
 	t.Helper()
 	link.mu.Lock()
+	if link.host == nil {
+		link.host = &testHost{}
+	}
 	link.generation, link.runGeneration, link.streamEpoch = 7, 7, 3
 	link.ownerVerification = &ownerVerification{generation: 7, Capabilities: []string{
 		verificationCapabilityReceive,
