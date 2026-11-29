@@ -1,7 +1,7 @@
 package dev.peppy.mobile.googlemessages
 
 import java.io.File
-import java.net.URI
+import java.util.Locale
 import org.json.JSONObject
 
 class RunBackoff {
@@ -54,40 +54,88 @@ object CookieFilter {
 object NavigationAllowlist {
     private const val MESSAGES_HOST = "messages.google.com"
     private const val CONFIG_PATH = "/web/config"
-    private val messagesPaths = setOf(CONFIG_PATH, "/accounts/SetOSID")
-    private val safeHost = Regex("^[a-z0-9.-]+$")
-    private val safePath = Regex("^/[A-Za-z0-9/._-]{0,80}$")
+    private val GOOGLE_DOMAINS = setOf(
+        "google.com", "google.nl", "google.de", "google.fr", "google.es", "google.it", "google.be",
+        "google.at", "google.ch", "google.se", "google.no", "google.dk", "google.fi", "google.pl",
+        "google.pt", "google.ie", "google.cz", "google.ro", "google.hu", "google.gr", "google.sk",
+        "google.bg", "google.hr", "google.si", "google.lt", "google.lv", "google.ee", "google.lu",
+        "google.ca", "google.co.uk", "google.com.au", "google.co.nz", "google.co.jp", "google.co.kr",
+        "google.co.in", "google.com.br", "google.com.mx", "google.com.ar", "google.cl", "google.com.co",
+        "google.com.pe", "google.co.za", "google.com.sg", "google.com.hk", "google.com.tw", "google.com.tr",
+        "google.com.ua", "google.com.eg", "google.com.sa", "google.ae", "google.co.il", "google.com.ph",
+        "google.co.id", "google.com.my", "google.co.th", "google.com.vn", "google.co.ke", "google.com.ng",
+        "google.com.pk", "google.com.bd",
+    )
+    private val hostPattern = Regex("^[a-z0-9.-]+$")
+    private val accountConfigPath = Regex("^/web/u/[0-9]+/config$")
+    private val encodedPathCharacter = Regex("%(?:2f|5c|2e)", RegexOption.IGNORE_CASE)
 
-    fun permits(url: String): Boolean = runCatching {
-        val uri = URI(url)
-        val host = uri.host ?: return false
-        uri.scheme == "https" && (host == "accounts.google.com" ||
-            host == "accounts.youtube.com" ||
-            host == "www.google.com" && uri.path.startsWith("/accounts/") ||
-            host == MESSAGES_HOST && uri.path in messagesPaths)
-    }.getOrDefault(false)
+    private data class ParsedUrl(val scheme: String, val host: String, val path: String)
+
+    private fun parse(url: String): ParsedUrl? {
+        val prefix = url.substringBefore('#').substringBefore('?')
+        if (prefix.isEmpty() || prefix.any { it <= '\u001f' || it == '\u007f' || it.isWhitespace() || it == '\\' }) return null
+        val separator = prefix.indexOf("://")
+        if (separator <= 0) return null
+        val scheme = prefix.substring(0, separator).lowercase(Locale.ROOT)
+        val remainder = prefix.substring(separator + 3)
+        val authority = remainder.substringBefore('/')
+        val path = if ('/' in remainder) "/" + remainder.substringAfter('/') else "/"
+        if (authority.isEmpty() || authority.any { it == '@' || it == '[' || it == ']' }) return null
+        val colon = authority.indexOf(':')
+        if (colon >= 0 && (authority.indexOf(':', colon + 1) >= 0 ||
+                scheme == "https" && authority.substring(colon + 1) != "443")) return null
+        val host = (if (colon >= 0) authority.substring(0, colon) else authority).lowercase(Locale.ROOT)
+        if (!hostPattern.matches(host) || host.startsWith('.') || ".." in host || host.trimEnd('.').isEmpty()) return null
+        if ("/./" in path || "/../" in path || path.endsWith("/.") || path.endsWith("/..") ||
+            encodedPathCharacter.containsMatchIn(path)) return null
+        return ParsedUrl(scheme, host, path)
+    }
+
+    private fun isGoogleSubdomain(host: String, prefix: String): Boolean =
+        host.startsWith("$prefix.") && host.removePrefix("$prefix.") in GOOGLE_DOMAINS
+
+    private fun isConfigPath(path: String): Boolean = path == CONFIG_PATH || accountConfigPath.matches(path)
+
+    fun permits(url: String): Boolean = parse(url)?.let(::permitsParsed) ?: false
+
+    private fun permitsParsed(parsed: ParsedUrl): Boolean {
+        val (scheme, host, path) = parsed
+        return scheme == "https" && !host.endsWith('.') && (
+            isGoogleSubdomain(host, "accounts") ||
+                host == "accounts.youtube.com" ||
+                isGoogleSubdomain(host, "www") && path.startsWith("/accounts/") ||
+                host == "gds.google.com" ||
+                host == "myaccount.google.com" && (path == "/accounts/SetOSID" || path.startsWith("/interstitials/")) ||
+                isGoogleSubdomain(host, "consent") || host == "consent.youtube.com" ||
+                host == MESSAGES_HOST && (path == "/accounts/SetOSID" || isConfigPath(path)))
+    }
+
+    private fun blocksSubresourceParsed(parsed: ParsedUrl): Boolean =
+        parsed.host.trimEnd('.') == MESSAGES_HOST && !permitsParsed(parsed)
+
+    fun permitsSubframe(url: String): Boolean {
+        if (url.equals("about:blank", ignoreCase = true) || url.equals("about:srcdoc", ignoreCase = true)) return true
+        val parsed = parse(url) ?: return false
+        return parsed.scheme == "https" && !parsed.host.endsWith('.') && !blocksSubresourceParsed(parsed)
+    }
 
     fun blocksSubresource(url: String): Boolean {
-        val uri = runCatching { URI(url) }.getOrNull()
-        return if (uri != null) {
-            uri.host?.trimEnd('.').equals(MESSAGES_HOST, ignoreCase = true) && !permits(url)
+        val parsed = parse(url)
+        return if (parsed != null) {
+            blocksSubresourceParsed(parsed)
         } else {
             url.startsWith("http://$MESSAGES_HOST", ignoreCase = true) ||
                 url.startsWith("https://$MESSAGES_HOST", ignoreCase = true)
         }
     }
 
-    fun isConfig(url: String): Boolean = runCatching {
-        val uri = URI(url)
-        uri.scheme == "https" && uri.host == MESSAGES_HOST && uri.path == CONFIG_PATH
-    }.getOrDefault(false)
-
-    fun blockedCode(url: String): String {
-        val uri = runCatching { URI(url) }.getOrNull()
-        val host = uri?.host?.takeIf { it.matches(safeHost) } ?: return "navigation_blocked"
-        val path = uri.rawPath?.takeIf { it.matches(safePath) }.orEmpty()
-        return "navigation_blocked:$host$path"
+    fun isConfig(url: String): Boolean {
+        val parsed = parse(url) ?: return false
+        return parsed.scheme == "https" && parsed.host == MESSAGES_HOST && isConfigPath(parsed.path)
     }
+
+    fun displayHost(url: String): String = parse(url)?.host?.takeIf { !it.endsWith('.') }.orEmpty()
 }
 
 object WebViewDataFiles {
