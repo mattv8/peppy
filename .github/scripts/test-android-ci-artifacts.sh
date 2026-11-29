@@ -87,7 +87,7 @@ job_block() {
   ' "$workflow"
 }
 
-for job in android-debug-unit-tests android-sideload-unit-tests android-sideload-link-unit-tests android-release-unit-tests android-lint-and-assembly; do
+for job in android-debug-unit-tests android-sideload-unit-tests android-sideload-link-unit-tests android-release-unit-tests android-lint-and-assembly android-minified-smoke; do
   block=$(job_block "$job")
   grep -Fq 'path: android-native-artifacts' <<< "$block"
   # shellcheck disable=SC2016
@@ -141,11 +141,11 @@ fi
 trusted_cache_guard="github.event_name == 'push' && github.ref == 'refs/heads/production'"
 test "$(grep -Foc "$trusted_cache_guard" "$workflow")" -eq 3
 test "$(grep -Foc 'actions/cache/save@' "$workflow")" -eq 1
-# Restores: preparation, debug, sideload, sideload link, release, lint. Native downloads: the same five consumers plus the producer upload.
-test "$(grep -Foc 'actions/cache/restore@' "$workflow")" -eq 6
+# Restores: preparation, debug, sideload, sideload link, release, lint, minified smoke. Native downloads: the same six consumers plus the producer upload.
+test "$(grep -Foc 'actions/cache/restore@' "$workflow")" -eq 7
 
 # shellcheck disable=SC2016
-test "$(grep -Fxc '          name: android-native-${{ github.sha }}' "$workflow")" -eq 6
+test "$(grep -Fxc '          name: android-native-${{ github.sha }}' "$workflow")" -eq 7
 # shellcheck disable=SC2016
 if grep -Fq 'android-native-${{ github.sha }}-${{ github.run_attempt }}' "$workflow"; then
   echo 'native prerequisite artifact names must survive consumer-only reruns' >&2

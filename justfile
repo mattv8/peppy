@@ -22,6 +22,7 @@ release-test:
     infra/release/test-android-distribution.sh
     infra/release/test-android-member-access.sh
     infra/release/test-android-smoke.sh
+    infra/release/test-android-emulator-helpers.sh
     infra/release/linux-repository/test-linux-repository.sh
     bash infra/release/test-testflight.sh
 

@@ -113,7 +113,7 @@ installer_steps = installer_workflows.flat_map do |name, workflow|
 end
 assert.call(installer_steps.none? { |_, _, step| step['run'].to_s.include?('apt-get') }, 'workflows must not invoke apt-get directly; they must use install-apt-packages.sh')
 bounded_installer_steps = installer_steps.select { |_, _, step| step['run'].to_s.include?('install-apt-packages.sh') }
-assert.call(bounded_installer_steps.length == 15, "every Linux apt call site must use install-apt-packages.sh; expected exactly one per Linux job that installs build dependencies (15 across ci, build-artifacts and test-android), found #{bounded_installer_steps.length}")
+assert.call(bounded_installer_steps.length == 16, "every Linux apt call site must use install-apt-packages.sh; expected exactly one per Linux job that installs build dependencies (16 across ci, build-artifacts and test-android), found #{bounded_installer_steps.length}")
 assert.call(bounded_installer_steps.all? { |_, _, step| step['timeout-minutes'].is_a?(Integer) && step['timeout-minutes'] <= 30 }, 'every install-apt-packages.sh step must have an integer timeout of at most 30 minutes')
 %w[desktop-windows-build desktop-windows-check desktop-windows].each do |job|
   assert.call(ci_jobs[job]&.fetch('timeout-minutes') == 60, "#{job} must retain a 60-minute timeout")
@@ -315,7 +315,7 @@ end
     assert.call(setup_status.exitstatus == 17 && File.readlines(File.join(runner, 'calls')).length == 2 && File.readlines(File.join(runner, 'curl-calls')).length == 4 && !File.exist?(File.join(runner, 'failed-mktemp')), 'diagnostic must stop immediately on failed temporary-directory setup')
   end
 end
-android_consumers = %w[android-debug-unit-tests android-sideload-unit-tests android-sideload-link-unit-tests android-release-unit-tests android-lint-and-assembly].map { |name| android_ci_jobs.fetch(name) }
+android_consumers = %w[android-debug-unit-tests android-sideload-unit-tests android-sideload-link-unit-tests android-release-unit-tests android-lint-and-assembly android-minified-smoke].map { |name| android_ci_jobs.fetch(name) }
 preparation_steps = android_preparation.fetch('steps')
 aar_index = preparation_steps.index { |step| step['name'] == 'Build Google Messages AAR and licenses' }
 native_index = preparation_steps.index { |step| step['name'] == 'Verify and build Android native libraries' }
@@ -375,7 +375,7 @@ gradle_restore_steps = android_ci_jobs.values.flat_map { |job| job.fetch('steps'
 gradle_save_jobs = android_ci_jobs.select { |_name, job| job.fetch('steps', []).any? { |step| step['uses']&.start_with?('actions/cache/save@') } }
 assert.call(gradle_save_jobs.keys == ['android-native-preparation'], 'only the dependency-warming producer may publish the immutable snapshot')
 gradle_dependency_cache = gradle_restore_steps.first.fetch('with')
-assert.call(gradle_restore_steps.length == 6 && gradle_restore_steps.all? { |step| step.fetch('with') == gradle_dependency_cache }, 'all Android lanes must restore the same dependency cache')
+assert.call(gradle_restore_steps.length == 7 && gradle_restore_steps.all? { |step| step.fetch('with') == gradle_dependency_cache }, 'all Android lanes must restore the same dependency cache')
 assert.call(gradle_dependency_cache.fetch('key').start_with?('gradle-dependencies-v1-') && gradle_dependency_cache.fetch('restore-keys') == 'gradle-dependencies-v1-${{ runner.os }}-', 'dependency cache must not fall back to the old incomplete build-plugin snapshot')
 assert.call(gradle_dependency_cache.fetch('path').lines.map(&:strip) == %w[~/.gradle/caches/modules-2 ~/.gradle/wrapper], 'shared cache must contain dependencies and wrapper only; directory exclusions are not effective with recursive tar')
 gradle_producer_steps = gradle_save_jobs.values.first.fetch('steps')
@@ -398,7 +398,7 @@ assert.call(resolver_script.include?('configuration.canBeResolved') && resolver_
 assert.call(gradle_save.fetch('if') == "${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/production' && steps.gradle-cache.outputs.cache-hit != 'true' }}" && gradle_stop.fetch('if') == gradle_save.fetch('if'), 'only successful production pushes with a missing exact snapshot may save')
 assert.call(gradle_save.dig('with', 'path') == gradle_dependency_cache.fetch('path') && gradle_save.dig('with', 'key') == '${{ steps.gradle-cache.outputs.cache-primary-key }}', 'cache producer must save exactly the dependency paths under the requested primary key')
 android_aggregate = android_ci_jobs.fetch('android-aggregate')
-assert.call(android_aggregate.fetch('if') == '${{ always() }}' && android_aggregate.fetch('needs').sort == %w[android-debug-unit-tests android-lint-and-assembly android-native-preparation android-release-unit-tests android-sideload-link-unit-tests android-sideload-unit-tests], 'Android aggregate must always require preparation and every consumer, including the sideload-link and release suites')
+assert.call(android_aggregate.fetch('if') == '${{ always() }}' && android_aggregate.fetch('needs').sort == %w[android-debug-unit-tests android-lint-and-assembly android-minified-smoke android-native-preparation android-release-unit-tests android-sideload-link-unit-tests android-sideload-unit-tests], 'Android aggregate must always require preparation and every consumer, including the minified smoke')
 ci_text = File.read(File.join(root, 'workflows', 'ci.yml'))
 assert.call(ci_jobs.key?('notify-hosted-production'), 'public CI must dispatch verified hosted production evidence')
 assert.call(!ci_text.include?('create-github-app-token'), 'public CI must not mint an App token')
@@ -1067,13 +1067,13 @@ assert.call(android_prerelease.fetch('needs').sort == %w[development-artifacts g
 assert.call(android_prerelease.fetch('with').fetch('component') == 'android', 'Android prerelease publishing must select the Android component')
 assert.call(android_prerelease.fetch('if').include?("needs.gate.result == 'success'"), 'Android prerelease publishing must require a successful CI gate')
 android_stable = release.fetch('jobs').fetch('publish-android')
-assert.call(android_stable.fetch('needs').sort == %w[artifacts prepare publish signing], 'Android stable publishing must wait for desktop stable publication')
+assert.call(android_stable.fetch('needs').sort == %w[android-release-smoke artifacts prepare publish signing], 'Android stable publishing must wait for desktop stable publication and smoke')
 assert.call(android_stable.fetch('with').fetch('component') == 'android', 'Android stable publishing must select the Android component')
 assert.call(prepare_steps.any? { |step| step['run']&.include?(".name == \"gate\" and .conclusion == \"success\"") }, 'stable Android publishing must inherit the successful CI gate requirement')
 release_publish_android_condition = android_stable.fetch('if')
 release_android_context = {
   event: 'workflow_dispatch', ref: 'refs/heads/production', cancelled: false, implicit_success: false,
-  results: { 'prepare' => 'success', 'signing' => 'success', 'artifacts' => 'success', 'publish' => 'success' },
+  results: { 'prepare' => 'success', 'signing' => 'success', 'artifacts' => 'success', 'publish' => 'success', 'android-release-smoke' => 'success' },
   outputs: {
     'prepare.skip' => false, 'prepare.android_skip' => false, 'prepare.android_existing' => false,
     'prepare.desktop_existing' => false, 'signing.ready' => true, 'signing.desktop_verified' => false
@@ -1086,6 +1086,7 @@ assert.call(condition_allows.call(release_publish_android_condition, **recovery_
   assert.call(!condition_allows.call(release_publish_android_condition, **release_android_context.merge(results: release_android_context.fetch(:results).merge('prepare' => result))), "publish-android must require successful preparation, not #{result}")
   assert.call(!condition_allows.call(release_publish_android_condition, **release_android_context.merge(results: release_android_context.fetch(:results).merge('signing' => result))), "publish-android must require successful signing, not #{result}")
   assert.call(!condition_allows.call(release_publish_android_condition, **release_android_context.merge(results: release_android_context.fetch(:results).merge('artifacts' => result))), "publish-android must require successful artifacts, not #{result}")
+  assert.call(!condition_allows.call(release_publish_android_condition, **release_android_context.merge(results: release_android_context.fetch(:results).merge('android-release-smoke' => result))), "publish-android must require successful release smoke, not #{result}")
 end
 assert.call(!condition_allows.call(release_publish_android_condition, **release_android_context.merge(inputs: { 'dry_run' => true })), 'publish-android must not run during dry runs')
 assert.call(!condition_allows.call(release_publish_android_condition, **release_android_context.merge(outputs: release_android_context.fetch(:outputs).merge('prepare.android_skip' => true))), 'publish-android must not run when Android is ineligible')
@@ -1116,7 +1117,53 @@ assert.call(!release_tooling_sdk.nil? && release_tooling_sdk.fetch('run').includ
 assert.call(release_tooling_steps.index(release_tooling_java) < release_tooling_steps.index(release_tooling_sdk) && release_tooling_steps.index(release_tooling_sdk) < release_tooling_steps.index(release_tooling_steps.find { |step| step['run'] == 'infra/release/test-android-signing.sh' }), 'release tooling must set up JDK and SDK before real Android signing tests')
 tooling_runs = release_tooling_steps.map { |step| step['run'] }
 distribution_index = tooling_runs.index('infra/release/test-android-distribution.sh')
-assert.call(tooling_runs[(distribution_index + 1), 2] == %w[infra/release/test-android-member-access.sh infra/release/test-android-smoke.sh], 'release tooling must run the Android member access and smoke fixtures after distribution')
+assert.call(tooling_runs[(distribution_index + 1), 3] == %w[infra/release/test-android-member-access.sh infra/release/test-android-smoke.sh infra/release/test-android-emulator-helpers.sh], 'release tooling must run Android smoke and member access fixtures after distribution')
+minified = android_ci_jobs.fetch('android-minified-smoke')
+assert.call(minified.fetch('needs') == 'android-native-preparation' && minified.fetch('runs-on') == 'ubuntu-24.04' && minified.fetch('timeout-minutes') == 45, 'minified smoke must run after native preparation on Ubuntu')
+minified_steps = minified.fetch('steps')
+minified_runs = minified_steps.map { |step| step['run'] }.compact.join("\n")
+assert.call(minified_runs.include?(':app:assembleSideload -PpeppyDistribution=direct -PpeppyGoogleMessagesLink=true -PpeppySideloadDebugSigning=true') && minified_runs.include?(':app:bundleRelease -PpeppyDistribution=play -PpeppyGoogleMessagesLink=true'), 'minified smoke must build both distributions with their required properties')
+assert.call(minified_runs.include?('infra/release/universal-apk-from-aab.sh apps/android/app/build/outputs/bundle/release/app-release.aab') && minified_runs.include?('apps/android/app/build/outputs/apk/sideload/app-sideload.apk'), 'minified smoke must use the signed sideload and Play bundle outputs')
+minified_smoke_step = minified_steps.find { |step| step['run']&.include?('infra/release/smoke-android-apk.sh') }
+assert.call(minified_smoke_step && minified_smoke_step['run'].include?('serial=$(infra/release/start-smoke-emulator.sh)') && !minified_smoke_step.key?('if') && !minified_smoke_step.key?('continue-on-error'), 'minified smoke must run unconditionally without tolerating errors')
+minified_build_indexes = minified_steps.each_index.select { |index| minified_steps[index]['name'].to_s.start_with?('Build minified') }
+minified_stop_index = minified_steps.index { |step| step['name'] == 'Stop Gradle daemons' }
+assert.call(minified_build_indexes.length == 2 && minified_stop_index && minified_stop_index > minified_build_indexes.max && minified_stop_index < minified_steps.index(minified_smoke_step) && minified_steps.fetch(minified_stop_index)['working-directory'] == 'apps/android' && minified_steps.fetch(minified_stop_index)['run'] == './gradlew --stop', 'minified smoke must stop Gradle daemons after both builds and before the emulator smoke')
+aggregate_step = android_aggregate.fetch('steps').first
+assert.call(aggregate_step.fetch('env')['MINIFIED_SMOKE_RESULT'] == '${{ needs.android-minified-smoke.result }}' && aggregate_step.fetch('run').include?('"$MINIFIED_SMOKE_RESULT"'), 'Android aggregate must evaluate the minified smoke result')
+release_smoke = release.fetch('jobs').fetch('android-release-smoke')
+assert.call(release_smoke.fetch('needs').sort == %w[artifacts prepare signing] && release_smoke.fetch('runs-on') == 'ubuntu-24.04' && release_smoke.fetch('timeout-minutes') == 30 && release_smoke.fetch('permissions') == { 'contents' => 'read' }, 'release smoke must use the required prerequisites and least privilege')
+release_smoke_steps = release_smoke.fetch('steps')
+assert.call(release_smoke_steps.any? { |step| step.dig('with', 'name') == 'android-release-artifacts' }, 'release smoke must download the release artifacts')
+assert.call(release_smoke_steps.any? { |step| step['uses']&.start_with?('actions/checkout@') && step.dig('with', 'ref') == '${{ needs.prepare.outputs.sha }}' }, 'release smoke must check out the release SHA')
+release_smoke_runs = release_smoke_steps.map { |step| step['run'] }.compact.join("\n")
+assert.call(release_smoke_runs.include?('infra/release/universal-apk-from-aab.sh dist/download/android-release-artifacts/peppy-android.aab') && release_smoke_runs.include?('serial=$(infra/release/start-smoke-emulator.sh)') && release_smoke_runs.include?('infra/release/smoke-android-apk.sh "$serial" "$RUNNER_TEMP/peppy-play-universal.apk" dist/download/android-release-artifacts/peppy-android-x86_64.apk'), 'release smoke must test the universal and x86_64 APKs')
+release_smoke_step = release_smoke_steps.find { |step| step['run']&.include?('infra/release/smoke-android-apk.sh') }
+assert.call(!release_smoke_step.key?('if') && !release_smoke_step.key?('continue-on-error'), 'release smoke must run unconditionally without tolerating errors')
+assert.call(android_stable.fetch('if').include?("needs.android-release-smoke.result == 'success'"), 'Android publishing must require successful release smoke')
+release_smoke_condition = release_smoke.fetch('if')
+release_smoke_context = {
+  event: 'workflow_dispatch', ref: 'refs/heads/production', cancelled: false, implicit_success: false,
+  results: { 'prepare' => 'success', 'signing' => 'success', 'artifacts' => 'success' },
+  outputs: {
+    'prepare.skip' => false, 'prepare.android_skip' => false, 'prepare.android_existing' => false,
+    'signing.ready' => true
+  }, inputs: { 'dry_run' => false }
+}.freeze
+assert.call(condition_allows.call(release_smoke_condition, **release_smoke_context), 'release smoke must run for an ordinary trusted Android release')
+assert.call(!condition_allows.call(release_smoke_condition, **release_smoke_context.merge(inputs: { 'dry_run' => true })), 'release smoke must not run during dry runs')
+assert.call(!condition_allows.call(release_smoke_condition, **release_smoke_context.merge(outputs: release_smoke_context.fetch(:outputs).merge('prepare.skip' => true))), 'release smoke must not run when the release is skipped')
+assert.call(!condition_allows.call(release_smoke_condition, **release_smoke_context.merge(outputs: release_smoke_context.fetch(:outputs).merge('prepare.android_skip' => true))), 'release smoke must not run when Android is ineligible')
+assert.call(!condition_allows.call(release_smoke_condition, **release_smoke_context.merge(outputs: release_smoke_context.fetch(:outputs).merge('prepare.android_existing' => true))), 'release smoke must not run for an existing Android release')
+assert.call(!condition_allows.call(release_smoke_condition, **release_smoke_context.merge(outputs: release_smoke_context.fetch(:outputs).merge('signing.ready' => false))), 'release smoke must not run without ready signing')
+%w[failure cancelled skipped].each do |result|
+  %w[prepare signing artifacts].each do |needed|
+    assert.call(!condition_allows.call(release_smoke_condition, **release_smoke_context.merge(results: release_smoke_context.fetch(:results).merge(needed => result))), "release smoke must require successful #{needed}, not #{result}")
+  end
+end
+bundletool_installs = workflow_documents.flat_map { |workflow| workflow.fetch('jobs', {}).values.flat_map { |job| job.fetch('steps', []).select { |step| step['name'] == 'Install verified bundletool' } } }
+bundletool_pins = bundletool_installs.map { |step| [step.fetch('run')[%r{https://github.com/google/bundletool/releases/download/\S+}], step.fetch('run')[/\b[0-9a-f]{64}\b/]] }
+assert.call(bundletool_pins.length == 3 && bundletool_pins.all? { |pins| pins.none?(&:nil?) } && bundletool_pins.uniq.length == 1, 'all bundletool workflows must use the same download URL and SHA-256')
 assert.call(release_tooling_steps.none? { |step| step['run'] == 'infra/release/test-desktop-bundles.sh' }, 'Ubuntu release tooling must not run the native macOS plutil fixture')
 release_macos_tooling = ci_jobs.fetch('release-macos-tooling')
 assert.call(release_macos_tooling.fetch('runs-on') == 'macos-15' && release_macos_tooling.fetch('timeout-minutes') == 10, 'native release tooling must run on macOS')
