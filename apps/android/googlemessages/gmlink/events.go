@@ -23,6 +23,7 @@ var eventCodes = []eventCode{
 	{"health", "ok"}, {"health", "failed"},
 	{"conversation", "updated"},
 	{"index", "stale"},
+	{"index", "absence_blocked"}, {"index", "absence_clear"},
 	{"typing", "projection_ignored"}, {"typing", "conversation_unknown"},
 	{"typing", "burst_started"}, {"typing", "burst_stopped"},
 	{"typing", "indicators_off"}, {"typing", "indicators_on"},
