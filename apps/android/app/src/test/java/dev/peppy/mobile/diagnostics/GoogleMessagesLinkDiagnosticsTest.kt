@@ -261,6 +261,16 @@ class GoogleMessagesLinkDiagnosticsTest {
         assertEquals(GoogleMessagesLinkDiagnosticReason.codes.size, GoogleMessagesLinkDiagnosticReason.codes.values.toSet().size)
     }
 
+    @Test fun `signin diagnostics append stable codes`() {
+        assertEquals(366L, GoogleMessagesLinkDiagnosticReason.codes["signin" to "navigation_blocked"])
+        assertEquals(367L, GoogleMessagesLinkDiagnosticReason.codes["signin" to "subframe_blocked"])
+        assertEquals(368L, GoogleMessagesLinkDiagnosticReason.codes["signin" to "load_error"])
+        assertEquals(369L, GoogleMessagesLinkDiagnosticReason.codes["signin" to "http_error"])
+        assertEquals(370L, GoogleMessagesLinkDiagnosticReason.codes["signin" to "render_process_gone"])
+        assertEquals(371L, GoogleMessagesLinkDiagnosticReason.codes["signin" to "cookies_missing"])
+        assertEquals(GoogleMessagesLinkDiagnosticReason.codes.size, GoogleMessagesLinkDiagnosticReason.codes.values.toSet().size)
+    }
+
     @Test fun goEventVocabularyIsCoveredByTheClosedMapping() {
         val root = generateSequence(File(requireNotNull(System.getProperty("user.dir")))) { it.parentFile }
             .first { File(it, "apps/android/googlemessages/gmlink/events.go").isFile }

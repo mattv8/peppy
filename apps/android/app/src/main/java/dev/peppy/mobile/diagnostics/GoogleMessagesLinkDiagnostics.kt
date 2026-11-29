@@ -375,6 +375,12 @@ internal object GoogleMessagesLinkDiagnosticReason {
         ("readiness" to "retry_timer") to 363L,
         ("index" to "absence_blocked") to 364L,
         ("index" to "absence_clear") to 365L,
+        ("signin" to "navigation_blocked") to 366L,
+        ("signin" to "subframe_blocked") to 367L,
+        ("signin" to "load_error") to 368L,
+        ("signin" to "http_error") to 369L,
+        ("signin" to "render_process_gone") to 370L,
+        ("signin" to "cookies_missing") to 371L,
     )
 }
 
