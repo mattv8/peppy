@@ -76,6 +76,8 @@ android:
   - 'infra/dev/android.sh'
   - 'infra/release/*android*'
   - 'infra/release/android-link-sweep/**'
+  - 'infra/release/start-smoke-emulator.sh'
+  - 'infra/release/universal-apk-from-aab.sh'
   - 'tests/dev/test_android.py'
 
 ios:

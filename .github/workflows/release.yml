@@ -341,9 +341,57 @@ jobs:
       APPLE_ASC_KEY_ID: ${{ secrets.APPLE_ASC_KEY_ID }}
       APPLE_ASC_ISSUER_ID: ${{ secrets.APPLE_ASC_ISSUER_ID }}
       APPLE_ASC_PRIVATE_KEY: ${{ secrets.APPLE_ASC_PRIVATE_KEY }}
+  android-release-smoke:
+    if: ${{ !cancelled() && !inputs.dry_run && needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true' && needs.prepare.outputs.android_skip != 'true' && needs.prepare.outputs.android_existing != 'true' && needs.signing.result == 'success' && needs.signing.outputs.ready == 'true' && needs.artifacts.result == 'success' }}
+    needs: [prepare, signing, artifacts]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6.0.2
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v5.2.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android runtime dependencies
+        run: |
+          set +e
+          set +o pipefail
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "build-tools;36.0.0"
+          sdkmanager_status=${PIPESTATUS[1]}
+          set -e
+          exit "$sdkmanager_status"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-release-artifacts
+          path: dist/download/android-release-artifacts
+      - name: Install verified bundletool
+        shell: bash
+        run: |
+          curl --fail --location --silent --show-error \
+            --output "$RUNNER_TEMP/bundletool.jar" \
+            https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar
+          echo 'a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  '"$RUNNER_TEMP/bundletool.jar" | sha256sum --check --strict
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Extract Play universal APK
+        env:
+          BUNDLETOOL_JAR: ${{ runner.temp }}/bundletool.jar
+        run: infra/release/universal-apk-from-aab.sh dist/download/android-release-artifacts/peppy-android.aab "$RUNNER_TEMP/peppy-play-universal.apk"
+      - name: Smoke signed Android artifacts
+        run: |
+          serial=$(infra/release/start-smoke-emulator.sh)
+          infra/release/smoke-android-apk.sh "$serial" "$RUNNER_TEMP/peppy-play-universal.apk" dist/download/android-release-artifacts/peppy-android-x86_64.apk
   publish-android:
-    if: ${{ !cancelled() && !inputs.dry_run && needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true' && needs.prepare.outputs.android_skip != 'true' && needs.prepare.outputs.android_existing != 'true' && needs.signing.result == 'success' && needs.signing.outputs.ready == 'true' && needs.artifacts.result == 'success' && (needs.publish.result == 'success' || (needs.publish.result == 'skipped' && needs.prepare.outputs.desktop_existing == 'true' && needs.signing.outputs.desktop_verified == 'true')) }}
-    needs: [prepare, signing, artifacts, publish]
+    if: ${{ !cancelled() && !inputs.dry_run && needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true' && needs.prepare.outputs.android_skip != 'true' && needs.prepare.outputs.android_existing != 'true' && needs.signing.result == 'success' && needs.signing.outputs.ready == 'true' && needs.artifacts.result == 'success' && (needs.publish.result == 'success' || (needs.publish.result == 'skipped' && needs.prepare.outputs.desktop_existing == 'true' && needs.signing.outputs.desktop_verified == 'true')) && needs.android-release-smoke.result == 'success' }}
+    needs: [prepare, signing, artifacts, publish, android-release-smoke]
     permissions:
       contents: write
       attestations: write
