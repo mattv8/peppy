@@ -1114,6 +1114,9 @@ release_tooling_sdk = release_tooling_steps.find { |step| step['name'] == 'Insta
 assert.call(!release_tooling_java.nil? && release_tooling_java.fetch('with') == { 'distribution' => 'temurin', 'java-version' => '17' }, 'release tooling must install Temurin JDK 17')
 assert.call(!release_tooling_sdk.nil? && release_tooling_sdk.fetch('run').include?('platforms;android-35') && release_tooling_sdk.fetch('run').include?('build-tools;35.0.0'), 'release tooling must install the Android signing test SDK platform and build tools')
 assert.call(release_tooling_steps.index(release_tooling_java) < release_tooling_steps.index(release_tooling_sdk) && release_tooling_steps.index(release_tooling_sdk) < release_tooling_steps.index(release_tooling_steps.find { |step| step['run'] == 'infra/release/test-android-signing.sh' }), 'release tooling must set up JDK and SDK before real Android signing tests')
+tooling_runs = release_tooling_steps.map { |step| step['run'] }
+distribution_index = tooling_runs.index('infra/release/test-android-distribution.sh')
+assert.call(tooling_runs[(distribution_index + 1), 2] == %w[infra/release/test-android-member-access.sh infra/release/test-android-smoke.sh], 'release tooling must run the Android member access and smoke fixtures after distribution')
 assert.call(release_tooling_steps.none? { |step| step['run'] == 'infra/release/test-desktop-bundles.sh' }, 'Ubuntu release tooling must not run the native macOS plutil fixture')
 release_macos_tooling = ci_jobs.fetch('release-macos-tooling')
 assert.call(release_macos_tooling.fetch('runs-on') == 'macos-15' && release_macos_tooling.fetch('timeout-minutes') == 10, 'native release tooling must run on macOS')

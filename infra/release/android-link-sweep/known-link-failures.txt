@@ -1,0 +1,4 @@
+# Known, harmless link failures for the Android link sweep.
+# Format: fully.qualified.ClassName # reason
+# Exact class-name match only. Keep entries minimal and justified.
+org.conscrypt.KitKatPlatformOpenSSLSocketImplAdapter # Conscrypt's Android 4.4 adapter; overrides a final method of the platform's bundled Conscrypt on modern Android and is never loaded there
