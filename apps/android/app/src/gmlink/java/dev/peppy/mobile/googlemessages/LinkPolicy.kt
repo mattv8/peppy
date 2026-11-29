@@ -54,17 +54,16 @@ object CookieFilter {
 object NavigationAllowlist {
     private const val MESSAGES_HOST = "messages.google.com"
     private const val CONFIG_PATH = "/web/config"
-    private val GOOGLE_DOMAINS = setOf(
-        "google.com", "google.nl", "google.de", "google.fr", "google.es", "google.it", "google.be",
-        "google.at", "google.ch", "google.se", "google.no", "google.dk", "google.fi", "google.pl",
-        "google.pt", "google.ie", "google.cz", "google.ro", "google.hu", "google.gr", "google.sk",
-        "google.bg", "google.hr", "google.si", "google.lt", "google.lv", "google.ee", "google.lu",
-        "google.ca", "google.co.uk", "google.com.au", "google.co.nz", "google.co.jp", "google.co.kr",
-        "google.co.in", "google.com.br", "google.com.mx", "google.com.ar", "google.cl", "google.com.co",
-        "google.com.pe", "google.co.za", "google.com.sg", "google.com.hk", "google.com.tw", "google.com.tr",
-        "google.com.ua", "google.com.eg", "google.com.sa", "google.ae", "google.co.il", "google.com.ph",
-        "google.co.id", "google.com.my", "google.co.th", "google.com.vn", "google.co.ke", "google.com.ng",
-        "google.com.pk", "google.com.bd",
+    private val GOOGLE_SUFFIXES = setOf(
+        // Single-label suffixes.
+        "ae", "at", "be", "bg", "ca", "ch", "cl", "com", "cz", "de", "dk", "ee", "es", "fi",
+        "fr", "gr", "hr", "hu", "ie", "it", "lt", "lu", "lv", "nl", "no", "pl", "pt", "ro",
+        "se", "si", "sk",
+        // co. suffixes.
+        "co.id", "co.il", "co.in", "co.jp", "co.ke", "co.kr", "co.nz", "co.th", "co.uk", "co.za",
+        // com. suffixes.
+        "com.ar", "com.au", "com.bd", "com.br", "com.co", "com.eg", "com.hk", "com.mx", "com.my",
+        "com.ng", "com.pe", "com.ph", "com.pk", "com.sa", "com.sg", "com.tr", "com.tw", "com.ua", "com.vn",
     )
     private val hostPattern = Regex("^[a-z0-9.-]+$")
     private val accountConfigPath = Regex("^/web/u/[0-9]+/config$")
@@ -93,7 +92,7 @@ object NavigationAllowlist {
     }
 
     private fun isGoogleSubdomain(host: String, prefix: String): Boolean =
-        host.startsWith("$prefix.") && host.removePrefix("$prefix.") in GOOGLE_DOMAINS
+        host.startsWith("$prefix.google.") && host.removePrefix("$prefix.google.") in GOOGLE_SUFFIXES
 
     private fun isConfigPath(path: String): Boolean = path == CONFIG_PATH || accountConfigPath.matches(path)
 

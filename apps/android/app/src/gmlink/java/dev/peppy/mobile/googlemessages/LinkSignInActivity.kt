@@ -175,7 +175,7 @@ class LinkSignInActivity : AppCompatActivity() {
 
     private fun signInClient(cookies: CookieManager) = object : WebViewClient() {
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-            if (view !== webView || !canInteractWithSignIn() || screen != Screen.SignIn) return true
+            if (!canInteractWithSignInView(view)) return true
             val url = request.url.toString()
             if (!request.isForMainFrame) {
                 if (NavigationAllowlist.permitsSubframe(url)) return false
@@ -194,21 +194,20 @@ class LinkSignInActivity : AppCompatActivity() {
             }
             if (NavigationAllowlist.permits(url)) return null
             runOnUiThread {
-                if (webView === view && canInteractWithSignIn() && screen == Screen.SignIn) handleBlockedMainFrameNavigation()
+                if (canInteractWithSignInView(view)) handleBlockedMainFrameNavigation()
             }
             return blockedResponse()
         }
 
         override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
-            if (view !== webView || !canInteractWithSignIn() || screen != Screen.SignIn) return
+            if (!canInteractWithSignInView(view)) return
             awaitingPageStart = false
             activePageUrl = url
             if (pendingStartOver) {
                 pendingStartOver = false
                 clearHistoryArmed = true
             }
-            mainFrameError = false
-            blockedDiagnosticRecordedForPage = false
+            resetPageErrors()
             blockedNoticeVisible = false
             NavigationAllowlist.displayHost(url).takeIf { it.isNotEmpty() }?.let { currentHost = it }
             currentProgress = 0
@@ -216,7 +215,7 @@ class LinkSignInActivity : AppCompatActivity() {
         }
 
         override fun onPageFinished(view: WebView, url: String) {
-            if (view !== webView || !canInteractWithSignIn() || screen != Screen.SignIn) return
+            if (!canInteractWithSignInView(view)) return
             // A finish for a page that is no longer the active one (stale or superseded) must not touch history or capture cookies.
             // Until the replacement page starts after Start over, Reload or Try again, every finish is stale.
             if (awaitingPageStart || pendingStartOver || (activePageUrl != null && url != activePageUrl)) return
@@ -231,7 +230,7 @@ class LinkSignInActivity : AppCompatActivity() {
 
         // The error details are never shown, so the parameter stays nullable for callers that cannot build a WebResourceError.
         override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError?) {
-            if (view !== webView || screen != Screen.SignIn || !canInteractWithSignIn()) return
+            if (!canInteractWithSignInView(view)) return
             if (request.isForMainFrame) {
                 mainFrameError = true
                 LinkRuntimeEventSink.record("signin", "load_error", 0)
@@ -240,7 +239,7 @@ class LinkSignInActivity : AppCompatActivity() {
         }
 
         override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse) {
-            if (view !== webView || screen != Screen.SignIn || !canInteractWithSignIn()) return
+            if (!canInteractWithSignInView(view)) return
             if (request.isForMainFrame &&
                 errorResponse.statusCode >= HTTP_ERROR_STATUS &&
                 NavigationAllowlist.isConfig(request.url.toString())
@@ -265,7 +264,7 @@ class LinkSignInActivity : AppCompatActivity() {
 
     private fun signInChromeClient() = object : WebChromeClient() {
         override fun onProgressChanged(view: WebView, newProgress: Int) {
-            if (view !== webView || !canInteractWithSignIn() || screen != Screen.SignIn) return
+            if (!canInteractWithSignInView(view)) return
             currentProgress = newProgress
             refreshSignInChrome()
         }
@@ -373,12 +372,14 @@ class LinkSignInActivity : AppCompatActivity() {
     private fun canInteractWithSignIn(): Boolean =
         ownsReadyLease() && !teardownStarted.get() && !cookiesCaptured.get() && pendingCookies == null && !isFinishing && !isDestroyed
 
+    private fun canInteractWithSignInView(view: WebView): Boolean =
+        view === webView && screen == Screen.SignIn && canInteractWithSignIn()
+
     private fun reloadSignIn() {
         val current = webView ?: return
         if (!canInteractWithSignIn() || screen != Screen.SignIn) return
         hideBlockedNotice()
-        mainFrameError = false
-        blockedDiagnosticRecordedForPage = false
+        resetPageErrors()
         resetPageTracking()
         if (current.url.isNullOrBlank()) current.loadUrl(ACCOUNT_CHOOSER) else current.reload()
         current.requestFocus()
@@ -388,12 +389,9 @@ class LinkSignInActivity : AppCompatActivity() {
         val current = webView ?: return
         if (!canInteractWithSignIn() || screen != Screen.SignIn) return
         hideBlockedNotice()
-        mainFrameError = false
-        blockedDiagnosticRecordedForPage = false
+        resetPageErrors()
+        resetPageTracking()
         pendingStartOver = true
-        awaitingPageStart = true
-        activePageUrl = null
-        clearHistoryArmed = false
         current.loadUrl(ACCOUNT_CHOOSER)
         current.requestFocus()
     }
@@ -401,13 +399,17 @@ class LinkSignInActivity : AppCompatActivity() {
     private fun tryAgain() {
         if (!canInteractWithSignIn()) return
         val current = webView ?: createSignInWebView(cookieManager()).also { webView = it }
-        mainFrameError = false
-        blockedDiagnosticRecordedForPage = false
+        resetPageErrors()
         blockedNoticeVisible = false
         currentProgress = 0
         resetPageTracking()
         showScreen(Screen.SignIn)
         current.loadUrl(ACCOUNT_CHOOSER)
+    }
+
+    private fun resetPageErrors() {
+        mainFrameError = false
+        blockedDiagnosticRecordedForPage = false
     }
 
     private fun resetPageTracking() {
