@@ -1,21 +1,32 @@
 package dev.peppy.mobile.googlemessages
 
 import android.app.Activity
+import android.content.res.Configuration
+import android.net.Uri
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.ValueCallback
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Button
+import android.widget.ImageButton
+import android.widget.ProgressBar
 import android.widget.TextView
 import dev.peppy.mobile.R
 import dev.peppy.mobile.diagnostics.SyncDiagnostics
 import dev.peppy.mobile.gateway.GatewayTestBase
+import java.io.ByteArrayInputStream
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -24,11 +35,13 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
+import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import uniffi.peppy_mobile_bindings.NativeRcsLinkState
 
 @RunWith(RobolectricTestRunner::class)
@@ -345,6 +358,594 @@ class LinkSignInActivityTest : GatewayTestBase() {
         controller.destroy()
     }
 
+    @Test
+    fun `sign-in WebView enables javascript and DOM storage and blocks file and content access`() {
+        val controller = startSignInWithPairableLink(QueueExecutor())
+        val webView = webViewOf(controller.get())
+
+        assertTrue(webView.settings.javaScriptEnabled)
+        assertTrue(webView.settings.domStorageEnabled)
+        assertFalse(webView.settings.allowFileAccess)
+        assertFalse(webView.settings.allowContentAccess)
+        controller.destroy()
+    }
+
+    @Test
+    fun `intercept blocks disallowed main frame requests from a background thread and defers the notice to the looper`() {
+        val controller = startSignInWithPairableLink(QueueExecutor())
+        val activity = controller.get()
+        val webView = webViewOf(activity)
+        val client = shadowOf(webView).webViewClient
+        val notice = viewWithId(activity, R.id.google_messages_link_signin_notice)
+        val diagnostics = Collections.synchronizedList(mutableListOf<String>())
+
+        SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, diagnostics::add) {
+            assertNull(client.shouldInterceptRequest(webView, request(ACCOUNT_URL, true)))
+
+            val response = interceptOnBackgroundThread(client, webView, request(BLOCKED_URL, true, "POST"))
+            assertNotNull(response)
+            assertEquals(-1, response!!.data.read())
+            assertEquals(View.GONE, notice.visibility)
+            assertFalse(diagnostics.contains(diagnosticLine(NAVIGATION_BLOCKED)))
+
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(View.VISIBLE, notice.visibility)
+            assertEquals(1, diagnostics.count { it == diagnosticLine(NAVIGATION_BLOCKED) })
+
+            interceptOnBackgroundThread(client, webView, request(BLOCKED_URL, true, "POST"))
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(1, diagnostics.count { it == diagnosticLine(NAVIGATION_BLOCKED) })
+        }
+        controller.destroy()
+    }
+
+    @Test
+    fun `background intercept queued before cancel records no diagnostic and does not crash`() {
+        val controller = startSignInWithPairableLink(QueueExecutor())
+        val activity = controller.get()
+        val webView = webViewOf(activity)
+        val client = shadowOf(webView).webViewClient
+        val notice = viewWithId(activity, R.id.google_messages_link_signin_notice)
+        val diagnostics = Collections.synchronizedList(mutableListOf<String>())
+
+        SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, diagnostics::add) {
+            assertNotNull(interceptOnBackgroundThread(client, webView, request(BLOCKED_URL, true, "POST")))
+            viewWithId(activity, R.id.google_messages_link_signin_cancel).performClick()
+            shadowOf(Looper.getMainLooper()).idle()
+        }
+
+        assertFalse(diagnostics.contains(diagnosticLine(NAVIGATION_BLOCKED)))
+        assertEquals(View.GONE, notice.visibility)
+        assertFinishedWith(activity, "cancelled")
+        controller.destroy()
+    }
+
+    @Test
+    fun `start over clears history only after the chooser page finishes`() {
+        val controller = startSignInWithPairableLink(QueueExecutor())
+        val activity = controller.get()
+        val webView = webViewOf(activity)
+        val client = shadowOf(webView).webViewClient
+        client.onPageStarted(webView, ACCOUNT_URL, null)
+        clickView(activity, R.id.google_messages_link_signin_start_over)
+
+        client.onPageFinished(webView, ACCOUNT_URL)
+        assertFalse(shadowOf(webView).wasClearHistoryCalled())
+
+        client.onPageStarted(webView, ACCOUNT_CHOOSER, null)
+        client.onPageFinished(webView, ACCOUNT_URL)
+        assertFalse(shadowOf(webView).wasClearHistoryCalled())
+
+        client.onPageFinished(webView, ACCOUNT_CHOOSER)
+        assertTrue(shadowOf(webView).wasClearHistoryCalled())
+        controller.destroy()
+    }
+
+    @Test
+    fun `stale config finish after a newer page started does not capture cookies`() {
+        val pairing = QueueExecutor()
+        val controller = startSignInWithPairableLink(pairing)
+        val activity = controller.get()
+        val webView = webViewOf(activity)
+        val client = shadowOf(webView).webViewClient
+        seedSignInCookies()
+
+        client.onPageStarted(webView, ACCOUNT_URL, null)
+        client.onPageFinished(webView, CONFIG_URL)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(0, pairing.size)
+        assertNull(pendingCookiesOf(activity))
+
+        client.onPageStarted(webView, CONFIG_URL, null)
+        client.onPageFinished(webView, CONFIG_URL)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(1, pairing.size)
+        controller.destroy()
+    }
+
+    @Test
+    fun `stale config finish while start over is pending does not capture cookies`() {
+        val pairing = QueueExecutor()
+        val controller = startSignInWithPairableLink(pairing)
+        val activity = controller.get()
+        val webView = webViewOf(activity)
+        val client = shadowOf(webView).webViewClient
+        seedSignInCookies()
+
+        client.onPageStarted(webView, CONFIG_URL, null)
+        clickView(activity, R.id.google_messages_link_signin_start_over)
+        client.onPageFinished(webView, CONFIG_URL)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertFalse(activity.isFinishing)
+        assertEquals(0, pairing.size)
+        assertNull(pendingCookiesOf(activity))
+        controller.destroy()
+    }
+
+    @Test
+    fun `stale config finish after reload or retry before new page starts does not capture cookies`() {
+        val pairing = QueueExecutor()
+        val controller = startSignInWithPairableLink(pairing)
+        val activity = controller.get()
+        val webView = webViewOf(activity)
+        val client = shadowOf(webView).webViewClient
+        seedSignInCookies()
+
+        client.onPageStarted(webView, CONFIG_URL, null)
+        clickView(activity, R.id.google_messages_link_signin_reload)
+        client.onPageFinished(webView, CONFIG_URL)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertFalse(activity.isFinishing)
+        assertEquals(0, pairing.size)
+        assertNull(pendingCookiesOf(activity))
+
+        client.onPageStarted(webView, CONFIG_URL, null)
+        client.onReceivedError(webView, request(CONFIG_URL, mainFrame = true), null)
+        clickView(activity, R.id.google_messages_link_signin_error_retry)
+        client.onPageFinished(webView, CONFIG_URL)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertFalse(activity.isFinishing)
+        assertEquals(0, pairing.size)
+        assertNull(pendingCookiesOf(activity))
+        controller.destroy()
+    }
+
+    @Test
+    fun `intercept blocks disallowed main frame requests and shows notice`() {
+        val controller = startSignInWithPairableLink(QueueExecutor())
+        val activity = controller.get()
+        val webView = webViewOf(activity)
+        val client = shadowOf(webView).webViewClient
+        val diagnostics = withDiagnostics {
+            assertNull(client.shouldInterceptRequest(webView, request(ACCOUNT_URL, true)))
+            val response = client.shouldInterceptRequest(webView, request(BLOCKED_URL, true, "POST"))
+            assertNotNull(response)
+            assertEquals(-1, response!!.data.read())
+            shadowOf(Looper.getMainLooper()).idle()
+        }
+        assertTrue(diagnostics.contains(diagnosticLine(NAVIGATION_BLOCKED)))
+        assertEquals(View.VISIBLE, viewWithId(activity, R.id.google_messages_link_signin_notice).visibility)
+        controller.destroy()
+    }
+
+    @Test
+    fun `delayed cleanup destroys webview and fences back and late page finish until lease release`() {
+        val pairing = QueueExecutor()
+        val controller = startSignInWithPairableLink(pairing)
+        val activity = controller.get()
+        val webView = webViewOf(activity)
+        val client = shadowOf(webView).webViewClient
+        var destroyedBeforeRemove = false
+        val cookies = DelayedCookieManager(CookieManager.getInstance()) {
+            destroyedBeforeRemove = shadowOf(webView).wasDestroyCalled()
+        }
+        LinkTestDeps.cookieManager = { cookies }
+        seedSignInCookies()
+
+        clickView(activity, R.id.google_messages_link_signin_cancel)
+        assertTrue(destroyedBeforeRemove)
+        assertNotNull(cookies.callback)
+        assertNull(webView.parent)
+        assertNull(LinkSignInRuntime.acquireLease())
+        activity.onBackPressedDispatcher.onBackPressed()
+        client.onPageFinished(webView, CONFIG_URL)
+        assertFalse(activity.isFinishing)
+        assertEquals(0, pairing.size)
+        assertNull(pendingCookiesOf(activity))
+        assertNull(LinkSignInRuntime.acquireLease())
+
+        cookies.complete()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertFinishedWith(activity, "cancelled")
+        assertNextLeaseAvailable()
+        controller.destroy()
+    }
+
+    @Test
+    fun `stale renderer loss leaves current sign in intact`() {
+        val controller = startSignInWithPairableLink(QueueExecutor())
+        val activity = controller.get()
+        val current = webViewOf(activity)
+        val stale = WebView(activity)
+        val diagnostics = withDiagnostics {
+            assertTrue(shadowOf(current).webViewClient.onRenderProcessGone(stale, null))
+        }
+        assertSame(current, webViewOf(activity))
+        assertFalse(diagnostics.contains(diagnosticLine(RENDER_PROCESS_GONE)))
+        assertNull(stale.parent)
+        controller.destroy()
+    }
+
+    @Test
+    fun `orientation change does not rebuild sign in hierarchy`() {
+        val controller = startSignInWithPairableLink(QueueExecutor())
+        val activity = controller.get()
+        val webView = webViewOf(activity)
+        val parent = webView.parent
+        val configuration = Configuration(activity.resources.configuration).apply {
+            orientation = if (orientation == Configuration.ORIENTATION_PORTRAIT) Configuration.ORIENTATION_LANDSCAPE else Configuration.ORIENTATION_PORTRAIT
+        }
+        controller.configurationChange(configuration)
+        assertSame(webView, webViewOf(activity))
+        assertSame(parent, webView.parent)
+        controller.destroy()
+    }
+
+    @Test
+    fun `subframe navigation allows Google resources and blocks messages and intent targets`() {
+        val controller = startSignInWithPairableLink(QueueExecutor())
+        val webView = webViewOf(controller.get())
+        val client = shadowOf(webView).webViewClient
+
+        val diagnostics = withDiagnostics {
+            assertFalse(client.shouldOverrideUrlLoading(webView, request("about:blank", mainFrame = false)))
+            assertFalse(client.shouldOverrideUrlLoading(webView, request("about:srcdoc", mainFrame = false)))
+            assertFalse(client.shouldOverrideUrlLoading(webView, request("https://www.gstatic.com/x.js", mainFrame = false)))
+            assertTrue(client.shouldOverrideUrlLoading(webView, request("https://messages.google.com/web/conversations", mainFrame = false)))
+            assertTrue(client.shouldOverrideUrlLoading(webView, request("intent://foo", mainFrame = false)))
+        }
+
+        assertEquals(2, diagnostics.count { it == diagnosticLine(SUBFRAME_BLOCKED) })
+        assertEquals(View.GONE, viewWithId(controller.get(), R.id.google_messages_link_signin_notice).visibility)
+        controller.destroy()
+    }
+
+    @Test
+    fun `blocked main-frame navigation shows an inline notice once and keeps the same WebView`() {
+        val controller = startSignInWithPairableLink(QueueExecutor())
+        val activity = controller.get()
+        val webView = webViewOf(activity)
+        val client = shadowOf(webView).webViewClient
+
+        val diagnostics = withDiagnostics {
+            assertTrue(client.shouldOverrideUrlLoading(webView, request(BLOCKED_URL, mainFrame = true)))
+            assertTrue(client.shouldOverrideUrlLoading(webView, request("$BLOCKED_URL/again", mainFrame = true)))
+        }
+
+        assertEquals(1, diagnostics.count { it == diagnosticLine(NAVIGATION_BLOCKED) })
+        val notice = viewWithId(activity, R.id.google_messages_link_signin_notice)
+        assertEquals(View.VISIBLE, notice.visibility)
+        assertEquals(
+            View.ACCESSIBILITY_LIVE_REGION_POLITE,
+            (viewWithId(activity, R.id.google_messages_link_signin_notice_text) as TextView).accessibilityLiveRegion,
+        )
+        assertSame(webView, webViewOf(activity))
+        controller.destroy()
+    }
+
+    @Test
+    fun `dismiss hides the notice and the next page load re-arms the blocked diagnostic`() {
+        val controller = startSignInWithPairableLink(QueueExecutor())
+        val activity = controller.get()
+        val webView = webViewOf(activity)
+        val client = shadowOf(webView).webViewClient
+        val notice = viewWithId(activity, R.id.google_messages_link_signin_notice)
+
+        val diagnostics = withDiagnostics {
+            client.shouldOverrideUrlLoading(webView, request(BLOCKED_URL, mainFrame = true))
+            clickView(activity, R.id.google_messages_link_signin_notice_dismiss)
+            assertEquals(View.GONE, notice.visibility)
+
+            client.onPageStarted(webView, ACCOUNT_URL, null)
+            assertEquals(View.GONE, notice.visibility)
+            client.shouldOverrideUrlLoading(webView, request(BLOCKED_URL, mainFrame = true))
+        }
+
+        assertEquals(2, diagnostics.count { it == diagnosticLine(NAVIGATION_BLOCKED) })
+        assertEquals(View.VISIBLE, notice.visibility)
+        controller.destroy()
+    }
+
+    @Test
+    fun `start over from the blocked notice loads the account chooser and hides the notice`() {
+        val controller = startSignInWithPairableLink(QueueExecutor())
+        val activity = controller.get()
+        val webView = webViewOf(activity)
+        shadowOf(webView).webViewClient.shouldOverrideUrlLoading(webView, request(BLOCKED_URL, mainFrame = true))
+        webView.loadUrl("https://accounts.google.com/other")
+
+        clickView(activity, R.id.google_messages_link_signin_notice_start_over)
+
+        assertEquals(ACCOUNT_CHOOSER, shadowOf(webView).lastLoadedUrl)
+        assertEquals(View.GONE, viewWithId(activity, R.id.google_messages_link_signin_notice).visibility)
+        assertSame(webView, webViewOf(activity))
+        controller.destroy()
+    }
+
+    @Test
+    fun `page start updates the host line and keeps the previous host for blank addresses`() {
+        val controller = startSignInWithPairableLink(QueueExecutor())
+        val activity = controller.get()
+        val webView = webViewOf(activity)
+        val host = viewWithId(activity, R.id.google_messages_link_signin_host) as TextView
+
+        shadowOf(webView).webViewClient.onPageStarted(webView, "https://accounts.youtube.com/signin", null)
+        assertEquals("accounts.youtube.com", host.text.toString())
+        assertTrue(host.contentDescription.toString().contains("accounts.youtube.com"))
+
+        shadowOf(webView).webViewClient.onPageStarted(webView, "about:blank", null)
+        assertEquals("accounts.youtube.com", host.text.toString())
+        controller.destroy()
+    }
+
+    @Test
+    fun `header controls have labels, 48dp targets and start over reloads the account chooser`() {
+        val controller = startSignInWithPairableLink(QueueExecutor())
+        val activity = controller.get()
+        val webView = webViewOf(activity)
+        val reload = viewWithId(activity, R.id.google_messages_link_signin_reload) as ImageButton
+        val startOver = viewWithId(activity, R.id.google_messages_link_signin_start_over) as ImageButton
+        val minimumPx = 48 * activity.resources.displayMetrics.density
+
+        assertTrue(reload.contentDescription.toString().isNotBlank())
+        assertTrue(startOver.contentDescription.toString().isNotBlank())
+        assertTrue(reload.layoutParams.width >= minimumPx && reload.layoutParams.height >= minimumPx)
+        assertTrue(startOver.layoutParams.width >= minimumPx && startOver.layoutParams.height >= minimumPx)
+
+        webView.loadUrl("https://accounts.google.com/other")
+        startOver.performClick()
+        assertEquals(ACCOUNT_CHOOSER, shadowOf(webView).lastLoadedUrl)
+        assertSame(webView, webViewOf(activity))
+        controller.destroy()
+    }
+
+    @Test
+    fun `reload keeps the WebView and re-arms the blocked diagnostic`() {
+        val controller = startSignInWithPairableLink(QueueExecutor())
+        val activity = controller.get()
+        val webView = webViewOf(activity)
+        val client = shadowOf(webView).webViewClient
+
+        val diagnostics = withDiagnostics {
+            client.shouldOverrideUrlLoading(webView, request(BLOCKED_URL, mainFrame = true))
+            clickView(activity, R.id.google_messages_link_signin_reload)
+            client.shouldOverrideUrlLoading(webView, request(BLOCKED_URL, mainFrame = true))
+        }
+
+        assertEquals(2, diagnostics.count { it == diagnosticLine(NAVIGATION_BLOCKED) })
+        assertSame(webView, webViewOf(activity))
+        controller.destroy()
+    }
+
+    @Test
+    fun `page progress drives the native bar and hides it at completion`() {
+        val controller = startSignInWithPairableLink(QueueExecutor())
+        val activity = controller.get()
+        val webView = webViewOf(activity)
+        val bar = viewWithId(activity, R.id.google_messages_link_signin_progress) as ProgressBar
+        val chrome = shadowOf(webView).webChromeClient
+
+        chrome.onProgressChanged(webView, 40)
+        assertEquals(View.VISIBLE, bar.visibility)
+        assertEquals(40, bar.progress)
+
+        chrome.onProgressChanged(webView, 100)
+        assertEquals(View.INVISIBLE, bar.visibility)
+        controller.destroy()
+    }
+
+    @Test
+    fun `main-frame load error on the config page suppresses cookie capture and shows the error screen`() {
+        val pairing = QueueExecutor()
+        val pairCalls = AtomicInteger()
+        val controller = startSignInWithPairableLink(pairing, onPair = { pairCalls.incrementAndGet() })
+        val activity = controller.get()
+        val webView = webViewOf(activity)
+        seedSignInCookies()
+        val client = shadowOf(webView).webViewClient
+
+        val diagnostics = withDiagnostics {
+            client.onReceivedError(webView, request(CONFIG_URL, mainFrame = true), null)
+            client.onPageFinished(webView, CONFIG_URL)
+        }
+
+        assertEquals(0, pairing.size)
+        assertNull(pendingCookiesOf(activity))
+        assertTrue(diagnostics.contains(diagnosticLine(LOAD_ERROR)))
+        assertErrorMessage(activity, R.string.peppy_google_messages_link_signin_load_error)
+        assertTrue(webViewsIn(activity).isEmpty())
+        controller.destroy()
+    }
+
+    @Test
+    fun `server error on the config page suppresses cookie capture and shows the server error copy`() {
+        val pairing = QueueExecutor()
+        val controller = startSignInWithPairableLink(pairing)
+        val activity = controller.get()
+        val webView = webViewOf(activity)
+        seedSignInCookies()
+        val client = shadowOf(webView).webViewClient
+        val response = WebResourceResponse("text/html", "utf-8", 500, "Server Error", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+
+        val diagnostics = withDiagnostics {
+            client.onReceivedHttpError(webView, request(CONFIG_URL, mainFrame = true), response)
+            client.onPageFinished(webView, CONFIG_URL)
+        }
+
+        assertEquals(0, pairing.size)
+        assertTrue(diagnostics.contains(diagnosticLine(HTTP_ERROR)))
+        assertErrorMessage(activity, R.string.peppy_google_messages_link_signin_server_error)
+        controller.destroy()
+    }
+
+    @Test
+    fun `renderer loss shows page-closed copy and try again rebuilds a fresh WebView`() {
+        val controller = startSignInWithPairableLink(QueueExecutor())
+        val activity = controller.get()
+        val oldWebView = webViewOf(activity)
+
+        val diagnostics = withDiagnostics {
+            assertTrue(shadowOf(oldWebView).webViewClient.onRenderProcessGone(oldWebView, null))
+        }
+
+        assertTrue(diagnostics.contains(diagnosticLine(RENDER_PROCESS_GONE)))
+        assertErrorMessage(activity, R.string.peppy_google_messages_link_signin_page_closed)
+        assertTrue(webViewsIn(activity).isEmpty())
+
+        clickView(activity, R.id.google_messages_link_signin_error_retry)
+
+        val fresh = webViewOf(activity)
+        assertNotSame(oldWebView, fresh)
+        assertEquals(ACCOUNT_CHOOSER, shadowOf(fresh).lastLoadedUrl)
+        controller.destroy()
+    }
+
+    @Test
+    fun `error screen Cancel wipes sign-in cookies and finishes cancelled`() {
+        val controller = startSignInWithPairableLink(QueueExecutor())
+        val activity = controller.get()
+        val webView = webViewOf(activity)
+        seedSignInCookies()
+        shadowOf(webView).webViewClient.onRenderProcessGone(webView, null)
+
+        clickView(activity, R.id.google_messages_link_signin_error_cancel)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertFinishedWith(activity, "cancelled")
+        assertTrue(CookieManager.getInstance().getCookie(CONFIG_URL).isNullOrEmpty())
+        controller.destroy()
+    }
+
+    @Test
+    fun `renderer loss after cookie capture does not show error UI`() {
+        val pairing = QueueExecutor()
+        val controller = startSignInWithPairableLink(pairing)
+        val activity = controller.get()
+        val webView = webViewOf(activity)
+        seedSignInCookies()
+        finishConfigPage(activity)
+
+        shadowOf(webView).webViewClient.onRenderProcessGone(webView, null)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertEquals(1, pairing.size)
+        assertEquals(activity.getString(R.string.peppy_google_messages_link_signin_finishing), loadingText(activity))
+        assertTrue(descendantViews(activity.window.decorView).none { it.id == R.id.google_messages_link_signin_error })
+        controller.destroy()
+    }
+
+    @Test
+    fun `destroy after renderer loss still wipes sign-in cookies`() {
+        val controller = startSignInWithPairableLink(QueueExecutor())
+        val activity = controller.get()
+        val webView = webViewOf(activity)
+        seedSignInCookies()
+        shadowOf(webView).webViewClient.onRenderProcessGone(webView, null)
+
+        controller.destroy()
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertTrue(CookieManager.getInstance().getCookie(CONFIG_URL).isNullOrEmpty())
+        assertNextLeaseAvailable()
+    }
+
+    @Test
+    fun `config page without sign-in cookies records cookies_missing`() {
+        val controller = startSignInWithPairableLink(QueueExecutor())
+        val activity = controller.get()
+
+        val diagnostics = withDiagnostics { finishConfigPage(activity) }
+
+        assertFinishedWith(activity, "cookies_missing")
+        assertTrue(diagnostics.contains(diagnosticLine(COOKIES_MISSING)))
+        controller.destroy()
+    }
+
+    @Test
+    fun `dark and light switch keeps the live WebView and sign-in cookies`() {
+        val controller = startSignInWithPairableLink(QueueExecutor())
+        val activity = controller.get()
+        val webView = webViewOf(activity)
+        val reloadBeforeRebuild = viewWithId(activity, R.id.google_messages_link_signin_reload)
+        reloadBeforeRebuild.requestFocus()
+        assertTrue(reloadBeforeRebuild.hasFocus())
+        seedSignInCookies()
+        val dark = Configuration(activity.resources.configuration).apply {
+            uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or Configuration.UI_MODE_NIGHT_YES
+        }
+
+        controller.configurationChange(dark)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertFalse(activity.isFinishing)
+        assertSame(webView, webViewOf(activity))
+        assertTrue(viewWithId(activity, R.id.google_messages_link_signin_reload).hasFocus())
+        assertFalse(CookieManager.getInstance().getCookie(CONFIG_URL).isNullOrEmpty())
+        controller.destroy()
+    }
+
+    private fun withDiagnostics(block: () -> Unit): List<String> {
+        val diagnostics = mutableListOf<String>()
+        SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, diagnostics::add, recordingThread = Thread.currentThread()) {
+            block()
+        }
+        return diagnostics
+    }
+
+    private fun diagnosticLine(code: Int) = "event=27 session=1 timestamp_ms=10 trace=0 29=$code"
+
+    private fun request(url: String, mainFrame: Boolean, method: String = "GET"): WebResourceRequest = object : WebResourceRequest {
+        override fun getUrl(): Uri = Uri.parse(url)
+        override fun isForMainFrame(): Boolean = mainFrame
+        override fun isRedirect(): Boolean = false
+        override fun hasGesture(): Boolean = false
+        override fun getMethod(): String = method
+        override fun getRequestHeaders(): Map<String, String> = emptyMap()
+    }
+
+    // Runs the interception on a real background thread; the blocked-notice work is queued to the main looper.
+    private fun interceptOnBackgroundThread(
+        client: WebViewClient,
+        webView: WebView,
+        request: WebResourceRequest,
+    ): WebResourceResponse? {
+        val result = AtomicReference<WebResourceResponse?>()
+        val worker = Thread { result.set(client.shouldInterceptRequest(webView, request)) }
+        worker.start()
+        worker.join(1_000)
+        assertFalse("interception did not finish", worker.isAlive)
+        return result.get()
+    }
+
+    private fun viewWithId(activity: Activity, id: Int): View =
+        descendantViews(activity.window.decorView).single { it.id == id }
+
+    private fun clickView(activity: Activity, id: Int) {
+        viewWithId(activity, id).performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    private fun webViewsIn(activity: Activity): List<WebView> =
+        descendantViews(activity.window.decorView).filterIsInstance<WebView>().toList()
+
+    private fun assertErrorMessage(activity: Activity, messageRes: Int) {
+        val message = viewWithId(activity, R.id.google_messages_link_signin_error_message) as TextView
+        assertEquals(activity.getString(messageRes), message.text.toString())
+    }
+
     private fun startSignInWithPairableLink(
         pairing: QueueExecutor,
         onPair: () -> Unit = {},
@@ -447,6 +1048,34 @@ class LinkSignInActivityTest : GatewayTestBase() {
         fun runAll() { while (tasks.isNotEmpty()) tasks.removeFirst().run() }
     }
 
+    private class DelayedCookieManager(
+        private val delegate: CookieManager,
+        private val onRemoveAll: () -> Unit = {},
+    ) : CookieManager() {
+        var callback: ValueCallback<Boolean>? = null
+        override fun removeAllCookies(callback: ValueCallback<Boolean>?) {
+            onRemoveAll()
+            this.callback = callback
+        }
+        fun complete() {
+            delegate.removeAllCookies(callback)
+            callback = null
+        }
+        override fun setAcceptCookie(accept: Boolean) = delegate.setAcceptCookie(accept)
+        override fun acceptCookie(): Boolean = delegate.acceptCookie()
+        override fun setAcceptThirdPartyCookies(webView: WebView, accept: Boolean) = delegate.setAcceptThirdPartyCookies(webView, accept)
+        override fun acceptThirdPartyCookies(webView: WebView): Boolean = delegate.acceptThirdPartyCookies(webView)
+        override fun setCookie(url: String, value: String) = delegate.setCookie(url, value)
+        override fun setCookie(url: String, value: String, callback: ValueCallback<Boolean>?) = delegate.setCookie(url, value, callback)
+        override fun getCookie(url: String): String? = delegate.getCookie(url)
+        override fun removeSessionCookie() = delegate.removeSessionCookie()
+        override fun removeSessionCookies(callback: ValueCallback<Boolean>?) = delegate.removeSessionCookies(callback)
+        override fun removeAllCookie() = delegate.removeAllCookie()
+        override fun hasCookies(): Boolean = delegate.hasCookies()
+        override fun removeExpiredCookie() = delegate.removeExpiredCookie()
+        override fun flush() = delegate.flush()
+    }
+
     private class ControlledStartup {
         private val captured = CountDownLatch(1)
         private lateinit var task: () -> Unit
@@ -490,6 +1119,15 @@ class LinkSignInActivityTest : GatewayTestBase() {
 
     private companion object {
         const val CONFIG_URL = "https://messages.google.com/web/config"
+        const val ACCOUNT_CHOOSER = "https://accounts.google.com/AccountChooser?continue=$CONFIG_URL"
+        const val ACCOUNT_URL = "https://accounts.google.com/ServiceLogin"
+        const val BLOCKED_URL = "https://evil.example/"
+        const val NAVIGATION_BLOCKED = 366
+        const val SUBFRAME_BLOCKED = 367
+        const val LOAD_ERROR = 368
+        const val HTTP_ERROR = 369
+        const val RENDER_PROCESS_GONE = 370
+        const val COOKIES_MISSING = 371
         val SIGN_IN_COOKIES = listOf("OSID=o", "SID=s", "HSID=h", "SSID=ss", "APISID=a", "SAPISID=sa")
     }
 }

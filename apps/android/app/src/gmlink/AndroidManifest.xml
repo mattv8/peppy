@@ -2,7 +2,7 @@
     <application>
         <activity
             android:name="dev.peppy.mobile.googlemessages.LinkSignInActivity"
-            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|fontScale|density"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|fontScale|density|uiMode"
             android:exported="false"
             android:theme="@style/GoogleMessagesLinkSignInTheme"
             android:windowSoftInputMode="adjustResize" />

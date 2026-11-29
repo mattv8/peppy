@@ -2,4 +2,22 @@
 <resources>
     <item name="google_messages_link_signin_loading" type="id" />
     <item name="google_messages_link_signin_host" type="id" />
+    <item name="google_messages_link_signin_root" type="id" />
+    <item name="google_messages_link_signin_header" type="id" />
+    <item name="google_messages_link_signin_reload" type="id" />
+    <item name="google_messages_link_signin_start_over" type="id" />
+    <item name="google_messages_link_signin_progress" type="id" />
+    <item name="google_messages_link_signin_notice" type="id" />
+    <item name="google_messages_link_signin_notice_text" type="id" />
+    <item name="google_messages_link_signin_notice_start_over" type="id" />
+    <item name="google_messages_link_signin_notice_dismiss" type="id" />
+    <item name="google_messages_link_signin_webview" type="id" />
+    <item name="google_messages_link_signin_bottom_bar" type="id" />
+    <item name="google_messages_link_signin_cancel" type="id" />
+    <item name="google_messages_link_signin_error" type="id" />
+    <item name="google_messages_link_signin_error_title" type="id" />
+    <item name="google_messages_link_signin_error_message" type="id" />
+    <item name="google_messages_link_signin_error_retry" type="id" />
+    <item name="google_messages_link_signin_error_cancel" type="id" />
+    <item name="google_messages_link_signin_status" type="id" />
 </resources>
