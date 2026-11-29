@@ -13,7 +13,8 @@ import uniffi.peppy_mobile_bindings.NativeRcsMappingVerification
 import uniffi.peppy_mobile_bindings.NativeRcsReceiveOwner
 import uniffi.peppy_mobile_bindings.NativeRcsSendPreparation
 import uniffi.peppy_mobile_bindings.NativeRcsTargetDecision
-import uniffi.peppy_mobile_bindings.gatewayClassifyRcsTarget
+import uniffi.peppy_mobile_bindings.NativeRcsTargetVerdict
+import uniffi.peppy_mobile_bindings.gatewayClassifyRcsTargetVerdict
 import uniffi.peppy_mobile_bindings.gatewayNextRcsContextTuple
 import uniffi.peppy_mobile_bindings.gatewayNextRcsMappingRevision
 import uniffi.peppy_mobile_bindings.gatewayIssueRcsMediaPermit
@@ -323,7 +324,7 @@ private class GeneratedNativeRcsCorePort(private val client: NativeClient) : Nat
     }
 
     override fun classifyTarget(conversationId: String, recipient: String, snapshotJson: String, nowMs: Long) =
-        nativeRcsTarget(gatewayClassifyRcsTarget(client, conversationId, recipient, snapshotJson, nowMs))
+        recordedTarget(gatewayClassifyRcsTargetVerdict(client, conversationId, recipient, snapshotJson, nowMs))
 
     override fun prepare(commandId: String, nowMs: Long) = GeneratedNativeRcsPreparationPort(gatewayPrepareNativeRcsSend(client, commandId, nowMs))
     override fun recordTransportAcknowledged(commandId: String, ackAtMs: Long) = gatewayRecordRcsTransportAck(client, commandId, ackAtMs)
@@ -380,6 +381,11 @@ internal fun nativeRcsMappingVerification(value: NativeRcsMappingVerification) =
     NativeRcsMappingVerification.MAPPED -> RcsNativeMappingVerification.Mapped
     NativeRcsMappingVerification.GOOGLE_CONVERSATION_AMBIGUOUS -> RcsNativeMappingVerification.GoogleConversationAmbiguous
     NativeRcsMappingVerification.REFUSED -> RcsNativeMappingVerification.Refused
+}
+
+internal fun recordedTarget(verdict: NativeRcsTargetVerdict): RcsNativeTarget {
+    verdict.reasons.forEach { recordGoogleMessagesLinkEvent(it.kind, it.code, 0L) }
+    return nativeRcsTarget(verdict.decision)
 }
 
 internal fun nativeRcsTarget(target: NativeRcsTargetDecision): RcsNativeTarget = when (target) {

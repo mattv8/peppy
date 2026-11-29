@@ -10,7 +10,8 @@ internal class BlockedSendRetry(
     private val retry: () -> Unit,
 ) {
     private val lock = Any()
-    private val backoff = RunBackoff()
+    private val delaysMs: LongArray = DEFAULT_DELAYS_MS
+    private var retryIndex = 0
     private var blocked = false
     private var armed = false
     private var stopped = false
@@ -24,7 +25,7 @@ internal class BlockedSendRetry(
     /** A send got through, so the next refusal starts from the shortest delay. */
     fun progressed() = synchronized(lock) {
         blocked = false
-        backoff.reset()
+        retryIndex = 0
     }
 
     fun stop() = synchronized(lock) { stopped = true }
@@ -34,7 +35,7 @@ internal class BlockedSendRetry(
             if (newlyBlocked) blocked = true
             if (stopped || armed || !blocked) return
             armed = true
-            backoff.nextDelayMillis()
+            delaysMs[retryIndex].also { retryIndex = (retryIndex + 1).coerceAtMost(delaysMs.lastIndex) }
         }
         schedule(delayMs, ::fire)
     }
@@ -47,8 +48,12 @@ internal class BlockedSendRetry(
         val waiting = sendWaiting()
         synchronized(lock) {
             blocked = waiting
-            if (!waiting) backoff.reset()
+            if (!waiting) retryIndex = 0
         }
         if (waiting) retry()
+    }
+
+    private companion object {
+        val DEFAULT_DELAYS_MS = longArrayOf(15_000L, 30_000L, 60_000L, 120_000L)
     }
 }

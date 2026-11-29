@@ -12,6 +12,8 @@ import org.robolectric.annotation.Config
 import uniffi.peppy_mobile_bindings.MobileBindingsException
 import uniffi.peppy_mobile_bindings.NativeRcsMappingVerification
 import uniffi.peppy_mobile_bindings.NativeRcsTargetDecision
+import uniffi.peppy_mobile_bindings.NativeRcsTargetReason
+import uniffi.peppy_mobile_bindings.NativeRcsTargetVerdict
 import uniffi.peppy_mobile_bindings.gatewayNextRcsContextTuple
 import uniffi.peppy_mobile_bindings.gatewayNextRcsMappingRevision
 import uniffi.peppy_mobile_bindings.gatewayPrepareNativeRcsSend
@@ -20,6 +22,24 @@ import uniffi.peppy_mobile_bindings.gatewayRecordRcsOutcomeUnknown
 import uniffi.peppy_mobile_bindings.gatewayVerifyRcsGroupRoute
 
 class RcsNativeCoreAdapterTest {
+    @Test fun `target verdict records every fixed reason and preserves the decision`() {
+        val codes = listOf(
+            "route_unavailable", "snapshot_malformed", "snapshot_binding", "region_unavailable",
+            "recipient_invalid", "recipient_not_indexed", "record_invalid", "record_unknown",
+            "record_target_capable_unknown", "ambiguous", "unsupported_short_code", "unsupported_own_number",
+            "facts_inconsistent", "go_unknown", "type_unknown", "status_unknown", "self_unconfirmed",
+            "peer_count_mismatch", "eligible_not_phone",
+        )
+        val reasons = codes.mapIndexed { index, code -> NativeRcsTargetReason(if (index < 12) "target" else "target_record", code) }
+        val records = mutableListOf<String>()
+        dev.peppy.mobile.diagnostics.SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, records::add) {
+            assertEquals(RcsNativeTarget.Unknown, recordedTarget(NativeRcsTargetVerdict(NativeRcsTargetDecision.Unknown, reasons)))
+            assertEquals(RcsNativeTarget.CarrierOnly, recordedTarget(NativeRcsTargetVerdict(NativeRcsTargetDecision.NotFoundComplete, emptyList())))
+            assertEquals(RcsNativeTarget.Found("google", "token"), recordedTarget(NativeRcsTargetVerdict(NativeRcsTargetDecision.Found("google", "token"), emptyList())))
+        }
+        assertEquals((342L..360L).map { "event=27 session=1 timestamp_ms=10 trace=0 29=$it" }, records)
+    }
+
     @Test fun `a send verification forwards the command and the opaque observation`() {
         val port = FakePort()
 
