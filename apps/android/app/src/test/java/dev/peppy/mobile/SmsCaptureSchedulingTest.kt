@@ -21,6 +21,7 @@ import dev.peppy.mobile.sms.SmsCaptureDebouncer
 import dev.peppy.mobile.sms.SmsCaptureLifecycle
 import dev.peppy.mobile.sms.smsCaptureDebouncePolicy
 import dev.peppy.mobile.sms.smsReadGranted
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -305,13 +306,13 @@ class SmsCaptureSchedulingTest {
     }
 
     @Test fun diagnosticContinuationRecordsHintReasonWithoutChangingTheTwoQueuedRequests() {
-        val events = mutableListOf<String>()
+        val events = CopyOnWriteArrayList<String>()
         SmsCaptureWork.runner = SmsCaptureRunner {
             SmsCaptureWork.enqueueObserver(context)
             SmsCaptureSummary()
         }
 
-        val result = SyncDiagnostics.withTestConfiguration(true, { 100L }, { 1L }, events::add) {
+        val result = SyncDiagnostics.withTestConfiguration(true, { 100L }, { 1L }, events::add, recordingThread = null) {
             TestListenableWorkerBuilder<SmsCaptureWorker>(context).build().startWork().get()
         }
 
@@ -328,11 +329,12 @@ class SmsCaptureSchedulingTest {
             { error("clock should not be read") },
             { error("cpu should not be read") },
             { error("sink should not be called") },
+            recordingThread = null,
         ) {
             TestListenableWorkerBuilder<SmsCaptureWorker>(context).build().startWork().get()
         }
-        val events = mutableListOf<String>()
-        val enabled = SyncDiagnostics.withTestConfiguration(true, { 100L }, { 1L }, events::add) {
+        val events = CopyOnWriteArrayList<String>()
+        val enabled = SyncDiagnostics.withTestConfiguration(true, { 100L }, { 1L }, events::add, recordingThread = null) {
             TestListenableWorkerBuilder<SmsCaptureWorker>(context).build().startWork().get()
         }
 
@@ -405,7 +407,7 @@ class SmsCaptureSchedulingTest {
 
     @Test fun workerRejectsPriorSessionAttributionAndDoesNotMeasureAZeroDelay() {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val events = mutableListOf<String>()
+        val events = CopyOnWriteArrayList<String>()
         val input = Data.Builder()
             .putLong(SmsCaptureWork.DIAGNOSTIC_TRACE_ID, 77L)
             .putLong(SmsCaptureWork.DIAGNOSTIC_SESSION, 1L)
@@ -415,7 +417,7 @@ class SmsCaptureSchedulingTest {
         val previous = SmsCaptureWork.runner
         SmsCaptureWork.runner = SmsCaptureRunner { SmsCaptureSummary() }
         try {
-            SyncDiagnostics.withTestConfiguration(true, { 100L }, { 1L }, events::add, sessionToken = 2L) {
+            SyncDiagnostics.withTestConfiguration(true, { 100L }, { 1L }, events::add, sessionToken = 2L, recordingThread = null) {
                 val worker = TestListenableWorkerBuilder<SmsCaptureWorker>(context).setInputData(input).build()
                 assertEquals(androidx.work.ListenableWorker.Result.success(), worker.startWork().get())
             }
@@ -429,13 +431,13 @@ class SmsCaptureSchedulingTest {
     }
 
     @Test fun workerAcceptsOnlySameSessionNonfutureQueueMetadata() {
-        val events = mutableListOf<String>()
+        val events = CopyOnWriteArrayList<String>()
         SmsCaptureWork.runner = SmsCaptureRunner { SmsCaptureSummary() }
         val valid = diagnosticInput(trace = 11, session = 7, enqueuedMs = 0)
         val future = diagnosticInput(trace = 12, session = 7, enqueuedMs = 101)
         val oldSession = diagnosticInput(trace = 13, session = 6, enqueuedMs = 0)
 
-        SyncDiagnostics.withTestConfiguration(true, { 100L }, { 1L }, events::add, sessionToken = 7L) {
+        SyncDiagnostics.withTestConfiguration(true, { 100L }, { 1L }, events::add, sessionToken = 7L, recordingThread = null) {
             listOf(valid, Data.EMPTY, future, oldSession).forEach { input ->
                 val worker = TestListenableWorkerBuilder<SmsCaptureWorker>(context).setInputData(input).build()
                 assertEquals(androidx.work.ListenableWorker.Result.success(), worker.startWork().get())

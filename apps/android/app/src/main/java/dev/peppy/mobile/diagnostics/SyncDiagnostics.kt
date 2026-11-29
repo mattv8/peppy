@@ -40,25 +40,34 @@ internal object SyncDiagnostics {
         recordingThread = null,
     )
 
-    val enabled: Boolean get() = configuration.enabled
+    private fun Configuration.acceptsCurrentThread(): Boolean =
+        enabled && (recordingThread == null || recordingThread === Thread.currentThread())
+
+    val enabled: Boolean get() = configuration.acceptsCurrentThread()
 
     internal fun configureRuntime(enabled: Boolean, sink: (String) -> Unit) {
         val current = configuration
         configuration = current.copy(enabled = enabled, sink = sink, sessionToken = null, recordingThread = null)
     }
 
-    fun nowMs(): Long = if (enabled) configuration.clock() else 0L
+    fun nowMs(): Long {
+        val current = configuration
+        return if (current.acceptsCurrentThread()) current.clock() else 0L
+    }
 
     fun newTraceId(): Long = if (enabled) sequence.getAndIncrement() else 0L
 
     fun currentTraceId(): Long = if (enabled) trace.get() ?: 0L else 0L
 
     /** Process-local token; persisted work must compare it before using elapsed-time metadata. */
-    fun currentSessionToken(): Long = if (enabled) configuration.sessionToken ?: sessionToken() else 0L
+    fun currentSessionToken(): Long {
+        val current = configuration
+        return if (current.acceptsCurrentThread()) current.sessionToken ?: sessionToken() else 0L
+    }
 
     fun record(event: SyncTraceEvent, vararg fields: Pair<SyncTraceField, Long>) {
         val current = configuration
-        if (!current.enabled || (current.recordingThread != null && current.recordingThread !== Thread.currentThread())) return
+        if (!current.acceptsCurrentThread()) return
         try {
             val payload = buildString {
                 append("event=").append(event.code)
@@ -85,31 +94,33 @@ internal object SyncDiagnostics {
     }
 
     fun <T> measure(event: SyncTraceEvent, block: () -> T): T {
-        if (!enabled) return block()
-        val start = nowMs()
-        val startCpu = configuration.cpuMs()
+        val current = configuration
+        if (!current.acceptsCurrentThread()) return block()
+        val start = current.clock()
+        val startCpu = current.cpuMs()
         return try {
-            block().also { record(event, SyncTraceField.DURATION_MS to (nowMs() - start), SyncTraceField.CPU_MS to (configuration.cpuMs() - startCpu), SyncTraceField.SUCCESS to 1) }
+            block().also { record(event, SyncTraceField.DURATION_MS to (current.clock() - start), SyncTraceField.CPU_MS to (current.cpuMs() - startCpu), SyncTraceField.SUCCESS to 1) }
         } catch (error: Throwable) {
-            record(event, SyncTraceField.DURATION_MS to (nowMs() - start), SyncTraceField.CPU_MS to (configuration.cpuMs() - startCpu), SyncTraceField.SUCCESS to 0)
+            record(event, SyncTraceField.DURATION_MS to (current.clock() - start), SyncTraceField.CPU_MS to (current.cpuMs() - startCpu), SyncTraceField.SUCCESS to 0)
             throw error
         }
     }
 
     internal fun <T> measurePhase(phase: Long, errorKind: (Throwable) -> Long = { 0 }, block: () -> T): T {
-        if (!enabled) return block()
-        val start = nowMs(); val startCpu = configuration.cpuMs()
+        val current = configuration
+        if (!current.acceptsCurrentThread()) return block()
+        val start = current.clock(); val startCpu = current.cpuMs()
         return try {
-            block().also { record(SyncTraceEvent.GATEWAY_PHASE, SyncTraceField.PHASE to phase, SyncTraceField.DURATION_MS to (nowMs() - start), SyncTraceField.CPU_MS to (configuration.cpuMs() - startCpu), SyncTraceField.SUCCESS to 1) }
+            block().also { record(SyncTraceEvent.GATEWAY_PHASE, SyncTraceField.PHASE to phase, SyncTraceField.DURATION_MS to (current.clock() - start), SyncTraceField.CPU_MS to (current.cpuMs() - startCpu), SyncTraceField.SUCCESS to 1) }
         } catch (error: Throwable) {
-            record(SyncTraceEvent.GATEWAY_PHASE, SyncTraceField.PHASE to phase, SyncTraceField.DURATION_MS to (nowMs() - start), SyncTraceField.CPU_MS to (configuration.cpuMs() - startCpu), SyncTraceField.SUCCESS to 0, SyncTraceField.CORE_ERROR to errorKind(error))
+            record(SyncTraceEvent.GATEWAY_PHASE, SyncTraceField.PHASE to phase, SyncTraceField.DURATION_MS to (current.clock() - start), SyncTraceField.CPU_MS to (current.cpuMs() - startCpu), SyncTraceField.SUCCESS to 0, SyncTraceField.CORE_ERROR to errorKind(error))
             throw error
         }
     }
 
     internal fun <T> measureStage(event: SyncTraceEvent, stage: Long, block: () -> T): T {
         val current = configuration
-        if (!current.enabled) return block()
+        if (!current.acceptsCurrentThread()) return block()
         val start = runCatching(current.clock).getOrNull()
         val startCpu = runCatching(current.cpuMs).getOrNull()
         return try {
@@ -127,7 +138,7 @@ internal object SyncDiagnostics {
         block: () -> T,
     ): T {
         val current = configuration
-        if (!current.enabled) return block()
+        if (!current.acceptsCurrentThread()) return block()
         val start = runCatching(current.clock).getOrNull()
         val startCpu = runCatching(current.cpuMs).getOrNull()
         var succeeded = false
@@ -154,7 +165,7 @@ internal object SyncDiagnostics {
 
     internal fun <T> measureAccumulated(onMeasured: (durationMs: Long, cpuMs: Long) -> Unit, block: () -> T): T {
         val current = configuration
-        if (!current.enabled) return block()
+        if (!current.acceptsCurrentThread()) return block()
         val start = runCatching(current.clock).getOrNull()
         val startCpu = runCatching(current.cpuMs).getOrNull()
         return try {
@@ -183,21 +194,22 @@ internal object SyncDiagnostics {
     }
 
     internal fun <T> measureNativeOpen(cold: Boolean, succeeded: (T) -> Boolean = { true }, block: () -> T): T {
-        if (!enabled) return block()
-        val start = nowMs(); val startCpu = configuration.cpuMs()
+        val current = configuration
+        if (!current.acceptsCurrentThread()) return block()
+        val start = current.clock(); val startCpu = current.cpuMs()
         return try {
             block().also { result ->
-                if (cold || !succeeded(result)) record(SyncTraceEvent.NATIVE_OPEN, SyncTraceField.COLD to if (cold) 1 else 0, SyncTraceField.DURATION_MS to (nowMs() - start), SyncTraceField.CPU_MS to (configuration.cpuMs() - startCpu), SyncTraceField.SUCCESS to if (succeeded(result)) 1 else 0)
+                if (cold || !succeeded(result)) record(SyncTraceEvent.NATIVE_OPEN, SyncTraceField.COLD to if (cold) 1 else 0, SyncTraceField.DURATION_MS to (current.clock() - start), SyncTraceField.CPU_MS to (current.cpuMs() - startCpu), SyncTraceField.SUCCESS to if (succeeded(result)) 1 else 0)
             }
         } catch (error: Throwable) {
-            record(SyncTraceEvent.NATIVE_OPEN, SyncTraceField.COLD to if (cold) 1 else 0, SyncTraceField.DURATION_MS to (nowMs() - start), SyncTraceField.CPU_MS to (configuration.cpuMs() - startCpu), SyncTraceField.SUCCESS to 0)
+            record(SyncTraceEvent.NATIVE_OPEN, SyncTraceField.COLD to if (cold) 1 else 0, SyncTraceField.DURATION_MS to (current.clock() - start), SyncTraceField.CPU_MS to (current.cpuMs() - startCpu), SyncTraceField.SUCCESS to 0)
             throw error
         }
     }
 
-    /** @param recordingThread confines a synchronous test sink to its installing thread; production never sets it. */
+    /** @param recordingThread confines a synchronous test sink and timing reads to its installing thread by default; pass null only for tests that intentionally observe worker threads. Production never sets it. */
     @VisibleForTesting
-    internal fun <T> withTestConfiguration(enabled: Boolean, clock: () -> Long, cpuMs: () -> Long, sink: (String) -> Unit, sessionToken: Long = 1L, recordingThread: Thread? = null, block: () -> T): T {
+    internal fun <T> withTestConfiguration(enabled: Boolean, clock: () -> Long, cpuMs: () -> Long, sink: (String) -> Unit, sessionToken: Long = 1L, recordingThread: Thread? = Thread.currentThread(), block: () -> T): T {
         val previous = configuration
         configuration = Configuration(enabled, clock, cpuMs, sink, sessionToken, recordingThread)
         return try { block() } finally { configuration = previous; trace.remove() }

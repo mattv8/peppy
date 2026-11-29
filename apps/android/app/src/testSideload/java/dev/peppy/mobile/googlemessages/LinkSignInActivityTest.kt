@@ -35,7 +35,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
-import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
@@ -377,9 +377,9 @@ class LinkSignInActivityTest : GatewayTestBase() {
         val webView = webViewOf(activity)
         val client = shadowOf(webView).webViewClient
         val notice = viewWithId(activity, R.id.google_messages_link_signin_notice)
-        val diagnostics = Collections.synchronizedList(mutableListOf<String>())
+        val diagnostics = CopyOnWriteArrayList<String>()
 
-        SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, diagnostics::add) {
+        SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, diagnostics::add, recordingThread = null) {
             assertNull(client.shouldInterceptRequest(webView, request(ACCOUNT_URL, true)))
 
             val response = interceptOnBackgroundThread(client, webView, request(BLOCKED_URL, true, "POST"))
@@ -406,9 +406,9 @@ class LinkSignInActivityTest : GatewayTestBase() {
         val webView = webViewOf(activity)
         val client = shadowOf(webView).webViewClient
         val notice = viewWithId(activity, R.id.google_messages_link_signin_notice)
-        val diagnostics = Collections.synchronizedList(mutableListOf<String>())
+        val diagnostics = CopyOnWriteArrayList<String>()
 
-        SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, diagnostics::add) {
+        SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, diagnostics::add, recordingThread = null) {
             assertNotNull(interceptOnBackgroundThread(client, webView, request(BLOCKED_URL, true, "POST")))
             viewWithId(activity, R.id.google_messages_link_signin_cancel).performClick()
             shadowOf(Looper.getMainLooper()).idle()
