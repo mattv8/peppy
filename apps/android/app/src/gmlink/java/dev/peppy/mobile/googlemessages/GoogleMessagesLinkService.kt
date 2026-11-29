@@ -91,14 +91,19 @@ class GoogleMessagesLinkService : Service() {
     private var bootstrapLease: LinkHandleLease? = null
     private var bootstrap: RcsLinkBootstrap? = null
     private lateinit var targetedBootstrap: RcsTargetedBootstrapDrain
-    @Volatile private var lastBootstrapAtMs = 0L
+    @Volatile private var lastBootstrapAtMs: Long? = null
     private val readinessLock = Any()
     private var readinessScheduled = false
     private var readinessPending = false
     private val blockedSendRetry = BlockedSendRetry(
         schedule = { delayMs, task -> BLOCKED_SEND_RETRY_SCHEDULER.schedule(task, delayMs, TimeUnit.MILLISECONDS) },
         sendWaiting = ::nativeSendWaiting,
-        retry = { if (isCurrent(lifecycleGeneration)) requestRcsBootstrap() },
+        retry = {
+            if (isCurrent(lifecycleGeneration)) {
+                recordGoogleMessagesLinkEvent("readiness", "retry_timer", 0L)
+                requestRcsBootstrap()
+            }
+        },
     )
     private val receiveSweepLock = Any()
     private var receiveRunGeneration = 0L
@@ -479,16 +484,17 @@ class GoogleMessagesLinkService : Service() {
             return
         }
         reconcileRcsGroups(bootstrapLease)
-        val now = deps.currentTimeMillis()
-        if (now - lastBootstrapAtMs >= FULL_BOOTSTRAP_INTERVAL_MS && bootstrap.run() == RcsBootstrapResult.COMPLETE) {
-            lastBootstrapAtMs = now
-        }
-        targetedBootstrap.drainNow()
-        sweepOwnedConversations(generation)
         nativeRcsSendWork.start()
         reactionWork.start()
         mediaRcsSendWork.start()
         mediaRcsReceiveWork.start()
+        val now = deps.currentTimeMillis()
+        val lastBootstrap = lastBootstrapAtMs
+        if ((lastBootstrap == null || now - lastBootstrap >= FULL_BOOTSTRAP_INTERVAL_MS) && bootstrap.run() != RcsBootstrapResult.STOPPED) {
+            lastBootstrapAtMs = now
+        }
+        targetedBootstrap.drainNow()
+        sweepOwnedConversations(generation)
     }
 
     private fun offerTargetedBootstrap(googleConversationId: String) {

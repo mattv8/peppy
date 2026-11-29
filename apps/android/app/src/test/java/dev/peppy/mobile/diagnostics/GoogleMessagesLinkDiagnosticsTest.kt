@@ -12,6 +12,28 @@ import org.robolectric.shadows.ShadowLog
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class GoogleMessagesLinkDiagnosticsTest {
+    @Test fun `target and readiness diagnostics retain assigned codes`() {
+        val pairs = listOf(
+            "target" to "route_unavailable", "target" to "snapshot_malformed",
+            "target" to "snapshot_binding", "target" to "region_unavailable",
+            "target" to "recipient_invalid", "target" to "recipient_not_indexed",
+            "target" to "record_invalid", "target" to "record_unknown",
+            "target" to "record_target_capable_unknown", "target" to "ambiguous",
+            "target" to "unsupported_short_code", "target" to "unsupported_own_number",
+            "target_record" to "facts_inconsistent", "target_record" to "go_unknown",
+            "target_record" to "type_unknown", "target_record" to "status_unknown",
+            "target_record" to "self_unconfirmed", "target_record" to "peer_count_mismatch",
+            "target_record" to "eligible_not_phone", "target" to "go_refused",
+            "target" to "classifier_failed", "readiness" to "retry_timer",
+            "index" to "absence_blocked", "index" to "absence_clear",
+        )
+        pairs.forEachIndexed { index, pair ->
+            assertEquals(342L + index, GoogleMessagesLinkDiagnosticReason.codes[pair])
+        }
+        val values = GoogleMessagesLinkDiagnosticReason.codes.values
+        assertEquals(values.size, values.toSet().size)
+    }
+
     @Test fun `typing diagnostic reasons retain their assigned codes`() {
         val pairs = listOf(
             "typing" to "projection_ignored", "typing" to "conversation_unknown",

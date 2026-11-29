@@ -231,6 +231,17 @@ class RcsNativeGoAdapterTest {
         assertEquals(1, classifierCalls)
     }
 
+    @Test fun `classification diagnostics distinguish go refusal and classifier failure`() {
+        listOf(false to 361L, true to 362L).forEach { (guarded, reason) ->
+            val port = adapter(FakeHandle().apply { this.guarded = guarded })
+            val records = mutableListOf<String>()
+            dev.peppy.mobile.diagnostics.SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, records::add) {
+                assertEquals(null, port.classifyTarget("ticket") { error("private") })
+            }
+            assertEquals(listOf("event=27 session=1 timestamp_ms=10 trace=0 29=$reason"), records)
+        }
+    }
+
     @Test fun `revoke only accepts exact result codes`() {
         val handle = FakeHandle()
         val adapter = adapter(handle)

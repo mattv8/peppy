@@ -64,6 +64,7 @@ internal class RcsNativeGoAdapter(private val lease: LinkHandleLease) : RcsNativ
 
     override fun classifyTarget(ticketId: String, classify: (String) -> RcsNativeTarget): RcsNativeTarget? {
         var result: RcsNativeTarget? = null
+        var classifierFailed = false
         val completed = try {
             LinkRuntime.withCapturedLinkOperation(lease) { handle ->
                 handle.withNativeRcsTargetClassification(ticketId, NativeRcsTargetClassifier { snapshot ->
@@ -71,6 +72,8 @@ internal class RcsNativeGoAdapter(private val lease: LinkHandleLease) : RcsNativ
                         result = classify(snapshot)
                         true
                     } catch (failure: Throwable) {
+                        classifierFailed = true
+                        recordGoogleMessagesLinkEvent("target", "classifier_failed", 0L)
                         preserveInterruption(failure)
                         false
                     }
@@ -80,6 +83,7 @@ internal class RcsNativeGoAdapter(private val lease: LinkHandleLease) : RcsNativ
             preserveInterruption(failure)
             false
         }
+        if (!completed && !classifierFailed) recordGoogleMessagesLinkEvent("target", "go_refused", 0L)
         return result?.takeIf { completed }
     }
 

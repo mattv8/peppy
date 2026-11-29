@@ -86,6 +86,23 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
             assertEquals(1, sent)
         } finally { controller.destroy() }
     }
+
+    @Test fun `blocked send retry callback records timer wake`() {
+        installEngine(StatusHandle(UNLINKED_STATUS))
+        val controller = createService()
+        val records = mutableListOf<String>()
+        try {
+            val retry = GoogleMessagesLinkService::class.java.getDeclaredField("blockedSendRetry")
+                .apply { isAccessible = true }.get(controller.get())
+            @Suppress("UNCHECKED_CAST")
+            val callback = BlockedSendRetry::class.java.getDeclaredField("retry")
+                .apply { isAccessible = true }.get(retry) as () -> Unit
+            SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, records::add) { callback() }
+            assertTrue(records.any { it.endsWith("29=363") })
+        } finally {
+            controller.destroy()
+        }
+    }
     @Before
     fun setUp() {
         if (!unenrolled) enrollAndUnlock()
@@ -691,6 +708,78 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         assertEquals("ensures=1 rescans=0", "ensures=${handle.ensures.get()} rescans=${handle.rescans.get()}")
         controller.destroy()
         handle.allowRunReturn.countDown()
+    }
+
+    @Test fun `conversation update starts sends before transient bootstrap and throttles subsequent passes`() {
+        val events = mutableListOf<String>()
+        val handle = object : MutableStatusRunHandle() {
+            override fun ensureConversationIndex(): String = """{"code":"ok","index":"reused"}""".also { events += "ensure" }
+            override fun refreshConversationIndex(): String = """{"code":"ok"}""".also { events += "rescan" }
+        }
+        val executor = QueueExecutor()
+        var now = 1_000L
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            bootstrapExecutor = executor,
+            currentTimeMillis = { now },
+            bootstrapFactory = { _, _, _ -> emptyBootstrap(events, snapshot = "{}") },
+        )
+        installEngine(handle)
+        val controller = startService()
+        assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+        val work = RcsNativeSendWork(
+            enabled = { true }, candidates = { events += "send"; emptyList() },
+            execute = {}, current = { true }, executor = Executor(Runnable::run),
+        )
+        GoogleMessagesLinkService::class.java.getDeclaredField("nativeRcsSendWork").apply { isAccessible = true }.set(controller.get(), work)
+        try {
+            GoogleMessagesLinkService.onLinkEvent("conversation", "updated")
+            executor.runAll()
+            assertTrue(events.indexOf("send") in 0 until events.indexOf("snapshot"))
+            assertTrue("rescan" !in events)
+            assertEquals(1, events.count { it == "ensure" })
+            now += 299_999L
+            GoogleMessagesLinkService.onLinkEvent("conversation", "updated")
+            executor.runAll()
+            assertEquals(1, events.count { it == "snapshot" })
+            now += 1L
+            GoogleMessagesLinkService.onLinkEvent("conversation", "updated")
+            executor.runAll()
+            assertEquals(2, events.count { it == "snapshot" })
+        } finally {
+            controller.destroy()
+            handle.allowRunReturn.countDown()
+        }
+    }
+
+    @Test fun `stopped full bootstrap does not advance the interval`() {
+        val events = mutableListOf<String>()
+        val handle = object : MutableStatusRunHandle() {
+            override fun ensureConversationIndex() = """{"code":"ok","index":"reused"}"""
+        }
+        val executor = QueueExecutor()
+        var bootstrapCurrent = false
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            bootstrapExecutor = executor,
+            currentTimeMillis = { 1_000L },
+            bootstrapFactory = { _, _, _ -> emptyBootstrap(events, current = { bootstrapCurrent }) },
+        )
+        installEngine(handle)
+        val controller = startService()
+        assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+        try {
+            GoogleMessagesLinkService.onLinkEvent("conversation", "updated")
+            executor.runAll()
+            assertEquals(0, events.count { it == "snapshot" })
+            bootstrapCurrent = true
+            GoogleMessagesLinkService.onLinkEvent("conversation", "updated")
+            executor.runAll()
+            assertEquals(1, events.count { it == "snapshot" })
+        } finally {
+            controller.destroy()
+            handle.allowRunReturn.countDown()
+        }
     }
 
     @Test fun `full index scan invalidates the sweep memo before requesting a sweep`() {
@@ -1557,7 +1646,11 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         fun runAll() { while (tasks.isNotEmpty()) tasks.removeFirst().run() }
     }
 
-    private fun emptyBootstrap(events: MutableList<String>? = null) = RcsLinkBootstrap(
+    private fun emptyBootstrap(
+        events: MutableList<String>? = null,
+        snapshot: String = "{\"code\":\"conversation_candidate_snapshot\",\"complete\":true,\"conversations\":[]}",
+        current: () -> Boolean = { true },
+    ) = RcsLinkBootstrap(
         core = object : RcsBootstrapCorePort {
             override fun ownedGoogleIds() = setOf("owned")
             override fun resolve(candidates: List<Pair<String, String>>) = emptyList<uniffi.peppy_mobile_bindings.NativeRcsBootstrapResolution>()
@@ -1573,11 +1666,12 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         link = object : RcsBootstrapLinkPort {
             override fun candidateSnapshot(): String {
                 events?.add("snapshot")
-                return "{\"code\":\"conversation_candidate_snapshot\",\"complete\":true,\"conversations\":[]}"
+                return snapshot
             }
             override fun observe(request: String) = "{\"code\":\"ok\",\"observation\":\"proof\"}"
         },
         routeReader = { error("no candidates") },
+        current = current,
     )
 
     private companion object {
