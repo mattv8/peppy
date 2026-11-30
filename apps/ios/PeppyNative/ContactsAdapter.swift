@@ -261,7 +261,8 @@ public struct ContactsPass: Sendable {
         let currentAccess = try await provider.access()
         let authoritative = access == .full && currentAccess == .full && fetch.complete && !wasCancelled
         return ContactsPassInput(
-            reason: reason, access: currentAccess, contacts: fetch.contacts, containers: containers,
+            reason: reason, access: currentAccess,
+            contacts: access == .full && currentAccess != .full ? [] : fetch.contacts, containers: containers,
             cancelled: wasCancelled, limitExceeded: fetch.limitExceeded, authoritative: authoritative
         )
     }
@@ -276,18 +277,23 @@ import PeppyContactsHistory
 @available(iOS 13.0, *)
 public final class CNContactStoreProvider: ContactsProvider, @unchecked Sendable {
     private let store: CNContactStore
+    private let indexLock = NSLock()
+    private var cachedIndex: (token: Data, containers: [String: String])?
 
     public init(store: CNContactStore = CNContactStore()) { self.store = store }
 
     public func access() async throws -> ContactsAccess {
+        let result: ContactsAccess
         switch CNContactStore.authorizationStatus(for: .contacts) {
-        case .authorized: return .full
-        case .limited: return .limited
-        case .denied: return .denied
-        case .restricted: return .restricted
-        case .notDetermined: return .notDetermined
-        @unknown default: return .restricted
+        case .authorized: result = .full
+        case .limited: result = .limited
+        case .denied: result = .denied
+        case .restricted: result = .restricted
+        case .notDetermined: result = .notDetermined
+        @unknown default: result = .restricted
         }
+        if result != .full { indexLock.withLock { cachedIndex = nil } }
+        return result
     }
 
     public func containers() async throws -> [ContactContainer] {
@@ -325,37 +331,69 @@ public final class CNContactStoreProvider: ContactsProvider, @unchecked Sendable
         return ContactsConversion.platform(found, containerId: container?.identifier)
     }
 
-    /// Index only identifiers, then load a bounded slice of full records. Repeated passes do
-    /// not re-read all the earlier contacts' fields to reach their durable source-id cursor.
+    /// Index identifiers by container and hydrate a bounded page in chunks.
     public func fetchPage(after: String?, limit: Int, isCancelled: @Sendable () -> Bool) async throws -> ContactsPage {
         let deadline = ProcessInfo.processInfo.systemUptime + 5
-        var ids: [String] = []
+        let token = store.currentHistoryToken
+        let fullAccess = try await access() == .full
+        var index = indexLock.withLock { () -> [String: String]? in
+            guard fullAccess, let token, cachedIndex?.token == token else {
+                cachedIndex = nil
+                return nil
+            }
+            return cachedIndex?.containers
+        }
         var indexComplete = true
         var limitExceeded = false
-        let request = CNContactFetchRequest(keysToFetch: [CNContactIdentifierKey as CNKeyDescriptor])
-        request.unifyResults = false
-        try store.enumerateContacts(with: request) { contact, stop in
-            if isCancelled() { indexComplete = false; stop.pointee = true; return }
-            if ids.count >= ContactsLimits.maxContacts {
-                indexComplete = false; limitExceeded = true; stop.pointee = true; return
+        if index == nil {
+            var collected: [String: String] = [:]
+            for container in try store.containers(matching: nil) {
+                if isCancelled() { indexComplete = false; break }
+                let request = CNContactFetchRequest(keysToFetch: [CNContactIdentifierKey as CNKeyDescriptor])
+                request.unifyResults = false
+                request.predicate = CNContact.predicateForContactsInContainer(withIdentifier: container.identifier)
+                try store.enumerateContacts(with: request) { contact, stop in
+                    if isCancelled() { indexComplete = false; stop.pointee = true; return }
+                    if collected.count >= ContactsLimits.maxContacts {
+                        indexComplete = false; limitExceeded = true; stop.pointee = true; return
+                    }
+                    collected[contact.identifier] = container.identifier
+                }
+                if !indexComplete { break }
             }
-            ids.append(contact.identifier)
+            index = collected
+            if indexComplete, fullAccess, let token, store.currentHistoryToken == token,
+               try await access() == .full {
+                indexLock.withLock { cachedIndex = (token, collected) }
+            }
         }
         guard !isCancelled() else {
             return ContactsPage(contacts: [], nextCursor: after, hasMore: true, complete: false)
         }
-        let remaining = ids.sorted().filter { id in after.map { id > $0 } ?? true }
-        var contacts: [PlatformContact] = []
-        var cursor = after
-        var examined = 0
+        let containers = index ?? [:]
+        let remaining = containers.keys.sorted().filter { id in after.map { id > $0 } ?? true }
+        let pageLimit = ProcessInfo.processInfo.systemUptime >= deadline ? 1 : max(1, limit)
+        let selected = Array(remaining.prefix(pageLimit))
+        var found: [String: PlatformContact] = [:]
         var complete = indexComplete
-        for id in remaining.prefix(max(1, limit)) {
-            if isCancelled() || (examined > 0 && ProcessInfo.processInfo.systemUptime >= deadline) { break }
-            if let value = try await contact(id: id) { contacts.append(value) }
-            else { complete = false }
-            cursor = id
-            examined += 1
+        var examined = 0
+        while examined < selected.count && !isCancelled() {
+            if examined > 0 && ProcessInfo.processInfo.systemUptime >= deadline { break }
+            let chunk = Array(selected[examined..<min(examined + 25, selected.count)])
+            let request = CNContactFetchRequest(keysToFetch: ContactsConversion.scanKeys)
+            request.unifyResults = false
+            request.predicate = CNContact.predicateForContacts(withIdentifiers: chunk)
+            try store.enumerateContacts(with: request) { contact, stop in
+                if isCancelled() { stop.pointee = true; return }
+                found[contact.identifier] = ContactsConversion.platform(contact, containerId: containers[contact.identifier])
+            }
+            if isCancelled() { break }
+            examined += chunk.count
         }
+        let processed = selected.prefix(examined)
+        let contacts = processed.compactMap { found[$0] }
+        if contacts.count != examined { complete = false }
+        let cursor = processed.last ?? after
         return ContactsPage(contacts: contacts, nextCursor: cursor,
                             hasMore: examined < remaining.count || isCancelled(),
                             complete: complete && !isCancelled(), limitExceeded: limitExceeded)

@@ -138,6 +138,58 @@ struct EnrollmentInstallIntegrationTests {
         #expect(try await reopened.open().keysUnlocked)
     }
 
+    @MainActor @Test func rejectedSharedPhraseCanBeCorrectedOnSameInvitation() async throws {
+        let fixture = try EnrollmentInstallFixture()
+        let phone = try fixture.phoneInvitation(method: .sharedSecret)
+        let transport = RejectFirstProofTransport(base: InstallTransport(fixture: fixture, phone: phone))
+        let session = NativeSession(secureStore: InMemorySecureStore(), transport: transport,
+                                    databaseDirectory: temporaryDirectory(), allowLoopbackHTTP: false)
+        _ = try await session.beginPhoneEnrollment(qrPayload: phone.qrPayload, deviceName: "shared phone")
+        try phone.approve()
+        let coordinator = PhoneEnrollmentAttemptCoordinator()
+        let attempt = try #require(coordinator.beginScan())
+        let approved = try await session.phoneEnrollmentStatus()
+        #expect(approved.requiresSharedSecret && !approved.awaitingOwner)
+        _ = coordinator.received(approved, for: attempt)
+        #expect(coordinator.beginManualConfirmation() == attempt)
+        await #expect(throws: ClientError.server(status: 401, code: "invitation_proof_mismatch")) {
+            try await session.confirmPhoneEnrollment(sharedSecret: "incorrect shared phrase")
+        }
+        #expect(!coordinator.finishedConfirmation(for: attempt, outcome: .phraseReentry))
+        #expect(coordinator.activeAttempt == attempt && !coordinator.needsRescan && !coordinator.canRetryConfirmation)
+        #expect(coordinator.beginManualConfirmation() == attempt)
+        let installed = try await session.confirmPhoneEnrollment(sharedSecret: EnrollmentInstallFixture.phrase)
+        #expect(coordinator.finishedConfirmation(for: attempt, outcome: .succeeded))
+        #expect(installed.keysUnlocked)
+        let bodies = await transport.confirmations
+        #expect(bodies.count == 2 && bodies[0] != bodies[1])
+    }
+
+    @MainActor @Test func ambiguousSharedPhraseFailureRetriesIdenticalRequest() async throws {
+        let fixture = try EnrollmentInstallFixture()
+        let phone = try fixture.phoneInvitation(method: .sharedSecret)
+        let transport = LoseFirstConfirmationTransport(base: InstallTransport(fixture: fixture, phone: phone))
+        let session = NativeSession(secureStore: InMemorySecureStore(), transport: transport,
+                                    databaseDirectory: temporaryDirectory(), allowLoopbackHTTP: false)
+        _ = try await session.beginPhoneEnrollment(qrPayload: phone.qrPayload, deviceName: "shared phone")
+        try phone.approve()
+        let coordinator = PhoneEnrollmentAttemptCoordinator()
+        let attempt = try #require(coordinator.beginScan())
+        _ = coordinator.received(try await session.phoneEnrollmentStatus(), for: attempt)
+        #expect(coordinator.beginManualConfirmation() == attempt)
+        await #expect(throws: ClientError.network(code: -1001)) {
+            try await session.confirmPhoneEnrollment(sharedSecret: EnrollmentInstallFixture.phrase)
+        }
+        #expect(await session.phoneEnrollmentCanRetryConfirmation())
+        #expect(!coordinator.finishedConfirmation(for: attempt, outcome: .retryableFailure))
+        #expect(coordinator.retryConfirmation() == attempt)
+        let installed = try await session.confirmPhoneEnrollment(sharedSecret: nil)
+        #expect(installed.keysUnlocked)
+        #expect(coordinator.finishedConfirmation(for: attempt, outcome: .succeeded))
+        let bodies = await transport.confirmations
+        #expect(bodies.count == 2 && bodies[0] == bodies[1])
+    }
+
     @Test func transferPhoneAdmissionInstallsTheHandoffAndReopens() async throws {
         let fixture = try EnrollmentInstallFixture()
         let phone = try fixture.phoneInvitation(method: .transfer)
@@ -202,6 +254,36 @@ struct EnrollmentInstallIntegrationTests {
         #expect(status.databaseOpen == (failure == "key-cache-"))
         #expect(!status.keysUnlocked)
         await reopened.close()
+    }
+}
+
+private actor LoseFirstConfirmationTransport: HTTPTransport {
+    let base: InstallTransport
+    var confirmations: [Data] = []
+    init(base: InstallTransport) { self.base = base }
+
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        if request.method == "POST", request.url.path.hasSuffix("/confirm") {
+            confirmations.append(request.body ?? Data())
+            if confirmations.count == 1 { throw ClientError.network(code: -1001) }
+        }
+        return try await base.send(request)
+    }
+}
+
+private actor RejectFirstProofTransport: HTTPTransport {
+    let base: InstallTransport
+    var confirmations: [Data] = []
+    init(base: InstallTransport) { self.base = base }
+
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        if request.method == "POST", request.url.path.hasSuffix("/confirm") {
+            confirmations.append(request.body ?? Data())
+            if confirmations.count == 1 {
+                return HTTPResponse(status: 401, url: request.url, body: Data(#"{"code":"invitation_proof_mismatch"}"#.utf8))
+            }
+        }
+        return try await base.send(request)
     }
 }
 

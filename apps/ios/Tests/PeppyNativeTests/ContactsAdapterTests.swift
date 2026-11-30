@@ -111,6 +111,7 @@ private actor FakeContactsProvider: ContactsProvider {
         await fake.configure { $0.values = [PlatformContact(id: "c1")]; $0.stateAfterFetch = .limited }
         let input = try await ContactsPass(provider: fake).capture(reason: .foreground)
         #expect(input.access == .limited)
+        #expect(input.contacts.isEmpty)
         #expect(!input.authoritative)
     }
 }

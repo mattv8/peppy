@@ -8,6 +8,7 @@ import PeppyNative
 
 @MainActor
 struct OwnerPhoneApprovalView: View {
+    private static let qrContext = CIContext()
     private enum Operation: Equatable {
         case none, preparing, refreshing, approving, revealing, cancelling
     }
@@ -19,6 +20,7 @@ struct OwnerPhoneApprovalView: View {
 
     @State private var status: OwnerPhoneStatus?
     @State private var qr: String?
+    @State private var cachedQRImage: UIImage?
     @State private var codesMatch = false
     @State private var acknowledgedClaim: OwnerPhoneApprovalClaim?
     @State private var errorCode: String?
@@ -124,7 +126,7 @@ struct OwnerPhoneApprovalView: View {
                 InfoButton(topic: String(localized: "peppy.owner_phone_waiting_headline", table: "Peppy"), title: String(localized: "peppy.owner_phone_waiting_headline", table: "Peppy"), body: String(localized: "peppy.owner_phone_waiting_hint", table: "Peppy"), id: "info-owner-phone-waiting")
             }
             Text("peppy.owner_phone_waiting_body", tableName: "Peppy")
-            if let qr, let image = qrImage(qr) {
+            if let image = cachedQRImage {
                 Image(uiImage: image).interpolation(.none).resizable().scaledToFit()
                     .frame(maxWidth: 320).clipShape(RoundedRectangle(cornerRadius: 16))
                     .accessibilityLabel(Text("peppy.owner_phone_qr_accessibility", tableName: "Peppy"))
@@ -347,7 +349,10 @@ struct OwnerPhoneApprovalView: View {
         switch result {
         case .view(let next, let nextQR):
             status = next
-            qr = nextQR ?? qr
+            if let nextQR, nextQR != qr {
+                qr = nextQR
+                cachedQRImage = qrImage(nextQR)
+            }
             if !keepsError { errorCode = nil }
             if OwnerPhoneApprovalClaim(status: next) != acknowledgedClaim {
                 codesMatch = false
@@ -379,7 +384,7 @@ struct OwnerPhoneApprovalView: View {
         filter.message = Data(value.utf8)
         filter.correctionLevel = "M"
         guard let output = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 10, y: 10)),
-              let image = CIContext().createCGImage(output, from: output.extent)
+              let image = Self.qrContext.createCGImage(output, from: output.extent)
         else { return nil }
         return UIImage(cgImage: image)
     }

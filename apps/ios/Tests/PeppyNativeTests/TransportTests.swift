@@ -1,5 +1,8 @@
 import Foundation
 import Testing
+#if canImport(XCTest)
+import XCTest
+#endif
 @testable import PeppyNative
 
 /// Serves canned responses to `URLSessionTransport` without a network.
@@ -70,4 +73,41 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         task.cancel()
         await #expect(throws: ClientError.canceled) { try await task.value }
     }
+}
+
+#if canImport(XCTest)
+final class RequestDiagnosticsTests: XCTestCase {
+    func testEnrollmentAuthoritiesAreRedactedWithoutChangingWireHeaders() {
+        let (headers, request, diagnostics) = requestDiagnosticsFixture()
+        for secret in headers.values {
+            for diagnostic in diagnostics { XCTAssertFalse(diagnostic.contains(secret)) }
+        }
+        XCTAssertEqual(request.headers, headers)
+    }
+}
+#else
+@Suite struct RequestDiagnosticsTests {
+    @Test func enrollmentAuthoritiesAreRedactedWithoutChangingWireHeaders() {
+        let (headers, request, diagnostics) = requestDiagnosticsFixture()
+        for secret in headers.values {
+            for diagnostic in diagnostics { #expect(!diagnostic.contains(secret)) }
+        }
+        #expect(request.headers == headers)
+    }
+}
+#endif
+
+private func requestDiagnosticsFixture() -> ([String: String], HTTPRequest, [String]) {
+        let headers = [
+            "Authorization": "bearer-secret",
+            "pEpPy-Account-Session": "account-secret",
+            "Peppy-Instance-Session": "instance-secret",
+            "Peppy-Claim-Secret": "claim-secret",
+            "Peppy-Vault-Request": "request-secret",
+        ]
+        let request = HTTPRequest(method: "GET", url: URL(string: "https://example.test")!,
+                                  headers: headers, body: nil, maxResponseBytes: 1024)
+        let diagnostics = [String(describing: request), String(reflecting: request),
+                           String(describing: Mirror(reflecting: request).children.map { $0.value })]
+        return (headers, request, diagnostics)
 }

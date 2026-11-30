@@ -189,24 +189,9 @@ public struct AttachmentStoragePresentation: Equatable, Sendable {
 
     public init(status: NativeAttachmentStorageStatus) {
         let cause = Self.causeKey(status)
-        if status.cleanupState == .pending {
-            capacityNotice = .cause("peppy.attachment_storage_cleanup_pending")
-            stateMessageKeys = ["peppy.attachment_storage_cleanup_pending"]
-            return
-        }
-        guard status.limitBytes > 0, status.usedBytes >= 0 else {
-            if status.cleanupState == .available {
-                capacityNotice = .none
-                stateMessageKeys = []
-            } else {
-                let blockedCause = cause ?? "peppy.attachment_storage_unavailable"
-                capacityNotice = .cause(blockedCause)
-                stateMessageKeys = [blockedCause]
-            }
-            return
-        }
-        let full = status.usedBytes >= status.limitBytes
-        let nearFull = !full && status.usedBytes >= status.limitBytes - (status.limitBytes / 10)
+        let validCapacity = status.limitBytes > 0 && status.usedBytes >= 0
+        let full = validCapacity && status.usedBytes >= status.limitBytes
+        let nearFull = validCapacity && !full && status.usedBytes >= status.limitBytes - (status.limitBytes / 10)
         switch status.cleanupState {
         case .available:
             capacityNotice = full ? .fullCleanup : nearFull ? .nearFull : .none
@@ -216,7 +201,7 @@ public struct AttachmentStoragePresentation: Equatable, Sendable {
             stateMessageKeys = ["peppy.attachment_storage_cleanup_pending"]
         case .disabled, .blocked:
             let blockedCause = cause ?? "peppy.attachment_storage_unavailable"
-            capacityNotice = full ? .cause(blockedCause) : nearFull ? .nearFullBlocked(blockedCause) : .cause(blockedCause)
+            capacityNotice = nearFull ? .nearFullBlocked(blockedCause) : .cause(blockedCause)
             stateMessageKeys = [blockedCause]
         }
     }
@@ -708,7 +693,20 @@ public actor NativeSession {
                     throw error
                 }
             }
-            let response = try await context.host.confirmPhoneInvitation(id: context.invitationID, request: request)
+            let response: String
+            do {
+                response = try await context.host.confirmPhoneInvitation(id: context.invitationID, request: request)
+            } catch {
+                if context.method == .sharedSecret,
+                   case .some(.server(status: 401, code: "invitation_proof_mismatch")) = error as? ClientError,
+                   self.phoneProducer === producer,
+                   self.phoneClaimContext?.invitationID == context.invitationID,
+                   self.phoneConfirmationRequest == request {
+                    self.phoneConfirmationRequest = nil
+                    self.phoneSharedSecret = nil
+                }
+                throw error
+            }
             defer { self.clearPhoneEnrollment(cancelProducer: false, matching: producer) }
             try Task.checkCancellation()
             guard self.phoneProducer === producer,
