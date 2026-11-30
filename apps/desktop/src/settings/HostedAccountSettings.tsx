@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { AttachmentStorageSettings } from "@peppy/desktop-ui";
 import { bridge, type AttachmentRetentionStatusResult, type BillingSummaryView, type HostedAccountView, type PurchaseOptions, type StoreProduct } from "../bridge/bridge";
-import { errorCode } from "../bridge/bridgeErrors";
+import { errorCode, errorMessage } from "../bridge/bridgeErrors";
 import { formatCopy, peppyCopy } from "../generated/peppyCopy";
 import { formatDeletionDeadline } from "../notices/systemRibbonModel";
 import { DeleteAccountDialog, type AccountDeletionResult } from "./DeleteAccountDialog";
@@ -127,7 +127,7 @@ export function HostedAccountSettings({ sessionScopeId, onAccountDeleted, onDele
         setBilling(current => ({ ...(current ?? emptyBilling), deletionPending: false }));
         void load();
       } else {
-        setCancelError(code === "hosted-session-required" && typeof error === "object" && error !== null && "message" in error && typeof error.message === "string" ? error.message : peppyCopy.account_delete_cancel_error);
+        setCancelError((code === "hosted-session-required" ? errorMessage(error) : undefined) ?? peppyCopy.account_delete_cancel_error);
       }
     } finally {
       cancelInFlight.current = false;

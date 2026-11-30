@@ -137,7 +137,7 @@ fi
 if [ "$1" = list-keychains ]; then
   if [[ " $* " == *' -s '* ]]; then
     [ "${PEPPY_APP_STORE_FAIL-}" != search-list-update ] || exit 80
-    [ -z "${SEARCH_LIST_STATE:-}" ] || printf '%s\n' "$*" > "$SEARCH_LIST_STATE"
+    [ -z "${SEARCH_LIST_STATE:-}" ] || printf '%s\n' "$@" > "$SEARCH_LIST_STATE"
   else
     [ "${PEPPY_APP_STORE_FAIL-}" != search-list-capture ] || exit 79
     printf '    "%s"\n' "${INITIAL_KEYCHAIN-original.keychain-db}"
@@ -795,7 +795,7 @@ assert_app_store_cleanup() {
   test -z "$(find "$app_store_cleanup_dir/private" -type f -print -quit)"
   test -z "$(find "$app_store_cleanup_dir/keychains" -type f -print -quit)"
   if [ "$selector" != allocation-2 ]; then
-    grep -Fqx 'list-keychains -d user -s original.keychain-db' "$app_store_cleanup_dir/search-list"
+    test "$(tr '\n' '|' < "$app_store_cleanup_dir/search-list")" = 'list-keychains|-d|user|-s|original.keychain-db|'
   fi
   if grep -Fq "$password_sentinel" "$app_store_cleanup_dir/output"; then
     printf 'App Store failure diagnostics must not expose the certificate password\n' >&2
@@ -805,7 +805,7 @@ assert_app_store_cleanup() {
 
 assert_app_store_cleanup '' 0
 test "$(INITIAL_KEYCHAIN='original keychain with spaces.keychain-db' run_app_store_cleanup_case "$script_dir/build-desktop-bundles.sh" '' 0)" = 0
-grep -Fqx 'list-keychains -d user -s original keychain with spaces.keychain-db' "$app_store_cleanup_dir/search-list"
+test "$(tr '\n' '|' < "$app_store_cleanup_dir/search-list")" = 'list-keychains|-d|user|-s|original keychain with spaces.keychain-db|'
 assert_app_store_cleanup allocation-2 76
 assert_app_store_cleanup import-1 73
 grep -Fq 'App Store application certificate import failed' "$app_store_cleanup_dir/output"
@@ -817,11 +817,11 @@ assert_app_store_cleanup package 75
 test "$(SECURITY_DELETE_EXIT=99 run_app_store_cleanup_case "$script_dir/build-desktop-bundles.sh" import-1 73)" = 73
 grep -Fq 'App Store application certificate import failed' "$app_store_cleanup_dir/output"
 test -z "$(find "$app_store_cleanup_dir/private" -type f -print -quit)"
-grep -Fqx 'list-keychains -d user -s original.keychain-db' "$app_store_cleanup_dir/search-list"
+test "$(tr '\n' '|' < "$app_store_cleanup_dir/search-list")" = 'list-keychains|-d|user|-s|original.keychain-db|'
 test "$(SECURITY_DELETE_EXIT=99 run_app_store_cleanup_case "$script_dir/build-desktop-bundles.sh" import-2 73)" = 73
 grep -Fq 'App Store installer certificate import failed' "$app_store_cleanup_dir/output"
 test -z "$(find "$app_store_cleanup_dir/private" -type f -print -quit)"
-grep -Fqx 'list-keychains -d user -s original.keychain-db' "$app_store_cleanup_dir/search-list"
+test "$(tr '\n' '|' < "$app_store_cleanup_dir/search-list")" = 'list-keychains|-d|user|-s|original.keychain-db|'
 
 test "$(run_app_store_cleanup_case "$script_dir/build-desktop-bundles.sh" uuid 77)" = 77
 test -z "$(find "$app_store_cleanup_dir/private" -type f -print -quit)"

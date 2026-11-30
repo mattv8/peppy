@@ -67,7 +67,7 @@ export { OmniSearch, type OmniNotificationHit, type OmniNotificationResults, typ
 export { ResizeHandle, type ResizeHandleProps } from "./ResizeHandle";
 export { SyncProgress, SHOW_DELAY_MS, snapshotCounts, updateCounts, type SyncProgressProps } from "./SyncProgress";
 export { canonicalCount } from "./canonicalCount";
-export { errorCode } from "./errorCode";
+export { errorCode, errorMessage } from "./errorCode";
 export { UPDATE_ANNOUNCEMENT, UPDATE_COMPLETE_ANNOUNCEMENT, UPDATE_COMPLETE_TITLE, UPDATE_COMPOSER_DETAIL, UPDATE_COMPOSER_MESSAGE, UPDATE_CONTACTS_NOTE, UPDATE_DETAIL, UPDATE_ERROR, UPDATE_LABEL, UPDATE_NOTIFICATION_NOTE, UPDATE_PAUSED_DESCRIPTION, UPDATE_REPLY_REASON, UPDATE_SEND_FAILURE, UPDATE_SEND_REASON, UPDATE_STATUS_TERM, UPDATE_TITLE } from "./updatePausedCopy";
 export { AttachmentStorageSettings, attachmentStorageRemovalText, type AttachmentStorageCopy, type AttachmentStorageSettingsProps, type StoragePurchaseProps, type StoragePurchaseState } from "./AttachmentStorageSettings";
 export { BillingElsewhereNotice, type BillingElsewhereCopy, type BillingElsewhereNoticeProps, type BillingElsewhereVariant } from "./BillingElsewhereNotice";

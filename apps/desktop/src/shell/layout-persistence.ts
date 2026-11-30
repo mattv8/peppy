@@ -22,8 +22,12 @@ type LayoutPatch = {
   composerAttachmentLayout?: AttachmentLayout;
 };
 
-export type StoredLayout = Record<string, unknown>;
+type StoredLayout = Record<string, unknown>;
 export type Theme = "light" | "dark" | "system";
+
+export function isTheme(value: unknown): value is Theme {
+  return value === "light" || value === "dark" || value === "system";
+}
 
 export function parseStoredLayout(value: string | null): StoredLayout | undefined {
   try {
@@ -38,7 +42,7 @@ export function parseStoredLayout(value: string | null): StoredLayout | undefine
 
 export function readTheme(): Theme {
   const theme = readStoredLayout()?.theme;
-  return theme === "light" || theme === "dark" || theme === "system" ? theme : "system";
+  return isTheme(theme) ? theme : "system";
 }
 
 export function readAccentColor(): number | null {
