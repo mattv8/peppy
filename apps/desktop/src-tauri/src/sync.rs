@@ -2900,12 +2900,7 @@ pub(crate) async fn repair_if_required(session: &Arc<Session>) -> BridgeResult<(
 }
 
 fn revoke(session: &Arc<Session>) {
-    session.set_status(|status| {
-        status.revoked = true;
-        status.live = false;
-        status.error_code = Some("revoked");
-    });
-    session.cancel.cancel();
+    session.mark_revoked();
     session.notify();
 }
 

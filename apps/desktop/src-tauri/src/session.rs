@@ -537,7 +537,14 @@ mod sync_progress_mirror_tests {
     }
 }
 
+#[derive(Debug)]
+pub(crate) enum AuthorizedBatchError {
+    Unauthorized,
+    Core(BridgeError),
+}
+
 pub struct Session {
+    read_authority_gate: Mutex<()>,
     pub generation: String,
     pub binding: Binding,
     pub client: Client,
@@ -994,6 +1001,7 @@ pub(crate) fn open_session_with_progress(
         ..NetStatus::default()
     };
     Ok(Session {
+        read_authority_gate: Mutex::new(()),
         generation: uuid::Uuid::new_v4().to_string(),
         binding: binding.clone(),
         client,
@@ -1388,7 +1396,13 @@ impl Session {
     }
 
     pub(crate) fn set_mismatch(&self, mismatch: bool) {
-        let changed = self.mismatch.swap(mismatch, Ordering::AcqRel) != mismatch;
+        let changed = {
+            let _gate = self
+                .read_authority_gate
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            self.mismatch.swap(mismatch, Ordering::AcqRel) != mismatch
+        };
         if changed {
             self.live_context_wake.notify_one();
         }
@@ -1708,6 +1722,126 @@ impl Session {
         self.apply_read_batches(batches, |batch| self.client.mark_read_batch(batch))
             .map(|changed| changed.to_string())
             .map_err(core_error)
+    }
+
+    pub(crate) fn cancel_session(&self) {
+        let _gate = self
+            .read_authority_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        self.cancel.cancel();
+    }
+
+    pub(crate) fn mark_revoked(&self) {
+        let _gate = self
+            .read_authority_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        self.set_status(|status| {
+            status.revoked = true;
+            status.live = false;
+            status.error_code = Some("revoked");
+        });
+        self.cancel.cancel();
+    }
+
+    pub(crate) fn try_lock_read_authority(&self) -> Result<std::sync::MutexGuard<'_, ()>, ()> {
+        self.read_authority_gate.try_lock().map_err(|_| ())
+    }
+
+    pub(crate) fn mark_all_read_authorized<P>(
+        &self,
+        still_authorized: impl FnMut(&peppy_client_core::KeyStatus) -> BridgeResult<bool>,
+        on_authorized: impl FnOnce() -> P,
+    ) -> Result<u64, AuthorizedBatchError> {
+        self.mark_all_read_authorized_with(
+            still_authorized,
+            on_authorized,
+            || {},
+            |_| {},
+            #[cfg(test)]
+            |_| {},
+        )
+    }
+
+    pub(crate) fn mark_all_read_authorized_with<P>(
+        &self,
+        mut still_authorized: impl FnMut(&peppy_client_core::KeyStatus) -> BridgeResult<bool>,
+        on_authorized: impl FnOnce() -> P,
+        mut after_initial_key_status: impl FnMut(),
+        mut before_batch_gate: impl FnMut(usize),
+        #[cfg(test)] mut after_batch_authorized: impl FnMut(usize),
+    ) -> Result<u64, AuthorizedBatchError> {
+        let keys = self
+            .client
+            .key_status()
+            .map_err(|e| AuthorizedBatchError::Core(core_error(e)))?;
+        after_initial_key_status();
+        {
+            let _gate = self
+                .read_authority_gate
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if !still_authorized(&keys).map_err(AuthorizedBatchError::Core)? {
+                return Err(AuthorizedBatchError::Unauthorized);
+            }
+        }
+        let batches = self
+            .client
+            .unread_message_batches()
+            .map_err(|e| AuthorizedBatchError::Core(core_error(e)))?;
+        if batches.is_empty() {
+            let keys = self
+                .client
+                .key_status()
+                .map_err(|e| AuthorizedBatchError::Core(core_error(e)))?;
+            let _gate = self
+                .read_authority_gate
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            return if still_authorized(&keys).map_err(AuthorizedBatchError::Core)? {
+                Ok(0)
+            } else {
+                Err(AuthorizedBatchError::Unauthorized)
+            };
+        }
+        let _progress = {
+            let keys = self
+                .client
+                .key_status()
+                .map_err(|e| AuthorizedBatchError::Core(core_error(e)))?;
+            {
+                let _gate = self
+                    .read_authority_gate
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if !still_authorized(&keys).map_err(AuthorizedBatchError::Core)? {
+                    return Err(AuthorizedBatchError::Unauthorized);
+                }
+            }
+            on_authorized()
+        };
+        let mut batch_index = 0;
+        self.apply_read_batches(batches, |batch| {
+            let keys = self
+                .client
+                .key_status()
+                .map_err(|e| AuthorizedBatchError::Core(core_error(e)))?;
+            before_batch_gate(batch_index);
+            batch_index += 1;
+            let _gate = self
+                .read_authority_gate
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if !still_authorized(&keys).map_err(AuthorizedBatchError::Core)? {
+                return Err(AuthorizedBatchError::Unauthorized);
+            }
+            #[cfg(test)]
+            after_batch_authorized(batch_index - 1);
+            self.client
+                .mark_read_batch(batch)
+                .map_err(|e| AuthorizedBatchError::Core(core_error(e)))
+        })
     }
 
     fn apply_read_batches<E>(
@@ -2877,7 +3011,13 @@ impl Session {
     }
 
     pub(crate) fn set_security_status(&self, update: impl FnOnce(&mut NetStatus)) {
-        self.set_status(update);
+        {
+            let _gate = self
+                .read_authority_gate
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            self.set_status(update);
+        }
         self.live_context_wake.notify_one();
     }
 }
