@@ -419,10 +419,14 @@ mod tests {
             })
             .unwrap()
             .conversation_id;
-        let outcome = execute_for_session_with_progress(&session, || true, || {
-            assert!(session.try_lock_read_authority().is_ok());
-            session.mark_revoked();
-        });
+        let outcome = execute_for_session_with_progress(
+            &session,
+            || true,
+            || {
+                assert!(session.try_lock_read_authority().is_ok());
+                session.mark_revoked();
+            },
+        );
         assert!(matches!(outcome, Outcome::Locked));
         assert_eq!(session.client.unread_count(id).unwrap(), 1);
     }
