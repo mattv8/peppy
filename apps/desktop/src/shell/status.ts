@@ -1,4 +1,4 @@
-import { UPDATE_LABEL, updateCounts, type StatusTone } from "@peppy/desktop-ui";
+import { UPDATE_LABEL, snapshotCounts, updateCounts, type StatusTone } from "@peppy/desktop-ui";
 import type { DesktopSnapshot } from "../bridge/bridge";
 import { peppyCopy } from "../generated/peppyCopy";
 
@@ -61,15 +61,10 @@ export function historyStatus(progress?: DesktopSnapshot["syncProgress"]): { pha
   if (progress?.phase === "repairing") return { phase: "repairing", value: "History is incomplete; a repair is waiting to run" };
   if (progress?.phase === "blocked") return { phase: "blocked", value: "Couldn't finish loading history" };
   if (progress?.phase !== "receiving") return undefined;
-  const received = Number(progress.snapshotReceived);
-  const expected = Number(progress.snapshotExpected);
-  if (progress.snapshotReceived === undefined || progress.snapshotExpected === undefined ||
-      !Number.isSafeInteger(received) || !Number.isSafeInteger(expected) ||
-      received < 0 || expected <= 0 || received > expected) {
-    return { phase: "receiving", value: "Loading" };
-  }
+  const counts = snapshotCounts(progress);
+  if (!counts) return { phase: "receiving", value: "Loading" };
   const number = new Intl.NumberFormat();
-  return { phase: "receiving", value: `Loading ${number.format(received)} of ${number.format(expected)} items` };
+  return { phase: "receiving", value: `Loading ${number.format(counts.received)} of ${number.format(counts.expected)} items` };
 }
 
 export function statusTone(connection: Connection, encryption: EncryptionState, serverUnreachable = false): StatusTone {

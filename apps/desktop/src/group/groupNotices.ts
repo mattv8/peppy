@@ -1,3 +1,4 @@
+import { canonicalCount } from "@peppy/desktop-ui";
 import type { GroupNoticeView } from "@peppy/desktop-ui/bridge-contracts";
 import { peppyCopy } from "../generated/peppyCopy";
 import { fillCopy } from "./groupCopy";
@@ -25,8 +26,8 @@ export const NOTICE_NAME_MAX_LENGTH = 60;
  */
 export function groupNoticeItems(notices: readonly GroupNoticeView[] = []): GroupNoticeItem[] {
   return notices.flatMap((notice): GroupNoticeItem[] => {
-    const atMs = Number(notice.atMs);
-    if (!Number.isSafeInteger(atMs)) return [];
+    const atMs = canonicalCount(notice.atMs);
+    if (atMs === undefined) return [];
     if (notice.kind === "renamed") {
       return [{ id: `group-notice-name-${notice.atMs}`, kind: "name", revision: notice.atMs, atMs, name: displayGroupName(notice.name), addresses: [] }];
     }

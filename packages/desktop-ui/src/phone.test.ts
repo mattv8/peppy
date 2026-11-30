@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  canonicalRecipientAddress,
   formatPhoneInput,
   formatPhoneNumber,
   isValidPhoneNumber,
@@ -45,6 +46,31 @@ describe("formatPhoneNumber", () => {
     expect(formatPhoneNumber("Aurora")).toBe("Aurora");
     expect(formatPhoneNumber("555")).toBe("555");
     expect(formatPhoneNumber("2025550123 ext 4")).toBe("2025550123 ext 4");
+  });
+
+  it("returns the same output from the cache as from a fresh parse", () => {
+    for (const value of ["+12025550123", "2025550123", "+442079460018", "Aurora", "555", "2025550123 ext 4"]) {
+      const first = formatPhoneNumber(value);
+      expect(formatPhoneNumber(value)).toBe(first);
+    }
+    expect(formatPhoneNumber("+12025550123")).toBe("(202) 555-0123");
+  });
+
+  it("keeps formatting correct after the bounded cache evicts older entries", () => {
+    for (let index = 0; index < 1_000; index += 1) {
+      formatPhoneNumber(`+1202555${String(index).padStart(4, "0")}`);
+    }
+    expect(formatPhoneNumber("+12025550123")).toBe("(202) 555-0123");
+    expect(formatPhoneNumber("Aurora")).toBe("Aurora");
+  });
+});
+
+describe("canonicalRecipientAddress", () => {
+  it("canonicalizes valid numbers and keeps other addresses trimmed", () => {
+    expect(canonicalRecipientAddress("1 (202) 555-0123")).toBe("+12025550123");
+    expect(canonicalRecipientAddress("  +44 20 7946 0018 ")).toBe("+442079460018");
+    expect(canonicalRecipientAddress("  28432  ")).toBe("28432");
+    expect(canonicalRecipientAddress("   ")).toBe("");
   });
 });
 

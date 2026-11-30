@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type JSX, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { PublicCopy } from "@peppy/desktop-ui/bridge-contracts";
+import { errorCode } from "../bridge/bridgeErrors";
 import type { GalleryAttachment } from "./grouping";
 import { retryTarget } from "./mediaState";
 import { MediaPendingError, originalAsPng, writeImageToClipboard } from "./clipboard";
@@ -55,8 +56,7 @@ type NativeCopyFailure = { text: string; tone: StatusTone };
 
 /** Maps the native copy error codes (lib.rs clipboard_image_error and the copy command) to user messages. */
 export function nativeCopyFailure(error: unknown): NativeCopyFailure {
-  const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
-  switch (code) {
+  switch (errorCode(error)) {
     case "media-pending": return { text: "Downloading image from your phone. Copy again when it finishes.", tone: "info" };
     case "media-busy": return { text: "Media is busy. Try Copy again shortly.", tone: "info" };
     case "media-too-large": return { text: "This image is too large to copy safely.", tone: "error" };

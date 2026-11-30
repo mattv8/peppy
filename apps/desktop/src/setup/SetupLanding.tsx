@@ -3,6 +3,7 @@ import QRCode from "qrcode";
 import { BillingElsewhereNotice, BusyIndicator, StorePlanOptions } from "@peppy/desktop-ui";
 import { bridge, discardComputerClaimant as discardNativeComputerClaimant, type BillingSummaryView, type ComputerClaimantView, type EnrollmentView, type HostedAccountView, type PurchaseOptions, type StoreProduct } from "../bridge/bridge";
 import { peppyCopy, type PeppyCopyKey } from "../generated/peppyCopy";
+import { errorCode } from "../bridge/bridgeErrors";
 import { PRIVACY_POLICY_URL } from "../settings/PrivacySettings";
 import "./setup-landing.css";
 
@@ -49,7 +50,7 @@ const nativeSetupPromptHint = (mode: "open" | "protected") => {
 // Anything outside this list is reported as "unavailable" so arbitrary text never reaches the UI.
 const diagnosticErrorCodes = new Set<string>([
   "offline", "network", "local-tls-config", "secure-store-unavailable", "enrollment", "server-rejected",
-  "response-too-large", "host-state", "invalid-origin",
+  "response-too-large", "host-state", "invalid-origin", "https-required",
   "server-required",
   "hosted-session-required", "credentials-required", "database-key-missing", "database-key-mismatch", "credential-mismatch", "origin-binding",
   "host-config", "server-response", "revoked", "wrong-passphrase", "vault-secret-mismatch", "credential-changed", "enrollment-state", "database-key-conflict",
@@ -59,7 +60,7 @@ const diagnosticErrorCodes = new Set<string>([
   "owner-status-pending", "identity-preserved", "computer-discard-ownership-unproven", "session-draining", "filesystem", "computer_transient",
 ]);
 const diagnosticErrorCode = (code: unknown): string => typeof code === "string" && diagnosticErrorCodes.has(code) ? code : "unavailable";
-const thrownErrorCode = (error: unknown): string => typeof error === "object" && error !== null && "code" in error ? diagnosticErrorCode(error.code) : "unavailable";
+const thrownErrorCode = (error: unknown): string => diagnosticErrorCode(errorCode(error));
 const computerFailureMessage = (errorCode: string, finishing: boolean) => {
   if (COMPUTER_TRANSIENT_ERRORS.includes(errorCode)) return copy(finishing ? "computer_finishing_retry_body" : "computer_approved_transient_body");
   if (errorCode === "identity-preserved") return copy("computer_error_identity_preserved");
@@ -622,7 +623,7 @@ export function SetupLanding({ mode, onMode, enrolledWithoutPhone, enrollmentEst
       setInviteError(null);
       try { return await bridge.enrollment_begin_vault_request({ inviteLink, displayName }); }
       catch (error) {
-        if (typeof error === "object" && error !== null && "code" in error && (error as { code?: string }).code === "invite_invalid") {
+        if (errorCode(error) === "invite_invalid") {
           setInviteError(copy("enrollment_error_invite_invalid"));
           return { mode: "community", stage: "invite_request" };
         }
@@ -803,7 +804,7 @@ export function SetupLanding({ mode, onMode, enrolledWithoutPhone, enrollmentEst
         setSignInError(true);
       }
     } catch (error) {
-      if (epoch === signInEpoch.current && !(typeof error === "object" && error !== null && "code" in error && error.code === "cancelled")) setSignInError(true);
+      if (epoch === signInEpoch.current && errorCode(error) !== "cancelled") setSignInError(true);
     } finally {
       if (epoch === signInEpoch.current) {
         setBusy(false);

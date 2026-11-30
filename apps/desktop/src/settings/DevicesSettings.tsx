@@ -29,7 +29,7 @@ const DEVICES_DESCRIPTION = "Devices can access this encrypted vault. Removing a
 const OFFLINE_REMOVE_ERROR = "The device may not have been removed because the server is offline. The list refreshes when Peppy reconnects, or you can retry now.";
 const loadError = (error: unknown) => typeof error === "object" && error !== null && "message" in error && typeof error.message === "string" && error.message ? error.message : "The device roster could not be loaded.";
 const revokeError = (error: unknown) => {
-  const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "";
+  const code = errorCode(error) ?? "";
   if (code === "owner_required") return "Only an owner can remove another device.";
   if (code === "last_active_owner") return "At least one active owner must remain.";
   if (code === "device_already_revoked") return "This device was already removed.";

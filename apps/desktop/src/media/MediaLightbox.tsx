@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { attachmentStorageRemovalText, ChevronLeft, ChevronRight, Copy, Download, formatDateTime, ImageOff, Link, Loader2, Modal, RotateCw, X } from "@peppy/desktop-ui";
+import { errorCode } from "../bridge/bridgeErrors";
 import type { MediaPageItem } from "./MediaPanel";
 import { type MediaResult, useMediaActions } from "./MediaActionsContext";
 import { originalPending, previewUrl, usablePreview } from "./mediaState";
@@ -32,7 +33,7 @@ function mediaState(item: MediaPageItem, url?: string, pending?: boolean): strin
 }
 
 function isMediaPending(error: unknown): boolean {
-  return typeof error === "object" && error !== null && "code" in error && (error as { code?: unknown }).code === "media-pending";
+  return errorCode(error) === "media-pending";
 }
 
 export function MediaLightbox({ items: initialItems, initialAttachmentId, initialMessageId, onDismiss, requestOriginal, checkOriginal, saveMedia, releaseMedia, loadAdjacentPage, hasNextPage = false, hasPreviousPage = false, retryKey, chrome = "modal" }: MediaLightboxProps) {

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { AttachmentStorageSettings } from "@peppy/desktop-ui";
 import { bridge, type AttachmentRetentionStatusResult, type BillingSummaryView, type HostedAccountView, type PurchaseOptions, type StoreProduct } from "../bridge/bridge";
+import { errorCode } from "../bridge/bridgeErrors";
 import { formatCopy, peppyCopy } from "../generated/peppyCopy";
 import { formatDeletionDeadline } from "../notices/systemRibbonModel";
 import { DeleteAccountDialog, type AccountDeletionResult } from "./DeleteAccountDialog";
@@ -9,7 +10,7 @@ import { FeedbackSettings } from "./FeedbackSettings";
 type SignInProvider = "apple" | "google";
 
 function isCancelled(error: unknown): boolean {
-  return typeof error === "object" && error !== null && "code" in error && error.code === "cancelled";
+  return errorCode(error) === "cancelled";
 }
 
 function ProviderButtons({ providers, busy, pendingProvider, onSignIn, signInButton }: { providers: SignInProvider[]; busy: boolean; pendingProvider: SignInProvider | null; onSignIn(provider: SignInProvider): void; signInButton: RefObject<HTMLButtonElement | null> }) {
@@ -112,7 +113,7 @@ export function HostedAccountSettings({ sessionScopeId, onAccountDeleted, onDele
       onDeletionCanceled?.();
       void load();
     } catch (error) {
-      const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+      const code = errorCode(error);
       if (code === "deletion-already-started") {
         focusAfterCancel.current = "status";
         setDeletion(current => ({ executeAfter: current?.executeAfter ?? null, cancellable: false }));

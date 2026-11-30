@@ -13,11 +13,32 @@ export function publishMcpStatus(sessionKey: string, status: McpDeviceStatus): v
   listeners.get(sessionKey)?.forEach(listener => listener(status));
 }
 
+/**
+ * Drops a session's cached status. A mounted subscriber keeps its entry, and an in-flight
+ * fetch for it is fenced by a bumped revision so its late result cannot repopulate the cache.
+ */
+export function clearMcpStatus(sessionKey: string): void {
+  statuses.delete(sessionKey);
+  if (listeners.has(sessionKey)) {
+    revisions.set(sessionKey, (revisions.get(sessionKey) ?? 0) + 1);
+    return;
+  }
+  revisions.delete(sessionKey);
+}
+
+/** Only the active session's status is worth caching; other sessions are evicted when it changes. */
+function retainOnlySession(sessionKey: string): void {
+  for (const key of new Set([...statuses.keys(), ...revisions.keys()])) {
+    if (key !== sessionKey) clearMcpStatus(key);
+  }
+}
+
 export function useMcpStatus(sessionKey: string): McpDeviceStatus | null {
   const [state, setState] = useState(() => ({ sessionKey, status: statuses.get(sessionKey) ?? null }));
 
   useEffect(() => {
     let active = true;
+    retainOnlySession(sessionKey);
     setState({ sessionKey, status: statuses.get(sessionKey) ?? null });
     const subscribers = listeners.get(sessionKey) ?? new Set<(next: McpDeviceStatus) => void>();
     listeners.set(sessionKey, subscribers);

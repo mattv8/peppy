@@ -1,4 +1,7 @@
-import { UPDATE_ERROR } from "@peppy/desktop-ui";
+import { UPDATE_ERROR, errorCode } from "@peppy/desktop-ui";
+
+export { errorCode };
+
 export const FALLBACK_ERROR =
   "The native operation failed. Your edits remain in this window.";
 
@@ -13,13 +16,6 @@ export const errorText = (error: unknown): string =>
     ? error.message
     : FALLBACK_ERROR;
 
-export const errorCode = (error: unknown): string | undefined =>
-  typeof error === "object" &&
-  error !== null &&
-  "code" in error &&
-  typeof error.code === "string"
-    ? error.code
-    : undefined;
 export const errorDetail = (
   error: unknown,
   key: "conversationId" | "draftId" | "currentRevision",

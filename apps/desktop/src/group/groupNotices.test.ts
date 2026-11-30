@@ -24,6 +24,11 @@ describe("groupNoticeItems", () => {
     expect(groupNoticeItems([{ kind: "added", atMs: "1" }, { kind: "removed", member: "+15551230002", atMs: "x" }])).toEqual([]);
   });
 
+  it.each(["", " 5", "0x10", "1e3", "-1"])("drops notices whose time is not canonical decimal digits: %j", (atMs) => {
+    expect(groupNoticeItems([{ kind: "renamed", name: "Crew", atMs }])).toEqual([]);
+    expect(groupNoticeItems([{ kind: "added", member: "+15551230002", atMs }])).toEqual([]);
+  });
+
   it("returns nothing when core sent no notices", () => {
     expect(groupNoticeItems(undefined)).toEqual([]);
     expect(groupNoticeItems([])).toEqual([]);

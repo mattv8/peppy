@@ -65,7 +65,9 @@ export { TonePicker, TONE_PRESETS, type TonePickerProps } from "./TonePicker";
 export { ToneOverridesProvider, incomingToneSeed, toneIndex, toneStyle, useToneOverrides, useToneStyle, type ToneOverrides } from "./tone";
 export { OmniSearch, type OmniNotificationHit, type OmniNotificationResults, type OmniSearchProps, type OmniSearchScope, type OmniTextSegment } from "./OmniSearch";
 export { ResizeHandle, type ResizeHandleProps } from "./ResizeHandle";
-export { SyncProgress, SHOW_DELAY_MS, updateCounts, type SyncProgressProps } from "./SyncProgress";
+export { SyncProgress, SHOW_DELAY_MS, snapshotCounts, updateCounts, type SyncProgressProps } from "./SyncProgress";
+export { canonicalCount } from "./canonicalCount";
+export { errorCode } from "./errorCode";
 export { UPDATE_ANNOUNCEMENT, UPDATE_COMPLETE_ANNOUNCEMENT, UPDATE_COMPLETE_TITLE, UPDATE_COMPOSER_DETAIL, UPDATE_COMPOSER_MESSAGE, UPDATE_CONTACTS_NOTE, UPDATE_DETAIL, UPDATE_ERROR, UPDATE_LABEL, UPDATE_NOTIFICATION_NOTE, UPDATE_PAUSED_DESCRIPTION, UPDATE_REPLY_REASON, UPDATE_SEND_FAILURE, UPDATE_SEND_REASON, UPDATE_STATUS_TERM, UPDATE_TITLE } from "./updatePausedCopy";
 export { AttachmentStorageSettings, attachmentStorageRemovalText, type AttachmentStorageCopy, type AttachmentStorageSettingsProps, type StoragePurchaseProps, type StoragePurchaseState } from "./AttachmentStorageSettings";
 export { BillingElsewhereNotice, type BillingElsewhereCopy, type BillingElsewhereNoticeProps, type BillingElsewhereVariant } from "./BillingElsewhereNotice";
@@ -74,6 +76,7 @@ export { AgentBrandIcon, type AgentBrandIconProps, type AgentBrandId } from "./A
 export { Modal, type ModalProps } from "./Modal";
 export { installOverlayScrollbars, OVERLAY_SCROLL_HIDE_DELAY } from "./overlayScroll";
 export {
+  canonicalRecipientAddress,
   formatPhoneInput,
   formatPhoneNumber,
   isValidPhoneNumber,
@@ -768,23 +771,25 @@ export function RecipientPanel({
     </section>;
 }
 
+const GSM_BASIC_CHARACTERS = new Set(
+  "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞ\u001bÆæßÉ " +
+    "!\"#¤%&'()*+,-./0123456789:;<=>?¡" +
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿" +
+    "abcdefghijklmnopqrstuvwxyzäöñüà",
+);
+const GSM_EXTENSION_CHARACTERS = new Set("^{}\\[~]|€\f");
+
 function smsCounter(text: string): string | null {
   if (!text) return null;
-  const gsmBasic = new Set(
-    "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞ\u001bÆæßÉ " +
-      "!\"#¤%&'()*+,-./0123456789:;<=>?¡" +
-      "ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿" +
-      "abcdefghijklmnopqrstuvwxyzäöñüà",
-  );
-  const gsmExtension = new Set("^{}\\[~]|€\f");
-  const gsm7 = Array.from(text).every(
-    (character) => gsmBasic.has(character) || gsmExtension.has(character),
+  const characters = Array.from(text);
+  const gsm7 = characters.every(
+    (character) => GSM_BASIC_CHARACTERS.has(character) || GSM_EXTENSION_CHARACTERS.has(character),
   );
   const single = gsm7 ? 160 : 70;
   const multi = gsm7 ? 153 : 67;
   const units = gsm7
-    ? Array.from(text).reduce(
-        (total, character) => total + (gsmExtension.has(character) ? 2 : 1),
+    ? characters.reduce(
+        (total, character) => total + (GSM_EXTENSION_CHARACTERS.has(character) ? 2 : 1),
         0,
       )
     : text.length;

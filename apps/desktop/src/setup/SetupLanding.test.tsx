@@ -1422,6 +1422,7 @@ describe("SetupLanding", () => {
       renderLanding({ fixedOrigin: "https://community.example" });
 
       expect(await screen.findByRole("alert")).toHaveTextContent("Use HTTPS to set up Peppy in a browser.");
+      expect(document.getElementById("enrollment-error-code")).toHaveAttribute("data-error-code", "https-required");
     });
 
     it("shows the admin password length message and code without rendering a native password input", async () => {
