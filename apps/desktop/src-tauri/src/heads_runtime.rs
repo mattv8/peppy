@@ -33,6 +33,8 @@ pub struct PopoutResult {
 
 #[derive(Clone)]
 struct ActiveHead {
+    instance: u64,
+    shown: bool,
     position: HeadPosition,
     frame: Option<HeadFrame>,
     generation: u64,
@@ -92,6 +94,7 @@ struct RuntimeState {
     send_failures: SendFailures,
     generation: u64,
     pin_epoch: u64,
+    next_instance: u64,
     pending_popouts: HashMap<(String, u64), usize>,
     deferred_refresh: bool,
     refreshing: bool,
@@ -116,6 +119,7 @@ impl RuntimeState {
             send_failures: SendFailures::default(),
             generation,
             pin_epoch: 0,
+            next_instance: 0,
             pending_popouts: HashMap::new(),
             deferred_refresh: false,
             refreshing: false,
@@ -153,6 +157,11 @@ impl RuntimeState {
     fn bump_pin_epoch(&mut self) {
         self.pin_epoch = self.pin_epoch.wrapping_add(1);
     }
+
+    fn new_head_instance(&mut self) -> u64 {
+        self.next_instance = self.next_instance.wrapping_add(1);
+        self.next_instance
+    }
 }
 
 enum ActivationUi {
@@ -175,9 +184,12 @@ fn adopt_active_head(
     existing: Option<&ActiveHead>,
     position: HeadPosition,
     generation: u64,
+    instance: u64,
     head: &HeadData,
 ) -> ActiveHead {
     ActiveHead {
+        instance: existing.map_or(instance, |active| active.instance),
+        shown: existing.is_some_and(|active| active.shown),
         position,
         frame: existing.and_then(|active| active.frame.clone()),
         generation,
@@ -1485,6 +1497,13 @@ async fn refresh(app: &AppHandle, operation: &crate::update_safety::OperationGua
     for id in to_hide {
         let hide_id = id.clone();
         let _ = on_main_if_current(app, token.clone(), move |app| {
+            let superseded = runtime(app)
+                .state
+                .lock()
+                .is_ok_and(|state| hide_superseded(&state, &hide_id));
+            if superseded {
+                return Ok(());
+            }
             crate::close_media_viewers_for_parent(
                 app,
                 &format!("{}{}", tray::COMPOSER_PREFIX, hide_id),
@@ -1493,33 +1512,42 @@ async fn refresh(app: &AppHandle, operation: &crate::update_safety::OperationGua
         })
         .await;
     }
-    for (mut spec, existed) in specs {
+    for HeadDisplay {
+        mut spec,
+        shown,
+        instance,
+    } in specs
+    {
         let spec_id = spec.conversation_id.clone();
         let result = on_main_if_current(app, token.clone(), move |app| {
-            if let Ok(state) = runtime(app).state.lock() {
-                spec.typing = state.typing.displayed(&spec.conversation_id);
-                if let Some(head) = state.heads.get(&spec.conversation_id) {
-                    spec.send_failed = state
-                        .send_failures
-                        .displayed(&spec.conversation_id, head.failed_message.as_deref());
+            if shown {
+                if let Ok(state) = runtime(app).state.lock() {
+                    spec.typing = state.typing.displayed(&spec.conversation_id);
+                    if let Some(head) = state.heads.get(&spec.conversation_id) {
+                        spec.send_failed = state
+                            .send_failures
+                            .displayed(&spec.conversation_id, head.failed_message.as_deref());
+                    }
                 }
+                return Some(windows::update_head(app, &spec));
             }
-            if existed {
-                windows::update_head(app, &spec)
-            } else {
-                windows::show_head(app, &spec, callback(app))
-            }
+            let flags = runtime(app).state.lock().ok().and_then(|mut state| {
+                current_display_flags(
+                    &mut state,
+                    &spec.conversation_id,
+                    instance,
+                    captured_pin_epoch,
+                )
+            });
+            let (typing, send_failed) = flags?;
+            spec.typing = typing;
+            spec.send_failed = send_failed;
+            Some(windows::show_head(app, &spec, callback(app)))
         })
         .await;
-        if !existed && matches!(result, Ok(Some(Err(_)))) {
+        if !shown && matches!(result, Ok(Some(Some(Ok(()))))) {
             let _ = runtime(app).state.lock().map(|mut state| {
-                if state
-                    .heads
-                    .get(&spec_id)
-                    .is_some_and(|head| head.generation == token.generation)
-                {
-                    state.heads.remove(&spec_id);
-                }
+                mark_display_shown(&mut state, &spec_id, instance);
             });
         }
     }
@@ -1540,9 +1568,54 @@ enum RefreshReconcile {
     StalePinEpoch,
     Applied {
         to_hide: Vec<String>,
-        specs: Vec<(HeadSpec, bool)>,
+        specs: Vec<HeadDisplay>,
         acknowledgements: Vec<String>,
     },
+}
+
+struct HeadDisplay {
+    spec: HeadSpec,
+    shown: bool,
+    instance: u64,
+}
+
+/// Returns current display flags unless the pin epoch or head instance changed; stale pins requeue.
+fn current_display_flags(
+    state: &mut RuntimeState,
+    id: &str,
+    instance: u64,
+    pin_epoch: u64,
+) -> Option<(bool, bool)> {
+    if state.pin_epoch != pin_epoch {
+        state.queued = true;
+        return None;
+    }
+    let head = state
+        .heads
+        .get(id)
+        .filter(|head| head.instance == instance)?;
+    Some((
+        state.typing.displayed(id),
+        state
+            .send_failures
+            .displayed(id, head.failed_message.as_deref()),
+    ))
+}
+
+/// Records that this refresh showed the head, unless another entry replaced it.
+fn mark_display_shown(state: &mut RuntimeState, id: &str, instance: u64) {
+    if let Some(head) = state
+        .heads
+        .get_mut(id)
+        .filter(|head| head.instance == instance)
+    {
+        head.shown = true;
+    }
+}
+
+/// Checks whether a dropped head was recreated before its hide ran.
+fn hide_superseded(state: &RuntimeState, id: &str) -> bool {
+    state.heads.contains_key(id)
 }
 
 fn reconcile_refresh_state(
@@ -1614,22 +1687,29 @@ fn reconcile_refresh_state(
             .as_ref()
             .map(|active| active.position.clone())
             .unwrap_or(pin.position);
-        let active = adopt_active_head(existing.as_ref(), position, generation, &head);
+        let instance = existing
+            .as_ref()
+            .map_or_else(|| state.new_head_instance(), |active| active.instance);
+        let active = adopt_active_head(existing.as_ref(), position, generation, instance, &head);
         let send_failed = state
             .send_failures
             .displayed(&id, active.failed_message.as_deref());
-        let changed = existing.as_ref().is_none_or(|active| {
-            active.glyph != head.glyph
-                || active.color != head.color
-                || active.label != head.label
-                || active.unread != head.unread
-                || active.failed_message != head.failed_message
-        }) || previous_failed != send_failed;
+        let shown = existing.as_ref().is_some_and(|active| active.shown);
+        let changed = !shown
+            || existing.as_ref().is_some_and(|active| {
+                active.glyph != head.glyph
+                    || active.color != head.color
+                    || active.label != head.label
+                    || active.unread != head.unread
+                    || active.failed_message != head.failed_message
+            })
+            || previous_failed != send_failed;
         if changed || acknowledged {
-            specs.push((
-                head_spec(&state.typing, &state.send_failures, &id, &active),
-                existing.is_some(),
-            ));
+            specs.push(HeadDisplay {
+                spec: head_spec(&state.typing, &state.send_failures, &id, &active),
+                shown,
+                instance,
+            });
         }
         state.heads.insert(id, active);
     }
@@ -2700,9 +2780,12 @@ pub async fn popout(app: &AppHandle, conversation: ConversationId) -> BridgeResu
         state
             .send_failures
             .acknowledge(&head.id, failed_message.as_deref());
+        let instance = state.new_head_instance();
         state.heads.insert(
             head.id.clone(),
             ActiveHead {
+                instance,
+                shown: true,
                 position: position.clone(),
                 frame: prior.as_ref().and_then(|active| active.frame.clone()),
                 generation: token.generation,
@@ -2865,8 +2948,7 @@ pub async fn dismiss(app: &AppHandle, conversation_id: &str) -> BridgeResult<()>
     dismiss_generation(app, conversation_id, generation).await
 }
 
-/// A deleted local draft cannot retain a persistent floating-head pin. The normal state hint
-/// refresh hides any native head and updates the tray after this durable cleanup.
+/// A deleted local draft cannot retain a floating-head pin or native head.
 pub fn forget_deleted_conversation(
     app: &AppHandle,
     binding: &crate::credentials::Binding,
@@ -2878,6 +2960,11 @@ pub fn forget_deleted_conversation(
         state.heads.remove(conversation_id);
         state.send_failures.forget(conversation_id);
     }
+    let handle = app.clone();
+    let id = conversation_id.to_owned();
+    let _ = app.run_on_main_thread(move || {
+        let _ = windows::hide_head(&handle, &id);
+    });
     Ok(())
 }
 
@@ -4112,6 +4199,8 @@ mod tests {
         state.heads.insert(
             conversation_id.into(),
             ActiveHead {
+                instance: 1,
+                shown: true,
                 position: position(),
                 frame: None,
                 generation,
@@ -4283,6 +4372,8 @@ mod tests {
         state.heads.insert(
             "conversation".into(),
             ActiveHead {
+                instance: 1,
+                shown: true,
                 position: position(),
                 frame: None,
                 generation: 4,
@@ -4343,6 +4434,8 @@ mod tests {
             scale_factor: 2.0,
         };
         let existing = ActiveHead {
+            instance: 1,
+            shown: true,
             position: position(),
             frame: Some(frame.clone()),
             generation: 4,
@@ -4358,6 +4451,7 @@ mod tests {
             Some(&existing),
             position(),
             4,
+            2,
             &HeadData {
                 id: "conversation".into(),
                 name: "New".into(),
@@ -4509,6 +4603,66 @@ mod tests {
     }
 
     #[test]
+    fn display_is_skipped_and_refresh_queued_after_pin_change() {
+        let mut state = RuntimeState::new(4);
+        let mut head = test_head(4, 0);
+        head.instance = 7;
+        state.heads.insert("conversation".into(), head);
+        let epoch = state.pin_epoch;
+        state.bump_pin_epoch();
+        assert_eq!(
+            current_display_flags(&mut state, "conversation", 7, epoch),
+            None
+        );
+        assert!(state.queued);
+    }
+
+    #[test]
+    fn display_is_skipped_for_removed_or_replaced_head() {
+        let mut state = RuntimeState::new(4);
+        assert_eq!(
+            current_display_flags(&mut state, "conversation", 7, 0),
+            None
+        );
+        let mut head = test_head(4, 0);
+        head.instance = 8;
+        state.heads.insert("conversation".into(), head);
+        assert_eq!(
+            current_display_flags(&mut state, "conversation", 7, 0),
+            None
+        );
+        assert_eq!(
+            current_display_flags(&mut state, "conversation", 8, 0),
+            Some((false, false))
+        );
+    }
+
+    #[test]
+    fn mark_display_shown_ignores_a_replacement_entry() {
+        let mut state = RuntimeState::new(4);
+        let mut head = test_head(4, 0);
+        head.instance = 8;
+        state.heads.insert("conversation".into(), head);
+        mark_display_shown(&mut state, "conversation", 7);
+        assert!(!state.heads["conversation"].shown);
+        mark_display_shown(&mut state, "conversation", 8);
+        assert!(state.heads["conversation"].shown);
+    }
+
+    #[test]
+    fn hide_is_skipped_for_a_recreated_head() {
+        let mut state = RuntimeState::new(4);
+        state.heads.insert("conversation".into(), test_head(4, 0));
+        let result = reconcile_refresh_state(&mut state, refresh_test_inputs(0, HashMap::new()));
+        assert!(
+            matches!(result, RefreshReconcile::Applied { to_hide, .. } if to_hide == ["conversation"])
+        );
+        assert!(!hide_superseded(&state, "conversation"));
+        state.heads.insert("conversation".into(), test_head(4, 0));
+        assert!(hide_superseded(&state, "conversation"));
+    }
+
+    #[test]
     fn popout_commit_rejects_a_pin_moved_after_it_was_read() {
         let (fixture, _, _) = locally_saved_draft_without_sync_unlock();
         let id = "00000000-0000-0000-0000-000000000001";
@@ -4523,6 +4677,64 @@ mod tests {
         assert!(pin_at_commit(&pins, &fixture.binding, other, None, 0, 1)
             .unwrap()
             .is_some());
+    }
+
+    #[test]
+    fn reconcile_assigns_fresh_instances_and_keeps_existing_ones() {
+        let mut state = RuntimeState::new(4);
+        assert!(matches!(
+            reconcile_refresh_state(&mut state, refresh_test_inputs(0, refresh_test_wanted())),
+            RefreshReconcile::Applied { .. }
+        ));
+        let instance = state.heads["conversation"].instance;
+        assert_ne!(instance, 0);
+        assert!(matches!(
+            reconcile_refresh_state(&mut state, refresh_test_inputs(0, refresh_test_wanted())),
+            RefreshReconcile::Applied { .. }
+        ));
+        assert_eq!(state.heads["conversation"].instance, instance);
+    }
+
+    #[test]
+    fn skipped_first_show_keeps_entry_and_panel_for_retry() {
+        let mut state = RuntimeState::new(4);
+        let epoch = state.pin_epoch;
+        let RefreshReconcile::Applied { specs, .. } = reconcile_refresh_state(
+            &mut state,
+            refresh_test_inputs(epoch, refresh_test_wanted()),
+        ) else {
+            panic!("expected applied refresh");
+        };
+        assert_eq!(specs.len(), 1);
+        assert!(!specs[0].shown);
+        let instance = specs[0].instance;
+        state.bump_pin_epoch();
+        assert_eq!(
+            current_display_flags(&mut state, "conversation", instance, epoch),
+            None
+        );
+        assert!(state.queued);
+        state.heads.get_mut("conversation").unwrap().panel = true;
+        let epoch = state.pin_epoch;
+        let RefreshReconcile::Applied { specs, .. } = reconcile_refresh_state(
+            &mut state,
+            refresh_test_inputs(epoch, refresh_test_wanted()),
+        ) else {
+            panic!("expected applied refresh");
+        };
+        assert_eq!(specs.len(), 1);
+        assert!(!specs[0].shown);
+        assert_eq!(specs[0].instance, instance);
+        assert!(state.heads["conversation"].panel);
+        mark_display_shown(&mut state, "conversation", instance);
+        assert!(state.heads["conversation"].shown);
+        let RefreshReconcile::Applied { specs, .. } = reconcile_refresh_state(
+            &mut state,
+            refresh_test_inputs(epoch, refresh_test_wanted()),
+        ) else {
+            panic!("expected applied refresh");
+        };
+        assert!(specs.is_empty());
     }
 
     #[test]
@@ -4584,6 +4796,8 @@ mod tests {
 
     fn test_head(generation: u64, unread: u64) -> ActiveHead {
         ActiveHead {
+            instance: 1,
+            shown: false,
             position: position(),
             frame: None,
             generation,
