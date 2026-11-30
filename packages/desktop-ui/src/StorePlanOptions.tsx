@@ -2,6 +2,7 @@ import { useRef, useState, type ReactElement } from "react";
 import { BusyIndicator } from "./BusyIndicator";
 import { BillingElsewhereNotice, conflictVariant, type BillingElsewhereCopy } from "./BillingElsewhereNotice";
 import type { BillingProvider, PurchaseOptions, StoreProduct } from "./bridge-contracts";
+import { errorCode } from "./errorCode";
 
 export type StorePlanOptionsCopy = BillingElsewhereCopy & {
   hosted_subscribe_cta: string;
@@ -47,9 +48,6 @@ export type StorePlanOptionsProps = {
 
 type PurchaseStatus = "idle" | "waiting" | "verifying" | "pending" | "error" | "rejected" | "unavailable";
 
-function storeErrorCode(error: unknown): string | undefined {
-  return typeof error === "object" && error !== null && "code" in error && typeof error.code === "string" ? error.code : undefined;
-}
 
 function periodCopy(period: StoreProduct["period"], copy: StorePlanOptionsCopy): string {
   return period === "year" ? copy.store_period_year : copy.store_period_month;
@@ -80,7 +78,7 @@ export function StorePlanOptions({ purchaseOptions, products, state, copy, subsc
         returnFocus();
       }
     } catch (error) {
-      const code = storeErrorCode(error);
+      const code = errorCode(error);
       if (code === "store-conflict") { setPurchaseStatus("idle"); setConflict(true); }
       else setPurchaseStatus(code === "store-rejected" ? "rejected" : code === "store-unavailable" ? "unavailable" : "error");
       returnFocus();

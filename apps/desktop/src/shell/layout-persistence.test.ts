@@ -12,6 +12,7 @@ import {
   readContactsDetailWidth,
   readGroupSenderAvatars,
   readShareTyping,
+  readTheme,
 } from "./layout-persistence";
 
 const LAYOUT_KEY = "peppy.layout.v1";
@@ -49,6 +50,19 @@ describe("layout persistence", () => {
     expect(readAccentColor()).toBe(61);
     localStorage.setItem(LAYOUT_KEY, JSON.stringify({ accentColor: "61" }));
     expect(readAccentColor()).toBeNull();
+  });
+
+  it.each([
+    ["{not json", "system"],
+    ["[\"dark\"]", "system"],
+    ["null", "system"],
+    ['{"theme":42}', "system"],
+    ['{"theme":"neon"}', "system"],
+    ['{"theme":"dark"}', "dark"],
+    ['{"theme":"light"}', "light"],
+  ])("reads a theme only when the stored layout is a valid object: %s", (stored, expected) => {
+    localStorage.setItem(LAYOUT_KEY, stored);
+    expect(readTheme()).toBe(expected);
   });
 
   it("merges accent color with sibling layout keys", () => {

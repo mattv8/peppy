@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ImageOff, Loader2, RotateCw, X } from "@peppy/desktop-ui";
 import { bridge } from "../bridge/bridge";
+import { LAYOUT_KEY, readTheme } from "../shell/layout-persistence";
 import { useAccentColor } from "../shell/useAccentColor";
 import { MediaActionsProvider } from "./MediaActionsContext";
 import { MediaLightbox } from "./MediaLightbox";
@@ -29,16 +30,13 @@ export function readMediaViewerWindow(search: string): Route | null {
   return isMediaViewerRoute(search) && conversationId && attachmentId && messageId && [conversationId, attachmentId, messageId].every(value => ID.test(value)) ? { conversationId, attachmentId, messageId } : null;
 }
 
-function viewerTheme(): "light" | "dark" | "system" {
-  try { const layout = JSON.parse(localStorage.getItem("peppy.layout.v1") ?? "{}"); return layout && typeof layout === "object" && ["light", "dark", "system"].includes(layout.theme) ? layout.theme : "system"; } catch { return "system"; }
-}
 function toItem(item: Awaited<ReturnType<typeof bridge.media_page>>["items"][number]): MediaPageItem { return { attachment: { ...item.attachment, mediaMeta: item.attachment.mediaMeta ?? item.mediaMeta }, message: { id: item.messageId, revision: item.cursor.localOrder, sender: item.senderAddress ? "other" : "self", senderAddress: item.senderAddress, body: "", timestamp: item.timestamp, attachments: [] }, cursor: item.cursor }; }
 function unique(items: MediaPageItem[]): MediaPageItem[] { return [...new Map(items.map(item => [`${item.message.id}:${item.attachment.id}`, item])).values()]; }
 
 function useViewerTheme() {
   useLayoutEffect(() => {
-    const sync = () => { const theme = viewerTheme(); document.body.classList.remove("theme-light", "theme-dark", "theme-system"); document.body.classList.add(`theme-${theme}`); };
-    const onStorage = (event: StorageEvent) => { if (event.key === "peppy.layout.v1") sync(); };
+    const sync = () => { const theme = readTheme(); document.body.classList.remove("theme-light", "theme-dark", "theme-system"); document.body.classList.add(`theme-${theme}`); };
+    const onStorage = (event: StorageEvent) => { if (event.key === LAYOUT_KEY) sync(); };
     sync();
     window.addEventListener("storage", onStorage);
     return () => { window.removeEventListener("storage", onStorage); document.body.classList.remove("theme-light", "theme-dark", "theme-system"); };

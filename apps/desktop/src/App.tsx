@@ -72,7 +72,7 @@ import {
   isNavigationPosition,
   isPopoutMode,
   formatPhoneNumber,
-  normalizePhoneNumber,
+  canonicalRecipientAddress,
   formatDateTime,
   isoDateTime,
   seedKey,
@@ -175,7 +175,7 @@ import { DETACHED_HISTORY_LIMIT, boundedAroundMessages, mergeDetachedMessages, s
 
 import { GatewayPicker } from "./setup/GatewayPicker";
 import { installHostedSessionRenewal } from "./bridge/hostedSessionRenewal";
-import { persistLayoutPatch, persistRecipientPosition, readCompactTimestamps, readComposerAttachmentLayout, readContactsBookCollapsed, readGroupSenderAvatars, readShareTyping } from "./shell/layout-persistence";
+import { LAYOUT_KEY, persistLayoutPatch, persistRecipientPosition, readCompactTimestamps, readComposerAttachmentLayout, readContactsBookCollapsed, readGroupSenderAvatars, readShareTyping, readStoredLayout, readTheme } from "./shell/layout-persistence";
 import { MmsGroupBadge, RcsBadge } from "./rcs/RcsBadge";
 import { ConversationRcsNotice } from "./rcs/ConversationRcsNotice";
 import { RcsMessageMeta } from "./rcs/RcsMessageMeta";
@@ -2552,17 +2552,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   const [publicCopies, setPublicCopies] = useState<Record<string, PublicCopy>>(
     {},
   );
-  const [theme, setTheme] = useState<Theme>(() => {
-    try {
-      const stored = JSON.parse(localStorage.getItem("peppy.layout.v1") ?? "{}");
-      return typeof stored === "object" && stored !== null && !Array.isArray(stored)
-        && ["light", "dark", "system"].includes(stored.theme as string)
-        ? stored.theme as Theme
-        : "system";
-    } catch {
-      return "system";
-    }
-  });
+  const [theme, setTheme] = useState<Theme>(readTheme);
   const { accentColor, selectAccentColor, error: accentError } = useAccentColor();
   const persistedTheme = useRef(theme);
   useEffect(() => {
@@ -2584,7 +2574,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   }, [theme]);
   useEffect(() => {
     const syncTheme = (event: StorageEvent) => {
-      if (event.key !== "peppy.layout.v1" || !event.newValue) return;
+      if (event.key !== LAYOUT_KEY || !event.newValue) return;
       try {
         const layout = JSON.parse(event.newValue);
         if (["light", "dark", "system"].includes(layout?.theme)) {
@@ -2599,26 +2589,12 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     return () => window.removeEventListener("storage", syncTheme);
   }, []);
   const [navigationPosition, setNavigationPosition] = useState<NavigationPosition>(() => {
-    try {
-      const stored = JSON.parse(localStorage.getItem("peppy.layout.v1") ?? "{}");
-      return typeof stored === "object" && stored !== null && !Array.isArray(stored) &&
-          isNavigationPosition(stored.navigationPosition)
-        ? stored.navigationPosition
-        : "side-rail";
-    } catch {
-      return "side-rail";
-    }
+    const navigation = readStoredLayout()?.navigationPosition;
+    return isNavigationPosition(navigation) ? navigation : "side-rail";
   });
   const [popoutMode, setPopoutMode] = useState<PopoutMode>(() => {
-    try {
-      const stored = JSON.parse(localStorage.getItem("peppy.layout.v1") ?? "{}");
-      return typeof stored === "object" && stored !== null && !Array.isArray(stored) &&
-          isPopoutMode(stored.popoutMode)
-        ? stored.popoutMode
-        : "bubble";
-    } catch {
-      return "bubble";
-    }
+    const popout = readStoredLayout()?.popoutMode;
+    return isPopoutMode(popout) ? popout : "bubble";
   });
   const [compactTimestamps, setCompactTimestamps] = useState(readCompactTimestamps);
   const [shareTyping, setShareTyping] = useState(readShareTyping);
@@ -2631,7 +2607,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   }, [bridge.set_typing_sharing, typingLinkAvailable]);
   useEffect(() => {
     const syncShareTyping = (event: StorageEvent) => {
-      if (event.key !== "peppy.layout.v1") return;
+      if (event.key !== LAYOUT_KEY) return;
       const enabled = readShareTyping();
       setShareTyping(enabled);
       void bridge.set_typing_sharing?.({ enabled }).catch(() => undefined);
@@ -2643,7 +2619,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   const [groupSenderAvatars, setGroupSenderAvatars] = useState(readGroupSenderAvatars);
   useEffect(() => {
     const syncAttachmentLayout = (event: StorageEvent) => {
-      if (event.key !== "peppy.layout.v1" && event.key !== null) return;
+      if (event.key !== LAYOUT_KEY && event.key !== null) return;
       setAttachmentLayout(readComposerAttachmentLayout(event.newValue));
     };
     window.addEventListener("storage", syncAttachmentLayout);
@@ -3269,15 +3245,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
 
   useEffect(() => {
     try {
-      const saved = JSON.parse(
-        localStorage.getItem("peppy.layout.v1") ?? "{}",
-      ) as {
-        listWidth?: number;
-        listCollapsed?: boolean;
-        composerHeight?: number | null;
-        headComposerHeight?: number | null;
-        recipientPosition?: unknown;
-      };
+      const saved = readStoredLayout() ?? {};
       if (typeof saved.listWidth === "number") {
         const width = Math.max(
           LIST_MIN_WIDTH,
@@ -4731,14 +4699,14 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     const begin = async (): Promise<boolean> => {
       if (!isCurrent()) return false;
       const previous = selectedRef.current;
-      const comparisonAddress = normalizePhoneNumber(address) ?? address.trim();
+      const comparisonAddress = canonicalRecipientAddress(address);
       const existing = snapshotRef.current?.conversations.find((conversation) =>
         conversation.participants?.length === 1
-        && (normalizePhoneNumber(conversation.participants[0]) ?? conversation.participants[0].trim()) === comparisonAddress,
+        && canonicalRecipientAddress(conversation.participants[0]) === comparisonAddress,
       );
       const localDraft = store.localDrafts().find((draft) =>
         draft.content.recipientIds.length === 1
-        && (normalizePhoneNumber(draft.content.recipientIds[0]) ?? draft.content.recipientIds[0].trim()) === comparisonAddress,
+        && canonicalRecipientAddress(draft.content.recipientIds[0]) === comparisonAddress,
       );
       if (localDraft && previous === localDraft.key) {
         setActiveViewNow("conversations");
@@ -5648,6 +5616,8 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   useLayoutEffect(() => {
     if (nearBottom.current && !searchReadGate.current && !detachedHistoryRef.current) stickToBottom();
   }, [messageIds, trailingRowsKey, typingRowsKey]);
+  // Keystrokes bump draftsVersion through draft text edits; rows read only each local draft's key and recipients.
+  const localDraftRowsKey = JSON.stringify(store.localDrafts().map((local) => [local.key, local.content.recipientIds]));
   const conversationRows = useMemo<Conversation[]>(() => {
     const combined = [
       ...store.localDrafts().map((local) => {
@@ -5683,7 +5653,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     })),
     ];
     return [...combined.filter((conversation) => conversation.pinned && !conversation.draftOnly), ...combined.filter((conversation) => !conversation.pinned || conversation.draftOnly)];
-  }, [draftsVersion, resolution, snapshot?.conversations, store]);
+  }, [localDraftRowsKey, resolution, snapshot?.conversations, store]);
   const conversations = useMemo(() => conversationRows.filter((conversation) => (conversation.folder ?? "inbox") === folderView), [conversationRows, folderView]);
   const folderCounts = useMemo<Record<ConversationFolder, number>>(() => conversationRows.reduce<Record<ConversationFolder, number>>((counts, conversation) => {
     counts[conversation.folder ?? "inbox"] += 1;

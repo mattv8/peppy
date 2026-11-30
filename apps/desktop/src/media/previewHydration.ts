@@ -1,4 +1,5 @@
 import type { AttachmentView } from "@peppy/desktop-ui/bridge-contracts";
+import { errorCode } from "../bridge/bridgeErrors";
 import type { GalleryAttachment } from "./grouping";
 import { usablePreview } from "./mediaState";
 
@@ -35,7 +36,7 @@ export function busyRetryDelayMs(priorBusyCount: number): number {
 }
 
 export function isMediaBusyError(error: unknown): boolean {
-  return typeof error === "object" && error !== null && "code" in error && error.code === "media-busy";
+  return errorCode(error) === "media-busy";
 }
 
 type HydrationJob = {

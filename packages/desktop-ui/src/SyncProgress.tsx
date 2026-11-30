@@ -2,6 +2,7 @@ import type { ReactElement } from "react";
 import { useEffect, useRef, useState } from "react";
 import { Check, Clock, Lock, LoaderCircle, TriangleAlert } from "lucide-react";
 import type { SyncProgress as SyncProgressSnapshot } from "./bridge-contracts";
+import { canonicalCount } from "./canonicalCount";
 import { UPDATE_ANNOUNCEMENT, UPDATE_COMPLETE_ANNOUNCEMENT, UPDATE_COMPLETE_TITLE, UPDATE_DETAIL, UPDATE_LABEL, UPDATE_STATUS_TERM, UPDATE_TITLE } from "./updatePausedCopy";
 
 type SyncPhase = SyncProgressSnapshot["phase"];
@@ -37,30 +38,25 @@ const PHASE_ANNOUNCEMENTS: Record<SyncPhase, string> = {
 const DOWNLOADING_COUNT = "%s of %s items";
 const number = new Intl.NumberFormat();
 
-function snapshotCounts(progress: SyncProgressSnapshot) {
-  if (progress.snapshotReceived === undefined || progress.snapshotExpected === undefined) return;
-  const received = Number(progress.snapshotReceived);
-  const expected = Number(progress.snapshotExpected);
+export function snapshotCounts(progress: SyncProgressSnapshot) {
+  const received = canonicalCount(progress.snapshotReceived);
+  const expected = canonicalCount(progress.snapshotExpected);
   // A zero total has no honest ratio; the banner then shows exactly what a live catch-up shows.
-  if (!Number.isSafeInteger(received) || !Number.isSafeInteger(expected) || received < 0 || expected <= 0 || expected < received) return;
+  if (received === undefined || expected === undefined || expected <= 0 || expected < received) return;
   return { received, expected };
 }
 
 function organizingCounts(progress: SyncProgressSnapshot) {
-  const { snapshotTotal, snapshotRemaining } = progress;
-  if (!snapshotTotal || !snapshotRemaining || !/^\d+$/.test(snapshotTotal) || !/^\d+$/.test(snapshotRemaining)) return;
-  const total = Number(snapshotTotal);
-  const remaining = Number(snapshotRemaining);
-  if (!Number.isSafeInteger(total) || !Number.isSafeInteger(remaining) || total <= 0 || remaining > total) return;
+  const total = canonicalCount(progress.snapshotTotal);
+  const remaining = canonicalCount(progress.snapshotRemaining);
+  if (total === undefined || remaining === undefined || total <= 0 || remaining > total) return;
   return { done: total - remaining, total };
 }
 
 export function updateCounts(progress: SyncProgressSnapshot) {
-  const { updateCompleted, updateTotal } = progress;
-  if (!updateCompleted || !updateTotal || !/^\d+$/.test(updateCompleted) || !/^\d+$/.test(updateTotal)) return;
-  const done = Number(updateCompleted);
-  const total = Number(updateTotal);
-  if (!Number.isSafeInteger(done) || !Number.isSafeInteger(total) || total <= 0 || done > total) return;
+  const done = canonicalCount(progress.updateCompleted);
+  const total = canonicalCount(progress.updateTotal);
+  if (done === undefined || total === undefined || total <= 0 || done > total) return;
   return { done, total };
 }
 

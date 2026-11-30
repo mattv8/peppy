@@ -32,7 +32,7 @@ import type {
   DiagnosticsState,
 } from "@peppy/desktop-ui/bridge-contracts";
 import type { DesktopBridge } from "./bridge";
-import { normalizePhoneNumber } from "@peppy/desktop-ui";
+import { canonicalRecipientAddress } from "@peppy/desktop-ui";
 import { fixtureRcsMediaMessages } from "./rcsMediaFixtures";
 import { quoteExcerpt } from "../replies/excerpt";
 import type { MessageReplyView } from "@peppy/generated/message";
@@ -367,8 +367,7 @@ const fixtureMessageWindow = (input: MessageWindowRequest): MessageWindow => {
   const end = input.direction === "older" ? anchor : Math.min(conversation.messages.length, start + 50);
   return { conversationId: conversation.id, messages: conversation.messages.slice(start, end), hasOlder: start > 0, hasNewer: end < conversation.messages.length };
 };
-const canonicalRecipient = (recipient: string) => normalizePhoneNumber(recipient) ?? recipient.trim();
-const canonicalRecipients = (recipientIds: string[]) => [...new Set(recipientIds.map(canonicalRecipient).filter(Boolean))];
+const canonicalRecipients = (recipientIds: string[]) => [...new Set(recipientIds.map(canonicalRecipientAddress).filter(Boolean))];
 const recipientSetKey = (recipientIds: string[]) => canonicalRecipients(recipientIds).sort().join("\n");
 const sameRecipientSet = (left: string[], right: string[]) => recipientSetKey(left) === recipientSetKey(right);
 const isEstablishedFixtureConversation = (conversationId: string) => fixtureSnapshot.conversations.some((conversation) => conversation.id === conversationId);

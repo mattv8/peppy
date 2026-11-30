@@ -39,7 +39,31 @@ export function isValidPhoneNumber(input: string): boolean {
   return normalizePhoneNumber(input) !== null;
 }
 
+/**
+ * Recipient identity for "same recipient" comparisons: the canonical E.164 number
+ * when the input is valid, otherwise the trimmed input (for example a short code).
+ */
+export function canonicalRecipientAddress(value: string): string {
+  return normalizePhoneNumber(value) ?? value.trim();
+}
+
+const FORMATTED_PHONE_CACHE_LIMIT = 500;
+const formattedPhoneNumbers = new Map<string, string>();
+
 export function formatPhoneNumber(input: string): string {
+  const cached = formattedPhoneNumbers.get(input);
+  if (cached !== undefined) return cached;
+
+  const formatted = formatPhoneNumberUncached(input);
+  if (formattedPhoneNumbers.size >= FORMATTED_PHONE_CACHE_LIMIT) {
+    const oldest = formattedPhoneNumbers.keys().next().value;
+    if (oldest !== undefined) formattedPhoneNumbers.delete(oldest);
+  }
+  formattedPhoneNumbers.set(input, formatted);
+  return formatted;
+}
+
+function formatPhoneNumberUncached(input: string): string {
   const normalized = normalizePhoneNumber(input);
   if (!normalized) return input;
 

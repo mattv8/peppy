@@ -1,7 +1,7 @@
 import type { AttachmentLayout, NavigationPosition, PopoutMode, RecipientPosition } from "@peppy/desktop-ui";
 import { parseAccentColor } from "./accent-color";
 
-const LAYOUT_KEY = "peppy.layout.v1";
+export const LAYOUT_KEY = "peppy.layout.v1";
 let knownShareTyping: boolean | undefined;
 
 type LayoutPatch = {
@@ -22,9 +22,10 @@ type LayoutPatch = {
   composerAttachmentLayout?: AttachmentLayout;
 };
 
-type StoredLayout = Record<string, unknown>;
+export type StoredLayout = Record<string, unknown>;
+export type Theme = "light" | "dark" | "system";
 
-function parseStoredLayout(value: string | null): StoredLayout | undefined {
+export function parseStoredLayout(value: string | null): StoredLayout | undefined {
   try {
     const stored: unknown = JSON.parse(value ?? "{}");
     return typeof stored === "object" && stored !== null && !Array.isArray(stored)
@@ -33,6 +34,11 @@ function parseStoredLayout(value: string | null): StoredLayout | undefined {
   } catch {
     return undefined;
   }
+}
+
+export function readTheme(): Theme {
+  const theme = readStoredLayout()?.theme;
+  return theme === "light" || theme === "dark" || theme === "system" ? theme : "system";
 }
 
 export function readAccentColor(): number | null {
@@ -56,7 +62,7 @@ export function persistAccentColor(value: number | null): boolean {
   }
 }
 
-function readStoredLayout(): StoredLayout | undefined {
+export function readStoredLayout(): StoredLayout | undefined {
   try {
     return parseStoredLayout(localStorage.getItem(LAYOUT_KEY));
   } catch {

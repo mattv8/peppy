@@ -4,6 +4,7 @@ import type { BillingSummaryView, PurchaseOptions, StoreProduct, AttachmentReten
 import { BillingElsewhereNotice, conflictVariant, type BillingElsewhereCopy } from "./BillingElsewhereNotice";
 import { BusyIndicator } from "./BusyIndicator";
 import { Modal } from "./Modal";
+import { errorCode } from "./errorCode";
 
 export type AttachmentStorageCopy = BillingElsewhereCopy & {
   attachment_storage_section_title: string;
@@ -142,9 +143,6 @@ function storagePackCount(product: StoreProduct): number | null {
   return match ? Number(match[1]) : null;
 }
 
-function storeErrorCode(error: unknown): string | undefined {
-  return typeof error === "object" && error !== null && "code" in error && typeof error.code === "string" ? error.code : undefined;
-}
 
 function StorageAddOns({ purchase, copy, directManageAction }: { purchase: StoragePurchaseProps; copy: AttachmentStorageCopy; directManageAction: ReactElement | null | undefined }): ReactElement | null {
   const [status, setStatus] = useState<"idle" | "working" | "pending" | "success" | "error" | "rejected" | "unavailable">("idle");
@@ -171,7 +169,7 @@ function StorageAddOns({ purchase, copy, directManageAction }: { purchase: Stora
         returnFocus();
       }
     } catch (error) {
-      const code = storeErrorCode(error);
+      const code = errorCode(error);
       if (code === "store-conflict") setConflict(true);
       else setStatus(code === "store-rejected" ? "rejected" : code === "store-unavailable" ? "unavailable" : "error");
       returnFocus();

@@ -5,8 +5,10 @@ const MAX_TIMEOUT_MS = 2_147_483_647;
 
 export function useRcsRoute(input: Omit<RcsRouteInput, "nowMs">): RcsRoute & { block: RcsSendBlock } {
   const [renderVersion, setRenderVersion] = useState(0);
-  const route = currentRcsRoute({ ...input, nowMs: Date.now() });
-  const blockExpiry = rcsBlockExpiry({ ...input, nowMs: Date.now() });
+  // One clock read per render, so the route, its block expiry, and the send block agree at the same instant.
+  const nowMs = Date.now();
+  const route = currentRcsRoute({ ...input, nowMs });
+  const blockExpiry = rcsBlockExpiry({ ...input, nowMs });
 
   useEffect(() => {
     const refresh = () => setRenderVersion((version) => version + 1);
@@ -28,5 +30,5 @@ export function useRcsRoute(input: Omit<RcsRouteInput, "nowMs">): RcsRoute & { b
     return () => window.clearTimeout(timeout);
   }, [route.current, route.current ? route.expiresAtMs : blockExpiry, renderVersion]);
 
-  return { ...route, block: rcsSendBlock({ ...input, nowMs: Date.now() }) };
+  return { ...route, block: rcsSendBlock({ ...input, nowMs }) };
 }

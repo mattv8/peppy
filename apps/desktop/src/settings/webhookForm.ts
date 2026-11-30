@@ -1,4 +1,4 @@
-import { formatPhoneNumber, normalizePhoneNumber, type RecipientChip } from "@peppy/desktop-ui";
+import { canonicalRecipientAddress, formatPhoneNumber, type RecipientChip } from "@peppy/desktop-ui";
 import type { WebhookFilterEntry, WebhookFilterMode, WebhookInput, WebhookView } from "@peppy/desktop-ui/bridge-contracts";
 import {
   FILTER_EMPTY_MESSAGE,
@@ -86,7 +86,6 @@ export function filterRecipientChips(entries: WebhookFilterEntry[]): RecipientCh
   }));
 }
 
-const canonicalAddress = (value: string) => normalizePhoneNumber(value) ?? value.trim();
 
 /**
  * Maps the chip input's committed ids back to filter entries. Existing entries keep their
@@ -103,13 +102,13 @@ export function filterEntriesFromChipIds(
     const source = sources.get(id);
     if (source) {
       return [{
-        address: canonicalAddress(source.address),
+        address: canonicalRecipientAddress(source.address),
         label: source.displayName,
         contactId: source.contactId,
         bookId: source.bookId,
       }];
     }
-    const address = canonicalAddress(id);
+    const address = canonicalRecipientAddress(id);
     return address ? [{ address, label: null, contactId: null, bookId: null }] : [];
   });
 }

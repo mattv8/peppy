@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { DesktopBridge } from "@peppy/desktop-ui/bridge-contracts";
 import { COMPOSER_TEXTAREA_ID } from "@peppy/desktop-ui";
-import { readShareTyping } from "../shell/layout-persistence";
+import { LAYOUT_KEY, readShareTyping } from "../shell/layout-persistence";
 
 const REFRESH_MS = 3_200;
 const IDLE_STOP_MS = 6_000;
@@ -91,7 +91,7 @@ export function useTypingSender(input: TypingSenderInput) {
       if (document.visibilityState === "hidden") stop();
     };
     const stopWhenSharingDisabled = (event: StorageEvent) => {
-      if (event.key === "peppy.layout.v1" && !readShareTyping()) stop();
+      if (event.key === LAYOUT_KEY && !readShareTyping()) stop();
     };
     const stopOnComposerBlur = (event: FocusEvent) => {
       if ((event.target as HTMLElement | null)?.id === COMPOSER_TEXTAREA_ID) stop();

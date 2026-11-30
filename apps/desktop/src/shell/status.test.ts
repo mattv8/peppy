@@ -25,6 +25,7 @@ describe("history status", () => {
   it.each([
     [undefined, undefined], ["1", undefined], [undefined, "1"], ["-1", "1"], ["1", "0"],
     ["2", "1"], ["1.5", "2"], ["1", "2.5"], ["NaN", "2"], ["9007199254740992", "9007199254740992"],
+    ["", "1"], ["0x10", "1"], ["1e3", "2000"], [" 5", "10"],
   ])("omits invalid counts %s of %s", (snapshotReceived, snapshotExpected) => {
     expect(historyStatus({ ...progress, snapshotReceived, snapshotExpected }))
       .toEqual({ phase: "receiving", value: "Loading" });

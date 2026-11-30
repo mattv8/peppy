@@ -1,24 +1,12 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { accentAttribute, parseAccentColor } from "./accent-color";
-import { persistAccentColor, readAccentColor } from "./layout-persistence";
+import { LAYOUT_KEY, parseStoredLayout, persistAccentColor, readAccentColor } from "./layout-persistence";
 
-const LAYOUT_KEY = "peppy.layout.v1";
 const PERSISTENCE_ERROR = "Couldn't save the accent color. It will reset when Peppy restarts.";
-
-function accentColorFromLayout(value: string | null): number | null {
-  try {
-    const layout: unknown = JSON.parse(value ?? "{}");
-    return typeof layout === "object" && layout !== null && !Array.isArray(layout)
-      ? parseAccentColor((layout as Record<string, unknown>).accentColor)
-      : null;
-  } catch {
-    return null;
-  }
-}
 
 function readStoredAccentColor(): number | null | undefined {
   try {
-    return accentColorFromLayout(localStorage.getItem(LAYOUT_KEY));
+    return parseAccentColor(parseStoredLayout(localStorage.getItem(LAYOUT_KEY))?.accentColor);
   } catch {
     return undefined;
   }
