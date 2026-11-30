@@ -2,6 +2,7 @@ package dev.peppy.mobile.gateway
 
 import dev.peppy.mobile.GatewayAuthException
 import dev.peppy.mobile.GatewaySync
+import dev.peppy.mobile.StaleGatewaySessionException
 import dev.peppy.mobile.LoopbackHttpServer
 import dev.peppy.mobile.NotificationMirrorService
 import dev.peppy.mobile.account.isAccountPolicyDenial
@@ -174,6 +175,7 @@ class GatewaySyncTest : GatewayTestBase() {
         nowMs: () -> Long = { System.currentTimeMillis() },
         elapsedMs: () -> Long = { 0L },
         sessionCurrent: () -> Boolean = { true },
+        commitSessionState: (() -> Unit) -> Boolean = { commit -> commit(); true },
         effectPermitted: () -> Boolean = { true },
         processPendingSendCancellations: () -> Boolean = { false },
         publishNotificationDismissalStatus: () -> Unit = {},
@@ -186,6 +188,7 @@ class GatewaySyncTest : GatewayTestBase() {
         contacts = contacts,
         contactPhotos = contactPhotos,
         sessionCurrent = sessionCurrent,
+        commitSessionState = commitSessionState,
         effectPermitted = effectPermitted,
         processPendingSendCancellations = processPendingSendCancellations,
         publishNotificationDismissalStatus = publishNotificationDismissalStatus,
@@ -551,6 +554,26 @@ class GatewaySyncTest : GatewayTestBase() {
             ),
             requests.map { it.first }.filter { it.startsWith("GET /v1/snapshot/") },
         )
+    }
+
+    @Test
+    fun contactRepairManifestUnavailableReusesVerifiedCut() {
+        val client = live()
+        client.requestContactRepair()
+        snapshotCompactionSupported = true
+        snapshotCompactionActive = true
+        snapshotManifestSupported = true
+        val (_, wire) = desktopCommandEnvelope(SimRoutes.routeId(3), "repair history")
+        events = JSONArray().put(record(1, wire))
+        snapshot = JSONArray().put(record(1, wire))
+        brokenManifestPages += LoopbackHttpServer.Response(404)
+
+        val result = sync(client).run()
+
+        assertNull(result.failure)
+        assertFalse(client.contactRepairRequired())
+        assertEquals(1, requests.count { it.first == "GET /v1/snapshot" })
+        assertTrue(requests.any { it.first.startsWith("GET /v1/snapshot/records?high_water=1") })
     }
 
     @Test
@@ -1757,6 +1780,34 @@ class GatewaySyncTest : GatewayTestBase() {
         assertTrue("never acked", client.pendingOutboxJsonBatch(10uL).isNotEmpty())
     }
 
+    private fun staleUploadResponseDoesNotCommit(response: LoopbackHttpServer.Response) {
+        val client = live()
+        client.captureIncoming(NativeIncomingSms(null, "+15550006666", "stale", "p-stale", false))
+        val current = AtomicBoolean(true)
+        uploadResponder = { current.set(false); response }
+        val pass = sync(client, commitSessionState = { commit ->
+            if (current.get()) { commit(); true } else false
+        })
+
+        assertThrows(StaleGatewaySessionException::class.java) { pass.run() }
+        assertEquals(SyncPhase.LIVE, state.phase)
+        assertNull(state.outboxRejection)
+        assertNull(state.softRejection)
+        assertTrue(client.pendingOutboxJsonBatch(10uL).isNotEmpty())
+    }
+
+    @Test
+    fun staleHardRejectionDoesNotMutateOrAcknowledge() =
+        staleUploadResponseDoesNotCommit(LoopbackHttpServer.Response(422, """{"code":"invalid_envelope"}"""))
+
+    @Test
+    fun staleSoftRejectionDoesNotMutateOrAcknowledge() =
+        staleUploadResponseDoesNotCommit(LoopbackHttpServer.Response(403))
+
+    @Test
+    fun staleConflictDoesNotMutateOrAcknowledge() =
+        staleUploadResponseDoesNotCommit(LoopbackHttpServer.Response(409, """{"code":"idempotency_conflict"}"""))
+
     @Test
     fun permanentUploadRejectionIsDistinctTerminalAndNeverAcked() {
         val client = live()
@@ -2322,6 +2373,27 @@ class GatewaySyncTest : GatewayTestBase() {
         assertTrue(GatewayStateStore(context).hasHistoryTooLarge)
         assertEquals(HistoryTooLargeKind.DOWNLOAD_BYTE_CAP, GatewayStateStore(context).historyTooLargeKind)
         assertEquals(0, uploads())
+    }
+
+    @Test
+    fun retiredPassCannotMarkReplacementHistoryTooLarge() {
+        val client = enrollAndUnlock()
+        twoSnapshotRecords()
+        val current = AtomicBoolean(true)
+        val refusing = object : NativeClientInterface by client {
+            override fun appendSnapshotRawPage(generation: ULong, records: List<NativeRawSnapshotRecord>): NativeSnapshotProgress {
+                current.set(false)
+                state.resetForNewEnrollment()
+                throw MobileBindingsException.SnapshotTooLarge()
+            }
+        }
+        val pass = sync(refusing, commitSessionState = { commit ->
+            if (current.get()) { commit(); true } else false
+        })
+
+        assertThrows(StaleGatewaySessionException::class.java) { pass.run() }
+        assertEquals(SyncPhase.BOOTSTRAP, state.phase)
+        assertFalse(state.hasHistoryTooLarge)
     }
 
     @Test

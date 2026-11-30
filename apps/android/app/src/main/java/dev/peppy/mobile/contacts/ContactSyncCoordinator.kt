@@ -198,6 +198,7 @@ internal class ContactSyncCoordinator(
                     return ContactPassReport(ContactPassReport.Outcome.PARTIAL, bookId, observed = observed, scanFinished = true)
                 }
                 is Page.Ready -> {
+                    if (page.incomplete) checkpoint.put("scan_incomplete", true)
                     for (contact in page.contacts) {
                         val photo = photoFor(bookId, contact, photoBudget) ?: run {
                             // Photo work deferred: resume at this contact next pass.
@@ -217,7 +218,6 @@ internal class ContactSyncCoordinator(
                         budget--
                     }
                     page.nextAfterId?.let { checkpoint.put("scan_after", it) }
-                    if (page.incomplete) checkpoint.put("scan_incomplete", true)
                     saveCheckpoint(bookId, checkpoint)
                     if (!page.hasMore) {
                         val now = access()

@@ -1001,6 +1001,7 @@ class GoogleMessagesLinkPanelTest : GatewayTestBase() {
         compose.waitUntil { records.get() == 1 && compose.onAllNodesWithTag("google-messages-link-notice").fetchSemanticsNodes().isNotEmpty() }
 
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        assertEquals(listOf("unlinked", "completed"), host.ownerUnlinkEvents)
         compose.onNodeWithText(context.getString(R.string.peppy_google_messages_link_notice_unlink_remote_failed)).fetchSemanticsNode()
     }
 
@@ -1037,6 +1038,7 @@ class GoogleMessagesLinkPanelTest : GatewayTestBase() {
         compose.waitUntil { records.get() == 1 && compose.onAllNodesWithTag("google-messages-link-notice").fetchSemanticsNodes().isNotEmpty() }
 
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        assertEquals(listOf("unlinked"), host.ownerUnlinkEvents)
         compose.onNodeWithText(context.getString(R.string.peppy_google_messages_link_notice_persist_failed)).fetchSemanticsNode()
     }
 

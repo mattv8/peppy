@@ -357,6 +357,28 @@ class ContactSyncCoordinatorTest : GatewayTestBase() {
         assertTrue(os.writes.isEmpty()) // projection-only deletion, no OS effect
     }
 
+    @Test fun incompletePageRemainsNonAuthoritativeAfterPhotoDeferral() {
+        val (gateway, bookId) = setUpBook()
+        os.remove(2)
+        repeat(41) { index ->
+            val id = (index + 3).toLong()
+            os.add(id, "Photo $index", "+1202555${index.toString().padStart(4, '0')}")
+            os.raws.getValue(id * 10).fields += Field(id * 100 + 2, id * 10, Kind.PHOTO, emptyMap(), false, true, 0)
+        }
+        os.photoResult = PhotoRead.Bytes(byteArrayOf(1))
+        os.incompleteNextPage = true
+
+        val deferred = coordinator(gateway).run(charging = false, forceFull = true)
+        assertTrue(deferred.more)
+        val resumed = coordinator(gateway).run(charging = false)
+        assertTrue(resumed.scanFinished)
+        assertFalse(resumed.scanComplete)
+        assertEquals(0, resumed.deleted)
+        assertTrue((0 until view(gateway, bookId).length()).any {
+            view(gateway, bookId).getJSONObject(it).getString("display_name") == "Grace Hopper"
+        })
+    }
+
     @Test fun desktopUpdateIsPermittedWrittenThenReconciledFromObservedState() {
         val (gateway, bookId) = setUpBook()
         val ada = (0 until 2).map { view(gateway, bookId).getJSONObject(it) }.single { it.getString("display_name") == "Ada Lovelace" }
@@ -680,6 +702,8 @@ internal class FakeContactsOs : ContactsOs {
     val writes = mutableListOf<String>()
     val accountList = mutableListOf<ContactAccount>()
     var failScan: Failure? = null
+    var incompleteNextPage = false
+    var photoResult: PhotoRead = PhotoRead.None
     var createMode = CreateMode.APPLY
     /** When set, a created raw is auto-joined into this existing contact. */
     var autoJoinInto: Long? = null
@@ -754,7 +778,9 @@ internal class FakeContactsOs : ContactsOs {
         failScan?.let { return Page.Failed(it) }
         val rows = contacts.values.filter { it.contactId > (afterContactId ?: 0L) && (updatedSince == null || it.updatedAt > updatedSince) }
         val page = rows.take(limit)
-        return Page.Ready(page, page.lastOrNull()?.contactId ?: afterContactId, rows.size > limit, false)
+        val incomplete = incompleteNextPage
+        incompleteNextPage = false
+        return Page.Ready(page, page.lastOrNull()?.contactId ?: afterContactId, rows.size > limit, incomplete)
     }
     override fun contactByLookup(lookupKey: String): Lookup =
         contacts.values.firstOrNull { it.lookupKey == lookupKey }?.let { Lookup.Found(it) } ?: Lookup.Missing
@@ -763,7 +789,7 @@ internal class FakeContactsOs : ContactsOs {
         return raws[rawContactId]?.let { Lookup.Found(aggregate(it.contactId)!!) } ?: Lookup.Missing
     }
     override fun deletedSince(sinceMillis: Long) = 0
-    override fun readPhoto(contactId: Long): PhotoRead = PhotoRead.None
+    override fun readPhoto(contactId: Long): PhotoRead = photoResult
 
     override fun update(rawContactId: Long, ops: List<FieldOp>, photo: PhotoOp?): WriteResult {
         val raw = raws[rawContactId] ?: return WriteResult.NotFound

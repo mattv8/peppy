@@ -377,6 +377,13 @@ object NativeGateway {
         } == true
     }
 
+    /** Only short preference commits belong here; never perform transport or core work under this lock. */
+    internal fun commitForSession(context: Context, session: GatewaySession, commit: () -> Unit): Boolean = synchronized(lock) {
+        if (retirement != null || !isCurrent(context, session)) return@synchronized false
+        commit()
+        true
+    }
+
     /**
      * Returns the active enrolled binding without opening or exposing vault keys. The generation
      * fences asynchronous probe and worker results from a replaced binding.
@@ -499,10 +506,8 @@ object NativeGateway {
         while (token == null) {
             val reserved = synchronized(lock) {
                 val prefs = prefs(context)
-                val identity = identity(prefs) ?: return false
-                val archive = File(context.noBackupFilesDir, "peppy-archives/${archiveId(identity)}")
-                val staging = File(archive.parentFile, ".${archive.name}.staging")
-                if (staging.exists() || !ContactSyncPreferences(context).disableForIdentityTeardown()) return false
+                identity(prefs) ?: return false
+                if (!ContactSyncPreferences(context).disableForIdentityTeardown()) return false
                 reserveRetirement()
             }
             if (reserved != null) {
@@ -529,6 +534,18 @@ object NativeGateway {
             // worker can append a WAL frame could make an archive that is internally inconsistent.
             client?.dispose(); client = null; sharedKeysReady = false; generation++
             if (!archive.exists()) {
+                if (checkNotNull(staging).exists()) {
+                    // A published archive is authoritative; without one, active files must still
+                    // be intact before discarding an interrupted unpublished copy.
+                    if (!databaseFile(context).isFile || prefs.getString(P_DB_KEY, null) == null) {
+                        staging = null
+                        return@synchronized false
+                    }
+                    if (!checkNotNull(staging).deleteRecursively()) {
+                        staging = null
+                        return@synchronized false
+                    }
+                }
                 if (!checkNotNull(staging).mkdirs()) return@synchronized false
                 // Copy first, then atomically publish the completed archive directory. Active
                 // files are only removed after every sidecar and wrapped key have a durable copy.

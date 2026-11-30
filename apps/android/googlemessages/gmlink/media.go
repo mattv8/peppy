@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 )
 
@@ -103,7 +105,7 @@ func (link *Link) DownloadRcsMedia(requestJSON string) string {
 	}
 	reader, err := download(ctx, media.MediaID, media.Key)
 	if err != nil || reader == nil {
-		return mediaJSON(rcsMediaResult{Code: mediaErrorCode(ctx, err)})
+		return mediaJSON(rcsMediaResult{Code: mediaDownloadErrorCode(ctx, err)})
 	}
 	defer reader.Close()
 	temporary, err := os.CreateTemp(filepath.Dir(request.DestPath), ".rcs-media-*")
@@ -290,6 +292,26 @@ func mediaErrorCode(ctx context.Context, err error) string {
 		return "not_found"
 	}
 	return "failed"
+}
+
+func mediaDownloadErrorCode(ctx context.Context, err error) string {
+	if ctx.Err() != nil {
+		return mediaErrorCode(ctx, err)
+	}
+	var httpErr events.HTTPError
+	if errors.As(err, &httpErr) && httpErr.Resp != nil {
+		switch httpErr.Resp.StatusCode {
+		case http.StatusNotFound:
+			return "not_found"
+		case http.StatusGone:
+			return "expired"
+		case http.StatusUnauthorized:
+			return "unauthorized"
+		case http.StatusForbidden:
+			return "auth"
+		}
+	}
+	return mediaErrorCode(ctx, err)
 }
 
 func mediaJSON(result rcsMediaResult) string { value, _ := json.Marshal(result); return string(value) }

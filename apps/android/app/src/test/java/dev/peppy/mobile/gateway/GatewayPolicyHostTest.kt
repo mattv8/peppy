@@ -18,11 +18,38 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import uniffi.peppy_mobile_bindings.NativeNotificationCapture
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class GatewayPolicyHostTest : GatewayTestBase() {
+    @Test
+    fun concurrentHostsPreserveOptOutAndUnrelatedSettingsDuringMigration() {
+        enrollAndUnlock()
+        context.getSharedPreferences("peppy-notification-mirroring", 0).edit().putBoolean("master", true).commit()
+        val lock = requireNotNull(GatewayPolicyHost::class.java.getDeclaredField("settingsLock").apply { isAccessible = true }.get(null))
+        val started = CountDownLatch(2)
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val writes = synchronized(lock) {
+                listOf(
+                    executor.submit { started.countDown(); GatewayPolicyHost(context).mirroringEnabled = false },
+                    executor.submit { started.countDown(); GatewayPolicyHost(context).mirroringWifiOnly = true },
+                ).also { assertTrue(started.await(5, TimeUnit.SECONDS)) }
+            }
+            writes.forEach { it.get(10, TimeUnit.SECONDS) }
+            val policy = GatewayPolicyHost(context)
+            assertFalse(policy.mirroringEnabled)
+            assertTrue(policy.mirroringWifiOnly)
+            assertFalse(policy.decision()?.captureNotification == true)
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
     @Test
     fun disabledSmsPolicyDoesNotReachNewDispatch() {
         grant(Manifest.permission.SEND_SMS)

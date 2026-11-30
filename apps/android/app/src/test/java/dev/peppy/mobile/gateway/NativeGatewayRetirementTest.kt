@@ -747,6 +747,58 @@ class NativeGatewayRetirementTest : GatewayTestBase() {
         assertNull(NativeGateway.accountCredential(context))
     }
 
+    @Test
+    fun interruptedUnpublishedArchiveIsRebuiltFromActiveFiles() {
+        enrollAndUnlock()
+        NativeGateway.closeForTest()
+        val prefs = context.getSharedPreferences("peppy-secure", Context.MODE_PRIVATE)
+        val identity = checkNotNull(prefs.getString("identity.v1", null))
+        val key = checkNotNull(prefs.getString("db-key.v1", null))
+        val id = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(identity.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+        val parent = context.noBackupFilesDir.resolve("peppy-archives")
+        val staging = parent.resolve(".$id.staging")
+        assertTrue(staging.mkdirs())
+        staging.resolve(NativeGateway.databaseFile(context).name).writeText("partial")
+        val original = NativeGateway.databaseFile(context).readBytes()
+
+        assertTrue(NativeGateway.archiveEnrollment(context))
+        val archive = parent.resolve(id)
+        assertTrue(original.contentEquals(archive.resolve(NativeGateway.databaseFile(context).name).readBytes()))
+        assertEquals(key, archive.resolve("db-key.sealed").readText())
+        assertFalse(staging.exists())
+        assertNull(NativeGateway.accountCredential(context))
+        assertEquals(ImportResult.IMPORTED, NativeGateway.persistVerified(context, parsed(device = java.util.UUID.randomUUID().toString()), vaultMaterial()))
+    }
+
+    @Test
+    fun retiredSessionCannotCommitStateDuringRetirementOrAfterReplacement() {
+        enrollAndUnlock()
+        val session = checkNotNull(NativeGateway.session(context))
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        assertNotNull(NativeGateway.acquireRcsSendLease(context, "hold-retirement") {
+            entered.countDown()
+            check(release.await(5, TimeUnit.SECONDS))
+        })
+        val archive = Thread { NativeGateway.archiveEnrollment(context) }
+        try {
+            archive.start()
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            assertFalse(NativeGateway.commitForSession(context, session) { GatewayStateStore(context).rejectOutbox("stale") })
+            release.countDown()
+            archive.join(5_000)
+            assertFalse(archive.isAlive)
+            assertEquals(ImportResult.IMPORTED, NativeGateway.persistVerified(context, parsed(device = java.util.UUID.randomUUID().toString()), vaultMaterial()))
+            assertFalse(NativeGateway.commitForSession(context, session) { GatewayStateStore(context).requireRecovery(RecoveryReason.PRODUCER_CONFLICT) })
+            assertNull(GatewayStateStore(context).outboxRejection)
+            assertFalse(GatewayStateStore(context).phase == SyncPhase.RECOVERY_REQUIRED)
+        } finally {
+            release.countDown()
+            archive.join(5_000)
+        }
+    }
+
     private class ToggleReadableBox : SecretBox {
         @Volatile var readable = true
         override fun seal(purpose: String, plaintext: ByteArray) = plaintext.decodeToString()
