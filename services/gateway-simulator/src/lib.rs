@@ -450,7 +450,7 @@ async fn import_snapshot(
     };
     // A 409 may arrive after a prior snapshot was published but before it fully drained. Core
     // deliberately rejects replacing that generation, so finish its bounded drain first.
-    let mut applied = drain_published_snapshot(client).await?;
+    let applied = drain_published_snapshot(client).await?;
     let mut progress = client
         .begin_snapshot_with_compaction(
             high_water,
@@ -510,22 +510,9 @@ async fn import_snapshot(
     client
         .finish_snapshot(progress.generation)
         .map_err(|_| SimulatorError::Core)?;
-    // Match normal sync_http: return records actually applied, not records merely journaled.
-    // Published generations drain in bounded batches. A zero-applied batch is not terminal because
-    // malformed/history rows may have drained while further staging remains.
-    loop {
-        let report = client
-            .apply_pending(SNAPSHOT_APPLY_BATCH)
-            .map_err(|_| SimulatorError::Core)?;
-        applied = applied
-            .checked_add(report.applied)
-            .ok_or(SimulatorError::Response)?;
-        if report.snapshot_remaining == 0 {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    Ok(applied)
+    applied
+        .checked_add(drain_published_snapshot(client).await?)
+        .ok_or(SimulatorError::Response)
 }
 
 async fn drain_published_snapshot(client: &Client) -> Result<usize, SimulatorError> {
@@ -771,6 +758,7 @@ pub async fn download_media_with_transport(
             .map_err(|_| SimulatorError::Io)?;
     }
     remove_stale_download_parts(&download_dir).await?;
+    let mut recoverable_failure = false;
     for item in client
         .pending_downloads()
         .map_err(|_| SimulatorError::Core)?
@@ -851,9 +839,16 @@ pub async fn download_media_with_transport(
         }
         .await;
         let _ = tokio::fs::remove_file(&target).await;
-        download?;
+        match download {
+            Err(SimulatorError::RecoverableAttachmentDownload) => recoverable_failure = true,
+            result => result?,
+        }
     }
-    Ok(())
+    if recoverable_failure {
+        Err(SimulatorError::RecoverableAttachmentDownload)
+    } else {
+        Ok(())
+    }
 }
 
 async fn upload_response(
@@ -1412,6 +1407,66 @@ mod fake_http_tests {
             .open_native_plaintext(attachment.attachment_id)
             .unwrap();
         assert_eq!(fs::read(plaintext.path()).unwrap(), png);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unavailable_attachment_does_not_block_later_download() {
+        let state: Shared = Arc::default();
+        let origin = start_fake(state.clone()).await;
+        let temp = TempDir::new().unwrap();
+        let vault = vault();
+        let gateway = client(temp.path(), "gateway", &vault, DeviceId::new());
+        let desktop = client(temp.path(), "desktop", &vault, DeviceId::new());
+        let source = temp.path().join("incoming.png");
+        fs::write(&source, b"image data").unwrap();
+        for index in 0..2 {
+            let attachment = gateway
+                .prepare_attachment(&source, "image/png", "incoming.png")
+                .unwrap();
+            gateway
+                .capture_incoming_mms(IncomingMms {
+                    conversation_id: None,
+                    sender_address: "+15555550100".into(),
+                    body: "image".into(),
+                    recipients: Vec::new(),
+                    subject: None,
+                    provider_message_id: Some(format!("image-{index}")),
+                    imported: false,
+                    attachment_ids: vec![attachment.attachment_id],
+                })
+                .unwrap();
+        }
+        drain_media(
+            &gateway,
+            &origin,
+            "token",
+            &temp.path().join("gateway-state"),
+        )
+        .await
+        .unwrap();
+        upload_pending(&gateway, &origin, "token").await.unwrap();
+        deliver(&desktop, &state, 1);
+        let pending = desktop.pending_downloads().unwrap();
+        assert_eq!(pending.len(), 2);
+        state.lock().unwrap().downloads = vec![Download::GenericGone, Download::Complete];
+        assert!(matches!(
+            drain_media(
+                &desktop,
+                &origin,
+                "token",
+                &temp.path().join("desktop-state")
+            )
+            .await,
+            Err(SimulatorError::RecoverableAttachmentDownload)
+        ));
+        let remaining = desktop.pending_downloads().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].attachment_id, pending[0].attachment_id);
+        assert!(
+            desktop
+                .open_native_plaintext(pending[1].attachment_id)
+                .is_ok()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -250,13 +250,14 @@ async fn attachment_result(bytes: &[u8]) -> Result<Value, (&'static str, &'stati
 }
 
 fn list_contacts(client: &Client, args: &Value) -> Result<Value, (&'static str, &'static str)> {
-    let Some(book_id) = args.get("book_id").and_then(Value::as_str) else {
+    let book_id = optional_contact_string(args, "book_id")?;
+    let query = optional_contact_string(args, "query")?.unwrap_or("");
+    let Some(book_id) = book_id else {
         let raw = client.list_contact_books_json().map_err(core_error)?;
         let value: Value = serde_json::from_str(&raw)
             .map_err(|_| ("core_error", "Local contact data is unavailable."))?;
         return Ok(json!({"books":value.get("books").cloned().unwrap_or_else(|| json!([]))}));
     };
-    let query = args.get("query").and_then(Value::as_str).unwrap_or("");
     if query.len() > 1024 {
         return Err(("invalid_arguments", "query is too long."));
     }
@@ -264,6 +265,19 @@ fn list_contacts(client: &Client, args: &Value) -> Result<Value, (&'static str, 
     let value: Value = serde_json::from_str(&raw)
         .map_err(|_| ("core_error", "Local contact data is unavailable."))?;
     Ok(json!({"contacts":value.get("contacts").cloned().unwrap_or_else(|| json!([]))}))
+}
+
+fn optional_contact_string<'a>(
+    args: &'a Value,
+    name: &str,
+) -> Result<Option<&'a str>, (&'static str, &'static str)> {
+    args.get(name)
+        .map(|value| {
+            value
+                .as_str()
+                .ok_or(("invalid_arguments", "Contact arguments must be strings."))
+        })
+        .transpose()
 }
 
 async fn send_message(
@@ -344,6 +358,10 @@ async fn send_image(
         }
         Err(error) => return Err(core_error(error)),
     };
+    let mut cleanup_guard = PreparedAttachmentGuard {
+        client: runtime.client(),
+        attachment_id: Some(prepared.attachment_id),
+    };
     let result = queue_with_conversation(
         runtime,
         request,
@@ -370,7 +388,23 @@ async fn send_image(
     if !queued {
         discard_prepared(runtime.client(), prepared.attachment_id)?;
     }
+    cleanup_guard.attachment_id = None;
     result
+}
+
+struct PreparedAttachmentGuard<'a> {
+    client: &'a Client,
+    attachment_id: Option<AttachmentId>,
+}
+
+impl Drop for PreparedAttachmentGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.attachment_id
+            && discard_prepared(self.client, id).is_err()
+        {
+            tracing::warn!("failed to discard an unqueued image attachment");
+        }
+    }
 }
 async fn send_reaction_text(
     runtime: &Runtime,
@@ -953,6 +987,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn optional_contact_fields_reject_non_strings() {
+        for field in ["book_id", "query"] {
+            assert_eq!(optional_contact_string(&json!({}), field), Ok(None));
+            for value in [json!(null), json!(false), json!(12), json!({})] {
+                let args = json!({(field): value});
+                assert_eq!(
+                    optional_contact_string(&args, field).unwrap_err().0,
+                    "invalid_arguments"
+                );
+            }
+            let args = json!({(field): ""});
+            assert_eq!(optional_contact_string(&args, field), Ok(Some("")));
+        }
+    }
+
     #[tokio::test]
     async fn dispatch_rejects_malformed_routes_without_queueing_text_or_reactions() {
         use peppy_client_core::IncomingSms;
@@ -1032,6 +1082,39 @@ mod tests {
         assert_eq!(file_inventory(directory.path()), before);
         let repeated = call_tool(&runtime, &request).await.unwrap();
         assert_eq!(tool_error_code(&repeated), "no_gateway");
+        assert_eq!(file_inventory(directory.path()), before);
+        assert_eq!(runtime.client().pending_outbox_count().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_image_route_lookup_discards_prepared_media() {
+        let directory = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let runtime = Arc::new(Runtime::test_runtime_for_registry(
+            directory.path().to_owned(),
+            format!("http://{}", listener.local_addr().unwrap()),
+        ));
+        let request = McpWorkerCallRequest {
+            vault_id: runtime.vault_id().0,
+            device_id: runtime.device_id().0,
+            grant_id: Uuid::new_v4(),
+            scopes: vec![McpScope::MediaSend],
+            request: json!({"params":{"name":"send_image","arguments":{"recipients":["15551234567"],"image":format!("data:image/png;base64,{}", STANDARD.encode(png(1, 1))),"idempotency_key":"cancel-route"}}}),
+        };
+        let before = file_inventory(directory.path());
+        let worker = runtime.clone();
+        let task = tokio::spawn(async move {
+            let _work = worker.work_guard().await;
+            call_tool(&worker, &request).await
+        });
+        let (connection, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        drop(connection);
         assert_eq!(file_inventory(directory.path()), before);
         assert_eq!(runtime.client().pending_outbox_count().unwrap(), 0);
     }
