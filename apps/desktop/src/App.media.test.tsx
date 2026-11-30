@@ -1,7 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { conversationWireDefaults } from "./test-support/conversationWireDefaults";
 import { resetAppStorage } from "./test-support/appSetup";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { formatDateTime } from "@peppy/desktop-ui";
 import { App } from "./App";
@@ -313,6 +313,44 @@ describe("App media wiring", () => {
     expect(slides[1]).not.toHaveAttribute("title");
     expect(document.querySelector('[data-message-meta="first"] time')).not.toBeInTheDocument();
     expect(document.querySelector('[data-message-meta="second"] time')).toHaveTextContent(formatDateTime(second.timestamp)!);
+  });
+
+  it("consolidates matching outgoing media statuses and timestamps onto the final slide", async () => {
+    const first = { ...message("first", image("first-image")), sender: "self" as const, status: "delivery-confirmed" as const, statusAt: "1788434460000" };
+    const second = { ...message("second", image("second-image")), sender: "self" as const, status: "delivery-confirmed" as const, timestamp: "1788434520000", statusAt: "1788434520000" };
+    currentSnapshot = snapshot([first, second]);
+
+    render(<App />);
+
+    await screen.findByRole("button", { name: "Photo, 1 of 2" });
+    const slides = document.querySelectorAll<HTMLElement>("[data-media-slide]");
+    const firstMeta = document.querySelector<HTMLElement>('[data-message-meta="first"]')!;
+    const secondMeta = document.querySelector<HTMLElement>('[data-message-meta="second"]')!;
+    expect(firstMeta.querySelector("time")).not.toBeInTheDocument();
+    expect(within(firstMeta).queryByRole("img", { name: "Delivery confirmed" })).not.toBeInTheDocument();
+    expect(slides[0]).toHaveAttribute("title", `${formatDateTime(first.statusAt)}, Delivery confirmed`);
+    expect(secondMeta.querySelector("time")).toHaveTextContent(formatDateTime(second.statusAt)!);
+    expect(within(secondMeta).getByRole("img", { name: "Delivery confirmed" })).toBeInTheDocument();
+    expect(slides[1]).not.toHaveAttribute("title");
+  });
+
+  it("retains different outgoing media statuses while consolidating timestamps", async () => {
+    const first = { ...message("first", image("first-image")), sender: "self" as const, status: "delivery-confirmed" as const, statusAt: "1788434460000" };
+    const second = { ...message("second", image("second-image")), sender: "self" as const, status: "sent" as const, timestamp: "1788434520000", statusAt: "1788434520000" };
+    currentSnapshot = snapshot([first, second]);
+
+    render(<App />);
+
+    await screen.findByRole("button", { name: "Photo, 1 of 2" });
+    const slides = document.querySelectorAll<HTMLElement>("[data-media-slide]");
+    const firstMeta = document.querySelector<HTMLElement>('[data-message-meta="first"]')!;
+    const secondMeta = document.querySelector<HTMLElement>('[data-message-meta="second"]')!;
+    expect(firstMeta.querySelector("time")).not.toBeInTheDocument();
+    expect(within(firstMeta).getByRole("img", { name: "Delivery confirmed" })).toBeInTheDocument();
+    expect(slides[0]).toHaveAttribute("title", formatDateTime(first.statusAt)!);
+    expect(secondMeta.querySelector("time")).toHaveTextContent(formatDateTime(second.statusAt)!);
+    expect(within(secondMeta).getByRole("img", { name: "Sent" })).toBeInTheDocument();
+    expect(slides[1]).not.toHaveAttribute("title");
   });
 
   it("preserves captions and renders a v3 ready thumbnail while its original is remote", async () => {
