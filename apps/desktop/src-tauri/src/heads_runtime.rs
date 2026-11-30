@@ -91,6 +91,9 @@ struct RuntimeState {
     typing: TypingDisplays,
     send_failures: SendFailures,
     generation: u64,
+    pin_epoch: u64,
+    pending_popouts: HashMap<(String, u64), usize>,
+    deferred_refresh: bool,
     refreshing: bool,
     queued: bool,
     stopped: bool,
@@ -112,6 +115,9 @@ impl RuntimeState {
             typing: TypingDisplays::default(),
             send_failures: SendFailures::default(),
             generation,
+            pin_epoch: 0,
+            pending_popouts: HashMap::new(),
+            deferred_refresh: false,
             refreshing: false,
             queued: false,
             stopped: false,
@@ -120,6 +126,32 @@ impl RuntimeState {
             applied_recent_entries: None,
             layout_cache: HashMap::new(),
         }
+    }
+
+    fn begin_pending_popout(&mut self, id: &str, generation: u64) {
+        *self
+            .pending_popouts
+            .entry((id.to_owned(), generation))
+            .or_default() += 1;
+    }
+
+    fn end_pending_popout(&mut self, id: &str, generation: u64) {
+        let key = (id.to_owned(), generation);
+        if let Some(count) = self.pending_popouts.get_mut(&key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.pending_popouts.remove(&key);
+            }
+        }
+    }
+
+    fn is_pending_popout(&self, id: &str, generation: u64) -> bool {
+        self.pending_popouts
+            .contains_key(&(id.to_owned(), generation))
+    }
+
+    fn bump_pin_epoch(&mut self) {
+        self.pin_epoch = self.pin_epoch.wrapping_add(1);
     }
 }
 
@@ -815,6 +847,87 @@ fn runtime(app: &AppHandle) -> tauri::State<'_, HeadRuntime> {
     app.state::<HeadRuntime>()
 }
 
+/// Keeps a popped-out head out of a concurrent refresh's prune until popout returns.
+struct PopoutGuard {
+    app: AppHandle,
+    conversation_id: String,
+    generation: u64,
+}
+
+impl Drop for PopoutGuard {
+    fn drop(&mut self) {
+        let rerun = runtime(&self.app).state.lock().is_ok_and(|mut state| {
+            finish_pending_popout(&mut state, &self.conversation_id, self.generation)
+        });
+        if rerun {
+            schedule_refresh(&self.app);
+        }
+    }
+}
+
+/// Ends popout protection and reports whether deferred refresh work should run.
+fn finish_pending_popout(state: &mut RuntimeState, id: &str, generation: u64) -> bool {
+    state.end_pending_popout(id, generation);
+    std::mem::take(&mut state.deferred_refresh)
+}
+
+/// Defers a pin move while its conversation is opening as a panel.
+fn remap_pin_unless_opening(
+    state: &mut RuntimeState,
+    pins: &PinStore,
+    binding: &Binding,
+    from: &str,
+    to: &str,
+    generation: u64,
+) -> Result<bool, String> {
+    if state.is_pending_popout(from, generation) {
+        state.deferred_refresh = true;
+        return Ok(false);
+    }
+    let result = pins.remap(binding, from, to);
+    state.bump_pin_epoch();
+    result.map(|()| true)
+}
+
+/// Prunes unresolved pins except those still opening, fencing any attempted removals.
+fn prune_stale_pins(
+    state: &mut RuntimeState,
+    pins: &PinStore,
+    binding: &Binding,
+    stale: &[String],
+    generation: u64,
+) -> Result<(), String> {
+    let mut attempted = false;
+    let mut result = Ok(());
+    for id in stale {
+        if state.is_pending_popout(id, generation) {
+            state.deferred_refresh = true;
+            continue;
+        }
+        attempted = true;
+        if let Err(error) = pins.remove(binding, id) {
+            result = Err(error);
+            break;
+        }
+    }
+    if attempted {
+        state.bump_pin_epoch();
+    }
+    result
+}
+
+/// Serializes pin membership changes with refresh's epoch checks.
+fn change_pins<T>(
+    app: &AppHandle,
+    change: impl FnOnce(&PinStore) -> Result<T, String>,
+) -> BridgeResult<T> {
+    let rt = runtime(app);
+    let mut state = rt.state.lock().map_err(|_| BridgeError::host_state())?;
+    let result = change(&rt.pins);
+    state.bump_pin_epoch();
+    result.map_err(|message| BridgeError::new("heads", message))
+}
+
 /// Pushes the displayed typing flag of one head to the native layer on the main thread.
 fn push_typing_update(app: &AppHandle, token: RuntimeToken, conversation_id: String) {
     let handle = app.clone();
@@ -1194,7 +1307,20 @@ async fn refresh(app: &AppHandle, operation: &crate::update_safety::OperationGua
         return;
     }
     for (from, to) in redirects {
-        let pin_failed = runtime(app).pins.remap(&binding, &from, &to).is_err();
+        let pin_failed = {
+            let rt = runtime(app);
+            !rt.state.lock().is_ok_and(|mut state| {
+                remap_pin_unless_opening(
+                    &mut state,
+                    &rt.pins,
+                    &binding,
+                    &from,
+                    &to,
+                    token.generation,
+                )
+                .unwrap_or(false)
+            })
+        };
         let recent_failed = app_state.recents.remap(&binding, &from, &to).is_err();
         if !pin_failed {
             let _ = runtime(app).state.lock().map(|mut state| {
@@ -1207,9 +1333,14 @@ async fn refresh(app: &AppHandle, operation: &crate::update_safety::OperationGua
             protected.insert(from);
         }
     }
-    pins = match runtime(app).pins.pins(&binding) {
-        Ok(pins) => pins,
-        Err(_) => return,
+    let mut captured_pin_epoch = {
+        let rt = runtime(app);
+        let Ok(state) = rt.state.lock() else { return };
+        pins = match rt.pins.pins(&binding) {
+            Ok(pins) => pins,
+            Err(_) => return,
+        };
+        state.pin_epoch
     };
     recent_ids = match app_state.recents.list(&binding) {
         Ok(ids) => ids,
@@ -1270,16 +1401,27 @@ async fn refresh(app: &AppHandle, operation: &crate::update_safety::OperationGua
     // The core resolution above is authoritative for this binding. Only now may stale persisted
     // pins be pruned; doing it before a successful resolution makes transient failures consume
     // capacity permanently.
-    for stale_pin in pins.iter().filter(|pin| {
-        !data.contains_key(&pin.conversation_id) && !protected.contains(&pin.conversation_id)
-    }) {
-        if runtime(app)
-            .pins
-            .remove(&binding, &stale_pin.conversation_id)
-            .is_err()
-        {
+    {
+        let rt = runtime(app);
+        let Ok(mut state) = rt.state.lock() else {
+            return;
+        };
+        if state.pin_epoch != captured_pin_epoch {
+            state.queued = true;
             return;
         }
+        let stale = pins
+            .iter()
+            .filter(|pin| {
+                !data.contains_key(&pin.conversation_id)
+                    && !protected.contains(&pin.conversation_id)
+            })
+            .map(|pin| pin.conversation_id.clone())
+            .collect::<Vec<_>>();
+        if prune_stale_pins(&mut state, &rt.pins, &binding, &stale, token.generation).is_err() {
+            return;
+        }
+        captured_pin_epoch = state.pin_epoch;
     }
     let wanted: HashMap<String, (Pin, HeadData)> = pins
         .into_iter()
@@ -1316,76 +1458,25 @@ async fn refresh(app: &AppHandle, operation: &crate::update_safety::OperationGua
         if !token_matches_state(app, &state, &token) {
             return;
         }
-        let to_hide = state
-            .heads
-            .keys()
-            .filter(|id| !wanted.contains_key(*id) && !protected.contains(*id))
-            .cloned()
-            .collect::<Vec<_>>();
-        for id in &to_hide {
-            state.heads.remove(id);
-            state.send_failures.forget(id);
+        match reconcile_refresh_state(
+            &mut state,
+            RefreshInputs {
+                generation: token.generation,
+                pin_epoch: captured_pin_epoch,
+                wanted,
+                protected: &protected,
+                visible: &visible,
+                collapsing: &collapsing,
+                viewed: viewed.as_deref(),
+            },
+        ) {
+            RefreshReconcile::StalePinEpoch => return,
+            RefreshReconcile::Applied {
+                to_hide,
+                specs,
+                acknowledgements,
+            } => (to_hide, specs, acknowledgements),
         }
-        let mut specs = Vec::with_capacity(wanted.len());
-        let mut acknowledgements = Vec::new();
-        for (id, (pin, head)) in wanted {
-            let existing = state.heads.get(&id).cloned();
-            let previous_failed = existing.as_ref().is_some_and(|active| {
-                state
-                    .send_failures
-                    .displayed(&id, active.failed_message.as_deref())
-            });
-            state
-                .send_failures
-                .seed(&id, pin.acknowledged_failure.as_deref());
-            let scope = viewing_scope(
-                existing.as_ref().is_some_and(|active| active.panel) && visible.contains(&id),
-                collapsing.contains(&id),
-                viewed.as_deref() == Some(&id),
-            );
-            let acknowledged = if let Some(scope) = scope {
-                if let Some(message) = head.failed_message.as_ref() {
-                    if state.send_failures.acknowledged.get(&id) != Some(message) {
-                        acknowledgements.push(id.clone());
-                    }
-                }
-                state.send_failures.acknowledge_for_scope(
-                    &id,
-                    head.failed_message.as_deref(),
-                    scope,
-                )
-            } else {
-                false
-            };
-            if let Some(active) = existing.as_ref() {
-                state
-                    .typing
-                    .end_linger_on_unread_change(&id, active.unread, head.unread);
-            }
-            let position = existing
-                .as_ref()
-                .map(|active| active.position.clone())
-                .unwrap_or(pin.position);
-            let active = adopt_active_head(existing.as_ref(), position, token.generation, &head);
-            let send_failed = state
-                .send_failures
-                .displayed(&id, active.failed_message.as_deref());
-            let changed = existing.as_ref().is_none_or(|active| {
-                active.glyph != head.glyph
-                    || active.color != head.color
-                    || active.label != head.label
-                    || active.unread != head.unread
-                    || active.failed_message != head.failed_message
-            }) || previous_failed != send_failed;
-            if changed || acknowledged {
-                specs.push((
-                    head_spec(&state.typing, &state.send_failures, &id, &active),
-                    existing.is_some(),
-                ));
-            }
-            state.heads.insert(id, active);
-        }
-        (to_hide, specs, acknowledgements)
     };
 
     for id in acknowledgements {
@@ -1433,6 +1524,120 @@ async fn refresh(app: &AppHandle, operation: &crate::update_safety::OperationGua
         }
     }
     update_tray_menu(app, Some(&token)).await;
+}
+
+struct RefreshInputs<'a> {
+    generation: u64,
+    pin_epoch: u64,
+    wanted: HashMap<String, (Pin, HeadData)>,
+    protected: &'a HashSet<String>,
+    visible: &'a HashSet<String>,
+    collapsing: &'a HashSet<String>,
+    viewed: Option<&'a str>,
+}
+
+enum RefreshReconcile {
+    StalePinEpoch,
+    Applied {
+        to_hide: Vec<String>,
+        specs: Vec<(HeadSpec, bool)>,
+        acknowledgements: Vec<String>,
+    },
+}
+
+fn reconcile_refresh_state(
+    state: &mut RuntimeState,
+    inputs: RefreshInputs<'_>,
+) -> RefreshReconcile {
+    if state.pin_epoch != inputs.pin_epoch {
+        state.queued = true;
+        return RefreshReconcile::StalePinEpoch;
+    }
+    let RefreshInputs {
+        generation,
+        wanted,
+        protected,
+        visible,
+        collapsing,
+        viewed,
+        ..
+    } = inputs;
+    let to_hide = state
+        .heads
+        .keys()
+        .filter(|id| {
+            !wanted.contains_key(*id)
+                && !protected.contains(*id)
+                && !state.is_pending_popout(id, generation)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    for id in &to_hide {
+        state.heads.remove(id);
+        state.send_failures.forget(id);
+    }
+    let mut specs = Vec::with_capacity(wanted.len());
+    let mut acknowledgements = Vec::new();
+    for (id, (pin, head)) in wanted {
+        let existing = state.heads.get(&id).cloned();
+        let previous_failed = existing.as_ref().is_some_and(|active| {
+            state
+                .send_failures
+                .displayed(&id, active.failed_message.as_deref())
+        });
+        state
+            .send_failures
+            .seed(&id, pin.acknowledged_failure.as_deref());
+        let scope = viewing_scope(
+            existing.as_ref().is_some_and(|active| active.panel) && visible.contains(&id),
+            collapsing.contains(&id),
+            viewed == Some(id.as_str()),
+        );
+        let acknowledged = if let Some(scope) = scope {
+            if let Some(message) = head.failed_message.as_ref() {
+                if state.send_failures.acknowledged.get(&id) != Some(message) {
+                    acknowledgements.push(id.clone());
+                }
+            }
+            state
+                .send_failures
+                .acknowledge_for_scope(&id, head.failed_message.as_deref(), scope)
+        } else {
+            false
+        };
+        if let Some(active) = existing.as_ref() {
+            state
+                .typing
+                .end_linger_on_unread_change(&id, active.unread, head.unread);
+        }
+        let position = existing
+            .as_ref()
+            .map(|active| active.position.clone())
+            .unwrap_or(pin.position);
+        let active = adopt_active_head(existing.as_ref(), position, generation, &head);
+        let send_failed = state
+            .send_failures
+            .displayed(&id, active.failed_message.as_deref());
+        let changed = existing.as_ref().is_none_or(|active| {
+            active.glyph != head.glyph
+                || active.color != head.color
+                || active.label != head.label
+                || active.unread != head.unread
+                || active.failed_message != head.failed_message
+        }) || previous_failed != send_failed;
+        if changed || acknowledged {
+            specs.push((
+                head_spec(&state.typing, &state.send_failures, &id, &active),
+                existing.is_some(),
+            ));
+        }
+        state.heads.insert(id, active);
+    }
+    RefreshReconcile::Applied {
+        to_hide,
+        specs,
+        acknowledgements,
+    }
 }
 
 fn collect_redirects(
@@ -2360,6 +2565,32 @@ fn schedule_main_fallback(app: &AppHandle) {
     tauri::async_runtime::spawn(async move { show_main_fallback(&app).await });
 }
 
+/// Re-reads changed pins at popout commit and rejects a previously pinned head that disappeared.
+fn pin_at_commit(
+    pins: &PinStore,
+    binding: &Binding,
+    conversation_id: &str,
+    persisted: Option<Pin>,
+    read_epoch: u64,
+    current_epoch: u64,
+) -> BridgeResult<Option<Pin>> {
+    if read_epoch == current_epoch {
+        return Ok(persisted);
+    }
+    let fresh = pins
+        .pins(binding)
+        .map_err(|message| BridgeError::new("heads", message))?
+        .into_iter()
+        .find(|pin| pin.conversation_id == conversation_id);
+    if persisted.is_some() && fresh.is_none() {
+        return Err(BridgeError::new(
+            "heads",
+            "The floating conversation changed while it was opening. Try again.",
+        ));
+    }
+    Ok(fresh)
+}
+
 pub async fn popout(app: &AppHandle, conversation: ConversationId) -> BridgeResult<PopoutResult> {
     let _operation = crate::admit_update_operation(&app.state::<AppState>())?;
     let app_state = app.state::<AppState>();
@@ -2385,6 +2616,21 @@ pub async fn popout(app: &AppHandle, conversation: ConversationId) -> BridgeResu
         })
         .await?;
     }
+    // Read pins before resolving, so a pin that refresh moves meanwhile fails the commit check.
+    let (saved, saved_pin_epoch) = {
+        let rt = runtime(app);
+        let state = rt.state.lock().map_err(|_| BridgeError::host_state())?;
+        let saved = rt
+            .pins
+            .pins(&binding)
+            .map_err(|message| BridgeError::new("heads", message))?;
+        (saved, state.pin_epoch)
+    };
+    let conversation_id = conversation.to_string();
+    let mut persisted = saved
+        .iter()
+        .find(|pin| pin.conversation_id == conversation_id)
+        .cloned();
     let photos = runtime(app).photos.clone();
     let head = crate::sync::blocking({
         let session = session.clone();
@@ -2398,14 +2644,6 @@ pub async fn popout(app: &AppHandle, conversation: ConversationId) -> BridgeResu
         ));
     }
 
-    let saved = runtime(app)
-        .pins
-        .pins(&binding)
-        .map_err(|message| BridgeError::new("heads", message))?;
-    let persisted = saved
-        .iter()
-        .find(|pin| pin.conversation_id == head.id)
-        .cloned();
     let saved_layout = load_layout_cache(app, &token, &head.id).await?;
     let prior = runtime(app)
         .state
@@ -2444,6 +2682,14 @@ pub async fn popout(app: &AppHandle, conversation: ConversationId) -> BridgeResu
                 "The active account changed.",
             ));
         }
+        persisted = pin_at_commit(
+            &rt.pins,
+            &binding,
+            &head.id,
+            persisted,
+            saved_pin_epoch,
+            state.pin_epoch,
+        )?;
         let failed_message = head.failed_message.clone();
         state.send_failures.seed(
             &head.id,
@@ -2469,12 +2715,18 @@ pub async fn popout(app: &AppHandle, conversation: ConversationId) -> BridgeResu
                 failed_message: head.failed_message,
             },
         );
+        state.begin_pending_popout(&head.id, token.generation);
         head_spec(
             &state.typing,
             &state.send_failures,
             &head.id,
             &state.heads[&head.id],
         )
+    };
+    let _pending = PopoutGuard {
+        app: app.clone(),
+        conversation_id: spec.conversation_id.clone(),
+        generation: token.generation,
     };
     persist_acknowledgement(app, &token, &spec.conversation_id);
 
@@ -2518,14 +2770,16 @@ pub async fn popout(app: &AppHandle, conversation: ConversationId) -> BridgeResu
 
     let created = persisted.is_none();
     if created {
-        if let Err(message) = runtime(app).pins.upsert(
-            &binding,
-            Pin {
-                conversation_id: spec.conversation_id.clone(),
-                position: spec.position.clone(),
-                acknowledged_failure: None,
-            },
-        ) {
+        if let Err(error) = change_pins(app, |pins| {
+            pins.upsert(
+                &binding,
+                Pin {
+                    conversation_id: spec.conversation_id.clone(),
+                    position: spec.position.clone(),
+                    acknowledged_failure: None,
+                },
+            )
+        }) {
             if prior.is_none() {
                 let id = spec.conversation_id.clone();
                 let _ = on_main_if_current(app, token.clone(), move |app| {
@@ -2538,7 +2792,7 @@ pub async fn popout(app: &AppHandle, conversation: ConversationId) -> BridgeResu
                 .await;
             }
             restore_prior(app, &spec.conversation_id, prior);
-            return Err(BridgeError::new("heads", message));
+            return Err(error);
         }
         persist_acknowledgement(app, &token, &spec.conversation_id);
     }
@@ -2619,10 +2873,7 @@ pub fn forget_deleted_conversation(
     conversation_id: &str,
 ) -> BridgeResult<()> {
     let _operation = crate::admit_update_operation(&app.state::<AppState>())?;
-    runtime(app)
-        .pins
-        .remove(binding, conversation_id)
-        .map_err(|message| BridgeError::new("heads", message))?;
+    change_pins(app, |pins| pins.remove(binding, conversation_id))?;
     if let Ok(mut state) = runtime(app).state.lock() {
         state.heads.remove(conversation_id);
         state.send_failures.forget(conversation_id);
@@ -2664,10 +2915,7 @@ pub(crate) async fn dismiss_generation(
             "The active account changed.",
         ));
     }
-    let removed = runtime(app)
-        .pins
-        .remove(&binding, conversation_id)
-        .map_err(|message| BridgeError::new("heads", message))?;
+    let removed = change_pins(app, |pins| pins.remove(&binding, conversation_id))?;
     let id = conversation_id.to_owned();
     let hidden = on_main_if_current(app, token.clone(), move |app| {
         crate::close_media_viewers_for_parent(app, &format!("{}{}", tray::COMPOSER_PREFIX, id));
@@ -2676,7 +2924,7 @@ pub(crate) async fn dismiss_generation(
     .await?;
     if !matches!(hidden, Some(Ok(()))) {
         if let Some(pin) = removed {
-            let _ = runtime(app).pins.upsert(&binding, pin);
+            let _ = change_pins(app, |pins| pins.upsert(&binding, pin));
         }
         return match hidden {
             Some(Err(message)) => Err(BridgeError::new("heads", message)),
@@ -4123,6 +4371,211 @@ mod tests {
         assert!(adopted.panel);
         assert_eq!(adopted.frame.unwrap().x, frame.x);
         assert_eq!(adopted.name, "New");
+    }
+
+    fn refresh_test_inputs<'a>(
+        epoch: u64,
+        wanted: HashMap<String, (Pin, HeadData)>,
+    ) -> RefreshInputs<'a> {
+        RefreshInputs {
+            generation: 4,
+            pin_epoch: epoch,
+            wanted,
+            protected: &EMPTY_IDS,
+            visible: &EMPTY_IDS,
+            collapsing: &EMPTY_IDS,
+            viewed: None,
+        }
+    }
+
+    static EMPTY_IDS: std::sync::LazyLock<HashSet<String>> = std::sync::LazyLock::new(HashSet::new);
+
+    fn refresh_test_wanted() -> HashMap<String, (Pin, HeadData)> {
+        let id = "conversation".to_owned();
+        HashMap::from([(
+            id.clone(),
+            (
+                Pin {
+                    conversation_id: id.clone(),
+                    position: position(),
+                    acknowledged_failure: None,
+                },
+                HeadData {
+                    id,
+                    name: "Ada".into(),
+                    color: [1, 2, 3],
+                    glyph: HeadGlyph::Person,
+                    label: "Ada".into(),
+                    unread: 0,
+                    failed_message: None,
+                },
+            ),
+        )])
+    }
+
+    #[test]
+    fn refresh_keeps_pending_popout_head_and_its_panel() {
+        let mut state = RuntimeState::new(4);
+        let mut head = test_head(4, 0);
+        head.panel = true;
+        head.frame = Some(HeadFrame {
+            x: 1.0,
+            y: 2.0,
+            width: 56.0,
+            height: 56.0,
+            work_x: 0.0,
+            work_y: 0.0,
+            work_width: 1000.0,
+            work_height: 800.0,
+            scale_factor: 2.0,
+        });
+        state.heads.insert("conversation".into(), head);
+        state.begin_pending_popout("conversation", 4);
+        let epoch = state.pin_epoch;
+        let result =
+            reconcile_refresh_state(&mut state, refresh_test_inputs(epoch, HashMap::new()));
+        assert!(matches!(result, RefreshReconcile::Applied { to_hide, .. } if to_hide.is_empty()));
+        let head = &state.heads["conversation"];
+        assert!(head.panel);
+        assert_eq!(head.frame.as_ref().unwrap().x, 1.0);
+    }
+
+    #[test]
+    fn refresh_requeues_when_pins_changed_after_it_read_them() {
+        let mut state = RuntimeState::new(4);
+        let epoch = state.pin_epoch;
+        let mut head = test_head(4, 0);
+        head.panel = true;
+        state.heads.insert("conversation".into(), head);
+        state.begin_pending_popout("conversation", 4);
+        state.bump_pin_epoch();
+        state.end_pending_popout("conversation", 4);
+        assert!(matches!(
+            reconcile_refresh_state(&mut state, refresh_test_inputs(epoch, HashMap::new())),
+            RefreshReconcile::StalePinEpoch
+        ));
+        assert!(state.queued && state.heads["conversation"].panel);
+        state.queued = false;
+        let epoch = state.pin_epoch;
+        let visible = HashSet::from(["conversation".to_owned()]);
+        let mut inputs = refresh_test_inputs(epoch, refresh_test_wanted());
+        inputs.visible = &visible;
+        assert!(matches!(
+            reconcile_refresh_state(&mut state, inputs),
+            RefreshReconcile::Applied { .. }
+        ));
+        assert!(state.heads["conversation"].panel);
+    }
+
+    #[test]
+    fn pending_popouts_are_refcounted_per_generation() {
+        let mut state = RuntimeState::new(4);
+        state.begin_pending_popout("conversation", 4);
+        state.begin_pending_popout("conversation", 4);
+        assert!(!state.is_pending_popout("conversation", 5));
+        state.end_pending_popout("conversation", 4);
+        assert!(state.is_pending_popout("conversation", 4));
+        state.end_pending_popout("conversation", 4);
+        state.end_pending_popout("conversation", 4);
+        assert!(!state.is_pending_popout("conversation", 4));
+    }
+
+    #[test]
+    fn refresh_after_pin_removal_does_not_resurrect_head() {
+        let mut state = RuntimeState::new(4);
+        let epoch = state.pin_epoch;
+        state.bump_pin_epoch();
+        assert!(matches!(
+            reconcile_refresh_state(
+                &mut state,
+                refresh_test_inputs(epoch, refresh_test_wanted())
+            ),
+            RefreshReconcile::StalePinEpoch
+        ));
+        assert!(state.queued && !state.heads.contains_key("conversation"));
+    }
+
+    #[test]
+    fn refresh_prunes_heads_without_pins_when_not_pending() {
+        let mut state = RuntimeState::new(4);
+        state.heads.insert("conversation".into(), test_head(4, 0));
+        let epoch = state.pin_epoch;
+        let result =
+            reconcile_refresh_state(&mut state, refresh_test_inputs(epoch, HashMap::new()));
+        assert!(
+            matches!(result, RefreshReconcile::Applied { to_hide, .. } if to_hide == ["conversation"])
+        );
+        assert!(!state.heads.contains_key("conversation"));
+    }
+
+    #[test]
+    fn popout_commit_rejects_a_pin_moved_after_it_was_read() {
+        let (fixture, _, _) = locally_saved_draft_without_sync_unlock();
+        let id = "00000000-0000-0000-0000-000000000001";
+        let other = "00000000-0000-0000-0000-000000000002";
+        let (_root, pins) = persisted_pin_store(&fixture.binding, id);
+        let pin = pins.pins(&fixture.binding).unwrap().pop().unwrap();
+        pins.remap(&fixture.binding, id, other).unwrap();
+        assert!(pin_at_commit(&pins, &fixture.binding, id, Some(pin.clone()), 0, 1).is_err());
+        assert!(pin_at_commit(&pins, &fixture.binding, id, Some(pin), 0, 0)
+            .unwrap()
+            .is_some());
+        assert!(pin_at_commit(&pins, &fixture.binding, other, None, 0, 1)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn pin_move_waits_for_an_opening_panel() {
+        let (fixture, _, _) = locally_saved_draft_without_sync_unlock();
+        let from = "00000000-0000-0000-0000-000000000001";
+        let to = "00000000-0000-0000-0000-000000000002";
+        let (_root, pins) = persisted_pin_store(&fixture.binding, from);
+        let mut state = RuntimeState::new(4);
+        state.begin_pending_popout(from, 4);
+        assert!(
+            !remap_pin_unless_opening(&mut state, &pins, &fixture.binding, from, to, 4).unwrap()
+        );
+        assert_eq!(pin_ids(&pins, &fixture.binding), vec![from]);
+        assert_eq!(state.pin_epoch, 0);
+        assert!(state.deferred_refresh);
+        assert!(finish_pending_popout(&mut state, from, 4));
+        assert!(!state.deferred_refresh);
+        assert!(
+            remap_pin_unless_opening(&mut state, &pins, &fixture.binding, from, to, 4).unwrap()
+        );
+        assert_eq!(pin_ids(&pins, &fixture.binding), vec![to]);
+        assert_eq!(state.pin_epoch, 1);
+    }
+
+    #[test]
+    fn stale_pin_prune_skips_opening_panel_and_advances_epoch() {
+        let (fixture, _, _) = locally_saved_draft_without_sync_unlock();
+        let a = "00000000-0000-0000-0000-000000000001";
+        let b = "00000000-0000-0000-0000-000000000002";
+        let (_root, pins) = persisted_pin_store(&fixture.binding, a);
+        let pin_b = Pin {
+            conversation_id: b.into(),
+            position: position(),
+            acknowledged_failure: None,
+        };
+        pins.upsert(&fixture.binding, pin_b.clone()).unwrap();
+        let mut state = RuntimeState::new(4);
+        state.begin_pending_popout(a, 4);
+        prune_stale_pins(
+            &mut state,
+            &pins,
+            &fixture.binding,
+            &[a.into(), b.into()],
+            4,
+        )
+        .unwrap();
+        assert_eq!(pin_ids(&pins, &fixture.binding), vec![a]);
+        assert!(state.deferred_refresh);
+        assert_eq!(state.pin_epoch, 1);
+        assert!(
+            pin_at_commit(&pins, &fixture.binding, b, Some(pin_b), 0, state.pin_epoch).is_err()
+        );
     }
 
     fn typing_at(base: Instant, millis: u64) -> Instant {
