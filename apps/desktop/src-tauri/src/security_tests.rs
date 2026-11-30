@@ -805,6 +805,95 @@ fn mark_all_read_requires_a_visible_focused_main_window() {
 }
 
 #[test]
+fn tray_mark_all_read_gate_is_fail_closed_and_ipc_keeps_its_guards() {
+    let source = include_str!("lib.rs");
+    let command = source
+        .split("async fn mark_all_read(")
+        .nth(1)
+        .unwrap()
+        .split("#[tauri::command]")
+        .next()
+        .unwrap();
+    assert!(command.contains("require_mark_all_read_window("));
+    assert!(command.contains("admit_update_operation(&state)"));
+}
+
+#[tokio::test]
+async fn tray_execute_checks_lock_update_and_session_generation() {
+    use crate::tray_mark_all_read::{execute, Outcome};
+    let fixture = fixture_at("http://127.0.0.1:9");
+    let state = AppState::new(
+        fixture.dir.path().to_path_buf(),
+        Arc::new(MemoryStore::default()),
+        noop(),
+    );
+    let check = || Arc::new(|| true) as Arc<dyn Fn() -> bool + Send + Sync>;
+    state
+        .app_lock_storage_available
+        .store(true, Ordering::Release);
+    state.app_locked.store(false, Ordering::Release);
+    state.app_lock_checking.store(true, Ordering::Release);
+    assert!(matches!(
+        execute(&state, "old", check()).await,
+        Outcome::Locked
+    ));
+    state.app_lock_checking.store(false, Ordering::Release);
+    state
+        .app_lock_storage_available
+        .store(false, Ordering::Release);
+    assert!(matches!(
+        execute(&state, "old", check()).await,
+        Outcome::Locked
+    ));
+    state
+        .app_lock_storage_available
+        .store(true, Ordering::Release);
+    state.app_locked.store(true, Ordering::Release);
+    assert!(matches!(
+        execute(&state, "old", check()).await,
+        Outcome::Locked
+    ));
+    state.app_locked.store(false, Ordering::Release);
+    assert!(matches!(
+        execute(&state, "old", check()).await,
+        Outcome::Locked
+    ));
+    let reservation = state.update_safety.reserve_now().unwrap();
+    assert!(matches!(
+        execute(&state, "old", check()).await,
+        Outcome::Busy
+    ));
+    drop(reservation);
+
+    let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+    crate::tests::unlock(&session, &fixture);
+    let id = session
+        .client
+        .capture_incoming(IncomingSms {
+            conversation_id: None,
+            sender_address: "+15555550100".into(),
+            body: "unread".into(),
+            provider_message_id: Some("stale-tray".into()),
+            imported: false,
+        })
+        .unwrap()
+        .conversation_id;
+    state
+        .update_config(|config| {
+            config.select_origin(&fixture.binding.origin);
+            config.remember(&fixture.binding);
+            config.active = Some(fixture.binding.clone());
+        })
+        .unwrap();
+    *state.session.lock().await = Some(session.clone());
+    assert!(matches!(
+        execute(&state, "old", check()).await,
+        Outcome::Stale
+    ));
+    assert_eq!(session.client.unread_count(id).unwrap(), 1);
+}
+
+#[test]
 fn external_url_validation_accepts_only_safe_http_destinations() {
     for value in [
         "https://example.com/path",

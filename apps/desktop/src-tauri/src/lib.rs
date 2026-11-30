@@ -88,6 +88,7 @@ mod tests;
 mod tls;
 mod tray;
 mod tray_badge;
+mod tray_mark_all_read;
 #[cfg(all(feature = "self-update", any(target_os = "linux", test)))]
 mod update_linux;
 mod update_safety;
@@ -204,6 +205,7 @@ pub struct AppState {
     /// Serializes credential import and post-dialog credential export against configuration changes.
     import_lock: tokio::sync::Mutex<()>,
     notifier: Notifier,
+    pub(crate) mark_all_read_in_flight: tray_mark_all_read::InFlight,
     pub(crate) launch_progress: Arc<launch_progress::LaunchTracker>,
     notifications: Arc<NotificationSettings>,
     notification_activation: notification_activation::ActivationState,
@@ -712,6 +714,7 @@ impl AppState {
             enrollment: Mutex::new(enrollment::Controller::default()),
             import_lock: tokio::sync::Mutex::new(()),
             notifier,
+            mark_all_read_in_flight: tray_mark_all_read::InFlight::default(),
             launch_progress: Arc::new(launch_progress::LaunchTracker::default()),
             notifications,
             notification_activation: notification_activation::ActivationState::default(),
@@ -745,6 +748,18 @@ impl AppState {
         state
     }
 
+    pub(crate) fn app_lock_allows_tray_mutation(&self) -> bool {
+        tray_mark_all_read::app_lock_allows(
+            self.app_lock_checking.load(Ordering::Acquire),
+            self.app_lock_storage_available.load(Ordering::Acquire),
+            self.app_locked.load(Ordering::Acquire),
+        )
+    }
+
+    pub(crate) fn notify_state(&self) {
+        (self.notifier)();
+    }
+
     pub(crate) fn config(&self) -> BridgeResult<HostConfig> {
         load_config(&self.config_path)
     }
@@ -772,10 +787,15 @@ impl AppState {
                 generation.invalidate();
             }
         }
-        let session = self.session.lock().await.take();
+        let session = {
+            let mut current = self.session.lock().await;
+            if let Some(session) = current.as_ref() {
+                session.cancel_session();
+            }
+            current.take()
+        };
         self.revoke_media_capabilities();
         if let Some(session) = session {
-            session.cancel.cancel();
             if !sync::drain(&session, self.session_drain_timeout).await {
                 // Keep a cancelled session in the slot until its workers release the shared
                 // store; otherwise a later opener could create a concurrent Session.
@@ -827,9 +847,14 @@ impl AppState {
         let Some(binding) = config.active_binding().cloned() else {
             // Bind the taken session first: a guard in the `if let` scrutinee would stay locked
             // for the whole block and deadlock the timeout path below.
-            let old = self.session.lock().await.take();
+            let old = {
+                let mut current = self.session.lock().await;
+                if let Some(old) = current.as_ref() {
+                    old.cancel_session();
+                }
+                current.take()
+            };
             if let Some(old) = old {
-                old.cancel.cancel();
                 // Revoke before draining: a timeout below must not leave the old session's
                 // plaintext reachable through media tokens.
                 self.revoke_media_capabilities();
@@ -859,11 +884,10 @@ impl AppState {
                     return Ok(Some(existing.clone()));
                 }
             }
-            let retiring = current.take();
-            if let Some(session) = &retiring {
-                session.cancel.cancel();
+            if let Some(session) = current.as_ref() {
+                session.cancel_session();
             }
-            retiring
+            current.take()
         };
         if let Some(retiring) = retiring {
             self.notification_activation.retire();
@@ -2111,10 +2135,12 @@ fn app_lock_check_allows_session_resume(succeeded: bool) -> bool {
     succeeded
 }
 
+/// Called on the main thread while tray_badge holds its current-session fence.
 pub(crate) fn refresh_tray_lock_menu(
     app: &tauri::AppHandle,
     state: &AppState,
     badge: &tray_badge::TrayBadge,
+    mark_all_read: Option<tray::MarkAllReadMenu>,
 ) {
     let lock = if state.app_lock_checking.load(Ordering::Acquire) {
         tray::LockMenu::Checking
@@ -2125,7 +2151,12 @@ pub(crate) fn refresh_tray_lock_menu(
     } else {
         tray::LockMenu::Verified
     };
-    let _ = tray::set_lock_menu(app, lock);
+    let mark_all_read = if lock == tray::LockMenu::Verified {
+        mark_all_read
+    } else {
+        None
+    };
+    let _ = tray::set_lock_and_mark_all_read_on_main(app, lock, mark_all_read);
 }
 
 fn refresh_lock_menu(app: &tauri::AppHandle, state: &AppState) {
@@ -7020,6 +7051,7 @@ pub fn run() {
                         }
                     });
                 },
+                tray_mark_all_read::trigger,
                 heads_runtime::open_recent_from_tray,
                 |app| {
                     #[cfg(not(feature = "self-update"))]

@@ -58,7 +58,7 @@ struct RefreshState {
     refreshing: bool,
     queued: bool,
     dirty: bool,
-    applied: Option<TrayBadge>,
+    applied: Option<(TrayBadge, Option<crate::tray::MarkAllReadMenu>)>,
 }
 
 impl RefreshState {
@@ -82,8 +82,18 @@ impl RefreshState {
         }
     }
 
-    fn needs_apply(&self, badge: &TrayBadge) -> bool {
-        self.dirty || self.applied.as_ref() != Some(badge)
+    fn needs_apply(
+        &self,
+        badge: &TrayBadge,
+        mark_all_read: &Option<crate::tray::MarkAllReadMenu>,
+    ) -> bool {
+        self.dirty
+            || self
+                .applied
+                .as_ref()
+                .is_none_or(|(applied_badge, applied_menu)| {
+                    applied_badge != badge || applied_menu != mark_all_read
+                })
     }
 }
 
@@ -94,6 +104,7 @@ struct Runtime {
 #[derive(Clone)]
 struct Candidate {
     badge: TrayBadge,
+    mark_all_read: Option<crate::tray::MarkAllReadMenu>,
     session: Option<Arc<Session>>,
     configured: bool,
     revoked: bool,
@@ -209,16 +220,17 @@ async fn refresh(app: &AppHandle) -> RefreshOutcome {
     let needs_apply = runtime(app)
         .refresh
         .lock()
-        .map(|refresh| refresh.needs_apply(&candidate.badge))
+        .map(|refresh| refresh.needs_apply(&candidate.badge, &candidate.mark_all_read))
         .unwrap_or(false);
-    if !needs_apply {
-        crate::refresh_tray_lock_menu(app, &state, &candidate.badge);
-        return RefreshOutcome::Applied;
-    }
-    match apply_on_main(app, candidate.clone()).await {
+    let outcome = if needs_apply {
+        apply_on_main(app, candidate.clone()).await
+    } else {
+        refresh_menu_on_main(app, candidate.clone()).await
+    };
+    match outcome {
         RefreshOutcome::Applied => {
             if let Ok(mut refresh) = runtime(app).refresh.lock() {
-                refresh.applied = Some(candidate.badge);
+                refresh.applied = Some((candidate.badge, candidate.mark_all_read));
                 refresh.dirty = false;
             }
             RefreshOutcome::Applied
@@ -240,6 +252,7 @@ async fn badge_for_state(state: &AppState) -> ReadOutcome {
     if state.app_locked.load(std::sync::atomic::Ordering::Acquire) {
         return ReadOutcome::Candidate(Candidate {
             badge: TrayBadge::Locked,
+            mark_all_read: None,
             session: None,
             configured: false,
             revoked: false,
@@ -260,6 +273,7 @@ async fn badge_for_state(state: &AppState) -> ReadOutcome {
             .is_some();
         return ReadOutcome::Candidate(Candidate {
             badge: badge_without_session(configured),
+            mark_all_read: None,
             session: None,
             configured,
             revoked: false,
@@ -300,24 +314,33 @@ fn candidate_for_session(session: Arc<Session>) -> BridgeResult<Candidate> {
     let vault_epoch = vault.as_ref().map(|vault| vault.epoch);
     drop(status);
     let (encryption, _) = encryption_state(mismatch, vault.as_ref(), &keys);
-    let badge = match classify_session_security(keys.active_epoch, revoked, cancelled, &encryption)
-    {
-        TrayBadge::Unread(_) => {
-            let total = session
-                .client
-                .list_conversations()
-                .map_err(core_error)
-                .map(inbox_unread_total)?;
-            if total == 0 {
-                TrayBadge::Hidden
-            } else {
-                TrayBadge::Unread(total)
+    let (badge, mark_all_read) =
+        match classify_session_security(keys.active_epoch, revoked, cancelled, &encryption) {
+            TrayBadge::Unread(_) => {
+                let total = session
+                    .client
+                    .list_conversations()
+                    .map_err(core_error)
+                    .map(inbox_unread_total)?;
+                let badge = if total == 0 {
+                    TrayBadge::Hidden
+                } else {
+                    TrayBadge::Unread(total)
+                };
+                (
+                    badge,
+                    Some(crate::tray::MarkAllReadMenu {
+                        session_generation: session.generation.clone(),
+                        unread_count: total,
+                        vault_epoch,
+                    }),
+                )
             }
-        }
-        badge => badge,
-    };
+            badge => (badge, None),
+        };
     Ok(Candidate {
         badge,
+        mark_all_read,
         session: Some(session),
         configured: true,
         revoked,
@@ -361,24 +384,21 @@ async fn apply_on_main(app: &AppHandle, candidate: Candidate) -> RefreshOutcome 
     let (send, receive) = tokio::sync::oneshot::channel();
     let main_app = app.clone();
     let dispatched = app.run_on_main_thread(move || {
-        let result = match current_fence(&main_app, &candidate) {
-            Ok(fence) if apply_fence_accepts(&candidate, fence) => {
-                if crate::tray::icon(&main_app)
-                    .is_some_and(|tray| apply(&tray, &candidate.badge).is_ok())
-                {
-                    crate::refresh_tray_lock_menu(
-                        &main_app,
-                        &main_app.state::<AppState>(),
-                        &candidate.badge,
-                    );
-                    RefreshOutcome::Applied
-                } else {
-                    RefreshOutcome::Failed
-                }
+        let result = with_current_fence(&main_app, &candidate, || {
+            if crate::tray::icon(&main_app)
+                .is_some_and(|tray| apply(&tray, &candidate.badge).is_ok())
+            {
+                crate::refresh_tray_lock_menu(
+                    &main_app,
+                    &main_app.state::<AppState>(),
+                    &candidate.badge,
+                    candidate.mark_all_read.clone(),
+                );
+                RefreshOutcome::Applied
+            } else {
+                RefreshOutcome::Failed
             }
-            Ok(_) => RefreshOutcome::Stale,
-            Err(()) => RefreshOutcome::Busy,
-        };
+        });
         let _ = send.send(result);
     });
     if dispatched.is_err() {
@@ -387,11 +407,36 @@ async fn apply_on_main(app: &AppHandle, candidate: Candidate) -> RefreshOutcome 
     receive.await.unwrap_or(RefreshOutcome::Failed)
 }
 
-fn current_fence(app: &AppHandle, candidate: &Candidate) -> Result<ApplyFence, ()> {
+async fn refresh_menu_on_main(app: &AppHandle, candidate: Candidate) -> RefreshOutcome {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let main_app = app.clone();
+    let dispatched = app.run_on_main_thread(move || {
+        let result = with_current_fence(&main_app, &candidate, || {
+            crate::refresh_tray_lock_menu(
+                &main_app,
+                &main_app.state::<AppState>(),
+                &candidate.badge,
+                candidate.mark_all_read.clone(),
+            );
+            RefreshOutcome::Applied
+        });
+        let _ = send.send(result);
+    });
+    if dispatched.is_err() {
+        return RefreshOutcome::Failed;
+    }
+    receive.await.unwrap_or(RefreshOutcome::Failed)
+}
+
+fn with_current_fence(
+    app: &AppHandle,
+    candidate: &Candidate,
+    publish: impl FnOnce() -> RefreshOutcome,
+) -> RefreshOutcome {
     let state = app.state::<AppState>();
     let app_locked = state.app_locked.load(std::sync::atomic::Ordering::Acquire);
     if app_locked && candidate.badge == TrayBadge::Locked {
-        return Ok(ApplyFence {
+        let fence = ApplyFence {
             app_locked,
             session_current: false,
             configured_matches: true,
@@ -399,11 +444,18 @@ fn current_fence(app: &AppHandle, candidate: &Candidate) -> Result<ApplyFence, (
             revoked_matches: true,
             mismatch_matches: true,
             vault_epoch_matches: true,
-        });
+        };
+        return if apply_fence_accepts(candidate, fence) {
+            publish()
+        } else {
+            RefreshOutcome::Stale
+        };
     }
-    let current = observe_slot(&state.session, |session| session.clone())?;
+    let Ok(current) = state.session.try_lock() else {
+        return RefreshOutcome::Busy;
+    };
     let Some(expected) = candidate.session.as_ref() else {
-        return Ok(ApplyFence {
+        let fence = ApplyFence {
             app_locked,
             session_current: current.is_none(),
             configured_matches: configured_without_session(app) == candidate.configured,
@@ -411,27 +463,29 @@ fn current_fence(app: &AppHandle, candidate: &Candidate) -> Result<ApplyFence, (
             revoked_matches: true,
             mismatch_matches: true,
             vault_epoch_matches: true,
-        });
+        };
+        return if apply_fence_accepts(candidate, fence) {
+            publish()
+        } else {
+            RefreshOutcome::Stale
+        };
     };
     if !same_session(Some(expected), current.as_ref()) {
-        return Ok(ApplyFence {
-            app_locked,
-            session_current: false,
-            configured_matches: false,
-            cancelled: true,
-            revoked_matches: false,
-            mismatch_matches: false,
-            vault_epoch_matches: false,
-        });
+        return RefreshOutcome::Stale;
     }
     let session = current.as_ref().expect("matched session is present");
-    let (revoked, vault_epoch) = observe_lock(&session.status, |status| {
+    let Ok(_authority) = session.try_lock_read_authority() else {
+        return RefreshOutcome::Busy;
+    };
+    let Ok((revoked, vault_epoch)) = observe_lock(&session.status, |status| {
         (
             status.revoked,
             status.vault.as_ref().map(|vault| vault.epoch),
         )
-    })?;
-    Ok(ApplyFence {
+    }) else {
+        return RefreshOutcome::Busy;
+    };
+    let fence = ApplyFence {
         app_locked,
         session_current: true,
         configured_matches: true,
@@ -440,7 +494,12 @@ fn current_fence(app: &AppHandle, candidate: &Candidate) -> Result<ApplyFence, (
         mismatch_matches: session.mismatch.load(std::sync::atomic::Ordering::Acquire)
             == candidate.mismatch,
         vault_epoch_matches: vault_epoch == candidate.vault_epoch,
-    })
+    };
+    if apply_fence_accepts(candidate, fence) {
+        publish()
+    } else {
+        RefreshOutcome::Stale
+    }
 }
 
 fn observe_slot<T, R>(slot: &tokio::sync::Mutex<T>, read: impl FnOnce(&T) -> R) -> Result<R, ()> {
@@ -748,11 +807,79 @@ mod tests {
         assert!(!refresh.refreshing);
 
         refresh.dirty = true;
-        refresh.applied = Some(TrayBadge::Unread(4));
-        assert!(refresh.needs_apply(&TrayBadge::Unread(4)));
+        refresh.applied = Some((TrayBadge::Unread(4), None));
+        assert!(refresh.needs_apply(&TrayBadge::Unread(4), &None));
         assert!(refresh.request());
         refresh.dirty = false;
-        assert!(!refresh.needs_apply(&TrayBadge::Unread(4)));
+        assert!(!refresh.needs_apply(&TrayBadge::Unread(4), &None));
+    }
+
+    #[test]
+    fn refresh_detects_generation_changes_even_with_identical_badge() {
+        for badge in [TrayBadge::Unread(4), TrayBadge::Hidden] {
+            let first = Some(crate::tray::MarkAllReadMenu {
+                session_generation: "a".into(),
+                unread_count: if badge == TrayBadge::Hidden { 0 } else { 4 },
+                vault_epoch: None,
+            });
+            let second = Some(crate::tray::MarkAllReadMenu {
+                session_generation: "b".into(),
+                unread_count: if badge == TrayBadge::Hidden { 0 } else { 4 },
+                vault_epoch: None,
+            });
+            let refresh = RefreshState {
+                applied: Some((badge.clone(), first.clone())),
+                ..Default::default()
+            };
+            assert!(!refresh.needs_apply(&badge, &first));
+            assert!(refresh.needs_apply(&badge, &second));
+        }
+    }
+
+    #[test]
+    fn candidate_populates_mark_all_read_only_for_verified_unlocked_sessions() {
+        let fixture = crate::tests::fixture_at("http://127.0.0.1:9");
+        let locked = Arc::new(crate::tests::open(&fixture, &fixture.binding, &[]));
+        let locked_candidate = super::candidate_for_session(locked.clone()).unwrap();
+        assert_eq!(locked_candidate.badge, TrayBadge::Hidden);
+        assert!(locked_candidate.mark_all_read.is_none());
+
+        crate::tests::unlock(&locked, &fixture);
+        locked
+            .client
+            .capture_incoming(peppy_client_core::IncomingSms {
+                conversation_id: None,
+                sender_address: "+15555550199".into(),
+                body: "unread".into(),
+                provider_message_id: Some("badge-candidate-1".into()),
+                imported: false,
+            })
+            .unwrap();
+        let unlocked = super::candidate_for_session(locked.clone()).unwrap();
+        assert_eq!(unlocked.badge, TrayBadge::Unread(1));
+        assert_eq!(
+            unlocked.mark_all_read,
+            Some(crate::tray::MarkAllReadMenu {
+                session_generation: locked.generation.clone(),
+                unread_count: 1,
+                vault_epoch: unlocked.vault_epoch,
+            })
+        );
+
+        locked.mark_revoked();
+        let revoked = super::candidate_for_session(locked).unwrap();
+        assert_eq!(revoked.badge, TrayBadge::Hidden);
+        assert!(revoked.mark_all_read.is_none());
+    }
+
+    #[test]
+    fn read_authority_observation_is_busy_until_gate_is_released() {
+        let fixture = crate::tests::fixture();
+        let session = crate::tests::open_deferred(&fixture, &fixture.binding, &[]);
+        let guard = session.try_lock_read_authority().unwrap();
+        assert!(session.try_lock_read_authority().is_err());
+        drop(guard);
+        assert!(session.try_lock_read_authority().is_ok());
     }
 
     #[test]
