@@ -1,7 +1,7 @@
 import { UPDATE_PAUSED_DESCRIPTION } from "@peppy/desktop-ui";
 import { createPortal } from "react-dom";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type RefObject } from "react";
-import { Clock, Info, MessageSquare, Reply, SmilePlus, TriangleAlert, WifiOff, detectPlatform } from "@peppy/desktop-ui";
+import { Clock, Info, Reply, SmilePlus, TriangleAlert, WifiOff, detectPlatform } from "@peppy/desktop-ui";
 import type { MessageView, ReactionRoute, ReactionSubmitView, ReactionSupport } from "@peppy/desktop-ui/bridge-contracts";
 import { ALREADY_REACTION_COPY, pickAnnouncement, withFirstEmojiNote } from "./announcements";
 import { QUICK_REACTIONS } from "./emoji";
@@ -218,7 +218,7 @@ export function MessageReactionLayer({ reaction, barRef, messages, reactionSuppo
     const row = target.article.closest<HTMLElement>(".message-row");
     const labelNode = message.sender === "other" ? row?.querySelector<HTMLElement>(".message-sender-label") : null;
     const listRect = list.getBoundingClientRect();
-    const metrics = barMetrics({ route, coarse, listWidth: listRect.width, capture: mode === "capture", canReply: replyOffered });
+    const metrics = barMetrics({ coarse, listWidth: listRect.width, capture: mode === "capture", canReply: replyOffered });
     const visual = window.visualViewport;
     const viewport = visual ? { top: visual.offsetTop, bottom: visual.offsetTop + visual.height } : { top: 0, bottom: window.innerHeight };
     setQuickCount(metrics.quick || QUICK_REACTIONS.length);
@@ -237,7 +237,7 @@ export function MessageReactionLayer({ reaction, barRef, messages, reactionSuppo
       reach: measureReach(anchor),
       allowCover: target.origin !== "pointer" || mode === "capture",
     }));
-  }, [replyOffered, coarse, message, mode, route, target]);
+  }, [replyOffered, coarse, message, mode, target]);
 
   useLayoutEffect(() => { measure(); }, [measure]);
 
@@ -427,7 +427,6 @@ export function MessageReactionLayer({ reaction, barRef, messages, reactionSuppo
           ><Reply size={14} aria-hidden />{!compactReply && "Reply"}</button>
           <span data-reaction-divider aria-hidden />
         </>}
-        {route === "text" && <span data-reaction-route-label="text"><MessageSquare size={12} aria-hidden />Text</span>}
         {quick.map(({ emoji, name, hook }, index) => <button
           key={emoji}
           type="button"
