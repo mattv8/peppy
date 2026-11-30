@@ -85,7 +85,7 @@ async fn main_load_for_window_preserves_requested_second_conversation() {
     incoming(&session, "+15555550100", "first");
     let second = incoming(&session, "+15555550101", "second");
     session
-        .save_draft(&input("draft-new", &second, "second draft", &[], "0"))
+        .save_draft(&input("", &second, "second draft", &[], "0"))
         .unwrap();
 
     let (snapshot, _) = load_state_for_window(

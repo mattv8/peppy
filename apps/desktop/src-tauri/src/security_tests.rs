@@ -151,6 +151,22 @@ fn permissions(json: &str) -> HashSet<String> {
 }
 
 #[test]
+fn windows_can_listen_but_not_emit_tauri_events() {
+    for json in [
+        include_str!("../capabilities/default.json"),
+        include_str!("../capabilities/composer.json"),
+        include_str!("../capabilities/media.json"),
+    ] {
+        let grants = permissions(json);
+        assert!(grants.contains("core:event:allow-listen"));
+        assert!(grants.contains("core:event:allow-unlisten"));
+        assert!(!grants.contains("core:event:default"));
+        assert!(!grants.contains("core:event:allow-emit"));
+        assert!(!grants.contains("core:event:allow-emit-to"));
+    }
+}
+
+#[test]
 fn permission_helper_keeps_string_and_scoped_identifiers() {
     let json = r#"{"permissions":["allow-load-state",{"identifier":"opener:allow-open-url","allow":[{"url":"https://peppy.pro/privacy"}]}]}"#;
     assert_eq!(
@@ -532,7 +548,8 @@ fn app_acl_restricts_composer_windows_to_conversation_operations() {
             .cloned()
             .collect::<HashSet<_>>(),
         HashSet::from([
-            "core:event:default".into(),
+            "core:event:allow-listen".into(),
+            "core:event:allow-unlisten".into(),
             "core:window:allow-close".into(),
             "core:window:allow-start-dragging".into(),
         ])

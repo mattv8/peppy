@@ -36,17 +36,19 @@ async fn show_emoji_panel(_app: AppHandle) -> Result<(), String> {
 #[cfg(target_os = "macos")]
 mod macos {
     use super::PICKER_FAILED;
-    use cocoa::base::{id, nil};
-    use objc::{class, msg_send, sel, sel_impl};
+    use objc2::{
+        msg_send,
+        rc::Retained,
+        runtime::{AnyClass, AnyObject},
+    };
 
     /// # Safety
     /// Must run on the AppKit main thread.
     pub unsafe fn order_front_character_palette() -> Result<(), String> {
-        let application: id = msg_send![class!(NSApplication), sharedApplication];
-        if application == nil {
-            return Err(PICKER_FAILED.to_string());
-        }
-        let _: () = msg_send![application, orderFrontCharacterPalette: nil];
+        let class = AnyClass::get(c"NSApplication").ok_or_else(|| PICKER_FAILED.to_string())?;
+        let application: Option<Retained<AnyObject>> = msg_send![class, sharedApplication];
+        let application = application.ok_or_else(|| PICKER_FAILED.to_string())?;
+        let _: () = msg_send![&*application, orderFrontCharacterPalette: None::<&AnyObject>];
         Ok(())
     }
 }

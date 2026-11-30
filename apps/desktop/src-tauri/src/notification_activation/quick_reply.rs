@@ -474,11 +474,6 @@ fn queue_reply(capability: Arc<ReplyCapability>, body: String) {
                 (state.notifier)();
                 return;
             }
-            Ok(Err(error)) if reconciliation_is_uncertain(&error) => {
-                finish_rejected_reply(&state, &capability, &session, body, QueueResult::Uncertain)
-                    .await;
-                return;
-            }
             Err(_) | Ok(Err(_)) => {
                 finish_rejected_reply(&state, &capability, &session, body, QueueResult::Uncertain)
                     .await;
