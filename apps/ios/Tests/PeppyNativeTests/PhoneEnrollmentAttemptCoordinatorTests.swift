@@ -49,6 +49,18 @@ import Testing
         #expect(coordinator.beginManualConfirmation() == attempt)
     }
 
+    @Test func rejectedPhraseReturnsToManualEntryOnSameAttempt() {
+        let coordinator = PhoneEnrollmentAttemptCoordinator()
+        let attempt = coordinator.beginScan()!
+        _ = coordinator.received(PhoneEnrollmentStatus(verificationCode: "123456", awaitingOwner: false, requiresSharedSecret: true), for: attempt)
+        #expect(coordinator.beginManualConfirmation() == attempt)
+        #expect(!coordinator.finishedConfirmation(for: attempt, outcome: .phraseReentry))
+        #expect(coordinator.activeAttempt == attempt)
+        #expect(!coordinator.canRetryConfirmation && !coordinator.needsRescan && !coordinator.isConfirming)
+        #expect(coordinator.beginManualConfirmation() == attempt)
+        #expect(coordinator.finishedConfirmation(for: attempt, outcome: .succeeded))
+    }
+
     @Test func failedConfirmationRetriesTheCurrentAttemptOnlyWhenRequested() {
         let coordinator = PhoneEnrollmentAttemptCoordinator()
         let attempt = coordinator.beginScan()!

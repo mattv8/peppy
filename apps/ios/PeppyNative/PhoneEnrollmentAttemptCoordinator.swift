@@ -13,6 +13,7 @@ public final class PhoneEnrollmentAttemptCoordinator {
         case succeeded
         case canceled
         case retryableFailure
+        case phraseReentry
         case terminalFailure
     }
 
@@ -59,6 +60,7 @@ public final class PhoneEnrollmentAttemptCoordinator {
         case .succeeded: phase = .completed; return true
         case .canceled: phase = .idle; self.attempt = nil
         case .retryableFailure: phase = .retryableFailure
+        case .phraseReentry: phase = .polling
         case .terminalFailure: phase = .terminalFailure
         }
         return false

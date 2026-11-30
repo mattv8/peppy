@@ -490,7 +490,7 @@ struct NativeContactsCoordinator {
             let accessAfter = try await provider.access()
             guard !isCancelled() else { return }
             input = ContactsPassInput(
-                reason: reason, access: accessAfter, contacts: fetched.contacts, containers: [],
+                reason: reason, access: accessAfter, contacts: accessAfter == .full ? fetched.contacts : [], containers: [],
                 cancelled: isCancelled(), limitExceeded: fetched.limitExceeded,
                 authoritative: accessAfter == .full && fetched.complete && !isCancelled()
             )
@@ -501,7 +501,10 @@ struct NativeContactsCoordinator {
         }
         report.access = input.access
         report.limitExceeded = input.limitExceeded
-        if input.access != .full { try abandonScan(&checkpoint) }
+        if input.access != .full {
+            try abandonScan(&checkpoint)
+            try writeCheckpoint(bookId, checkpoint)
+        }
         guard input.access.mayRead else {
             _ = try capture(book: bookBody(id: bookId, generation: generation, access: input.access, containers: []), entries: [])
             report.outcome = .noAccess
@@ -529,7 +532,7 @@ struct NativeContactsCoordinator {
             let pending = ordered.filter { contact in
                 checkpoint.scanCursor.map { contact.id > $0 } ?? true
             }
-            let maximum = reason == .backgroundRefresh ? 200 : Self.batchSize
+            let maximum = Self.batchSize
             for (index, contact) in pending.prefix(maximum).enumerated() {
                 if isCancelled() { interrupted = true; break }
                 // One unrepresentable record never wedges the book.  It makes this scan
@@ -547,7 +550,8 @@ struct NativeContactsCoordinator {
             if !interrupted && !isCancelled(), let page { checkpoint.scanCursor = page.nextCursor }
             let exhausted = !(page?.hasMore ?? (pending.count > maximum))
             let tokenAfter = await provider.historyToken()
-            let unchangedHistory = checkpoint.scanHistoryToken == tokenAfter
+            let unchangedHistory = checkpoint.scanHistoryToken != nil && checkpoint.scanHistoryToken == tokenAfter
+            if !unchangedHistory { checkpoint.scanIncomplete = true }
             let complete = exhausted && input.authoritative && unchangedHistory && !checkpoint.scanIncomplete && !interrupted && !isCancelled()
             guard exhausted && !interrupted && !isCancelled() else {
                 report.outcome = .partial

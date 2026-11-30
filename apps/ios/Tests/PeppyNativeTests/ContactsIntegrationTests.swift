@@ -18,6 +18,8 @@ actor WritableFakeProvider: ContactsProvider {
     var failPhotoAfterSave = false
     var hidePhotoAfterSave = false
     var legacyFetchLimit: Int?
+    var historyUnavailable = false
+    var limitAfterPage = false
     /// OS change history: (sequence, contact id, deleted). Off unless `historyEnabled`.
     var historyEnabled = false
     private var log: [(seq: Int, id: String, deleted: Bool)] = []
@@ -51,11 +53,12 @@ actor WritableFakeProvider: ContactsProvider {
         let remaining = book.filter { visible?.contains($0.id) ?? true }.sorted { $0.id < $1.id }
             .filter { contact in after.map { contact.id > $0 } ?? true }
         let page = Array(remaining.prefix(limit)).map(shown)
+        if limitAfterPage { state = .limited }
         return ContactsPage(contacts: page, nextCursor: page.last?.id ?? after,
                             hasMore: remaining.count > page.count, complete: !isCancelled())
     }
     var currentToken: Data { Data(String(seq).utf8) }
-    func historyToken() async -> Data? { currentToken }
+    func historyToken() async -> Data? { historyUnavailable ? nil : currentToken }
     func changes(since token: Data, limit: Int) async -> ContactsHistoryChanges {
         guard historyEnabled, let from = Int(String(decoding: token, as: UTF8.self)) else { return .fullScanRequired }
         var ids: [String] = []
@@ -170,6 +173,38 @@ func sampleContacts(_ count: Int) -> [PlatformContact] {
 /// Real SQLCipher core + fake OS provider: capture, scans, permits and reconciliation.
 @Suite(.serialized) struct ContactsIntegrationTests {
     let passphrase = "io synthetic vault passphrase"
+
+    @Test func missingHistoryNeverAuthorizesResumedScan() async throws {
+        let owner = try await owner(sampleContacts(201))
+        #expect(!(try await owner.run()).authoritative)
+        #expect((try await owner.run()).authoritative)
+        await owner.provider.configure {
+            $0.historyUnavailable = true
+            $0.book.removeAll { $0.id == "os-c0" }
+        }
+        let first = try await owner.run()
+        #expect(first.outcome == .partial)
+        await owner.provider.configure { $0.book.append(PlatformContact(id: "os-c0", givenName: "Restored")) }
+        let last = try await owner.run()
+        #expect(last.outcome == .partial)
+        #expect(!last.authoritative)
+        #expect(last.deleted == 0 && last.held == 0)
+    }
+
+    @Test func fullPageIsDiscardedWhenGrantNarrows() async throws {
+        let owner = try await owner([PlatformContact(id: "excluded", givenName: "Private"),
+                                     PlatformContact(id: "selected", givenName: "Selected")])
+        await owner.provider.configure { $0.limitAfterPage = true }
+        let report = try await owner.run()
+        #expect(report.outcome == .partial)
+        #expect(report.captured == 0)
+        #expect(try owner.view().isEmpty)
+        await owner.provider.configure { $0.visible = ["selected"]; $0.limitAfterPage = false }
+        let limited = try await owner.run()
+        #expect(!limited.authoritative)
+        #expect(limited.captured == 1)
+        #expect(try owner.view().count == 1)
+    }
 
     @Test func contactsPreferencesPreserveUnsetAndExplicitStops() {
         let defaults = UserDefaults(suiteName: "ContactsIntegrationTests.preferences")!

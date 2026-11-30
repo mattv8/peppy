@@ -13,6 +13,7 @@ struct PhoneEnrollmentView: View {
     @State private var inviteLink: String?
     @State private var operation: Task<Void, Never>?
     @State private var claimError: String?
+    @State private var scannerID = UUID()
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -23,6 +24,7 @@ struct PhoneEnrollmentView: View {
             } else {
                 VStack(spacing: 16) {
                 QRScannerView { qr in startScan(qr) }
+                    .id(scannerID)
                     .frame(height: 300).clipShape(RoundedRectangle(cornerRadius: 16))
                     .allowsHitTesting(!coordinator.isStarting && !coordinator.isConfirming)
                     .accessibilityIdentifier("phone-enrollment-scanner")
@@ -108,7 +110,7 @@ struct PhoneEnrollmentView: View {
             onStatus: { status = $0 },
             confirm: {
                 announceConnecting()
-                return await model.confirmPhoneEnrollment(sharedSecret: nil)
+                return await model.confirmPhoneEnrollment(sharedSecret: nil, requiresSharedSecret: false)
             }
         )
         if outcome == .succeeded { isPresented = false }
@@ -120,7 +122,7 @@ struct PhoneEnrollmentView: View {
     }
 
     private func confirm(_ attempt: UUID, sharedSecret: String?) async {
-        let outcome = await model.confirmPhoneEnrollment(sharedSecret: sharedSecret)
+        let outcome = await model.confirmPhoneEnrollment(sharedSecret: sharedSecret, requiresSharedSecret: status?.requiresSharedSecret == true)
         guard coordinator.finishedConfirmation(for: attempt, outcome: outcome) else { return }
         isPresented = false
     }
@@ -128,6 +130,9 @@ struct PhoneEnrollmentView: View {
     private func restart() {
         cancel()
         status = nil
+        claimError = nil
+        model.lastError = nil
+        scannerID = UUID()
     }
 
     private func cancel() {

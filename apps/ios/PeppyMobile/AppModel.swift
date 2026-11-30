@@ -341,7 +341,7 @@ final class AppModel {
         catch { lastError = (error as? ClientError)?.userMessage ?? "Pairing expired or was denied."; return nil }
     }
 
-    func confirmPhoneEnrollment(sharedSecret: String?) async -> PhoneEnrollmentAttemptCoordinator.ConfirmationOutcome {
+    func confirmPhoneEnrollment(sharedSecret: String?, requiresSharedSecret: Bool) async -> PhoneEnrollmentAttemptCoordinator.ConfirmationOutcome {
         lastError = nil
         activity = .enrolling
         defer { activity = .idle }
@@ -358,6 +358,8 @@ final class AppModel {
             let failure = error as? ClientError
             lastError = failure?.userMessage ?? "Unexpected error."
             let retainedRequest = await session.phoneEnrollmentCanRetryConfirmation()
+            if requiresSharedSecret, !retainedRequest,
+               case .some(.server(status: 401, code: "invitation_proof_mismatch")) = failure { return .phraseReentry }
             if retainedRequest, case .some(.network) = failure { return .retryableFailure }
             if retainedRequest, case let .some(.server(status, _)) = failure, status >= 500 { return .retryableFailure }
             return .terminalFailure

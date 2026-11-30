@@ -1,6 +1,6 @@
 import Foundation
 
-/// Descriptions redact the `Authorization` header and omit the body.
+/// Descriptions expose only known-safe header values and omit the body.
 public struct HTTPRequest: Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public var method: String
     public var url: URL
@@ -16,7 +16,10 @@ public struct HTTPRequest: Sendable, CustomStringConvertible, CustomDebugStringC
     }
 
     private var redactedHeaders: [String: String] {
-        headers.reduce(into: [:]) { $0[$1.key] = $1.key.lowercased() == "authorization" ? "<redacted>" : $1.value }
+        headers.reduce(into: [:]) {
+            let safeJSON = ["accept", "content-type"].contains($1.key.lowercased()) && $1.value == "application/json"
+            $0[$1.key] = safeJSON ? $1.value : "<redacted>"
+        }
     }
 }
 
