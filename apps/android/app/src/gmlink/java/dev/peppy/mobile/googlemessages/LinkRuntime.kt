@@ -217,14 +217,20 @@ object LinkRuntime {
         detachHandleForServiceStop(lease)?.let(::closeDetachedHandle)
     }
 
-    internal fun closeDetachedHandle(handle: LinkHandle) = synchronized(nativeOperationLock) {
+    internal fun closeDetachedHandle(handle: LinkHandle) {
         try {
-            handle.close()
+            handle.stop()
         } finally {
-            synchronized(this) {
-                if (closingHandle === handle) {
-                    closingHandle = null
-                    (this@LinkRuntime as java.lang.Object).notifyAll()
+            synchronized(nativeOperationLock) {
+                try {
+                    handle.close()
+                } finally {
+                    synchronized(this) {
+                        if (closingHandle === handle) {
+                            closingHandle = null
+                            (this@LinkRuntime as java.lang.Object).notifyAll()
+                        }
+                    }
                 }
             }
         }

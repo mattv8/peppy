@@ -391,6 +391,66 @@ class LinkRuntimeTest : GatewayTestBase() {
     }
 
     @Test
+    fun `detached owner cancels blocked media before serialized close and successor`() {
+        val entered = CountDownLatch(1)
+        val cancelled = CountDownLatch(1)
+        val closeEntered = CountDownLatch(1)
+        val releaseClose = CountDownLatch(1)
+        val operationDone = CountDownLatch(1)
+        val closeDone = CountDownLatch(1)
+        val openDone = CountDownLatch(1)
+        val first = object : FakeHandle() {
+            override fun stop() { cancelled.countDown() }
+            override fun close() {
+                closeEntered.countDown()
+                releaseClose.await()
+                super.close()
+            }
+        }
+        val second = FakeHandle()
+        var opens = 0
+        LinkTestDeps.engine = object : LinkEngine {
+            override val available = true
+            override fun open(state: ByteArray, host: LinkHost): LinkHandle = if (opens++ == 0) first else second
+        }
+        LinkTestDeps.storeFactory = { InMemoryStore() }
+        val lease = requireNotNull(LinkRuntime.handleLease(context))
+        val operation = Thread {
+            try {
+                LinkRuntime.withCapturedLinkOperation(lease) {
+                    entered.countDown()
+                    check(cancelled.await(5, TimeUnit.SECONDS))
+                }
+            } finally { operationDone.countDown() }
+        }
+        val closer = Thread {
+            try { LinkRuntime.closeHandleForServiceStop(lease) } finally { closeDone.countDown() }
+        }
+        val opener = Thread {
+            try { LinkRuntime.handle(context) } finally { openDone.countDown() }
+        }
+        try {
+            operation.start()
+            assertTrue(entered.await(1, TimeUnit.SECONDS))
+            closer.start()
+            assertTrue("detached owner was not cancelled", cancelled.await(1, TimeUnit.SECONDS))
+            assertTrue(operationDone.await(1, TimeUnit.SECONDS))
+            assertTrue(closeEntered.await(1, TimeUnit.SECONDS))
+            opener.start()
+            assertFalse(openDone.await(50, TimeUnit.MILLISECONDS))
+            assertEquals(1, opens)
+        } finally {
+            releaseClose.countDown()
+            operation.join(6000)
+            closer.join(6000)
+            if (opener.isAlive) opener.join(6000)
+        }
+        assertTrue(closeDone.await(1, TimeUnit.SECONDS))
+        assertTrue(openDone.await(1, TimeUnit.SECONDS))
+        assertEquals(2, opens)
+    }
+
+    @Test
     fun `opener cannot overtake a detached handle before native close`() {
         val first = FakeHandle()
         val second = FakeHandle()

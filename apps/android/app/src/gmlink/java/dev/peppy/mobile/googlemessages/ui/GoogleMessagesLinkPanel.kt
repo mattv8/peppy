@@ -531,16 +531,19 @@ private fun GoogleMessagesLinkPanelContent(
             scope.launch(start = CoroutineStart.UNDISPATCHED) {
                 if (!LinkOperationLock.tryAcquire()) return@launch
                 var persistenceFailed = false
+                var durableUnlink = false
                 try {
                     refreshGeneration++
                     refreshJob?.cancel()
                     busy = true
                     host.beginOwnerUnlink()
                     withContext(Dispatchers.IO) { handle.unlink() }
+                    durableUnlink = true
                 }
                 catch (error: kotlinx.coroutines.CancellationException) { throw error }
                 catch (error: Exception) {
                     persistenceFailed = error.message == "persist_failed"
+                    durableUnlink = error.message == "unlink_remote_failed"
                     // The reloaded status below determines the owner-visible outcome.
                 }
                 finally {
@@ -549,7 +552,10 @@ private fun GoogleMessagesLinkPanelContent(
                         if (reloadedStatus?.state == "unlinked") {
                             val unlinkedRecorded = withContext(Dispatchers.IO) { host.recordUnlinked() }
                             persistenceFailed = persistenceFailed || !unlinkedRecorded
-                            if (unlinkedRecorded) {
+                            val sameHandle = durableUnlink && withContext(Dispatchers.IO) {
+                                (host.open() as? LinkOpenResult.Open)?.handle === handle
+                            }
+                            if (unlinkedRecorded && durableUnlink && sameHandle) {
                                 val completed = withContext(Dispatchers.IO) { host.recordExplicitUnlinkCompleted() }
                                 persistenceFailed = persistenceFailed || !completed
                             }

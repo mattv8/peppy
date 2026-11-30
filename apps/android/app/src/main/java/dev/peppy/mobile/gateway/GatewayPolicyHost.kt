@@ -50,7 +50,7 @@ class GatewayPolicyHost(private val context: Context) {
 
     fun setNotificationMarkReadEnabled(value: Boolean) = update { it.notificationMarkReadEnabled = value }
 
-    fun decision(notificationIsSilent: Boolean = false, smsAvailable: Boolean = hasReceiveSmsPermission()): NativeGatewayPolicyDecision? {
+    fun decision(notificationIsSilent: Boolean = false, smsAvailable: Boolean = hasReceiveSmsPermission()): NativeGatewayPolicyDecision? = synchronized(settingsLock) {
         val client = NativeGateway.open(appContext) ?: return null
         return try {
             migrateLegacySettings(client, client.gatewaySettings())
@@ -77,7 +77,7 @@ class GatewayPolicyHost(private val context: Context) {
     /** SMS's already-durable locked path must not be discarded just because policy lookup failed. */
     fun permitsSmsCapture(): Boolean = decision()?.captureSms ?: true
 
-    private fun settings(): NativeGatewaySettings? {
+    private fun settings(): NativeGatewaySettings? = synchronized(settingsLock) {
         val client = NativeGateway.open(appContext) ?: return null
         return try {
             migrateLegacySettings(client, client.gatewaySettings())
@@ -87,7 +87,7 @@ class GatewayPolicyHost(private val context: Context) {
         }
     }
 
-    private fun update(change: (NativeGatewaySettings) -> Unit) {
+    private fun update(change: (NativeGatewaySettings) -> Unit) = synchronized(settingsLock) {
         val client = NativeGateway.open(appContext) ?: return
         try {
             val settings = client.gatewaySettings()
@@ -123,6 +123,7 @@ class GatewayPolicyHost(private val context: Context) {
     private fun hasReadSmsPermission() = ContextCompat.checkSelfPermission(appContext, Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED
 
     companion object {
+        private val settingsLock = Any()
         private const val LEGACY_MIRROR_NAME = "peppy-notification-mirroring"
         private const val LEGACY_MASTER = "master"
         private const val LEGACY_HOST_NAME = "peppy-gateway-host-policy"

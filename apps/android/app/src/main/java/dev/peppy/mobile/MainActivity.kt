@@ -500,7 +500,10 @@ private fun CompanionScreen(activity: ComponentActivity) {
         return
     }
     ObserveServerReachability(status?.enrolled == true, refresh)
-    if (welcomeDestination == WelcomeDestination.HOSTED_ENROLLMENT && status?.enrolled == false) {
+    // Keep only a route opened while unenrolled; a restored route after process death
+    // must not automatically reopen onboarding for an already enrolled device.
+    val hostedRouteOwned = rememberHostedRouteOwned(welcomeDestination, status?.enrolled == true)
+    if (hostedRouteOwned) {
         HostedEnrollmentScreen(
             onDismiss = { welcomeDestination = WelcomeDestination.HOSTED },
             onEnrolled = { welcomeDestination = WelcomeDestination.HOSTED; refresh++ },
@@ -735,6 +738,10 @@ private fun CompanionScreen(activity: ComponentActivity) {
         }
     }
 }
+
+@Composable
+internal fun rememberHostedRouteOwned(destination: WelcomeDestination, enrolled: Boolean): Boolean =
+    remember(destination) { destination == WelcomeDestination.HOSTED_ENROLLMENT && !enrolled }
 
 @Composable
 internal fun SubscriptionRoute(

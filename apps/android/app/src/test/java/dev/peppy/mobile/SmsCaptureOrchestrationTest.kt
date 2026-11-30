@@ -54,6 +54,51 @@ class SmsCaptureOrchestrationTest {
         assertEquals(listOf("begin:1", "complete:1", "checkpoint:1", "begin:2", "complete:2", "checkpoint:2"), calls)
     }
 
+    @Test fun fullPageBeyondLegacyBoundEndsWithoutAnotherQuery() {
+        for (bound in listOf(0L, 50L)) {
+            val calls = mutableListOf<String>()
+            var queries = 0
+            val provider = object : FakeProvider((1L..150L).map(::record)) {
+                override fun page(afterId: Long, limit: Int): SmsProviderPage {
+                    check(++queries <= if (bound == 0L) 1 else 2)
+                    return super.page(afterId, limit)
+                }
+            }
+            val result = SmsCapture.run(
+                SmsCapturePlan("shared-generation", true, 0, historyUpperBound = bound, budget = 200, allowHistoryContinuation = true),
+                FakeCore(calls), provider,
+            )
+            assertTrue(result.historyExhausted)
+            assertFalse(result.more)
+            assertEquals(bound.toInt(), result.captured)
+            assertEquals(bound.toInt(), calls.count { it.startsWith("checkpoint:") })
+        }
+    }
+
+    @Test fun expiredBudgetDoesNotQueryHistoryCompletionProbe() {
+        var now = 0L
+        var queries = 0
+        val provider = object : FakeProvider(listOf(record(1), record(2))) {
+            override fun page(afterId: Long, limit: Int): SmsProviderPage {
+                queries++
+                return super.page(afterId, limit)
+            }
+        }
+        val calls = mutableListOf<String>()
+        val core = object : SmsCaptureCore by FakeCore(calls) {
+            override fun setCheckpoint(sourceGeneration: String, subscription: String, imported: Boolean, providerId: String) {
+                now = Long.MAX_VALUE
+            }
+        }
+        val result = SmsCapture.run(
+            SmsCapturePlan("shared-generation", true, 0, historyUpperBound = 2, budget = 1),
+            core, provider, nanoTime = { now },
+        )
+        assertEquals(1, queries)
+        assertTrue(result.budgetExhausted)
+        assertFalse(result.historyExhausted)
+    }
+
     @Test fun deletedFrozenHistoryBoundIsExplicitlyExhausted() {
         val summary = SmsCapture.run(
             SmsCapturePlan("shared-generation", true, 0, historyUpperBound = 2),

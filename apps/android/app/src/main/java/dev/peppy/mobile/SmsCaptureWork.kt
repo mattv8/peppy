@@ -682,6 +682,7 @@ internal object SmsCapture {
         var historyExhausted = false
         var liveHasMore = false
         while (remaining > 0 && !checkpointBlocked) {
+            if (expired()) return result.copy(more = true, budgetExhausted = true)
             val pageLimit = minOf(PAGE, remaining)
             val page = if (descending) {
                 provider.descendingPage(cursor, requireNotNull(plan.historyUpperBound), plan.historyFloor, pageLimit)
@@ -709,7 +710,7 @@ internal object SmsCapture {
                 remaining--
                 result = result.copy(advanced = true)
             }
-            if (checkpointBlocked) break
+            if (checkpointBlocked || historyExhausted) break
             if (page.records.size < pageLimit) {
                 historyExhausted = plan.imported
                 break
@@ -720,6 +721,7 @@ internal object SmsCapture {
             }
         }
         if (plan.imported && !checkpointBlocked && !historyExhausted && remaining == 0) {
+            if (expired()) return result.copy(more = true, budgetExhausted = true)
             // A provider may cap a requested 100/200-row page at 50. Probe only for completion;
             // never process a row beyond core's admission budget in this pass.
             val probe = if (descending) {

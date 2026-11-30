@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,8 +16,27 @@ import (
 	"time"
 
 	gmcrypto "go.mau.fi/mautrix-gmessages/pkg/libgm/crypto"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 )
+
+func TestMediaDownloadErrorCode(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		err  error
+		code string
+	}{
+		{"missing file", fmt.Errorf("wrapped: %w", os.ErrNotExist), "not_found"},
+		{"wrapped gone", fmt.Errorf("wrapped: %w", events.HTTPError{Resp: &http.Response{StatusCode: http.StatusGone}}), "expired"},
+		{"network", errors.New("network"), "failed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if code := mediaDownloadErrorCode(context.Background(), test.err); code != test.code {
+				t.Fatalf("code=%q want=%q", code, test.code)
+			}
+		})
+	}
+}
 
 func TestOpenRcsMediaInputRejectsReplacedPath(t *testing.T) {
 	dir := t.TempDir()
@@ -222,9 +242,14 @@ func TestGuardedMediaResponsesReturnFixedFailureCodes(t *testing.T) {
 		name   string
 		status int
 		body   []byte
+		code   string
 	}{
-		{name: "non-success status", status: http.StatusNotFound, body: []byte("not found")},
-		{name: "chunk exponent overflow", status: http.StatusOK, body: []byte{0, 63, 0}},
+		{name: "not found", status: http.StatusNotFound, body: []byte("private"), code: "not_found"},
+		{name: "gone", status: http.StatusGone, body: []byte("private"), code: "expired"},
+		{name: "unauthorized", status: http.StatusUnauthorized, body: []byte("private"), code: "unauthorized"},
+		{name: "forbidden", status: http.StatusForbidden, body: []byte("private"), code: "auth"},
+		{name: "server error", status: http.StatusInternalServerError, body: []byte("private"), code: "failed"},
+		{name: "chunk exponent overflow", status: http.StatusOK, body: []byte{0, 63, 0}, code: "failed"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			server := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
@@ -248,7 +273,7 @@ func TestGuardedMediaResponsesReturnFixedFailureCodes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if result := link.DownloadRcsMedia(string(request)); result != `{"code":"failed"}` {
+			if result := link.DownloadRcsMedia(string(request)); result != `{"code":"`+test.code+`"}` {
 				t.Fatalf("result=%s", result)
 			}
 			if _, err := os.Stat(destination); !errors.Is(err, os.ErrNotExist) {

@@ -304,6 +304,7 @@ class GatewayAuthException : IOException("credential rejected")
  * for this pass. It is never an auth failure, an outbox rejection, or a soft rejection.
  */
 internal class GatewayAccountPausedException : IOException("account access paused")
+internal class StaleGatewaySessionException : IllegalStateException("gateway session retired")
 
 /**
  * One bounded sync pass over authenticated HTTP. Phases are isolated: a receive or snapshot failure
@@ -339,6 +340,8 @@ class GatewaySync(
     private val messagingApp: () -> Unit = {},
     /** Fences transport completions from a vault/device binding replaced while the pass was active. */
     private val sessionCurrent: () -> Boolean = { true },
+    /** Atomically validates the session and applies a short preference-only commit. */
+    private val commitSessionState: (() -> Unit) -> Boolean = { commit -> commit(); true },
     /** Reconciles durable cancellation requests after receive/apply and before effects. */
     private val processPendingSendCancellations: () -> Boolean = { client.processPendingSendCancellations() },
     /** Publishes this phone's dismissal availability; the production caller supplies the OS facts. */
@@ -408,7 +411,7 @@ class GatewaySync(
         private fun write(progress: GatewayStateStore.SetupProgressState, now: Long) {
             pending = null
             lastWriteMs = now
-            state.writeSetupProgress(progress)
+            commitState { state.writeSetupProgress(progress) }
         }
     }
 
@@ -567,7 +570,7 @@ class GatewaySync(
                 false
             }
             Stage.FINISHED -> {
-                state.advance(SyncPhase.BOOTSTRAP_DRAINING)
+                commitState { state.advance(SyncPhase.BOOTSTRAP_DRAINING) }
                 finishBootstrap()
             }
             Stage.STAGING -> (client.snapshotProgress()?.receivedRecords ?: 0uL) > progress.receivedRecords
@@ -578,7 +581,7 @@ class GatewaySync(
     private fun finishBootstrap(): Boolean {
         val remaining = drain()
         if (!remaining) {
-            state.advance(SyncPhase.LIVE)
+            commitState { state.advance(SyncPhase.LIVE) }
             publish(capabilitiesForPhase())
         }
         return remaining
@@ -601,7 +604,7 @@ class GatewaySync(
         if (cut.getString("high_water_cursor") != client.receiveCursor()) return false
         if (!canBeginSnapshot()) return false
         val progress = beginSnapshot(NativeSnapshotPurpose.RESYNC, cut)
-        val staging = stage(progress, NativeSnapshotPurpose.RESYNC, detectOwnRecords = false)
+        val staging = stage(progress, NativeSnapshotPurpose.RESYNC, detectOwnRecords = false, verifiedCut = cut)
         if (staging == Stage.DEFERRED) return false
         if (staging != Stage.FINISHED) return (client.snapshotProgress()?.receivedRecords ?: 0uL) > progress.receivedRecords
         val draining = drain()
@@ -684,11 +687,11 @@ class GatewaySync(
             }
         } catch (error: MobileBindingsException.SnapshotTooLarge) {
             // Record ceiling: nothing was downloaded, so the short recheck window applies. Restore never uses the marker.
-            if (purpose == NativeSnapshotPurpose.RESYNC) state.recordHistoryTooLarge(nowMs(), HistoryTooLargeKind.SNAPSHOT_BEGIN)
+            if (purpose == NativeSnapshotPurpose.RESYNC) commitState { state.recordHistoryTooLarge(nowMs(), HistoryTooLargeKind.SNAPSHOT_BEGIN) }
             throw error
         }
         if (purpose == NativeSnapshotPurpose.RESYNC) {
-            state.clearHistoryTooLarge()
+            commitState { state.clearHistoryTooLarge() }
             setupWriter.offer(GatewayStateStore.SetupProgressState(GatewayStateStore.SetupPhase.CHECKING))
         }
         return progress
@@ -782,7 +785,7 @@ class GatewaySync(
      * staging from a fresh `/v1/snapshot` at most once per pass; a second failure is reported for
      * bounded WorkManager retry.
      */
-    private fun stage(initial: NativeSnapshotProgress, purpose: NativeSnapshotPurpose, detectOwnRecords: Boolean): Stage {
+    private fun stage(initial: NativeSnapshotProgress, purpose: NativeSnapshotPurpose, detectOwnRecords: Boolean, verifiedCut: JSONObject? = null): Stage {
         // A too-large marker blocks resuming and restarting alike: no staging request until an attempt is allowed.
         if (!canBeginSnapshot()) return Stage.DEFERRED
         var progress = initial
@@ -796,17 +799,16 @@ class GatewaySync(
             if (progress.receivedRecords >= progress.expectedRecords) {
                 client.finishSnapshot(progress.generation)
                 // A completed generation (including one resumed after the window) ends the too-large state.
-                state.clearHistoryTooLarge()
+                commitState { state.clearHistoryTooLarge() }
                 return Stage.FINISHED
             }
             if (!withinBudget()) return Stage.STAGING
             when (val step = if (progress.manifest) stageManifestPage(progress, detectOwnRecords, withinBudget) else stageRecordsPage(progress, SNAPSHOT_PAGE, detectOwnRecords)) {
                 StageStep.OwnRecords -> return Stage.OWN_RECORDS
-                // Full cut; like the restart below, this re-fetches /v1/snapshot on the contact-repair path too.
                 StageStep.ManifestUnavailable -> {
                     if (!canBeginSnapshot()) return Stage.DEFERRED
                     manifestAllowed = false
-                    progress = beginSnapshot(purpose, manifestAllowed = false)
+                    progress = beginSnapshot(purpose, cut = if (restarted) null else verifiedCut, manifestAllowed = false)
                 }
                 StageStep.Impossible -> {
                     if (restarted) throw GatewayTransportException("snapshot cut unavailable")
@@ -842,7 +844,7 @@ class GatewaySync(
         } catch (_: MobileBindingsException.InvalidRequest) {
             return StageStep.Impossible
         } catch (error: MobileBindingsException.SnapshotTooLarge) {
-            state.recordHistoryTooLarge(nowMs(), HistoryTooLargeKind.DOWNLOAD_BYTE_CAP)
+            commitState { state.recordHistoryTooLarge(nowMs(), HistoryTooLargeKind.DOWNLOAD_BYTE_CAP) }
             throw error
         }
         var next = manifest.progress
@@ -901,7 +903,7 @@ class GatewaySync(
             return StageStep.Impossible
         } catch (error: MobileBindingsException.SnapshotTooLarge) {
             // Byte cap after a download: the failed phase keeps core_error 5, with no worker failure and no retry.
-            state.recordHistoryTooLarge(nowMs(), HistoryTooLargeKind.DOWNLOAD_BYTE_CAP)
+            commitState { state.recordHistoryTooLarge(nowMs(), HistoryTooLargeKind.DOWNLOAD_BYTE_CAP) }
             throw error
         }
         if (diagnosticsEnabled) snapshotReceived += records.size.toLong()
@@ -938,16 +940,19 @@ class GatewaySync(
     private fun upload(): Boolean {
         if (uploadSoftRejected) return false
         val batch = client.pendingOutboxJsonBatch(OUTBOX_BATCH.toULong())
-        if (batch.isEmpty() && state.softRejection != null) state.clearSoftRejection()
+        if (batch.isEmpty()) commitState { if (state.softRejection != null) state.clearSoftRejection() }
         for (envelope in batch) {
             ensureEffectsPermitted()
             val response = http.postJson("/v1/events", envelope)
+            commitState { }
             when {
                 response.ok -> {
                     client.ackOutbox(JSONObject(envelope).getString("envelope_id"))
-                    if (state.softRejection != null) {
-                        state.clearSoftRejection()
-                        more = true
+                    commitState {
+                        if (state.softRejection != null) {
+                            state.clearSoftRejection()
+                            more = true
+                        }
                     }
                     if (diagnosticsEnabled) uploaded++
                     if (SyncDiagnostics.enabled) SyncDiagnostics.record(SyncTraceEvent.OUTBOX_ACK, SyncTraceField.COUNT to 1)
@@ -969,13 +974,15 @@ class GatewaySync(
                     // code-less rejection may be transient infrastructure, so it is retried on later
                     // passes while DISPATCH still runs (mayEmit stays true) until it escalates.
                     val code = response.errorCode
-                    if (code != null) {
-                        state.rejectOutbox(code)
-                    } else {
-                        val now = nowMs()
-                        val soft = state.recordSoftRejection("http_${response.code}", now)
-                        if (soft.escalates(now)) state.rejectOutbox(soft.code)
-                        uploadSoftRejected = true
+                    commitState {
+                        if (code != null) {
+                            state.rejectOutbox(code)
+                        } else {
+                            val now = nowMs()
+                            val soft = state.recordSoftRejection("http_${response.code}", now)
+                            if (soft.escalates(now)) state.rejectOutbox(soft.code)
+                            uploadSoftRejected = true
+                        }
                     }
                     return false
                 }
@@ -1005,12 +1012,17 @@ class GatewaySync(
 
     /** Durable app state first, then (best effort) the core's own restore guard. */
     private fun enterRecovery(reason: RecoveryReason) {
-        state.requireRecovery(reason)
+        commitState { state.requireRecovery(reason) }
+        if (!sessionCurrent()) throw StaleGatewaySessionException()
         try {
             beginSnapshot(NativeSnapshotPurpose.RESTORE)
         } catch (_: Exception) {
             // The durable app state alone already blocks upload and carrier work.
         }
+    }
+
+    private fun commitState(commit: () -> Unit) {
+        if (!commitSessionState(commit)) throw StaleGatewaySessionException()
     }
 
     private fun requireOk(result: HttpResult) {
@@ -1179,6 +1191,7 @@ class GatewaySyncWorker(context: Context, params: WorkerParameters) : CoroutineW
             },
             messagingApp = { MessagingAppSync.forGateway(applicationContext, session.client).run() },
             sessionCurrent = { NativeGateway.isCurrent(applicationContext, session) },
+            commitSessionState = { commit -> NativeGateway.commitForSession(applicationContext, session, commit) },
             effectPermitted = { job?.isActive != false },
             publishNotificationDismissalStatus = { dismissalStatus.publish(hostPolicy.hostFacts(smsAvailable = sendGranted)) },
         )
@@ -1186,6 +1199,8 @@ class GatewaySyncWorker(context: Context, params: WorkerParameters) : CoroutineW
             sync.run()
         } catch (_: GatewayAuthException) {
             return Result.failure()
+        } catch (_: StaleGatewaySessionException) {
+            return Result.success()
         }
         if (result.commandsProgressed || result.carrierOnlyProofBlocked > 0) RcsSendWake.notifyCommandsJournaled()
         if (result.accountPaused) AccountAccessState.onPolicyDenial(applicationContext)
