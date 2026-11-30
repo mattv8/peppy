@@ -8,10 +8,6 @@ function normalizedMediaType(mediaType: string): string {
 }
 
 /** Matches the desktop allowlist: active document types never receive a rendering URL. */
-export function canInlineMedia(mediaType: string): boolean {
-  return INLINE_MEDIA_TYPES.has(normalizedMediaType(mediaType));
-}
-
 export function inlineMediaType(mediaType: string): string | undefined {
   const normalized = normalizedMediaType(mediaType);
   return INLINE_MEDIA_TYPES.has(normalized) ? normalized : undefined;

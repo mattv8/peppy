@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { renderBrowserStopped } from "./browser-stopped";
+import { renderBrowserStopped, startupStopUsesStoppedScreen } from "./browser-stopped";
 
 afterEach(() => document.body.replaceChildren());
 
@@ -31,6 +31,20 @@ describe("browser stopped screen", () => {
     expect(document.activeElement).toBe(button);
     button?.click();
     expect(reload).toHaveBeenCalledOnce();
+  });
+
+  it("routes a pre-ready already-open conflict to the dedicated stopped screen, not the generic startup failure", () => {
+    expect(startupStopUsesStoppedScreen("already-open")).toBe(true);
+    expect(startupStopUsesStoppedScreen("wasm-memory")).toBe(false);
+    expect(startupStopUsesStoppedScreen("worker-error")).toBe(false);
+
+    const container = document.createElement("div");
+    document.body.append(container);
+    renderBrowserStopped(container, "already-open", vi.fn());
+
+    expect(container.querySelector("#browser-stopped")?.getAttribute("data-stop-reason")).toBe("already-open");
+    expect(container.querySelector("#browser-startup-failure")).toBeNull();
+    expect(container.querySelector("#browser-stopped-message")?.textContent).toBe("Another incompatible Peppy worker owns this browser session. Close that copy, then try again.");
   });
 
   it("keeps untrusted stop reasons out of HTML", () => {

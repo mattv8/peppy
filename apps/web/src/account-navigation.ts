@@ -1,5 +1,3 @@
-type WebConfig = { accountUrl?: unknown };
-
 const CONTROL_CHARACTER = /[\u0000-\u001F\u007F]/;
 
 export function validateAccountUrl(value: unknown, appHost = location.hostname): string | undefined {
@@ -20,17 +18,6 @@ export function validateAccountUrl(value: unknown, appHost = location.hostname):
     }
     if (CONTROL_CHARACTER.test(decodeURIComponent(url.href))) return undefined;
     return url.href;
-  } catch {
-    return undefined;
-  }
-}
-
-export async function fetchAccountUrl(signal: AbortSignal): Promise<string | undefined> {
-  try {
-    const response = await fetch("/web/config.json", { credentials: "omit", signal });
-    if (!response.ok) return undefined;
-    const config = await response.json() as WebConfig;
-    return validateAccountUrl(config.accountUrl);
   } catch {
     return undefined;
   }

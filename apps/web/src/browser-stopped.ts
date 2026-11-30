@@ -1,7 +1,14 @@
+const CONFLICTING_WORKER_REASON = "already-open";
+
+/** A lock conflict before ready has no session to recover, but it still has the dedicated stopped copy. */
+export function startupStopUsesStoppedScreen(reason: string): boolean {
+  return reason === CONFLICTING_WORKER_REASON;
+}
+
 export function renderBrowserStopped(container: HTMLElement, reason: string, reload: () => void): void {
   const cleanupFailed = reason === "locked-recovery-clear-failed";
   const locked = reason === "locked" || cleanupFailed;
-  const conflictingWorker = reason === "already-open";
+  const conflictingWorker = reason === CONFLICTING_WORKER_REASON;
   const heading = locked ? "Peppy is locked" : conflictingWorker ? "Peppy could not use this worker" : "Peppy stopped";
   const message = cleanupFailed
     ? "Sync is locked, but this browser may still remember your Vault key phrase."

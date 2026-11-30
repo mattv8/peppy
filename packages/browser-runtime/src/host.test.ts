@@ -3302,6 +3302,21 @@ describe("browser host RPC", () => {
     expect(clear).toHaveBeenCalledTimes(2);
   });
 
+  it("settles the legacy migration once per worker session after a conclusive empty claim", async () => {
+    const session = new FakeSession();
+    session.query = async (command, args) => {
+      session.calls.push({ command, args, mutation: false });
+      if (command === "_worker_identity_metadata") return { vaultId: "00000000-0000-4000-8000-000000000001" };
+      return {};
+    };
+    const legacy = { claimForVault: vi.fn().mockResolvedValue(undefined), clear: vi.fn().mockResolvedValue(undefined) };
+    for (let id = 1; id <= 3; id += 1) {
+      await expect(dispatchBrowserRpc(session, { id, command: "load_state", args: {} }, legacy)).resolves.toMatchObject({ ok: true });
+    }
+    expect(legacy.claimForVault).toHaveBeenCalledOnce();
+    expect(session.calls.filter(call => call.command === "_worker_identity_metadata")).toHaveLength(1);
+  });
+
   it("blocks startup banner delivery until legacy hidden preferences migrate", async () => {
     const session = new FakeSession();
     let adopted = false;

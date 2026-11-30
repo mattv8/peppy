@@ -1,4 +1,5 @@
 import { isSnapshotTooLarge } from "./core.js";
+import { isSessionPoisoning } from "./failure-classification.js";
 import { TransportError } from "./transport.js";
 
 const MAX_BACKFILL_ROUNDS = 8;
@@ -251,6 +252,7 @@ async function nonfatalValue<T>(operation: () => Promise<T>, fallback: T, signal
 
 function throwIfFatal(error: unknown, signal: AbortSignal): void {
   if (signal.aborted) throw new TransportError("cancelled");
+  if (isSessionPoisoning(error)) throw error;
   if (error instanceof TransportError && (error.kind === "cancelled" || error.kind === "revoked")) throw error;
 }
 
