@@ -1293,7 +1293,7 @@ mod tests {
         let draft = response(
             &mut core,
             "save_draft",
-            json!({"id": "new", "conversationId": "", "text": "hello", "recipientIds": ["+15555550100"], "attachmentIds": [], "gatewayId": device, "simId": "sim-1", "expectedRevision": "0"}),
+            json!({"id": "", "conversationId": "", "text": "hello", "recipientIds": ["+15555550100"], "attachmentIds": [], "gatewayId": device, "simId": "sim-1", "expectedRevision": "0"}),
         );
         assert_eq!(
             response(

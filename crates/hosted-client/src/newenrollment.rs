@@ -197,7 +197,8 @@ enum PhoneFlow {
         invitation_secret: Zeroizing<[u8; 32]>,
     },
     RecipientDraft {
-        qr: PhonePairingQr,
+        owner_transfer_public_key: [u8; 32],
+        invitation_digest: String,
         transfer: TransferKeypair,
     },
     RecipientClaimed(RecipientClaim),
@@ -205,20 +206,20 @@ enum PhoneFlow {
         claim: RecipientClaim,
         context: EnrollmentContext,
         root: RootKey,
-        request: String,
+        request: Zeroizing<String>,
     },
     PendingTransferAdmission {
         claim: RecipientClaim,
         context: EnrollmentContext,
         handoff: Box<VerifiedHandoff>,
-        request: String,
+        request: Zeroizing<String>,
     },
 }
 
 /// Private claimant authority retained until phone admission completes. It is never checkpointed
 /// or returned through a host-facing DTO.
 struct RecipientClaim {
-    qr: PhonePairingQr,
+    invitation_digest: String,
     invitation_id: Uuid,
     claim_secret: Zeroizing<String>,
     method: EnrollmentMethod,
@@ -245,8 +246,10 @@ struct Checkpoint {
     kind: ClientKind,
     device_name: String,
     device_id: Uuid,
-    signing_seed: Vec<u8>,
-    credential: String,
+    #[serde(with = "zeroizing_serde")]
+    signing_seed: Zeroizing<Vec<u8>>,
+    #[serde(with = "zeroizing_serde")]
+    credential: Zeroizing<String>,
     owner: Option<OwnerCheckpoint>,
     vault_request: Option<VaultRequestCheckpoint>,
     existing_owner: bool,
@@ -261,8 +264,10 @@ struct CheckpointV2 {
     kind: ClientKind,
     device_name: String,
     device_id: Uuid,
-    signing_seed: Vec<u8>,
-    credential: String,
+    #[serde(with = "zeroizing_serde")]
+    signing_seed: Zeroizing<Vec<u8>>,
+    #[serde(with = "zeroizing_serde")]
+    credential: Zeroizing<String>,
     owner: Option<OwnerCheckpoint>,
     existing_owner: bool,
 }
@@ -279,21 +284,30 @@ struct OwnerCheckpoint {
 #[serde(deny_unknown_fields)]
 struct VaultRequestCheckpoint {
     request_id: Uuid,
-    invite_token: String,
+    #[serde(with = "zeroizing_serde")]
+    invite_token: Zeroizing<String>,
     display_name: String,
-    secret: String,
+    #[serde(with = "zeroizing_serde")]
+    secret: Zeroizing<String>,
     #[serde(default)]
     accepted: bool,
 }
 
-impl Drop for Checkpoint {
-    fn drop(&mut self) {
-        self.signing_seed.zeroize();
-        self.credential.zeroize();
-        if let Some(request) = &mut self.vault_request {
-            request.invite_token.zeroize();
-            request.secret.zeroize();
-        }
+mod zeroizing_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use zeroize::{Zeroize, Zeroizing};
+
+    pub fn serialize<T: Zeroize + Serialize, S: Serializer>(
+        value: &Zeroizing<T>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        T::serialize(value, serializer)
+    }
+
+    pub fn deserialize<'de, T: Zeroize + Deserialize<'de>, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Zeroizing<T>, D::Error> {
+        T::deserialize(deserializer).map(Zeroizing::new)
     }
 }
 
@@ -506,12 +520,8 @@ impl EnrollmentClient {
         if !peppy_crypto::passphrase::passphrase_acceptable(&passphrase) {
             return Err(HostedClientError::InvalidRequest);
         }
-        self.prepare_owner_material(&passphrase)?;
+        let root = self.prepare_owner_material(&passphrase)?;
         let owner = self.owner.as_ref().ok_or(HostedClientError::Crypto)?;
-        let root =
-            derive_root_key(&passphrase, &owner.profile).map_err(|_| HostedClientError::Crypto)?;
-        verify_vault_check_header(&root, &owner.profile, &owner.header)
-            .map_err(|_| HostedClientError::InvalidRequest)?;
         let admission = derive_admission_keypair(&root).map_err(|_| HostedClientError::Crypto)?;
         let material = vault_material(&owner.profile, &owner.header, admission.public_key())?;
         let request = ClaimInstanceRequest {
@@ -699,12 +709,8 @@ impl EnrollmentClient {
         if !peppy_crypto::passphrase::passphrase_acceptable(&passphrase) {
             return Err(HostedClientError::InvalidRequest);
         }
-        self.prepare_owner_material(&passphrase)?;
+        let root = self.prepare_owner_material(&passphrase)?;
         let owner = self.owner.as_ref().ok_or(HostedClientError::Crypto)?;
-        let root =
-            derive_root_key(&passphrase, &owner.profile).map_err(|_| HostedClientError::Crypto)?;
-        verify_vault_check_header(&root, &owner.profile, &owner.header)
-            .map_err(|_| HostedClientError::InvalidRequest)?;
         let admission = derive_admission_keypair(&root).map_err(|_| HostedClientError::Crypto)?;
         serde_json::to_string(&CreateVaultRequest {
             request_id,
@@ -734,7 +740,7 @@ impl EnrollmentClient {
         })
     }
 
-    fn prepare_owner_material(&mut self, passphrase: &str) -> Result<(), HostedClientError> {
+    fn prepare_owner_material(&mut self, passphrase: &str) -> Result<RootKey, HostedClientError> {
         if self.owner.is_none() {
             let profile =
                 KeyProfile::new(Uuid::new_v4(), 1).map_err(|_| HostedClientError::Crypto)?;
@@ -747,8 +753,14 @@ impl EnrollmentClient {
                 profile,
                 header,
             });
+            return Ok(root);
         }
-        Ok(())
+        let owner = self.owner.as_ref().ok_or(HostedClientError::Crypto)?;
+        let root =
+            derive_root_key(passphrase, &owner.profile).map_err(|_| HostedClientError::Crypto)?;
+        verify_vault_check_header(&root, &owner.profile, &owner.header)
+            .map_err(|_| HostedClientError::InvalidRequest)?;
+        Ok(root)
     }
 
     fn submit_vault_request(&self, request: &VaultRequest) -> Result<String, HostedClientError> {
@@ -960,21 +972,23 @@ impl EnrollmentClient {
 
     /// Parses a QR locally and constructs the phone claim with this device's independent keys.
     pub fn claim_phone_invitation(&mut self, qr_json: String) -> Result<String, HostedClientError> {
+        let qr_json = Zeroizing::new(qr_json);
         if self.phone.is_some() || self.manual.is_some() {
             return Err(HostedClientError::InvalidRequest);
         }
-        let qr: PhonePairingQr = parse(&qr_json)?;
+        let mut qr: PhonePairingQr = parse(&qr_json)?;
+        let invitation_token = Zeroizing::new(std::mem::take(&mut qr.invitation_token));
         if qr.version != 1
             || qr.purpose != "connect_phone"
             || qr.origin != self.origin
-            || decode_b64_32(&qr.invitation_token).is_err()
+            || decode_b64_32(&invitation_token).is_err()
             || decode_b64_32(&qr.transfer_public_key).is_err()
         {
             return Err(HostedClientError::InvalidRequest);
         }
         let transfer = TransferKeypair::generate().map_err(|_| HostedClientError::Crypto)?;
-        let secret = decode_b64_32(&qr.invitation_token)?;
-        let token_digest: [u8; 32] = Sha256::digest(secret).into();
+        let secret = Zeroizing::new(decode_b64_32(&invitation_token)?);
+        let token_digest: [u8; 32] = Sha256::digest(secret.as_slice()).into();
         let owner_transfer_public_key = decode_b64_32(&qr.transfer_public_key)?;
         let recipient_transfer_public_key = transfer.public_key();
         let device = self.device()?;
@@ -1002,7 +1016,11 @@ impl EnrollmentClient {
             transfer_public_key: URL_SAFE_NO_PAD.encode(recipient_transfer_public_key),
             credential_digest: digest,
         };
-        self.phone = Some(PhoneFlow::RecipientDraft { qr, transfer });
+        self.phone = Some(PhoneFlow::RecipientDraft {
+            owner_transfer_public_key,
+            invitation_digest: URL_SAFE_NO_PAD.encode(token_digest),
+            transfer,
+        });
         serde_json::to_string(&request).map_err(|_| HostedClientError::InvalidRequest)
     }
 
@@ -1010,7 +1028,12 @@ impl EnrollmentClient {
     pub fn consume_claim_response(&mut self, claim_json: String) -> Result<(), HostedClientError> {
         let claim: InvitationClaim = parse(&claim_json)?;
         let flow = self.phone.take().ok_or(HostedClientError::InvalidRequest)?;
-        let PhoneFlow::RecipientDraft { qr, transfer } = flow else {
+        let PhoneFlow::RecipientDraft {
+            owner_transfer_public_key: pinned_owner_key,
+            invitation_digest,
+            transfer,
+        } = flow
+        else {
             return Err(HostedClientError::InvalidRequest);
         };
         if claim.origin != self.origin
@@ -1023,11 +1046,11 @@ impl EnrollmentClient {
             return Err(HostedClientError::InvalidRequest);
         }
         let owner_transfer_public_key = decode_b64_32(&claim.owner_transfer_public_key)?;
-        if owner_transfer_public_key != decode_b64_32(&qr.transfer_public_key)? {
+        if owner_transfer_public_key != pinned_owner_key {
             return Err(HostedClientError::InvalidRequest);
         }
         self.phone = Some(PhoneFlow::RecipientClaimed(RecipientClaim {
-            qr,
+            invitation_digest,
             invitation_id: claim.invitation_id,
             claim_secret: Zeroizing::new(claim.claim_secret),
             method: claim.method,
@@ -1182,10 +1205,10 @@ impl EnrollmentClient {
         let context = self.phone_context(&status)?;
         match self.phone.as_ref() {
             Some(PhoneFlow::PendingAdmission { request, .. }) if shared_secret.is_none() => {
-                return Ok(request.clone());
+                return Ok(request.to_string());
             }
             Some(PhoneFlow::PendingTransferAdmission { request, .. }) => {
-                return Ok(request.clone());
+                return Ok(request.to_string());
             }
             Some(PhoneFlow::RecipientClaimed(_) | PhoneFlow::PendingAdmission { .. }) => {}
             _ => return Err(HostedClientError::InvalidRequest),
@@ -1248,14 +1271,15 @@ impl EnrollmentClient {
             sign_device_proof(&self.device_secret_key()?, &context)
                 .map_err(|_| HostedClientError::Crypto)?,
         );
-        let request = ConfirmInvitationRequest {
+        let mut request = ConfirmInvitationRequest {
             claim_secret: claim.claim_secret.to_string(),
             transcript_hash,
             device_signature,
             admission_signature,
         };
-        let request =
-            serde_json::to_string(&request).map_err(|_| HostedClientError::InvalidRequest)?;
+        let serialized = serde_json::to_string(&request);
+        request.claim_secret.zeroize();
+        let request = serialized.map_err(|_| HostedClientError::InvalidRequest)?;
         let flow = self.phone.take().ok_or(HostedClientError::InvalidRequest)?;
         let claim = match flow {
             PhoneFlow::RecipientClaimed(claim) | PhoneFlow::PendingAdmission { claim, .. } => claim,
@@ -1266,13 +1290,13 @@ impl EnrollmentClient {
                 claim,
                 context,
                 handoff,
-                request: request.clone(),
+                request: Zeroizing::new(request.clone()),
             },
             None => PhoneFlow::PendingAdmission {
                 claim,
                 context,
                 root: root.ok_or(HostedClientError::InvalidRequest)?,
-                request: request.clone(),
+                request: Zeroizing::new(request.clone()),
             },
         });
         Ok(request)
@@ -1302,7 +1326,11 @@ impl EnrollmentClient {
         }
         let (profile, header) = material_profile_header(&complete.material)?;
         match flow {
-            PhoneFlow::PendingAdmission { .. } => validate_profile_for_context(&profile, context)?,
+            PhoneFlow::PendingAdmission { root, .. } => {
+                validate_profile_for_context(&profile, context)?;
+                verify_vault_check_header(root, &profile, &header)
+                    .map_err(|_| HostedClientError::Crypto)?;
+            }
             PhoneFlow::PendingTransferAdmission { handoff, .. } => {
                 validate_verified_handoff_material(handoff, &profile, &header, context)?
             }
@@ -1310,17 +1338,13 @@ impl EnrollmentClient {
         }
 
         let flow = self.phone.take().ok_or(HostedClientError::InvalidRequest)?;
-        let (context, root, handoff) = match flow {
-            PhoneFlow::PendingAdmission { context, root, .. } => (context, Some(root), None),
+        let (context, handoff) = match flow {
+            PhoneFlow::PendingAdmission { context, .. } => (context, None),
             PhoneFlow::PendingTransferAdmission {
                 context, handoff, ..
-            } => (context, None, Some(*handoff)),
+            } => (context, Some(*handoff)),
             _ => return Err(HostedClientError::InvalidRequest),
         };
-        if let Some(root) = root {
-            let _package = HandoffRootPackage::new(root, profile.clone(), header.clone())
-                .map_err(|_| HostedClientError::Crypto)?;
-        }
         Ok(self.native_identity(
             context.vault_id,
             context.device_id,
@@ -1383,8 +1407,8 @@ impl EnrollmentClient {
             kind: self.kind,
             device_name: self.device_name.clone(),
             device_id: self.device_id,
-            signing_seed: self.signing_seed.to_vec(),
-            credential: self.credential.to_string(),
+            signing_seed: Zeroizing::new(self.signing_seed.to_vec()),
+            credential: Zeroizing::new(self.credential.to_string()),
             owner: self.owner.as_ref().map(|owner| OwnerCheckpoint {
                 operation_id: owner.operation_id,
                 profile: owner.profile.clone(),
@@ -1395,9 +1419,9 @@ impl EnrollmentClient {
                 .as_ref()
                 .map(|request| VaultRequestCheckpoint {
                     request_id: request.request_id,
-                    invite_token: request.invite_token.clone(),
+                    invite_token: Zeroizing::new(request.invite_token.clone()),
                     display_name: request.display_name.clone(),
-                    secret: request.secret.to_string(),
+                    secret: Zeroizing::new(request.secret.to_string()),
                     accepted: request.accepted.get(),
                 }),
             existing_owner: self.mode == EnrollmentMode::ExistingOwner,
@@ -1406,10 +1430,14 @@ impl EnrollmentClient {
     }
 
     pub fn restore(checkpoint: Vec<u8>) -> Result<Self, HostedClientError> {
-        let version = serde_json::from_slice::<serde_json::Value>(&checkpoint)
-            .ok()
-            .and_then(|value| value.get("version")?.as_u64())
-            .ok_or(HostedClientError::InvalidRequest)?;
+        #[derive(Deserialize)]
+        struct Version {
+            version: u8,
+        }
+        let checkpoint = Zeroizing::new(checkpoint);
+        let version = serde_json::from_slice::<Version>(&checkpoint)
+            .map_err(|_| HostedClientError::InvalidRequest)?
+            .version;
         let mut checkpoint = match version {
             3 => serde_json::from_slice::<Checkpoint>(&checkpoint)
                 .map_err(|_| HostedClientError::InvalidRequest)?,
@@ -1468,7 +1496,7 @@ impl EnrollmentClient {
         let vault_request = checkpoint
             .vault_request
             .take()
-            .map(|request| {
+            .map(|mut request| {
                 if request.display_name.is_empty()
                     || request.display_name.len() > 64
                     || request.display_name.chars().any(char::is_control)
@@ -1479,9 +1507,9 @@ impl EnrollmentClient {
                 }
                 Ok(VaultRequest {
                     request_id: request.request_id,
-                    invite_token: request.invite_token,
+                    invite_token: std::mem::take(&mut *request.invite_token),
                     display_name: request.display_name,
-                    secret: Zeroizing::new(request.secret),
+                    secret: request.secret,
                     accepted: Cell::new(request.accepted),
                 })
             })
@@ -1492,7 +1520,7 @@ impl EnrollmentClient {
             device_name: std::mem::take(&mut checkpoint.device_name),
             device_id: checkpoint.device_id,
             signing_seed: Zeroizing::new(seed),
-            credential: Zeroizing::new(std::mem::take(&mut checkpoint.credential)),
+            credential: checkpoint.credential,
             owner,
             computer_owner_device_id: None,
             phone: None,
@@ -1576,7 +1604,7 @@ impl EnrollmentClient {
                         != URL_SAFE_NO_PAD.encode(claim.owner_transfer_public_key)
                     || transcript.recipient_transfer_public_key
                         != URL_SAFE_NO_PAD.encode(claim.transfer.public_key())
-                    || transcript.nonce != token_digest_base64url(&claim.qr.invitation_token)?
+                    || transcript.nonce != claim.invitation_digest
                 {
                     return Err(HostedClientError::InvalidRequest);
                 }
@@ -1636,9 +1664,6 @@ fn context_from_transcript(
         credential_digest: decode_hex32(&value.credential_digest)?,
         role: crypto_role(value.role),
     })
-}
-fn token_digest_base64url(token: &str) -> Result<String, HostedClientError> {
-    Ok(URL_SAFE_NO_PAD.encode(Sha256::digest(decode_b64_32(token)?)))
 }
 fn decode_b64(value: &str) -> Result<Vec<u8>, HostedClientError> {
     URL_SAFE_NO_PAD
@@ -2238,6 +2263,13 @@ mod tests {
     #[test]
     fn phone_confirmation_replays_the_exact_pending_request_after_ambiguous_loss() {
         let (mut recipient, approved, _material) = phone_roundtrip();
+        let mut wrong_digest = approved.clone();
+        wrong_digest.transcript.as_mut().unwrap().nonce = URL_SAFE_NO_PAD.encode([9; 32]);
+        assert!(
+            recipient
+                .confirm_phone_invitation(serde_json::to_string(&wrong_digest).unwrap(), None)
+                .is_err()
+        );
         let approved = serde_json::to_string(&approved).unwrap();
 
         let request = recipient
@@ -2248,6 +2280,43 @@ mod tests {
             request
         );
         assert!(recipient.phone_status_request().is_ok());
+    }
+
+    #[test]
+    fn checkpoint_version_probe_rejects_duplicates_and_restores_v2() {
+        let client =
+            EnrollmentClient::new(ORIGIN.into(), ClientKind::Android, "phone".into()).unwrap();
+        let checkpoint = client.checkpoint().unwrap();
+        assert!(EnrollmentClient::restore(checkpoint.clone()).is_ok());
+        let mut value: serde_json::Value = serde_json::from_slice(&checkpoint).unwrap();
+        value["version"] = serde_json::json!(2);
+        value.as_object_mut().unwrap().remove("vault_request");
+        assert!(EnrollmentClient::restore(serde_json::to_vec(&value).unwrap()).is_ok());
+        value["version"] = serde_json::json!(99);
+        assert!(EnrollmentClient::restore(serde_json::to_vec(&value).unwrap()).is_err());
+        assert!(EnrollmentClient::restore(br#"{"version":2,"version":3}"#.to_vec()).is_err());
+        assert!(EnrollmentClient::restore(b"{".to_vec()).is_err());
+    }
+
+    #[test]
+    fn prepared_owner_root_matches_independent_derivation_and_resume() {
+        let mut client =
+            EnrollmentClient::new(ORIGIN.into(), ClientKind::Android, "phone".into()).unwrap();
+        let root = client.prepare_owner_material(SECRET).unwrap();
+        let profile = client.owner.as_ref().unwrap().profile.clone();
+        let expected = derive_root_key(SECRET, &profile).unwrap();
+        let public_key = derive_admission_keypair(&expected).unwrap().public_key();
+        assert_eq!(
+            derive_admission_keypair(&root).unwrap().public_key(),
+            public_key
+        );
+        let mut restored = EnrollmentClient::restore(client.checkpoint().unwrap()).unwrap();
+        let resumed = restored.prepare_owner_material(SECRET).unwrap();
+        assert_eq!(
+            derive_admission_keypair(&resumed).unwrap().public_key(),
+            public_key
+        );
+        assert!(restored.prepare_owner_material("wrong phrase").is_err());
     }
 
     #[test]
@@ -2349,6 +2418,46 @@ mod tests {
                 .finish_phone_admission(serde_json::to_string(&correct).unwrap())
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn shared_secret_finish_rejects_wrong_header_without_consuming_confirmation() {
+        let (mut recipient, approved, material) =
+            phone_roundtrip_with(EnrollmentMethod::SharedSecret);
+        let approved_json = serde_json::to_string(&approved).unwrap();
+        let request = recipient
+            .confirm_phone_invitation(approved_json.clone(), Some(SECRET.into()))
+            .unwrap();
+        let transcript = approved.transcript.as_ref().unwrap();
+        let profile: KeyProfile = serde_json::from_value(material.profile.clone()).unwrap();
+        let attacker_root = derive_root_key("attacker phrase", &profile).unwrap();
+        let attacker_header = create_vault_check_header(&attacker_root, profile.clone()).unwrap();
+        let wrong = AdmissionComplete {
+            vault_id: transcript.vault_id,
+            device_id: transcript.device_id,
+            role: EnrollmentRole::Gateway,
+            material: vault_material(&profile, &attacker_header, [0; 32]).unwrap(),
+        };
+        assert!(
+            recipient
+                .finish_phone_admission(serde_json::to_string(&wrong).unwrap())
+                .is_err()
+        );
+        assert_eq!(
+            recipient
+                .confirm_phone_invitation(approved_json, None)
+                .unwrap(),
+            request
+        );
+        let correct = AdmissionComplete {
+            vault_id: transcript.vault_id,
+            device_id: transcript.device_id,
+            role: EnrollmentRole::Gateway,
+            material,
+        };
+        let correct = serde_json::to_string(&correct).unwrap();
+        assert!(recipient.finish_phone_admission(correct.clone()).is_ok());
+        assert!(recipient.finish_phone_admission(correct).is_err());
     }
 
     #[test]
@@ -3048,6 +3157,7 @@ mod tests {
         let retried_create = client
             .create_vault_request("taylor".into(), "password-password".into(), SECRET.into())
             .unwrap();
+        assert_eq!(create, retried_create);
         let create: CreateVaultRequest = parse(&create).unwrap();
         let retried_create: CreateVaultRequest = parse(&retried_create).unwrap();
         assert_eq!(create.operation_id, retried_create.operation_id);
@@ -3091,12 +3201,10 @@ mod tests {
         restored
             .parse_vault_request_status(serde_json::to_string(&completed).unwrap())
             .unwrap();
-        let recovered_create: CreateVaultRequest = parse(
-            &restored
-                .create_vault_request("taylor".into(), "password-password".into(), SECRET.into())
-                .unwrap(),
-        )
-        .unwrap();
+        let recovered_json = restored
+            .create_vault_request("taylor".into(), "password-password".into(), SECRET.into())
+            .unwrap();
+        let recovered_create: CreateVaultRequest = parse(&recovered_json).unwrap();
         assert_eq!(recovered_create.operation_id, create.operation_id);
         assert_eq!(recovered_create.material.profile, create.material.profile);
         assert!(!restored.is_pending_owner_creation_for_origin(ORIGIN));

@@ -554,17 +554,18 @@ fn split_framed(bytes: &[u8]) -> Result<(&[u8], &[u8]), CryptoError> {
     ))
 }
 fn read_framed(bytes: &[u8], at: usize) -> Result<(&[u8], usize), CryptoError> {
+    let payload = at.checked_add(4).ok_or(CryptoError::InvalidEnrollment)?;
     let length: [u8; 4] = bytes
-        .get(at..at + 4)
+        .get(at..payload)
         .ok_or(CryptoError::InvalidEnrollment)?
         .try_into()
         .map_err(|_| CryptoError::InvalidEnrollment)?;
-    let end = at
-        .checked_add(4 + u32::from_be_bytes(length) as usize)
+    let end = payload
+        .checked_add(u32::from_be_bytes(length) as usize)
         .ok_or(CryptoError::InvalidEnrollment)?;
     Ok((
         bytes
-            .get(at + 4..end)
+            .get(payload..end)
             .ok_or(CryptoError::InvalidEnrollment)?,
         end,
     ))
@@ -572,6 +573,16 @@ fn read_framed(bytes: &[u8], at: usize) -> Result<(&[u8], usize), CryptoError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn framed_lengths_reject_overflow_and_truncation() {
+        assert!(super::read_framed(&[0xff; 4], 0).is_err());
+        assert!(super::read_framed(&[0, 0, 0, 2, 1], 0).is_err());
+        assert!(super::read_framed(&[], usize::MAX).is_err());
+        assert_eq!(
+            super::read_framed(&[0, 0, 0, 1, 7], 0).unwrap(),
+            (&[7][..], 5)
+        );
+    }
     use super::*;
     use crate::{create_vault_check_header, derive_root_key};
 

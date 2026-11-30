@@ -370,7 +370,14 @@ impl BrowserCore {
         let wrapped = local_identity::seal_identity(metadata.clone(), &secrets, passphrase)
             .map_err(identity_failure)?;
         let serialized = serialize_wrapped(&wrapped)?;
-        let client = open_client(&self.root, &metadata, &secrets)?;
+        let attempt = FreshIdentityDatabaseAttempt::begin(&self.root)?;
+        let client = match open_client(&self.root, &metadata, &secrets) {
+            Ok(client) => client,
+            Err(error) => {
+                attempt.discard_created_regular_files();
+                return Err(error);
+            }
+        };
         let anchored = anchor.is_none_or(|anchor| {
             client
                 .set_epoch_anchor(anchor.epoch_floor, &anchor.profile_fingerprint)
@@ -382,7 +389,7 @@ impl BrowserCore {
                 .is_err()
         {
             drop(client);
-            discard_new_identity_database(&self.root);
+            attempt.discard_created_regular_files();
             return Err(invalid());
         }
         self.device_id = Some(DeviceId(metadata.device_id));
@@ -530,12 +537,6 @@ fn open_client(
     })
 }
 
-fn discard_new_identity_database(root: &Path) {
-    for suffix in ["client.db", "client.db-shm", "client.db-wal"] {
-        let _ = std::fs::remove_file(root.join(suffix));
-    }
-}
-
 fn serialize_wrapped(wrapped: &WrappedIdentity) -> Result<Vec<u8>, Failure> {
     serde_json::to_vec(wrapped).map_err(|_| invalid())
 }
@@ -645,7 +646,7 @@ mod tests {
             core,
             "save_draft",
             json!({
-                "id": "new",
+                "id": "",
                 "conversationId": "",
                 "text": text,
                 "recipientIds": ["+15555550100"],
@@ -655,6 +656,33 @@ mod tests {
                 "expectedRevision": "0"
             }),
         )
+    }
+
+    #[test]
+    fn hosted_owner_failed_open_can_retry_without_stranding_database() {
+        let root = tempfile::tempdir().unwrap();
+        let metadata = metadata(Uuid::new_v4());
+        let mut core = BrowserCore::new(root.path().to_owned());
+        initialize(&mut core);
+        let obstruction = root.path().join("client.db.media");
+        std::fs::write(&obstruction, b"obstruction").unwrap();
+        let install = |core: &mut BrowserCore| {
+            core.install_hosted_owner_identity(
+                metadata.profile.clone(),
+                metadata.header.clone(),
+                metadata.device_id,
+                Zeroizing::new(TOKEN.to_owned()),
+                SecretString(Zeroizing::new(PHRASE.to_owned())),
+                None,
+            )
+        };
+        assert!(install(&mut core).is_err());
+        for name in ["client.db", "client.db-shm", "client.db-wal"] {
+            assert!(!root.path().join(name).exists());
+        }
+        assert_eq!(std::fs::read(&obstruction).unwrap(), b"obstruction");
+        std::fs::remove_file(obstruction).unwrap();
+        assert!(install(&mut core).is_ok());
     }
 
     #[test]

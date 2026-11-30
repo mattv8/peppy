@@ -408,12 +408,11 @@ impl EnrollmentTranscript {
     }
 }
 
-fn lowercase_hex(value: &str, decoded_bytes: usize) -> bool {
+pub(crate) fn lowercase_hex(value: &str, decoded_bytes: usize) -> bool {
     value.len() == decoded_bytes * 2
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-        && hex::decode(value).is_ok_and(|decoded| decoded.len() == decoded_bytes)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -474,6 +473,18 @@ pub const KNOWN_STATE_HEADER: &str = "Peppy-Known-State";
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lowercase_hex_requires_exact_ascii_width() {
+        assert!(super::lowercase_hex(&"a1".repeat(32), 32));
+        for bad in [
+            "A".repeat(64),
+            "a".repeat(63),
+            format!("{} ", "a".repeat(63)),
+            "é".repeat(32),
+        ] {
+            assert!(!super::lowercase_hex(&bad, 32));
+        }
+    }
     use super::*;
 
     #[test]

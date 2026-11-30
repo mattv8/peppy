@@ -225,18 +225,36 @@ pub struct WebhookList {
     pub webhooks: Vec<WebhookView>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WebhookSecret {
     pub id: Uuid,
     pub secret: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+impl fmt::Debug for WebhookSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebhookSecret")
+            .field("id", &self.id)
+            .field("secret", &"[redacted]")
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WebhookCreated {
     pub webhook: WebhookView,
     pub secret: String,
+}
+
+impl fmt::Debug for WebhookCreated {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebhookCreated")
+            .field("webhook", &self.webhook)
+            .field("secret", &"[redacted]")
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -374,7 +392,7 @@ pub struct McpWorkerRevokeGrantRequest {
     pub grant_id: Uuid,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpWorkerCallRequest {
     pub vault_id: Uuid,
@@ -382,6 +400,18 @@ pub struct McpWorkerCallRequest {
     pub grant_id: Uuid,
     pub scopes: Vec<McpScope>,
     pub request: Value,
+}
+
+impl fmt::Debug for McpWorkerCallRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("McpWorkerCallRequest")
+            .field("vault_id", &self.vault_id)
+            .field("device_id", &self.device_id)
+            .field("grant_id", &self.grant_id)
+            .field("scopes", &self.scopes)
+            .field("request", &"[redacted]")
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -417,6 +447,52 @@ mod tests {
         WebhookFilterMode, WebhookInput, mcp_scopes_allow, mcp_tool_scopes,
     };
     use uuid::Uuid;
+
+    #[test]
+    fn sensitive_dto_debug_redacts_contents_without_changing_serde() {
+        let secret = super::WebhookSecret {
+            id: Uuid::nil(),
+            secret: "secret-marker".into(),
+        };
+        let created: super::WebhookCreated = serde_json::from_value(serde_json::json!({
+            "webhook": {
+                "id": Uuid::nil(), "name": "test", "nameIsDerived": false,
+                "url": "https://example.test", "events": [], "filterMode": "all",
+                "filter": [], "paused": false, "createdAt": "now",
+                "lastDeliveryState": "never", "lastDeliveryAt": null,
+                "lastStatusCode": null, "lastError": null, "pendingDeliveries": 0
+            },
+            "secret": "secret-marker"
+        }))
+        .unwrap();
+        let request = super::McpWorkerCallRequest {
+            vault_id: Uuid::nil(),
+            device_id: Uuid::nil(),
+            grant_id: Uuid::nil(),
+            scopes: vec![McpScope::MessagesSend],
+            request: serde_json::json!({"params": {"text": "private-marker"}}),
+        };
+        for text in [
+            format!("{secret:?}"),
+            format!("{:?}", Some(created.clone())),
+            format!("{:?}", Some(request.clone())),
+        ] {
+            assert!(text.contains("[redacted]"));
+            assert!(!text.contains("secret-marker"));
+            assert!(!text.contains("private-marker"));
+        }
+        assert_eq!(
+            serde_json::to_value(secret).unwrap()["secret"],
+            "secret-marker"
+        );
+        assert_eq!(
+            serde_json::to_value(created).unwrap()["secret"],
+            "secret-marker"
+        );
+        let value = serde_json::to_value(&request).unwrap();
+        let decoded: super::McpWorkerCallRequest = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), value);
+    }
 
     #[test]
     fn management_dtos_use_the_shared_camel_case_wire_format() {
