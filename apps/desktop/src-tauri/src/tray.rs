@@ -21,14 +21,19 @@ const TRAY_ID: &str = "peppy";
 const HEAD_OPEN_PREFIX: &str = "head-open:";
 const HEAD_DISMISS_PREFIX: &str = "head-dismiss:";
 pub const RECENT_OPEN_PREFIX: &str = "recent-open:";
+const MENU_CONTENTION_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+const PROGRESS_INSTALL_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
+const MAX_MENU_CONTENTION_RETRIES: u8 = 3;
 const RECENT_HEADING_ID: &str = "recent-heading";
 const RECENT_MENU_LIMIT: usize = 5;
 const UPDATE_ID: &str = "update";
+const MARK_ALL_READ_DISABLED_ID: &str = "mark-all-read";
+const MARK_ALL_READ_PREFIX: &str = "mark-all-read:";
 const PANEL_WIDTH: f64 = 340.0;
 const PANEL_HEIGHT: f64 = 440.0;
 const PANEL_GAP: f64 = 8.0;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct UpdateItem {
     label: String,
 }
@@ -42,17 +47,180 @@ pub enum LockMenu {
     Unavailable,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MarkAllReadMenu {
+    pub session_generation: String,
+    pub unread_count: u64,
+    pub vault_epoch: Option<u32>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
 struct MenuState {
     heads: Vec<(String, String)>,
     recents: Vec<(String, String)>,
     update: Option<UpdateItem>,
     lock: LockMenu,
+    mark_all_read: Option<MarkAllReadMenu>,
+    in_flight_generation: Option<String>,
+    dirty: bool,
+    revision: u64,
+    retry_scheduled: bool,
+}
+
+impl MenuState {
+    fn set_lock_and_mark_all_read(
+        &mut self,
+        lock: LockMenu,
+        mark_all_read: Option<MarkAllReadMenu>,
+    ) -> bool {
+        let mark_all_read = if lock == LockMenu::Verified {
+            mark_all_read
+        } else {
+            None
+        };
+        let in_flight = self.in_flight_generation.clone().filter(|generation| {
+            lock == LockMenu::Verified
+                && mark_all_read
+                    .as_ref()
+                    .is_some_and(|item| item.session_generation == *generation)
+        });
+        let changed = self.lock != lock
+            || self.mark_all_read != mark_all_read
+            || self.in_flight_generation != in_flight;
+        self.lock = lock;
+        self.mark_all_read = mark_all_read;
+        self.in_flight_generation = in_flight;
+        if changed {
+            self.changed();
+        }
+        changed || self.dirty
+    }
+
+    fn set_lock(&mut self, lock: LockMenu) -> bool {
+        self.set_lock_and_mark_all_read(
+            lock,
+            if lock == LockMenu::Verified {
+                self.mark_all_read.clone()
+            } else {
+                None
+            },
+        )
+    }
+
+    fn begin_mark_all_read_in_flight(&mut self, generation: &str) -> bool {
+        if self.lock != LockMenu::Verified
+            || !self
+                .mark_all_read
+                .as_ref()
+                .is_some_and(|item| item.session_generation == generation && item.unread_count > 0)
+        {
+            return false;
+        }
+        let changed = self.in_flight_generation.as_deref() != Some(generation);
+        if changed {
+            self.in_flight_generation = Some(generation.to_owned());
+            self.changed();
+        }
+        changed || self.dirty
+    }
+
+    fn clear_mark_all_read_in_flight(&mut self, generation: &str) -> bool {
+        if self.in_flight_generation.as_deref() == Some(generation) {
+            self.in_flight_generation = None;
+            self.changed();
+            true
+        } else {
+            self.dirty
+        }
+    }
+
+    fn changed(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.dirty = true;
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    fn mark_applied(&mut self, revision: u64) {
+        if self.revision == revision {
+            self.dirty = false;
+        }
+    }
+
+    fn try_schedule_retry(&mut self) -> bool {
+        if self.retry_scheduled || !self.dirty {
+            return false;
+        }
+        self.retry_scheduled = true;
+        true
+    }
+
+    fn finish_retry(&mut self) {
+        self.retry_scheduled = false;
+    }
+
+    fn should_continue_retry(&self, retries: u8) -> bool {
+        self.dirty
+            && (retries < MAX_MENU_CONTENTION_RETRIES || self.in_flight_generation.is_some())
+    }
 }
 
 fn menu_state() -> &'static Mutex<MenuState> {
     static STATE: OnceLock<Mutex<MenuState>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(MenuState::default()))
+}
+
+fn fence_snapshot_for_install(state: &mut MenuState, live_allowed: bool) {
+    if !live_allowed {
+        state.mark_all_read = None;
+        state.in_flight_generation = None;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LiveMenuFenceOutcome {
+    Allowed,
+    Denied { contended: bool },
+}
+
+/// Runs `on_result` while the session slot, read authority, and status are all held, so the
+/// menu install cannot interleave with a session change or a vault epoch transition.
+fn with_live_menu_fence<R>(
+    state: &crate::AppState,
+    expected: &MarkAllReadMenu,
+    on_result: impl FnOnce(LiveMenuFenceOutcome) -> R,
+) -> R {
+    if !state.app_lock_allows_tray_mutation() {
+        return on_result(LiveMenuFenceOutcome::Denied { contended: false });
+    }
+    let Ok(current) = state.session.try_lock() else {
+        return on_result(LiveMenuFenceOutcome::Denied { contended: true });
+    };
+    let Some(session) = current.as_ref() else {
+        return on_result(LiveMenuFenceOutcome::Denied { contended: false });
+    };
+    if session.generation != expected.session_generation {
+        return on_result(LiveMenuFenceOutcome::Denied { contended: false });
+    }
+    let Ok(_authority) = session.try_lock_read_authority() else {
+        return on_result(LiveMenuFenceOutcome::Denied { contended: true });
+    };
+    if session.cancel.is_cancelled() || session.mismatch.load(std::sync::atomic::Ordering::Acquire)
+    {
+        return on_result(LiveMenuFenceOutcome::Denied { contended: false });
+    }
+    let Ok(status) = session.status.try_lock() else {
+        return on_result(LiveMenuFenceOutcome::Denied { contended: true });
+    };
+    let revoked = status.revoked;
+    let vault_epoch = status.vault.as_ref().map(|vault| vault.epoch);
+    drop(status);
+    if revoked || vault_epoch != expected.vault_epoch {
+        return on_result(LiveMenuFenceOutcome::Denied { contended: false });
+    }
+    on_result(LiveMenuFenceOutcome::Allowed)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -79,6 +247,7 @@ pub(crate) fn icon(app: &AppHandle) -> Option<tauri::tray::TrayIcon<tauri::Wry>>
 pub fn install(
     app: &AppHandle,
     on_compose: impl Fn(&AppHandle) + Send + Sync + 'static,
+    on_mark_all_read: impl Fn(&AppHandle, &str) + Send + Sync + 'static,
     on_recent: impl Fn(&AppHandle, &str) + Send + Sync + 'static,
     on_update: impl Fn(&AppHandle) + Send + Sync + 'static,
     on_quit: impl Fn(&AppHandle) + Send + Sync + 'static,
@@ -97,6 +266,8 @@ pub fn install(
                     show_main(app);
                 } else if id == "compose" {
                     on_compose(app);
+                } else if let Some(session_generation) = id.strip_prefix(MARK_ALL_READ_PREFIX) {
+                    on_mark_all_read(app, session_generation);
                 } else if let Some(conversation_id) = id.strip_prefix(RECENT_OPEN_PREFIX) {
                     on_recent(app, conversation_id);
                 } else if id == UPDATE_ID {
@@ -120,9 +291,53 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         .lock()
         .expect("tray menu state poisoned")
         .clone();
+    build_menu_from_state(app, &state)
+}
+
+fn build_menu_from_state(app: &AppHandle, state: &MenuState) -> tauri::Result<Menu<tauri::Wry>> {
     let heads = visible_conversation_entries(state.lock, &state.heads);
     let recents = visible_conversation_entries(state.lock, &state.recents);
-    build_menu_with(app, heads, recents, state.update.as_ref(), state.lock)
+    build_menu_with(
+        app,
+        heads,
+        recents,
+        state.update.as_ref(),
+        state.lock,
+        state.mark_all_read.as_ref(),
+        state.in_flight_generation.as_deref(),
+    )
+}
+
+fn mark_all_read_menu_item(
+    lock: LockMenu,
+    mark_all_read: Option<&MarkAllReadMenu>,
+    in_flight_generation: Option<&str>,
+) -> (String, String, bool) {
+    let disabled = || {
+        (
+            MARK_ALL_READ_DISABLED_ID.into(),
+            "Mark all read".into(),
+            false,
+        )
+    };
+    let Some(item) = mark_all_read.filter(|_| lock == LockMenu::Verified) else {
+        return disabled();
+    };
+    if in_flight_generation == Some(item.session_generation.as_str()) {
+        (
+            MARK_ALL_READ_DISABLED_ID.into(),
+            "Marking all read…".into(),
+            false,
+        )
+    } else if item.unread_count > 0 {
+        (
+            format!("{MARK_ALL_READ_PREFIX}{}", item.session_generation),
+            format!("Mark all read ({})", item.unread_count),
+            true,
+        )
+    } else {
+        disabled()
+    }
 }
 
 fn visible_conversation_entries(
@@ -142,6 +357,8 @@ fn build_menu_with(
     recents: &[(String, String)],
     update: Option<&UpdateItem>,
     lock: LockMenu,
+    mark_all_read: Option<&MarkAllReadMenu>,
+    in_flight_generation: Option<&str>,
 ) -> tauri::Result<Menu<tauri::Wry>> {
     let (status, open_label) = match lock {
         LockMenu::Verified => (None, "Open Peppy"),
@@ -158,6 +375,8 @@ fn build_menu_with(
         .map(|item| MenuItem::with_id(app, UPDATE_ID, &item.label, true, None::<&str>))
         .transpose()?;
     let compose = MenuItem::with_id(app, "compose", "New message", verified, None::<&str>)?;
+    let (id, label, enabled) = mark_all_read_menu_item(lock, mark_all_read, in_flight_generation);
+    let mark_all_read = MenuItem::with_id(app, id, label, enabled, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Peppy", true, None::<&str>)?;
 
@@ -217,6 +436,7 @@ fn build_menu_with(
         items.push(update);
     }
     items.push(&compose);
+    items.push(&mark_all_read);
     if verified && !recent_items.is_empty() {
         items.push(&recent_top_separator);
         items.push(&recent_heading);
@@ -267,6 +487,7 @@ fn menu_name(name: &str) -> String {
 pub fn set_floating_conversations(app: &AppHandle, heads: &[(String, String)]) -> bool {
     if let Ok(mut state) = menu_state().lock() {
         state.heads = heads.to_vec();
+        state.changed();
     }
     apply_menu(app)
 }
@@ -276,13 +497,47 @@ pub fn set_floating_conversations(app: &AppHandle, heads: &[(String, String)]) -
 pub fn set_recent_conversations(app: &AppHandle, recents: &[(String, String)]) -> bool {
     if let Ok(mut state) = menu_state().lock() {
         state.recents = recents.to_vec();
+        state.changed();
     }
     apply_menu(app)
 }
 
 pub fn set_lock_menu(app: &AppHandle, lock: LockMenu) -> bool {
     if let Ok(mut state) = menu_state().lock() {
-        state.lock = lock;
+        if !state.set_lock(lock) {
+            return true;
+        }
+    }
+    apply_menu(app)
+}
+
+pub(crate) fn set_lock_and_mark_all_read_on_main(
+    app: &AppHandle,
+    lock: LockMenu,
+    mark_all_read: Option<MarkAllReadMenu>,
+) -> bool {
+    if let Ok(mut state) = menu_state().lock() {
+        if !state.set_lock_and_mark_all_read(lock, mark_all_read) {
+            return true;
+        }
+    }
+    install_menu_on_main(app, true) == MenuInstallOutcome::Applied
+}
+
+pub(crate) fn begin_mark_all_read_in_flight(app: &AppHandle, session_generation: &str) -> bool {
+    if let Ok(mut state) = menu_state().lock() {
+        if !state.begin_mark_all_read_in_flight(session_generation) {
+            return true;
+        }
+    }
+    apply_menu_and_wait(app, PROGRESS_INSTALL_ACK_TIMEOUT)
+}
+
+pub(crate) fn clear_mark_all_read_in_flight(app: &AppHandle, session_generation: &str) -> bool {
+    if let Ok(mut state) = menu_state().lock() {
+        if !state.clear_mark_all_read_in_flight(session_generation) {
+            return true;
+        }
     }
     apply_menu(app)
 }
@@ -290,22 +545,178 @@ pub fn set_lock_menu(app: &AppHandle, lock: LockMenu) -> bool {
 pub fn set_update_status(app: &AppHandle, status: &UpdateStatus) -> bool {
     if let Ok(mut state) = menu_state().lock() {
         state.update = update_item(status);
+        state.changed();
     }
     apply_menu(app)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuInstallOutcome {
+    Applied,
+    Contended,
+    Failed,
+}
+
+fn install_menu_on_main(app: &AppHandle, already_fenced: bool) -> MenuInstallOutcome {
+    let mut state = menu_state()
+        .lock()
+        .expect("tray menu state poisoned")
+        .clone();
+    let revision = state.revision;
+    let expected = if already_fenced || state.lock != LockMenu::Verified {
+        None
+    } else {
+        state.mark_all_read.clone()
+    };
+    let (applied, contended) = match expected {
+        None => install_menu_state(app, &mut state, LiveMenuFenceOutcome::Allowed),
+        Some(expected) => match app.try_state::<crate::AppState>() {
+            Some(app_state) => with_live_menu_fence(&app_state, &expected, |outcome| {
+                install_menu_state(app, &mut state, outcome)
+            }),
+            None => install_menu_state(
+                app,
+                &mut state,
+                LiveMenuFenceOutcome::Denied { contended: false },
+            ),
+        },
+    };
+    let outcome = if contended {
+        MenuInstallOutcome::Contended
+    } else if applied {
+        MenuInstallOutcome::Applied
+    } else {
+        MenuInstallOutcome::Failed
+    };
+    if let Ok(mut current) = menu_state().lock() {
+        if outcome == MenuInstallOutcome::Applied {
+            current.mark_applied(revision);
+        } else {
+            current.mark_dirty();
+        }
+    }
+    if !applied {
+        eprintln!("peppy: tray menu update failed");
+    }
+    outcome
+}
+
+/// Builds and installs `state` while the caller holds any live-menu fence. Returns whether the
+/// tray accepted the menu and whether the install was contended (kept dirty for a retry).
+fn install_menu_state(
+    app: &AppHandle,
+    state: &mut MenuState,
+    outcome: LiveMenuFenceOutcome,
+) -> (bool, bool) {
+    let contended = match outcome {
+        LiveMenuFenceOutcome::Allowed => false,
+        LiveMenuFenceOutcome::Denied { contended } => {
+            fence_snapshot_for_install(state, false);
+            contended
+        }
+    };
+    let applied = build_menu_from_state(app, state).ok().is_some_and(|menu| {
+        app.tray_by_id(TRAY_ID)
+            .is_some_and(|tray| tray.set_menu(Some(menu)).is_ok())
+    });
+    (applied, contended)
+}
+
 fn apply_menu(app: &AppHandle) -> bool {
     let app = app.clone();
-    app.clone()
-        .run_on_main_thread(move || {
-            let Ok(menu) = build_menu(&app) else {
-                return;
-            };
-            let _ = app
-                .tray_by_id(TRAY_ID)
-                .is_some_and(|tray| tray.set_menu(Some(menu)).is_ok());
-        })
-        .is_ok()
+    let dispatched = app.clone().run_on_main_thread(move || {
+        if install_menu_on_main(&app, false) == MenuInstallOutcome::Contended {
+            schedule_contended_retry(&app);
+        }
+    });
+    if dispatched.is_err() {
+        if let Ok(mut state) = menu_state().lock() {
+            state.mark_dirty();
+        }
+        eprintln!("peppy: tray menu update dispatch failed");
+        return false;
+    }
+    true
+}
+
+/// Dispatches the menu install and waits up to `timeout` for the main thread to acknowledge it,
+/// so a progress label can be shown before the caller starts its writes.
+fn apply_menu_and_wait(app: &AppHandle, timeout: std::time::Duration) -> bool {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let main_app = app.clone();
+    let dispatched = app.run_on_main_thread(move || {
+        if install_menu_on_main(&main_app, false) == MenuInstallOutcome::Contended {
+            schedule_contended_retry(&main_app);
+        }
+        let _ = tx.send(());
+    });
+    if dispatched.is_err() {
+        if let Ok(mut state) = menu_state().lock() {
+            state.mark_dirty();
+        }
+        eprintln!("peppy: tray menu update dispatch failed");
+        return false;
+    }
+    let _ = rx.recv_timeout(timeout);
+    true
+}
+
+struct RetryGuard;
+
+impl Drop for RetryGuard {
+    fn drop(&mut self) {
+        if let Ok(mut state) = menu_state().lock() {
+            state.finish_retry();
+        }
+    }
+}
+
+/// Coalesced background retry for menu installs that were contended by a live
+/// fence, so a dirty menu is not left redacted for the whole action.
+fn schedule_contended_retry(app: &AppHandle) {
+    let scheduled = menu_state()
+        .lock()
+        .map(|mut state| state.try_schedule_retry())
+        .unwrap_or(false);
+    if !scheduled {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _guard = RetryGuard;
+        let mut retries: u8 = 0;
+        loop {
+            if !menu_state()
+                .lock()
+                .map(|state| state.should_continue_retry(retries))
+                .unwrap_or(false)
+            {
+                break;
+            }
+            tokio::time::sleep(MENU_CONTENTION_RETRY_DELAY).await;
+            if !menu_state()
+                .lock()
+                .map(|state| state.should_continue_retry(retries))
+                .unwrap_or(false)
+            {
+                break;
+            }
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let main_app = app.clone();
+            if app
+                .run_on_main_thread(move || {
+                    let _ = tx.send(install_menu_on_main(&main_app, false));
+                })
+                .is_err()
+            {
+                break;
+            }
+            match rx.await {
+                Ok(MenuInstallOutcome::Contended) => retries = retries.saturating_add(1),
+                _ => break,
+            }
+        }
+    });
 }
 
 fn update_item(status: &UpdateStatus) -> Option<UpdateItem> {
@@ -960,6 +1371,250 @@ mod tests {
             visible_conversation_entries(LockMenu::Verified, &entries),
             entries.as_slice()
         );
+    }
+
+    #[test]
+    fn contended_retry_coalesces_and_is_bounded() {
+        let mut state = MenuState {
+            dirty: true,
+            ..Default::default()
+        };
+        assert!(state.try_schedule_retry());
+        assert!(!state.try_schedule_retry());
+        state.finish_retry();
+        assert!(state.try_schedule_retry());
+
+        state.dirty = false;
+        assert!(!state.should_continue_retry(0));
+
+        state.dirty = true;
+        state.in_flight_generation = Some("session".into());
+        assert!(state.should_continue_retry(MAX_MENU_CONTENTION_RETRIES));
+        state.in_flight_generation = None;
+        assert!(!state.should_continue_retry(MAX_MENU_CONTENTION_RETRIES));
+        assert!(state.should_continue_retry(MAX_MENU_CONTENTION_RETRIES - 1));
+    }
+
+    #[test]
+    fn install_fence_redacts_private_snapshot() {
+        let mut state = MenuState {
+            lock: LockMenu::Verified,
+            mark_all_read: Some(MarkAllReadMenu {
+                session_generation: "session".into(),
+                unread_count: 7,
+                vault_epoch: None,
+            }),
+            in_flight_generation: Some("session".into()),
+            ..Default::default()
+        };
+        fence_snapshot_for_install(&mut state, true);
+        assert!(state.mark_all_read.is_some());
+        fence_snapshot_for_install(&mut state, false);
+        assert!(state.mark_all_read.is_none());
+        assert!(state.in_flight_generation.is_none());
+        assert_eq!(
+            mark_all_read_menu_item(
+                state.lock,
+                state.mark_all_read.as_ref(),
+                state.in_flight_generation.as_deref()
+            ),
+            ("mark-all-read".into(), "Mark all read".into(), false)
+        );
+    }
+
+    #[tokio::test]
+    async fn live_menu_fence_checks_session_and_contention() {
+        use crate::session::VaultSummary;
+        use std::sync::{atomic::Ordering, Arc};
+        let fixture = crate::tests::fixture_at("http://127.0.0.1:9");
+        let state = crate::AppState::new(
+            fixture.dir.path().to_path_buf(),
+            Arc::new(crate::secure_store::MemoryStore::default()),
+            crate::tests::noop(),
+        );
+        state
+            .app_lock_storage_available
+            .store(true, Ordering::Release);
+        state.app_lock_checking.store(false, Ordering::Release);
+        state.app_locked.store(false, Ordering::Release);
+        let menu = |generation: &str, vault_epoch: Option<u32>| MarkAllReadMenu {
+            session_generation: generation.into(),
+            unread_count: 1,
+            vault_epoch,
+        };
+        let fence = |expected: &MarkAllReadMenu| {
+            with_live_menu_fence(&state, expected, |outcome| outcome)
+        };
+        assert_eq!(
+            fence(&menu("missing", None)),
+            LiveMenuFenceOutcome::Denied { contended: false }
+        );
+        let session = Arc::new(crate::tests::open(&fixture, &fixture.binding, &[]));
+        *state.session.lock().await = Some(session.clone());
+        let generation = session.generation.clone();
+        let expected = menu(&generation, None);
+        assert_eq!(fence(&expected), LiveMenuFenceOutcome::Allowed);
+        assert_eq!(
+            fence(&menu("other", None)),
+            LiveMenuFenceOutcome::Denied { contended: false }
+        );
+        state.app_locked.store(true, Ordering::Release);
+        assert_eq!(
+            fence(&expected),
+            LiveMenuFenceOutcome::Denied { contended: false }
+        );
+        state.app_locked.store(false, Ordering::Release);
+        {
+            let _slot = state.session.lock().await;
+            assert_eq!(
+                fence(&expected),
+                LiveMenuFenceOutcome::Denied { contended: true }
+            );
+        }
+        {
+            let mut status = session.status.lock().unwrap();
+            assert_eq!(
+                fence(&expected),
+                LiveMenuFenceOutcome::Denied { contended: true }
+            );
+            status.revoked = true;
+        }
+        assert_eq!(
+            fence(&expected),
+            LiveMenuFenceOutcome::Denied { contended: false }
+        );
+        session.status.lock().unwrap().revoked = false;
+        {
+            let _authority = session
+                .try_lock_read_authority()
+                .expect("read authority is free");
+            assert_eq!(
+                fence(&expected),
+                LiveMenuFenceOutcome::Denied { contended: true }
+            );
+        }
+        assert_eq!(fence(&expected), LiveMenuFenceOutcome::Allowed);
+        session.mismatch.store(true, Ordering::Release);
+        assert_eq!(
+            fence(&expected),
+            LiveMenuFenceOutcome::Denied { contended: false }
+        );
+        session.mismatch.store(false, Ordering::Release);
+        let active = session
+            .client
+            .key_status()
+            .ok()
+            .and_then(|keys| keys.active_epoch)
+            .unwrap_or(0);
+        session.set_security_status(|status| {
+            status.vault = Some(VaultSummary {
+                epoch: active + 1,
+                fingerprint: String::new(),
+            });
+        });
+        assert_eq!(
+            fence(&expected),
+            LiveMenuFenceOutcome::Denied { contended: false }
+        );
+        assert_eq!(
+            fence(&menu(&generation, Some(active + 1))),
+            LiveMenuFenceOutcome::Allowed
+        );
+        session.cancel.cancel();
+        assert_eq!(
+            fence(&menu(&generation, Some(active + 1))),
+            LiveMenuFenceOutcome::Denied { contended: false }
+        );
+    }
+
+    #[test]
+    fn mark_all_read_item_respects_lock_count_and_in_flight() {
+        for lock in [
+            LockMenu::Checking,
+            LockMenu::Locked,
+            LockMenu::Unavailable,
+            LockMenu::Verified,
+        ] {
+            for count in [0, 7] {
+                for in_flight in [None, Some("session"), Some("other")] {
+                    let item = MarkAllReadMenu {
+                        session_generation: "session".into(),
+                        unread_count: count,
+                        vault_epoch: None,
+                    };
+                    let expected = if lock != LockMenu::Verified {
+                        ("mark-all-read".into(), "Mark all read".into(), false)
+                    } else if in_flight == Some("session") {
+                        ("mark-all-read".into(), "Marking all read…".into(), false)
+                    } else if count > 0 {
+                        (
+                            "mark-all-read:session".into(),
+                            "Mark all read (7)".into(),
+                            true,
+                        )
+                    } else {
+                        ("mark-all-read".into(), "Mark all read".into(), false)
+                    };
+                    assert_eq!(
+                        mark_all_read_menu_item(lock, Some(&item), in_flight),
+                        expected
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            mark_all_read_menu_item(LockMenu::Verified, None, None),
+            ("mark-all-read".into(), "Mark all read".into(), false)
+        );
+    }
+
+    #[test]
+    fn menu_state_tracks_changes_and_clears_private_counts() {
+        let mut state = MenuState::default();
+        let item = MarkAllReadMenu {
+            session_generation: "a".into(),
+            unread_count: 7,
+            vault_epoch: None,
+        };
+        assert!(!state.set_lock_and_mark_all_read(LockMenu::Checking, Some(item.clone())));
+        assert!(!state.begin_mark_all_read_in_flight("a"));
+        assert!(state.set_lock_and_mark_all_read(LockMenu::Verified, Some(item.clone())));
+        let old_revision = state.revision;
+        assert!(state.set_lock_and_mark_all_read(LockMenu::Verified, Some(item.clone())));
+        assert!(!state.begin_mark_all_read_in_flight("wrong"));
+        assert!(state.begin_mark_all_read_in_flight("a"));
+        state.mark_applied(old_revision);
+        assert!(state.dirty);
+        state.mark_applied(state.revision);
+        assert!(!state.clear_mark_all_read_in_flight("wrong"));
+        assert_eq!(state.in_flight_generation.as_deref(), Some("a"));
+        assert!(state.clear_mark_all_read_in_flight("a"));
+        state.mark_applied(state.revision);
+        let zero = MarkAllReadMenu {
+            unread_count: 0,
+            ..item.clone()
+        };
+        assert!(state.set_lock_and_mark_all_read(LockMenu::Verified, Some(zero)));
+        assert!(!state.begin_mark_all_read_in_flight("a"));
+        assert!(state.set_lock_and_mark_all_read(LockMenu::Verified, Some(item)));
+        assert!(state.begin_mark_all_read_in_flight("a"));
+        assert!(state.set_lock_and_mark_all_read(
+            LockMenu::Verified,
+            Some(MarkAllReadMenu {
+                session_generation: "b".into(),
+                unread_count: 1,
+                vault_epoch: None,
+            })
+        ));
+        assert_eq!(state.in_flight_generation, None);
+        assert!(state.set_lock(LockMenu::Locked));
+        assert_eq!(state.mark_all_read, None);
+        assert!(!state.begin_mark_all_read_in_flight("b"));
+        assert!(state.set_lock(LockMenu::Locked));
+        state.mark_applied(state.revision);
+        assert!(!state.set_lock(LockMenu::Locked));
+        state.mark_dirty();
+        assert!(state.set_lock(LockMenu::Locked));
     }
 
     #[test]
