@@ -209,7 +209,7 @@ import { useAccentColor } from "./shell/useAccentColor";
 import { senderLabel, senderRunEdges } from "./sender/attribution";
 import { conversationContactAddress } from "./contacts/conversation-contact";
 import { ContactNameChooser } from "./contacts/ContactNameChooser";
-import { hiddenTimeIds } from "./conversation/timestamp-bursts";
+import { consolidateBurstMeta, type BurstTimelineEntry, type ConsolidatableStatus } from "./conversation/timestamp-bursts";
 import { ReplyContext } from "./replies/ReplyContext";
 import { replyCounterPrefix } from "./replies/excerpt";
 import { NO_REPLY_SCOPE, replyBelongsTo, replyLineExcerpt, replySubject, replyTargetFrom, replyTargetsIn, type ReplyScope } from "./replies/replyTarget";
@@ -821,7 +821,40 @@ type RowRegistry = (id: string, row: HTMLElement | null) => void;
 /** Per-send options the group refusal actions use. Omitted = the latest group revision, no duplicate confirmation. */
 type GroupSendOptions = { expectedMemberRevision?: string; groupCreateConfirmDuplicate?: boolean };
 
-export function MessageMeta({ message: source, hideTime = false, onEditResend, onCreateAgain, resend }: { message: MessageView; hideTime?: boolean; onEditResend?(): void; onCreateAgain?(): void; resend?: ResendChain }) {
+function messageMetaFacts(source: MessageView, resend?: ResendChain, storeSentAgain?: string) {
+  const message = rcsOutcomeStatus(source);
+  const { displayedTime, deliveryTimeFallback, deliveryTimeUnavailable } = messageTime(message);
+  const formattedTime = formatDateTime(displayedTime);
+  const isoTime = isoDateTime(displayedTime);
+  const validTime = Boolean(formattedTime && isoTime);
+  const deliveryConfirmed = message.status === "delivery-confirmed";
+  const rcsMessage = message.transport === "rcs";
+  const read = rcsMessage && message.status === "read";
+  const phoneHistory = !rcsMessage && message.sender === "self" && !message.status && Boolean(formattedTime);
+  const compactStatus = Boolean(message.status && ["gateway-persisted", "preparing", "submitted", "sent"].includes(message.status));
+  const recovery = message.sendRecovery;
+  const resolvedSentAgain = message.sentAgain?.messageId ?? recovery?.sentAgain?.messageId ?? storeSentAgain;
+  const statusLabel = recovery ? SEND_RECOVERY_STATUS[recovery.kind].label : message.status ? STATUS_LABEL[message.status] : undefined;
+  const hasRcsMediaIssues = rcsMessage && (message.attachments.some((attachment) => ["not_sent", "send_failed", "outcome_unknown", "members_changed"].includes(attachment.rcsSendStatus ?? "")) || message.attachments.filter((attachment) => canRetryRcsDownload(attachment.rcsState)).length >= 2);
+  const canConsolidate = !recovery && !resolvedSentAgain && !resend && !message.groupHint && !hasRcsMediaIssues;
+  const consolidatableStatus: ConsolidatableStatus | undefined = !canConsolidate ? undefined
+    : read ? "read" : deliveryConfirmed ? "delivery-confirmed" : message.status === "sent" && validTime ? "sent" : phoneHistory ? "phone-history" : undefined;
+  const deliveryLabel = (hideTime: boolean) => deliveryTimeFallback
+    ? hideTime ? "Delivery confirmed; delivery time unavailable" : "Delivery confirmed; sent time shown because delivery time is unavailable"
+    : deliveryTimeUnavailable ? "Delivery confirmed; time unavailable" : "Delivery confirmed";
+  const consolidatableLabel = (hideTime: boolean): string | undefined => {
+    switch (consolidatableStatus) {
+      case "sent": return STATUS_LABEL.sent;
+      case "delivery-confirmed": return deliveryLabel(hideTime);
+      case "read": return STATUS_LABEL.read;
+      case "phone-history": return "From phone history";
+      default: return undefined;
+    }
+  };
+  return { message, formattedTime, isoTime, validTime, deliveryConfirmed, rcsMessage, read, phoneHistory, compactStatus, recovery, resolvedSentAgain, statusLabel, hasRcsMediaIssues, consolidatableStatus, deliveryLabel, consolidatableLabel };
+}
+
+export function MessageMeta({ message: source, hideTime = false, hideStatus = false, onEditResend, onCreateAgain, resend }: { message: MessageView; hideTime?: boolean; hideStatus?: boolean; onEditResend?(): void; onCreateAgain?(): void; resend?: ResendChain }) {
   const [dialog, setDialog] = useState<"details" | "history">();
   const detailsOpener = useRef<HTMLButtonElement>(null);
   const historyOpener = useRef<HTMLButtonElement>(null);
@@ -829,47 +862,32 @@ export function MessageMeta({ message: source, hideTime = false, onEditResend, o
   useLayoutEffect(() => {
     if (resend?.attempts.slice(0, -1).some((attempt) => store?.consumeDoneFocus(attempt.id))) historyOpener.current?.focus();
   }, [resend, store]);
-  const message = rcsOutcomeStatus(source);
-  const { displayedTime, deliveryTimeFallback, deliveryTimeUnavailable } = messageTime(message);
-  const formattedTime = formatDateTime(displayedTime);
-  const isoTime = isoDateTime(displayedTime);
-  const deliveryConfirmed = message.status === "delivery-confirmed";
-  const rcsMessage = message.transport === "rcs";
-  const read = rcsMessage && message.status === "read";
-  const phoneHistory = !rcsMessage && message.sender === "self" && !message.status && Boolean(formattedTime);
-  const compactStatus = message.status && ["gateway-persisted", "preparing", "submitted", "sent"].includes(message.status);
-  const recovery = message.sendRecovery;
-  const sentAgain = message.sentAgain?.messageId ?? recovery?.sentAgain?.messageId ?? store?.sentAgainFor(message.id);
-  const statusLabel = recovery ? SEND_RECOVERY_STATUS[recovery.kind].label : message.status ? STATUS_LABEL[message.status] : undefined;
-  const validTime = Boolean(formattedTime && isoTime);
-  const showTime = validTime && !hideTime;
-  const deliveryLabel = deliveryTimeFallback
-    ? hideTime
-      ? "Delivery confirmed; delivery time unavailable"
-      : "Delivery confirmed; sent time shown because delivery time is unavailable"
-    : deliveryTimeUnavailable
-      ? "Delivery confirmed; time unavailable"
-      : "Delivery confirmed";
+  const facts = messageMetaFacts(source, resend, store?.sentAgainFor(source.id));
+  const { message, formattedTime, isoTime, deliveryConfirmed, rcsMessage, read, recovery, statusLabel } = facts;
+  const statusHidden = hideStatus && facts.consolidatableStatus !== undefined;
+  const showTime = facts.validTime && !hideTime;
   const statusIcon = message.status === "sent" ? <Check size={10} aria-hidden /> : message.status === "read" ? <CheckCheck size={10} aria-hidden /> : <Clock size={10} aria-hidden />;
-  const showTextStatus = !read && !deliveryConfirmed && Boolean(statusLabel) && (Boolean(recovery) || !compactStatus || !validTime);
-  const showCompactStatus = !deliveryConfirmed && !recovery && Boolean(compactStatus && validTime);
-  const hasRcsMediaIssues = rcsMessage && (message.attachments.some((attachment) => ["not_sent", "send_failed", "outcome_unknown", "members_changed"].includes(attachment.rcsSendStatus ?? "")) || message.attachments.filter((attachment) => canRetryRcsDownload(attachment.rcsState)).length >= 2);
-  if (!showTextStatus && !showTime && !showCompactStatus && !deliveryConfirmed && !phoneHistory && !read && !message.groupHint && !hasRcsMediaIssues && !recovery && !sentAgain && !resend) return null;
+  const showTextStatus = !read && !deliveryConfirmed && Boolean(statusLabel) && (Boolean(recovery) || !facts.compactStatus || !facts.validTime);
+  const showCompactStatus = !deliveryConfirmed && !recovery && Boolean(facts.compactStatus && facts.validTime) && !(statusHidden && facts.consolidatableStatus === "sent");
+  const showDeliveryIcon = deliveryConfirmed && !(statusHidden && facts.consolidatableStatus === "delivery-confirmed");
+  const showReadStatus = read && !(statusHidden && facts.consolidatableStatus === "read");
+  const showPhoneHistory = facts.phoneHistory && !(statusHidden && facts.consolidatableStatus === "phone-history");
+  if (!showTextStatus && !showTime && !showCompactStatus && !showDeliveryIcon && !showPhoneHistory && !showReadStatus && !message.groupHint && !facts.hasRcsMediaIssues && !recovery && !facts.resolvedSentAgain && !resend) return null;
   const historyButton = resend && <button ref={historyOpener} type="button" className={`message-meta-action ${deliveryConfirmed ? "message-meta-delivered-action" : "message-meta-text-action"}`} id={`message-send-history-${message.id}`} aria-haspopup="dialog" aria-label={formatCopy(deliveryConfirmed ? peppyCopy.message_send_history_delivered_label : peppyCopy.message_send_history_label, String(resend.attempts.length))} title={deliveryConfirmed ? "Delivery confirmed" : undefined} onClick={() => setDialog("history")}>{deliveryConfirmed ? <CheckCheck size={10} aria-hidden /> : <><History size={12} aria-hidden />{peppyCopy.message_send_history_action}</>}</button>;
   const closeDialog = () => setDialog(undefined);
   return <div className="message-meta" data-message-meta={message.id} data-status={message.status} aria-live={rcsMessage ? "off" : undefined}>
     {resend && deliveryConfirmed ? historyButton : <>
     {showTextStatus && <span className="message-meta-status" data-recovery-tone={recovery ? SEND_RECOVERY_STATUS[recovery.kind].tone : undefined}>{recovery ? (recovery.kind === "not-sent" ? <X size={10} aria-hidden /> : <TriangleAlert size={10} aria-hidden />) : ["failed-before-submit", "failed-confirmed"].includes(message.status!) ? <X size={10} aria-hidden /> : message.status === "unknown" ? <TriangleAlert size={10} aria-hidden /> : statusIcon}{statusLabel}</span>}
     {recovery && <button ref={detailsOpener} type="button" className="message-meta-action" id={`message-send-details-${message.id}`} aria-haspopup="dialog" aria-label={formatCopy(peppyCopy.message_send_details_label, statusLabel ?? "")} onClick={() => setDialog("details")}><Info size={12} aria-hidden /></button>}
-    {read && <RcsMessageMeta messageId={message.id} status={message.status} statusLabel={STATUS_LABEL[message.status!]} groupHint={message.groupHint} attachments={message.attachments} />}
-    {!recovery && !resend && (showTextStatus || read) && showTime && <span className="message-meta-separator" aria-hidden>·</span>}
+    {showReadStatus && <RcsMessageMeta messageId={message.id} status={message.status} statusLabel={STATUS_LABEL[message.status!]} groupHint={message.groupHint} attachments={message.attachments} />}
+    {!recovery && !resend && (showTextStatus || showReadStatus) && showTime && <span className="message-meta-separator" aria-hidden>·</span>}
     {showTime && <time dateTime={isoTime}>{formattedTime}</time>}
     {showCompactStatus && <span className="message-meta-status" role="img" aria-label={statusLabel} title={statusLabel}>{statusIcon}</span>}
-    {deliveryConfirmed && <span className="message-meta-status" role="img" aria-label={deliveryLabel} title={deliveryLabel}><CheckCheck size={10} aria-hidden /></span>}
-    {phoneHistory && <span className="message-meta-status" role="img" aria-label="From phone history" title="From phone history" data-message-phone-icon={message.id}><Smartphone size={10} aria-hidden /></span>}
+    {showDeliveryIcon && <span className="message-meta-status" role="img" aria-label={facts.deliveryLabel(hideTime)} title={facts.deliveryLabel(hideTime)}><CheckCheck size={10} aria-hidden /></span>}
+    {showPhoneHistory && <span className="message-meta-status" role="img" aria-label="From phone history" title="From phone history" data-message-phone-icon={message.id}><Smartphone size={10} aria-hidden /></span>}
     {(rcsMessage || message.groupHint) && !read && <RcsMessageMeta messageId={message.id} status={message.status} rcsReported={message.rcsReported} statusLabel={message.status ? STATUS_LABEL[message.status] : ""} groupHint={message.groupHint} onEditResend={onEditResend} onCreateAgain={onCreateAgain} attachments={message.attachments} />}
     {resend && <><span className="message-sent-again-fact">{peppyCopy.message_send_again_sent}</span>{historyButton}</>}
-    {(recovery || sentAgain) && <SendRecoveryNotice message={message} />}
+    {(recovery || facts.resolvedSentAgain) && <SendRecoveryNotice message={message} />}
     {resend && resend.earlierRisk !== "none" && <span className="message-resend-warning"><TriangleAlert size={12} aria-hidden />{resend.earlierRisk === "sent" ? peppyCopy.message_send_earlier_was_sent : peppyCopy.message_send_earlier_may_have_sent}</span>}
     </>}
     {dialog === "details" && recovery && <Modal id={`send-details-${message.id}`} title={statusLabel} opener={detailsOpener} onDismiss={closeDialog} actions={<button type="button" className="secondary-button" onClick={closeDialog}>{peppyCopy.message_send_history_close}</button>}><p>{SEND_RECOVERY_REASON[recovery.kind]}</p></Modal>}
@@ -1401,19 +1419,32 @@ function MessageList({
     const chain = chains.byLatest.get(message.id);
     registerResendRows(chain, row, registerRow);
   };
-  const timeIsShown = (message: MessageView) => {
-    const displayedTime = messageTime(message).displayedTime;
-    return Boolean(formatDateTime(displayedTime) && isoDateTime(displayedTime));
-  };
-  const hiddenTimes = compactTimestamps
-    ? hiddenTimeIds(shownMessages, (message) => timeIsShown(message) && !(reactions.notices.has(message.id) && !showsReactionNoticeMeta(message)))
-    : new Set<string>();
-  const hiddenTimeTitle = (message: MessageView) => hiddenTimes.has(message.id)
-    ? formatDateTime(messageTime(message).displayedTime) ?? undefined
-    : undefined;
   const isGroup = Boolean(conversation.group) || (conversation.participants?.length ?? 0) > 1;
   const messageGroups = groupMessages(shownMessages);
   const timeline = interleaveGroupNotices(messageGroups, groupNoticeItems(conversation.group?.notices));
+  const metaFacts = compactTimestamps
+    ? new Map(shownMessages.map((message) => [message.id, messageMetaFacts(message, chains.byLatest.get(message.id), sendAgainStore?.sentAgainFor(message.id))]))
+    : undefined;
+  const factsOf = (message: MessageView) => metaFacts!.get(message.id)!;
+  const burst = compactTimestamps
+    ? consolidateBurstMeta(timeline.flatMap((item): BurstTimelineEntry<MessageView>[] => item.kind === "notice"
+      ? [{ kind: "boundary" }]
+      : item.group.messages.map((message) => reactions.notices.has(message.id) ? { kind: "boundary" } : { kind: "message", message })), {
+      id: (message) => message.id,
+      senderKey: (message) => message.sender === "self" ? "self" : !isGroup ? "other" : message.senderAddress ? `other:${message.senderAddress}` : undefined,
+      timestamp: (message) => message.timestamp,
+      statusAt: (message) => message.statusAt,
+      timeShown: (message) => factsOf(message).validTime,
+      statusKey: (message) => factsOf(message).consolidatableStatus,
+    })
+    : { hiddenTimeIds: new Set<string>(), hiddenStatusIds: new Set<string>(), burstEndIds: new Set<string>() };
+  const hiddenMetaTitle = (message: MessageView) => {
+    const timeHidden = burst.hiddenTimeIds.has(message.id);
+    const statusHidden = burst.hiddenStatusIds.has(message.id);
+    if (!timeHidden && !statusHidden) return undefined;
+    const facts = factsOf(message);
+    return [timeHidden ? facts.formattedTime : undefined, statusHidden ? facts.consolidatableLabel(timeHidden) : undefined].filter(Boolean).join(", ") || undefined;
+  };
   const senderEdges = isGroup
     ? senderRunEdges(timeline, {
       key: (item) => item.id,
@@ -1427,7 +1458,7 @@ function MessageList({
       endsRunAfter: (item) => {
         if (!compactTimestamps || item.kind === "notice") return false;
         const message = item.group.messages.at(-1)!;
-        return timeIsShown(message) && !hiddenTimes.has(message.id) && (!reactions.notices.has(message.id) || showsReactionNoticeMeta(message));
+        return burst.burstEndIds.has(message.id);
       },
     })
     : new Map<string, { start: boolean; end: boolean }>();
@@ -1490,10 +1521,10 @@ function MessageList({
             if (onEditRcsUnsent && candidate.attachments.some((attachment) => attachment.rcsSendStatus === "not_sent")) return () => onEditRcsUnsent(candidate);
             return undefined;
           };
-          if (imageRun) return <MediaGrid key={group.id} messages={group.messages} onOpen={onOpenMedia} reactable={reactionEligible} replyable={replyable} renderBadges={(candidate) => badgeElement(candidate, "overlay-bottom-start")} renderMessageMeta={(candidate) => <MessageMeta message={candidate} resend={chains.byLatest.get(candidate.id)} hideTime={hiddenTimes.has(candidate.id)} onEditResend={resendFor(candidate)} />} renderCaption={(candidate) => <MessageText text={candidate.body} onOpenExternal={onOpenExternal} />} renderReplyContext={(candidate) => candidate.replyTo ? <ReplyContext reply={candidate.replyTo} sourceMessageId={candidate.id} resolution={resolution} excerpt={replyLineExcerpt(candidate.replyTo, messagesById)} onOpen={onOpenReply} /> : undefined} captionStyle={incomingMessageTone} hasMessageAction={hasCancellationAction} renderMessageAction={(candidate) => cancellationState(candidate) === "requested" ? <SendCancellationPending messageId={candidate.id} waitingForPhone /> : candidate.sender === "self" && candidate.sendCancellation?.canCancel && !candidate.sendRecovery && bridge.cancel_send ? <CancelSendControl messageId={candidate.id} disabled={cancellingMessageIds.has(candidate.id)} onCancel={() => void requestSendCancellation(candidate)} /> : undefined} renderMessageNotice={(candidate) => {
+          if (imageRun) return <MediaGrid key={group.id} messages={group.messages} onOpen={onOpenMedia} reactable={reactionEligible} replyable={replyable} renderBadges={(candidate) => badgeElement(candidate, "overlay-bottom-start")} renderMessageMeta={(candidate) => <MessageMeta message={candidate} resend={chains.byLatest.get(candidate.id)} hideTime={burst.hiddenTimeIds.has(candidate.id)} hideStatus={burst.hiddenStatusIds.has(candidate.id)} onEditResend={resendFor(candidate)} />} renderCaption={(candidate) => <MessageText text={candidate.body} onOpenExternal={onOpenExternal} />} renderReplyContext={(candidate) => candidate.replyTo ? <ReplyContext reply={candidate.replyTo} sourceMessageId={candidate.id} resolution={resolution} excerpt={replyLineExcerpt(candidate.replyTo, messagesById)} onOpen={onOpenReply} /> : undefined} captionStyle={incomingMessageTone} hasMessageAction={hasCancellationAction} renderMessageAction={(candidate) => cancellationState(candidate) === "requested" ? <SendCancellationPending messageId={candidate.id} waitingForPhone /> : candidate.sender === "self" && candidate.sendCancellation?.canCancel && !candidate.sendRecovery && bridge.cancel_send ? <CancelSendControl messageId={candidate.id} disabled={cancellingMessageIds.has(candidate.id)} onCancel={() => void requestSendCancellation(candidate)} /> : undefined} renderMessageNotice={(candidate) => {
             const notice = cancellationNoticeText(cancellationState(candidate));
             return notice ? <span data-message-cancellation-notice={candidate.id} role="status">{notice}</span> : undefined;
-          }} isMessagePending={(candidate) => cancellationState(candidate) === "requested"} messageRef={(candidate) => (row) => registerMessageRow(candidate, row)} messageTitle={hiddenTimeTitle} senderRun={(candidate) => sender && candidate.id === group.id ? { label: sender.labelNode, avatar: sender.avatar, gutter: showSenderAvatars, ariaName: sender.label.text, start: sender.edge.start, end: sender.edge.end } : undefined} />;
+          }} isMessagePending={(candidate) => cancellationState(candidate) === "requested"} messageRef={(candidate) => (row) => registerMessageRow(candidate, row)} messageTitle={hiddenMetaTitle} senderRun={(candidate) => sender && candidate.id === group.id ? { label: sender.labelNode, avatar: sender.avatar, gutter: showSenderAvatars, ariaName: sender.label.text, start: sender.edge.start, end: sender.edge.end } : undefined} />;
           if (reactionNotice) return <ReactionNotice key={message.id} reaction={message} notice={reactionNotice} actorName={actorName} rowRef={(row) => registerRow(message.id, row)} onOpen={onOpenReactionTarget} busy={pendingReactionId === message.id} feedback={reactionFeedback?.reactionId === message.id ? reactionFeedback.message : undefined} meta={showsReactionNoticeMeta(message) ? <MessageMeta message={message} /> : undefined} />;
           const badges = badgesFor(message);
           const chromeless = message.attachments.length > 0 && message.attachments.every((attachment) => attachment.mediaType.startsWith("video/")) && !message.attachments.some((attachment) => rcsPlaceholderState(attachment));
@@ -1525,7 +1556,7 @@ function MessageList({
               data-chromeless={chromeless || undefined}
               data-peppy-tone={(!chromeless && message.sender === "other") || undefined}
               style={bubbleStyle}
-              title={hiddenTimeTitle(message)}
+              title={hiddenMetaTitle(message)}
             >
               {sender && <span className="sr-only">From {sender.label.text}: </span>}
               {cancellationPending ? <SendCancellationPending messageId={message.id} waitingForPhone /> : <>
@@ -1641,7 +1672,7 @@ function MessageList({
               {replyTo && <ReplyContext reply={replyTo} sourceMessageId={message.id} resolution={resolution} excerpt={replyLineExcerpt(replyTo, messagesById)} onOpen={onOpenReply} />}
               {sender ? <div className="message-sender-line" data-sender-line>{sender.avatar ?? (showSenderAvatars && <span className="message-sender-gutter" aria-hidden="true" />)}{bubble}</div> : bubble}
               {badgeElement(message, "row")}
-              <MessageMeta message={message} resend={chains.byLatest.get(message.id)} hideTime={hiddenTimes.has(message.id)} onEditResend={resendFor(message)} onCreateAgain={onCreateGroupAgain ? () => onCreateGroupAgain(message) : undefined} />
+              <MessageMeta message={message} resend={chains.byLatest.get(message.id)} hideTime={burst.hiddenTimeIds.has(message.id)} hideStatus={burst.hiddenStatusIds.has(message.id)} onEditResend={resendFor(message)} onCreateAgain={onCreateGroupAgain ? () => onCreateGroupAgain(message) : undefined} />
             </div>
           );
         })}
@@ -2150,13 +2181,13 @@ function SettingsView({
         </fieldset>}
         <div id="settings-compact-timestamps-group">
           <div id="settings-compact-timestamps-row" className="settings-control-row">
-            <label htmlFor="settings-compact-timestamps">Show times only after a pause</label>
+            <label htmlFor="settings-compact-timestamps">Group nearby messages</label>
             <span className="settings-switch">
               <input id="settings-compact-timestamps" type="checkbox" role="switch" checked={compactTimestamps} aria-checked={compactTimestamps} aria-describedby="settings-compact-timestamps-hint" onChange={(event) => onCompactTimestamps(event.target.checked)} />
               <span aria-hidden />
             </span>
           </div>
-          <p id="settings-compact-timestamps-hint" className="settings-field-hint">Hides times on messages sent within an hour of the next one.</p>
+          <p id="settings-compact-timestamps-hint" className="settings-field-hint">Shows one time and one status for messages in a row from the same person, sent within an hour of each other.</p>
         </div>
         <fieldset id="settings-attachment-layout" className="settings-option-cards">
           <legend>Attached image layout</legend>

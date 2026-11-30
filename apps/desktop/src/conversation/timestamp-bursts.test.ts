@@ -1,116 +1,165 @@
 import { describe, expect, it } from "vitest";
-import { hiddenTimeIds } from "./timestamp-bursts";
+import { consolidateBurstMeta, type BurstTimelineEntry, type ConsolidatableStatus } from "./timestamp-bursts";
 
-type TestMessage = {
+type Message = {
   id: string;
-  timestamp: string;
+  timestamp?: string;
+  statusAt?: string;
+  sender?: string;
   shown?: boolean;
-  sender?: "self" | "other";
+  status?: ConsolidatableStatus;
 };
 
-function message(id: string, timestamp: string, shown = true, sender?: TestMessage["sender"]): TestMessage {
-  return { id, timestamp, shown, sender };
+const start = "2026-01-01T12:00:00.000Z";
+const later = "2026-01-01T12:30:00.000Z";
+const boundary: BurstTimelineEntry<Message> = { kind: "boundary" };
+
+function message(id: string, overrides: Partial<Message> = {}): Message {
+  return { id, timestamp: start, sender: "self", shown: true, status: "sent", ...overrides };
 }
 
-function hidden(messages: readonly TestMessage[]): Set<string> {
-  return hiddenTimeIds(messages, (item) => item.shown === true);
+function entry(message: Message): BurstTimelineEntry<Message> {
+  return { kind: "message", message };
 }
 
-describe("hiddenTimeIds", () => {
-  it("keeps timestamps for empty and singleton message lists", () => {
-    expect(hidden([])).toEqual(new Set());
-    expect(hidden([message("only", "2026-01-01T12:00:00.000Z")])).toEqual(new Set());
+function consolidate(entries: readonly BurstTimelineEntry<Message>[]) {
+  return consolidateBurstMeta(entries, {
+    id: (item) => item.id,
+    senderKey: (item) => item.sender,
+    timestamp: (item) => item.timestamp,
+    statusAt: (item) => item.statusAt,
+    timeShown: (item) => item.shown === true,
+    statusKey: (item) => item.status,
+  });
+}
+
+function result(times: string[] = [], statuses: string[] = [], ends: string[] = []) {
+  return { hiddenTimeIds: new Set(times), hiddenStatusIds: new Set(statuses), burstEndIds: new Set(ends) };
+}
+
+describe("consolidateBurstMeta", () => {
+  it("handles empty entries and singleton messages, including an empty id", () => {
+    expect(consolidate([])).toEqual(result());
+    expect(consolidate([boundary, boundary])).toEqual(result());
+    expect(consolidate([entry(message(""))])).toEqual(result([], [], [""]));
+    expect(consolidate([entry(message("")), entry(message("last"))])).toEqual(result([""], [""], ["last"]));
+    expect(consolidate([entry(message("")), boundary])).toEqual(result([], [], [""]));
   });
 
-  it("hides the earlier eligible time at the inclusive one-hour boundary", () => {
-    const start = "2026-01-01T12:00:00.000Z";
-    expect(hidden([message("first", start), message("last", "2026-01-01T13:00:00.000Z")])).toEqual(new Set(["first"]));
-    expect(hidden([message("first", start), message("after", "2026-01-01T13:00:00.001Z")])).toEqual(new Set());
-    expect(hidden([message("before", "2026-01-01T10:59:59.999Z"), message("last", start)])).toEqual(new Set());
-    expect(hidden([message("", start), message("last", "2026-01-01T12:01:00.000Z")])).toEqual(new Set([""]));
+  it.each([
+    ["2026-01-01T13:00:00.000Z", true],
+    ["2026-01-01T13:00:00.001Z", false],
+    ["2026-01-01T11:00:00.000Z", true],
+    ["2026-01-01T10:59:59.999Z", false],
+  ])("uses absolute adjacent gaps for %s", (timestamp, linked) => {
+    expect(consolidate([entry(message("first")), entry(message("second", { timestamp }))]))
+      .toEqual(linked ? result(["first"], ["first"], ["second"]) : result([], [], ["first", "second"]));
   });
 
-  it("chains adjacent links beyond one hour and ignores senders", () => {
-    const messages = [
-      message("one", "2026-01-01T12:00:00.000Z", true, "self"),
-      message("two", "2026-01-01T12:59:00.000Z", true, "other"),
-      message("three", "2026-01-01T13:58:00.000Z", true, "self"),
-    ];
-
-    expect(hidden(messages)).toEqual(new Set(["one", "two"]));
+  it("uses the shared parser for integer epochs, ISO strings, and invalid decimal epochs", () => {
+    expect(consolidate([entry(message("epoch", { timestamp: "1767268800000" })), entry(message("iso", { timestamp: later }))]))
+      .toEqual(result(["epoch"], ["epoch"], ["iso"]));
+    expect(consolidate([entry(message("decimal", { timestamp: "1767268800000.5" })), entry(message("iso", { timestamp: later }))]))
+      .toEqual(result([], [], ["decimal", "iso"]));
   });
 
-  it("treats invalid anchors as singleton bursts", () => {
-    expect(hidden([
-      message("before", "2026-01-01T12:00:00.000Z"),
-      message("invalid", "not-a-date"),
-      message("after", "2026-01-01T12:01:00.000Z"),
-    ])).toEqual(new Set());
+  it("falls back to statusAt for empty, missing, and invalid timestamps", () => {
+    expect(consolidate([
+      entry(message("empty", { timestamp: "", statusAt: start })),
+      entry(message("missing", { timestamp: undefined, statusAt: later })),
+      entry(message("invalid", { timestamp: "invalid", statusAt: later })),
+    ])).toEqual(result(["empty", "missing"], ["empty", "missing"], ["invalid"]));
   });
 
-  it("uses the shared parser for integer epoch and ISO anchors while rejecting decimal epochs", () => {
-    expect(hidden([
-      message("epoch", "1767268800000"),
-      message("iso", "2026-01-01T12:30:00.000Z"),
-    ])).toEqual(new Set(["epoch"]));
-    expect(hidden([
-      message("decimal", "1767268800000.5"),
-      message("iso", "2026-01-01T12:30:00.000Z"),
-    ])).toEqual(new Set());
+  it("prioritizes a valid timestamp over a distant statusAt", () => {
+    expect(consolidate([
+      entry(message("first", { statusAt: "2026-01-01T15:00:00.000Z" })),
+      entry(message("second", { timestamp: later, statusAt: "2026-01-01T17:00:00.000Z" })),
+    ])).toEqual(result(["first"], ["first"], ["second"]));
   });
 
-  it("links backwards adjacent gaps by absolute difference", () => {
-    expect(hidden([
-      message("later", "2026-01-01T13:00:00.000Z"),
-      message("earlier", "2026-01-01T12:00:00.000Z"),
-    ])).toEqual(new Set(["later"]));
-    expect(hidden([
-      message("later", "2026-01-01T13:00:00.001Z"),
-      message("earlier", "2026-01-01T12:00:00.000Z"),
-    ])).toEqual(new Set());
+  it("makes missing or invalid anchors singleton bursts", () => {
+    expect(consolidate([
+      entry(message("before")),
+      entry(message("invalid", { timestamp: "bad", statusAt: "bad" })),
+      entry(message("missing", { timestamp: undefined })),
+      entry(message("after", { timestamp: later })),
+    ])).toEqual(result([], [], ["before", "invalid", "missing", "after"]));
   });
 
-  it("keeps the last time that can render when queued messages chain a burst", () => {
-    expect(hidden([
-      message("eligible", "2026-01-01T12:00:00.000Z"),
-      message("queued", "2026-01-01T12:50:00.000Z", false),
-      message("eligible-last", "2026-01-01T13:40:00.000Z"),
-    ])).toEqual(new Set(["eligible"]));
+  it("separates senders and treats missing group senders as singleton bursts", () => {
+    expect(consolidate([
+      entry(message("self")),
+      entry(message("other", { sender: "other" })),
+      entry(message("group1", { sender: "other:+1" })),
+      entry(message("group1-next", { sender: "other:+1" })),
+      entry(message("group2", { sender: "other:+2" })),
+      entry(message("unknown1", { sender: undefined })),
+      entry(message("unknown2", { sender: undefined })),
+    ])).toEqual(result(["group1"], ["group1"], ["self", "other", "group1-next", "group2", "unknown1", "unknown2"]));
   });
 
-  it("retains the prior keeper when a queued message ends the loaded window", () => {
-    expect(hidden([
-      message("eligible", "2026-01-01T12:00:00.000Z"),
-      message("queued", "2026-01-01T12:50:00.000Z", false),
-    ])).toEqual(new Set());
+  it("breaks both runs at explicit boundaries and records the preceding end", () => {
+    expect(consolidate([
+      boundary, entry(message("first")), entry(message("second")), boundary, boundary,
+      entry(message("third")), entry(message("fourth")), boundary,
+    ])).toEqual(result(["first", "third"], ["first", "third"], ["second", "fourth"]));
   });
 
-  it("does not hide timestamps when no message in a burst can render one", () => {
-    expect(hidden([
-      message("queued-first", "2026-01-01T12:00:00.000Z", false),
-      message("queued-last", "2026-01-01T12:50:00.000Z", false),
-    ])).toEqual(new Set());
+  it.each<ConsolidatableStatus>(["sent", "delivery-confirmed", "read", "phone-history"])(
+    "consolidates consecutive %s statuses", (status) => {
+      expect(consolidate([
+        entry(message("first", { status })), entry(message("second", { status })), entry(message("third", { status })),
+      ])).toEqual(result(["first", "second"], ["first", "second"], ["third"]));
+    },
+  );
+
+  it.each([
+    ["delivery-confirmed", "sent"],
+    ["delivery-confirmed", "read"],
+    ["sent", undefined],
+  ] as const)("breaks status runs on %s to %s", (firstStatus, secondStatus) => {
+    expect(consolidate([
+      entry(message("first", { status: firstStatus })),
+      entry(message("middle", { status: secondStatus })),
+      entry(message("last", { status: firstStatus })),
+    ])).toEqual(result(["first", "middle"], [], ["last"]));
   });
 
-  it("demotes the previous keeper when an eligible message is appended", () => {
-    const first = message("first", "2026-01-01T12:00:00.000Z");
-    expect(hidden([first])).toEqual(new Set());
-    expect(hidden([first, message("appended", "2026-01-01T12:50:00.000Z")])).toEqual(new Set(["first"]));
+  it("keeps the last visible timestamp and status on a trailing timeless message", () => {
+    expect(consolidate([
+      entry(message("visible")),
+      entry(message("timeless", { timestamp: later, shown: false, status: undefined })),
+    ])).toEqual(result([], [], ["timeless"]));
   });
 
-  it("does not change an existing keeper when history is prepended", () => {
-    const existing = [message("existing", "2026-01-01T12:30:00.000Z")];
-    const withHistory = [message("history", "2026-01-01T12:00:00.000Z"), ...existing];
-
-    expect(hidden(existing)).toEqual(new Set());
-    expect(hidden(withHistory)).toEqual(new Set(["history"]));
+  it("chains timestamps through a timeless message but breaks status runs", () => {
+    expect(consolidate([
+      entry(message("first")),
+      entry(message("timeless", { timestamp: "2026-01-01T12:50:00.000Z", shown: false, status: undefined })),
+      entry(message("last", { timestamp: "2026-01-01T13:40:00.000Z" })),
+    ])).toEqual(result(["first"], [], ["last"]));
   });
 
-  it("preserves an existing keeper when far-gap history is prepended", () => {
-    const existing = [message("existing", "2026-01-01T14:00:00.000Z")];
-    const withHistory = [message("history", "2026-01-01T12:00:00.000Z"), ...existing];
+  it("tracks ends through sender switches, gaps, boundaries, and timeless messages", () => {
+    expect(consolidate([
+      entry(message("a")), entry(message("b", { shown: false, status: undefined })),
+      entry(message("c", { sender: "other" })),
+      entry(message("d", { sender: "other", timestamp: "2026-01-01T14:00:00.000Z" })),
+      boundary, entry(message("e")), entry(message("f", { shown: false, status: undefined })),
+    ])).toEqual(result([], [], ["b", "c", "d", "f"]));
+  });
 
-    expect(hidden(existing)).toEqual(new Set());
-    expect(hidden(withHistory)).toEqual(new Set());
+  it("recomputes keepers for history prepend, live append, and status transitions", () => {
+    const existing = message("existing", { timestamp: later });
+    const history = message("history");
+    const appended = message("appended", { timestamp: "2026-01-01T12:45:00.000Z" });
+    expect(consolidate([entry(existing)])).toEqual(result([], [], ["existing"]));
+    expect(consolidate([entry(history), entry(existing)])).toEqual(result(["history"], ["history"], ["existing"]));
+    expect(consolidate([entry(existing), entry(appended)])).toEqual(result(["existing"], ["existing"], ["appended"]));
+    expect(consolidate([entry(existing), entry({ ...appended, status: "read" })]))
+      .toEqual(result(["existing"], [], ["appended"]));
+    expect(consolidate([entry(message("far", { timestamp: "2026-01-01T10:00:00.000Z" })), entry(existing)]))
+      .toEqual(result([], [], ["far", "existing"]));
   });
 });
