@@ -101,7 +101,7 @@ package_app_store() {
     local status=$?
     trap - EXIT
     if [ "$keychain_search_list_changed" = true ] && [ "$previous_keychains_captured" = true ]; then
-      security list-keychains -d user -s "${previous_keychains[@]}" >/dev/null 2>&1 || true
+      security list-keychains -d user -s "${previous_keychains[@]}" >/dev/null 2>&1 || echo 'Could not restore the App Store keychain search list' >&2
     fi
     [ "$keychain_created" != true ] || security delete-keychain "$keychain" >/dev/null 2>&1 || true
     [ -z "$expanded_pkg_parent" ] || rm -rf "$expanded_pkg_parent" || true
@@ -121,6 +121,7 @@ package_app_store() {
   keychain_password=$(uuidgen)
   previous_keychains_output=$(security list-keychains -d user)
   while IFS= read -r previous_keychain; do
+    previous_keychain="${previous_keychain#"${previous_keychain%%[![:space:]]*}"}"
     previous_keychain=${previous_keychain#\"}
     previous_keychain=${previous_keychain%\"}
     [ -n "$previous_keychain" ] && previous_keychains+=("$previous_keychain")
@@ -205,18 +206,26 @@ package_app_store() {
       echo 'App Store package contains a file that is not world-readable' >&2
       return 1
     fi
-    if xattr -r -l "$expanded_pkg" | grep -Fq com.apple.quarantine; then
+    xattr -r -l "$expanded_pkg" > "$expanded_pkg_parent/attributes" || { echo 'could not inspect App Store package attributes' >&2; return 1; }
+    if grep -F com.apple.quarantine "$expanded_pkg_parent/attributes" >/dev/null; then
       echo 'App Store package contains quarantine attributes' >&2
       return 1
+    else
+      local grep_status=$?
+      [ "$grep_status" -eq 1 ] || { echo 'could not inspect App Store package attributes' >&2; return 1; }
     fi
     expanded_app=$(find "$expanded_pkg" -name '*.app' -type d -print -quit)
     [ -n "$expanded_app" ] || { echo 'App Store package does not contain an app bundle' >&2; return 1; }
     executable=$(plutil -extract CFBundleExecutable raw -o - "$expanded_app/Contents/Info.plist")
     lipo -archs "$expanded_app/Contents/MacOS/$executable" | grep -Eq '(^| )x86_64( |$)' || { echo 'App Store executable is missing x86_64' >&2; return 1; }
     lipo -archs "$expanded_app/Contents/MacOS/$executable" | grep -Eq '(^| )arm64( |$)' || { echo 'App Store executable is missing arm64' >&2; return 1; }
-    if strings "$expanded_app/Contents/MacOS/$executable" | grep -Eq 'tauri-plugin-updater|latest\.json'; then
+    strings "$expanded_app/Contents/MacOS/$executable" > "$expanded_pkg_parent/strings" || { echo 'could not inspect App Store executable strings' >&2; return 1; }
+    if grep -E 'tauri-plugin-updater|latest\.json' "$expanded_pkg_parent/strings" >/dev/null; then
       echo 'App Store executable contains updater markers' >&2
       return 1
+    else
+      grep_status=$?
+      [ "$grep_status" -eq 1 ] || { echo 'could not inspect App Store executable strings' >&2; return 1; }
     fi
     cp "$info_plist" "$pkg_dir/Peppy.Info.plist"
     rm -rf "$expanded_pkg_parent"

@@ -22,11 +22,20 @@ assert_eq "$(semver_compare 0.2.0-staging.10 0.2.0-staging.9)" 1
 assert_eq "$(semver_compare 1.0.0 0.99.99)" 1
 assert_eq "$(semver_compare v1.0.0 v1.0.0)" 0
 assert_eq "$(semver_compare android-v1.0.0 android-v1.0.0-staging.9)" 1
+assert_eq "$(semver_compare 18446744073709551616.1.0 0.2.0)" 1
+assert_eq "$(semver_compare 1.0.0-staging.18446744073709551616 1.0.0-staging.2)" 1
 assert_eq "$(peppy_tag_prefix android)" android-v
 assert_eq "$(semver_bump v0.1.9 minor)" 0.2.0
 grep -F "tag_pattern = '$PEPPY_STABLE_TAG_REGEX'" "$script_dir/cliff.toml" >/dev/null
 
 repo=$tmp/no-tags; new_repo "$repo"
+for invalid in 18446744073709551616.1.0 0.18446744073709551616.0 0.0.18446744073709551616 210.0.0 0.100.0 0.0.100; do
+    if run "$repo" --channel stable --version "$invalid" >"$tmp/invalid-version-output" 2>/dev/null; then
+        echo "unexpectedly accepted $invalid" >&2
+        exit 1
+    fi
+    test ! -s "$tmp/invalid-version-output"
+done
 assert_eq "$(field "$(run "$repo" --channel prerelease)" version)" 0.1.0-staging.1
 default_desktop=$(run "$repo" --channel prerelease)
 component_desktop=$(run "$repo" --channel prerelease --component desktop)

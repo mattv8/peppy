@@ -359,9 +359,22 @@ def run_host_demo() -> None:
         checked(compose + ["up", "--detach", "--wait", "postgres", "seaweedfs"], env=environment, timeout=2 * RUNTIME_TIMEOUT, cwd=ROOT)
         checked(compose + ["up", "--abort-on-container-exit", "--exit-code-from", "dev", "dev", "caddy"], env=environment, timeout=cargo_timeout + 8 * RUNTIME_TIMEOUT, cwd=ROOT)
     finally:
-        subprocess.run(compose + ["down", "--volumes", "--remove-orphans"], env=environment, timeout=RUNTIME_TIMEOUT, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=ROOT)
-        for sig, handler in old_handlers.items():
-            signal.signal(sig, handler)
+        active_error = sys.exc_info()[0] is not None
+        cleanup_error = None
+        try:
+            result = subprocess.run(compose + ["down", "--volumes", "--remove-orphans"], env=environment, timeout=RUNTIME_TIMEOUT, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=ROOT)
+            if result.returncode:
+                cleanup_error = f"exit status {result.returncode}"
+        except (subprocess.TimeoutExpired, OSError) as error:
+            cleanup_error = str(error)
+        finally:
+            for sig, handler in old_handlers.items():
+                signal.signal(sig, handler)
+        if cleanup_error:
+            message = f"Failed to clean up Compose project {project}: {cleanup_error}"
+            print(message, file=sys.stderr)
+            if not active_error:
+                raise RuntimeError(message)
 
 
 if __name__ == "__main__":

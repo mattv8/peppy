@@ -183,6 +183,8 @@ server-test:
 
 contracts-check:
     cargo run --locked -p peppy-desktop-api --bin generate-search-contracts -- --check
+    cargo run --locked -p peppy-desktop-api --bin generate-draft-contracts -- --check
+    cargo run --locked -p peppy-desktop-api --bin generate-conversation-contracts -- --check
     cargo run --locked -p peppy-desktop-api --bin generate-attachment-retention-contracts -- --check
     cargo run --locked -p peppy-desktop-api --bin generate-notification-dismissal-contracts -- --check
     cargo run --locked -p peppy-desktop-api --bin generate-account-access-contracts -- --check

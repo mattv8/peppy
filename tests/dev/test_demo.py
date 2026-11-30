@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import json
 import os
 import socket
@@ -124,7 +125,7 @@ class DemoTests(unittest.TestCase):
             try:
                 demo.ROOT = Path(directory)
                 demo.checked = lambda command, **kwargs: calls.append((command, kwargs))
-                demo.subprocess.run = lambda *args, **kwargs: None
+                demo.subprocess.run = lambda command, **kwargs: subprocess.CompletedProcess(command, 0)
                 demo.dev_tls.prepare = lambda _dotenv: None
                 demo.dev_tls.config_root = lambda: Path(directory)
                 previous = os.environ.get("PEPPY_DEMO_CARGO_TIMEOUT")
@@ -150,7 +151,7 @@ class DemoTests(unittest.TestCase):
             try:
                 demo.ROOT = Path(directory)
                 demo.checked = lambda command, **kwargs: calls.append(command)
-                demo.subprocess.run = lambda *args, **kwargs: None
+                demo.subprocess.run = lambda command, **kwargs: subprocess.CompletedProcess(command, 0)
                 demo.dev_tls.prepare = lambda _dotenv: None
                 demo.dev_tls.config_root = lambda: Path(directory)
                 demo.run_host_demo()
@@ -190,7 +191,7 @@ class DemoTests(unittest.TestCase):
                         if failing and command[-2:] == ["build", "dev"]:
                             raise RuntimeError("build failed")
                     demo.checked = checked
-                    demo.subprocess.run = lambda command, **kwargs: calls.append(command)
+                    demo.subprocess.run = lambda command, **kwargs: calls.append(command) or subprocess.CompletedProcess(command, 0)
                     if failing:
                         with self.assertRaises(RuntimeError):
                             demo.run_host_demo()
@@ -203,6 +204,29 @@ class DemoTests(unittest.TestCase):
             self.assertIn("--project-name", down)
             self.assertTrue(down[down.index("--project-name") + 1].startswith("peppy-demo-"))
             self.assertNotIn("peppy", down)
+
+    def test_cleanup_failure_reports_project_without_masking_demo_failure(self):
+        for failing in (False, True):
+            for timeout in (False, True):
+                with self.subTest(failing=failing, timeout=timeout), tempfile.TemporaryDirectory() as directory:
+                    def checked(command, **kwargs):
+                        if failing and command[-2:] == ["build", "dev"]:
+                            raise RuntimeError("build failed")
+
+                    def cleanup(command, **kwargs):
+                        if timeout:
+                            raise subprocess.TimeoutExpired(command, 60)
+                        return subprocess.CompletedProcess(command, 1)
+
+                    with mock.patch.object(demo, "ROOT", Path(directory)), \
+                         mock.patch.object(demo, "prepare_demo_tls"), \
+                         mock.patch.object(demo.dev_tls, "tls_directory", return_value=Path(directory)), \
+                         mock.patch.object(demo, "checked", side_effect=checked), \
+                         mock.patch.object(demo.subprocess, "run", side_effect=cleanup), \
+                         mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                        with self.assertRaisesRegex(RuntimeError, "build failed" if failing else "peppy-demo-"):
+                            demo.run_host_demo()
+                        self.assertIn("peppy-demo-", stderr.getvalue())
 
     def test_timeout_rejects_nonpositive_and_non_numeric_values(self):
         previous = os.environ.get("DEMO_TEST_TIMEOUT")
@@ -225,7 +249,7 @@ class DemoTests(unittest.TestCase):
             try:
                 demo.ROOT = Path(directory)
                 demo.checked = lambda command, **kwargs: calls.append(command)
-                demo.subprocess.run = lambda *args, **kwargs: None
+                demo.subprocess.run = lambda command, **kwargs: subprocess.CompletedProcess(command, 0)
                 demo.dev_tls.prepare = lambda _dotenv: None
                 demo.dev_tls.config_root = lambda: Path(directory)
                 def signal_stub(signum, handler):

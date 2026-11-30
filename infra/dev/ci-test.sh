@@ -157,6 +157,8 @@ main() {
     cargo clippy --workspace --all-targets --locked -- -D warnings
     cargo test --workspace --lib --exclude peppy-push-relay --locked
     cargo run --locked -p peppy-desktop-api --bin generate-search-contracts -- --check
+    cargo run --locked -p peppy-desktop-api --bin generate-draft-contracts -- --check
+    cargo run --locked -p peppy-desktop-api --bin generate-conversation-contracts -- --check
     cargo run --locked -p peppy-desktop-api --bin generate-attachment-retention-contracts -- --check
     cargo run --locked -p peppy-desktop-api --bin generate-notification-dismissal-contracts -- --check
     cargo run --locked -p peppy-desktop-api --bin generate-account-access-contracts -- --check
@@ -183,6 +185,7 @@ main() {
     pnpm --filter @peppy/web build
 
     suite "Tauri"
+    cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
     cargo check --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
     bash .github/scripts/run-selected-tests.sh prefix updates:: -- cargo test --locked --no-default-features --manifest-path apps/desktop/src-tauri/Cargo.toml --lib updates::
     cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
