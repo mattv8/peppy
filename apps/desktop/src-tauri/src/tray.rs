@@ -162,8 +162,7 @@ impl MenuState {
     }
 
     fn should_continue_retry(&self, retries: u8) -> bool {
-        self.dirty
-            && (retries < MAX_MENU_CONTENTION_RETRIES || self.in_flight_generation.is_some())
+        self.dirty && (retries < MAX_MENU_CONTENTION_RETRIES || self.in_flight_generation.is_some())
     }
 }
 
@@ -1442,9 +1441,8 @@ mod tests {
             unread_count: 1,
             vault_epoch,
         };
-        let fence = |expected: &MarkAllReadMenu| {
-            with_live_menu_fence(&state, expected, |outcome| outcome)
-        };
+        let fence =
+            |expected: &MarkAllReadMenu| with_live_menu_fence(&state, expected, |outcome| outcome);
         assert_eq!(
             fence(&menu("missing", None)),
             LiveMenuFenceOutcome::Denied { contended: false }
