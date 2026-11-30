@@ -100,7 +100,7 @@ pub(crate) fn record_carrier_only_proof(
     {
         return Err(Error::InvalidRequest("carrier-only proof is not current"));
     }
-    canonical_recipients(&proof.recipients)?;
+    validate_carrier_recipients(&proof.recipients)?;
     if proof.canonical_recipient.is_empty()
         || (proof.identity_region.is_empty() && !proof.canonical_recipient.starts_with('+'))
     {
@@ -144,6 +144,36 @@ pub(crate) fn carrier_admission(
         return Ok(CarrierAdmission::Blocked);
     }
     if let Some(mapping) = rcs_group::group_mapping(conn, conversation_id)? {
+        if matches!(
+            mapping.state,
+            GroupMappingState::Live | GroupMappingState::Paused
+        ) && transport == Transport::Mms
+            && !subscription_id.is_empty()
+            && intentional_unlink_is_current(conn)?
+        {
+            let revision = crate::group_metadata::member_revision(conn, conversation_id)?;
+            if expected_member_revision.is_none() {
+                return Ok(CarrierAdmission::GroupRefused(
+                    SendRefusalReason::UpdateRequired,
+                ));
+            }
+            if expected_member_revision != revision
+                || rcs_group::group_send_members(conn, recipients)?
+                    != rcs_group::roster(conn, conversation_id)?
+            {
+                return Ok(CarrierAdmission::GroupRefused(
+                    SendRefusalReason::MembersChanged,
+                ));
+            }
+            return carrier_admission_unmapped(
+                conn,
+                conversation_id,
+                recipients,
+                transport,
+                subscription_id,
+                now_ms,
+            );
+        }
         return match mapping.state {
             GroupMappingState::Withdrawn => {
                 Ok(CarrierAdmission::GroupRefused(SendRefusalReason::Withdrawn))
@@ -477,21 +507,15 @@ fn proof_key(conversation_id: ConversationId) -> String {
     format!("{CARRIER_ONLY_PROOF_PREFIX}{conversation_id}")
 }
 
-fn canonical_recipients(recipients: &[String]) -> Result<Vec<String>, Error> {
-    if recipients.len() != 1 {
+fn validate_carrier_recipients(recipients: &[String]) -> Result<(), Error> {
+    let [recipient] = recipients else {
         return Err(Error::InvalidRequest(
             "carrier-only proof requires one recipient",
         ));
-    }
-    let recipients = recipients
-        .iter()
-        .map(|recipient| rcs_mapping::canonical_recipient(recipient))
-        .collect::<Option<BTreeSet<_>>>()
+    };
+    rcs_mapping::canonical_recipient(recipient)
         .ok_or(Error::InvalidRequest("invalid carrier-only recipient"))?;
-    if recipients.is_empty() {
-        return Err(Error::InvalidRequest("missing carrier-only recipient"));
-    }
-    Ok(recipients.into_iter().collect())
+    Ok(())
 }
 
 /// Local-only authority to submit one exact RCS command to the linked transport.

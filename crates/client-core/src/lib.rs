@@ -4234,7 +4234,7 @@ impl Client {
         let mut guard = self.lock()?;
         let (conn, ctx) = guard.parts();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let queued = queue_sms(&tx, &ctx, sms, &route, &[])?;
+        let queued = queue_sms(&tx, &ctx, sms, &route)?;
         tx.commit()?;
         Ok(queued)
     }
@@ -4292,9 +4292,6 @@ impl Client {
                 |row| row.get(0),
             )?;
             if !has_history {
-                if redirect_target(&s.conn, conversation_id.to_string(), false)?.is_some() {
-                    return Err(Error::NotFound);
-                }
                 return Err(Error::NotFound);
             }
         }
@@ -5339,26 +5336,20 @@ fn require_subscription(route: &GatewayRoute) -> Result<(), Error> {
     Ok(())
 }
 
-/// Writes the outgoing message, command binding and command outbox row for a validated SMS
-/// (no attachments) or MMS (attachments prepared on this device).
+/// Writes the outgoing message, command binding and command outbox row for a validated SMS.
 fn queue_sms(
     tx: &Connection,
     ctx: &Ctx,
     sms: OutgoingSms,
     route: &GatewayRoute,
-    attachments: &[AttachmentId],
 ) -> Result<QueuedSend, Error> {
     queue_message(
         tx,
         ctx,
         sms,
         route,
-        local_references(tx, attachments)?,
-        if attachments.is_empty() {
-            Transport::Sms
-        } else {
-            Transport::Mms
-        },
+        Vec::new(),
+        Transport::Sms,
         None,
         None,
         None,
@@ -6140,7 +6131,7 @@ impl Client {
             return Ok(Vec::new());
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let rows = tx.prepare("SELECT command_id,payload FROM command_ledger WHERE historical=0 AND retired=0 AND key_epoch=? ORDER BY local_order")?
+        let rows = tx.prepare("SELECT l.command_id,l.payload FROM command_ledger l WHERE l.historical=0 AND l.retired=0 AND l.key_epoch=? AND NOT EXISTS(SELECT 1 FROM attempts a WHERE a.command_id=l.command_id) AND NOT EXISTS(SELECT 1 FROM rcs_media_send_ledger m WHERE m.command_id=l.command_id) ORDER BY l.local_order")?
             .query_map([epoch], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
             .collect::<Result<Vec<_>, _>>()?;
         let mut command_ids = Vec::new();
@@ -7553,7 +7544,7 @@ impl Client {
             body: message.body,
         };
         validate_outgoing(&resend, &route)?;
-        let queued = queue_sms(&tx, &ctx, resend, &route, &[])?;
+        let queued = queue_sms(&tx, &ctx, resend, &route)?;
         tx.execute(
             "INSERT INTO rcs_send_ledger(command_id,tmp_id,mapping_revision,proof_digest,google_conversation_id,attempted_at_ms,retry_of_command_id) VALUES(?,?,?,?,?,?,?)",
             params![
@@ -12018,6 +12009,9 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS rcs_mirror_ids_conversation ON rcs_mirror_ids(conversation_id)",
     )?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS mms_acquisition_parts_thumbnail ON mms_acquisition_parts(thumbnail_attachment_id)",
+    )?;
     media_cache::initialize(conn)?;
     draft_sync::repair_unqueued_intent_media_references(conn)?;
     deferred_media::initialize(conn)?;
@@ -12270,7 +12264,7 @@ fn recover_epoch_page(
         else {
             continue;
         };
-        let Ok(plain) = decrypt(&keys.event, &aad, &sealed) else {
+        let Ok(plain) = decrypt(&keys.event, &aad, &sealed).map(Zeroizing::new) else {
             continue;
         };
         let (payload, inner_compaction) = match parse_authenticated_payload(&plain) {
@@ -16880,7 +16874,7 @@ fn rcs_media_route_eligible(
         )
         .is_err()
         {
-            return Err(Error::InvalidRequest("RCS recipient is not proven"));
+            return Ok(false);
         }
         return Ok(true);
     }
@@ -16939,7 +16933,7 @@ fn admit_rcs_media_materialization(
     {
         return Ok(false);
     }
-    let plan = rcs_media::plan_expansion(
+    let plan = match rcs_media::plan_expansion(
         &message.body,
         &message
             .record
@@ -16947,7 +16941,10 @@ fn admit_rcs_media_materialization(
             .iter()
             .map(|item| item.attachment_id)
             .collect::<Vec<_>>(),
-    )?;
+    ) {
+        Err(Error::InvalidRequest("RCS text")) => return Ok(false),
+        other => other?,
+    };
     let materialized = rcs_media::materialize(conn, command_id, &plan)?;
     for attachment in &message.record.attachments {
         let media_type = attachment_row(conn, attachment.attachment_id)

@@ -370,6 +370,59 @@ fn gateway_connection(database: &Path) -> rusqlite::Connection {
     connection
 }
 
+#[test]
+fn group_create_rejects_mismatched_members_even_at_current_revision() {
+    let mut group = Group::new(true);
+    let (conversation, command) = group.send(&[ALEX, SAM]);
+    let db = gateway_connection(&group.gateway_database);
+    db.execute(
+        "UPDATE conversation_group_members SET canonical_address=? WHERE conversation_id=? AND canonical_address=?",
+        rusqlite::params![LEE, conversation.to_string(), SAM],
+    )
+    .unwrap();
+    assert_eq!(
+        group
+            .gateway
+            .begin_rcs_group_create(conversation, command, now_ms())
+            .unwrap(),
+        GroupCreateBegin::Refused(SendRefusalReason::MembersChanged)
+    );
+    let count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM rcs_group_create_permits WHERE command_id=?",
+            [command.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn mapped_group_carrier_requires_explicit_unlink_completion() {
+    let mut group = Group::new(true);
+    let (_, command) = group.send(&[ALEX, SAM]);
+    let now = now_ms();
+    group.ingest(&snapshot(vec![group_at(GOOGLE, &[ALEX, SAM], now)]), now);
+    group
+        .gateway
+        .record_rcs_link_lifecycle(
+            RcsCapabilityState::Unlinked,
+            false,
+            false,
+            false,
+            now + 1,
+            now + 1,
+        )
+        .unwrap();
+    assert!(carrier_never_permits(&group.carrier(command)));
+    group
+        .gateway
+        .record_rcs_explicit_unlink_completed(now + 1, now + 1)
+        .unwrap();
+    assert!(matches!(group.carrier(command), PermitDecision::Permit(_)));
+    assert!(carrier_never_permits(&group.carrier(command)));
+}
+
 /// A reply with two images to a group becomes two native media commits. Only the first names the
 /// target, so the second image does not become another quoted message.
 #[test]

@@ -371,6 +371,9 @@ CREATE TABLE IF NOT EXISTS contact_scan_members(scan_id TEXT NOT NULL, contact_i
 CREATE TABLE IF NOT EXISTS contact_edit_ledger(request_id TEXT PRIMARY KEY, book_id TEXT NOT NULL, requester TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL, expires_at INTEGER NOT NULL, permit_issued INTEGER NOT NULL DEFAULT 0, observed TEXT, key_epoch INTEGER);
 CREATE TABLE IF NOT EXISTS contact_book_sources(book_id TEXT PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS contact_scan_holds(scan_id TEXT PRIMARY KEY, book_id TEXT NOT NULL, generation INTEGER NOT NULL, members TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS contact_hold_members(scan_id TEXT NOT NULL, book_id TEXT NOT NULL, contact_id TEXT NOT NULL, PRIMARY KEY(scan_id,contact_id));
+CREATE INDEX IF NOT EXISTS contact_hold_members_book_contact ON contact_hold_members(book_id,contact_id);
+CREATE TABLE IF NOT EXISTS contact_hold_indexed(scan_id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS contact_scan_baselines(scan_id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS contact_scan_baseline(scan_id TEXT NOT NULL, contact_id TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(scan_id,contact_id));
 CREATE TABLE IF NOT EXISTS contact_restore_claims(book_id TEXT NOT NULL, tombstone_id TEXT NOT NULL, request_id TEXT NOT NULL, status TEXT NOT NULL, contact_id TEXT NOT NULL, PRIMARY KEY(book_id,tombstone_id));
@@ -379,6 +382,16 @@ CREATE TABLE IF NOT EXISTS deleted_contact_members(book_id TEXT NOT NULL, contac
 CREATE TABLE IF NOT EXISTS contact_book_deletion_completion(book_id TEXT NOT NULL, owner_device_id TEXT NOT NULL, generation INTEGER NOT NULL, gate_cursor INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(book_id,owner_device_id));
 CREATE TABLE IF NOT EXISTS contact_book_deletion_completion_contacts(book_id TEXT NOT NULL, owner_device_id TEXT NOT NULL, contact_id TEXT NOT NULL, PRIMARY KEY(book_id,owner_device_id,contact_id));
 ",
+    )?;
+    conn.execute_batch(
+        "INSERT OR IGNORE INTO contact_hold_members(scan_id,book_id,contact_id)
+         SELECT h.scan_id,h.book_id,json_extract(m.value,'$.id')
+         FROM contact_scan_holds h, json_each(h.members) m
+         WHERE h.status='awaiting_approval'
+           AND NOT EXISTS(SELECT 1 FROM contact_hold_indexed i WHERE i.scan_id=h.scan_id)
+           AND json_extract(m.value,'$.id') IS NOT NULL;
+         INSERT OR IGNORE INTO contact_hold_indexed(scan_id)
+         SELECT scan_id FROM contact_scan_holds WHERE status='awaiting_approval';",
     )?;
     crate::add_column_if_missing(
         conn,
@@ -922,6 +935,7 @@ pub(crate) fn capture_tx(
             };
         out.push((id, stored["revision"].clone(), changed));
     }
+    prune_observed_hold_members(tx, book_id, out.iter().map(|(id, _, _)| id.as_str()))?;
     let alive: i64 = tx.query_row(
         "SELECT COUNT(*) FROM contacts WHERE book_id=? AND deleted_at IS NULL",
         [book_id],
@@ -1142,6 +1156,7 @@ pub(crate) fn observe_scan(
         params![scan, id],
     )?;
     let (stored, changed) = upsert_owned(&tx, ctx, &book, &book_id, &id, body, provenance)?;
+    prune_observed_hold_members(&tx, &book_id, std::iter::once(id.as_str()))?;
     tx.commit()?;
     Ok(json!({"status":"observed","contact_id":id,"changed":changed,"revision":stored["revision"]}).to_string())
 }
@@ -1187,6 +1202,10 @@ pub(crate) fn finish_scan(
             "UPDATE contact_scan_holds SET status='stale' WHERE book_id=? AND status='awaiting_approval' AND scan_id!=?",
             params![book_id, scan],
         )?;
+        tx.execute(
+            "DELETE FROM contact_hold_members WHERE book_id=? AND scan_id IN (SELECT scan_id FROM contact_scan_holds WHERE status='stale')",
+            [&book_id],
+        )?;
         let fenced: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM contact_scan_baselines WHERE scan_id=?)",
             [scan],
@@ -1225,6 +1244,16 @@ pub(crate) fn finish_scan(
             tx.execute(
                 "INSERT INTO contact_scan_holds(scan_id,book_id,generation,members,status,created_at) VALUES(?,?,?,?,'awaiting_approval',?)",
                 params![scan, book_id, generation, encoded(&Value::Array(members))?, now()],
+            )?;
+            for id in &missing {
+                tx.execute(
+                    "INSERT INTO contact_hold_members(scan_id,book_id,contact_id) VALUES(?,?,?)",
+                    params![scan, book_id, id],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO contact_hold_indexed(scan_id) VALUES(?)",
+                [scan],
             )?;
             held = missing.len();
             hold_id = Some(scan.to_owned());
@@ -2350,6 +2379,35 @@ fn decide_request(tx: &Connection, ctx: &Ctx<'_>, id: &str, approve: bool) -> Re
     Ok(json!({"schema_version":1,"request_id":id,"status":"decided","approved":approve}))
 }
 
+fn prune_observed_hold_members<'a>(
+    tx: &Connection,
+    book_id: &str,
+    observed: impl Iterator<Item = &'a str>,
+) -> Result<(), Error> {
+    for id in observed {
+        tx.execute(
+            "DELETE FROM contact_hold_members WHERE book_id=? AND contact_id=?",
+            params![book_id, id],
+        )?;
+    }
+    Ok(())
+}
+
+fn remaining_hold_members(tx: &Connection, scan: &str, members: &str) -> Result<Vec<Value>, Error> {
+    let members: Vec<Value> = serde_json::from_str(members).map_err(|_| Error::Database)?;
+    let mut remaining = Vec::new();
+    let mut lookup = tx.prepare(
+        "SELECT EXISTS(SELECT 1 FROM contact_hold_members WHERE scan_id=? AND contact_id=?)",
+    )?;
+    for member in members {
+        let id = req(&member, "id")?;
+        if lookup.query_row(params![scan, id], |row| row.get::<_, bool>(0))? {
+            remaining.push(member);
+        }
+    }
+    Ok(remaining)
+}
+
 fn decide_hold(tx: &Connection, ctx: &Ctx<'_>, scan: &str, approve: bool) -> Result<Value, Error> {
     let (book_id, generation, members, status): (String, i64, String, String) = tx
         .query_row(
@@ -2371,8 +2429,9 @@ fn decide_hold(tx: &Connection, ctx: &Ctx<'_>, scan: &str, approve: bool) -> Res
     } else {
         // Projection-only removal: the OS already lacks these contacts. A contact
         // re-observed or edited since the scan has a newer revision and is kept.
-        let members: Vec<Value> = serde_json::from_str(&members).map_err(|_| Error::Database)?;
+        let members = remaining_hold_members(tx, scan, &members)?;
         let at = now();
+        let mut applied = Vec::new();
         for member in &members {
             let id = req(member, "id")?;
             let current: Option<i64> = tx
@@ -2386,14 +2445,20 @@ fn decide_hold(tx: &Connection, ctx: &Ctx<'_>, scan: &str, approve: bool) -> Res
                 && tombstone_owned(tx, ctx, &book_id, id, at)?.is_some()
             {
                 deleted += 1;
+                applied.push(member.clone());
             }
         }
+        tx.execute(
+            "UPDATE contact_scan_holds SET members=? WHERE scan_id=?",
+            params![encoded(&Value::Array(applied))?, scan],
+        )?;
         "applied"
     };
     tx.execute(
         "UPDATE contact_scan_holds SET status=? WHERE scan_id=? AND status='awaiting_approval'",
         params![state, scan],
     )?;
+    tx.execute("DELETE FROM contact_hold_members WHERE scan_id=?", [scan])?;
     if deleted > 0 {
         publish_book_state(tx, ctx, &book_id)?;
     }
@@ -2463,15 +2528,14 @@ pub(crate) fn pending_holds(
     limit: i64,
 ) -> Result<Vec<Value>, Error> {
     let rows = conn
-        .prepare("SELECT h.scan_id,h.book_id,h.members,h.created_at FROM contact_scan_holds h JOIN contact_books b ON b.id=h.book_id WHERE h.status='awaiting_approval' AND b.owner_device_id=?1 AND b.forgotten=0 AND (?2 IS NULL OR h.book_id=?2) ORDER BY h.created_at DESC, h.scan_id LIMIT ?3")?
+        .prepare("SELECT h.scan_id,h.book_id,h.members,h.created_at FROM contact_scan_holds h JOIN contact_books b ON b.id=h.book_id WHERE h.status='awaiting_approval' AND EXISTS(SELECT 1 FROM contact_hold_members m WHERE m.scan_id=h.scan_id) AND b.owner_device_id=?1 AND b.forgotten=0 AND (?2 IS NULL OR h.book_id=?2) ORDER BY h.created_at DESC, h.scan_id LIMIT ?3")?
         .query_map(params![owner, book, limit], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     rows.into_iter()
         .map(|(scan_id, book_id, members, created_at)| {
-            let members: Vec<Value> =
-                serde_json::from_str(&members).map_err(|_| Error::Database)?;
+            let members = remaining_hold_members(conn, &scan_id, &members)?;
             let mut sample = Vec::new();
             for member in members.iter().take(5) {
                 if let Some(id) = member.get("id").and_then(Value::as_str) {
@@ -2959,6 +3023,95 @@ fn apply_book(conn: &Connection, producer: &str, book: &Value) -> Result<bool, E
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observed_hold_members_are_pruned_without_affecting_other_holds() {
+        let conn = db();
+        let members = json!([{"id":"seen","revision":"1"},{"id":"missing","revision":"1"}]);
+        conn.execute(
+            "INSERT INTO contact_scan_holds VALUES('s','b',1,?,'awaiting_approval',0)",
+            [members.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO contact_scan_holds VALUES('old','b',1,?,'applied',0)",
+            [members.to_string()],
+        )
+        .unwrap();
+        initialize(&conn).unwrap();
+        prune_observed_hold_members(&conn, "b", ["seen"].into_iter()).unwrap();
+        initialize(&conn).unwrap();
+        assert_eq!(
+            remaining_hold_members(&conn, "s", &members.to_string()).unwrap(),
+            vec![json!({"id":"missing","revision":"1"})]
+        );
+        let applied: String = conn
+            .query_row(
+                "SELECT members FROM contact_scan_holds WHERE scan_id='old'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&applied).unwrap(), members);
+    }
+
+    #[test]
+    fn partial_scan_observation_remains_protected_on_approval() {
+        let conn = db();
+        let device = crate::DeviceId::new();
+        let keys = Default::default();
+        let ctx = Ctx {
+            vault_id: crate::VaultId::new(),
+            device_id: device,
+            keys: &keys,
+            active_epoch: None,
+        };
+        conn.execute("INSERT INTO contact_books(id,owner_device_id,generation,state,body) VALUES('b',?,1,'active','{}')", [device.to_string()]).unwrap();
+        conn.execute(
+            "INSERT INTO contacts(id,book_id,revision,body) VALUES('seen','b',1,'{}')",
+            [],
+        )
+        .unwrap();
+        let members = json!([{"id":"seen","revision":"1"}]).to_string();
+        conn.execute(
+            "INSERT INTO contact_scan_holds VALUES('hold','b',1,?,'awaiting_approval',0)",
+            [&members],
+        )
+        .unwrap();
+        initialize(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO contact_scans VALUES('partial','b',1,'full',1,0)",
+            [],
+        )
+        .unwrap();
+        prune_observed_hold_members(&conn, "b", ["seen"].into_iter()).unwrap();
+        conn.execute(
+            "UPDATE contact_scans SET complete=1 WHERE scan_id='partial'",
+            [],
+        )
+        .unwrap();
+        let result = decide_hold(&conn, &ctx, "hold", true).unwrap();
+        assert_eq!(result["deleted"], 0);
+        assert!(
+            conn.query_row(
+                "SELECT deleted_at IS NULL FROM contacts WHERE id='seen'",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn fully_observed_hold_is_not_listed() {
+        let conn = db();
+        conn.execute("INSERT INTO contact_books(id,owner_device_id,generation,state,body) VALUES('b','owner',1,'active','{}')", []).unwrap();
+        conn.execute("INSERT INTO contact_scan_holds VALUES('hold','b',1,'[{\"id\":\"seen\",\"revision\":\"1\"}]','awaiting_approval',0)", []).unwrap();
+        initialize(&conn).unwrap();
+        assert_eq!(pending_holds(&conn, "owner", None, 10).unwrap().len(), 1);
+        prune_observed_hold_members(&conn, "b", ["seen"].into_iter()).unwrap();
+        assert!(pending_holds(&conn, "owner", None, 10).unwrap().is_empty());
+    }
 
     #[test]
     fn inventory_hashes_sorted_live_rows_and_changes() {

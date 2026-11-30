@@ -408,6 +408,110 @@ fn receive_view_returns_exact_slots_across_full_probe_range() {
 }
 
 #[test]
+fn legacy_receive_slot_accepts_first_metadata_and_rejects_conflicts() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let gateway_config = config(&directory, "legacy-gateway", &vault);
+    let desktop_config = config(&directory, "legacy-desktop", &vault);
+    let gateway = unlocked(&gateway_config, &vault);
+    let desktop = unlocked(&desktop_config, &vault);
+    publish_current_gateway(&gateway, &gateway_config);
+    let conversation_id = ConversationId::new();
+    let ownership = gateway
+        .begin_rcs_link_ownership(conversation_id, 0)
+        .unwrap();
+    let mut server = Server::default();
+    server.upload(&gateway);
+    server.sync(&desktop);
+    gateway
+        .ingest_rcs_projected_record(
+            conversation_id,
+            ownership.ownership_generation,
+            incoming_media_record(),
+        )
+        .unwrap();
+    let message_id = only_message(&gateway, conversation_id)
+        .payload
+        .record
+        .message_id;
+    server.upload(&gateway);
+    server.sync(&desktop);
+    let connection = sqlcipher(&desktop_config.database_path);
+    connection.execute(
+        "UPDATE rcs_media_receive SET media_type=NULL,display_name=NULL,plaintext_bytes=NULL WHERE message_id=? AND attachment_index=1",
+        [message_id.to_string()],
+    ).unwrap();
+    drop(connection);
+    let token = match gateway
+        .admit_rcs_media_download(message_id, 1, Some(u64::MAX))
+        .unwrap()
+    {
+        ReceiveDownloadAdmission::Held { token } => token,
+        other => panic!("unexpected admission: {other:?}"),
+    };
+    let plaintext = directory.path().join("legacy-photo.jpg");
+    std::fs::write(&plaintext, vec![7_u8; 12_345]).unwrap();
+    let attachment = gateway
+        .import_rcs_media_download(message_id, 1, &token, &plaintext)
+        .unwrap();
+    gateway
+        .mark_attachment_uploaded(attachment.attachment_id, &uuid::Uuid::new_v4().to_string())
+        .unwrap();
+    gateway.finalize_rcs_media_download(message_id, 1).unwrap();
+    let mut payload: serde_json::Value = decrypted_outbox(&gateway, &vault)
+        .into_iter()
+        .find(|value| value["kind"] == "rcs_media_state" && value["state"] == "stored")
+        .unwrap();
+    server.upload(&gateway);
+    let report = server.sync(&desktop);
+    assert_eq!(report.quarantined, 0, "{report:?}");
+    let stored = desktop
+        .rcs_media_receive_view(message_id, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.attachment_index, 1);
+    assert_eq!(stored.display_name, "photo.jpg");
+    assert_eq!(stored.state, RcsMediaSyncState::Stored);
+    assert_eq!(stored.attachment_id, Some(attachment.attachment_id));
+
+    drop(gateway);
+    let gateway = open(&gateway_config);
+    gateway
+        .mark_rcs_media_download_state(message_id, 0, RcsMediaSyncState::Failed)
+        .unwrap();
+    let connection = sqlcipher(&gateway_config.database_path);
+    let sequence: i64 = connection
+        .query_row(
+            "SELECT seq FROM outbox WHERE state='unsealed' ORDER BY seq DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    payload["metadata"]["display_name"] = serde_json::json!("conflict.jpg");
+    payload["attachment"]["display_name"] = serde_json::json!("conflict.jpg");
+    connection
+        .execute(
+            "UPDATE outbox SET plain=? WHERE seq=?",
+            rusqlite::params![serde_json::to_vec(&payload).unwrap(), sequence],
+        )
+        .unwrap();
+    drop(connection);
+    gateway
+        .unlock(&vault.profile, &vault.header, PASSPHRASE)
+        .unwrap();
+    server.upload(&gateway);
+    let report = server.sync(&desktop);
+    assert_eq!(report.quarantined, 1, "{report:?}");
+    assert_eq!(
+        desktop
+            .rcs_media_receive_view(message_id, 1)
+            .unwrap()
+            .unwrap(),
+        stored
+    );
+}
+
+#[test]
 fn sealed_media_placeholders_replicate_to_a_second_client_without_download_authority() {
     let directory = tempfile::TempDir::new().unwrap();
     let vault = Vault::new();

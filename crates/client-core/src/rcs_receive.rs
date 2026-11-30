@@ -2260,6 +2260,29 @@ pub(crate) fn ensure_group_receive_lane(
     )
 }
 
+/// Reclaim only after the caller has checked a fresh exact group observation.
+pub(crate) fn reclaim_group_receive_lane(
+    conn: &Connection,
+    conversation_id: ConversationId,
+    google_conversation_id: &str,
+    now_ms: i64,
+) -> Result<(), Error> {
+    if !load_ownership(conn, conversation_id)?
+        .is_some_and(|ownership| ownership.owner == RcsReceiveOwner::Provider)
+    {
+        return Ok(());
+    }
+    let generation = next_generation(conn, conversation_id)?;
+    write_link_generation(
+        conn,
+        conversation_id,
+        generation,
+        now_ms,
+        now_ms.saturating_sub(RCS_CLAIM_BACKFILL_WINDOW_MS),
+    )?;
+    write_link_owner_google(conn, conversation_id, Some(google_conversation_id))
+}
+
 fn unique_current_gateway(conn: &Connection, device_id: DeviceId) -> Result<bool, Error> {
     let now_ms = crate::notifications::now_ms();
     let count: i64 = conn.query_row(

@@ -578,6 +578,77 @@ fn revoked_media_command_is_not_offered_again() {
 }
 
 #[test]
+fn bad_media_candidates_do_not_hide_other_candidates() {
+    for bad_first in [true, false] {
+        let mut fixture = Fixture::new();
+        let conversation = fixture.conversation_id;
+        let (bad, good) = if bad_first {
+            let bad = fixture.queue_mms_content_for(conversation, "+12025550124", true);
+            let good = fixture.queue_mms_content_for(conversation, PEER, true);
+            (bad, good)
+        } else {
+            let good = fixture.queue_mms_content_for(conversation, PEER, true);
+            let bad = fixture.queue_mms_content_for(conversation, "+12025550124", true);
+            (bad, good)
+        };
+        for _ in 0..2 {
+            let ids: Vec<_> = fixture
+                .gateway
+                .pending_rcs_media_commands(1_000)
+                .unwrap()
+                .into_iter()
+                .map(|item| item.command_id)
+                .collect();
+            assert_eq!(ids, vec![good]);
+            assert!(!ids.contains(&bad));
+        }
+        assert!(matches!(
+            fixture.gateway.begin_send_attempt_at(bad, 1_000).unwrap(),
+            PermitDecision::Blocked(_)
+        ));
+    }
+}
+
+#[test]
+fn oversized_media_caption_does_not_hide_other_candidates() {
+    let mut fixture = Fixture::new();
+    let conversation = fixture.conversation_id;
+    let bad = fixture.queue_mms_content_for(conversation, PEER, true);
+    let good = fixture.queue_mms_content_for(conversation, PEER, true);
+    let connection = encrypted_connection(&fixture.gateway_config);
+    let payload: String = connection
+        .query_row(
+            "SELECT payload FROM command_ledger WHERE command_id=?",
+            [bad.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    payload["body"] = serde_json::Value::String("x".repeat(4097));
+    connection
+        .execute(
+            "UPDATE command_ledger SET payload=? WHERE command_id=?",
+            rusqlite::params![payload.to_string(), bad.to_string()],
+        )
+        .unwrap();
+    drop(connection);
+    for _ in 0..2 {
+        let ids: Vec<_> = fixture
+            .gateway
+            .pending_rcs_media_commands(1_000)
+            .unwrap()
+            .into_iter()
+            .map(|item| item.command_id)
+            .collect();
+        assert_eq!(ids, vec![good]);
+    }
+    assert!(matches!(
+        fixture.gateway.begin_send_attempt_at(bad, 1_000).unwrap(),
+        PermitDecision::Blocked(_)
+    ));
+}
+
+#[test]
 fn native_carrier_candidates_are_one_per_conversation_and_capped_at_eight() {
     let mut fixture = Fixture::new();
     let first_conversation = fixture

@@ -117,6 +117,32 @@ fn fresh_shape() -> BTreeSet<String> {
     schema_shape(&connection)
 }
 
+#[test]
+fn thumbnail_lookup_index_is_installed_on_reopen() {
+    let directory = TempDir::new().unwrap();
+    let config = config_at(&directory, "thumbnail.db");
+    drop(open(&config));
+    {
+        let connection = raw_connection(&config.database_path);
+        connection
+            .execute_batch("DROP INDEX IF EXISTS mms_acquisition_parts_thumbnail")
+            .unwrap();
+    }
+    drop(open(&config));
+    let connection = raw_connection(&config.database_path);
+    let detail: String = connection
+        .query_row(
+            "EXPLAIN QUERY PLAN SELECT 1 FROM mms_acquisition_parts WHERE thumbnail_attachment_id=?",
+            ["attachment"],
+            |row| row.get(3),
+        )
+        .unwrap();
+    assert!(
+        detail.contains("mms_acquisition_parts_thumbnail"),
+        "{detail}"
+    );
+}
+
 /// Copies a historical fixture, proves its source version, opens it with the current code, and
 /// returns the upgraded shape. The returned directory keeps the upgraded database alive.
 fn upgrade_fixture(name: &str, source_version: i64) -> (TempDir, ClientConfig, BTreeSet<String>) {

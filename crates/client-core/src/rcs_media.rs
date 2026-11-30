@@ -2069,17 +2069,6 @@ fn apply_receive_state(
     {
         return Ok(Some(Q::PayloadConflict));
     }
-    if let Some(descriptor) = attachment
-        && (!store_remote_media(conn, std::slice::from_ref(descriptor))?
-            || !attach_reference(
-                conn,
-                &mut message,
-                attachment_index,
-                descriptor.attachment_id,
-            )?)
-    {
-        return Ok(Some(Q::PayloadConflict));
-    }
     let metadata = metadata.cloned().or_else(|| {
         known
             .as_ref()
@@ -2093,14 +2082,26 @@ fn apply_receive_state(
     });
     if let Some(existing) = known.as_ref()
         && let Some(metadata) = metadata.as_ref()
+        && !(existing.2.is_none() && existing.3.is_none() && existing.4.is_none())
         && (existing.2.as_deref() != Some(metadata.media_type.as_str())
             || existing.3.as_deref() != Some(metadata.display_name.as_str())
             || existing.4 != Some(metadata.plaintext_bytes as i64))
     {
         return Ok(Some(Q::PayloadConflict));
     }
+    if let Some(descriptor) = attachment
+        && (!store_remote_media(conn, std::slice::from_ref(descriptor))?
+            || !attach_reference(
+                conn,
+                &mut message,
+                attachment_index,
+                descriptor.attachment_id,
+            )?)
+    {
+        return Ok(Some(Q::PayloadConflict));
+    }
     conn.execute(
-        "INSERT INTO rcs_media_receive(message_id,attachment_index,attachment_id,state,media_type,display_name,plaintext_bytes) VALUES(?,?,?,?,?,?,?) ON CONFLICT(message_id,attachment_index) DO UPDATE SET state=excluded.state,attachment_id=COALESCE(excluded.attachment_id,rcs_media_receive.attachment_id)",
+        "INSERT INTO rcs_media_receive(message_id,attachment_index,attachment_id,state,media_type,display_name,plaintext_bytes) VALUES(?,?,?,?,?,?,?) ON CONFLICT(message_id,attachment_index) DO UPDATE SET state=excluded.state,attachment_id=COALESCE(excluded.attachment_id,rcs_media_receive.attachment_id),media_type=COALESCE(rcs_media_receive.media_type,excluded.media_type),display_name=COALESCE(rcs_media_receive.display_name,excluded.display_name),plaintext_bytes=COALESCE(rcs_media_receive.plaintext_bytes,excluded.plaintext_bytes)",
         params![
             message_id,
             i64::from(attachment_index),
