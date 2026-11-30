@@ -87,14 +87,13 @@ describe("reaction bar Reply", () => {
     expect(bar.querySelector("[data-reaction-route-label]")).toBeNull();
   });
 
-  it("puts Reply first on the text route, ahead of the passive Text tag", () => {
+  it("puts Reply first, then the divider and the quick emoji, with no Text tag on the text route", () => {
     const { bar } = renderBar({ route: "text" });
     const [first, second, third] = Array.from(bar.children);
     expect(first).toHaveAttribute("data-reaction-reply");
     expect(second).toHaveAttribute("data-reaction-divider");
-    expect(third).toHaveAttribute("data-reaction-route-label", "text");
-    expect(third.tagName).toBe("SPAN");
-    expect(third).toHaveTextContent("Text");
+    expect(third).toHaveAttribute("data-reaction-quick", "thumbs-up");
+    expect(bar.querySelector("[data-reaction-route-label]")).toBeNull();
   });
 
   it("names Reply for your own message", () => {
@@ -133,6 +132,12 @@ describe("reaction bar Reply", () => {
     expect(screen.getByRole("toolbar")).toHaveAttribute("aria-label", "React to message from Alex");
   });
 
+  it("shows the text-route disclosure in the capture bar when More emoji opens", () => {
+    renderBar({ route: "text" });
+    fireEvent.click(screen.getByRole("button", { name: "More emoji" }));
+    expect(document.getElementById("message-reaction-capture-hint")).toHaveTextContent("Sends as a text message.");
+  });
+
   it("keeps the Reply label visible when the list has room", () => {
     const { bar } = renderBar({ listWidth: 771 });
     expect(bar).not.toHaveAttribute("data-reply-compact");
@@ -140,7 +145,7 @@ describe("reaction bar Reply", () => {
   });
 
   it("shows Reply as an icon with its accessible name when the list is too narrow for the label", () => {
-    const { bar } = renderBar({ route: "text", listWidth: 240 });
+    const { bar } = renderBar({ route: "text", listWidth: 200 });
     const reply = screen.getByRole("button", { name: "Reply to Alex" });
     expect(bar).toHaveAttribute("data-reply-compact");
     expect(reply).not.toHaveTextContent("Reply");

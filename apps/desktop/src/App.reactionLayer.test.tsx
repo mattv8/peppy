@@ -234,7 +234,7 @@ describe("reaction layer", () => {
     await openConversation("conv-reaction-text");
     keyOpen("reaction-text-incoming");
     expect(bar()).toHaveAttribute("data-reaction-route", "text");
-    expect(document.querySelector('[data-reaction-route-label="text"]')).toHaveTextContent("Text");
+    expect(document.querySelector("[data-reaction-route-label]")).toBeNull();
     expect(document.querySelector('[data-reaction-quick="thumbs-up"]')).not.toHaveAttribute("aria-pressed");
     fireEvent.click(document.querySelector('[data-reaction-quick="thumbs-up"]')!);
     expect(bridge.react_to_message).toHaveBeenCalledWith({ messageId: "reaction-text-incoming", emoji: "👍" });

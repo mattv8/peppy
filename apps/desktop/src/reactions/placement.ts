@@ -13,7 +13,7 @@ export type ReactionPlacementInput = {
   viewport: { top: number; bottom: number };
   /** The sender label above a group row's first bubble. The bar starts to its right when they would overlap. */
   label?: ReactionRect;
-  /** Measured bar size for the current route, pointer and width (see barMetrics). */
+  /** Measured bar size for the current pointer and width (see barMetrics). */
   width: number;
   height: number;
   /** How far the bar may overlap each edge without reaching text or a control. */
@@ -88,15 +88,12 @@ function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(value, Math.max(min, max)));
 }
 
-export type BarRoute = "native" | "text";
-export type BarMetricsInput = { route: BarRoute; coarse: boolean; listWidth: number; capture?: boolean; canReply?: boolean };
+export type BarMetricsInput = { coarse: boolean; listWidth: number; capture?: boolean; canReply?: boolean };
 export type BarMetrics = { width: number; height: number; quick: number; compactReply: boolean };
 
-/** The Text tag on the SMS/MMS route: 52px, measured from its icon, label and padding. */
-const SEGMENT_WIDTH = 52;
 /**
  * The Reply label button plus its divider: 63px (6px left padding, 14px icon, 4px gap, "Reply" at 12px
- * about 31px, 8px right padding) and the 1px divider with 2px margins on each side. Both routes have it.
+ * about 31px, 8px right padding) and the 1px divider with 2px margins on each side.
  */
 const REPLY_SEGMENT_WIDTH = 68;
 /** The icon-only Reply: a 28px square (44px coarse) and the same divider. Used when the label does not fit. */
@@ -115,10 +112,10 @@ function replySegmentWidth(coarse: boolean, compactReply: boolean): number {
   return coarse ? REPLY_ICON_COARSE_SEGMENT_WIDTH : REPLY_ICON_SEGMENT_WIDTH;
 }
 
-function barWidth(route: BarRoute, coarse: boolean, quick: number, replySegment: number): number {
+function barWidth(coarse: boolean, quick: number, replySegment: number): number {
   const button = coarse ? 44 : 28;
   const buttonRow = (quick + 1) * button + quick * 2 + 4;
-  return buttonRow + replySegment + (route === "text" ? SEGMENT_WIDTH : 0);
+  return buttonRow + replySegment;
 }
 
 /**
@@ -128,18 +125,18 @@ function barWidth(route: BarRoute, coarse: boolean, quick: number, replySegment:
  * it tries the icon-only Reply the same way. If still nothing fits, it returns the minimal bar: 3 quick reactions
  * and the icon-only Reply, which may be wider than the list.
  */
-export function barMetrics({ route, coarse, listWidth, capture = false, canReply = true }: BarMetricsInput): BarMetrics {
+export function barMetrics({ coarse, listWidth, capture = false, canReply = true }: BarMetricsInput): BarMetrics {
   const height = coarse ? 48 : 32;
   if (capture) return { width: CAPTURE_WIDTH, height: coarse ? 104 : 88, quick: 0, compactReply: false };
   if (!canReply) {
-    const quick = QUICK_CHOICES.find((count) => barWidth(route, coarse, count, 0) + LIST_INSET <= listWidth) ?? MINIMAL_QUICK;
-    return { width: barWidth(route, coarse, quick, 0), height, quick, compactReply: false };
+    const quick = QUICK_CHOICES.find((count) => barWidth(coarse, count, 0) + LIST_INSET <= listWidth) ?? MINIMAL_QUICK;
+    return { width: barWidth(coarse, quick, 0), height, quick, compactReply: false };
   }
   for (const compactReply of [false, true]) {
     for (const quick of QUICK_CHOICES) {
-      const width = barWidth(route, coarse, quick, replySegmentWidth(coarse, compactReply));
+      const width = barWidth(coarse, quick, replySegmentWidth(coarse, compactReply));
       if (width + LIST_INSET <= listWidth) return { width, height, quick, compactReply };
     }
   }
-  return { width: barWidth(route, coarse, MINIMAL_QUICK, replySegmentWidth(coarse, true)), height, quick: MINIMAL_QUICK, compactReply: true };
+  return { width: barWidth(coarse, MINIMAL_QUICK, replySegmentWidth(coarse, true)), height, quick: MINIMAL_QUICK, compactReply: true };
 }
