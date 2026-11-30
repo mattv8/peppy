@@ -713,6 +713,69 @@ class RcsReceiveCoordinatorTest {
         assertEquals(listOf(265L), records.map { it.substringAfter("29=").toLong() })
     }
 
+    @Test fun `live reaction ingest that changes the set requests one gateway upload`() {
+        val uploads = AtomicInteger()
+        val ordinaryUploads = AtomicInteger()
+        coordinator(FakeCore(listOf(conv("core-a", "google-a"))), requestUpload = { ordinaryUploads.incrementAndGet() }, requestReactionUpload = { uploads.incrementAndGet() })
+            .receive(reactedLiveRecord("google-a"))
+        assertEquals(1, uploads.get())
+        assertEquals(0, ordinaryUploads.get())
+    }
+
+    @Test fun `live reaction ingest that core does not enqueue requests no upload`() {
+        val uploads = AtomicInteger()
+        val core = FakeCore(listOf(conv("core-a", "google-a"))).apply { reactionIngestResult = false }
+        val ordinaryUploads = AtomicInteger()
+        coordinator(core, requestUpload = { ordinaryUploads.incrementAndGet() }, requestReactionUpload = { uploads.incrementAndGet() }).receive(reactedLiveRecord("google-a"))
+        assertEquals(1, core.reactionIngests.size)
+        assertEquals(0, uploads.get())
+        assertEquals(0, ordinaryUploads.get())
+    }
+
+    @Test fun `historical reaction ingest that changes the set requests one gateway upload`() {
+        val uploads = AtomicInteger()
+        val ordinaryUploads = AtomicInteger()
+        val google = FakeGoogle(emptyMap()).apply { fetchHook = { _, _ -> reactedGapPage("google-a", sentAtMs = BASE + 1) } }
+
+        assertEquals(
+            RcsRecoveryResult.COMPLETE,
+            coordinator(FakeCore(listOf(conv("core-a", "google-a"))), requestUpload = { ordinaryUploads.incrementAndGet() }, requestReactionUpload = { uploads.incrementAndGet() })
+                .resumeConversation(google, "google-a"),
+        )
+        assertEquals(1, uploads.get())
+        assertEquals(0, ordinaryUploads.get())
+    }
+
+    @Test fun `historical reaction ingest that core does not enqueue requests no upload`() {
+        val uploads = AtomicInteger()
+        val ordinaryUploads = AtomicInteger()
+        val google = FakeGoogle(emptyMap()).apply { fetchHook = { _, _ -> reactedGapPage("google-a", sentAtMs = BASE + 1) } }
+        val core = FakeCore(listOf(conv("core-a", "google-a"))).apply { reactionIngestResult = false }
+
+        assertEquals(RcsRecoveryResult.COMPLETE, coordinator(core, requestUpload = { ordinaryUploads.incrementAndGet() }, requestReactionUpload = { uploads.incrementAndGet() }).resumeConversation(google, "google-a"))
+        assertEquals(1, core.reactionIngests.size)
+        assertEquals(0, uploads.get())
+        assertEquals(0, ordinaryUploads.get())
+    }
+
+    @Test fun `mixed historical reactions and invalidation request only one upload`() {
+        val uploads = AtomicInteger()
+        val reactionUploads = AtomicInteger()
+        val core = FakeCore(listOf(conv("core-a", "google-a")))
+        val google = FakeGoogle(emptyMap()).apply {
+            fetchHook = { _, _ ->
+                JSONObject(reactedGapPage("google-a", BASE + 1))
+                    .put("signals", JSONArray().put(JSONObject().put("google_conversation_id", "google-a").put("sent_at_ms", BASE + 2)))
+                    .toString()
+            }
+        }
+
+        assertEquals(RcsRecoveryResult.ABORTED, coordinator(core, requestUpload = { uploads.incrementAndGet() }, requestReactionUpload = { reactionUploads.incrementAndGet() }).resumeConversation(google, "google-a"))
+        assertEquals(1, core.reactionIngests.size)
+        assertEquals(1, uploads.get())
+        assertEquals(0, reactionUploads.get())
+    }
+
     @Test fun `history signal that invalidates requests one upload after its abort diagnostics`() {
         val now = BASE + 24 * HOUR
         val records = mutableListOf<String>()
@@ -1103,6 +1166,7 @@ class RcsReceiveCoordinatorTest {
         nowMs: () -> Long = System::currentTimeMillis,
         elapsedMs: () -> Long = SystemClock::elapsedRealtime,
         requestUpload: () -> Unit = {},
+        requestReactionUpload: () -> Unit = {},
     ) = RcsReceiveCoordinator(
         ApplicationProvider.getApplicationContext(),
         core,
@@ -1112,6 +1176,7 @@ class RcsReceiveCoordinatorTest {
         nowMs,
         elapsedMs,
         requestUpload,
+        requestReactionUpload,
     )
 
     private fun assertRecoveryAbort(code: Long, recoveryAbort: Boolean = true, action: () -> RcsRecoveryResult): RcsRecoveryResult {
@@ -1203,6 +1268,7 @@ private class FakeCore(initial: List<Conv>) : RcsReceiveCore {
     val clears = AtomicInteger()
     val invalidations = Collections.synchronizedList(mutableListOf<Pair<String, Long?>>())
     val reactionIngests = Collections.synchronizedList(mutableListOf<ReactionIngest>())
+    var reactionIngestResult = true
 
     fun conversation(conversationId: String): Conv = conversations.single { it.conversationId == conversationId }
 
@@ -1257,7 +1323,7 @@ private class FakeCore(initial: List<Conv>) : RcsReceiveCore {
 
     override fun ingestReactions(googleConversationId: String, googleMessageId: String, reactions: List<NativeRcsReactionEntry>, observedAtMs: Long): Boolean = used {
         reactionIngests += ReactionIngest(googleConversationId, googleMessageId, reactions)
-        true
+        reactionIngestResult
     }
 
     override fun invalidate(context: NativeRcsReceiveContext, googleId: String, eventAtMs: Long?): Boolean = used {
@@ -1393,6 +1459,29 @@ private fun groupRecord(googleId: String, senderAddress: String? = null, senderU
     .toString()
 
 private data class ReactionIngest(val googleConversationId: String, val googleMessageId: String, val reactions: List<NativeRcsReactionEntry>)
+
+/** A live record carrying a reaction set, as Go projects it. */
+private fun reactedLiveRecord(googleId: String) = JSONObject(liveRecord(googleId, messageId = "reacted-1")).apply {
+    getJSONObject("record").put("reactions", JSONArray()
+        .put(JSONObject().put("emoji", "👍").put("is_self", true).put("addresses", JSONArray()).put("unresolved_actors", 0)))
+}.toString()
+
+/** A one-page gap fetch holding a single record that carries a reaction set and completes the traversal. */
+private fun reactedGapPage(googleId: String, sentAtMs: Long) = JSONObject()
+    .put("code", "ok")
+    .put("records", JSONArray().put(JSONObject()
+        .put("google_message_id", "reacted-1")
+        .put("google_conversation_id", googleId)
+        .put("direction", "incoming")
+        .put("body", "synthetic body")
+        .put("sent_at_ms", sentAtMs)
+        .put("status", "delivered")
+        .put("tmp_id", "tmp-1")
+        .put("rcs_reported", true)
+        .put("reactions", JSONArray().put(JSONObject().put("emoji", "👍").put("is_self", true).put("addresses", JSONArray()).put("unresolved_actors", 0)))))
+    .put("signals", JSONArray())
+    .put("has_more", false)
+    .toString()
 
 private fun liveRecord(googleId: String, sentAtMs: Long = BASE, messageId: String = "message-1") = JSONObject()
     .put("code", "ok")
