@@ -174,6 +174,23 @@ func sampleContacts(_ count: Int) -> [PlatformContact] {
 @Suite(.serialized) struct ContactsIntegrationTests {
     let passphrase = "io synthetic vault passphrase"
 
+    @Test func missingHistorySweepsPhotosWithoutDeletingAbsentContacts() async throws {
+        let owner = try await owner(sampleContacts(2))
+        #expect((try await owner.run()).authoritative)
+        let image = try #require(syntheticImage())
+        await owner.provider.configure {
+            $0.historyUnavailable = true
+            $0.book.removeAll { $0.id == "os-c0" }
+            $0.photos["os-c1"] = image
+        }
+        let report = try await owner.run()
+        #expect(!report.authoritative && report.deleted == 0)
+        #expect(report.photosCaptured == 1)
+        let contacts = try owner.view()
+        #expect(contacts.count == 2)
+        #expect(contacts.contains { ($0["photo"] as? [String: Any])?["attachment_id"] != nil })
+    }
+
     @Test func missingHistoryNeverAuthorizesResumedScan() async throws {
         let owner = try await owner(sampleContacts(201))
         #expect(!(try await owner.run()).authoritative)

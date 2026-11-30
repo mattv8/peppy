@@ -577,6 +577,47 @@ class GatewaySyncTest : GatewayTestBase() {
     }
 
     @Test
+    fun resumedContactRepairManifestFallbackPreservesReplayVerifiedCut() {
+        val client = live()
+        client.requestContactRepair()
+        snapshotCompactionSupported = true
+        snapshotCompactionActive = true
+        snapshotManifestSupported = true
+        val (_, history) = desktopCommandEnvelope(SimRoutes.routeId(3), "repair history")
+        val (liveCommand, liveWire) = desktopCommandEnvelope(SimRoutes.routeId(3), "new live command")
+        serveEventPages(listOf(record(1, history)))
+        snapshot = JSONArray().put(record(1, history))
+        var elapsed = 0L
+        manifestResponder = {
+            elapsed = GatewaySync.SNAPSHOT_STAGE_BUDGET_MS + 1
+            LoopbackHttpServer.Response(200, JSONObject().put("entries", manifestAfter(it)).toString())
+        }
+
+        val first = sync(client, elapsedMs = { elapsed }).run()
+        assertNull(first.failure)
+        assertNotNull(client.snapshotProgress())
+        assertEquals("1", client.receiveCursor())
+
+        snapshot.put(record(2, liveWire))
+        serveEventPages(listOf(record(1, history), record(2, liveWire)))
+        brokenManifestPages += LoopbackHttpServer.Response(404)
+        brokenRecordPages += LoopbackHttpServer.Response(200, JSONObject().put("records", JSONArray().put(record(1, history))).toString())
+        manifestResponder = null
+        elapsed = 0L
+        requests.clear()
+        val carrier = FakeCarrier()
+        val second = sync(client, carrier, elapsedMs = { elapsed }).run()
+
+        assertNull(second.failure)
+        assertEquals(1, requests.count { it.first == "GET /v1/snapshot" })
+        assertTrue(requests.any { it.first.startsWith("GET /v1/snapshot/records?high_water=1") })
+        assertEquals("1", client.receiveCursor())
+        assertNull(sync(client, carrier).run().failure)
+        assertEquals(1, carrier.calls.size)
+        assertEquals(liveCommand, CallbackIdentity.parse(shadowOf(carrier.calls.single().sent.first()).savedIntent.data)!!.commandId)
+    }
+
+    @Test
     fun restoreRecoveryNeverRequestsTheManifest() {
         val client = live()
         val (_, wire) = desktopCommandEnvelope(SimRoutes.routeId(3), "restore history")

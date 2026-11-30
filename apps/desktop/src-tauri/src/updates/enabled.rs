@@ -363,6 +363,13 @@ impl UpdateManager {
             manifest: update.raw_json.clone(),
             payload: String::new(),
         };
+        let persistence = self
+            .0
+            .lock()
+            .map_err(|_| BridgeError::host_state())?
+            .persistence
+            .clone();
+        let _guard = persistence.lock().map_err(|_| BridgeError::host_state())?;
         let path = cache::commit_cached(&root, &cached, &verified_path)?;
         Ok(Some(StagedUpdate { update, path }))
     }
@@ -463,13 +470,10 @@ impl UpdateManager {
             inner.status.progress_percent = None;
             inner.status.message =
                 Some("Update verification failed; check for updates to download it again.".into());
-            let root = (inner.operation == Operation::Idle)
-                .then(|| inner.root.clone())
-                .flatten();
-            (root, inner.app.clone())
+            (inner.root.clone(), inner.app.clone())
         };
         if let Some(root) = root {
-            let _ = cache::remove_cached(&root);
+            let _ = cache::remove_staged_path(&root, &stage.path);
         }
         if let Some(app) = app {
             self.emit(&app);
@@ -1363,6 +1367,55 @@ mod tests {
             );
             STANDARD.encode(text)
         }
+    }
+
+    #[test]
+    fn failed_verification_preserves_replacement_and_active_download() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = cache::directory(temp.path());
+        let old_dir = dir
+            .join("generations")
+            .join(uuid::Uuid::new_v4().to_string());
+        let new_dir = dir
+            .join("generations")
+            .join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&new_dir).unwrap();
+        let old_path = old_dir.join("payload");
+        let new_path = new_dir.join("payload");
+        std::fs::write(&old_path, b"test").unwrap();
+        std::fs::write(&new_path, b"replacement").unwrap();
+        let stage = signed_staged_update(old_path.clone());
+        std::fs::write(&old_path, b"tampered").unwrap();
+        let partial = dir.join(format!(".payload-{}.partial", uuid::Uuid::new_v4()));
+        std::fs::write(&partial, b"download").unwrap();
+        let pending = cache::CachedUpdate {
+            version: "2.0.1".into(),
+            channel: "stable".into(),
+            package_kind: "app".into(),
+            manifest: serde_json::json!({}),
+            payload: new_path
+                .strip_prefix(&dir)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .into(),
+        };
+        std::fs::write(
+            dir.join("pending.json"),
+            serde_json::to_vec(&pending).unwrap(),
+        )
+        .unwrap();
+        let mut inner = state();
+        inner.root = Some(temp.path().to_path_buf());
+        inner.staged = Some(stage.clone());
+        inner.operation = Operation::Checking;
+        let manager = UpdateManager(Arc::new(Mutex::new(inner)));
+        assert!(manager.verify_staged(&stage).is_err());
+        assert!(!old_dir.exists());
+        assert!(new_path.exists());
+        assert!(partial.exists());
+        assert!(dir.join("pending.json").exists());
     }
 
     #[test]

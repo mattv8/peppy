@@ -616,15 +616,22 @@ class GatewaySync(
     }
 
     private fun receive(): Boolean {
-        fun stageForReceive(progress: NativeSnapshotProgress): Boolean {
-            return when (stage(progress, NativeSnapshotPurpose.RESYNC, detectOwnRecords = false)) {
+        fun stageForReceive(progress: NativeSnapshotProgress, verifiedCut: JSONObject? = null): Boolean {
+            return when (stage(progress, NativeSnapshotPurpose.RESYNC, detectOwnRecords = false, verifiedCut = verifiedCut)) {
                 Stage.STAGING -> (client.snapshotProgress()?.receivedRecords ?: 0uL) > progress.receivedRecords
                 Stage.DEFERRED -> false
                 else -> true // A finished generation still has to drain.
             }
         }
         client.snapshotProgress()?.let {
-            return stageForReceive(it)
+            val verifiedCut = if (client.contactRepairRequired() && it.highWater == client.receiveCursor()) {
+                JSONObject()
+                    .put("high_water_cursor", it.highWater)
+                    .put("record_count", it.expectedRecords.toString())
+                    .put("compaction_supported", it.serverCompactionGeneration != null)
+                    .apply { it.serverCompactionGeneration?.let { generation -> put("compaction_generation", generation) } }
+            } else null
+            return stageForReceive(it, verifiedCut)
         }
         repeat(RECEIVE_PAGES) { pageIndex ->
             if (pageIndex > 0) ensureEffectsPermitted()

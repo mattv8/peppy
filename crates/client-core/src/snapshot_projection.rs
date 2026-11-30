@@ -303,7 +303,7 @@ pub(crate) fn on_publish(
                 generation,
                 high_water,
                 if records == 0 { "staging" } else { "draining" },
-                if records == 0 { Some(0_i64) } else { None }
+                0_i64
             ],
         )?;
     } else {
@@ -348,7 +348,7 @@ pub(crate) fn retain(
         )?;
         if inserted > 0 {
             conn.execute(
-                "UPDATE projection_generations SET remaining=COALESCE(remaining,0)+1 WHERE generation=? AND state='draining'",
+                "UPDATE projection_generations SET remaining=remaining+1 WHERE generation=? AND state='draining'",
                 params![generation],
             )?;
         }
@@ -564,7 +564,7 @@ pub(crate) fn isolate_snapshot_rcs_event(
 /// `drain_snapshot` hook once the generation's last record reached the journal.
 pub(crate) fn drained(conn: &Connection, generation: i64) -> Result<(), Error> {
     conn.execute(
-        "UPDATE projection_generations SET state='staging',remaining=COALESCE(remaining,0) WHERE generation=? AND state='draining'",
+        "UPDATE projection_generations SET state='staging' WHERE generation=? AND state='draining'",
         params![generation],
     )?;
     Ok(())
@@ -3163,6 +3163,45 @@ mod tests {
         envelope.ciphertext = [encrypted.nonce.as_slice(), &encrypted.ciphertext].concat();
         let mut store = client.lock().unwrap();
         let (conn, ctx) = store.parts();
+        // A generation already draining at upgrade has an unknown retained count.
+        conn.execute(
+            "INSERT INTO projection_generations(generation,high_water,state,remaining) VALUES(99,3,'draining',NULL)",
+            [],
+        )
+        .unwrap();
+        let wire = serde_json::to_vec(&envelope).unwrap();
+        for cursor in 1..=3 {
+            conn.execute(
+                "INSERT INTO journal(cursor,wire,status) VALUES(?,?,'pending')",
+                params![cursor, &wire],
+            )
+            .unwrap();
+            if cursor < 3 {
+                conn.execute(
+                    "INSERT INTO projection_retained(generation,cursor) VALUES(99,?)",
+                    [cursor],
+                )
+                .unwrap();
+            }
+        }
+        retain(conn, 99, 3, &wire).unwrap();
+        drained(conn, 99).unwrap();
+        for expected_remaining in [2, 1, 0] {
+            let mut report = crate::ApplyReport::default();
+            advance(conn, &ctx, 1, &mut report).unwrap();
+            assert_eq!(report.drained, 1);
+            assert_eq!(report.snapshot_remaining, expected_remaining);
+        }
+        assert_eq!(
+            conn.query_row(
+                "SELECT state FROM projection_generations WHERE generation=99",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "promoted"
+        );
+        conn.execute_batch("DELETE FROM projection_retained WHERE generation=99; DELETE FROM projection_generations WHERE generation=99; DELETE FROM journal WHERE cursor<=3;").unwrap();
         assert_eq!(supersede_omitted_rcs_metadata(conn, &ctx, 10).unwrap(), 0);
         conn.execute(
             "INSERT INTO projection_generations(generation,high_water,state) VALUES(1,2,'failed')",

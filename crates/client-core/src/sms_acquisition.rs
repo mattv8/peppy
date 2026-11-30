@@ -309,7 +309,7 @@ impl Client {
             tx.commit()?;
             return Ok(acquisition);
         }
-        if pending_queue_full(&tx, &input, limits, None)? {
+        if pending_queue_full(&tx, crate::json(&input)?.len(), limits, None)? {
             return Err(Error::SmsCapacity);
         }
         if input.imported && recovery_capacity_reached(&tx, limits)? {
@@ -1475,12 +1475,15 @@ fn refresh(
             Some(SMS_REASON_INVALID.to_owned()),
         )
     };
-    if representable && pending_queue_full(conn, &input, limits, Some(&existing.acquisition_id))? {
+    let encoded = crate::json(&input)?;
+    if representable
+        && pending_queue_full(conn, encoded.len(), limits, Some(&existing.acquisition_id))?
+    {
         return Err(Error::SmsCapacity);
     }
     conn.execute(
         "UPDATE sms_acquisitions SET input=?,evidence_time_ms=?,state=?,reason=? WHERE acquisition_id=?",
-        params![crate::json(&input)?, evidence_time(&input), state.code(), reason, existing.acquisition_id],
+        params![&encoded, evidence_time(&input), state.code(), reason, existing.acquisition_id],
     )?;
     existing.input = input;
     existing.state = state;
@@ -1498,17 +1501,10 @@ fn supersede(conn: &Connection, input: &SmsAcquisitionInput) -> Result<(), Error
 }
 fn pending_queue_full(
     conn: &Connection,
-    input: &SmsAcquisitionInput,
+    new_bytes: usize,
     limits: &Limits,
     replacing: Option<&str>,
 ) -> Result<bool, Error> {
-    let (count, bytes): (i64, i64) = conn.query_row(
-        &format!("SELECT COUNT(*),COALESCE(SUM(length(CAST(input AS BLOB))),0) FROM sms_acquisitions WHERE state='pending' AND COALESCE(reason,'') NOT IN {PARKED}"),
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let count = usize::try_from(count).map_err(|_| Error::Database)?;
-    let bytes = usize::try_from(bytes).map_err(|_| Error::Database)?;
     let old_bytes: Option<i64> = match replacing {
         Some(id) => conn.query_row(
             &format!("SELECT length(CAST(input AS BLOB)) FROM sms_acquisitions WHERE acquisition_id=? AND state='pending' AND COALESCE(reason,'') NOT IN {PARKED}"),
@@ -1521,7 +1517,16 @@ fn pending_queue_full(
         .map(usize::try_from)
         .transpose()
         .map_err(|_| Error::Database)?;
-    let new_bytes = crate::json(input)?.len();
+    if old_bytes.is_some_and(|old| new_bytes <= old) {
+        return Ok(false);
+    }
+    let (count, bytes): (i64, i64) = conn.query_row(
+        &format!("SELECT COUNT(*),COALESCE(SUM(length(CAST(input AS BLOB))),0) FROM sms_acquisitions WHERE state='pending' AND COALESCE(reason,'') NOT IN {PARKED}"),
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let count = usize::try_from(count).map_err(|_| Error::Database)?;
+    let bytes = usize::try_from(bytes).map_err(|_| Error::Database)?;
     Ok((old_bytes.is_none() && count >= limits.pending)
         || (new_bytes > old_bytes.unwrap_or(0)
             && bytes
@@ -1845,6 +1850,31 @@ mod tests {
             provider_read: None,
             source_row_fingerprint: format!("fp-{id}"),
         }
+    }
+
+    #[test]
+    fn pending_refresh_at_capacity_allows_same_size_but_rejects_growth() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = client(&dir);
+        let row = history_row(1);
+        let limits = Limits {
+            pending: 1,
+            pending_bytes: crate::json(&row).unwrap().len(),
+            recovery_records: u64::MAX,
+            recovery_bytes: u64::MAX,
+        };
+        client
+            .begin_sms_acquisition_with(row.clone(), &limits)
+            .unwrap();
+        client
+            .begin_sms_acquisition_with(row.clone(), &limits)
+            .unwrap();
+        let mut larger = row;
+        larger.body.push_str(" more");
+        assert_eq!(
+            client.begin_sms_acquisition_with(larger, &limits),
+            Err(Error::SmsCapacity)
+        );
     }
 
     #[test]

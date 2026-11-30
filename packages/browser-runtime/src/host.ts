@@ -1934,17 +1934,33 @@ export async function browserOrigins(
   const fallback = { logicalOrigin: fetchBase, fetchBase };
   const bounded = boundedSignal(lifetime, WEB_CONFIG_TIMEOUT_MS);
   try {
-    const response = await fetch("/web/config.json", { credentials: "omit", signal: bounded.signal });
-    if (!response.ok) return fallback;
-    const config: unknown = await response.json();
-    const apiOrigin = typeof config === "object" && config !== null ? (config as { apiOrigin?: unknown }).apiOrigin : undefined;
-    const accountUrl = typeof config === "object" && config !== null ? (config as { accountUrl?: unknown }).accountUrl : undefined;
-    const parsed = typeof apiOrigin === "string" ? new URL(apiOrigin) : undefined;
+    let response: Response;
+    try {
+      response = await fetch("/web/config.json", { credentials: "omit", signal: bounded.signal });
+    } catch {
+      if (lifetime.aborted) throw new TransportError("cancelled");
+      throw new TransportError("offline");
+    }
+    if (response.status === 404 || response.status === 405) return fallback;
+    if (!response.ok) throw new TransportError("status", response.status);
+    let config: unknown;
+    try {
+      config = await response.json();
+    } catch (error) {
+      if (lifetime.aborted) throw new TransportError("cancelled");
+      if (bounded.signal.aborted) throw new TransportError("offline");
+      throw new TransportError(error instanceof SyntaxError ? "invalid" : "offline");
+    }
+    if (typeof config !== "object" || config === null || Array.isArray(config)) throw new TransportError("invalid");
+    const { apiOrigin, accountUrl } = config as { apiOrigin?: unknown; accountUrl?: unknown };
+    let parsed: URL | undefined;
+    try {
+      parsed = typeof apiOrigin === "string" ? new URL(apiOrigin) : undefined;
+    } catch {
+      throw new TransportError("invalid");
+    }
     if (!parsed || parsed.protocol !== "https:" || parsed.username || parsed.password) return fallback;
     return { logicalOrigin: parsed.origin, fetchBase, accountOrigin: httpsOrigin(accountUrl) };
-  } catch {
-    if (lifetime.aborted) throw new TransportError("cancelled");
-    return fallback;
   } finally {
     bounded.dispose();
   }

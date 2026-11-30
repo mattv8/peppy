@@ -26,11 +26,37 @@ describe("browserOrigins", () => {
     vi.unstubAllGlobals();
   });
 
-  it("falls back to the same origin when /web/config.json never answers within the deadline", async () => {
+  it("fails offline when /web/config.json never answers within the deadline", async () => {
     vi.stubGlobal("fetch", stalledFetch());
     const pending = browserOrigins(new AbortController().signal);
+    const result = expect(pending).rejects.toMatchObject({ kind: "offline" });
     await vi.advanceTimersByTimeAsync(5_000);
-    await expect(pending).resolves.toEqual({ logicalOrigin: origin, fetchBase: origin });
+    await result;
+  });
+
+  it("rejects server errors", async () => {
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>(async () => new Response(null, { status: 503 })));
+    await expect(browserOrigins(new AbortController().signal)).rejects.toMatchObject({ kind: "status", status: 503 });
+  });
+
+  it.each([404, 405])("falls back for absent config (%i)", async status => {
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>(async () => new Response(null, { status })));
+    await expect(browserOrigins(new AbortController().signal)).resolves.toEqual({ logicalOrigin: origin, fetchBase: origin });
+  });
+
+  it.each([{}, { apiOrigin: "http://127.0.0.1" }])("falls back for community config %j", async config => {
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>(async () => new Response(JSON.stringify(config))));
+    await expect(browserOrigins(new AbortController().signal)).resolves.toEqual({ logicalOrigin: origin, fetchBase: origin });
+  });
+
+  it.each(["{", "null", "[]", JSON.stringify({ apiOrigin: "not a url" })])("rejects invalid config %s", async body => {
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>(async () => new Response(body)));
+    await expect(browserOrigins(new AbortController().signal)).rejects.toMatchObject({ kind: "invalid" });
+  });
+
+  it("fails offline on a network error", async () => {
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>(async () => { throw new TypeError("network"); }));
+    await expect(browserOrigins(new AbortController().signal)).rejects.toMatchObject({ kind: "offline" });
   });
 
   it("applies a valid hosted config that arrives before the deadline", async () => {
@@ -62,5 +88,6 @@ describe("browserOrigins", () => {
     const pending = browserOrigins(lifetime.signal);
     lifetime.abort();
     await expect(pending).rejects.toBeInstanceOf(TransportError);
+    await expect(pending).rejects.toMatchObject({ kind: "cancelled" });
   });
 });

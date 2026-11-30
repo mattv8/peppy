@@ -115,6 +115,10 @@ fn retire_book(
         "UPDATE contact_scan_holds SET status='stale' WHERE book_id=? AND status='awaiting_approval'",
         [book_id],
     )?;
+    tx.execute(
+        "DELETE FROM contact_hold_members WHERE book_id=?",
+        [book_id],
+    )?;
     close_requests(tx, ctx, book_id)?;
     crate::contact_sync_requests::end_for_retired_book(tx, ctx, book_id)?;
     let live: Vec<String> = tx
@@ -160,4 +164,69 @@ fn close_requests(tx: &Connection, ctx: &Ctx<'_>, book_id: &str) -> Result<(), E
         [book_id],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retirement_removes_only_the_retired_books_hold_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_id = crate::VaultId::new();
+        let device_id = crate::DeviceId::new();
+        let profile = peppy_crypto::KeyProfile::new(vault_id.0, 1).unwrap();
+        let root = peppy_crypto::derive_root_key("correct horse battery staple", &profile).unwrap();
+        let header = peppy_crypto::create_vault_check_header(&root, profile.clone()).unwrap();
+        let client = crate::Client::open(
+            crate::ClientConfig {
+                database_path: dir.path().join("retire.db"),
+                vault_id,
+                device_id,
+            },
+            crate::DatabaseKey::new(&[8; 32]).unwrap(),
+        )
+        .unwrap();
+        client
+            .unlock(&profile, &header, "correct horse battery staple")
+            .unwrap();
+        client.set_server_compaction_state(true, true).unwrap();
+        let mut store = client.lock().unwrap();
+        let (conn, ctx) = store.parts();
+        let body = json!({"id":"b","owner_device_id":device_id.to_string(),"generation":"1","state":"active"});
+        conn.execute("INSERT INTO contact_books(id,owner_device_id,generation,state,body) VALUES('b',?,1,'active',?)", rusqlite::params![device_id.to_string(), body.to_string()]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO contact_scan_holds VALUES('s','b',1,'[]','awaiting_approval',0);
+            INSERT INTO contact_hold_members VALUES('s','b','c'),('other','other','c');",
+        )
+        .unwrap();
+        retire_book(conn, &ctx, "b", "replacement").unwrap();
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM contact_hold_members WHERE book_id='b'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM contact_hold_members WHERE book_id='other'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT status FROM contact_scan_holds WHERE scan_id='s'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "stale"
+        );
+    }
 }

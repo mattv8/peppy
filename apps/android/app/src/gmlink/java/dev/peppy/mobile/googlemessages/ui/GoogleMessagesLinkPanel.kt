@@ -80,6 +80,7 @@ import dev.peppy.mobile.ui.InfoButton
 import dev.peppy.mobile.ui.ScreenBody
 import dev.peppy.mobile.ui.SettingToggleRow
 import dev.peppy.mobile.ui.theme.PeppyTokens
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -530,20 +531,29 @@ private fun GoogleMessagesLinkPanelContent(
             val handle = (result as? LinkOpenResult.Open)?.handle ?: return@Confirmation
             scope.launch(start = CoroutineStart.UNDISPATCHED) {
                 if (!LinkOperationLock.tryAcquire()) return@launch
-                var persistenceFailed = false
-                var durableUnlink = false
+                val persistenceFailed = AtomicBoolean(false)
+                val durableUnlink = AtomicBoolean(false)
                 try {
                     refreshGeneration++
                     refreshJob?.cancel()
                     busy = true
                     host.beginOwnerUnlink()
-                    withContext(Dispatchers.IO) { handle.unlink() }
-                    durableUnlink = true
+                    withContext(Dispatchers.IO) {
+                        try {
+                            handle.unlink()
+                            durableUnlink.set(true)
+                        } catch (error: kotlinx.coroutines.CancellationException) {
+                            throw error
+                        } catch (error: Exception) {
+                            persistenceFailed.set(error.message == "persist_failed")
+                            durableUnlink.set(error.message == "unlink_remote_failed")
+                        }
+                    }
                 }
                 catch (error: kotlinx.coroutines.CancellationException) { throw error }
                 catch (error: Exception) {
-                    persistenceFailed = error.message == "persist_failed"
-                    durableUnlink = error.message == "unlink_remote_failed"
+                    persistenceFailed.set(error.message == "persist_failed")
+                    durableUnlink.set(error.message == "unlink_remote_failed")
                     // The reloaded status below determines the owner-visible outcome.
                 }
                 finally {
@@ -551,18 +561,18 @@ private fun GoogleMessagesLinkPanelContent(
                         val reloadedStatus = runCatching { reloadAuthoritativeStatus() }.getOrNull()
                         if (reloadedStatus?.state == "unlinked") {
                             val unlinkedRecorded = withContext(Dispatchers.IO) { host.recordUnlinked() }
-                            persistenceFailed = persistenceFailed || !unlinkedRecorded
-                            val sameHandle = durableUnlink && withContext(Dispatchers.IO) {
+                            if (!unlinkedRecorded) persistenceFailed.set(true)
+                            val durableSameHandle = durableUnlink.get() && withContext(Dispatchers.IO) {
                                 (host.open() as? LinkOpenResult.Open)?.handle === handle
                             }
-                            if (unlinkedRecorded && durableUnlink && sameHandle) {
+                            if (unlinkedRecorded && durableSameHandle) {
                                 val completed = withContext(Dispatchers.IO) { host.recordExplicitUnlinkCompleted() }
-                                persistenceFailed = persistenceFailed || !completed
+                                if (!completed) persistenceFailed.set(true)
                             }
                         }
                         setNotice(
                             when {
-                                persistenceFailed -> "persist_failed"
+                                persistenceFailed.get() -> "persist_failed"
                                 reloadedStatus?.state == "unlinked" && reloadedStatus.stopCode.isEmpty() -> "unlinked_done"
                                 reloadedStatus?.state == "unlinked" && reloadedStatus.stopCode == "unlink_remote_failed" -> "unlink_remote_failed"
                                 reloadedStatus?.stopCode == "persist_failed" -> "persist_failed"
