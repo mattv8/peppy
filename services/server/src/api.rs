@@ -1428,7 +1428,7 @@ async fn replay_existing_instance_claim(
     instance_account_admission(
         state,
         peer,
-        b"claim-replay",
+        admission::AdmissionOperation::ClaimReplay,
         "instance_claim_replay_limited",
     )
     .await?;
@@ -1500,7 +1500,13 @@ async fn claim_instance(
 
     // Fresh claims consume a bounded admission before token validation or expensive
     // material/password work. Replays intentionally retain their separate path.
-    instance_account_admission(&state, peer, b"claim", "instance_claim_limited").await?;
+    instance_account_admission(
+        &state,
+        peer,
+        admission::AdmissionOperation::Claim,
+        "instance_claim_limited",
+    )
+    .await?;
     if !fresh_claim_is_authorized(
         state.claim_policy,
         state.setup_window_started,
@@ -1607,7 +1613,13 @@ async fn instance_login(
     if matches!(request.client, ClientKind::Browser) && !instance_origin_matches(&state, &headers) {
         return Err(ApiError(StatusCode::FORBIDDEN, "invalid_origin"));
     }
-    instance_account_admission(&state, peer, b"login", "instance_login_limited").await?;
+    instance_account_admission(
+        &state,
+        peer,
+        admission::AdmissionOperation::Login,
+        "instance_login_limited",
+    )
+    .await?;
     crate::instance::validate_password(&request.admin_password)
         .map_err(|code| ApiError(StatusCode::UNAUTHORIZED, code))?;
     let mut transaction = state
@@ -2099,12 +2111,12 @@ fn reserve_presence_touch(
 ) -> bool {
     let now = std::time::Instant::now();
     let mut touches = touches.lock().expect("presence touch cache lock poisoned");
-    touches.retain(|_, seen| now.duration_since(*seen) <= PRESENCE_TOUCH_CACHE_TTL);
     if touches.get(&(vault_id, device_id)).is_some_and(|seen| {
         now.duration_since(*seen) < Duration::from_secs(crate::presence::TOUCH_SECONDS as u64)
     }) {
         return false;
     }
+    touches.retain(|_, seen| now.duration_since(*seen) <= PRESENCE_TOUCH_CACHE_TTL);
     if touches.len() >= PRESENCE_TOUCH_CACHE_LIMIT {
         touches.clear();
     }
@@ -2344,24 +2356,11 @@ fn claim_policy_error(policy: crate::instance::ClaimPolicy, token: &str) -> ApiE
 pub(super) async fn instance_account_admission(
     state: &ApiState,
     peer: Option<IpAddr>,
-    operation: &[u8],
+    operation: admission::AdmissionOperation,
     code: &'static str,
 ) -> ApiResult<()> {
     let mut admissions = state.instance_account_admissions.lock().await;
-    let source = admission::source_digest(operation, peer);
-    let operation = match operation {
-        b"claim" => admission::AdmissionOperation::Claim,
-        b"claim-replay" => admission::AdmissionOperation::ClaimReplay,
-        b"login" => admission::AdmissionOperation::Login,
-        b"create-vault" => admission::AdmissionOperation::CreateVault,
-        b"vault-request" => admission::AdmissionOperation::VaultRequest,
-        _ => {
-            return Err(ApiError(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "admission_unavailable",
-            ));
-        }
-    };
+    let source = admission::source_digest(operation.as_str().as_bytes(), peer);
     if !admissions.admit(source) {
         return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, code));
     }
@@ -3126,13 +3125,25 @@ fn spawn_wake_maintenance(
                 let response = client.post(url).json(&json!({"wake_credential":credential,"idempotency_id":job_id,"opaque_nonce":nonce})).send().await;
                 let status = response.as_ref().ok().map(|value| value.status());
                 if matches!(status, Some(StatusCode::ACCEPTED)) {
-                    let _ = sqlx::query("DELETE FROM device_wake_jobs WHERE vault_id=$1 AND device_id=$2 AND job_id=$3 AND cursor=$4 AND lease_token=$5").bind(vault).bind(device).bind(job_id).bind(cursor).bind(lease).execute(&db).await;
+                    let result = sqlx::query("DELETE FROM device_wake_jobs WHERE vault_id=$1 AND device_id=$2 AND job_id=$3 AND cursor=$4 AND lease_token=$5").bind(vault).bind(device).bind(job_id).bind(cursor).bind(lease).execute(&db).await;
+                    if wake_settlement(result, "wake_accepted_delete").is_none() {
+                        continue;
+                    }
                 } else if matches!(status, Some(StatusCode::UNAUTHORIZED)) {
-                    let revoked = sqlx::query("UPDATE device_wake_routes SET revoked_at=now() WHERE vault_id=$1 AND device_id=$2 AND route_id=$3 AND generation=$4 AND revoked_at IS NULL").bind(vault).bind(device).bind(route).bind(generation).execute(&db).await.map(|result| result.rows_affected()).unwrap_or(0);
+                    let result = sqlx::query("UPDATE device_wake_routes SET revoked_at=now() WHERE vault_id=$1 AND device_id=$2 AND route_id=$3 AND generation=$4 AND revoked_at IS NULL").bind(vault).bind(device).bind(route).bind(generation).execute(&db).await;
+                    let Some(revoked) = wake_settlement(result, "wake_route_revoke") else {
+                        continue;
+                    };
                     if revoked == 1 {
-                        let _ = sqlx::query("DELETE FROM device_wake_jobs WHERE vault_id=$1 AND device_id=$2 AND job_id=$3 AND cursor=$4 AND lease_token=$5").bind(vault).bind(device).bind(job_id).bind(cursor).bind(lease).execute(&db).await;
+                        let result = sqlx::query("DELETE FROM device_wake_jobs WHERE vault_id=$1 AND device_id=$2 AND job_id=$3 AND cursor=$4 AND lease_token=$5").bind(vault).bind(device).bind(job_id).bind(cursor).bind(lease).execute(&db).await;
+                        if wake_settlement(result, "wake_revoked_delete").is_none() {
+                            continue;
+                        }
                     } else {
-                        let _ = sqlx::query("UPDATE device_wake_jobs SET lease_token=NULL,lease_until=NULL,available_at=now() WHERE vault_id=$1 AND device_id=$2 AND job_id=$3 AND lease_token=$4").bind(vault).bind(device).bind(job_id).bind(lease).execute(&db).await;
+                        let result = sqlx::query("UPDATE device_wake_jobs SET lease_token=NULL,lease_until=NULL,available_at=now() WHERE vault_id=$1 AND device_id=$2 AND job_id=$3 AND lease_token=$4").bind(vault).bind(device).bind(job_id).bind(lease).execute(&db).await;
+                        if wake_settlement(result, "wake_stale_release").is_none() {
+                            continue;
+                        }
                     }
                 } else {
                     let permanent = status.is_some_and(|status| {
@@ -3140,16 +3151,34 @@ fn spawn_wake_maintenance(
                     });
                     let terminal = permanent || attempts + 1 >= WAKE_MAX_ATTEMPTS || !fresh;
                     if terminal {
-                        let _ = sqlx::query("DELETE FROM device_wake_jobs WHERE vault_id=$1 AND device_id=$2 AND job_id=$3 AND cursor=$4 AND lease_token=$5").bind(vault).bind(device).bind(job_id).bind(cursor).bind(lease).execute(&db).await;
-                        tracing::warn!(status = ?status.map(|value| value.as_u16()), "wake relay delivery abandoned");
+                        let result = sqlx::query("DELETE FROM device_wake_jobs WHERE vault_id=$1 AND device_id=$2 AND job_id=$3 AND cursor=$4 AND lease_token=$5").bind(vault).bind(device).bind(job_id).bind(cursor).bind(lease).execute(&db).await;
+                        if wake_settlement(result, "wake_terminal_delete") == Some(1) {
+                            tracing::warn!(status = ?status.map(|value| value.as_u16()), "wake relay delivery abandoned");
+                        }
                     } else {
                         let delay = 2_i64.pow((attempts.max(0) as u32).min(8));
-                        let _ = sqlx::query("UPDATE device_wake_jobs SET attempts=attempts+1,lease_token=NULL,lease_until=NULL,available_at=now()+($4 * interval '1 second') WHERE vault_id=$1 AND device_id=$2 AND job_id=$3 AND lease_token=$5").bind(vault).bind(device).bind(job_id).bind(delay).bind(lease).execute(&db).await;
+                        let result = sqlx::query("UPDATE device_wake_jobs SET attempts=attempts+1,lease_token=NULL,lease_until=NULL,available_at=now()+($4 * interval '1 second') WHERE vault_id=$1 AND device_id=$2 AND job_id=$3 AND lease_token=$5").bind(vault).bind(device).bind(job_id).bind(delay).bind(lease).execute(&db).await;
+                        if wake_settlement(result, "wake_retry_update").is_none() {
+                            continue;
+                        }
                     }
                 }
             }
         }
     });
+}
+
+fn wake_settlement(
+    result: Result<sqlx::postgres::PgQueryResult, sqlx::Error>,
+    operation: &'static str,
+) -> Option<u64> {
+    match result {
+        Ok(result) => Some(result.rows_affected()),
+        Err(error) => {
+            database_unavailable(&error, operation);
+            None
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -5560,13 +5589,22 @@ async fn refresh_keepalive_peers(
     Ok(())
 }
 
+const WS_TERMINAL_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+
+async fn bounded_ws_terminal(write: impl std::future::Future<Output = ()>) {
+    let _ = tokio::time::timeout(WS_TERMINAL_WRITE_TIMEOUT, write).await;
+}
+
 async fn ws_close(socket: &mut WebSocket, code: u16, reason: &'static str) {
-    let _ = socket
-        .send(Message::Close(Some(CloseFrame {
-            code,
-            reason: Utf8Bytes::from_static(reason),
-        })))
-        .await;
+    bounded_ws_terminal(async {
+        let _ = socket
+            .send(Message::Close(Some(CloseFrame {
+                code,
+                reason: Utf8Bytes::from_static(reason),
+            })))
+            .await;
+    })
+    .await;
 }
 
 /// Why a socket stopped; mapped to one close code.
@@ -5581,17 +5619,22 @@ enum WsStop {
 
 impl WsStop {
     async fn close(self, socket: &mut WebSocket) {
-        match self {
-            Self::PolicyDenied => ws_close(socket, 1008, "access_denied").await,
-            Self::Revoked => ws_close(socket, close::REVOKED, "revoked").await,
-            Self::Resync(resync) => {
-                let _ = socket.send(Message::Text(resync.ws_frame().into())).await;
-                ws_close(socket, close::RESYNC_REQUIRED, "resync_required").await;
+        bounded_ws_terminal(async {
+            match self {
+                Self::PolicyDenied => ws_close(socket, 1008, "access_denied").await,
+                Self::Revoked => ws_close(socket, close::REVOKED, "revoked").await,
+                Self::Resync(resync) => {
+                    let _ = socket.send(Message::Text(resync.ws_frame().into())).await;
+                    ws_close(socket, close::RESYNC_REQUIRED, "resync_required").await;
+                }
+                Self::Backpressure => ws_close(socket, close::BACKPRESSURE, "backpressure").await,
+                Self::Database => {
+                    ws_close(socket, close::SERVER_ERROR, "database_unavailable").await
+                }
+                Self::Disconnected => {}
             }
-            Self::Backpressure => ws_close(socket, close::BACKPRESSURE, "backpressure").await,
-            Self::Database => ws_close(socket, close::SERVER_ERROR, "database_unavailable").await,
-            Self::Disconnected => {}
-        }
+        })
+        .await;
     }
 }
 
@@ -6194,6 +6237,68 @@ mod tests {
         assert!(reserve_presence_touch(&touches, vault, device));
         assert!(!reserve_presence_touch(&touches, vault, device));
         assert!(reserve_presence_touch(&touches, vault, Uuid::new_v4()));
+    }
+
+    #[test]
+    fn admission_operation_labels_preserve_source_digest() {
+        for (operation, label) in [
+            (admission::AdmissionOperation::Claim, b"claim".as_slice()),
+            (
+                admission::AdmissionOperation::ClaimReplay,
+                b"claim-replay".as_slice(),
+            ),
+            (admission::AdmissionOperation::Login, b"login".as_slice()),
+            (
+                admission::AdmissionOperation::CreateVault,
+                b"create-vault".as_slice(),
+            ),
+            (
+                admission::AdmissionOperation::VaultRequest,
+                b"vault-request".as_slice(),
+            ),
+        ] {
+            assert_eq!(
+                admission::source_digest(operation.as_str().as_bytes(), None),
+                admission::source_digest(label, None)
+            );
+        }
+    }
+
+    #[test]
+    fn wake_settlement_distinguishes_stale_work_from_database_failure() {
+        assert_eq!(
+            wake_settlement(Ok(sqlx::postgres::PgQueryResult::default()), "test"),
+            Some(0)
+        );
+        assert_eq!(wake_settlement(Err(sqlx::Error::PoolClosed), "test"), None);
+    }
+
+    #[tokio::test]
+    async fn terminal_websocket_write_cannot_wait_forever() {
+        tokio::time::timeout(
+            WS_TERMINAL_WRITE_TIMEOUT + Duration::from_secs(1),
+            bounded_ws_terminal(std::future::pending()),
+        )
+        .await
+        .expect("terminal write must be bounded");
+        bounded_ws_terminal(async {}).await;
+    }
+
+    #[test]
+    fn fresh_presence_touch_does_not_sweep_unrelated_entries() {
+        let touches = std::sync::Mutex::new(HashMap::new());
+        let vault = Uuid::new_v4();
+        let device = Uuid::new_v4();
+        let expired = Uuid::new_v4();
+        assert!(reserve_presence_touch(&touches, vault, device));
+        touches.lock().unwrap().insert(
+            (vault, expired),
+            std::time::Instant::now() - PRESENCE_TOUCH_CACHE_TTL - Duration::from_secs(1),
+        );
+        assert!(!reserve_presence_touch(&touches, vault, device));
+        assert!(touches.lock().unwrap().contains_key(&(vault, expired)));
+        assert!(reserve_presence_touch(&touches, vault, Uuid::new_v4()));
+        assert!(!touches.lock().unwrap().contains_key(&(vault, expired)));
     }
 
     #[test]

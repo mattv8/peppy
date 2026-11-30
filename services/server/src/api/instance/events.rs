@@ -115,7 +115,13 @@ async fn events(
                     if shutdown.as_ref().is_some_and(|receiver| *receiver.borrow()) {
                         return None;
                     }
-                    let still_admin: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM instance_sessions sessions JOIN vault_owners owners ON owners.vault_id=sessions.vault_id WHERE sessions.token_digest=$1 AND sessions.vault_id=$2 AND sessions.revoked_at IS NULL AND sessions.expires_at>now() AND owners.is_admin)").bind(&token_digest).bind(vault_id).fetch_one(&state.db).await.unwrap_or(false);
+                    let still_admin: bool = match sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM instance_sessions sessions JOIN vault_owners owners ON owners.vault_id=sessions.vault_id WHERE sessions.token_digest=$1 AND sessions.vault_id=$2 AND sessions.revoked_at IS NULL AND sessions.expires_at>now() AND owners.is_admin)").bind(&token_digest).bind(vault_id).fetch_one(&state.db).await {
+                        Ok(value) => value,
+                        Err(error) => {
+                            super::super::database_unavailable(&error, "instance_events_session_recheck");
+                            return None;
+                        }
+                    };
                     if !still_admin {
                         return None;
                     }

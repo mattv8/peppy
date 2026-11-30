@@ -75,7 +75,7 @@ async fn submit(
     super::super::instance_account_admission(
         &state,
         peer,
-        b"vault-request",
+        super::super::admission::AdmissionOperation::VaultRequest,
         "vault_request_limited",
     )
     .await?;
@@ -321,8 +321,13 @@ async fn create_vault(
     }
     let (admission_public_key, credential_digest, check_header) =
         super::super::validate_owner_material(&request.material, &request.credential_digest)?;
-    super::super::instance_account_admission(&state, peer, b"create-vault", "create_vault_limited")
-        .await?;
+    super::super::instance_account_admission(
+        &state,
+        peer,
+        super::super::admission::AdmissionOperation::CreateVault,
+        "create_vault_limited",
+    )
+    .await?;
     let digest = request_digest(&request, &["admin_password", "request_secret"])?;
     let mut tx = state
         .db
