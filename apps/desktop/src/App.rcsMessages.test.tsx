@@ -67,6 +67,66 @@ afterEach(() => {
 });
 
 describe("RCS outgoing message states", () => {
+  describe("grouped message statuses", () => {
+    beforeEach(() => {
+      localStorage.setItem("peppy.layout.v1", JSON.stringify({ compactTimestamps: true }));
+    });
+
+    it("groups consecutive read labels without status times", async () => {
+      const meta = renderMessages([
+        message("first", { status: "read", statusAt: undefined }),
+        message("last", { status: "read", statusAt: undefined, timestamp: READ_AT }),
+      ]);
+      expect(await meta("first")).toBeNull();
+      const bubble = document.querySelector('[data-message-row="first"] article');
+      expect(bubble).toHaveAttribute("title", "Read");
+      expect(bubble!.getAttribute("title")).not.toMatch(/[·✓]/);
+      expect((await meta("last"))!.querySelector("[data-message-read]")).toHaveTextContent("Read");
+    });
+
+    it("groups consecutive read labels and status times", async () => {
+      const meta = renderMessages([
+        message("first", { status: "read", statusAt: READ_AT }),
+        message("last", { status: "read", statusAt: READ_AT, timestamp: READ_AT }),
+      ]);
+      expect(await meta("first")).toBeNull();
+      const row = document.querySelector('[data-message-row="first"]')!;
+      expect(row.querySelector("time")).toBeNull();
+      expect(row.querySelector("[data-message-read]")).toBeNull();
+      expect(row.querySelector("article")).toHaveAttribute("title", `${formatDateTime(READ_AT)}, Read`);
+      const last = await meta("last");
+      expect(last!.querySelector("[data-message-read]")).toHaveTextContent("Read");
+      expect(last!.querySelector(".message-meta-separator")).toBeInTheDocument();
+      expect(last!.querySelector("time")).toHaveTextContent(formatDateTime(READ_AT)!);
+    });
+
+    it("keeps delivery confirmed when followed by read", async () => {
+      const meta = renderMessages([
+        message("delivered", { status: "delivery-confirmed", statusAt: SENT_AT }),
+        message("read", { status: "read", statusAt: READ_AT, timestamp: READ_AT }),
+      ]);
+      expect((await meta("delivered"))!.querySelector('[aria-label="Delivery confirmed"]')).toBeInTheDocument();
+      expect((await meta("read"))!.querySelector("[data-message-read]")).toHaveTextContent("Read");
+    });
+
+    it("keeps attachment failures visible and breaks a delivery status run", async () => {
+      const meta = renderMessages([
+        message("before", { status: "delivery-confirmed", statusAt: SENT_AT }),
+        message("failed", {
+          status: "delivery-confirmed",
+          timestamp: READ_AT,
+          attachments: [{ id: "attachment", name: "file.txt", mediaType: "text/plain", byteSize: 10, state: "ready", rcsSendStatus: "send_failed" }],
+        }),
+        message("after", { status: "delivery-confirmed", statusAt: READ_AT, timestamp: READ_AT }),
+      ]);
+      expect((await meta("before"))!.querySelector('[aria-label="Delivery confirmed"]')).toBeInTheDocument();
+      const failed = await meta("failed");
+      expect(failed).toHaveTextContent("Failed");
+      expect(failed!.querySelector('[data-rcs-media-issue-attachment="attachment"]')).toBeInTheDocument();
+      expect((await meta("after"))!.querySelector('[aria-label="Delivery confirmed"]')).toBeInTheDocument();
+    });
+  });
+
   it.each([
     ["submitted", "Submitted"],
     ["sent", "Sent"],
