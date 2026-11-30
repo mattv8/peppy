@@ -6,3 +6,13 @@ export const errorCode = (error: unknown): string | undefined =>
   typeof error.code === "string"
     ? error.code
     : undefined;
+
+/** The non-empty string `message` of a thrown bridge error, or undefined when absent. */
+export const errorMessage = (error: unknown): string | undefined =>
+  typeof error === "object" &&
+  error !== null &&
+  "message" in error &&
+  typeof error.message === "string" &&
+  error.message
+    ? error.message
+    : undefined;

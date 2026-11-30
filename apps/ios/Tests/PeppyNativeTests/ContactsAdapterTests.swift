@@ -114,6 +114,19 @@ private actor FakeContactsProvider: ContactsProvider {
         #expect(input.contacts.isEmpty)
         #expect(!input.authoritative)
     }
+
+    #if canImport(Contacts)
+    @Test func cursorUpperBoundFindsFirstIdentifierStrictlyAfterCursor() {
+        let ids = ["c1", "c2", "c4", "c8"]
+        #expect(CNContactStoreProvider.firstIndexAfter("c0", in: ids) == 0)
+        #expect(CNContactStoreProvider.firstIndexAfter("c1", in: ids) == 1)
+        #expect(CNContactStoreProvider.firstIndexAfter("c2", in: ids) == 2)
+        #expect(CNContactStoreProvider.firstIndexAfter("c3", in: ids) == 2)
+        #expect(CNContactStoreProvider.firstIndexAfter("c8", in: ids) == 4)
+        #expect(CNContactStoreProvider.firstIndexAfter("c9", in: ids) == 4)
+        #expect(CNContactStoreProvider.firstIndexAfter("c1", in: []) == 0)
+    }
+    #endif
 }
 
 private final class Counter: @unchecked Sendable {

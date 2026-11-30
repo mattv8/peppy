@@ -175,7 +175,7 @@ import { DETACHED_HISTORY_LIMIT, boundedAroundMessages, mergeDetachedMessages, s
 
 import { GatewayPicker } from "./setup/GatewayPicker";
 import { installHostedSessionRenewal } from "./bridge/hostedSessionRenewal";
-import { LAYOUT_KEY, persistLayoutPatch, persistRecipientPosition, readCompactTimestamps, readComposerAttachmentLayout, readContactsBookCollapsed, readGroupSenderAvatars, readShareTyping, readStoredLayout, readTheme } from "./shell/layout-persistence";
+import { LAYOUT_KEY, isTheme, parseStoredLayout, persistLayoutPatch, persistRecipientPosition, readCompactTimestamps, readComposerAttachmentLayout, readContactsBookCollapsed, readGroupSenderAvatars, readShareTyping, readStoredLayout, readTheme, type Theme } from "./shell/layout-persistence";
 import { MmsGroupBadge, RcsBadge } from "./rcs/RcsBadge";
 import { ConversationRcsNotice } from "./rcs/ConversationRcsNotice";
 import { RcsMessageMeta } from "./rcs/RcsMessageMeta";
@@ -654,8 +654,6 @@ const planDraftMms = (content: DraftContent, route: RouteChoice, attachments: Re
   });
 
 /* ------------------------------------------------------------------ presentational pieces */
-
-type Theme = "light" | "dark" | "system";
 
 function rcsStatusPresentation(block: ReturnType<typeof rcsSendBlock>) {
   if (block.kind === "unproven") return { label: peppyCopy.rcs_composer_badge_unproven, message: peppyCopy.rcs_composer_status_unproven };
@@ -2575,14 +2573,10 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   useEffect(() => {
     const syncTheme = (event: StorageEvent) => {
       if (event.key !== LAYOUT_KEY || !event.newValue) return;
-      try {
-        const layout = JSON.parse(event.newValue);
-        if (["light", "dark", "system"].includes(layout?.theme)) {
-          persistedTheme.current = layout.theme;
-          setTheme(layout.theme);
-        }
-      } catch {
-        // Ignore another window's malformed optional layout data.
+      const theme = parseStoredLayout(event.newValue)?.theme;
+      if (isTheme(theme)) {
+        persistedTheme.current = theme;
+        setTheme(theme);
       }
     };
     window.addEventListener("storage", syncTheme);
@@ -5618,15 +5612,17 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   }, [messageIds, trailingRowsKey, typingRowsKey]);
   // Keystrokes bump draftsVersion through draft text edits; rows read only each local draft's key and recipients.
   const localDraftRowsKey = JSON.stringify(store.localDrafts().map((local) => [local.key, local.content.recipientIds]));
+  const localDraftRows = useMemo(
+    () => store.localDrafts().map((local) => ({ key: local.key, recipientIds: local.content.recipientIds })),
+    [localDraftRowsKey, store],
+  );
   const conversationRows = useMemo<Conversation[]>(() => {
     const combined = [
-      ...store.localDrafts().map((local) => {
-      const recipientIds = local.content.recipientIds;
-      return {
-        id: local.key,
+      ...localDraftRows.map(({ key, recipientIds }) => ({
+        id: key,
         name: recipientIds.map((id) => displayAddressName(id, resolution)).join(", ") || "New message",
         avatar: avatarFor(
-          conversationAvatar({ id: local.key, name: "", participants: recipientIds, recipientless: recipientIds.length === 0 }),
+          conversationAvatar({ id: key, name: "", participants: recipientIds, recipientless: recipientIds.length === 0 }),
           recipientIds,
           resolution,
         ),
@@ -5636,8 +5632,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
         pinned: false,
         folder: "inbox" as const,
         recipientlessDraft: recipientIds.length === 0,
-      };
-    }),
+      })),
     ...(snapshot?.conversations ?? []).map(({ id, name, preview, unread, participants, recipientlessDraft, draftOnly, pinned, folder, folderReason, unblock, canUnblock }) => ({
       id,
       ...displayConversation(name, participants, resolution, id, recipientlessDraft),
@@ -5653,7 +5648,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     })),
     ];
     return [...combined.filter((conversation) => conversation.pinned && !conversation.draftOnly), ...combined.filter((conversation) => !conversation.pinned || conversation.draftOnly)];
-  }, [localDraftRowsKey, resolution, snapshot?.conversations, store]);
+  }, [localDraftRows, resolution, snapshot?.conversations]);
   const conversations = useMemo(() => conversationRows.filter((conversation) => (conversation.folder ?? "inbox") === folderView), [conversationRows, folderView]);
   const folderCounts = useMemo<Record<ConversationFolder, number>>(() => conversationRows.reduce<Record<ConversationFolder, number>>((counts, conversation) => {
     counts[conversation.folder ?? "inbox"] += 1;

@@ -278,7 +278,7 @@ import PeppyContactsHistory
 public final class CNContactStoreProvider: ContactsProvider, @unchecked Sendable {
     private let store: CNContactStore
     private let indexLock = NSLock()
-    private var cachedIndex: (token: Data, containers: [String: String])?
+    private var cachedIndex: (token: Data, containers: [String: String], sortedIds: [String])?
 
     public init(store: CNContactStore = CNContactStore()) { self.store = store }
 
@@ -336,12 +336,12 @@ public final class CNContactStoreProvider: ContactsProvider, @unchecked Sendable
         let deadline = ProcessInfo.processInfo.systemUptime + 5
         let token = store.currentHistoryToken
         let fullAccess = try await access() == .full
-        var index = indexLock.withLock { () -> [String: String]? in
-            guard fullAccess, let token, cachedIndex?.token == token else {
+        var index = indexLock.withLock { () -> (containers: [String: String], sortedIds: [String])? in
+            guard fullAccess, let token, let cached = cachedIndex, cached.token == token else {
                 cachedIndex = nil
                 return nil
             }
-            return cachedIndex?.containers
+            return (cached.containers, cached.sortedIds)
         }
         var indexComplete = true
         var limitExceeded = false
@@ -361,19 +361,22 @@ public final class CNContactStoreProvider: ContactsProvider, @unchecked Sendable
                 }
                 if !indexComplete { break }
             }
-            index = collected
+            let sortedIds = collected.keys.sorted()
+            index = (collected, sortedIds)
             if indexComplete, fullAccess, let token, store.currentHistoryToken == token,
                try await access() == .full {
-                indexLock.withLock { cachedIndex = (token, collected) }
+                indexLock.withLock { cachedIndex = (token, collected, sortedIds) }
             }
         }
         guard !isCancelled() else {
             return ContactsPage(contacts: [], nextCursor: after, hasMore: true, complete: false)
         }
-        let containers = index ?? [:]
-        let remaining = containers.keys.sorted().filter { id in after.map { id > $0 } ?? true }
+        let containers = index?.containers ?? [:]
+        let sortedIds = index?.sortedIds ?? []
+        let startIndex = after.map { cursor in Self.firstIndexAfter(cursor, in: sortedIds) } ?? 0
+        let remainingCount = sortedIds.count - startIndex
         let pageLimit = ProcessInfo.processInfo.systemUptime >= deadline ? 1 : max(1, limit)
-        let selected = Array(remaining.prefix(pageLimit))
+        let selected = Array(sortedIds[startIndex..<min(startIndex + pageLimit, sortedIds.count)])
         var found: [String: PlatformContact] = [:]
         var complete = indexComplete
         var examined = 0
@@ -395,8 +398,19 @@ public final class CNContactStoreProvider: ContactsProvider, @unchecked Sendable
         if contacts.count != examined { complete = false }
         let cursor = processed.last ?? after
         return ContactsPage(contacts: contacts, nextCursor: cursor,
-                            hasMore: examined < remaining.count || isCancelled(),
+                            hasMore: examined < remainingCount || isCancelled(),
                             complete: complete && !isCancelled(), limitExceeded: limitExceeded)
+    }
+
+    static func firstIndexAfter(_ cursor: String, in sortedIds: [String]) -> Int {
+        var low = 0
+        var high = sortedIds.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            if sortedIds[mid] <= cursor { low = mid + 1 }
+            else { high = mid }
+        }
+        return low
     }
 
     public func historyToken() async -> Data? { store.currentHistoryToken }

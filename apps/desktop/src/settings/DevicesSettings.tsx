@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Modal, Plus } from "@peppy/desktop-ui";
 import { bridge, type DeviceRosterView, type ManagedDeviceView } from "../bridge/bridge";
-import { errorCode } from "../bridge/bridgeErrors";
+import { errorCode, errorMessage } from "../bridge/bridgeErrors";
 import { peppyCopy } from "../generated/peppyCopy";
 import { McpDeviceSettings } from "./McpDeviceSettings";
 import { DeviceRenameDialog } from "./DeviceRenameDialog";
@@ -27,7 +27,7 @@ const presenceState = (device: ManagedDeviceView, accountPaused: boolean) => {
 };
 const DEVICES_DESCRIPTION = "Devices can access this encrypted vault. Removing a device revokes server access; it does not erase local data or secrets.";
 const OFFLINE_REMOVE_ERROR = "The device may not have been removed because the server is offline. The list refreshes when Peppy reconnects, or you can retry now.";
-const loadError = (error: unknown) => typeof error === "object" && error !== null && "message" in error && typeof error.message === "string" && error.message ? error.message : "The device roster could not be loaded.";
+const loadError = (error: unknown) => errorMessage(error) ?? "The device roster could not be loaded.";
 const revokeError = (error: unknown) => {
   const code = errorCode(error) ?? "";
   if (code === "owner_required") return "Only an owner can remove another device.";

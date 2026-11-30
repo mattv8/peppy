@@ -2,7 +2,7 @@ import { Modal } from "@peppy/desktop-ui";
 import type { BillingProvider } from "@peppy/desktop-ui/bridge-contracts";
 import { type RefObject, useEffect, useRef, useState } from "react";
 import { bridge, type BillingSummaryView } from "../bridge/bridge";
-import { errorCode } from "../bridge/bridgeErrors";
+import { errorCode, errorMessage } from "../bridge/bridgeErrors";
 import { peppyCopy } from "../generated/peppyCopy";
 
 export type AccountDeletionResult = { outcome: "deleted" | "pending"; provider: BillingProvider; executeAfter?: string | null; cancellable?: boolean };
@@ -35,7 +35,7 @@ export function DeleteAccountDialog({ billing, opener, onDismiss, onDeleted }: {
         onDeleted({ outcome, provider: currentBilling.provider });
       }
     } catch (error) {
-      setFailureMessage(errorCode(error) === "hosted-session-required" && typeof error === "object" && error !== null && "message" in error && typeof error.message === "string" ? error.message : peppyCopy.account_delete_error);
+      setFailureMessage((errorCode(error) === "hosted-session-required" ? errorMessage(error) : undefined) ?? peppyCopy.account_delete_error);
       setFailed(true);
     } finally {
       setBusy(false);

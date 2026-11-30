@@ -22,12 +22,23 @@ function bridgeCommandNames(): string[] {
   return [...sourceAt(BRIDGE_SOURCE).matchAll(/\b(?:call|mediaOpen)\(\s*"([^"]+)"/g)].map(match => match[1]!);
 }
 
+function extractDispatchedCommands(hostSource: string): Set<string> {
+  const commands = new Set<string>(Object.keys(INVOCATIONS));
+  for (const match of hostSource.matchAll(/\b(?:request\.)?command === "([^"]+)"/g)) commands.add(match[1]!);
+  for (const match of hostSource.matchAll(/\bcase "([^"]+)":/g)) commands.add(match[1]!);
+  for (const setName of ["NATIVE_ONLY", "HISTORY_COMMANDS"]) {
+    const body = hostSource.match(new RegExp(`const ${setName} = new Set\\(\\[([\\s\\S]*?)\\]\\)`))?.[1] ?? "";
+    for (const match of body.matchAll(/"([^"]+)"/g)) commands.add(match[1]!);
+  }
+  return commands;
+}
+
 describe("renderer command allowlist", () => {
   it("handles every command the browser bridge sends", () => {
     const names = [...new Set(bridgeCommandNames())];
-    const host = sourceAt(HOST_SOURCE);
+    const handled = extractDispatchedCommands(sourceAt(HOST_SOURCE));
     expect(names.length).toBeGreaterThan(90);
-    expect(names.filter(name => !host.includes(`"${name}"`))).toEqual([]);
+    expect(names.filter(name => !handled.has(name))).toEqual([]);
   });
 
   it("never routes renderer commands to worker-private core commands", () => {

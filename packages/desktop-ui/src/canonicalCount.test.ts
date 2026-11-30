@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { canonicalCount } from "./canonicalCount";
-import { errorCode } from "./errorCode";
+import { errorCode, errorMessage } from "./errorCode";
 
 describe("canonicalCount", () => {
   it("parses canonical decimal digits", () => {
@@ -21,13 +21,17 @@ describe("canonicalCount", () => {
   });
 });
 
-describe("errorCode", () => {
-  it("returns only string codes", () => {
+describe("errorCode and errorMessage", () => {
+  it("returns only string codes and non-empty string messages", () => {
     expect(errorCode({ code: "update-in-progress" })).toBe("update-in-progress");
     expect(errorCode({ code: 5 })).toBeUndefined();
     expect(errorCode({ code: null })).toBeUndefined();
     expect(errorCode({ message: "no code" })).toBeUndefined();
     expect(errorCode("code")).toBeUndefined();
     expect(errorCode(undefined)).toBeUndefined();
+    expect(errorMessage({ message: "Sign in again." })).toBe("Sign in again.");
+    expect(errorMessage({ message: "" })).toBeUndefined();
+    expect(errorMessage({ message: 42 })).toBeUndefined();
+    expect(errorMessage(null)).toBeUndefined();
   });
 });

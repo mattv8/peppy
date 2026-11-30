@@ -298,11 +298,12 @@ pub(crate) fn on_publish(
         // A zero-record compaction snapshot has nothing to drain: every remote compactable
         // row is gone, which promotion applies on the next `apply_pending`.
         conn.execute(
-            "INSERT INTO projection_generations(generation,high_water,state) VALUES(?,?,?)",
+            "INSERT INTO projection_generations(generation,high_water,state,remaining) VALUES(?,?,?,?)",
             params![
                 generation,
                 high_water,
-                if records == 0 { "staging" } else { "draining" }
+                if records == 0 { "staging" } else { "draining" },
+                if records == 0 { Some(0_i64) } else { None }
             ],
         )?;
     } else {
@@ -341,10 +342,16 @@ pub(crate) fn retain(
         return Ok(());
     };
     if envelope.compaction.is_some() {
-        conn.execute(
+        let inserted = conn.execute(
             "INSERT OR IGNORE INTO projection_retained(generation,cursor) VALUES(?,?)",
             params![generation, cursor],
         )?;
+        if inserted > 0 {
+            conn.execute(
+                "UPDATE projection_generations SET remaining=COALESCE(remaining,0)+1 WHERE generation=? AND state='draining'",
+                params![generation],
+            )?;
+        }
         return Ok(());
     }
     if envelope.purpose != EnvelopePurpose::Event {
@@ -557,7 +564,7 @@ pub(crate) fn isolate_snapshot_rcs_event(
 /// `drain_snapshot` hook once the generation's last record reached the journal.
 pub(crate) fn drained(conn: &Connection, generation: i64) -> Result<(), Error> {
     conn.execute(
-        "UPDATE projection_generations SET state='staging' WHERE generation=? AND state='draining'",
+        "UPDATE projection_generations SET state='staging',remaining=COALESCE(remaining,0) WHERE generation=? AND state='draining'",
         params![generation],
     )?;
     Ok(())
