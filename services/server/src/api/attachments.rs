@@ -448,28 +448,24 @@ async fn mark_retention_victims(
                 "vault_quota_exceeded",
             ))?;
     }
-    for candidate in &candidates {
-        let attachment_id = candidate.get::<Uuid, _>("attachment_id");
-        let object_key = candidate.get::<String, _>("object_key");
-        let candidate_bytes = candidate.get::<i64, _>("ciphertext_bytes");
-        sqlx::query("INSERT INTO attachment_removals(vault_id,attachment_id,object_key,ciphertext_bytes,policy_version) VALUES($1,$2,$3,$4,$5)")
-            .bind(vault_id).bind(attachment_id).bind(&object_key).bind(candidate_bytes).bind(policy_version)
-            .execute(&mut **tx).await
-            .map_err(|error| insert_error(error, "retention_tombstone_insert"))?;
-        sqlx::query("DELETE FROM attachments WHERE vault_id=$1 AND attachment_id=$2")
-            .bind(vault_id)
-            .bind(attachment_id)
-            .execute(&mut **tx)
-            .await
-            .map_err(|error| database_unavailable(&error, "retention_attachment_remove"))?;
-        sqlx::query(QUEUE_NOW)
-            .bind(&object_key)
-            .bind(vault_id)
-            .bind("retention_cleanup")
-            .execute(&mut **tx)
-            .await
-            .map_err(|error| database_unavailable(&error, "retention_enqueue"))?;
-    }
+    let ids: Vec<Uuid> = candidates
+        .iter()
+        .map(|row| row.get("attachment_id"))
+        .collect();
+    sqlx::query("INSERT INTO attachment_removals(vault_id,attachment_id,object_key,ciphertext_bytes,policy_version) SELECT vault_id,attachment_id,object_key,ciphertext_bytes,$3 FROM attachments WHERE vault_id=$1 AND attachment_id=ANY($2)")
+        .bind(vault_id).bind(&ids).bind(policy_version)
+        .execute(&mut **tx).await
+        .map_err(|error| insert_error(error, "retention_tombstone_insert"))?;
+    sqlx::query("DELETE FROM attachments WHERE vault_id=$1 AND attachment_id=ANY($2)")
+        .bind(vault_id)
+        .bind(&ids)
+        .execute(&mut **tx)
+        .await
+        .map_err(|error| database_unavailable(&error, "retention_attachment_remove"))?;
+    sqlx::query("INSERT INTO storage_deletions(object_key,vault_id,reason) SELECT object_key,vault_id,'retention_cleanup' FROM attachment_removals WHERE vault_id=$1 AND attachment_id=ANY($2) ON CONFLICT (object_key) DO UPDATE SET not_before=now()")
+        .bind(vault_id).bind(&ids)
+        .execute(&mut **tx).await
+        .map_err(|error| database_unavailable(&error, "retention_enqueue"))?;
     Ok(Some(RetentionVictims {
         count: candidates.len(),
         bytes,
@@ -743,7 +739,7 @@ async fn attach_upload(
     revalidate_principal(&mut tx, principal).await?;
     withdraw_legacy_retention_mutation(&mut tx, headers, vault, device).await?;
     removal_error(&mut tx, vault, attachment_id).await?;
-    let previous = sqlx::query(&format!("SELECT object_key,uploaded_at IS NOT NULL AS uploaded FROM upload_reservations WHERE {OPEN_RESERVATION} FOR UPDATE"))
+    let previous = sqlx::query(&format!("SELECT object_key,declared_bytes,declared_sha256,uploaded_at IS NOT NULL AS uploaded FROM upload_reservations WHERE {OPEN_RESERVATION} FOR UPDATE"))
         .bind(vault)
         .bind(attachment_id)
         .bind(device)
@@ -751,6 +747,17 @@ async fn attach_upload(
         .await
         .map_err(|error| database_unavailable(&error, "attachment_upload_lock"))?
         .ok_or(ApiError(StatusCode::NOT_FOUND, "upload_reservation_not_found"))?;
+    if !upload_matches_reservation(
+        bytes,
+        sha256,
+        previous.get("declared_bytes"),
+        &previous.get::<Vec<u8>, _>("declared_sha256"),
+    ) {
+        return Err(ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "ciphertext_mismatch",
+        ));
+    }
     if !claim_intent(&mut tx, key).await? {
         return Err(ApiError(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -779,6 +786,27 @@ async fn attach_upload(
     tx.commit()
         .await
         .map_err(|error| database_unavailable(&error, "attachment_upload_commit"))
+}
+
+fn upload_matches_reservation(
+    bytes: i64,
+    sha256: &[u8],
+    declared_bytes: i64,
+    declared_sha256: &[u8],
+) -> bool {
+    bytes == declared_bytes && sha256 == declared_sha256
+}
+
+#[cfg(test)]
+mod reservation_match_tests {
+    use super::upload_matches_reservation;
+
+    #[test]
+    fn stale_upload_must_match_both_locked_reservation_fields() {
+        assert!(upload_matches_reservation(3, &[1, 2], 3, &[1, 2]));
+        assert!(!upload_matches_reservation(3, &[1, 2], 3, &[2, 1]));
+        assert!(!upload_matches_reservation(3, &[1, 2], 4, &[1, 2]));
+    }
 }
 
 pub(super) async fn finalize_attachment(

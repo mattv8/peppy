@@ -672,7 +672,7 @@ async fn fetch_manifest(
     after: i64,
     upper: i64,
     limit: i64,
-) -> Result<Vec<SnapshotManifestEntry>, sqlx::Error> {
+) -> Result<(Vec<SnapshotManifestEntry>, Option<i64>), sqlx::Error> {
     let rows = sqlx::query(
         "SELECT cursor, cipher_digest,
                 COALESCE(jsonb_typeof(envelope->'compaction') <> 'null', FALSE) AS has_compaction,
@@ -688,7 +688,8 @@ async fn fetch_manifest(
     .bind(limit)
     .fetch_all(&mut **tx)
     .await?;
-    Ok(rows
+    let last = rows.last().map(|row| row.get::<i64, _>("cursor"));
+    let entries = rows
         .into_iter()
         .map(|row| SnapshotManifestEntry {
             cursor: row.get::<i64, _>("cursor").to_string(),
@@ -696,7 +697,8 @@ async fn fetch_manifest(
             flags: u8::from(row.get::<bool, _>("has_compaction"))
                 | (u8::from(row.get::<bool, _>("has_origin_tag")) << 1),
         })
-        .collect())
+        .collect();
+    Ok((entries, last))
 }
 
 /// `GET /v1/snapshot/manifest?high_water=&after=&limit=` — record digests for verified resync.
@@ -712,9 +714,10 @@ pub(super) async fn snapshot_manifest(
         Ok(context) => context,
         Err(resync) => return Ok(resync.into_response()),
     };
-    let entries = fetch_manifest(&mut tx, p.vault, request.after, request.high_water, limit)
-        .await
-        .map_err(|error| database_unavailable(&error, "snapshot_manifest"))?;
+    let (entries, last) =
+        fetch_manifest(&mut tx, p.vault, request.after, request.high_water, limit)
+            .await
+            .map_err(|error| database_unavailable(&error, "snapshot_manifest"))?;
     tx.commit()
         .await
         .map_err(|error| database_unavailable(&error, "snapshot_manifest"))?;
@@ -724,12 +727,7 @@ pub(super) async fn snapshot_manifest(
             .compaction_generation
             .unwrap_or_default()
             .to_string(),
-        next_after: next_after_cursor(
-            entries
-                .last()
-                .and_then(|entry| entry.cursor.parse::<i64>().ok()),
-            request.high_water,
-        ),
+        next_after: next_after_cursor(last, request.high_water),
         entries,
     })
     .into_response())
@@ -1462,6 +1460,23 @@ pub(super) fn spawn_maintenance(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn manifest_page_keeps_cursor_and_continuation_as_decimal_strings() {
+        let page = super::SnapshotManifestPage {
+            high_water_cursor: "42".into(),
+            compaction_generation: "3".into(),
+            next_after: super::next_after_cursor(Some(41), 42),
+            entries: vec![super::SnapshotManifestEntry {
+                cursor: 41_i64.to_string(),
+                digest: "ab".into(),
+                flags: 0,
+            }],
+        };
+        let json = serde_json::to_value(page).unwrap();
+        assert_eq!(json["entries"][0]["cursor"], "41");
+        assert_eq!(json["next_after"], "41");
+        assert_eq!(super::next_after_cursor(Some(42), 42), None);
+    }
     use super::*;
     use std::collections::BTreeSet;
 

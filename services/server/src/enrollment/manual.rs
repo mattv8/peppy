@@ -528,7 +528,7 @@ async fn complete_challenge(
         .map_err(database_error)?;
     let row = sqlx::query(
         "SELECT a.device_id, a.kind, a.name, a.requested_role, a.device_public_key,
-                a.credential_digest, a.nonce, a.origin, a.failed_attempts,
+                a.credential_digest, a.nonce, a.origin,
                 a.expires_at, a.consumed_at IS NOT NULL AS consumed, a.context_digest,
                 v.public_key_profile, v.encrypted_vault_check_header, v.profile_fingerprint,
                 v.key_epoch, k.admission_public_key

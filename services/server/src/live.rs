@@ -2,7 +2,7 @@ use peppy_domain::{DeviceId, VaultId};
 use peppy_protocol::{EPHEMERAL_FUTURE_TOLERANCE_MS, EphemeralSignalV2};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{
@@ -208,6 +208,8 @@ pub(crate) struct LiveRateLimiter {
     limit: usize,
     device: HashMap<DeviceId, LiveRateBucket>,
     address: HashMap<std::net::IpAddr, LiveRateBucket>,
+    device_expiry: VecDeque<(std::time::Instant, DeviceId)>,
+    address_expiry: VecDeque<(std::time::Instant, std::net::IpAddr)>,
 }
 
 impl Default for LiveRateLimiter {
@@ -217,7 +219,6 @@ impl Default for LiveRateLimiter {
 }
 
 struct LiveRateBucket {
-    started: std::time::Instant,
     count: usize,
 }
 
@@ -227,40 +228,58 @@ impl LiveRateLimiter {
             limit,
             device: HashMap::new(),
             address: HashMap::new(),
+            device_expiry: VecDeque::new(),
+            address_expiry: VecDeque::new(),
         }
     }
 
     pub(crate) fn allow(&mut self, device: DeviceId, address: Option<std::net::IpAddr>) -> bool {
-        let now = std::time::Instant::now();
-        Self::prune(&mut self.device, now);
-        Self::prune(&mut self.address, now);
+        self.allow_at(device, address, std::time::Instant::now())
+    }
+
+    fn allow_at(
+        &mut self,
+        device: DeviceId,
+        address: Option<std::net::IpAddr>,
+        now: std::time::Instant,
+    ) -> bool {
+        Self::prune(&mut self.device, &mut self.device_expiry, now);
+        Self::prune(&mut self.address, &mut self.address_expiry, now);
         if !self.can_reserve(&self.device, device)
             || !address.is_none_or(|address| self.can_reserve(&self.address, address))
         {
             return false;
         }
-        Self::reserve(&mut self.device, device, now);
+        Self::reserve(&mut self.device, &mut self.device_expiry, device, now);
         if let Some(address) = address {
-            Self::reserve(&mut self.address, address, now);
+            Self::reserve(&mut self.address, &mut self.address_expiry, address, now);
         }
         true
     }
 
-    fn prune<K: std::cmp::Eq + std::hash::Hash>(
+    fn prune<K: std::cmp::Eq + std::hash::Hash + Copy>(
         buckets: &mut HashMap<K, LiveRateBucket>,
+        expiry: &mut VecDeque<(std::time::Instant, K)>,
         now: std::time::Instant,
     ) {
-        buckets.retain(|_, bucket| now.duration_since(bucket.started) < LIVE_RATE_WINDOW);
+        while expiry
+            .front()
+            .is_some_and(|(started, _)| now.duration_since(*started) >= LIVE_RATE_WINDOW)
+        {
+            let (_, key) = expiry.pop_front().expect("expiry entry exists");
+            buckets.remove(&key);
+        }
     }
 
     fn reserve<K: std::cmp::Eq + std::hash::Hash + Copy>(
         buckets: &mut HashMap<K, LiveRateBucket>,
+        expiry: &mut VecDeque<(std::time::Instant, K)>,
         key: K,
         now: std::time::Instant,
     ) {
-        let bucket = buckets.entry(key).or_insert(LiveRateBucket {
-            started: now,
-            count: 0,
+        let bucket = buckets.entry(key).or_insert_with(|| {
+            expiry.push_back((now, key));
+            LiveRateBucket { count: 0 }
         });
         bucket.count += 1;
     }
@@ -943,6 +962,26 @@ mod tests {
             assert!(limiter.allow(device(2), Some(alternate)));
         }
         assert!(!limiter.allow(device(2), Some(alternate)));
+    }
+
+    #[test]
+    fn limiter_expires_at_exact_boundary_without_partial_debit() {
+        let mut limiter = LiveRateLimiter::with_limit(1);
+        let start = std::time::Instant::now();
+        let address = "127.0.0.1".parse().unwrap();
+        let other = "127.0.0.2".parse().unwrap();
+        assert!(limiter.allow_at(device(1), Some(address), start));
+        assert!(!limiter.allow_at(
+            device(2),
+            Some(address),
+            start + LIVE_RATE_WINDOW - std::time::Duration::from_nanos(1)
+        ));
+        assert!(limiter.allow_at(
+            device(2),
+            Some(other),
+            start + LIVE_RATE_WINDOW - std::time::Duration::from_nanos(1)
+        ));
+        assert!(limiter.allow_at(device(1), Some(address), start + LIVE_RATE_WINDOW));
     }
 
     #[test]
