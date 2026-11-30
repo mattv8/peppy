@@ -76,8 +76,11 @@ impl ComputerEnrollmentTranscript {
     pub fn validate_fields(&self) -> Result<(), EnrollmentEncodingError> {
         if self.origin.is_empty()
             || self.key_epoch == 0
-            || !lowercase_hex(&self.fingerprint)
-            || !lowercase_hex(&self.recipient.credential_digest)
+            || !crate::enrollment::lowercase_hex(&self.fingerprint, ENROLLMENT_KEY_BYTES)
+            || !crate::enrollment::lowercase_hex(
+                &self.recipient.credential_digest,
+                ENROLLMENT_KEY_BYTES,
+            )
         {
             return Err(EnrollmentEncodingError);
         }
@@ -121,14 +124,6 @@ pub struct ComputerEnrollmentStatus {
     pub owner_proof: Option<String>,
 }
 
-fn lowercase_hex(value: &str) -> bool {
-    value.len() == ENROLLMENT_KEY_BYTES * 2
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-        && hex::decode(value).is_ok_and(|decoded| decoded.len() == ENROLLMENT_KEY_BYTES)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,6 +156,20 @@ mod tests {
             recipient: recipient(),
             recipient_transfer_public_key: encode_base64url(&[4; 32]),
             granted_role: EnrollmentRole::Device,
+        }
+    }
+    #[test]
+    fn transcript_hex_fields_require_exact_lowercase_ascii() {
+        let mut value = transcript();
+        assert!(value.validate_fields().is_ok());
+        for bad in [
+            "A".repeat(64),
+            "a".repeat(63),
+            format!("{} ", "a".repeat(63)),
+            "é".repeat(32),
+        ] {
+            value.fingerprint = bad;
+            assert!(value.validate_fields().is_err());
         }
     }
     #[test]

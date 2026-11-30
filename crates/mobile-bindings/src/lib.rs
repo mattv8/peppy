@@ -23,7 +23,7 @@ use std::{
     str::FromStr,
     sync::{Arc, Mutex},
 };
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 mod account_access;
 mod attachment_retention;
@@ -1967,6 +1967,7 @@ fn mms_acquisition_view(item: peppy_client_core::MmsAcquisition) -> NativeMmsAcq
 pub fn open_native_client(
     config: NativeOpenConfig,
 ) -> Result<Arc<NativeClient>, MobileBindingsError> {
+    let database_key = Zeroizing::new(config.database_key);
     let vault_id = VaultId(
         uuid::Uuid::parse_str(&config.vault_id).map_err(|_| MobileBindingsError::InvalidRequest)?,
     );
@@ -1974,9 +1975,8 @@ pub fn open_native_client(
         uuid::Uuid::parse_str(&config.device_id)
             .map_err(|_| MobileBindingsError::InvalidRequest)?,
     );
-    let mut database_key = config.database_key;
     let key = DatabaseKey::new(&database_key)?;
-    database_key.zeroize();
+    drop(database_key);
     let client = Client::open(
         ClientConfig {
             database_path: config.database_path.into(),
@@ -4546,6 +4546,30 @@ impl NativePlaintextHandle {
 mod tests {
     use super::*;
     use peppy_client_core::SendRefusalReason;
+
+    #[test]
+    fn native_open_rejects_invalid_ids_and_key_length() {
+        let valid = uuid::Uuid::new_v4().to_string();
+        let config =
+            |vault_id: String, device_id: String, database_key: Vec<u8>| NativeOpenConfig {
+                database_path: "unused.db".into(),
+                vault_id,
+                device_id,
+                database_key,
+            };
+        assert!(matches!(
+            open_native_client(config("bad".into(), valid.clone(), vec![7; 32])),
+            Err(MobileBindingsError::InvalidRequest)
+        ));
+        assert!(matches!(
+            open_native_client(config(valid.clone(), "bad".into(), vec![7; 32])),
+            Err(MobileBindingsError::InvalidRequest)
+        ));
+        assert!(matches!(
+            open_native_client(config(valid.clone(), valid, vec![7; 31])),
+            Err(MobileBindingsError::InvalidDatabaseKey)
+        ));
+    }
 
     #[test]
     fn manifest_binding_validates_flags_and_maps_begin_and_progress() {

@@ -62,7 +62,7 @@ fn read_byte(input: &mut impl Read) -> Result<Option<u8>, CryptoError> {
     }
 }
 
-fn require_eof(input: &mut impl Read) -> Result<(), CryptoError> {
+pub(crate) fn require_eof(input: &mut impl Read) -> Result<(), CryptoError> {
     if read_byte(input)?.is_none() {
         Ok(())
     } else {

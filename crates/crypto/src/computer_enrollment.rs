@@ -119,13 +119,17 @@ fn owner_proof_mac(
     qr_secret: &[u8; COMPUTER_ENROLLMENT_QR_SECRET_BYTES],
     input: &ComputerOwnerProofInput<'_>,
 ) -> Result<Hmac<Sha256>, CryptoError> {
-    validate_input(input)?;
+    if !context_matches_recipient(input) {
+        return Err(CryptoError::InvalidEnrollment);
+    }
+    let commitment = computer_recipient_commitment(input.recipient)?;
+    let context = input.context.canonical_bytes()?;
     let key = computer_enrollment_owner_proof_key(qr_secret)?;
     let mut mac =
         Hmac::<Sha256>::new_from_slice(&*key).map_err(|_| CryptoError::OperationFailed)?;
     update_framed_mac(&mut mac, OWNER_PROOF_DOMAIN)?;
-    update_framed_mac(&mut mac, &input.context.canonical_bytes()?)?;
-    mac.update(&computer_recipient_commitment(input.recipient)?);
+    update_framed_mac(&mut mac, &context)?;
+    mac.update(&commitment);
     mac.update(input.owner_device_id.as_bytes());
     update_framed_mac(&mut mac, input.granted_role.bytes())?;
     mac.update(input.transfer_nonce);
@@ -139,14 +143,6 @@ fn derive_qr_key(qr_secret: &[u8; 32], label: &[u8]) -> Result<[u8; 32], CryptoE
     hkdf.expand(label, &mut output)
         .map_err(|_| CryptoError::OperationFailed)?;
     Ok(output)
-}
-
-fn validate_input(input: &ComputerOwnerProofInput<'_>) -> Result<(), CryptoError> {
-    if !context_matches_recipient(input) {
-        return Err(CryptoError::InvalidEnrollment);
-    }
-    computer_recipient_commitment(input.recipient)?;
-    input.context.canonical_bytes().map(|_| ())
 }
 
 fn context_matches_recipient(input: &ComputerOwnerProofInput<'_>) -> bool {

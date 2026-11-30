@@ -1473,7 +1473,7 @@ mod tests {
             &json!({"command":"unlock","args":{"profile":profile,"header":header,"passphrase":"passphrase"}}).to_string(),
         ));
         let draft = value(&core.dispatch(
-            &json!({"command":"save_draft","args":{"id":"new","conversationId":"","text":"draft","recipientIds":["+15555550101"],"attachmentIds":[],"gatewayId":gateway,"simId":"sim","expectedRevision":"0"}}).to_string(),
+            &json!({"command":"save_draft","args":{"id":"","conversationId":"","text":"draft","recipientIds":["+15555550101"],"attachmentIds":[],"gatewayId":gateway,"simId":"sim","expectedRevision":"0"}}).to_string(),
         ));
         let conversation: ConversationId =
             draft["conversationId"].as_str().unwrap().parse().unwrap();
@@ -1848,7 +1848,7 @@ mod tests {
         .unwrap();
         value(&core.dispatch(&json!({"command":"unlock","args":{"profile":profile,"header":header,"passphrase":"passphrase"}}).to_string()));
         value(&core.dispatch(&json!({"command":"set_host_context","args":{"connection":"connected","origin":"https://peppy.test/","deviceRole":"device","gateways":[{"id":device,"name":"Gateway","simId":"sim-1","online":true,"simulated":true,"supportsSms":true,"supportsMms":true}]}}).to_string()));
-        let draft = value(&core.dispatch(&json!({"command":"save_draft","args":{"id":"new","conversationId":"","text":"hello","recipientIds":["+15555550100"],"attachmentIds":[],"gatewayId":device,"simId":"sim-1","expectedRevision":"0"}}).to_string()));
+        let draft = value(&core.dispatch(&json!({"command":"save_draft","args":{"id":"","conversationId":"","text":"hello","recipientIds":["+15555550100"],"attachmentIds":[],"gatewayId":device,"simId":"sim-1","expectedRevision":"0"}}).to_string()));
         let sent = value(&core.dispatch(&json!({"command":"send_draft","args":{"id":draft["id"],"conversationId":draft["conversationId"],"text":draft["text"],"recipientIds":draft["recipientIds"],"attachmentIds":draft["attachmentIds"],"gatewayId":device,"simId":"sim-1","expectedRevision":draft["revision"]}}).to_string()));
         assert_eq!(sent["status"], "queued-local");
         assert_eq!(core.client().unwrap().pending_outbox().unwrap().len(), 1);
@@ -1939,7 +1939,7 @@ mod tests {
         value(&core.dispatch(
             &json!({"command":"unlock","args":{"profile":profile,"header":header,"passphrase":"passphrase"}}).to_string(),
         ));
-        let draft = value(&core.dispatch(&json!({"command":"save_draft","args":{"id":"new","conversationId":"","text":"keep this draft","recipientIds":["+15555550100"],"attachmentIds":[],"gatewayId":device,"simId":"sim-1","expectedRevision":"0"}}).to_string()));
+        let draft = value(&core.dispatch(&json!({"command":"save_draft","args":{"id":"","conversationId":"","text":"keep this draft","recipientIds":["+15555550100"],"attachmentIds":[],"gatewayId":device,"simId":"sim-1","expectedRevision":"0"}}).to_string()));
         let snapshot = value(&core.dispatch(r#"{"command":"snapshot"}"#));
         assert_eq!(snapshot["conversations"][0]["id"], draft["conversationId"]);
         assert_eq!(snapshot["conversations"][0]["name"], "+15555550100");
@@ -2073,19 +2073,19 @@ mod tests {
         open(&mut core, VaultId::new(), device, [7; 32]);
 
         let initial = value(&core.dispatch(
-            r#"{"command":"save_draft","args":{"id":"new","conversationId":"","text":"","recipientIds":[],"attachmentIds":[],"expectedRevision":"0"}}"#,
+            r#"{"command":"save_draft","args":{"id":"","conversationId":"","text":"","recipientIds":[],"attachmentIds":[],"expectedRevision":"0"}}"#,
         ));
         let saved = value(&core.dispatch(
             &json!({"command":"save_draft","args":{"id":initial["id"],"conversationId":initial["conversationId"],"text":"keep this","recipientIds":[],"attachmentIds":[],"expectedRevision":initial["revision"]}}).to_string(),
         ));
         let reopened = value(&core.dispatch(
-            r#"{"command":"save_draft","args":{"id":"new","conversationId":"","text":"","recipientIds":[],"attachmentIds":[],"expectedRevision":"0"}}"#,
+            r#"{"command":"save_draft","args":{"id":"","conversationId":"","text":"","recipientIds":[],"attachmentIds":[],"expectedRevision":"0"}}"#,
         ));
 
         assert_eq!(reopened["id"], saved["id"]);
         assert_eq!(reopened["text"], "keep this");
         let text_reopen: Value = serde_json::from_str(&core.dispatch(
-            r#"{"command":"save_draft","args":{"id":"new","conversationId":"","text":"new content","recipientIds":[],"attachmentIds":[],"expectedRevision":"0"}}"#,
+            r#"{"command":"save_draft","args":{"id":"","conversationId":"","text":"new content","recipientIds":[],"attachmentIds":[],"expectedRevision":"0"}}"#,
         ))
         .unwrap();
         assert_eq!(text_reopen["error"]["code"], "draft-moved");
@@ -2105,7 +2105,7 @@ mod tests {
         let mut core = BrowserCore::new(root.path().to_owned());
         open(&mut core, VaultId::new(), DeviceId::new(), [7; 32]);
         let draft = value(&core.dispatch(
-            r#"{"command":"save_draft","args":{"id":"new","conversationId":"","text":"","recipientIds":[],"attachmentIds":[],"expectedRevision":"0"}}"#,
+            r#"{"command":"save_draft","args":{"id":"","conversationId":"","text":"","recipientIds":[],"attachmentIds":[],"expectedRevision":"0"}}"#,
         ));
 
         value(&core.dispatch(
@@ -2126,7 +2126,7 @@ mod tests {
         open(&mut core, VaultId::new(), DeviceId::new(), [7; 32]);
 
         let rejected: Value = serde_json::from_str(&core.dispatch(
-            r#"{"command":"save_draft","args":{"id":"new","conversationId":"","text":"","recipientIds":["not a phone"],"attachmentIds":[],"expectedRevision":"0"}}"#,
+            r#"{"command":"save_draft","args":{"id":"","conversationId":"","text":"","recipientIds":["not a phone"],"attachmentIds":[],"expectedRevision":"0"}}"#,
         ))
         .unwrap();
 

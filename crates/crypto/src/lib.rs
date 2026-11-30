@@ -387,7 +387,10 @@ pub fn encrypt_stream(
     output.write_all(&header)?;
     let mut buf = vec![0; STREAM_CHUNK_BYTES];
     loop {
-        let count = input.read(&mut buf)?;
+        let count = match input.read(&mut buf) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
         if count == 0 {
             break;
         }
@@ -446,10 +449,7 @@ pub fn decrypt_stream_to_path(
                 return Err(CryptoError::InvalidStream);
             }
         }
-        let mut trailing = [0; 1];
-        if input.read(&mut trailing)? != 0 {
-            return Err(CryptoError::InvalidStream);
-        }
+        stream_format::require_eof(&mut input)?;
         out.sync_all()?;
         Ok(())
     })();
@@ -587,6 +587,76 @@ fn read_frame(input: &mut impl Read) -> Result<Vec<u8>, CryptoError> {
 #[cfg(test)]
 mod tests {
     use crate::{KeyPurpose, promote_noclobber_with_cleanup};
+
+    #[test]
+    fn authenticated_stream_retries_interrupted_reads_and_rejects_bad_eof() {
+        use std::io::{self, Read};
+        struct Interrupt<R> {
+            inner: R,
+            at_eof: bool,
+            fired: bool,
+        }
+        impl<R: Read> Read for Interrupt<R> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if !self.at_eof && !self.fired {
+                    self.fired = true;
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let count = self.inner.read(buf)?;
+                if self.at_eof && count == 0 && !self.fired {
+                    self.fired = true;
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                Ok(count)
+            }
+        }
+        let key = super::FileKey::generate().unwrap();
+        let mut encrypted = Vec::new();
+        super::encrypt_stream(
+            Interrupt {
+                inner: &b"hello"[..],
+                at_eof: false,
+                fired: false,
+            },
+            &mut encrypted,
+            &key,
+            b"object",
+        )
+        .unwrap();
+        let directory = std::env::temp_dir().join(format!("peppy-stream-{}", Uuid::new_v4()));
+        fs::create_dir(&directory).unwrap();
+        let destination = directory.join("plain");
+        super::decrypt_stream_to_path(
+            Interrupt {
+                inner: encrypted.as_slice(),
+                at_eof: true,
+                fired: false,
+            },
+            &destination,
+            &key,
+            b"object",
+        )
+        .unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), b"hello");
+        encrypted.push(1);
+        let bad_destination = directory.join("bad");
+        assert_eq!(
+            super::decrypt_stream_to_path(encrypted.as_slice(), &bad_destination, &key, b"object"),
+            Err(super::CryptoError::InvalidStream)
+        );
+        assert!(!bad_destination.exists());
+        struct Fail;
+        impl Read for Fail {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::PermissionDenied.into())
+            }
+        }
+        assert_eq!(
+            super::encrypt_stream(Fail, Vec::new(), &key, b"object"),
+            Err(super::CryptoError::Io)
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn key_purpose_discriminants_are_unique_and_draft_remains_seven() {
