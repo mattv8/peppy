@@ -602,7 +602,12 @@ fn classify_record(
         {
             return RecordClass::Unknown;
         }
-        return if canonical_address(&peers[0].raw_number, region) == target {
+        let raw = canonical_address(&peers[0].raw_number, region);
+        let google = canonical_address(&peers[0].canonical_address, region);
+        if is_valid_phone(&google) && raw != google && (raw == target || google == target) {
+            return RecordClass::Unknown;
+        }
+        return if raw == target {
             RecordClass::Match
         } else {
             RecordClass::NonMatch
@@ -723,6 +728,33 @@ mod tests {
     use super::*;
 
     const TARGET: &str = "+12025550123";
+
+    #[test]
+    fn eligible_conflicting_phone_readings_are_uncertain_for_either_target() {
+        let mut peer = participant("2079460018", false);
+        peer.canonical_address = "+442079460018".into();
+        peer.canonical_address_present = true;
+        let candidate = record("conflict", CandidateClassification::Eligible, vec![peer]);
+        for target in ["+12079460018", "+442079460018"] {
+            assert!(matches!(
+                classify_record(&candidate, target, Some("US"), None),
+                RecordClass::Unknown
+            ));
+            let exact = record(
+                "exact",
+                CandidateClassification::Eligible,
+                vec![participant(target, false)],
+            );
+            assert!(!matches!(
+                classify_records([&candidate, &exact], target, Some("US"), None),
+                RecordSummary::Found(_)
+            ));
+        }
+        assert!(matches!(
+            classify_record(&candidate, TARGET, Some("US"), None),
+            RecordClass::NonMatch
+        ));
+    }
 
     #[test]
     fn regionless_six_digit_international_peer_is_unknown() {

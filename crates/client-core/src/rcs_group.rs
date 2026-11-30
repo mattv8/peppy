@@ -1230,6 +1230,19 @@ pub(crate) fn prove_observation(
     };
     match check_observation(conn, &authority, observation, now_ms)? {
         GroupObservationCheck::Exact => {
+            if rcs_mapping::recorded_link_lifecycle_metadata(conn)?.is_some_and(|lifecycle| {
+                lifecycle.state == crate::RcsCapabilityState::Linked
+                    && lifecycle
+                        .observed_at_ms
+                        .is_some_and(|at| observed_at_ms >= at)
+            }) {
+                crate::rcs_receive::reclaim_group_receive_lane(
+                    conn,
+                    conversation_id,
+                    &mapping.google_conversation_id,
+                    now_ms,
+                )?;
+            }
             conn.execute(
                 "UPDATE rcs_group_mapping SET proof_observed_at_ms=?,updated_at_ms=? WHERE conversation_id=? AND state='live' AND proved_member_revision=?",
                 params![
@@ -2150,6 +2163,53 @@ mod tests {
             "permitted",
             "a 1:1-style conversation is unchanged"
         );
+    }
+
+    #[test]
+    fn provider_group_lane_reclaim_advances_once_and_restores_owner_marker() {
+        let gateway = Gateway::open();
+        gateway
+            .ingest(&snapshot(1, vec![group("g1", &[ALEX, SAM], "", NOW)]))
+            .unwrap();
+        let conversation = gateway.mapping_by_google("g1").unwrap().conversation_id;
+        let store = gateway.client.lock().unwrap();
+        let conn = &store.conn;
+        conn.execute(
+            "UPDATE rcs_lane_ownership SET owner='provider' WHERE conversation_id=?",
+            [conversation.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM metadata WHERE k=?",
+            [format!("rcs_link_owner_google:{conversation}")],
+        )
+        .unwrap();
+        crate::rcs_receive::reclaim_group_receive_lane(conn, conversation, "g1", NOW).unwrap();
+        let ownership: (String, i64) = conn
+            .query_row(
+                "SELECT owner,ownership_generation FROM rcs_lane_ownership WHERE conversation_id=?",
+                [conversation.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(ownership, ("link".into(), 2));
+        crate::rcs_receive::reclaim_group_receive_lane(conn, conversation, "g1", NOW + 1).unwrap();
+        let generation: i64 = conn
+            .query_row(
+                "SELECT ownership_generation FROM rcs_lane_ownership WHERE conversation_id=?",
+                [conversation.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(generation, 2);
+        let google: String = conn
+            .query_row(
+                "SELECT v FROM metadata WHERE k=?",
+                [format!("rcs_link_owner_google:{conversation}")],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(google, "g1");
     }
 
     fn route_for(gateway: &Gateway) -> crate::GatewayRoute {

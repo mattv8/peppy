@@ -446,12 +446,13 @@ pub(crate) fn begin(
     if command_members.len() < 2 {
         return Err(Error::InvalidRequest("group create not permitted"));
     }
-    let changed = match fields.expected_member_revision {
-        Some(revision) => {
-            crate::group_metadata::member_revision(conn, conversation_id)? != Some(revision)
-        }
-        None => command_members != roster,
-    };
+    let changed = command_members != roster
+        || match fields.expected_member_revision {
+            Some(revision) => {
+                crate::group_metadata::member_revision(conn, conversation_id)? != Some(revision)
+            }
+            None => false,
+        };
     if changed {
         let reason = SendRefusalReason::MembersChanged;
         terminalize(conn, &command_id.to_string(), reason)?;

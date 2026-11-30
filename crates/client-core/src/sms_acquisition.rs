@@ -256,7 +256,7 @@ impl Client {
                     params![existing.acquisition_id],
                 )?;
             } else {
-                let refreshed = refresh(&tx, existing, input, representable)?;
+                let refreshed = refresh(&tx, existing, input, representable, limits)?;
                 tx.commit()?;
                 return Ok(refreshed);
             }
@@ -309,7 +309,7 @@ impl Client {
             tx.commit()?;
             return Ok(acquisition);
         }
-        if pending_queue_full(&tx, &input, limits)? {
+        if pending_queue_full(&tx, &input, limits, None)? {
             return Err(Error::SmsCapacity);
         }
         if input.imported && recovery_capacity_reached(&tx, limits)? {
@@ -1457,6 +1457,7 @@ fn refresh(
     mut existing: SmsAcquisition,
     input: SmsAcquisitionInput,
     representable: bool,
+    limits: &Limits,
 ) -> Result<SmsAcquisition, Error> {
     // Core-owned terminal outcomes survive re-observation of unchanged immutable evidence:
     // re-opening an ambiguous match would only re-derive the same ambiguity on every sweep.
@@ -1474,6 +1475,9 @@ fn refresh(
             Some(SMS_REASON_INVALID.to_owned()),
         )
     };
+    if representable && pending_queue_full(conn, &input, limits, Some(&existing.acquisition_id))? {
+        return Err(Error::SmsCapacity);
+    }
     conn.execute(
         "UPDATE sms_acquisitions SET input=?,evidence_time_ms=?,state=?,reason=? WHERE acquisition_id=?",
         params![crate::json(&input)?, evidence_time(&input), state.code(), reason, existing.acquisition_id],
@@ -1496,15 +1500,34 @@ fn pending_queue_full(
     conn: &Connection,
     input: &SmsAcquisitionInput,
     limits: &Limits,
+    replacing: Option<&str>,
 ) -> Result<bool, Error> {
     let (count, bytes): (i64, i64) = conn.query_row(
-        &format!("SELECT COUNT(*),COALESCE(SUM(length(input)),0) FROM sms_acquisitions WHERE state='pending' AND COALESCE(reason,'') NOT IN {PARKED}"),
+        &format!("SELECT COUNT(*),COALESCE(SUM(length(CAST(input AS BLOB))),0) FROM sms_acquisitions WHERE state='pending' AND COALESCE(reason,'') NOT IN {PARKED}"),
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let count = usize::try_from(count).map_err(|_| Error::Database)?;
     let bytes = usize::try_from(bytes).map_err(|_| Error::Database)?;
-    Ok(count >= limits.pending || bytes + crate::json(input)?.len() > limits.pending_bytes)
+    let old_bytes: Option<i64> = match replacing {
+        Some(id) => conn.query_row(
+            &format!("SELECT length(CAST(input AS BLOB)) FROM sms_acquisitions WHERE acquisition_id=? AND state='pending' AND COALESCE(reason,'') NOT IN {PARKED}"),
+            [id],
+            |r| r.get(0),
+        ).optional()?,
+        None => None,
+    };
+    let old_bytes = old_bytes
+        .map(usize::try_from)
+        .transpose()
+        .map_err(|_| Error::Database)?;
+    let new_bytes = crate::json(input)?.len();
+    Ok((old_bytes.is_none() && count >= limits.pending)
+        || (new_bytes > old_bytes.unwrap_or(0)
+            && bytes
+                .saturating_sub(old_bytes.unwrap_or(0))
+                .saturating_add(new_bytes)
+                > limits.pending_bytes))
 }
 /// Conservative, index-only estimate of what a recovery snapshot must carry: the message row-id
 /// high-water mark bounds the retained message count from above, and the database page footprint
@@ -1910,6 +1933,64 @@ mod tests {
         client
             .begin_sms_acquisition_with(history_row(2), &tight)
             .unwrap();
+    }
+
+    #[test]
+    fn refresh_respects_utf8_bytes_and_parked_row_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = client(&dir);
+        let mut first = history_row(1);
+        first.body = "é".repeat(100);
+        let tight = Limits {
+            pending: 1,
+            pending_bytes: crate::json(&first).unwrap().len(),
+            recovery_records: u64::MAX,
+            recovery_bytes: u64::MAX,
+        };
+        let acquisition = client
+            .begin_sms_acquisition_with(first.clone(), &tight)
+            .unwrap();
+        let byte_limit = Limits {
+            pending: 2,
+            ..tight
+        };
+        assert_eq!(
+            client.begin_sms_acquisition_with(history_row(2), &byte_limit),
+            Err(Error::SmsCapacity)
+        );
+        assert!(
+            client
+                .begin_sms_acquisition_with(first.clone(), &tight)
+                .is_ok()
+        );
+        let mut grown = first.clone();
+        grown.body.push('é');
+        assert_eq!(
+            client.begin_sms_acquisition_with(grown, &tight),
+            Err(Error::SmsCapacity)
+        );
+        assert_eq!(
+            client.begin_sms_acquisition_with(history_row(2), &tight),
+            Err(Error::SmsCapacity)
+        );
+        {
+            let guard = client.lock().unwrap();
+            guard.conn.execute(
+                "UPDATE sms_acquisitions SET reason='provider_box_draft' WHERE acquisition_id=?",
+                [&acquisition.acquisition_id],
+            ).unwrap();
+        }
+        let second = client
+            .begin_sms_acquisition_with(history_row(2), &tight)
+            .unwrap();
+        assert_eq!(
+            client.begin_sms_acquisition_with(first.clone(), &tight),
+            Err(Error::SmsCapacity)
+        );
+        client
+            .complete_sms_acquisition(&second.acquisition_id)
+            .unwrap();
+        client.begin_sms_acquisition_with(first, &tight).unwrap();
     }
 
     #[test]

@@ -309,6 +309,7 @@ fn matching_candidate(
         book_id,
         "SELECT contact_id FROM contact_takeover_candidates WHERE book_id=? AND exact_key=? ORDER BY contact_id",
         &incoming.exact,
+        1,
     )?;
     if let Some(first) = equal.into_iter().next() {
         return Ok(Some(first));
@@ -321,6 +322,7 @@ fn matching_candidate(
         book_id,
         "SELECT contact_id FROM contact_takeover_candidates WHERE book_id=? AND identity_key=? ORDER BY contact_id",
         identity,
+        2,
     )?;
     let only = match alike.len() {
         1 => alike.remove(0),
@@ -338,13 +340,14 @@ fn current_candidates(
     book_id: &str,
     candidates_sql: &str,
     key: &str,
+    limit: usize,
 ) -> Result<Vec<(String, Value)>, Error> {
-    let ids: Vec<String> = tx
-        .prepare(candidates_sql)?
-        .query_map(params![book_id, key], |row| row.get(0))?
-        .collect::<Result<_, _>>()?;
+    let mut statement = tx.prepare(candidates_sql)?;
+    let mut ids = statement.query(params![book_id, key])?;
     let mut current = Vec::new();
-    for contact_id in ids {
+    let mut stale = Vec::new();
+    while let Some(row) = ids.next()? {
+        let contact_id: String = row.get(0)?;
         let body: Option<String> = tx
             .query_row(
                 &format!("SELECT c.body FROM contacts c JOIN contact_takeover_candidates k ON k.book_id=c.book_id AND k.contact_id=c.id AND k.revision=c.revision WHERE c.book_id=? AND c.id=? AND c.deleted_at IS NULL AND {UNMAPPED}"),
@@ -353,14 +356,22 @@ fn current_candidates(
             )
             .optional()?;
         match body {
-            Some(body) => current.push((contact_id, parsed(&body)?)),
-            None => {
-                tx.execute(
-                    "DELETE FROM contact_takeover_candidates WHERE book_id=? AND contact_id=?",
-                    params![book_id, contact_id],
-                )?;
+            Some(body) => {
+                current.push((contact_id, parsed(&body)?));
+                if current.len() == limit {
+                    break;
+                }
             }
+            None => stale.push(contact_id),
         }
+    }
+    drop(ids);
+    drop(statement);
+    for contact_id in stale {
+        tx.execute(
+            "DELETE FROM contact_takeover_candidates WHERE book_id=? AND contact_id=?",
+            params![book_id, contact_id],
+        )?;
     }
     Ok(current)
 }
@@ -459,6 +470,57 @@ mod tests {
     fn mapped_id(conn: &Connection, adoption: Adoption) -> String {
         let contact = platform_contact(conn, BOOK, &entry(), adoption).unwrap().1;
         contact["id"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn exact_lookup_stops_after_first_valid_candidate() {
+        let conn = inherited();
+        conn.execute(
+            "INSERT INTO contacts(id,book_id,revision,body) VALUES('z-later',?,1,'not json')",
+            [BOOK],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO contact_takeover_candidates(book_id,contact_id,revision,exact_key) VALUES(?,?,1,'same'),(?,'z-later',1,'same')",
+            params![BOOK, PREDECESSOR_CONTACT, BOOK],
+        ).unwrap();
+        let found = current_candidates(
+            &conn,
+            BOOK,
+            "SELECT contact_id FROM contact_takeover_candidates WHERE book_id=? AND exact_key=? ORDER BY contact_id",
+            "same",
+            1,
+        ).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, PREDECESSOR_CONTACT);
+    }
+
+    #[test]
+    fn stale_predecessor_is_removed_after_collecting_valid_matches() {
+        let conn = inherited();
+        conn.execute(
+            "INSERT INTO contacts(id,book_id,revision,body) SELECT 'z-valid',book_id,revision,body FROM contacts WHERE id=?",
+            [PREDECESSOR_CONTACT],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO contact_takeover_candidates(book_id,contact_id,revision,exact_key) VALUES(?,'a-stale',1,'same'),(?,?,1,'same'),(?,'z-valid',1,'same')",
+            params![BOOK, BOOK, PREDECESSOR_CONTACT, BOOK],
+        ).unwrap();
+        let sql = "SELECT contact_id FROM contact_takeover_candidates WHERE book_id=? AND exact_key=? ORDER BY contact_id";
+        let found = current_candidates(&conn, BOOK, sql, "same", 2).unwrap();
+        assert_eq!(
+            found.iter().map(|v| v.0.as_str()).collect::<Vec<_>>(),
+            vec![PREDECESSOR_CONTACT, "z-valid"]
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM contact_takeover_candidates WHERE contact_id='a-stale'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
     }
 
     #[test]

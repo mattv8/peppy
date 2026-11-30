@@ -64,6 +64,7 @@ fn roll_back_migrations_after_version_25(conn: &rusqlite::Connection) {
          CREATE INDEX mms_acquisitions_pending ON mms_acquisitions(state) WHERE state!='complete';
          CREATE INDEX mms_acquisitions_reserved_sequence
            ON mms_acquisitions(conversation_id,source_sequence) WHERE state!='complete';
+         DROP INDEX IF EXISTS mms_acquisition_parts_thumbnail;
          ALTER TABLE mms_acquisition_parts DROP COLUMN thumbnail_attachment_id;
          ALTER TABLE mms_acquisition_parts DROP COLUMN duration_ms;
          ALTER TABLE mms_acquisition_parts DROP COLUMN height;

@@ -145,6 +145,7 @@ CREATE TABLE IF NOT EXISTS projection_covered_contacts(generation INTEGER NOT NU
 ",
     )?;
     add_column_if_missing(conn, "projection_contacts", "publication_owner TEXT")?;
+    add_column_if_missing(conn, "projection_generations", "remaining INTEGER")?;
     add_column_if_missing(
         conn,
         "projection_contacts",
@@ -580,14 +581,14 @@ pub(crate) fn advance(
     limit: usize,
     report: &mut crate::ApplyReport,
 ) -> Result<Option<i64>, Error> {
-    let row: Option<(i64, i64, String, i64)> = conn
+    let row: Option<(i64, i64, String, i64, Option<i64>)> = conn
         .query_row(
-            "SELECT generation,high_water,state,progress FROM projection_generations WHERE state IN ('draining','staging') ORDER BY generation DESC LIMIT 1",
+            "SELECT generation,high_water,state,progress,remaining FROM projection_generations WHERE state IN ('draining','staging') ORDER BY generation DESC LIMIT 1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    let Some((generation, high_water, state, mut progress)) = row else {
+    let Some((generation, high_water, state, mut progress, remaining)) = row else {
         return Ok(None);
     };
     if state == "draining" {
@@ -607,6 +608,14 @@ pub(crate) fn advance(
         fail(conn, generation, "stale_snapshot")?;
         return Ok(None);
     }
+    let remaining = match remaining {
+        Some(remaining) => remaining,
+        None => conn.query_row(
+            "SELECT COUNT(*) FROM projection_retained WHERE generation=? AND cursor>?",
+            params![generation, progress],
+            |r| r.get(0),
+        )?,
+    };
     let rows: Vec<(i64, Option<Vec<u8>>)> = {
         let mut query = conn.prepare(
             "SELECT COALESCE(LENGTH(j.wire),0),r.cursor,j.wire FROM projection_retained r LEFT JOIN journal j ON j.cursor=r.cursor WHERE r.generation=? AND r.cursor>? ORDER BY r.cursor LIMIT ?",
@@ -661,16 +670,15 @@ pub(crate) fn advance(
         progress = cursor;
         staged += 1;
     }
+    let remaining = remaining
+        .checked_sub(to_i64(staged as u64)?)
+        .filter(|n| *n >= 0)
+        .ok_or(Error::Database)?;
     conn.execute(
-        "UPDATE projection_generations SET progress=? WHERE generation=?",
-        params![progress, generation],
+        "UPDATE projection_generations SET progress=?,remaining=? WHERE generation=?",
+        params![progress, remaining, generation],
     )?;
     report.drained += staged;
-    let remaining: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM projection_retained WHERE generation=? AND cursor>?",
-        params![generation, progress],
-        |r| r.get(0),
-    )?;
     if remaining > 0 {
         if !ctx.keys.is_empty() {
             report.snapshot_remaining += u64::try_from(remaining).map_err(|_| Error::Database)?;
