@@ -37,6 +37,9 @@ const MAX_WAKE_ADMISSION_LIMIT: u32 = 100_000;
 const ADMISSION_MAP_CAP: usize = 4096;
 const EXPIRED_REGISTRATION_CLEANUP_LIMIT: i64 = 100;
 const EXPIRED_ADMISSION_CLEANUP_LIMIT: i64 = 1000;
+const EXPIRED_WAKE_CLEANUP_LIMIT: i64 = 1000;
+// Wakes are best-effort; a day allows provider recovery without stranding a route indefinitely.
+const MAX_PROVIDER_RETRY_AFTER_SECONDS: u64 = 24 * 60 * 60;
 pub const WAKE_DELIVERY_BATCH_LIMIT: usize = 32;
 const MAX_TOKEN_BYTES: usize = 4096;
 const MAX_IDENTITY_BYTES: usize = 4096;
@@ -117,6 +120,7 @@ pub type ProviderFuture<'a> = Pin<Box<dyn Future<Output = Result<(), ProviderErr
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderError {
     Retryable,
+    RetryAfter(u64),
     InvalidToken,
     Permanent,
     Unavailable,
@@ -875,9 +879,11 @@ async fn wake(
     if !state.provider.supports(route_provider) {
         return Err(unconfigured());
     }
-    let delivered: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM relay_wake_deliveries WHERE route_id=$1 AND idempotency_id=$2)")
-        .bind(id).bind(&request.idempotency_id).fetch_one(&mut *tx).await.map_err(db)?;
-    if delivered {
+    // Record acceptance under the route lock, before coalescing. The retained
+    // ledger prevents a late retry from resurrecting a superseded hint.
+    let accepted = sqlx::query("INSERT INTO relay_wake_deliveries(route_id,idempotency_id) VALUES($1,$2) ON CONFLICT DO NOTHING")
+        .bind(id).bind(&request.idempotency_id).execute(&mut *tx).await.map_err(db)?;
+    if accepted.rows_affected() == 0 {
         tx.commit().await.map_err(db)?;
         return Ok((
             StatusCode::ACCEPTED,
@@ -886,7 +892,7 @@ async fn wake(
     }
     // A repeated idempotency ID must not reclaim an in-flight leased delivery.
     // A newer authoritative wake coalesces over the older pending hint.
-    sqlx::query("INSERT INTO relay_wake_jobs(route_id,idempotency_id,opaque_nonce,state) VALUES($1,$2,$3,'pending') ON CONFLICT(route_id) DO UPDATE SET idempotency_id=EXCLUDED.idempotency_id,opaque_nonce=CASE WHEN relay_wake_jobs.idempotency_id=EXCLUDED.idempotency_id THEN relay_wake_jobs.opaque_nonce ELSE EXCLUDED.opaque_nonce END,state=CASE WHEN relay_wake_jobs.idempotency_id=EXCLUDED.idempotency_id THEN relay_wake_jobs.state ELSE 'pending' END,attempts=CASE WHEN relay_wake_jobs.idempotency_id=EXCLUDED.idempotency_id THEN relay_wake_jobs.attempts ELSE 0 END,next_attempt_at=CASE WHEN relay_wake_jobs.idempotency_id=EXCLUDED.idempotency_id THEN relay_wake_jobs.next_attempt_at WHEN relay_wake_jobs.state='attempted' THEN relay_wake_jobs.next_attempt_at ELSE now() END,updated_at=now()")
+    sqlx::query("INSERT INTO relay_wake_jobs(route_id,idempotency_id,opaque_nonce,state) VALUES($1,$2,$3,'pending') ON CONFLICT(route_id) DO UPDATE SET idempotency_id=EXCLUDED.idempotency_id,opaque_nonce=EXCLUDED.opaque_nonce,state='pending',attempts=0,next_attempt_at=GREATEST(relay_wake_jobs.next_attempt_at,now()),updated_at=now() WHERE relay_wake_jobs.idempotency_id <> EXCLUDED.idempotency_id")
         .bind(id).bind(&request.idempotency_id).bind(secret()).execute(&mut *tx).await.map_err(db)?;
     tx.commit().await.map_err(db)?;
     Ok((
@@ -927,37 +933,64 @@ pub async fn deliver_one(state: &AppState) -> Result<bool, sqlx::Error> {
                 .bind(route_id).bind(&idempotency_id).execute(&mut *tx).await?;
         }
         Err(ProviderError::InvalidToken) => {
-            sqlx::query(
-                "UPDATE relay_routes SET revoked_at=now(),token='' WHERE id=$1 AND token=$2",
+            // Confirmation locks the registration before its route.
+            let registration: Option<Uuid> =
+                sqlx::query_scalar("SELECT registration_id FROM relay_routes WHERE id=$1")
+                    .bind(route_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if let Some(registration) = registration {
+                sqlx::query("SELECT id FROM relay_registrations WHERE id=$1 FOR UPDATE")
+                    .bind(registration)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            }
+            let revoked = sqlx::query(
+                "UPDATE relay_routes SET revoked_at=now(),token='' WHERE id=$1 AND token=$2 AND revoked_at IS NULL",
             )
             .bind(route_id)
             .bind(&token)
             .execute(&mut *tx)
             .await?;
-            sqlx::query("UPDATE relay_registrations SET revoked_at=now(),token='' WHERE id=(SELECT registration_id FROM relay_routes WHERE id=$1)")
-                .bind(route_id).execute(&mut *tx).await?;
-            sqlx::query("DELETE FROM relay_wake_jobs WHERE route_id=$1")
-                .bind(route_id)
-                .execute(&mut *tx)
-                .await?;
+            if revoked.rows_affected() == 1 {
+                sqlx::query("UPDATE relay_registrations SET revoked_at=now(),token='' WHERE id=$1")
+                    .bind(registration)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("DELETE FROM relay_wake_jobs WHERE route_id=$1")
+                    .bind(route_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
         }
         Err(ProviderError::Permanent) => {
             sqlx::query("UPDATE relay_wake_jobs SET state='failed',attempts=attempts+1,updated_at=now() WHERE route_id=$1 AND idempotency_id=$2 AND state='attempted'")
                 .bind(route_id).bind(&idempotency_id).execute(&mut *tx).await?;
             report_delivery_diagnostic(DeliveryDiagnostic::ProviderPermanent);
         }
-        Err(_) => {
-            sqlx::query("UPDATE relay_wake_jobs SET state=CASE WHEN attempts >= 8 THEN 'failed' ELSE 'pending' END,attempts=attempts+1,next_attempt_at=now() + make_interval(secs => LEAST(3600, 5 * (2 ^ LEAST(attempts, 10)))),updated_at=now() WHERE route_id=$1 AND idempotency_id=$2 AND state='attempted'").bind(route_id).bind(&idempotency_id).execute(&mut *tx).await?;
+        Err(error) => {
+            let delay = match error {
+                ProviderError::RetryAfter(seconds)
+                    if seconds <= MAX_PROVIDER_RETRY_AFTER_SECONDS =>
+                {
+                    seconds as f64
+                }
+                // Invalid provider delays use the FCM 429 fallback, also safe for other errors.
+                ProviderError::RetryAfter(_) => 60.0,
+                _ => 0.0,
+            };
+            if delay > 0.0 {
+                // The response may belong to a superseded job; protect its successor
+                // without transferring the old job's attempt count.
+                sqlx::query("UPDATE relay_wake_jobs SET next_attempt_at=GREATEST(next_attempt_at,now()+make_interval(secs => $3)) WHERE route_id=$1 AND idempotency_id<>$2")
+                    .bind(route_id).bind(&idempotency_id).bind(delay).execute(&mut *tx).await?;
+            }
+            sqlx::query("UPDATE relay_wake_jobs SET state=CASE WHEN attempts >= 8 THEN 'failed' ELSE 'pending' END,attempts=attempts+1,next_attempt_at=now() + make_interval(secs => GREATEST($3, LEAST(3600, 5 * (2 ^ LEAST(attempts, 10))))),updated_at=now() WHERE route_id=$1 AND idempotency_id=$2 AND state='attempted'").bind(route_id).bind(&idempotency_id).bind(delay).execute(&mut *tx).await?;
             if attempts >= 8 {
                 report_delivery_diagnostic(DeliveryDiagnostic::ProviderRetryExhausted);
             }
         }
     }
-    sqlx::query(
-        "DELETE FROM relay_wake_deliveries WHERE delivered_at < now() - interval '24 hours'",
-    )
-    .execute(&mut *tx)
-    .await?;
     tx.commit().await?;
     Ok(true)
 }
@@ -988,6 +1021,19 @@ pub async fn run_maintenance_pass(state: &AppState) {
     if cleanup_expired_registrations(state).await.is_err() {
         report_cleanup_database_failure();
     }
+    if cleanup_expired_wake_deliveries(state).await.is_err() {
+        tracing::warn!(
+            operation = "expired_wake_cleanup",
+            error_class = "database_failure",
+            "relay database maintenance failed"
+        );
+    }
+}
+
+async fn cleanup_expired_wake_deliveries(state: &AppState) -> Result<u64, sqlx::Error> {
+    let deleted = sqlx::query("WITH expired AS (SELECT route_id,idempotency_id FROM relay_wake_deliveries WHERE delivered_at < now() - interval '24 hours' ORDER BY delivered_at FOR UPDATE SKIP LOCKED LIMIT $1) DELETE FROM relay_wake_deliveries delivery USING expired WHERE (delivery.route_id,delivery.idempotency_id)=(expired.route_id,expired.idempotency_id)")
+        .bind(EXPIRED_WAKE_CLEANUP_LIMIT).execute(&state.pool).await?;
+    Ok(deleted.rows_affected())
 }
 
 async fn cleanup_expired_admissions(state: &AppState) -> Result<u64, sqlx::Error> {
@@ -1013,9 +1059,23 @@ async fn revoke(
         .await
         .map_err(admission_error)?;
     let mut tx = state.pool.begin().await.map_err(db)?;
-    let row = sqlx::query_as::<_, (Uuid, Vec<u8>)>("SELECT registration_id,manage_digest FROM relay_routes WHERE id=$1 AND revoked_at IS NULL FOR UPDATE")
-        .bind(id).fetch_optional(&mut *tx).await.map_err(db)?;
-    let Some((registration, stored)) = row else {
+    let registration: Option<Uuid> =
+        sqlx::query_scalar("SELECT registration_id FROM relay_routes WHERE id=$1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db)?;
+    let Some(registration) = registration else {
+        return Err(unauthorized());
+    };
+    sqlx::query("SELECT id FROM relay_registrations WHERE id=$1 FOR UPDATE")
+        .bind(registration)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+    let stored: Option<Vec<u8>> = sqlx::query_scalar("SELECT manage_digest FROM relay_routes WHERE id=$1 AND registration_id=$2 AND revoked_at IS NULL FOR UPDATE")
+        .bind(id).bind(registration).fetch_optional(&mut *tx).await.map_err(db)?;
+    let Some(stored) = stored else {
         return Err(unauthorized());
     };
     if !constant_time_eq(&stored, &digest(&request.manage_credential)) {
@@ -1523,7 +1583,7 @@ mod tests {
 
     #[tokio::test]
     async fn router_db_contract_is_durable_and_socket_wired() {
-        let (pool, schema) = test_pool().await;
+        let (pool, schema) = test_pool_with_connections(4).await;
         let fake = Arc::new(FakeProvider::default());
         let (base, task) = serve(AppState::with_provider(pool.clone(), fake.clone())).await;
         let client = reqwest::Client::new();
@@ -1687,7 +1747,7 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(post(&client, &base, &format!("/v1/routes/{}/wake", route.route_id), serde_json::json!({"wake_credential":route.manage_credential,"idempotency_id":"one","opaque_nonce":"n1"})).await.status(), StatusCode::UNAUTHORIZED);
-        for (id, nonce) in [("one", "n1"), ("two", "n2")] {
+        for (id, nonce) in [("one", "n1"), ("two", "n2"), ("one", "late")] {
             assert_eq!(post(&client, &base, &format!("/v1/routes/{}/wake", route.route_id), serde_json::json!({"wake_credential":route.wake_credential,"idempotency_id":id,"opaque_nonce":nonce})).await.status(), StatusCode::ACCEPTED);
         }
         let job: (String, String) = sqlx::query_as(
@@ -1713,12 +1773,26 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(retry_nonce, job.1);
+        sqlx::query("UPDATE relay_wake_jobs SET state='attempted',next_attempt_at=now()+interval '60 seconds' WHERE route_id=$1")
+            .bind(route.route_id).execute(&pool).await.unwrap();
+        for id in ["three", "four", "two"] {
+            assert_eq!(post(&client, &base, &format!("/v1/routes/{}/wake", route.route_id), serde_json::json!({"wake_credential":route.wake_credential,"idempotency_id":id,"opaque_nonce":"caller"})).await.status(), StatusCode::ACCEPTED);
+        }
+        let (current, leased): (String, bool) = sqlx::query_as("SELECT idempotency_id,next_attempt_at > now()+interval '30 seconds' FROM relay_wake_jobs WHERE route_id=$1")
+            .bind(route.route_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(current, "four");
+        assert!(leased);
+        sqlx::query("UPDATE relay_wake_jobs SET next_attempt_at=now() WHERE route_id=$1")
+            .bind(route.route_id)
+            .execute(&pool)
+            .await
+            .unwrap();
         assert!(
             deliver_one(&AppState::with_provider(pool.clone(), fake.clone()))
                 .await
                 .unwrap()
         );
-        assert_eq!(fake.wakes.lock().unwrap().last().unwrap().2, job.1);
+        assert_ne!(fake.wakes.lock().unwrap().last().unwrap().2, "caller");
         assert_eq!(
             post(
                 &client,
@@ -1730,17 +1804,19 @@ mod tests {
             .status(),
             StatusCode::UNAUTHORIZED
         );
-        assert_eq!(
-            post(
-                &client,
-                &base,
-                &format!("/v1/routes/{}/revoke", route.route_id),
-                serde_json::json!({"manage_credential":route.manage_credential})
+        let revoke_path = format!("/v1/routes/{}/revoke", route.route_id);
+        let confirm_path = format!("/v1/registrations/{}/confirm", registration.registration_id);
+        let (revoked, replayed) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                post(&client, &base, &revoke_path, serde_json::json!({"manage_credential":route.manage_credential})),
+                post(&client, &base, &confirm_path, serde_json::json!({"challenge":&challenge,"route_id":candidate_route_id,"manage_credential":&candidate_manage,"wake_credential":&candidate_wake})),
             )
-            .await
-            .status(),
-            StatusCode::NO_CONTENT
-        );
+        }).await.expect("confirmation and revoke must not deadlock");
+        assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
+        assert!(matches!(
+            replayed.status(),
+            StatusCode::CREATED | StatusCode::UNAUTHORIZED
+        ));
         assert_eq!(
             post(
                 &client,
@@ -2181,9 +2257,14 @@ mod tests {
         sqlx::query("INSERT INTO relay_registrations(id,provider,token,challenge_digest,expires_at) VALUES($1,'fcm','token',$2,now()+interval '10 minutes')")
             .bind(registration_id).bind(vec![0_u8; 32]).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO relay_routes(id,registration_id,provider,token,manage_digest,wake_digest) VALUES($1,$2,'fcm','token',$3,$3)")
-            .bind(route_id).bind(registration_id).bind(vec![0_u8; 32]).execute(&pool).await.unwrap();
+            .bind(route_id).bind(registration_id).bind(digest(&"a".repeat(64))).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO relay_wake_jobs(route_id,idempotency_id,opaque_nonce,state) VALUES($1,'one','nonce','pending')")
             .bind(route_id).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO relay_wake_deliveries(route_id,idempotency_id) VALUES($1,'one')")
+            .bind(route_id)
+            .execute(&pool)
+            .await
+            .unwrap();
         let provider = Arc::new(BlockingProvider {
             started: tokio::sync::Notify::new(),
             release: tokio::sync::Notify::new(),
@@ -2193,10 +2274,153 @@ mod tests {
         let first_state = state.clone();
         let first = tokio::spawn(async move { deliver_one(&first_state).await });
         provider.started.notified().await;
+        for id in ["two", "three", "one"] {
+            let response = wake(
+                Path(route_id),
+                State(state.clone()),
+                ConnectInfo("127.0.0.1:12345".parse().unwrap()),
+                HeaderMap::new(),
+                Json(WakeRequest {
+                    wake_credential: "a".repeat(64),
+                    idempotency_id: id.into(),
+                    opaque_nonce: "caller".into(),
+                }),
+            )
+            .await;
+            assert!(response.is_ok());
+        }
+        let current: String =
+            sqlx::query_scalar("SELECT idempotency_id FROM relay_wake_jobs WHERE route_id=$1")
+                .bind(route_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(current, "three");
         assert!(!deliver_one(&state).await.unwrap());
         provider.release.notify_one();
         assert!(first.await.unwrap().unwrap());
         assert_eq!(*provider.wakes.lock().unwrap(), 1);
+        let current: String =
+            sqlx::query_scalar("SELECT idempotency_id FROM relay_wake_jobs WHERE route_id=$1")
+                .bind(route_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(current, "three");
+        cleanup(pool, schema).await;
+    }
+
+    #[tokio::test]
+    async fn maintenance_expires_ledger_without_deliverable_jobs_and_preserves_duplicate_job() {
+        let (pool, schema) = test_pool().await;
+        let route = Uuid::new_v4();
+        let registration = Uuid::new_v4();
+        sqlx::query("INSERT INTO relay_registrations(id,provider,token,challenge_digest,expires_at) VALUES($1,'fcm','token',$2,now()+interval '10 minutes')")
+            .bind(registration).bind(vec![0_u8; 32]).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO relay_routes(id,registration_id,provider,token,manage_digest,wake_digest) VALUES($1,$2,'fcm','token',$3,$3)")
+            .bind(route).bind(registration).bind(digest(&"a".repeat(64))).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO relay_wake_jobs(route_id,idempotency_id,opaque_nonce,state,attempts,next_attempt_at) VALUES($1,'one','original','attempted',3,now()+interval '1 hour')")
+            .bind(route).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO relay_wake_deliveries(route_id,idempotency_id,delivered_at) VALUES($1,'one',now()-interval '25 hours')")
+            .bind(route).execute(&pool).await.unwrap();
+        let state = AppState::with_provider(pool.clone(), Arc::new(FakeProvider::default()));
+        run_maintenance_pass(&state).await;
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM relay_wake_deliveries WHERE route_id=$1")
+                .bind(route)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 0);
+        let _ = wake(
+            Path(route),
+            State(state),
+            ConnectInfo("127.0.0.1:12345".parse().unwrap()),
+            HeaderMap::new(),
+            Json(WakeRequest {
+                wake_credential: "a".repeat(64),
+                idempotency_id: "one".into(),
+                opaque_nonce: "new".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        let job: (String, String, i32, bool) = sqlx::query_as("SELECT opaque_nonce,state,attempts,next_attempt_at > now()+interval '50 minutes' FROM relay_wake_jobs WHERE route_id=$1").bind(route).fetch_one(&pool).await.unwrap();
+        assert_eq!(job, ("original".into(), "attempted".into(), 3, true));
+        cleanup(pool, schema).await;
+    }
+
+    #[tokio::test]
+    async fn extreme_provider_delay_falls_back_and_delivery_recovers() {
+        let (pool, schema) = test_pool().await;
+        let route = Uuid::new_v4();
+        let registration = Uuid::new_v4();
+        sqlx::query("INSERT INTO relay_registrations(id,provider,token,challenge_digest,expires_at) VALUES($1,'fcm','token',$2,now()+interval '10 minutes')")
+            .bind(registration).bind(vec![0_u8; 32]).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO relay_routes(id,registration_id,provider,token,manage_digest,wake_digest) VALUES($1,$2,'fcm','token',$3,$3)")
+            .bind(route).bind(registration).bind(vec![0_u8; 32]).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO relay_wake_jobs(route_id,idempotency_id,opaque_nonce,state) VALUES($1,'one','nonce','pending')")
+            .bind(route).execute(&pool).await.unwrap();
+        let failing = AppState::with_provider(
+            pool.clone(),
+            Arc::new(FailingProvider(StdMutex::new(vec![
+                ProviderError::RetryAfter(u64::MAX),
+            ]))),
+        );
+        assert!(deliver_one(&failing).await.unwrap());
+        let finite: bool = sqlx::query_scalar("SELECT isfinite(next_attempt_at) AND next_attempt_at > now() AND next_attempt_at < now()+interval '1 day' FROM relay_wake_jobs WHERE route_id=$1").bind(route).fetch_one(&pool).await.unwrap();
+        assert!(finite);
+        sqlx::query("UPDATE relay_wake_jobs SET next_attempt_at=now() WHERE route_id=$1")
+            .bind(route)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let provider = Arc::new(FakeProvider::default());
+        let healthy = AppState::with_provider(pool.clone(), provider.clone());
+        assert!(deliver_one(&healthy).await.unwrap());
+        assert_eq!(provider.wakes.lock().unwrap().len(), 1);
+        cleanup(pool, schema).await;
+    }
+
+    #[tokio::test]
+    async fn provider_cooldown_survives_a_new_coalesced_wake() {
+        let (pool, schema) = test_pool().await;
+        let route_id = Uuid::new_v4();
+        let registration_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO relay_registrations(id,provider,token,challenge_digest,expires_at) VALUES($1,'fcm','token',$2,now()+interval '10 minutes')")
+            .bind(registration_id).bind(vec![0_u8; 32]).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO relay_routes(id,registration_id,provider,token,manage_digest,wake_digest) VALUES($1,$2,'fcm','token',$3,$3)")
+            .bind(route_id).bind(registration_id).bind(digest(&"a".repeat(64))).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO relay_wake_jobs(route_id,idempotency_id,opaque_nonce,state) VALUES($1,'one','nonce','pending')")
+            .bind(route_id).execute(&pool).await.unwrap();
+        let state = AppState::with_provider(
+            pool.clone(),
+            Arc::new(FailingProvider(StdMutex::new(vec![
+                ProviderError::RetryAfter(120),
+            ]))),
+        );
+        assert!(deliver_one(&state).await.unwrap());
+        assert!(
+            wake(
+                Path(route_id),
+                State(state.clone()),
+                ConnectInfo("127.0.0.1:12345".parse().unwrap()),
+                HeaderMap::new(),
+                Json(WakeRequest {
+                    wake_credential: "a".repeat(64),
+                    idempotency_id: "two".into(),
+                    opaque_nonce: "caller".into()
+                }),
+            )
+            .await
+            .is_ok()
+        );
+        let (id, attempts, cooldown): (String, i32, bool) = sqlx::query_as("SELECT idempotency_id,attempts,next_attempt_at > now()+interval '100 seconds' FROM relay_wake_jobs WHERE route_id=$1")
+            .bind(route_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(id, "two");
+        assert_eq!(attempts, 0);
+        assert!(cooldown);
+        assert!(!deliver_one(&state).await.unwrap());
         cleanup(pool, schema).await;
     }
 
@@ -2214,13 +2438,17 @@ mod tests {
         run_maintenance_pass(&state).await;
 
         let diagnostics = captured.lock().unwrap();
-        assert_eq!(diagnostics.len(), 2);
+        assert_eq!(diagnostics.len(), 3);
         assert!(diagnostics.iter().any(|event| {
             event.contains("operation=wake_delivery")
                 && event.contains("error_class=database_failure")
         }));
         assert!(diagnostics.iter().any(|event| {
             event.contains("operation=expired_registration_cleanup")
+                && event.contains("error_class=database_failure")
+        }));
+        assert!(diagnostics.iter().any(|event| {
+            event.contains("operation=expired_wake_cleanup")
                 && event.contains("error_class=database_failure")
         }));
     }
