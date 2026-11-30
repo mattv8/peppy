@@ -1801,7 +1801,7 @@ describe("lazy conversation history", () => {
 
   it("suppresses earlier burst times by default and immediately restores them when disabled", async () => {
     const first = host.conversations[0].messages[0];
-    Object.assign(first, { timestamp: "1788435100000", attachments: [] });
+    Object.assign(first, { sender: "self", status: undefined, timestamp: "1788435100000", attachments: [] });
     host.conversations[0].messages.push({
       ...first,
       id: "m-phone-history",
@@ -1837,7 +1837,7 @@ describe("lazy conversation history", () => {
 
     const hiddenBubble = document.querySelector<HTMLElement>('[data-message-id="m-aurora"]')!;
     expect(document.querySelector('[data-message-meta="m-aurora"]')).not.toBeInTheDocument();
-    expect(hiddenBubble).toHaveAttribute("title", formatDateTime("1788435100000")!);
+    expect(hiddenBubble).toHaveAttribute("title", `${formatDateTime("1788435100000")}, From phone history`);
     expect(document.querySelector('[data-message-meta="m-burst-keeper"] time')).toHaveTextContent(formatDateTime("1788435180000")!);
     const phoneHistory = document.querySelector<HTMLElement>('[data-message-meta="m-phone-history"]')!;
     expect(within(phoneHistory).getByRole("img", { name: "From phone history" })).toBeInTheDocument();
@@ -1850,12 +1850,14 @@ describe("lazy conversation history", () => {
     expect(sentProgress.querySelector("time")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Settings" }));
-    const compactTimestamps = await screen.findByRole("switch", { name: "Show times only after a pause" });
+    const compactTimestamps = await screen.findByRole("switch", { name: "Group nearby messages" });
     expect(compactTimestamps).toBeChecked();
     fireEvent.click(compactTimestamps);
     fireEvent.click(screen.getByRole("button", { name: "Conversations" }));
 
     expect(document.querySelector('[data-message-meta="m-aurora"] time')).toHaveTextContent(formatDateTime("1788435100000")!);
+    expect(within(document.querySelector<HTMLElement>('[data-message-meta="m-aurora"]')!).getByRole("img", { name: "From phone history" })).toBeInTheDocument();
+    expect(within(document.querySelector<HTMLElement>('[data-message-meta="m-phone-history"]')!).getByRole("img", { name: "From phone history" })).toBeInTheDocument();
     expect(document.querySelector<HTMLElement>('[data-message-id="m-aurora"]')).not.toHaveAttribute("title");
     expect(JSON.parse(localStorage.getItem("peppy.layout.v1")!)).toMatchObject({ compactTimestamps: false });
 
@@ -1865,9 +1867,146 @@ describe("lazy conversation history", () => {
     expect(document.querySelector('[data-message-meta="m-aurora"] time')).toHaveTextContent(formatDateTime("1788435100000")!);
   });
 
+  it.each([
+    { name: "outgoing deliveries with status times", sender: "self" as const, transport: "sms" as const, status: "delivery-confirmed" as const, label: "Delivery confirmed", emptyTimestamp: true },
+    { name: "incoming RCS sent messages", sender: "other" as const, transport: "rcs" as const, status: "sent" as const, label: "Sent", emptyTimestamp: false },
+    { name: "phone history", sender: "self" as const, transport: "sms" as const, status: undefined, label: "From phone history", emptyTimestamp: false },
+  ])("consolidates time and status for $name", async ({ sender, transport, status, label, emptyTimestamp }) => {
+    const template = host.conversations[0].messages[0];
+    const times = ["1788435100000", "1788435110000", "1788435120000"];
+    host.conversations[0].messages = times.map((time, index) => ({
+      ...template, id: `burst-${index}`, body: `Burst ${index}`, sender, transport, status,
+      timestamp: emptyTimestamp ? "" : time, statusAt: emptyTimestamp ? time : undefined, attachments: [],
+    }));
+    render(<App />);
+    await screen.findByText("Burst 2");
+    for (const index of [0, 1]) {
+      expect(document.querySelector(`[data-message-meta="burst-${index}"]`)).not.toBeInTheDocument();
+      expect(document.querySelector(`[data-message-id="burst-${index}"]`)).toHaveAttribute("title", `${formatDateTime(times[index])}, ${label}`);
+    }
+    const last = document.querySelector<HTMLElement>('[data-message-meta="burst-2"]')!;
+    expect(last.querySelector("time")).toHaveTextContent(formatDateTime(times[2])!);
+    expect(within(last).getByRole("img", { name: label })).toBeInTheDocument();
+  });
+
+  it("keeps separate incoming and outgoing burst keepers", async () => {
+    const template = host.conversations[0].messages[0];
+    host.conversations[0].messages = ["other", "other", "self", "self"].map((sender, index) => ({
+      ...template, id: `switch-${index}`, body: `Switch ${index}`, sender: sender as "other" | "self",
+      transport: "rcs", status: "sent", timestamp: String(1788435100000 + index * 60000), statusAt: String(1788435100000 + index * 60000), attachments: [],
+    }));
+    render(<App />);
+    await screen.findByText("Switch 3");
+    for (const index of [0, 2]) expect(document.querySelector(`[data-message-meta="switch-${index}"]`)).not.toBeInTheDocument();
+    for (const index of [1, 3]) {
+      const meta = document.querySelector<HTMLElement>(`[data-message-meta="switch-${index}"]`)!;
+      expect(meta.querySelector("time")).toBeInTheDocument();
+      expect(within(meta).getByRole("img", { name: "Sent" })).toBeInTheDocument();
+    }
+  });
+
+  it("retains differing statuses until live delivery progression makes them match", async () => {
+    const template = host.conversations[0].messages[0];
+    const first = { ...template, id: "mixed-first", body: "Mixed first", sender: "self" as const, status: "delivery-confirmed" as const, timestamp: "1788435100000", statusAt: "1788435100000", attachments: [] };
+    const last = { ...first, id: "mixed-last", body: "Mixed last", status: "sent" as const, timestamp: "1788435110000", statusAt: "1788435110000" };
+    host.conversations[0].messages = [first, last];
+    render(<App />);
+    await screen.findByText("Mixed last");
+    expect(document.querySelector('[data-message-id="mixed-first"]')).toHaveAttribute("title", formatDateTime(first.statusAt)!);
+    expect(within(document.querySelector<HTMLElement>('[data-message-meta="mixed-first"]')!).getByRole("img", { name: "Delivery confirmed" })).toBeInTheDocument();
+    expect(within(document.querySelector<HTMLElement>('[data-message-meta="mixed-last"]')!).getByRole("img", { name: "Sent" })).toBeInTheDocument();
+    Object.assign(last, { status: "delivery-confirmed" });
+    await act(async () => hint?.());
+    await waitFor(() => expect(document.querySelector('[data-message-meta="mixed-first"]')).not.toBeInTheDocument());
+  });
+
+  it("retains delivery confirmation before a failed message", async () => {
+    const template = host.conversations[0].messages[0];
+    host.conversations[0].messages = [
+      { ...template, id: "delivered-before-failure", body: "Delivered before failure", sender: "self", status: "delivery-confirmed", timestamp: "1788435100000", statusAt: "1788435100000", attachments: [] },
+      { ...template, id: "failure-after-delivery", body: "Failure after delivery", sender: "self", status: "failed-confirmed", timestamp: "1788435110000", statusAt: "1788435110000", attachments: [] },
+    ];
+    render(<App />);
+    await screen.findByText("Failure after delivery");
+    expect(within(document.querySelector<HTMLElement>('[data-message-meta="delivered-before-failure"]')!).getByRole("img", { name: "Delivery confirmed" })).toBeInTheDocument();
+    expect(document.querySelector('[data-message-meta="failure-after-delivery"]')).toHaveTextContent("Failed");
+  });
+
+  it("keeps resend history interactive and preserves the preceding delivery status", async () => {
+    const template = host.conversations[0].messages[0];
+    const delivered = { ...template, sender: "self" as const, status: "delivery-confirmed" as const, statusAt: "1788435100000", timestamp: "1788435100000", attachments: [] };
+    host.conversations[0].messages = [
+      { ...delivered, id: "before-resend", body: "Before resend" },
+      { ...delivered, id: "failed-attempt", body: "Failed attempt", status: "failed-confirmed", timestamp: "1788435110000", sentAgain: { messageId: "resend-history" } },
+      { ...delivered, id: "resend-history", body: "Resend history", timestamp: "1788435120000" },
+    ];
+    render(<App />);
+    await screen.findByText("Resend history");
+    expect(within(document.querySelector<HTMLElement>('[data-message-meta="before-resend"]')!).getByRole("img", { name: "Delivery confirmed" })).toBeInTheDocument();
+    const history = document.querySelector<HTMLButtonElement>("#message-send-history-resend-history")!;
+    expect(history).toBeVisible();
+    fireEvent.click(history);
+    expect(await screen.findByRole("dialog")).toBeVisible();
+  });
+
+  it("keeps the preceding delivery status before a standalone sent-again message", async () => {
+    const template = host.conversations[0].messages[0];
+    const delivered = { ...template, sender: "self" as const, status: "delivery-confirmed" as const, statusAt: "1788435100000", timestamp: "1788435100000", attachments: [] };
+    host.conversations[0].messages = [
+      { ...delivered, id: "before-standalone", body: "Before standalone" },
+      { ...delivered, id: "standalone-resend", body: "Standalone resend", timestamp: "1788435110000", sentAgain: { messageId: "unloaded-copy" } },
+    ];
+    render(<App />);
+    await screen.findByText("Standalone resend");
+    expect(within(document.querySelector<HTMLElement>('[data-message-meta="before-standalone"]')!).getByRole("img", { name: "Delivery confirmed" })).toBeInTheDocument();
+    expect(document.querySelector("#message-send-again-show-standalone-resend")).toBeInTheDocument();
+  });
+
+  it("keeps delivery statuses on both sides of a group hint", async () => {
+    const template = host.conversations[0].messages[0];
+    const delivered = { ...template, sender: "self" as const, status: "delivery-confirmed" as const, statusAt: "1788435100000", timestamp: "1788435100000", attachments: [] };
+    host.conversations[0].messages = [
+      { ...delivered, id: "before-group-hint", body: "Before group hint" },
+      { ...delivered, id: "group-hint", body: "Group hint", timestamp: "1788435110000", groupHint: "members_changed" },
+      { ...delivered, id: "after-group-hint", body: "After group hint", timestamp: "1788435120000" },
+    ];
+    render(<App />);
+    await screen.findByText("After group hint");
+    for (const id of ["before-group-hint", "after-group-hint"]) {
+      expect(within(document.querySelector<HTMLElement>(`[data-message-meta="${id}"]`)!).getByRole("img", { name: "Delivery confirmed" })).toBeInTheDocument();
+    }
+  });
+
+  it("aligns group sender runs and status keepers and breaks them at group notices", async () => {
+    const template = host.conversations[0].messages[0];
+    host.conversations[0] = {
+      ...host.conversations[0],
+      participants: ["+18015551234", "+18015551235"],
+      group: { members: ["+18015551234", "+18015551235"], state: "unlinked", memberRevision: "3", canCreate: false, createNeedsConfirmation: false, notices: [{ kind: "added", member: "+18015551235", atMs: "1788435125000" }] },
+      messages: [
+        { ...template, id: "group-first", body: "Group first", sender: "other", senderAddress: "+18015551234", transport: "rcs", status: "sent", timestamp: "1788435100000", attachments: [] },
+        { ...template, id: "group-last", body: "Group last", sender: "other", senderAddress: "+18015551234", transport: "rcs", status: "sent", timestamp: "1788435110000", attachments: [] },
+        { ...template, id: "group-other", body: "Group other", sender: "other", senderAddress: "+18015551235", transport: "rcs", status: "sent", timestamp: "1788435120000", attachments: [] },
+        { ...template, id: "group-after", body: "Group after", sender: "other", senderAddress: "+18015551235", transport: "rcs", status: "sent", timestamp: "1788435130000", attachments: [] },
+      ],
+    };
+    render(<App />);
+    await screen.findByText("Group after");
+    expect(document.querySelector('[data-message-meta="group-first"]')).not.toBeInTheDocument();
+    for (const id of ["group-last", "group-other", "group-after"]) {
+      const row = document.querySelector<HTMLElement>(`[data-message-row="${id}"]`)!;
+      expect(row).toHaveAttribute("data-sender-run-end");
+      expect(row.querySelector("[data-sender-avatar]")).toBeInTheDocument();
+      const meta = document.querySelector<HTMLElement>(`[data-message-meta="${id}"]`)!;
+      expect(meta.querySelector("time")).toBeInTheDocument();
+      expect(within(meta).getByRole("img", { name: "Sent" })).toBeInTheDocument();
+    }
+    expect(document.querySelector('[data-message-row="group-after"]')).toHaveAttribute("data-sender-run-start");
+  });
+
   it("retains an eligible keeper behind a trailing queued message", async () => {
     const eligible = host.conversations[0].messages[0];
-    Object.assign(eligible, { timestamp: "1788435100000", attachments: [] });
+    Object.assign(eligible, { sender: "self", status: "sent", statusAt: "1788435100000", timestamp: "1788435100000", attachments: [] });
     host.conversations[0].messages.push({
       ...eligible,
       id: "m-queued-trailing",
@@ -1886,7 +2025,7 @@ describe("lazy conversation history", () => {
 
   it("uses timestamps for bursts while live status and arrival changes replace the keeper", async () => {
     const eligible = host.conversations[0].messages[0];
-    Object.assign(eligible, { timestamp: "1788435100000", attachments: [] });
+    Object.assign(eligible, { sender: "self", status: "sent", statusAt: "1788435100000", timestamp: "1788435100000", attachments: [] });
     const transitioning = {
       ...eligible,
       id: "m-transitioning",
@@ -1913,6 +2052,7 @@ describe("lazy conversation history", () => {
       id: "m-new-arrival",
       body: "New arrival",
       timestamp: "1788435120000",
+      statusAt: "1788435120000",
     });
     await act(async () => hint?.());
     await waitFor(() => {
@@ -1933,6 +2073,7 @@ describe("lazy conversation history", () => {
       id: "m-final-keeper",
       body: "Final keeper",
       timestamp: "1788435140000",
+      statusAt: "1788435140000",
     });
     await act(async () => hint?.());
     await waitFor(() => {
