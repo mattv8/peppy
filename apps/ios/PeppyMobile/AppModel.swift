@@ -366,7 +366,10 @@ final class AppModel {
         }
     }
 
-    func cancelPhoneEnrollment() { Task { await session.cancelPhoneEnrollment() } }
+    func cancelPhoneEnrollment() {
+        lastError = nil
+        Task { await session.cancelPhoneEnrollment() }
+    }
 
     func ownerPhoneApprovalHost() async -> OwnerPhoneApprovalHost? {
         do {

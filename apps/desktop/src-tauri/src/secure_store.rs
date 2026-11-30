@@ -42,6 +42,7 @@ enum SecureStoreOperation {
 }
 
 impl SecureStoreOperation {
+    #[cfg(any(target_os = "macos", test))]
     const ALL: &'static [Self] = &[
         Self::AccountRejected,
         Self::BundledRecordRead,
@@ -87,6 +88,7 @@ impl SecureStoreOperation {
         }
     }
 
+    #[cfg(any(target_os = "macos", test))]
     fn from_unavailable_error(error: &BridgeError) -> Option<Self> {
         if error.code != "secure-store-unavailable" {
             return None;
@@ -115,6 +117,7 @@ fn unavailable(operation: SecureStoreOperation) -> BridgeError {
     )
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn unavailable_from_inner(error: BridgeError, fallback: SecureStoreOperation) -> BridgeError {
     SecureStoreOperation::from_unavailable_error(&error)
         .map(unavailable)

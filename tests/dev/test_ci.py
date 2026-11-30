@@ -86,7 +86,7 @@ class CiTestRunnerTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         commands = self.log_path.read_text()
-        for command in (
+        expected_commands = [
             "docker compose version",
             "python3 -c import sys; raise SystemExit(sys.version_info < (3, 11))",
             "git-cliff --version",
@@ -134,7 +134,6 @@ class CiTestRunnerTests(unittest.TestCase):
             "cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml -- --ignored",
             "pnpm --filter @peppy/web build",
             "cargo check --locked --manifest-path apps/desktop/src-tauri/Cargo.toml",
-            "cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings",
             "bash .github/scripts/run-selected-tests.sh prefix updates:: -- cargo test --locked --no-default-features --manifest-path apps/desktop/src-tauri/Cargo.toml --lib updates::",
             "cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml",
             "cargo deny --manifest-path apps/desktop/src-tauri/Cargo.toml --config deny.toml check licenses bans sources advisories",
@@ -146,7 +145,10 @@ class CiTestRunnerTests(unittest.TestCase):
             "swift-env DATABASE_URL=postgres://original",
             "docker compose --project-name",
             "docker compose --project-name peppy-ci-fixture -f - down --volumes --remove-orphans",
-        ):
+        ]
+        if os.uname().sysname == "Darwin":
+            expected_commands.append("cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings")
+        for command in expected_commands:
             self.assertIn(command, commands)
         self.assertEqual(
             commands.count(

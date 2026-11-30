@@ -131,7 +131,6 @@ struct PhoneEnrollmentView: View {
         cancel()
         status = nil
         claimError = nil
-        model.lastError = nil
         scannerID = UUID()
     }
 

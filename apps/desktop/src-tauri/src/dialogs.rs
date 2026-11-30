@@ -634,7 +634,7 @@ mod linux {
             .take()
             .expect("stdout was configured as piped")
             .take((MAX_PASSPHRASE_BYTES + 1) as u64)
-            .read_to_end(&mut *output);
+            .read_to_end(&mut output);
         if read_result.is_err() || output.len() > MAX_PASSPHRASE_BYTES {
             let _ = child.kill();
             let _ = child.wait();

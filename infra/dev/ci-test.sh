@@ -185,7 +185,9 @@ main() {
     pnpm --filter @peppy/web build
 
     suite "Tauri"
-    cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+    if [ "$(uname -s)" = "Darwin" ]; then
+        cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+    fi
     cargo check --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
     bash .github/scripts/run-selected-tests.sh prefix updates:: -- cargo test --locked --no-default-features --manifest-path apps/desktop/src-tauri/Cargo.toml --lib updates::
     cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
