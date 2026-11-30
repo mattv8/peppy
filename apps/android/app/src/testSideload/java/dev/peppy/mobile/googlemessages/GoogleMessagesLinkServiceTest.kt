@@ -117,6 +117,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = null
         RemoteMessagingRuntime.peersListener = null
         awaitQueuedLinkWork()
+        GoogleMessagesLinkService.resetReactionSupportForTest()
     }
 
     /**
@@ -467,10 +468,238 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
     }
 
     @Test
+    fun `gateway wake failure does not prevent link run`() {
+        val handle = MutableStatusRunHandle()
+        val wakeAttempted = CountDownLatch(1)
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            notificationExecutor = Executor(Runnable::run),
+            publishReactionCapability = { _, _ -> true },
+            wakeGatewayForReactionCapability = {
+                wakeAttempted.countDown()
+                throw IllegalStateException("gateway unavailable")
+            },
+        )
+        installEngine(handle)
+        val controller = startService()
+        try {
+            assertTrue(wakeAttempted.await(1, TimeUnit.SECONDS))
+            assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+        } finally {
+            handle.allowRunReturn.countDown()
+            controller.destroy()
+        }
+    }
+
+    @Test
+    fun `ready publishes running reaction capability without duplicate wakes`() {
+        val handle = MutableStatusRunHandle()
+        val executor = QueueExecutor()
+        val published = mutableListOf<Boolean>()
+        var wakes = 0
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            notificationExecutor = executor,
+            publishReactionCapability = { _, supported -> published.add(supported); true },
+            wakeGatewayForReactionCapability = { wakes++ },
+        )
+        installEngine(handle)
+        val controller = startService()
+        try {
+            assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+            executor.runAll()
+            assertEquals(listOf(false, false), published)
+            assertEquals(1, wakes)
+
+            handle.status = READY_STATUS
+            GoogleMessagesLinkService.onLinkEvent("conn", "ready")
+            executor.runAll()
+            assertEquals(listOf(false, false, true), published)
+            assertEquals(2, wakes)
+
+            GoogleMessagesLinkService.onLinkEvent("conn", "ready")
+            executor.runAll()
+            assertEquals(listOf(false, false, true, true), published)
+            assertEquals(2, wakes)
+        } finally {
+            handle.allowRunReturn.countDown()
+            controller.destroy()
+        }
+    }
+
+    @Test
+    fun `terminal teardown publishes reaction capability false after run ends before executor drains`() {
+        val handle = MutableStatusRunHandle()
+        val executor = QueueExecutor()
+        val published = mutableListOf<Boolean>()
+        var wakes = 0
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            notificationExecutor = executor,
+            publishReactionCapability = { _, supported -> published.add(supported); true },
+            wakeGatewayForReactionCapability = { wakes++ },
+        )
+        installEngine(handle)
+        val controller = startService()
+        assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+        executor.runAll()
+        handle.status = READY_STATUS
+        GoogleMessagesLinkService.onLinkEvent("conn", "ready")
+        executor.runAll()
+        assertEquals(true, published.last())
+        val wakesBeforeTeardown = wakes
+        handle.status = NEEDS_RELINK_STATUS
+        handle.allowRunReturn.countDown()
+        awaitWorkerExit(controller.get())
+        controller.destroy()
+        executor.runAll()
+        assertEquals(false, published.last())
+        assertEquals(wakesBeforeTeardown + 1, wakes)
+    }
+
+    @Test
+    fun `replacement service that fails before publishing still withdraws previous reaction capability`() {
+        val first = MutableStatusRunHandle()
+        val executor = QueueExecutor()
+        val published = mutableListOf<Boolean>()
+        var wakes = 0
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            notificationExecutor = executor,
+            publishReactionCapability = { _, supported -> published.add(supported); true },
+            wakeGatewayForReactionCapability = { wakes++ },
+        )
+        installEngine(first)
+        val controller = startService()
+        assertTrue(first.runEntered.await(1, TimeUnit.SECONDS))
+        executor.runAll()
+        first.status = READY_STATUS
+        GoogleMessagesLinkService.onLinkEvent("conn", "ready")
+        executor.runAll()
+        assertEquals(true, published.last())
+        val wakesBeforeTeardown = wakes
+        first.allowRunReturn.countDown()
+        awaitWorkerExit(controller.get())
+        controller.destroy()
+        val replacement = createService()
+        replacement.destroy()
+        executor.runAll()
+        assertEquals(false, published.last())
+        assertEquals(wakesBeforeTeardown + 1, wakes)
+    }
+
+    @Test
+    fun `in-flight terminal capability withdrawal still wakes gateway if replaced mid-call`() {
+        val handle = MutableStatusRunHandle()
+        val executor = QueueExecutor()
+        val published = mutableListOf<Boolean>()
+        var wakes = 0
+        var replaceOnWithdrawal = false
+        var replacement: org.robolectric.android.controller.ServiceController<GoogleMessagesLinkService>? = null
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            notificationExecutor = executor,
+            publishReactionCapability = { _, supported ->
+                published.add(supported)
+                if (!supported && replaceOnWithdrawal) replacement = createService()
+                true
+            },
+            wakeGatewayForReactionCapability = { wakes++ },
+        )
+        installEngine(handle)
+        val controller = startService()
+        assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+        executor.runAll()
+        handle.status = READY_STATUS
+        GoogleMessagesLinkService.onLinkEvent("conn", "ready")
+        executor.runAll()
+        assertEquals(true, published.last())
+        val wakesBeforeTeardown = wakes
+        handle.allowRunReturn.countDown()
+        awaitWorkerExit(controller.get())
+        controller.destroy()
+        replaceOnWithdrawal = true
+        executor.runAll()
+        assertEquals(false, published.last())
+        assertEquals(wakesBeforeTeardown + 1, wakes)
+        replacement?.destroy()
+    }
+
+    @Test
+    fun `replacement service prevents stale terminal capability publication`() {
+        val first = MutableStatusRunHandle()
+        val second = MutableStatusRunHandle()
+        val executor = QueueExecutor()
+        val published = mutableListOf<Boolean>()
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            notificationExecutor = executor,
+            publishReactionCapability = { _, supported -> published.add(supported); true },
+            wakeGatewayForReactionCapability = {},
+        )
+        installEngine(first, second)
+        val controller = startService()
+        assertTrue(first.runEntered.await(1, TimeUnit.SECONDS))
+        executor.runAll()
+        first.status = READY_STATUS
+        GoogleMessagesLinkService.onLinkEvent("conn", "ready")
+        executor.runAll()
+        assertEquals(true, published.last())
+        first.status = NEEDS_RELINK_STATUS
+        first.allowRunReturn.countDown()
+        awaitWorkerExit(controller.get())
+        controller.destroy()
+        val replacement = createService()
+        val countBeforeDrain = published.size
+        executor.runAll()
+        assertEquals(countBeforeDrain, published.size)
+        replacement.destroy()
+    }
+
+    @Test
+    fun `unavailable reaction publication does not suppress later successful wake`() {
+        val handle = MutableStatusRunHandle()
+        val executor = QueueExecutor()
+        val published = mutableListOf<Boolean>()
+        var available = false
+        var wakes = 0
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            notificationExecutor = executor,
+            publishReactionCapability = { _, supported -> published.add(supported); available },
+            wakeGatewayForReactionCapability = { wakes++ },
+        )
+        installEngine(handle)
+        val controller = startService()
+        try {
+            assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+            executor.runAll()
+            assertEquals(listOf(false, false), published)
+            assertEquals(0, wakes)
+            handle.status = READY_STATUS
+            GoogleMessagesLinkService.onLinkEvent("conn", "ready")
+            executor.runAll()
+            assertEquals(0, wakes)
+            available = true
+            GoogleMessagesLinkService.onLinkEvent("conn", "ready")
+            executor.runAll()
+            assertEquals(listOf(false, false, true, true), published)
+            assertEquals(1, wakes)
+        } finally {
+            handle.allowRunReturn.countDown()
+            controller.destroy()
+        }
+    }
+
+    @Test
     fun `destroyed service queued refresh cannot publish a foreground update`() {
         val handle = MutableStatusRunHandle()
         val executor = QueueExecutor()
-        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(notificationExecutor = executor)
+        val published = mutableListOf<Boolean>()
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            notificationExecutor = executor,
+            publishReactionCapability = { _, supported -> published.add(supported); true },
+            wakeGatewayForReactionCapability = { },
+        )
         installEngine(handle)
         val controller = startService()
         val service = controller.get()
@@ -488,6 +717,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         // Stale queued publishes must not post a new foreground notification or any notification.
         assertSame(foregroundAfterDestroy, shadowOf(service).lastForegroundNotification)
         assertEquals(postedAfterDestroy, shadowOf(notificationManager()).allNotifications.size)
+        assertTrue(published.isEmpty())
         handle.allowRunReturn.countDown()
     }
 

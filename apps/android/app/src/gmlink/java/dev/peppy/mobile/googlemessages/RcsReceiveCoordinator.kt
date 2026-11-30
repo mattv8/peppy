@@ -38,8 +38,9 @@ internal class RcsReceiveCoordinator(
     private val reconcileGroups: () -> Boolean = GoogleMessagesLinkService::requestRcsGroupReconcile,
     private val nowMs: () -> Long = System::currentTimeMillis,
     private val elapsedMs: () -> Long = SystemClock::elapsedRealtime,
-    /** Requests a gateway pass after core invalidates a mapping for a protocol-switch event. Best effort. */
+    /** Wakes a gateway pass after core invalidates a mapping for a protocol switch. Best effort. */
     private val requestUpload: () -> Unit = { GatewayWork.enqueueAfterCapture(context.applicationContext, GatewayEnqueueCause.RCS_RECEIVE) },
+    private val requestReactionUpload: () -> Unit = { GatewayWork.enqueueAfterCapture(context.applicationContext, GatewayEnqueueCause.RCS_REACTION_RECEIVE) },
 ) : RcsReceiveSink {
     private val locks = ConcurrentHashMap<String, Any>()
     private val sweepLock = Any()
@@ -63,12 +64,13 @@ internal class RcsReceiveCoordinator(
         // Unknown group senders get one snapshot re-read per record before the record is ingested unattributed.
         if (event is LiveEvent.Record && unknownGroupSender(event.record)) reconcileGroups()
         var invalidated = false
+        var reactionsIngested = false
         synchronized(lock(context.conversationId)) {
             if (!enabled()) return
             when (event) {
                 is LiveEvent.Record -> runCatching {
                     val outcome = core.ingest(context, event.record, NativeRcsObservationProvenance.LIVE)
-                    ingestReactions(event.record)
+                    if (ingestReactions(event.record)) reactionsIngested = true
                     GoogleMessagesLinkService.requestRcsMediaReceive()
                     // The proof was withdrawn after the context was read. A new proof reopens the
                     // lane, and recovery then fetches this record from the unchanged watermark.
@@ -76,23 +78,34 @@ internal class RcsReceiveCoordinator(
                 }
                 is LiveEvent.ProtocolSwitch -> {
                     invalidated = runCatching { core.invalidate(context, googleId, null) }.getOrNull() == true
-                    if (invalidated) recordGoogleMessagesLinkEvent("recovery", "live_switch_invalidated", 0)
+                    if (invalidated) {
+                        recordGoogleMessagesLinkEvent("recovery", "live_switch_invalidated", 0)
+                    }
                 }
             }
         }
         if (invalidated) requestGatewayUpload()
+        if (reactionsIngested) requestReactionGatewayUpload()
     }
 
     private fun requestGatewayUpload() {
         runCatching { requestUpload() }
     }
 
-    /** Ingests the record's reaction set, including for records core reports as duplicates. A failure never aborts the record. */
-    private fun ingestReactions(record: String) {
-        val facts = reactionFactsOf(record) ?: return
-        runCatching {
+    private fun requestReactionGatewayUpload() {
+        runCatching { requestReactionUpload() }
+    }
+
+    /**
+     * Ingests the record's reaction set, including for records core reports as duplicates. Returns true only when core
+     * enqueued a new or changed set. A failure never aborts the record.
+     */
+    private fun ingestReactions(record: String): Boolean {
+        val facts = reactionFactsOf(record) ?: return false
+        return runCatching {
             core.ingestReactions(facts.googleConversationId, facts.googleMessageId, facts.reactions, nowMs())
         }.onFailure { recordGoogleMessagesLinkEvent("reaction", "ingest_failed", 0) }
+            .getOrDefault(false)
     }
 
     private fun unknownGroupSender(record: String): Boolean =
@@ -179,15 +192,19 @@ internal class RcsReceiveCoordinator(
         cancelled: AtomicBoolean,
         current: () -> Boolean,
     ): Recovery {
-        val uploadNeeded = AtomicBoolean()
+        val invalidated = AtomicBoolean()
+        val reactionsIngested = AtomicBoolean()
         val pages = AtomicInteger()
-        val result = synchronized(lock(initial.conversationId)) { traverse(handle, initial, cancelled, current, uploadNeeded, pages) }
+        val result = synchronized(lock(initial.conversationId)) { traverse(handle, initial, cancelled, current, invalidated, reactionsIngested, pages) }
         when (result) {
             RcsRecoveryResult.ABORTED -> recordGoogleMessagesLinkEvent("link", "rcs_recovery_aborted", 0)
             RcsRecoveryResult.INCOMPLETE -> recordGoogleMessagesLinkEvent("link", "rcs_recovery_incomplete", 0)
             RcsRecoveryResult.COMPLETE -> Unit
         }
-        if (uploadNeeded.get()) requestGatewayUpload()
+        when {
+            invalidated.get() -> requestGatewayUpload()
+            reactionsIngested.get() -> requestReactionGatewayUpload()
+        }
         return Recovery(result, pages.get())
     }
 
@@ -201,7 +218,8 @@ internal class RcsReceiveCoordinator(
         initial: NativeRcsReceiveContext,
         cancelled: AtomicBoolean,
         current: () -> Boolean,
-        uploadNeeded: AtomicBoolean,
+        invalidated: AtomicBoolean,
+        reactionsIngested: AtomicBoolean,
         pages: AtomicInteger,
     ): RcsRecoveryResult {
         var context = initial
@@ -226,14 +244,14 @@ internal class RcsReceiveCoordinator(
                     reconcileGroups()
                     rereadDone = true
                 }
-                if (record.sentAtMs >= floorMs && ingestAborts(context, record.json)) return aborted("ingest_refused")
+                if (record.sentAtMs >= floorMs && ingestAborts(context, record.json, reactionsIngested)) return aborted("ingest_refused")
             }
             for (signal in page.signals) {
                 if (!active(cancelled, current)) return aborted("cancelled")
-                val invalidated = runCatching { core.invalidate(context, signal.googleConversationId, signal.sentAtMs) }
+                val signalInvalidated = runCatching { core.invalidate(context, signal.googleConversationId, signal.sentAtMs) }
                     .getOrElse { return aborted("signal_failed") }
-                if (invalidated) {
-                    uploadNeeded.set(true)
+                if (signalInvalidated) {
+                    invalidated.set(true)
                     recordGoogleMessagesLinkEvent("recovery_signal_age", signalAge(signal.sentAtMs), 0)
                     return aborted("signal_invalidated")
                 }
@@ -294,10 +312,10 @@ internal class RcsReceiveCoordinator(
     }
 
     /** True when the ingest must abort the run. A duplicate or a provider-floor refusal is a skip. */
-    private fun ingestAborts(context: NativeRcsReceiveContext, record: String): Boolean {
+    private fun ingestAborts(context: NativeRcsReceiveContext, record: String, reactionsIngested: AtomicBoolean): Boolean {
         val outcome = runCatching {
             core.ingest(context, record, NativeRcsObservationProvenance.HISTORICAL).also {
-                ingestReactions(record)
+                if (ingestReactions(record)) reactionsIngested.set(true)
                 GoogleMessagesLinkService.requestRcsMediaReceive()
             }
         }.getOrNull() ?: return true

@@ -258,6 +258,7 @@ class GoogleMessagesLinkService : Service() {
         mediaFiles.sweep()
         cancelWorker()
         clearActive(this)
+        publishTerminalReactionUnsupported(lifecycleGeneration)
         super.onDestroy()
     }
 
@@ -834,7 +835,7 @@ class GoogleMessagesLinkService : Service() {
                 val status = LinkStatus.parse(handle.status())
                 if (!LinkCoreBridge.recordObservation(token, lease, applicationContext, status)) return@runCatching
                 if (!isCurrent(generation)) return@runCatching
-                publishStatusNow(status, generation)
+                publishStatusAndCapability(status, generation)
             }.onFailure { recordGoogleMessagesLinkEvent("link", "rcs_callback_failed", 0) }
         }
     }
@@ -851,20 +852,53 @@ class GoogleMessagesLinkService : Service() {
     private fun publishStatus(status: LinkStatus) {
         val generation = lifecycleGeneration
         deps.notificationExecutor.execute {
-            publishStatusNow(status, generation)
-            publishReactionCapability(status)
+            publishStatusAndCapability(status, generation)
         }
+    }
+
+    private fun publishStatusAndCapability(status: LinkStatus, generation: Long) {
+        publishStatusNow(status, generation)
+        publishReactionCapability(status, generation)
     }
 
     /**
      * Advertises reactions on every status publish. Core skips an unchanged value per key epoch, so a
      * new epoch is advertised without a local cache. Runs off the main thread.
      */
-    private fun publishReactionCapability(status: LinkStatus) {
-        runCatching {
-            val client = NativeGateway.open(applicationContext) ?: return
-            client.publishReactionCapability(reactionsSupported(status))
-        }.onFailure { recordGoogleMessagesLinkEvent("reaction", "capability_failed", 0) }
+    private fun publishReactionCapability(status: LinkStatus, generation: Long) {
+        if (!isCurrent(generation)) return
+        val supported = reactionsSupported(status)
+        runCatching { deps.publishReactionCapability(applicationContext, supported) }
+            .onSuccess { published ->
+                if (!published) return@onSuccess
+                val changed = synchronized(activeLock) {
+                    (lastPublishedReactionSupport != supported).also { lastPublishedReactionSupport = supported }
+                }
+                if (changed) {
+                    runCatching { deps.wakeGatewayForReactionCapability(applicationContext) }
+                }
+            }
+            .onFailure { recordGoogleMessagesLinkEvent("reaction", "capability_failed", 0) }
+    }
+
+    private fun publishTerminalReactionUnsupported(generation: Long) {
+        deps.notificationExecutor.execute {
+            val shouldPublish = synchronized(activeLock) {
+                serviceGeneration == generation && lastPublishedReactionSupport == true
+            }
+            if (!shouldPublish) return@execute
+            runCatching { deps.publishReactionCapability(applicationContext, false) }
+                .onSuccess { published ->
+                    if (!published) return@onSuccess
+                    val changed = synchronized(activeLock) {
+                        (lastPublishedReactionSupport != false).also { lastPublishedReactionSupport = false }
+                    }
+                    if (changed) {
+                        runCatching { deps.wakeGatewayForReactionCapability(applicationContext) }
+                    }
+                }
+                .onFailure { recordGoogleMessagesLinkEvent("reaction", "capability_failed", 0) }
+        }
     }
 
     /** One serialized pass over pending reaction jobs, off the main thread. */
@@ -968,6 +1002,8 @@ class GoogleMessagesLinkService : Service() {
         @Volatile private var active: GoogleMessagesLinkService? = null
         @Volatile private var serviceGeneration = 0L
         private val activeLock = Any()
+        private var lastPublishedReactionSupport: Boolean? = null
+        internal fun resetReactionSupportForTest() = synchronized(activeLock) { lastPublishedReactionSupport = null }
         @Volatile internal var nativeRcsSendExecutorEnabledForTest: Boolean? = null
         internal fun nativeRcsEnabled(): Boolean = nativeRcsSendExecutorEnabledForTest ?: NATIVE_RCS_ENABLED
         /** The phone can execute reaction jobs only while native RCS is on and the link is running. */

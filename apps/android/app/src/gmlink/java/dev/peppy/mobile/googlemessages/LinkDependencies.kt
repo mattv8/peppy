@@ -3,6 +3,8 @@ package dev.peppy.mobile.googlemessages
 import android.content.Context
 import android.os.SystemClock
 import android.webkit.CookieManager
+import dev.peppy.mobile.GatewayEnqueueCause
+import dev.peppy.mobile.GatewayWork
 import dev.peppy.mobile.RemoteMessagingRuntime
 import dev.peppy.mobile.gateway.NativeGateway
 import java.util.concurrent.Executor
@@ -47,6 +49,8 @@ internal data class LinkServiceDeps(
     val typingSession: (Context) -> TypingCredentials?,
     val typingExecutor: Executor,
     val peersPresent: () -> Boolean?,
+    val publishReactionCapability: (Context, Boolean) -> Boolean,
+    val wakeGatewayForReactionCapability: (Context) -> Unit,
 ) {
     companion object {
         val DEFAULTS = LinkServiceDeps(
@@ -68,6 +72,14 @@ internal data class LinkServiceDeps(
             },
             typingExecutor = DEFAULT_TYPING_EXECUTOR,
             peersPresent = RemoteMessagingRuntime::peersPresent,
+            publishReactionCapability = { context, supported ->
+                val client = NativeGateway.open(context) ?: return@LinkServiceDeps false
+                client.publishReactionCapability(supported)
+                true
+            },
+            wakeGatewayForReactionCapability = { context ->
+                GatewayWork.enqueueAfterCapture(context.applicationContext, GatewayEnqueueCause.RCS_REACTION_CAPABILITY)
+            },
         )
     }
 }
