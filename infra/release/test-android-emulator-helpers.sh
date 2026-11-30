@@ -61,7 +61,8 @@ SH
 cat > "$ANDROID_HOME/platform-tools/adb" <<'SH'
 #!/usr/bin/env bash
 printf 'adb %s\n' "$*" >> "$TEST_ROOT/calls"
-if [ "$(grep -c '^emulator ' "$TEST_ROOT/calls")" = 1 ] && {
+attempt=$(grep -c '^starting emulator (attempt ' "$TEST_ROOT/err" || :)
+if [ "$attempt" = 1 ] && {
   [ "${HANG_ADB:-0}" = 1 ] ||
     { [ "${HANG_ADB:-0}" = diagnostics ] && [ "$3" = logcat ]; } ||
     { [ "${HANG_ADB:-0}" = state ] && [ "${5:-}" = sys.system_server.start_count ]; }
@@ -97,8 +98,7 @@ if [ "$4" = pidof ]; then
   [ -n "$value" ] || exit 1
   echo "$value"; exit 0
 fi
-count=$(grep -c '^emulator ' "$TEST_ROOT/calls")
-if [ "${BOOT_MODE:-success}" = success ] || { [ "${BOOT_MODE:-}" = second ] && [ "$count" -ge 2 ]; }; then echo 1; else echo 0; fi
+if [ "${BOOT_MODE:-success}" = success ] || { [ "${BOOT_MODE:-}" = second ] && [ "$attempt" -ge 2 ]; }; then echo 1; else echo 0; fi
 SH
 cat > "$root/bin/keytool" <<'SH'
 #!/usr/bin/env bash
@@ -115,7 +115,7 @@ if [ "${NO_APK:-0}" = 0 ]; then echo apk-content > "$TEST_ROOT/zip/universal.apk
 SH
 chmod +x "$root/bin/"* "$ANDROID_HOME/cmdline-tools/latest/bin/"* "$ANDROID_HOME/emulator/emulator" "$ANDROID_HOME/platform-tools/adb"
 fail() { echo "test failed: $*" >&2; exit 1; }
-reset_case() { : > "$root/calls"; rm -f "$root/killed"; printf '%s\n' 100 > "$root/system-pids"; }
+reset_case() { : > "$root/calls"; : > "$root/err"; rm -f "$root/killed"; printf '%s\n' 100 > "$root/system-pids"; }
 run_start() { "$script_dir/start-smoke-emulator.sh" > "$root/out" 2> "$root/err"; }
 expect_failure() { if "$@"; then fail 'expected failure'; fi; }
 reset_case
@@ -163,15 +163,19 @@ grep -Fq 'emulator boot timed out' "$root/err" || fail 'late successful adb time
 reset_case
 cat > "$root/bin/mktemp" <<'SH'
 #!/usr/bin/env bash
-if [ "${FAIL_DIAGNOSTIC_MKTEMP:-0}" = 1 ] && [ "$(grep -c '^emulator ' "$TEST_ROOT/calls")" = 1 ]; then
-  if [ -e "$TEST_ROOT/boot-temp-created" ]; then exit 1; fi
+if [ "${FAIL_DIAGNOSTIC_MKTEMP:-0}" = 1 ] && [ "$(grep -c '^starting emulator (attempt ' "$TEST_ROOT/err" || :)" = 1 ]; then
+  if [ -e "$TEST_ROOT/boot-temp-created" ]; then
+    touch "$TEST_ROOT/diagnostic-mktemp-failed"
+    exit 1
+  fi
   touch "$TEST_ROOT/boot-temp-created"
 fi
 exec /usr/bin/mktemp "$@"
 SH
 chmod +x "$root/bin/mktemp"
-rm -f "$root/boot-temp-created"
+rm -f "$root/boot-temp-created" "$root/diagnostic-mktemp-failed"
 env FAIL_DIAGNOSTIC_MKTEMP=1 BOOT_MODE=second PEPPY_SMOKE_BOOT_TIMEOUT_SECONDS=3 PEPPY_SMOKE_BOOT_STABLE_SECONDS=1 "$script_dir/start-smoke-emulator.sh" > "$root/out" 2> "$root/err" || fail 'diagnostic mktemp prevented retry'
+[ -e "$root/diagnostic-mktemp-failed" ] || fail 'diagnostic mktemp failure not exercised'
 [ "$(grep -c '^emulator ' "$root/calls")" = 2 ] || fail 'diagnostic mktemp prevented retry'
 grep -q 'Filesystem' "$root/err" || fail 'host diagnostics missing after mktemp failure'
 rm "$root/bin/mktemp"
