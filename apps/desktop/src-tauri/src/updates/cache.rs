@@ -230,6 +230,51 @@ pub fn remove_cached(root: &Path) -> BridgeResult<()> {
     }
 }
 
+pub fn remove_staged_path(root: &Path, staged_path: &Path) -> BridgeResult<()> {
+    let dir = directory(root);
+    let Ok(rel) = staged_path.strip_prefix(&dir) else {
+        return Ok(());
+    };
+    if !safe_relative(rel) {
+        return Ok(());
+    }
+    let Some(generation) = rel.parent() else {
+        return Ok(());
+    };
+    if generation.parent() != Some(Path::new("generations"))
+        || generation
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_none_or(|name| Uuid::parse_str(name).is_err())
+    {
+        return Ok(());
+    }
+    let generations = dir.join("generations");
+    if !dir.exists() {
+        return Ok(());
+    }
+    ensure_owned_directory(&dir)?;
+    let pointer = dir.join("pending.json");
+    if fs::read(&pointer)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<CachedUpdate>(&bytes).ok())
+        .is_some_and(|cached| Path::new(&cached.payload) == rel)
+    {
+        fs::remove_file(pointer)
+            .map_err(|_| BridgeError::new("update-cache", "Could not remove cached update."))?;
+        sync_dir(&dir)?;
+    }
+    if generations.exists() {
+        ensure_owned_directory(&generations)?;
+        let generation = dir.join(generation);
+        if fs::symlink_metadata(&generation).is_ok() {
+            remove_owned_tree(&generation)?;
+            sync_dir(&generations)?;
+        }
+    }
+    Ok(())
+}
+
 /// Removes only UUID-named cache generations and known private download partials. It never
 /// traverses a symlink and preserves the supplied active relative payload generation.
 #[cfg(test)]
@@ -504,6 +549,39 @@ mod tests {
         )
         .unwrap();
         assert!(load_cached(root.path()).is_err());
+    }
+
+    #[test]
+    fn retirement_removes_only_its_generation_and_matching_pointer() {
+        let root = tempdir().unwrap();
+        let dir = directory(root.path());
+        let first = root.path().join("first");
+        fs::write(&first, b"first").unwrap();
+        let old = commit_cached(root.path(), &cached(""), &first).unwrap();
+        let partial = dir.join(format!(".payload-{}.partial", Uuid::new_v4()));
+        fs::write(&partial, b"download").unwrap();
+        remove_staged_path(root.path(), &old).unwrap();
+        assert!(!old.parent().unwrap().exists());
+        assert!(!dir.join("pending.json").exists());
+        assert!(partial.exists());
+
+        let first = root.path().join("first");
+        fs::write(&first, b"first").unwrap();
+        let old = commit_cached(root.path(), &cached(""), &first).unwrap();
+        let second = root.path().join("second");
+        fs::write(&second, b"second").unwrap();
+        let active = commit_cached(root.path(), &cached(""), &second).unwrap();
+        fs::create_dir_all(old.parent().unwrap()).unwrap();
+        fs::write(&old, b"old").unwrap();
+        fs::write(&partial, b"download").unwrap();
+        let pointer = fs::read(dir.join("pending.json")).unwrap();
+        remove_staged_path(root.path(), &old).unwrap();
+        assert!(!old.parent().unwrap().exists());
+        assert!(active.exists());
+        assert_eq!(fs::read(dir.join("pending.json")).unwrap(), pointer);
+        assert!(partial.exists());
+        remove_staged_path(root.path(), &root.path().join("outside")).unwrap();
+        assert!(active.exists());
     }
 
     #[test]

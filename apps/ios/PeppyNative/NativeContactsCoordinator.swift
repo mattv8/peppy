@@ -572,6 +572,9 @@ struct NativeContactsCoordinator {
                 checkpoint.pendingPhotoKeys.removeAll()
                 checkpoint.sweepActive = true
                 checkpoint.sweepOffset = 0
+            } else if !checkpoint.sweepActive {
+                checkpoint.sweepActive = true
+                checkpoint.sweepOffset = 0
             }
         } else {
             let containers = try await provider.containers()

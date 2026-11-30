@@ -708,6 +708,40 @@ class GoogleMessagesLinkPanelTest : GatewayTestBase() {
         assertFalse(LinkOperationLock.inProgress.value)
     }
 
+    @Test fun `cancelling panel during completed unlink still records explicit completion`() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val handle = FakeHandle("linked").apply {
+            unlinkAction = {
+                entered.countDown()
+                awaitIgnoringInterrupts(release)
+                state = "unlinked"
+            }
+        }
+        val host = FakePanelHost(handle)
+        val visible = mutableStateOf(true)
+        LinkTestDeps.available = true
+        try {
+            compose.setContent {
+                PeppyTheme {
+                    if (visible.value) Column(Modifier.verticalScroll(rememberScrollState())) {
+                        GoogleMessagesLinkPanelDetails(host, onChanged = {})
+                    }
+                }
+            }
+            compose.waitUntil { compose.onAllNodesWithTag("google-messages-link-unlink").fetchSemanticsNodes().isNotEmpty() }
+            confirm("google-messages-link-unlink")
+            compose.waitUntil(5_000) { entered.count == 0L }
+            compose.runOnIdle { visible.value = false }
+            compose.waitForIdle()
+            release.countDown()
+            compose.waitUntil(5_000) { !LinkOperationLock.inProgress.value }
+            assertEquals(listOf("unlinked", "completed"), host.ownerUnlinkEvents)
+        } finally {
+            release.countDown()
+        }
+    }
+
     @Test fun `unlink failure shows the reloaded authoritative stop code`() {
         val handle = FakeHandle("linked").apply {
             unlinkAction = {

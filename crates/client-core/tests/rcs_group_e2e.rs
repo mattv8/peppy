@@ -403,6 +403,46 @@ fn mapped_group_carrier_requires_explicit_unlink_completion() {
     let (_, command) = group.send(&[ALEX, SAM]);
     let now = now_ms();
     group.ingest(&snapshot(vec![group_at(GOOGLE, &[ALEX, SAM], now)]), now);
+    for (offset, state) in [
+        RcsCapabilityState::SignedOut,
+        RcsCapabilityState::NeedsRelink,
+        RcsCapabilityState::Unlinked,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        group
+            .gateway
+            .record_rcs_link_lifecycle(
+                state,
+                false,
+                false,
+                false,
+                now + 1 + offset as i64,
+                now + 1 + offset as i64,
+            )
+            .unwrap();
+        assert!(carrier_never_permits(&group.carrier(command)));
+    }
+    group
+        .gateway
+        .record_rcs_explicit_unlink_completed(now + 4, now + 4)
+        .unwrap();
+    assert!(matches!(group.carrier(command), PermitDecision::Permit(_)));
+    assert!(carrier_never_permits(&group.carrier(command)));
+}
+
+#[test]
+fn explicit_unlink_does_not_authorize_carrier_for_an_rcs_media_ledger_command() {
+    let mut group = Group::new(true);
+    let (_, command) = group.send(&[ALEX, SAM]);
+    let now = now_ms();
+    group.ingest(&snapshot(vec![group_at(GOOGLE, &[ALEX, SAM], now)]), now);
+    let db = gateway_connection(&group.gateway_database);
+    db.execute(
+        "INSERT INTO rcs_media_send_ledger(command_id,attachment_index,attachment_id,state) VALUES(?,0,'00000000-0000-4000-8000-000000000001','pending')",
+        [command.to_string()],
+    ).unwrap();
     group
         .gateway
         .record_rcs_link_lifecycle(
@@ -414,13 +454,46 @@ fn mapped_group_carrier_requires_explicit_unlink_completion() {
             now + 1,
         )
         .unwrap();
-    assert!(carrier_never_permits(&group.carrier(command)));
     group
         .gateway
-        .record_rcs_explicit_unlink_completed(now + 1, now + 1)
+        .record_rcs_explicit_unlink_completed(now + 2, now + 2)
         .unwrap();
-    assert!(matches!(group.carrier(command), PermitDecision::Permit(_)));
-    assert!(carrier_never_permits(&group.carrier(command)));
+    assert_eq!(
+        group.carrier(command),
+        PermitDecision::Blocked(PermitBlock::CarrierOnlyProofUnavailable)
+    );
+}
+
+#[test]
+fn explicit_unlink_still_refuses_a_stale_group_roster() {
+    let mut group = Group::new(true);
+    let (conversation, command) = group.send(&[ALEX, SAM]);
+    let now = now_ms();
+    group.ingest(&snapshot(vec![group_at(GOOGLE, &[ALEX, SAM], now)]), now);
+    let db = gateway_connection(&group.gateway_database);
+    db.execute(
+        "UPDATE conversation_group_members SET canonical_address=? WHERE conversation_id=? AND canonical_address=?",
+        rusqlite::params![LEE, conversation.to_string(), SAM],
+    ).unwrap();
+    group
+        .gateway
+        .record_rcs_link_lifecycle(
+            RcsCapabilityState::Unlinked,
+            false,
+            false,
+            false,
+            now + 1,
+            now + 1,
+        )
+        .unwrap();
+    group
+        .gateway
+        .record_rcs_explicit_unlink_completed(now + 2, now + 2)
+        .unwrap();
+    assert_eq!(
+        group.carrier(command),
+        PermitDecision::Blocked(PermitBlock::GroupRefused(SendRefusalReason::MembersChanged))
+    );
 }
 
 /// A reply with two images to a group becomes two native media commits. Only the first names the

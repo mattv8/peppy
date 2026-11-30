@@ -39,7 +39,9 @@ const BOOK_STATE_SQL: &[&str] = &[
     "DELETE FROM contact_scan_members WHERE scan_id IN (SELECT scan_id FROM contact_scans WHERE book_id=?1)",
     "DELETE FROM contact_scan_baseline WHERE scan_id IN (SELECT scan_id FROM contact_scans WHERE book_id=?1)",
     "DELETE FROM contact_scan_baselines WHERE scan_id IN (SELECT scan_id FROM contact_scans WHERE book_id=?1)",
+    "DELETE FROM contact_hold_indexed WHERE scan_id IN (SELECT scan_id FROM contact_scans WHERE book_id=?1 UNION SELECT scan_id FROM contact_scan_holds WHERE book_id=?1)",
     "DELETE FROM contact_scans WHERE book_id=?1",
+    "DELETE FROM contact_hold_members WHERE book_id=?1",
     "DELETE FROM contact_scan_holds WHERE book_id=?1",
     "DELETE FROM contact_scan_state WHERE book_id=?1",
     "DELETE FROM contact_scan_requests WHERE book_id=?1",
@@ -863,6 +865,35 @@ pub(crate) fn check_ids(book_id: &str, owner: &str) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleting_book_removes_scan_indexes_and_hold_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = crate::Client::open(
+            crate::ClientConfig {
+                database_path: dir.path().join("delete.db"),
+                vault_id: crate::VaultId::new(),
+                device_id: crate::DeviceId::new(),
+            },
+            crate::DatabaseKey::new(&[8; 32]).unwrap(),
+        )
+        .unwrap();
+        let store = client.lock().unwrap();
+        let conn = &store.conn;
+        conn.execute_batch(
+            "INSERT INTO contact_scans(scan_id,book_id,generation,access,authoritative) VALUES('s','b',1,'full',1),('other','other',1,'full',1);
+             INSERT INTO contact_scan_holds(scan_id,book_id,generation,members,status,created_at) VALUES('s','b',1,'[]','awaiting_approval',0),('other','other',1,'[]','awaiting_approval',0);
+             INSERT INTO contact_hold_indexed(scan_id) VALUES('s'),('other');
+             INSERT INTO contact_hold_members(scan_id,book_id,contact_id) VALUES('s','b','c'),('other','other','c');",
+        ).unwrap();
+        remove_local_book(conn, "b").unwrap();
+        for table in ["contact_hold_indexed", "contact_hold_members"] {
+            let count: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 1, "{table}");
+        }
+    }
 
     #[test]
     fn middle_fence_does_not_block_later_successor_or_a_present_book() {
