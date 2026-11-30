@@ -705,12 +705,18 @@ pub mod tests {
     #[test]
     fn indeterminate_database_metadata_never_creates_a_key() {
         let dir = tempfile::tempdir().unwrap();
-        let parent = dir.path().join("not-a-directory");
-        fs::write(&parent, b"file").unwrap();
+        #[cfg(not(windows))]
+        let database = {
+            let parent = dir.path().join("not-a-directory");
+            fs::write(&parent, b"file").unwrap();
+            parent.join("client.sqlcipher")
+        };
+        #[cfg(windows)]
+        let database = PathBuf::from("nul\0invalid.sqlcipher");
         let store = MemoryStore::default();
         let binding = binding("https://a.test", "v", "d");
 
-        assert!(ensure_database_key(&store, &binding, &parent.join("client.sqlcipher")).is_err());
+        assert!(ensure_database_key(&store, &binding, &database).is_err());
         assert!(store.get(&binding.db_key_account()).unwrap().is_none());
     }
 

@@ -2835,7 +2835,14 @@ mod tests {
             store.clone(),
             crate::tests::noop(),
         );
+        #[cfg(not(windows))]
         let saved = binding("https://enroll.example");
+        #[cfg(windows)]
+        let saved = {
+            let mut saved = binding("https://enroll.example");
+            saved.device_id = "invalid\0device".into();
+            saved
+        };
         state
             .update_config(|config| {
                 config.select_origin(&saved.origin);
@@ -2843,8 +2850,11 @@ mod tests {
                 config.active = Some(saved.clone());
             })
             .unwrap();
-        std::fs::create_dir_all(saved.data_dir(root.path()).parent().unwrap()).unwrap();
-        std::fs::write(saved.data_dir(root.path()), b"not a directory").unwrap();
+        #[cfg(not(windows))]
+        {
+            std::fs::create_dir_all(saved.data_dir(root.path()).parent().unwrap()).unwrap();
+            std::fs::write(saved.data_dir(root.path()), b"not a directory").unwrap();
+        }
         assert!(active_database_key_is_unavailable(&state, &saved.origin).is_err());
         assert!(store.get(&saved.db_key_account()).unwrap().is_none());
     }

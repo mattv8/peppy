@@ -251,11 +251,19 @@ jobs:
         timeout-minutes: 30
       - name: Install Android NDK
         run: |
-          set +e
-          set +o pipefail
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "build-tools;36.0.0" "build-tools;35.0.0" "ndk;27.2.12479018"
-          sdkmanager_status=${PIPESTATUS[1]}
-          set -e
+          for attempt in 1 2 3; do
+            set +e
+            set +o pipefail
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "build-tools;36.0.0" "build-tools;35.0.0" "ndk;27.2.12479018"
+            sdkmanager_status=${PIPESTATUS[1]}
+            set -e
+            if [ "$sdkmanager_status" -eq 0 ]; then
+              exit 0
+            fi
+            echo "sdkmanager attempt $attempt failed with status $sdkmanager_status; cleaning partial NDK and retrying..." >&2
+            rm -rf "$ANDROID_HOME/ndk/27.2.12479018" "$ANDROID_HOME/.temp"
+            sleep 5
+          done
           exit "$sdkmanager_status"
       - name: Build Google Messages AAR
         if: inputs.trusted_update_build
