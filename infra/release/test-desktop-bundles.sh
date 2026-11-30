@@ -140,7 +140,7 @@ if [ "$1" = list-keychains ]; then
     [ -z "${SEARCH_LIST_STATE:-}" ] || printf '%s\n' "$*" > "$SEARCH_LIST_STATE"
   else
     [ "${PEPPY_APP_STORE_FAIL-}" != search-list-capture ] || exit 79
-    printf '"%s"\n' "${INITIAL_KEYCHAIN-original.keychain-db}"
+    printf '    "%s"\n' "${INITIAL_KEYCHAIN-original.keychain-db}"
   fi
 fi
 if [ "$1" = create-keychain ]; then
@@ -221,6 +221,8 @@ chmod +x "$fake_bin/pkgutil"
 
 cat > "$fake_bin/xattr" <<'XATTR'
 #!/usr/bin/env bash
+if [ "${TEST_XATTR_MODE:-}" = fail ]; then exit 7; fi
+if [ "${TEST_XATTR_MODE:-}" = marker ]; then printf 'com.apple.quarantine\n'; head -c 131072 /dev/zero | tr '\0' x; fi
 exit 0
 XATTR
 chmod +x "$fake_bin/xattr"
@@ -233,6 +235,8 @@ chmod +x "$fake_bin/lipo"
 
 cat > "$fake_bin/strings" <<'STRINGS'
 #!/usr/bin/env bash
+if [ "${TEST_STRINGS_MODE:-}" = fail ]; then exit 7; fi
+if [ "${TEST_STRINGS_MODE:-}" = marker ]; then printf 'latest.json\n'; head -c 131072 /dev/zero | tr '\0' x; exit 0; fi
 cat "$1"
 STRINGS
 chmod +x "$fake_bin/strings"
@@ -747,6 +751,10 @@ assert_app_store_failure 'MACOS_BUILD_NUMBER must be a positive integer' MACOS_B
 assert_app_store_failure 'MACOS_BUILD_NUMBER must be a positive integer' MACOS_BUILD_NUMBER=1.2
 assert_app_store_failure 'App Store version must match X.Y.Z' VERSION=1.2.3-staging.1
 assert_app_store_failure 'App Store bundle is missing the app sandbox entitlement' CODESIGN_APPLICATION_IDENTIFIER=team.org.peppy.desktop CODESIGN_TEAM_IDENTIFIER=team CODESIGN_SANDBOX_VALUE=false
+assert_app_store_failure 'App Store package contains quarantine attributes' TEST_XATTR_MODE=marker
+assert_app_store_failure 'could not inspect App Store package attributes' TEST_XATTR_MODE=fail
+assert_app_store_failure 'App Store executable contains updater markers' TEST_STRINGS_MODE=marker
+assert_app_store_failure 'could not inspect App Store executable strings' TEST_STRINGS_MODE=fail
 
 app_store_cleanup_dir="$root/app-store-cleanup"
 password_sentinel='fixture-password-must-not-appear-in-diagnostics'
@@ -796,6 +804,8 @@ assert_app_store_cleanup() {
 }
 
 assert_app_store_cleanup '' 0
+test "$(INITIAL_KEYCHAIN='original keychain with spaces.keychain-db' run_app_store_cleanup_case "$script_dir/build-desktop-bundles.sh" '' 0)" = 0
+grep -Fqx 'list-keychains -d user -s original keychain with spaces.keychain-db' "$app_store_cleanup_dir/search-list"
 assert_app_store_cleanup allocation-2 76
 assert_app_store_cleanup import-1 73
 grep -Fq 'App Store application certificate import failed' "$app_store_cleanup_dir/output"

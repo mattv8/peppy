@@ -257,6 +257,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # The integration job runs all workspace tests, including library tests.
       - run: cargo run --locked -p peppy-desktop-api --bin generate-search-contracts -- --check
+      - run: cargo run --locked -p peppy-desktop-api --bin generate-draft-contracts -- --check
+      - run: cargo run --locked -p peppy-desktop-api --bin generate-conversation-contracts -- --check
       - run: cargo run --locked -p peppy-desktop-api --bin generate-attachment-retention-contracts -- --check
       - run: cargo run --locked -p peppy-desktop-api --bin generate-notification-dismissal-contracts -- --check
       - run: cargo run --locked -p peppy-desktop-api --bin generate-account-access-contracts -- --check
@@ -604,6 +606,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/production' }}
           cache-on-failure: true
       - run: cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
+      - run: cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
       - run: cargo check --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
       - run: bash .github/scripts/run-rust-test-shard.sh desktop ${{ matrix.index }} ${{ matrix.count }}
       - name: Run desktop doctests
@@ -978,7 +981,7 @@ jobs:
     needs: [gate, version, publish-production-server, publish-production-relay, publish-production-mcp]
     permissions:
       contents: write
-      actions: write
+      actions: read
       attestations: write
       id-token: write
     concurrency:

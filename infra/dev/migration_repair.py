@@ -52,20 +52,24 @@ class RepairPlan:
 
 
 def plan_repair(applied: Sequence[AppliedMigration], target: Sequence[MigrationFile], candidates: Sequence[MigrationFile]) -> RepairPlan:
+    boundary = first_mismatched_version(applied, target)
+    if boundary is None:
+        return RepairPlan(())
+    required = sorted((entry for entry in applied if entry.version >= boundary), key=lambda entry: entry.version, reverse=True)
+    return RepairPlan(tuple(find_exact_candidate(entry, candidates) for entry in required))
+
+
+def first_mismatched_version(applied: Sequence[AppliedMigration], target: Sequence[MigrationFile]) -> Optional[int]:
     applied_by_version = checked_history(applied)
     target_by_version = {migration.version: migration for migration in target}
     if len(target_by_version) != len(target):
         raise RepairError("target migrations contain duplicate versions")
     if not applied:
-        return RepairPlan(())
+        return None
     maximum = max(applied_by_version)
     boundaries = [version for version, migration in applied_by_version.items() if version not in target_by_version or target_by_version[version].checksum != migration.checksum]
     boundaries.extend(version for version in target_by_version if version <= maximum and version not in applied_by_version)
-    if not boundaries:
-        return RepairPlan(())
-    boundary = min(boundaries)
-    required = sorted((entry for entry in applied if entry.version >= boundary), key=lambda entry: entry.version, reverse=True)
-    return RepairPlan(tuple(find_exact_candidate(entry, candidates) for entry in required))
+    return min(boundaries) if boundaries else None
 
 
 def checked_history(applied: Sequence[AppliedMigration]) -> dict[int, AppliedMigration]:
@@ -153,12 +157,7 @@ def validate_forward_pairs(applied: Sequence[AppliedMigration], target: Sequence
 
 
 def repair_is_required(applied: Sequence[AppliedMigration], target: Sequence[MigrationFile]) -> bool:
-    history = checked_history(applied)
-    if not history:
-        return False
-    target_by_version = {migration.version: migration for migration in target}
-    maximum = max(history)
-    return any(version not in target_by_version or target_by_version[version].checksum != migration.checksum for version, migration in history.items()) or any(version <= maximum and version not in history for version in target_by_version)
+    return first_mismatched_version(applied, target) is not None
 
 
 def validate_down_sql(sql: bytes) -> None:
@@ -316,7 +315,8 @@ def backup_database(root: Path) -> Optional[Path]:
     if dump.returncode:
         backup.unlink(missing_ok=True)
         raise RepairError(f"pg_dump failed: {dump.stderr.decode(errors='replace').strip()}")
-    check = subprocess.run(compose_command(root) + ["exec", "-T", "postgres", "pg_restore", "--list"], input=backup.read_bytes(), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    with backup.open("rb") as archive:
+        check = subprocess.run(compose_command(root) + ["exec", "-T", "postgres", "pg_restore", "--list"], stdin=archive, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     if check.returncode:
         backup.unlink(missing_ok=True)
         raise RepairError(f"pg_restore validation failed: {check.stderr.decode(errors='replace').strip()}")

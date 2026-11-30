@@ -136,6 +136,10 @@ esac
 IFS=. read -r major minor patch <<EOF
 $base_version
 EOF
+if [[ ! $base_version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] ||
+    ((${#major} > 3 || ${#minor} > 2 || ${#patch} > 2 || ${#sequence} > 3)); then
+    release_die "version cannot be represented by Android/WiX" 5
+fi
 if ((10#$major > 209 || 10#$minor > 99 || 10#$patch > 99)) || { [[ $channel != stable ]] && ((10#$sequence > 998)); }; then release_die "version cannot be represented by Android/WiX" 5; fi
 if ((10#$major > 255)); then release_die "version cannot be represented by WiX" 5; fi
 android_version_code=$((10#$major * 10000000 + 10#$minor * 100000 + 10#$patch * 1000 + 10#$sequence))

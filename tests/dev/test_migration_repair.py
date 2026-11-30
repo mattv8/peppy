@@ -63,6 +63,21 @@ class MigrationRepairTests(unittest.TestCase):
         )
         self.assertEqual([entry.version for entry in plan.reversions], [3])
 
+    def test_repair_precheck_matches_rollback_boundary(self):
+        one, three = self.candidate(1, b"one"), self.candidate(3, b"three")
+        applied = [repair.AppliedMigration(1, one.checksum, True), repair.AppliedMigration(3, three.checksum, True)]
+        cases = [
+            ([], [one], None),
+            (applied, [one, three, self.candidate(4, b"four")], None),
+            (applied, [one, self.candidate(2, b"two"), three], 2),
+            (applied, [three], 1),
+            (applied, [self.candidate(1, b"changed"), three], 1),
+        ]
+        for history, target, boundary in cases:
+            with self.subTest(boundary=boundary):
+                self.assertEqual(repair.first_mismatched_version(history, target), boundary)
+                self.assertEqual(repair.repair_is_required(history, target), boundary is not None)
+
     def test_failed_or_duplicate_history_is_refused(self):
         up = b"one"
         with self.assertRaisesRegex(repair.RepairError, "failed"):
@@ -94,6 +109,21 @@ class MigrationRepairTests(unittest.TestCase):
         with self.assertRaises(repair.RepairError):
             repair.require_verified_backup(lambda: calls.append("backup") or None)
         self.assertEqual(calls, ["backup"])
+
+    def test_backup_validation_streams_archive_and_rejects_bad_listing(self):
+        def run(command, **kwargs):
+            if "pg_dump" in command:
+                kwargs["stdout"].write(b"archive")
+                return subprocess.CompletedProcess(command, 0, stderr=b"")
+            self.assertEqual(kwargs["stdin"].read(), b"archive")
+            return subprocess.CompletedProcess(command, 1, stderr=b"bad archive")
+
+        with tempfile.TemporaryDirectory() as directory:
+            with mock.patch.object(repair, "database_credentials", return_value=("user", "db")):
+                with mock.patch.object(repair.subprocess, "run", side_effect=run):
+                    with self.assertRaisesRegex(repair.RepairError, "pg_restore validation failed"):
+                        repair.backup_database(Path(directory))
+            self.assertEqual(list((Path(directory) / ".opencode/dev/db-backups").iterdir()), [])
 
     def test_repair_does_not_execute_downs_when_backup_cannot_be_verified(self):
         migration = self.candidate(1, b"CREATE TABLE example ();\n")

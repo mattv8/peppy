@@ -15,7 +15,10 @@ for tool in emcc emar emranlib cargo rustc; do command -v "$tool" >/dev/null || 
 [[ "$(emcc --version)" == *" $expected_emscripten "* ]] || fail "Expected Emscripten $expected_emscripten."
 [[ "$(rustc --version)" == "rustc $expected_rust "* ]] || fail "Expected Rust $expected_rust."
 target_dir=${CARGO_TARGET_DIR:-"$root/target/tester-crypto"}; export CARGO_TARGET_DIR="$target_dir"
-export CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_LINKER="$(command -v emcc)" AR="$(command -v emar)" RANLIB="$(command -v emranlib)"
+CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_LINKER=$(command -v emcc)
+AR=$(command -v emar)
+RANLIB=$(command -v emranlib)
+export CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_LINKER AR RANLIB
 export CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS='-C link-arg=-sMODULARIZE=1 -C link-arg=-sEXPORT_ES6=1 -C link-arg=-sEXPORT_NAME=createPeppyTesterCrypto -C link-arg=-sENVIRONMENT=worker -C link-arg=-sEXIT_RUNTIME=0 -C link-arg=-sINITIAL_MEMORY=536870912 -C link-arg=-sALLOW_MEMORY_GROWTH=1 -C link-arg=-sEXPORTED_RUNTIME_METHODS=UTF8ToString,HEAPU8 -C link-arg=-sEXPORTED_FUNCTIONS=_main,_peppy_tester_crypto_alloc,_peppy_tester_crypto_dispatch,_peppy_tester_crypto_free_request,_peppy_tester_crypto_free_response'
 cargo build --locked --manifest-path "$root/Cargo.toml" --release --package peppy-tester-crypto --bin peppy-tester-crypto --target "$target"
 js="$target_dir/$target/release/peppy-tester-crypto.js"; wasm="$target_dir/$target/release/peppy_tester_crypto.wasm"
