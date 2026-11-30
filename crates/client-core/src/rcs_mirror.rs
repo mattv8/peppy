@@ -27,7 +27,9 @@ pub(crate) fn initialize(conn: &Connection) -> Result<(), Error> {
            conflicted INTEGER NOT NULL DEFAULT 0 CHECK(conflicted IN (0,1)),
            recorded_at_ms INTEGER NOT NULL,
            PRIMARY KEY(mirror_id,conversation_id,source)
-         );",
+          );
+         CREATE INDEX IF NOT EXISTS rcs_mirror_ids_conversation_source_message
+           ON rcs_mirror_ids(conversation_id, source, message_id);",
     )?;
     Ok(())
 }
@@ -103,6 +105,55 @@ pub(crate) fn link_left_message_to_capture(
         |row| row.get(0),
     )
     .map_err(Into::into)
+}
+
+/// Finds the unique captured message behind an unmaterialized link message and its aliases.
+pub(crate) fn captured_counterpart_for_link(
+    conn: &Connection,
+    google_message_id: &str,
+    conversation_id: ConversationId,
+) -> Result<Option<MessageId>, Error> {
+    let conversation = conversation_id.to_string();
+    let link_id: Option<String> = conn
+        .query_row(
+            "SELECT i.message_id FROM rcs_mirror_ids i WHERE i.mirror_id=? AND i.conversation_id=? AND i.source='link'
+             AND NOT EXISTS(SELECT 1 FROM messages m WHERE m.id=i.message_id)
+             AND NOT EXISTS(SELECT 1 FROM rcs_mirror_ids c WHERE c.mirror_id=i.mirror_id AND c.conversation_id=i.conversation_id AND c.conflicted=1)",
+            params![google_message_id, conversation],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(link_id) = link_id else {
+        return Ok(None);
+    };
+    let mut statement = conn.prepare(
+        "SELECT i.mirror_id, EXISTS(SELECT 1 FROM rcs_mirror_ids c WHERE c.mirror_id=i.mirror_id AND c.conversation_id=i.conversation_id AND c.conflicted=1)
+         FROM rcs_mirror_ids i WHERE i.conversation_id=? AND i.source='link' AND i.message_id=?",
+    )?;
+    let aliases = statement.query_map(params![conversation, link_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+    })?;
+    let mut captured = None;
+    for alias in aliases {
+        let (alias, conflicted) = alias?;
+        if conflicted {
+            return Ok(None);
+        }
+        if let Some(id) = message(
+            conn,
+            MirrorKey {
+                mirror_id: &alias,
+                conversation_id,
+                source: MirrorSource::Capture,
+            },
+        )? {
+            if captured.is_some_and(|previous| previous != id) {
+                return Ok(None);
+            }
+            captured = Some(id);
+        }
+    }
+    Ok(captured)
 }
 
 /// Whether a stored message is text alone. Two copies of a message are matched only when both
@@ -362,6 +413,34 @@ pub(crate) mod tests {
         };
         record(&conn, other, stored).unwrap();
         assert!(!link_left_message_to_capture(&conn, "MxStored", conversation).unwrap());
+    }
+
+    #[test]
+    fn the_alias_lookup_by_conversation_source_and_message_uses_its_index() {
+        let conn = Connection::open_in_memory().unwrap();
+        initialize(&conn).unwrap();
+        let (conversation, message_id) = (ConversationId::new(), MessageId::new());
+
+        let mut statement = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT mirror_id FROM rcs_mirror_ids WHERE conversation_id=? AND source='link' AND message_id=?",
+            )
+            .unwrap();
+        let details: Vec<String> = statement
+            .query_map(
+                params![conversation.to_string(), message_id.to_string()],
+                |row| row.get(3),
+            )
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+
+        assert!(
+            details
+                .iter()
+                .any(|detail| detail.contains("rcs_mirror_ids_conversation_source_message")),
+            "{details:?}"
+        );
     }
 
     #[test]
