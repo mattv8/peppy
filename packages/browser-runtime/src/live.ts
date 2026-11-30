@@ -6,6 +6,7 @@ const SESSION_BYTES = 16;
 const BACKOFF_MIN_MS = 1_000;
 const BACKOFF_MAX_MS = 30_000;
 const INITIAL_BACKOFF_MAX_MS = 300_000;
+const HELLO_TIMEOUT_MS = 10_000;
 
 export type LiveSocket = Pick<WebSocket, "close" | "send" | "protocol" | "readyState"> & {
   onopen: ((event: Event) => void) | null;
@@ -178,6 +179,8 @@ export class LiveSupervisor {
   private socketValue: LiveSocket | undefined;
   private issueAbort: AbortController | undefined;
   private retryHandle: unknown;
+  /** Settles only the attempt whose socket is current; each attempt owns its own hello deadline. */
+  private cancelAttempt: (() => void) | undefined;
   private stopped = true;
   private backoffMs = BACKOFF_MIN_MS;
   private everReady = false;
@@ -206,6 +209,8 @@ export class LiveSupervisor {
     this.issueAbort = undefined;
     const socket = this.socketValue;
     this.socketValue = undefined;
+    this.cancelAttempt?.();
+    this.cancelAttempt = undefined;
     socket?.close();
     const sessionId = this.sessionId;
     this.lifetimeHandle = undefined;
@@ -219,9 +224,6 @@ export class LiveSupervisor {
       // Lease expiry and server revalidation are the correctness fallback.
     }
   }
-
-  public suspend(): Promise<void> { return this.stop(); }
-  public lock(): Promise<void> { return this.stop(); }
 
   /** Frames are admitted by the core before this transmit boundary. */
   public transmit(frameJson: string): boolean {
@@ -277,24 +279,47 @@ export class LiveSupervisor {
     const socket = this.options.socket(liveUrl(this.options.origin), protocol);
     this.socketValue = socket;
     return new Promise((resolve, reject) => {
+      // Timer and settlement state belong to this attempt only; a late event from an obsolete socket never touches a successor.
+      let helloTimer: unknown;
       let helloReceived = false;
       let refused = false;
+      const isCurrent = (): boolean => this.socketValue === socket;
+      const cancelOwnHello = (): void => {
+        if (helloTimer === undefined) return;
+        (this.options.cancel ?? clearTimeout)(helloTimer as ReturnType<typeof setTimeout>);
+        helloTimer = undefined;
+      };
+      const failAttempt = (error: TransportError): void => {
+        cancelOwnHello();
+        if (isCurrent()) this.socketValue = undefined;
+        reject(error);
+      };
+      this.cancelAttempt = () => failAttempt(new TransportError("cancelled"));
       socket.onopen = () => {
+        if (!isCurrent()) return;
         if (socket.protocol !== protocol) {
           socket.close();
-          reject(new TransportError("invalid"));
+          failAttempt(new TransportError("invalid"));
+          return;
         }
+        helloTimer = this.scheduleHelloTimeout(() => {
+          helloTimer = undefined;
+          if (helloReceived || !isCurrent()) return;
+          failAttempt(new TransportError("offline"));
+          socket.close();
+        });
       };
       socket.onmessage = event => {
-        if (refused || this.stopped || this.socketValue !== socket) return;
+        if (refused || this.stopped || !isCurrent()) return;
         if (!helloReceived) {
           if (!typingCapability(event.data)) {
             refused = true;
             socket.close();
-            reject(new TransportError("invalid"));
+            failAttempt(new TransportError("invalid"));
             return;
           }
           helloReceived = true;
+          cancelOwnHello();
           this.everReady = true;
           this.ready = true;
           this.options.onReady?.();
@@ -303,11 +328,11 @@ export class LiveSupervisor {
         }
         if (typeof event.data === "string") this.options.onFrame?.(event.data);
       };
-      socket.onerror = () => { if (!helloReceived) reject(new TransportError("offline")); };
+      socket.onerror = () => { if (!helloReceived && isCurrent()) failAttempt(new TransportError("offline")); };
       socket.onclose = () => {
-        if (this.socketValue !== socket) return;
+        if (!isCurrent()) return;
         this.socketValue = undefined;
-        if (!helloReceived) reject(new TransportError("offline"));
+        if (!helloReceived) failAttempt(new TransportError("offline"));
         else {
           if (this.ready) {
             this.ready = false;
@@ -333,6 +358,10 @@ export class LiveSupervisor {
     if (this.retryHandle === undefined) return;
     (this.options.cancel ?? clearTimeout)(this.retryHandle as ReturnType<typeof setTimeout>);
     this.retryHandle = undefined;
+  }
+
+  private scheduleHelloTimeout(work: () => void): unknown {
+    return (this.options.schedule ?? ((callback, wait) => setTimeout(callback, wait)))(work, HELLO_TIMEOUT_MS);
   }
 
   private newSessionId(): string {

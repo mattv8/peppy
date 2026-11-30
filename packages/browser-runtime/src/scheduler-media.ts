@@ -1,3 +1,4 @@
+import { isSessionPoisoning } from "./failure-classification.js";
 import { isAttachmentRemovedByStoragePolicy, TransportError } from "./transport.js";
 
 const MAX_MEDIA_PER_ROUND = 4;
@@ -208,7 +209,8 @@ function exactAttachmentId(value: Record<string, unknown>, expected: string): st
 }
 function isReservationConflict(error: unknown): boolean { return error instanceof TransportError && error.kind === "status" && error.status === 409; }
 export function throwIfFatalTransferError(error: unknown, signal: AbortSignal): void {
-  if (signal.aborted || error instanceof TransportError && (error.kind === "cancelled" || error.kind === "revoked" || error.kind === "offline")) throw error;
+  if (signal.aborted || isSessionPoisoning(error)) throw error;
+  if (error instanceof TransportError && (error.kind === "cancelled" || error.kind === "revoked" || error.kind === "offline")) throw error;
 }
 
 function object(value: unknown): Record<string, unknown> {

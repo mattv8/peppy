@@ -2,6 +2,7 @@ import { throwIfFatalTransferError, transferContactPhotoUploads, transferDraftUp
 import { SchedulerProtocol, type VaultRefresh } from "./scheduler-protocol.js";
 import { TransportError } from "./transport.js";
 import { CoreRejectedError, isSnapshotTooLarge } from "./core.js";
+import { isPerItemFailure } from "./failure-classification.js";
 import type { AttachmentRetentionDriver } from "./attachment-retention.js";
 import { DraftTransport, type DraftChangesResponse, type DraftPushWire } from "./drafts.js";
 
@@ -654,7 +655,7 @@ function isCancelled(error: unknown): boolean {
 }
 
 function throwIfFatalDraftError(error: unknown, signal: AbortSignal): void {
-  if (signal.aborted || isCancelled(error) || !(error instanceof CoreRejectedError) && !(error instanceof TransportError)
+  if (signal.aborted || isCancelled(error) || !isPerItemFailure(error)
     || error instanceof TransportError && (error.kind === "revoked" || (error.kind === "status" && error.status === 401))) throw error;
 }
 

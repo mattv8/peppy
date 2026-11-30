@@ -224,7 +224,13 @@ type LegacyNotificationSettings = {
 
 type Invocation = { coreCommand: string; mutation: boolean };
 
-const INVOCATIONS: Readonly<Record<string, Invocation>> = {
+/** Rejection codes the renderer may see; any other core or server code is reported as `unavailable`. */
+export const BROWSER_ERROR_CODES: ReadonlySet<string> = new Set([
+  "already-open", "attachment-invalid", "attachment-local", "busy", "core", "database-key-mismatch", "gateway-offline", "gateway-unavailable", "gateway-unsupported", "gateways-unknown", "invalid-request", "locked", "not-found", "request-too-large", "stale-draft", "draft-moved", "draft-not-discardable", "recipientless-draft-exists", "draft-merge-overflow", "unknown-command", "unlock-failed", "update-in-progress", "invalid-contact-edit", "contact-book-read-only", "contact-book-deleted", "contact-book-not-deletable", "contact-field-read-only", "contact-photo-invalid", "identity-exists", "identity-unavailable", "epoch-mismatch", "invalid-rotation", "unavailable", "invalid-draft", "invalid-route", "invalid-recipient", "invalid-attachment", "empty-message", "message-too-long", "already-sent-again", "route-unavailable", "attachments-unavailable", "mms-unsupported", "mms-too-many-recipients", "mms-too-large", "media-pending", "public-copy-unsupported", "public-copy-too-large", "host-state", "device-revoked", "unsupported", "http-401", "http-403", "invalid_setup_token", "instance_already_claimed", "setup_window_closed",
+]);
+
+/** Renderer command table; exported so the bridge allowlist test can check it against the bridge's calls. */
+export const INVOCATIONS: Readonly<Record<string, Invocation>> = {
   load_state: { coreCommand: "snapshot", mutation: false },
   load_history: { coreCommand: "load_history", mutation: false },
   save_draft: { coreCommand: "save_draft", mutation: true },
@@ -379,8 +385,7 @@ function errorFor(error: unknown): RpcError {
   if (error instanceof BrowserSessionError) return { code: error.code, message: "Browser session is not ready." };
   if (typeof error === "object" && error !== null && "code" in error && typeof error.code === "string") {
     const details = errorDetails(error);
-    const codes = new Set(["already-open", "attachment-invalid", "attachment-local", "busy", "core", "database-key-mismatch", "gateway-offline", "gateway-unavailable", "gateway-unsupported", "gateways-unknown", "invalid-request", "locked", "not-found", "request-too-large", "stale-draft", "draft-moved", "draft-not-discardable", "recipientless-draft-exists", "draft-merge-overflow", "unknown-command", "unlock-failed", "update-in-progress", "invalid-contact-edit", "contact-book-read-only", "contact-book-deleted", "contact-book-not-deletable", "contact-field-read-only", "contact-photo-invalid", "identity-exists", "identity-unavailable", "epoch-mismatch", "invalid-rotation", "unavailable", "invalid-draft", "invalid-route", "invalid-recipient", "invalid-attachment", "empty-message", "message-too-long", "already-sent-again", "route-unavailable", "attachments-unavailable", "mms-unsupported", "mms-too-many-recipients", "mms-too-large", "media-pending", "public-copy-unsupported", "public-copy-too-large", "host-state", "device-revoked", "unsupported", "http-401", "http-403", "invalid_setup_token", "instance_already_claimed", "setup_window_closed"]);
-    const code = codes.has(error.code) ? error.code : "unavailable";
+    const code = BROWSER_ERROR_CODES.has(error.code) ? error.code : "unavailable";
     return { code, message: "Browser operation failed.", ...details };
   }
   return { code: "unavailable", message: "Browser operation failed." };
@@ -646,24 +651,37 @@ async function dispatchValidatedBrowserRpc(session: HostSession, request: RpcReq
   }
 }
 
+/** Owner sessions whose origin-local legacy flags are settled; a failed claim or clear stays retryable. */
+const settledLegacyMigrations = new WeakSet<HostSession>();
+
 async function adoptLegacyPreferences(session: HostSession, legacy: LegacyNotificationSettings): Promise<boolean> {
+  if (settledLegacyMigrations.has(session)) return false;
   const identity = object(await session.query("_worker_identity_metadata", {}));
   const vaultId = canonicalUuid(identity.vaultId);
   if (!vaultId) throw { code: "unavailable" };
   const preferences = await legacy.claimForVault(vaultId);
-  if (!preferences) return false;
-  if (sameNotificationPreferences(preferences, DEFAULT_NOTIFICATION_PREFERENCES)) {
-    await legacy.clear().catch(() => undefined);
+  if (!preferences) {
+    settledLegacyMigrations.add(session);
     return false;
   }
-  const hasVaultValue = async (): Promise<boolean> => (await session.query("notification_preferences", {})) != null;
-  let adopted = false;
-  if (!(await hasVaultValue())) {
-    const result = await session.mutate("adopt_legacy_notification_preferences", preferences) as { adopted?: boolean } | undefined;
-    adopted = result?.adopted === true;
-    if (!adopted && !(await hasVaultValue())) throw { code: "unavailable" };
+  const adopted = sameNotificationPreferences(preferences, DEFAULT_NOTIFICATION_PREFERENCES)
+    ? false
+    : await adoptClaimedPreferences(session, preferences);
+  try {
+    await legacy.clear();
+    settledLegacyMigrations.add(session);
+  } catch {
+    // The claim is retried on the next pass; the synced value is never overwritten.
   }
-  await legacy.clear().catch(() => undefined);
+  return adopted;
+}
+
+async function adoptClaimedPreferences(session: HostSession, preferences: NotificationPreferences): Promise<boolean> {
+  const hasVaultValue = async (): Promise<boolean> => (await session.query("notification_preferences", {})) != null;
+  if (await hasVaultValue()) return false;
+  const result = await session.mutate("adopt_legacy_notification_preferences", preferences) as { adopted?: boolean } | undefined;
+  const adopted = result?.adopted === true;
+  if (!adopted && !(await hasVaultValue())) throw { code: "unavailable" };
   return adopted;
 }
 
@@ -1906,18 +1924,46 @@ export async function loadBrowserCore(): Promise<EmscriptenCoreModule> {
   return module.default({ locateFile: file => file.endsWith(".wasm") ? "/core/peppy_browser_core.wasm" : `/core/${file}` });
 }
 
-async function browserOrigins(): Promise<{ logicalOrigin: string; fetchBase: string; accountOrigin?: string }> {
+const WEB_CONFIG_TIMEOUT_MS = 5_000;
+
+/** Bounds only the config discovery; a lifetime abort stops boot instead of falling back. */
+export async function browserOrigins(
+  lifetime: AbortSignal,
+): Promise<{ logicalOrigin: string; fetchBase: string; accountOrigin?: string }> {
   const fetchBase = self.location.origin;
+  const fallback = { logicalOrigin: fetchBase, fetchBase };
+  const bounded = boundedSignal(lifetime, WEB_CONFIG_TIMEOUT_MS);
   try {
-    const response = await fetch("/web/config.json", { credentials: "omit" });
-    if (!response.ok) return { logicalOrigin: fetchBase, fetchBase };
+    const response = await fetch("/web/config.json", { credentials: "omit", signal: bounded.signal });
+    if (!response.ok) return fallback;
     const config: unknown = await response.json();
     const apiOrigin = typeof config === "object" && config !== null ? (config as { apiOrigin?: unknown }).apiOrigin : undefined;
     const accountUrl = typeof config === "object" && config !== null ? (config as { accountUrl?: unknown }).accountUrl : undefined;
     const parsed = typeof apiOrigin === "string" ? new URL(apiOrigin) : undefined;
-    if (!parsed || parsed.protocol !== "https:" || parsed.username || parsed.password) return { logicalOrigin: fetchBase, fetchBase };
+    if (!parsed || parsed.protocol !== "https:" || parsed.username || parsed.password) return fallback;
     return { logicalOrigin: parsed.origin, fetchBase, accountOrigin: httpsOrigin(accountUrl) };
-  } catch { return { logicalOrigin: fetchBase, fetchBase }; }
+  } catch {
+    if (lifetime.aborted) throw new TransportError("cancelled");
+    return fallback;
+  } finally {
+    bounded.dispose();
+  }
+}
+
+/** Combines a lifetime and a deadline without AbortSignal.any/timeout, which Chromium 115 lacks. */
+function boundedSignal(lifetime: AbortSignal, timeoutMs: number): { signal: AbortSignal; dispose(): void } {
+  const controller = new AbortController();
+  const abort = (): void => controller.abort();
+  const timer = setTimeout(abort, timeoutMs);
+  if (lifetime.aborted) abort();
+  else lifetime.addEventListener("abort", abort);
+  return {
+    signal: controller.signal,
+    dispose: () => {
+      clearTimeout(timer);
+      lifetime.removeEventListener("abort", abort);
+    },
+  };
 }
 
 function httpsOrigin(value: unknown): string | undefined {
@@ -2133,12 +2179,12 @@ export function browserHostDependencies(locks: OwnerLockManager | undefined, ter
        },
       sendDraft,
        },
-    async boot(_signal, onFatal) {
+    async boot(signal, onFatal) {
       resetSyncProgress();
       const modulePromise = loadBrowserCore();
       const core = new BrowserCore(() => modulePromise);
       const module = await modulePromise as EmscriptenCoreModule & { FS: EmscriptenFilesystem };
-      const origins = await browserOrigins();
+      const origins = await browserOrigins(signal);
        const session = await BrowserSession.boot({ origin: origins.logicalOrigin, core, filesystem: module.FS, checkpoint: new IndexedDbCheckpointStore(OWNER_NAME), rememberedUnlock: browserRememberedUnlock(origins.fetchBase), liveTeardown: () => typingController?.stop() ?? Promise.resolve(), onFatal });
       activeSession = session;
         enrollmentAbort = new AbortController();

@@ -1,16 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { canInlineMedia, inlineMediaType, safeSuggestedFilename } from "./attachment-safety";
+import { inlineMediaType, safeSuggestedFilename } from "./attachment-safety";
 
 describe("browser attachment safety", () => {
   it("allows only desktop-supported raster and media types inline", () => {
     ["image/jpeg", "image/png", "image/gif", "image/webp", "video/mp4", "video/3gpp", "audio/mpeg", "audio/amr"].forEach(mediaType => {
-      expect(canInlineMedia(mediaType)).toBe(true);
       expect(inlineMediaType(mediaType.toUpperCase())).toBe(mediaType);
     });
-    expect(canInlineMedia("image/svg+xml")).toBe(false);
-    expect(canInlineMedia("text/html")).toBe(false);
-    expect(canInlineMedia("application/xml")).toBe(false);
-    expect(canInlineMedia("text/javascript")).toBe(false);
+    expect(inlineMediaType("image/svg+xml")).toBeUndefined();
+    expect(inlineMediaType("text/html")).toBeUndefined();
+    expect(inlineMediaType("application/xml")).toBeUndefined();
+    expect(inlineMediaType("text/javascript")).toBeUndefined();
   });
 
   it("uses a desktop-equivalent safe download name without removing emoji", () => {
@@ -24,10 +23,10 @@ describe("browser attachment safety", () => {
 
   it("plays RCS voice notes and audio inline only for the allowlisted audio types", () => {
     ["audio/ogg", "audio/opus", "audio/aac", "audio/mp4", "audio/x-m4a", "audio/wav"].forEach(mediaType => {
-      expect(canInlineMedia(mediaType)).toBe(true);
+      expect(inlineMediaType(mediaType)).toBe(mediaType);
     });
-    expect(canInlineMedia("audio/flac")).toBe(false);
-    expect(canInlineMedia("audio/x-ms-wma")).toBe(false);
-    expect(canInlineMedia("application/ogg")).toBe(false);
+    expect(inlineMediaType("audio/flac")).toBeUndefined();
+    expect(inlineMediaType("audio/x-ms-wma")).toBeUndefined();
+    expect(inlineMediaType("application/ogg")).toBeUndefined();
   });
 });

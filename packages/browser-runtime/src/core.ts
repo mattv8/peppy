@@ -18,25 +18,11 @@ export interface CoreRequest {
 
 export type CoreResult = Record<string, unknown> | readonly unknown[] | string | number | boolean | null;
 
-const HANDLED_CORE_CODES = [
-  "already-open", "attachment-invalid", "attachment-local", "core", "credential-mismatch",
-  "credentials-required", "database-key-mismatch", "gateway-offline", "gateway-unavailable",
-  "gateway-unsupported", "gateways-unknown", "invalid-request", "locked", "not-found",
-  "request-too-large", "stale-draft", "draft-moved", "draft-not-discardable", "recipientless-draft-exists", "draft-merge-overflow", "unknown-command", "unlock-failed",
-  "invalid-contact-edit", "contact-book-read-only", "contact-photo-invalid",
-  "identity-exists", "identity-unavailable", "epoch-mismatch", "invalid-rotation", "unavailable",
-  "invalid-draft", "invalid-route", "invalid-recipient", "invalid-attachment", "empty-message",
-  "message-too-long", "already-sent-again", "route-unavailable", "attachments-unavailable", "mms-unsupported", "mms-too-many-recipients", "mms-too-large",
-  "public-copy-unsupported", "public-copy-too-large",
-] as const;
-
 export type CoreErrorDetails = Readonly<{
   conversationId?: string;
   currentRevision?: string;
   draftId?: string;
 }>;
-
-export type CoreErrorCode = typeof HANDLED_CORE_CODES[number];
 
 export class BrowserCoreError extends Error {
   public constructor(

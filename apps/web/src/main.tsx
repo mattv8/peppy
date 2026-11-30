@@ -12,7 +12,7 @@ import type { HostedWebConfig } from "./newhosted-app-auth";
 import { createSingleFlightTrailingScheduler } from "./single-flight-scheduler";
 import { appSessionRenewal, armHostedSessionRenewal, restoreAfterPersistedPageShow } from "./app-session-renewal";
 import { UNSUPPORTED_DOWNLOADS_ID, renderAccountDownloadLink, renderUnsupportedPage } from "./browser-unsupported";
-import { renderBrowserStopped } from "./browser-stopped";
+import { renderBrowserStopped, startupStopUsesStoppedScreen } from "./browser-stopped";
 import { validateAccountUrl } from "./account-navigation";
 
 function unsupported(reasons: string[]): void {
@@ -134,7 +134,12 @@ function boot(): void {
         isActive: () => !disposed,
       });
     });
-    bridge.onStopped((reason) => { disposed = true; root.unmount(); if (ready) renderBrowserStopped(document.getElementById("root")!, reason, () => location.reload()); else showStartupFailure(reason); });
+    bridge.onStopped((reason) => {
+      disposed = true;
+      root.unmount();
+      if (ready || startupStopUsesStoppedScreen(reason)) renderBrowserStopped(document.getElementById("root")!, reason, () => location.reload());
+      else showStartupFailure(reason);
+    });
     worker.onerror = () => bridge.workerError();
     window.addEventListener("pagehide", () => {
       disposed = true;

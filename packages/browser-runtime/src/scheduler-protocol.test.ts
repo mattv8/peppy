@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { SchedulerProtocol } from "./scheduler-protocol.js";
+import { CheckpointError } from "./checkpoint.js";
 import { CoreRejectedError } from "./core.js";
 
 const binding = { vaultId: "vault", deviceId: "device" };
@@ -106,6 +107,37 @@ it("continues reference registration after a nonfatal item failure", async () =>
 
   await expect(new SchedulerProtocol(session, transport, binding).run(new AbortController().signal)).resolves.toBeDefined();
   expect(acknowledged).toEqual(["accepted"]);
+});
+
+it("propagates a checkpoint failure from reference acknowledgement instead of continuing as an item failure", async () => {
+  const references: string[] = [];
+  const checkpointFailure = new CheckpointError("storage-unavailable");
+  const session = {
+    query: async (command: string) => {
+      if (command === "key_status") return { activeEpoch: "1", unlockedEpochs: ["1"] };
+      if (command === "compaction_status") return { server_supported: true, server_active: true, backfill_complete: true };
+      if (command === "sync_work_status") return { pendingSeal: false, pendingApply: false, pendingSnapshot: false };
+      if (command === "contact_photo_transfer_state") return { uploads: [], registrations: [
+        { attachment_id: "first", envelope_id: "envelope-1", producer_device_id: "producer", producer_sequence: "1" },
+        { attachment_id: "second", envelope_id: "envelope-2", producer_device_id: "producer", producer_sequence: "2" },
+      ], reclaims: [] };
+      if (command === "contact_repair_status") return { repairRequired: false };
+      throw new Error(command);
+    },
+    mutate: async (command: string) => {
+      if (command === "acknowledge_contact_photo_reference") throw checkpointFailure;
+      return { backfill_complete: true };
+    },
+  };
+  const transport = {
+    json: async (path: string) => path === "/v1/vault"
+      ? { vault_id: "vault", device_id: "device", key_epoch: 1, profile_fingerprint: "fingerprint" }
+      : { compaction_supported: true, compaction_active: true },
+    discard: async (path: string) => { if (path.endsWith("/references")) references.push(path); },
+  };
+
+  await expect(new SchedulerProtocol(session, transport, binding).run(new AbortController().signal)).rejects.toBe(checkpointFailure);
+  expect(references).toHaveLength(1);
 });
 
 it("skips photo reclamation when release proof fails nonfatally", async () => {

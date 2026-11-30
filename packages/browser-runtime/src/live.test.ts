@@ -163,7 +163,110 @@ describe("LiveSupervisor", () => {
     expect(socket.close).toHaveBeenCalledOnce();
     expect(received).not.toHaveBeenCalled();
   });
+
+  it("closes a socket that opens without hello, retries once, and accepts the successor", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => json({ ticket, expires_at_ms: 1, lifetime_handle: handle }, 201));
+    const sockets: FakeSocket[] = [];
+    const timers = manualTimers();
+    const onReady = vi.fn();
+    const supervisor = new LiveSupervisor({
+      transport: transport(fetch), origin: "https://app.peppy.test", onReady,
+      socket: (_url, protocol) => { const socket = new FakeSocket(); socket.protocol = protocol; sockets.push(socket); return socket; },
+      schedule: timers.schedule, cancel: timers.cancel,
+    });
+    supervisor.start();
+    await settled();
+    sockets[0]?.onopen?.(new Event("open"));
+    timers.fire(10_000);
+    await settled();
+
+    expect(sockets[0]?.close).toHaveBeenCalledOnce();
+    expect(timers.delays()).toEqual([1_000]);
+    timers.fire(1_000);
+    await vi.waitFor(() => expect(sockets).toHaveLength(2));
+    sockets[1]?.onopen?.(new Event("open"));
+    sockets[1]?.onmessage?.(new MessageEvent("message", { data: JSON.stringify({ type: "hello", protocol_version: 2, max_ttl_ms: 15_000, max_ciphertext_bytes: 5_400 }) }));
+    expect(onReady).toHaveBeenCalledOnce();
+    await supervisor.stop();
+  });
+
+  it("cancels the hello deadline on hello and on stop so no late close or retry happens", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => json({ ticket, expires_at_ms: 1, lifetime_handle: handle }, 201));
+    const sockets: FakeSocket[] = [];
+    const timers = manualTimers();
+    const supervisor = new LiveSupervisor({
+      transport: transport(fetch), origin: "https://app.peppy.test",
+      socket: (_url, protocol) => { const socket = new FakeSocket(); socket.protocol = protocol; sockets.push(socket); return socket; },
+      schedule: timers.schedule, cancel: timers.cancel,
+    });
+    supervisor.start();
+    await settled();
+    sockets[0]?.onopen?.(new Event("open"));
+    expect(timers.pending()).toBe(1);
+    await supervisor.stop();
+    expect(timers.pending()).toBe(0);
+    expect(sockets[0]?.close).toHaveBeenCalled();
+
+    supervisor.start();
+    await vi.waitFor(() => expect(sockets).toHaveLength(2));
+    sockets[1]?.onopen?.(new Event("open"));
+    expect(timers.pending()).toBe(1);
+    sockets[1]?.onmessage?.(new MessageEvent("message", { data: JSON.stringify({ type: "hello", protocol_version: 2, max_ttl_ms: 15_000, max_ciphertext_bytes: 5_400 }) }));
+    expect(timers.pending()).toBe(0);
+    await supervisor.stop();
+  });
+
+  it("lets a late event from an obsolete socket neither cancel nor duplicate the successor's hello deadline", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => json({ ticket, expires_at_ms: 1, lifetime_handle: handle }, 201));
+    const sockets: FakeSocket[] = [];
+    const timers = manualTimers();
+    const onReady = vi.fn();
+    const supervisor = new LiveSupervisor({
+      transport: transport(fetch), origin: "https://app.peppy.test", onReady,
+      socket: (_url, protocol) => { const socket = new FakeSocket(); socket.protocol = protocol; sockets.push(socket); return socket; },
+      schedule: timers.schedule, cancel: timers.cancel,
+    });
+    supervisor.start();
+    await settled();
+    sockets[0]?.onopen?.(new Event("open"));
+    timers.fire(10_000);
+    await settled();
+    timers.fire(1_000);
+    await vi.waitFor(() => expect(sockets).toHaveLength(2));
+    sockets[1]?.onopen?.(new Event("open"));
+    expect(timers.delays()).toEqual([10_000]);
+
+    sockets[0]?.onerror?.(new Event("error"));
+    sockets[0]?.onopen?.(new Event("open"));
+    sockets[0]?.onclose?.(new CloseEvent("close"));
+    expect(timers.delays()).toEqual([10_000]);
+
+    timers.fire(10_000);
+    await settled();
+    expect(sockets[1]?.close).toHaveBeenCalledOnce();
+    expect(timers.delays()).toEqual([2_000]);
+    expect(onReady).not.toHaveBeenCalled();
+    await supervisor.stop();
+  });
 });
+
+/** Manual scheduler: records pending work so a test controls when a deadline fires. */
+function manualTimers() {
+  const pending = new Map<number, { work: () => void; delay: number }>();
+  let nextHandle = 0;
+  return {
+    schedule: (work: () => void, delay: number) => { nextHandle += 1; pending.set(nextHandle, { work, delay }); return nextHandle; },
+    cancel: (handle: unknown) => { pending.delete(handle as number); },
+    pending: () => pending.size,
+    delays: () => [...pending.values()].map(entry => entry.delay),
+    fire: (delay: number) => {
+      const entry = [...pending.entries()].find(([, value]) => value.delay === delay);
+      if (entry === undefined) throw new Error(`no pending timer with delay ${delay}`);
+      pending.delete(entry[0]);
+      entry[1].work();
+    },
+  };
+}
 
 describe("LiveTypingEngine", () => {
   it("sends no follow-ups after a refused reply", async () => {

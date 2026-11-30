@@ -311,7 +311,7 @@ export class SerializedRuntime {
 
   public constructor(
     private readonly checkpoint: Pick<IndexedDbCheckpointStore, "commit">,
-    private readonly terminate: () => void,
+    private readonly terminate: (cause: Error) => void,
     private generation = 0,
   ) {}
 
@@ -321,9 +321,9 @@ export class SerializedRuntime {
         return await operation();
       } catch (error: unknown) {
         if (error instanceof CoreRejectedError) throw error;
-        this.poison();
-        if (error instanceof BrowserCoreError || error instanceof CheckpointError) throw error;
-        throw new RuntimeCoreError();
+        const failure = error instanceof BrowserCoreError || error instanceof CheckpointError ? error : new RuntimeCoreError();
+        this.poison(failure);
+        throw failure;
       }
     });
   }
@@ -336,8 +336,9 @@ export class SerializedRuntime {
         value = await mutation.invoke();
       } catch (error: unknown) {
         if (!(error instanceof CoreRejectedError)) {
-          this.poison();
-          throw error instanceof BrowserCoreError ? error : new RuntimeCoreError();
+          const failure = error instanceof BrowserCoreError ? error : new RuntimeCoreError();
+          this.poison(failure);
+          throw failure;
         }
         coreFailure = error;
       }
@@ -349,9 +350,9 @@ export class SerializedRuntime {
         return { value, generation };
       } catch (error: unknown) {
         if (error === coreFailure) throw error;
-        this.poison();
-        if (error instanceof CheckpointError) throw error;
-        throw new CheckpointError("storage-unavailable");
+        const failure = error instanceof CheckpointError ? error : new CheckpointError("storage-unavailable");
+        this.poison(failure);
+        throw failure;
       }
     });
   }
@@ -368,12 +369,12 @@ export class SerializedRuntime {
     return run;
   }
 
-  private poison(): void {
+  private poison(cause: Error): void {
     this.poisoned = true;
     if (this.terminated) return;
     this.terminated = true;
     try {
-      this.terminate();
+      this.terminate(cause);
     } catch {
       // Termination is best-effort and must not hide the storage failure.
     }

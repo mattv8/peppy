@@ -280,4 +280,21 @@ describe("SerializedRuntime", () => {
       expect({captures,commits,terminated,queuedReads}).toEqual({captures:0,commits:0,terminated:1,queuedReads:0});
     }
   });
+
+  it("hands termination the real poisoning cause, not a generic storage failure", async () => {
+    const trapCauses: Error[] = [];
+    const trapping = new SerializedRuntime({ commit: async () => 1 }, cause => { trapCauses.push(cause); });
+    await expect(trapping.mutate({ invoke: async () => { throw new WebAssembly.RuntimeError("fixture trap"); }, capture: async generation => input(generation) }))
+      .rejects.toBeInstanceOf(RuntimeCoreError);
+    expect(trapCauses).toHaveLength(1);
+    expect(trapCauses[0]).toBeInstanceOf(RuntimeCoreError);
+
+    const storageCauses: Error[] = [];
+    const failingCommit = new SerializedRuntime({ commit: async () => { throw new CheckpointError("storage-conflict"); } }, cause => { storageCauses.push(cause); });
+    await expect(failingCommit.mutate({ invoke: async () => "sent", capture: async generation => input(generation) }))
+      .rejects.toMatchObject({ code: "storage-conflict" });
+    expect(storageCauses).toHaveLength(1);
+    expect(storageCauses[0]).toBeInstanceOf(CheckpointError);
+    expect(storageCauses[0]).toMatchObject({ code: "storage-conflict" });
+  });
 });

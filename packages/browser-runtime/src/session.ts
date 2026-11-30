@@ -636,7 +636,7 @@ export class BrowserSession {
   }
 
   private createRuntime(): void {
-    this.runtime = new SerializedRuntime(this.options.checkpoint, () => this.fatal(new CheckpointError("storage-unavailable")), this.generationValue);
+    this.runtime = new SerializedRuntime(this.options.checkpoint, cause => this.fatal(cause), this.generationValue);
   }
 
   private requireReady(): void { this.requirePhase("ready"); }
