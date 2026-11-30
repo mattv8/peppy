@@ -317,6 +317,9 @@ impl Runtime {
     /// Uses the device bearer against the ordinary roster endpoint. This is a
     /// live fence, not an administrator or worker-control credential bypass.
     pub async fn ensure_live(&self) -> Result<(), RuntimeError> {
+        if self.state().await == RuntimeState::Revoked {
+            return Err(RuntimeError::NotLive);
+        }
         self.ensure_device_live().await?;
         self.ensure_current_key_profile().await
     }
@@ -330,10 +333,6 @@ impl Runtime {
             .send()
             .await
             .map_err(|_| RuntimeError::Sync)?;
-        if matches!(response.status().as_u16(), 401 | 403) {
-            *self.state.lock().await = RuntimeState::Revoked;
-            return Err(RuntimeError::NotLive);
-        }
         if !response.status().is_success() {
             self.mark_offline().await;
             return Err(RuntimeError::Sync);
@@ -361,10 +360,6 @@ impl Runtime {
             .send()
             .await
             .map_err(|_| RuntimeError::Sync)?;
-        if matches!(response.status().as_u16(), 401 | 403) {
-            *self.state.lock().await = RuntimeState::Revoked;
-            return Err(RuntimeError::NotLive);
-        }
         if !response.status().is_success() {
             self.mark_offline().await;
             return Err(RuntimeError::Sync);
@@ -578,9 +573,6 @@ impl Runtime {
             if !self.reconcile_retention().await? {
                 return Ok(false);
             }
-        } else if response.status().as_u16() == 401 {
-            *self.state.lock().await = RuntimeState::Revoked;
-            return Err(RuntimeError::NotLive);
         } else if response.status().as_u16() != 403 {
             return Err(RuntimeError::Sync);
         }
@@ -596,8 +588,7 @@ impl Runtime {
             .await
             .map_err(|_| RuntimeError::Sync)?;
         if compaction.status().as_u16() == 401 {
-            *self.state.lock().await = RuntimeState::Revoked;
-            return Err(RuntimeError::NotLive);
+            return Err(RuntimeError::Sync);
         }
         if !compaction.status().is_success() && !matches!(compaction.status().as_u16(), 403..=405) {
             return Err(RuntimeError::Sync);
@@ -905,6 +896,8 @@ mod tests {
 
     struct SyncFixture {
         devices_status: StatusCode,
+        devices_code: Option<&'static str>,
+        device_revoked: bool,
         device_id: String,
         vault: serde_json::Value,
         events: Vec<serde_json::Value>,
@@ -951,9 +944,16 @@ mod tests {
         let mut fixture = fixture.lock().unwrap();
         fixture.sync_passes += 1;
         if !fixture.devices_status.is_success() {
+            if let Some(code) = fixture.devices_code {
+                return (
+                    fixture.devices_status,
+                    Json(serde_json::json!({"code": code})),
+                )
+                    .into_response();
+            }
             return fixture.devices_status.into_response();
         }
-        Json(serde_json::json!({"devices":[{"device_id":fixture.device_id,"revoked":false}]}))
+        Json(serde_json::json!({"devices":[{"device_id":fixture.device_id,"revoked":fixture.device_revoked}]}))
             .into_response()
     }
 
@@ -1083,6 +1083,8 @@ mod tests {
         let profile = runtime.client.active_key_profile().unwrap();
         let fixture = StdArc::new(StdMutex::new(SyncFixture {
             devices_status: StatusCode::OK,
+            devices_code: None,
+            device_revoked: false,
             device_id: runtime.device_id.0.to_string(),
             vault: serde_json::json!({
                 "vault_id": runtime.vault_id.0,
@@ -1594,6 +1596,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retention_auth_denial_is_retryable_without_revoking() {
+        let temp = tempfile::tempdir().unwrap();
+        let (runtime, fixture, server) = sync_fixture(temp.path()).await;
+        fixture.lock().unwrap().retention_status = StatusCode::UNAUTHORIZED;
+        assert!(matches!(runtime.sync_once().await, Err(RuntimeError::Sync)));
+        assert_eq!(runtime.state().await, RuntimeState::Offline);
+        assert!(temp.path().join("vault.sqlite").exists());
+        fixture.lock().unwrap().retention_status = StatusCode::NO_CONTENT;
+        runtime.sync_once().await.unwrap();
+        assert_eq!(runtime.state().await, RuntimeState::Online);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn bounded_publication_schedules_an_eligible_follow_up_pass() {
         let temp = tempfile::tempdir().unwrap();
         let (runtime, fixture, server) = sync_fixture(temp.path()).await;
@@ -1803,18 +1819,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn liveness_rejection_precedes_all_transfers() {
+    async fn liveness_rejection_precedes_all_transfers_and_recovers() {
+        for code in [None, Some("operation_not_permitted")] {
+            let temp = tempfile::tempdir().unwrap();
+            let (runtime, fixture, server) = sync_fixture(temp.path()).await;
+            queue_outbox(&runtime.client, "fixture-liveness");
+            {
+                let mut fixture = fixture.lock().unwrap();
+                fixture.devices_status = StatusCode::FORBIDDEN;
+                fixture.devices_code = code;
+            }
+            assert!(matches!(
+                runtime.ensure_live().await,
+                Err(RuntimeError::Sync)
+            ));
+            assert!(matches!(runtime.sync_once().await, Err(RuntimeError::Sync)));
+            assert_eq!(runtime.state().await, RuntimeState::Offline);
+            assert_eq!(fixture.lock().unwrap().transfers, 0);
+            assert!(temp.path().join("vault.sqlite").exists());
+            fixture.lock().unwrap().devices_status = StatusCode::OK;
+            runtime.sync_once().await.unwrap();
+            assert_eq!(runtime.state().await, RuntimeState::Online);
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn authoritative_roster_revocation_remains_terminal() {
         let temp = tempfile::tempdir().unwrap();
         let (runtime, fixture, server) = sync_fixture(temp.path()).await;
-        queue_outbox(&runtime.client, "fixture-liveness");
-        fixture.lock().unwrap().devices_status = StatusCode::FORBIDDEN;
-
+        fixture.lock().unwrap().device_revoked = true;
         assert!(matches!(
             runtime.sync_once().await,
             Err(RuntimeError::NotLive)
         ));
         assert_eq!(runtime.state().await, RuntimeState::Revoked);
-        assert_eq!(fixture.lock().unwrap().transfers, 0);
+        fixture.lock().unwrap().device_revoked = false;
+        assert!(matches!(
+            runtime.ensure_live().await,
+            Err(RuntimeError::NotLive)
+        ));
+        runtime.revoke().await.unwrap();
+        assert!(!temp.path().join("vault.sqlite").exists());
         server.abort();
     }
 
@@ -1927,7 +1973,7 @@ mod tests {
         *runtime.state.lock().await = RuntimeState::NeedsApproval;
         let router = axum::Router::new().route(
             "/v1/devices",
-            axum::routing::get(|| async { axum::http::StatusCode::UNAUTHORIZED }),
+            axum::routing::get(|| async { axum::Json(serde_json::json!({"devices":[]})) }),
         );
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
