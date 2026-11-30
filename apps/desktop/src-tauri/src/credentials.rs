@@ -387,7 +387,9 @@ pub fn ensure_database_key(
 ) -> BridgeResult<Zeroizing<Vec<u8>>> {
     static KEY_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _serialized = KEY_INIT.lock().unwrap_or_else(|poison| poison.into_inner());
-    let database_exists = database.exists();
+    let database_exists = database
+        .try_exists()
+        .map_err(|_| database_key_unavailable())?;
     let existing = match store.get(&binding.db_key_account()) {
         Ok(existing) => existing,
         Err(_) if database_exists => return Err(database_key_unavailable()),
@@ -698,6 +700,18 @@ pub mod tests {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
+    }
+
+    #[test]
+    fn indeterminate_database_metadata_never_creates_a_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("not-a-directory");
+        fs::write(&parent, b"file").unwrap();
+        let store = MemoryStore::default();
+        let binding = binding("https://a.test", "v", "d");
+
+        assert!(ensure_database_key(&store, &binding, &parent.join("client.sqlcipher")).is_err());
+        assert!(store.get(&binding.db_key_account()).unwrap().is_none());
     }
 
     #[test]

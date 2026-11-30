@@ -432,16 +432,20 @@ pub async fn mcp_enable(
             serde_json::to_string(&created).map_err(|_| BridgeError::host_state())?,
         )
         .map_err(|_| BridgeError::new("enrollment", "Could not prepare MCP enrollment."))?;
-    let approval = match owner_client.approve_computer_enrollment_with_client(true, &session.client)
-    {
+    let client = session.client.clone();
+    let (mut owner_client, first_approval) = crate::sync::blocking(move || {
+        let result = owner_client.approve_computer_enrollment_with_client(true, &client);
+        Ok((owner_client, result))
+    })
+    .await?;
+    let approval = match first_approval {
         Ok(approval) => approval,
         Err(_) => {
-            let secret = crate::enrollment::stored_vault_secret(
-                &*state.store,
-                &binding.vault_secret_account(),
-            )?;
+            let store = state.store.clone();
+            let account = binding.vault_secret_account();
             let client = session.client.clone();
             crate::sync::blocking(move || {
+                let secret = crate::enrollment::stored_vault_secret(&*store, &account)?;
                 client
                     .unlock(&profile, &header, &secret)
                     .map_err(crate::error::core_error)
@@ -451,14 +455,18 @@ pub async fn mcp_enable(
             session.notify();
             current(&state, &session).await?;
             current_account(&hosted, account_generation)?;
-            owner_client
-                .approve_computer_enrollment_with_client(true, &session.client)
-                .map_err(|_| {
-                    BridgeError::new(
-                        "unlock-required",
-                        "Unlock or re-approval is required before enabling MCP.",
-                    )
-                })?
+            let client = session.client.clone();
+            crate::sync::blocking(move || {
+                owner_client
+                    .approve_computer_enrollment_with_client(true, &client)
+                    .map_err(|_| {
+                        BridgeError::new(
+                            "unlock-required",
+                            "Unlock or re-approval is required before enabling MCP.",
+                        )
+                    })
+            })
+            .await?
         }
     };
     let approval = serde_json::from_str::<serde_json::Value>(&approval)

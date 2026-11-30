@@ -46,6 +46,7 @@ struct Inner {
     retry_schedule: RetrySchedule,
     last_progress_emit: Instant,
     persistence: Arc<Mutex<()>>,
+    app: Option<AppHandle>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +74,8 @@ pub struct StagedUpdate {
 }
 
 impl StagedUpdate {
+    /// Reads and verifies the payload. It takes no updater lock and removes nothing; failure
+    /// handling lives in `UpdateManager::verify_staged`.
     pub fn verified_bytes(&self) -> BridgeResult<Vec<u8>> {
         let metadata = std::fs::metadata(&self.path)
             .map_err(|_| BridgeError::new("update-cache", "Update payload is unavailable."))?;
@@ -115,6 +118,7 @@ impl UpdateManager {
             retry_schedule: RetrySchedule::new(),
             last_progress_emit: Instant::now(),
             persistence: Arc::new(Mutex::new(())),
+            app: None,
         })))
     }
 
@@ -144,6 +148,7 @@ impl UpdateManager {
         {
             let mut inner = self.0.lock().map_err(|_| BridgeError::host_state())?;
             inner.root = Some(root.to_path_buf());
+            inner.app = Some(app.clone());
             inner.status.current_version = current_version.clone();
             if channel != UpdateChannel::Disabled {
                 inner.status.automatic = settings.automatic;
@@ -420,6 +425,55 @@ impl UpdateManager {
 
     pub fn staged(&self) -> Option<StagedUpdate> {
         self.0.lock().ok()?.staged.clone()
+    }
+
+    /// Verifies the staged payload before an install. On failure it retires only this exact
+    /// stage; disk cleanup runs after the state mutex is released, under the persistence guard.
+    pub fn verify_staged(&self, stage: &StagedUpdate) -> BridgeResult<Vec<u8>> {
+        let result = stage.verified_bytes();
+        if result.is_err() {
+            self.retire_stage(stage);
+        }
+        result
+    }
+
+    fn retire_stage(&self, stage: &StagedUpdate) {
+        let Some(persistence) = self.0.lock().ok().map(|inner| inner.persistence.clone()) else {
+            return;
+        };
+        let Ok(_persistence) = persistence.lock() else {
+            return;
+        };
+        let (root, app) = {
+            let Ok(mut inner) = self.0.lock() else {
+                return;
+            };
+            if !inner
+                .staged
+                .as_ref()
+                .is_some_and(|staged| staged.path == stage.path)
+            {
+                return;
+            }
+            inner.staged = None;
+            inner.status.phase = UpdatePhase::Error;
+            inner.status.can_restart = false;
+            inner.status.available_version = None;
+            inner.status.release_notes_url = None;
+            inner.status.progress_percent = None;
+            inner.status.message =
+                Some("Update verification failed; check for updates to download it again.".into());
+            let root = (inner.operation == Operation::Idle)
+                .then(|| inner.root.clone())
+                .flatten();
+            (root, inner.app.clone())
+        };
+        if let Some(root) = root {
+            let _ = cache::remove_cached(&root);
+        }
+        if let Some(app) = app {
+            self.emit(&app);
+        }
     }
     pub fn installed_pending(&self) -> Option<String> {
         self.0.lock().ok()?.installed.clone()
@@ -932,6 +986,7 @@ mod tests {
             retry_schedule: RetrySchedule::new(),
             last_progress_emit: Instant::now(),
             persistence: Arc::new(Mutex::new(())),
+            app: None,
         }
     }
 
@@ -1308,6 +1363,32 @@ mod tests {
             );
             STANDARD.encode(text)
         }
+    }
+
+    #[test]
+    fn failed_preinstall_verification_retires_only_the_matching_stage() {
+        let temp = tempfile::tempdir().unwrap();
+        let old_path = temp.path().join("old");
+        let new_path = temp.path().join("new");
+        std::fs::write(&old_path, b"test").unwrap();
+        std::fs::write(&new_path, b"test").unwrap();
+        let mut inner = state();
+        inner.staged = Some(signed_staged_update(old_path.clone()));
+        inner.attempted_version = Some("previous-attempt".into());
+        let manager = UpdateManager(Arc::new(Mutex::new(inner)));
+        let old = manager.staged().unwrap();
+        std::fs::write(&old_path, b"tampered").unwrap();
+        assert!(manager.verify_staged(&old).is_err());
+        assert!(manager.staged().is_none());
+        assert!(!manager.status().can_restart);
+        assert_eq!(
+            manager.0.lock().unwrap().attempted_version.as_deref(),
+            Some("previous-attempt")
+        );
+
+        manager.0.lock().unwrap().staged = Some(signed_staged_update(new_path.clone()));
+        assert!(manager.verify_staged(&old).is_err());
+        assert_eq!(manager.staged().unwrap().path, new_path);
     }
 
     #[test]

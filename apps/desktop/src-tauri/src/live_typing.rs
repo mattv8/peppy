@@ -593,7 +593,8 @@ impl InboundTyping {
         let expired = self
             .displays
             .iter()
-            .filter_map(|(key, display)| (display.deadline_mono <= mono).then(|| key.clone()))
+            .filter(|(_, display)| display.deadline_mono <= mono)
+            .map(|(key, _)| key.clone())
             .collect::<Vec<_>>();
         for key in expired {
             if let Some(mut display) = self.displays.remove(&key) {
@@ -712,11 +713,11 @@ impl InboundTyping {
             let replaced = self
                 .displays
                 .iter()
-                .filter_map(|(key, display)| {
-                    (display.peer_device_id == update.peer_device_id
-                        && display.session_token == replaced_token)
-                        .then(|| key.clone())
+                .filter(|(_, display)| {
+                    display.peer_device_id == update.peer_device_id
+                        && display.session_token == replaced_token
                 })
+                .map(|(key, _)| key.clone())
                 .collect::<Vec<_>>();
             for key in replaced {
                 if let Some(mut display) = self.displays.remove(&key) {

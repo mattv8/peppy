@@ -42,6 +42,27 @@ enum SecureStoreOperation {
 }
 
 impl SecureStoreOperation {
+    const ALL: &'static [Self] = &[
+        Self::AccountRejected,
+        Self::BundledRecordRead,
+        Self::BundledRecordWrite,
+        Self::KeyringEntry,
+        Self::KeyringRead,
+        Self::KeyringReadback,
+        Self::KeyringVerify,
+        Self::KeyringWrite,
+        Self::LegacyRead,
+        Self::LegacyWrite,
+        Self::LockAcquire,
+        Self::LockOpen,
+        Self::LockPermissions,
+        Self::PassthroughRead,
+        Self::PassthroughWrite,
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        Self::PlatformUnsupported,
+        Self::RecordEncode,
+        Self::RecordLimit,
+    ];
     const fn token(self) -> &'static str {
         match self {
             Self::AccountRejected => "account-rejected",
@@ -67,43 +88,28 @@ impl SecureStoreOperation {
     }
 
     fn from_unavailable_error(error: &BridgeError) -> Option<Self> {
-        const PREFIX: &str = "OS secure storage is unavailable or denied access during ";
-        const SUFFIX: &str = "; Peppy cannot safely continue.";
-
         if error.code != "secure-store-unavailable" {
             return None;
         }
-        let token = error.message.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)?;
-        match token {
-            "account-rejected" => Some(Self::AccountRejected),
-            "bundled-record-read" => Some(Self::BundledRecordRead),
-            "bundled-record-write" => Some(Self::BundledRecordWrite),
-            "keyring-entry" => Some(Self::KeyringEntry),
-            "keyring-read" => Some(Self::KeyringRead),
-            "keyring-readback" => Some(Self::KeyringReadback),
-            "keyring-verify" => Some(Self::KeyringVerify),
-            "keyring-write" => Some(Self::KeyringWrite),
-            "legacy-read" => Some(Self::LegacyRead),
-            "legacy-write" => Some(Self::LegacyWrite),
-            "lock-acquire" => Some(Self::LockAcquire),
-            "lock-open" => Some(Self::LockOpen),
-            "lock-permissions" => Some(Self::LockPermissions),
-            "passthrough-read" => Some(Self::PassthroughRead),
-            "passthrough-write" => Some(Self::PassthroughWrite),
-            #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-            "platform-unsupported" => Some(Self::PlatformUnsupported),
-            "record-encode" => Some(Self::RecordEncode),
-            "record-limit" => Some(Self::RecordLimit),
-            _ => None,
-        }
+        let token = error
+            .message
+            .strip_prefix(UNAVAILABLE_PREFIX)?
+            .strip_suffix(UNAVAILABLE_SUFFIX)?;
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|operation| operation.token() == token)
     }
 }
+
+const UNAVAILABLE_PREFIX: &str = "OS secure storage is unavailable or denied access during ";
+const UNAVAILABLE_SUFFIX: &str = "; Peppy cannot safely continue.";
 
 fn unavailable(operation: SecureStoreOperation) -> BridgeError {
     BridgeError::new(
         "secure-store-unavailable",
         format!(
-            "OS secure storage is unavailable or denied access during {}; Peppy cannot safely continue.",
+            "{UNAVAILABLE_PREFIX}{}{UNAVAILABLE_SUFFIX}",
             operation.token()
         ),
     )
@@ -556,6 +562,21 @@ impl SecretStore for KeyringStore {
 #[cfg(test)]
 mod keyring_store_tests {
     use super::{unavailable, KeyringStore, SecureStoreOperation};
+
+    #[test]
+    fn every_diagnostic_stage_round_trips_without_exposing_unknown_errors() {
+        for operation in SecureStoreOperation::ALL {
+            let error = unavailable(*operation);
+            let recovered = SecureStoreOperation::from_unavailable_error(&error).unwrap();
+            assert_eq!(recovered.token(), operation.token());
+        }
+        let raw = super::BridgeError::new("secure-store-unavailable", "secret raw details");
+        let sanitized = super::unavailable_from_inner(raw, SecureStoreOperation::BundledRecordRead);
+        assert_eq!(
+            sanitized,
+            unavailable(SecureStoreOperation::BundledRecordRead)
+        );
+    }
 
     #[test]
     fn configured_services_keep_development_credentials_separate() {

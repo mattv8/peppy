@@ -699,13 +699,19 @@ fn active_database_key_is_unavailable(state: &AppState, origin: &str) -> BridgeR
         return Ok(false);
     };
     let database = binding.database_path(&state.root);
-    if binding.origin != origin || !database.exists() {
+    if binding.origin != origin {
         return Ok(false);
     }
-    Ok(matches!(
-        crate::credentials::ensure_database_key(&*state.store, binding, &database),
-        Err(error) if error.code == "database-key-unavailable"
-    ))
+    if !database
+        .try_exists()
+        .map_err(|_| BridgeError::host_state())?
+    {
+        return Ok(false);
+    }
+    Ok(match state.store.get(&binding.db_key_account()) {
+        Ok(Some(key)) => key.len() != 32,
+        Ok(None) | Err(_) => true,
+    })
 }
 
 fn computer_claimant_allowed(state: &AppState, origin: &str) -> BridgeResult<bool> {
@@ -2818,6 +2824,29 @@ mod tests {
         let value = serde_json::to_value(view).unwrap();
         assert!(value.get("claimToken").is_none());
         assert!(value.get("transferPrivateKey").is_none());
+    }
+
+    #[test]
+    fn eligibility_metadata_error_does_not_create_a_database_key() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::secure_store::MemoryStore::default());
+        let state = AppState::new(
+            root.path().to_path_buf(),
+            store.clone(),
+            crate::tests::noop(),
+        );
+        let saved = binding("https://enroll.example");
+        state
+            .update_config(|config| {
+                config.select_origin(&saved.origin);
+                config.remember(&saved);
+                config.active = Some(saved.clone());
+            })
+            .unwrap();
+        std::fs::create_dir_all(saved.data_dir(root.path()).parent().unwrap()).unwrap();
+        std::fs::write(saved.data_dir(root.path()), b"not a directory").unwrap();
+        assert!(active_database_key_is_unavailable(&state, &saved.origin).is_err());
+        assert!(store.get(&saved.db_key_account()).unwrap().is_none());
     }
 
     #[test]

@@ -6592,7 +6592,7 @@ async fn install_staged_update(
         }
         return Err(error);
     }
-    let bytes = staged.verified_bytes()?;
+    let bytes = state.updates.verify_staged(&staged)?;
     let permit =
         lifecycle::prepare_update(app, intent == updates::install::InstallIntent::User).await?;
     state.updates.set_installing(&staged.update.version)?;
