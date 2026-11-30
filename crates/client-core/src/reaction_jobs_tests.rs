@@ -100,6 +100,219 @@ fn ready_rcs_message(fixture: &Fixture, google_message: &str) -> (MessageId, Con
     (message, conversation)
 }
 
+fn seed_capture_mirror(fixture: &Fixture, with_link: bool) -> (MessageId, ConversationId) {
+    let conversation = ConversationId::new();
+    let message = seed_message(
+        fixture,
+        Transport::Rcs,
+        Direction::Incoming,
+        "hi",
+        conversation,
+    );
+    let store = fixture.client.lock().unwrap();
+    store.conn.execute(
+        "INSERT INTO rcs_message_identities(google_message_id,google_conversation_id,conversation_id,ownership_generation,message_id) VALUES('google-message','google-conversation',?,1,NULL)",
+        [conversation.to_string()],
+    ).unwrap();
+    for (source, id) in [(crate::rcs_mirror::MirrorSource::Capture, message)]
+        .into_iter()
+        .chain(with_link.then_some((crate::rcs_mirror::MirrorSource::Link, MessageId::new())))
+    {
+        crate::rcs_mirror::record(
+            &store.conn,
+            crate::rcs_mirror::MirrorKey {
+                mirror_id: "google-message",
+                conversation_id: conversation,
+                source,
+            },
+            id,
+        )
+        .unwrap();
+    }
+    (message, conversation)
+}
+
+#[test]
+fn ingest_rcs_message_reactions_resolves_capture_first_deduplicated_message() {
+    let fixture = Fixture::new();
+    let (message, _) = seed_capture_mirror(&fixture, true);
+    let before = outbox_count(&fixture);
+    assert!(
+        fixture
+            .client
+            .ingest_rcs_message_reactions(
+                "google-conversation",
+                "google-message",
+                vec![RcsReactionEntry {
+                    emoji: "👍".into(),
+                    is_self: true,
+                    addresses: vec![],
+                    unresolved_actors: 0
+                }],
+                100,
+            )
+            .unwrap()
+    );
+    assert_eq!(outbox_count(&fixture), before + 1);
+    assert_eq!(
+        fixture
+            .query_text("SELECT message_id FROM message_reactions")
+            .unwrap(),
+        message.to_string()
+    );
+}
+
+fn seed_alternate_capture(fixture: &Fixture) -> (MessageId, ConversationId) {
+    let (message, conversation) = seed_capture_mirror(fixture, false);
+    let store = fixture.client.lock().unwrap();
+    store.conn.execute(
+        "UPDATE rcs_message_identities SET google_message_id='g-primary' WHERE google_message_id='google-message'",
+        [],
+    ).unwrap();
+    store
+        .conn
+        .execute(
+            "UPDATE rcs_mirror_ids SET mirror_id='g-alt' WHERE mirror_id='google-message'",
+            [],
+        )
+        .unwrap();
+    let link_id: MessageId = crate::parse("00000000-0000-4000-8000-000000000001").unwrap();
+    for alias in ["g-primary", "g-alt"] {
+        crate::rcs_mirror::record(
+            &store.conn,
+            crate::rcs_mirror::MirrorKey {
+                mirror_id: alias,
+                conversation_id: conversation,
+                source: crate::rcs_mirror::MirrorSource::Link,
+            },
+            link_id,
+        )
+        .unwrap();
+    }
+    (message, conversation)
+}
+
+#[test]
+fn ingest_rcs_message_reactions_resolves_capture_first_alternate_id() {
+    let fixture = Fixture::new();
+    let (message, _) = seed_alternate_capture(&fixture);
+    let before = outbox_count(&fixture);
+    assert!(
+        fixture
+            .client
+            .ingest_rcs_message_reactions(
+                "google-conversation",
+                "g-primary",
+                vec![RcsReactionEntry {
+                    emoji: "👍".into(),
+                    is_self: true,
+                    addresses: vec![],
+                    unresolved_actors: 0
+                }],
+                100,
+            )
+            .unwrap()
+    );
+    assert_eq!(outbox_count(&fixture), before + 1);
+    assert_eq!(
+        fixture
+            .query_text("SELECT message_id FROM message_reactions")
+            .unwrap(),
+        message.to_string()
+    );
+}
+
+#[test]
+fn ingest_rcs_message_reactions_refuses_conflicted_or_ambiguous_aliases() {
+    for conflict in [true, false] {
+        let fixture = Fixture::new();
+        let (_, conversation) = seed_alternate_capture(&fixture);
+        if conflict {
+            fixture.execute("UPDATE rcs_mirror_ids SET conflicted=1 WHERE mirror_id='g-alt' AND source='capture'");
+        } else {
+            let other = seed_message(
+                &fixture,
+                Transport::Rcs,
+                Direction::Incoming,
+                "other",
+                conversation,
+            );
+            let store = fixture.client.lock().unwrap();
+            crate::rcs_mirror::record(
+                &store.conn,
+                crate::rcs_mirror::MirrorKey {
+                    mirror_id: "g-primary",
+                    conversation_id: conversation,
+                    source: crate::rcs_mirror::MirrorSource::Capture,
+                },
+                other,
+            )
+            .unwrap();
+        }
+        let before = outbox_count(&fixture);
+        assert!(
+            !fixture
+                .client
+                .ingest_rcs_message_reactions(
+                    "google-conversation",
+                    "g-primary",
+                    vec![RcsReactionEntry {
+                        emoji: "👍".into(),
+                        is_self: true,
+                        addresses: vec![],
+                        unresolved_actors: 0
+                    }],
+                    100,
+                )
+                .unwrap()
+        );
+        assert_eq!(outbox_count(&fixture), before);
+        assert_eq!(
+            fixture
+                .query_text("SELECT COUNT(*) FROM message_reactions")
+                .unwrap(),
+            "0"
+        );
+    }
+}
+
+#[test]
+fn ingest_rcs_message_reactions_refuses_conflicted_or_unlinked_capture_mirror() {
+    for conflict in [Some("link"), Some("capture"), None] {
+        let fixture = Fixture::new();
+        let (_, conversation) = seed_capture_mirror(&fixture, conflict.is_some());
+        if let Some(source) = conflict {
+            fixture.execute(&format!(
+                "UPDATE rcs_mirror_ids SET conflicted=1 WHERE mirror_id='google-message' AND conversation_id='{conversation}' AND source='{source}'"
+            ));
+        }
+        let before = outbox_count(&fixture);
+        assert!(
+            !fixture
+                .client
+                .ingest_rcs_message_reactions(
+                    "google-conversation",
+                    "google-message",
+                    vec![RcsReactionEntry {
+                        emoji: "👍".into(),
+                        is_self: true,
+                        addresses: vec![],
+                        unresolved_actors: 0
+                    }],
+                    100,
+                )
+                .unwrap()
+        );
+        assert_eq!(outbox_count(&fixture), before);
+        assert_eq!(
+            fixture
+                .query_text("SELECT COUNT(*) FROM message_reactions")
+                .unwrap(),
+            "0"
+        );
+    }
+}
+
 #[test]
 fn reaction_jobs_offer_a_live_request_for_this_gateway_until_it_is_attempted() {
     let fixture = Fixture::new();

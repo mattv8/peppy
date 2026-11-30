@@ -366,15 +366,20 @@ impl Client {
             return Ok(false);
         };
         let conversation_id: ConversationId = parse(&conversation)?;
-        let Some(message_id) = crate::rcs_mirror::message(
-            &tx,
-            crate::rcs_mirror::MirrorKey {
-                mirror_id: google_message_id,
+        let key = crate::rcs_mirror::MirrorKey {
+            mirror_id: google_message_id,
+            conversation_id,
+            source: crate::rcs_mirror::MirrorSource::Link,
+        };
+        let message_id = match crate::rcs_mirror::message(&tx, key)? {
+            Some(id) => Some(id),
+            None => crate::rcs_mirror::captured_counterpart_for_link(
+                &tx,
+                google_message_id,
                 conversation_id,
-                source: crate::rcs_mirror::MirrorSource::Link,
-            },
-        )?
-        else {
+            )?,
+        };
+        let Some(message_id) = message_id else {
             return Ok(false);
         };
         let region = conversation_match::identity_region(&tx)?;
