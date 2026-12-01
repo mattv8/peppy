@@ -12,6 +12,22 @@ import org.robolectric.shadows.ShadowLog
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class GoogleMessagesLinkDiagnosticsTest {
+    @Test fun missingIdAndUnidentifiedDiagnosticsAppendStableCodes() {
+        val pairs = listOf(
+            "conversation_refresh" to "missing_id_empty_proto",
+            "conversation_refresh" to "missing_id_sms",
+            "conversation_refresh" to "missing_id_inactive",
+            "conversation_refresh" to "missing_id_non_phone",
+            "conversation_refresh" to "missing_id_unknown_sender",
+            "conversation_refresh" to "missing_id_group_id_present",
+            "conversation_refresh" to "missing_id_active_rcs",
+            "target" to "unidentified_record",
+            "target" to "unidentified_match",
+        )
+        assertEquals((372L..380L).toList(), pairs.map { GoogleMessagesLinkDiagnosticReason.codes[it] })
+        val values = GoogleMessagesLinkDiagnosticReason.codes.values
+        assertEquals(values.size, values.toSet().size)
+    }
     @Test fun `target and readiness diagnostics retain assigned codes`() {
         val pairs = listOf(
             "target" to "route_unavailable", "target" to "snapshot_malformed",
