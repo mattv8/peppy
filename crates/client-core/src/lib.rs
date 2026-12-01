@@ -2607,6 +2607,10 @@ impl Client {
                 .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?, row.get::<_, String>(2)?)))?
                 .collect::<Result<Vec<_>, _>>()?;
             rcs_media::recover_interrupted(&tx)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO rcs_media_retry_demand(message_id,attachment_index,source_gateway_id) SELECT l.message_id,l.attachment_index,l.source_gateway_id FROM rcs_media_receive_local l JOIN rcs_media_receive r USING(message_id,attachment_index) WHERE l.prepared_attachment_id IS NULL AND l.admission_token IS NOT NULL AND l.source_gateway_id=? AND r.state IN ('failed','quota_full')",
+                [ctx.device_id.to_string()],
+            )?;
             tx.execute("UPDATE rcs_media_receive_local SET admission_bytes=0,admission_token=NULL WHERE prepared_attachment_id IS NULL", [])?;
             for (command, index, state) in interrupted {
                 let state = if matches!(state.as_str(), "permit_issued" | "committed") {

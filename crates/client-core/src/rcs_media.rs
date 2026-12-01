@@ -1341,7 +1341,11 @@ pub(crate) fn mark_receive_state(
         params![message_id.to_string(), i64::from(attachment_index)],
         |row| row.get(0),
     )?;
-    if current == "stored" {
+    tx.execute(
+        "UPDATE rcs_media_receive_local SET admission_bytes=0,admission_token=NULL WHERE message_id=? AND attachment_index=?",
+        params![message_id.to_string(), i64::from(attachment_index)],
+    )?;
+    if current == "stored" || current == state.code() {
         return Ok(());
     }
     tx.execute(
@@ -1351,10 +1355,6 @@ pub(crate) fn mark_receive_state(
             message_id.to_string(),
             i64::from(attachment_index)
         ],
-    )?;
-    tx.execute(
-        "UPDATE rcs_media_receive_local SET admission_bytes=0,admission_token=NULL WHERE message_id=? AND attachment_index=?",
-        params![message_id.to_string(), i64::from(attachment_index)],
     )?;
     enqueue_state_checkpoint(tx, ctx, message_id, attachment_index)
 }
@@ -1450,7 +1450,7 @@ pub(crate) fn pending_receive_tasks(
     device_id: DeviceId,
 ) -> Result<Vec<PendingReceiveTask>, Error> {
     let mut statement = conn.prepare(
-        "SELECT l.message_id,l.attachment_index,l.source_gateway_id,l.media_ref,l.media_type,l.display_name,l.plaintext_bytes,r.state FROM rcs_media_receive_local l JOIN rcs_media_receive r USING(message_id,attachment_index) WHERE l.source_gateway_id=? AND r.state IN ('downloading','failed','quota_full') ORDER BY l.rowid DESC",
+        "SELECT l.message_id,l.attachment_index,l.source_gateway_id,l.media_ref,l.media_type,l.display_name,l.plaintext_bytes,r.state FROM rcs_media_receive_local l JOIN rcs_media_receive r USING(message_id,attachment_index) WHERE l.source_gateway_id=? AND (r.state = 'downloading' OR (r.state IN ('failed','quota_full') AND (l.prepared_attachment_id IS NOT NULL OR l.admission_token IS NOT NULL OR EXISTS (SELECT 1 FROM rcs_media_retry_demand d WHERE d.message_id=l.message_id AND d.attachment_index=l.attachment_index AND d.source_gateway_id=l.source_gateway_id)))) ORDER BY l.rowid DESC",
     )?;
     statement
         .query_map([device_id.to_string()], |row| {
@@ -3159,6 +3159,65 @@ mod tests {
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].message_id, message_id);
         assert_eq!(tasks[0].state, RcsMediaSyncState::Failed);
+    }
+
+    #[test]
+    fn unprepared_retryable_tasks_require_demand() {
+        let (_dir, client, device) = client();
+        let message_id = MessageId::new();
+        let store = client.lock().unwrap();
+        let conn = &store.conn;
+        for (index, state) in [(0_i64, "failed"), (1, "quota_full")] {
+            conn.execute(
+                "INSERT INTO rcs_media_receive(message_id,attachment_index,state) VALUES(?,?,?)",
+                params![message_id.to_string(), index, state],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO rcs_media_receive_local(message_id,attachment_index,source_gateway_id,media_ref,media_type,display_name,plaintext_bytes) VALUES(?,?,?,?,?,?,?)",
+                params![message_id.to_string(), index, device.to_string(), b"ref".as_slice(), "image/jpeg", "a.jpg", 42_i64],
+            ).unwrap();
+        }
+        assert!(pending_receive_tasks(conn, device).unwrap().is_empty());
+        apply_demand(conn, device, message_id, device, &[0, 1], false).unwrap();
+        assert_eq!(pending_receive_tasks(conn, device).unwrap().len(), 2);
+        conn.execute(
+            "DELETE FROM rcs_media_retry_demand WHERE message_id=?",
+            [message_id.to_string()],
+        )
+        .unwrap();
+        assert!(pending_receive_tasks(conn, device).unwrap().is_empty());
+    }
+
+    #[test]
+    fn repeated_receive_state_clears_admission_without_duplicate_checkpoint() {
+        for state in [RcsMediaSyncState::Failed, RcsMediaSyncState::QuotaFull] {
+            let (_dir, client, device) = client();
+            let message = rcs_message(device, Direction::Incoming);
+            let id = message.record.message_id;
+            let mut store = client.lock().unwrap();
+            let (conn, ctx) = store.parts();
+            insert_message(conn, &message).unwrap();
+            conn.execute("INSERT INTO rcs_media_receive(message_id,attachment_index,state,media_type,display_name,plaintext_bytes) VALUES(?,0,'downloading','image/jpeg','a.jpg',42)", [id.to_string()]).unwrap();
+            conn.execute("INSERT INTO rcs_media_receive_local(message_id,attachment_index,source_gateway_id,media_ref,media_type,display_name,plaintext_bytes) VALUES(?,0,?,?,'image/jpeg','a.jpg',42)", params![id.to_string(), device.to_string(), b"ref".as_slice()]).unwrap();
+            let tx = conn.transaction().unwrap();
+            mark_receive_state(&tx, &ctx, device, id, 0, state).unwrap();
+            assert!(pending_receive_tasks(&tx, device).unwrap().is_empty());
+            apply_demand(&tx, device, id, device, &[0], false).unwrap();
+            assert!(matches!(
+                admit_receive_download(&tx, device, id, 0, Some(u64::MAX)).unwrap(),
+                ReceiveDownloadAdmission::Held { .. }
+            ));
+            assert_eq!(pending_receive_tasks(&tx, device).unwrap().len(), 1);
+            mark_receive_state(&tx, &ctx, device, id, 0, state).unwrap();
+            assert!(pending_receive_tasks(&tx, device).unwrap().is_empty());
+            let admission: (i64, Option<String>) = tx.query_row("SELECT admission_bytes,admission_token FROM rcs_media_receive_local WHERE message_id=?", [id.to_string()], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+            assert_eq!(admission, (0, None));
+            let count: i64 = tx
+                .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(count, 1);
+        }
     }
 
     #[test]

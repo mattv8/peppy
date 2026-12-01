@@ -1976,6 +1976,72 @@ fn retry_demand_uses_original_gateway_coalesces_and_is_consumed_by_admission() {
 }
 
 #[test]
+fn unprepared_failed_and_quota_full_downloads_wait_for_explicit_retry() {
+    for state in [RcsMediaSyncState::Failed, RcsMediaSyncState::QuotaFull] {
+        let directory = tempfile::TempDir::new().unwrap();
+        let vault = Vault::new();
+        let gateway_config = config(&directory, "retry-source", &vault);
+        let gateway = unlocked(&gateway_config, &vault);
+        let desktop = unlocked(&config(&directory, "retry-requester", &vault), &vault);
+        publish_current_gateway(&gateway, &gateway_config);
+        let conversation = ConversationId::new();
+        let ownership = gateway.begin_rcs_link_ownership(conversation, 0).unwrap();
+        gateway
+            .ingest_rcs_projected_record(
+                conversation,
+                ownership.ownership_generation,
+                incoming_media_record(),
+            )
+            .unwrap();
+        let id = only_message(&gateway, conversation)
+            .payload
+            .record
+            .message_id;
+        gateway.mark_rcs_media_download_state(id, 1, state).unwrap();
+        assert!(
+            gateway
+                .pending_rcs_media_receive_tasks()
+                .unwrap()
+                .is_empty()
+        );
+        let mut server = Server::default();
+        server.upload(&gateway);
+        assert_eq!(server.sync(&desktop).quarantined, 0);
+        desktop
+            .demand_rcs_media_retry_for_attachment(id, 1)
+            .unwrap();
+        server.upload(&desktop);
+        assert_eq!(server.sync(&gateway).quarantined, 0);
+        assert_eq!(gateway.pending_rcs_media_receive_tasks().unwrap().len(), 1);
+        assert!(matches!(
+            gateway
+                .admit_rcs_media_download(id, 1, Some(u64::MAX))
+                .unwrap(),
+            ReceiveDownloadAdmission::Held { .. }
+        ));
+        assert_eq!(gateway.pending_rcs_media_receive_tasks().unwrap().len(), 1);
+        drop(gateway);
+        let gateway = unlocked(&gateway_config, &vault);
+        assert_eq!(gateway.pending_rcs_media_receive_tasks().unwrap().len(), 1);
+        assert!(matches!(
+            gateway
+                .admit_rcs_media_download(id, 1, Some(u64::MAX))
+                .unwrap(),
+            ReceiveDownloadAdmission::Held { .. }
+        ));
+        gateway
+            .mark_rcs_media_download_state(id, 1, RcsMediaSyncState::Failed)
+            .unwrap();
+        assert!(
+            gateway
+                .pending_rcs_media_receive_tasks()
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
 fn historical_oversized_media_still_replicates_its_manifest() {
     let directory = tempfile::TempDir::new().unwrap();
     let vault = Vault::new();
