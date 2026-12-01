@@ -22,6 +22,14 @@ import uniffi.peppy_mobile_bindings.gatewayRecordRcsOutcomeUnknown
 import uniffi.peppy_mobile_bindings.gatewayVerifyRcsGroupRoute
 
 class RcsNativeCoreAdapterTest {
+    @Test fun `unidentified target reasons record appended codes`() {
+        val records = mutableListOf<String>()
+        val reasons = listOf("unidentified_record", "unidentified_match").map { NativeRcsTargetReason("target", it) }
+        dev.peppy.mobile.diagnostics.SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, records::add) {
+            assertEquals(RcsNativeTarget.Unknown, recordedTarget(NativeRcsTargetVerdict(NativeRcsTargetDecision.Unknown, reasons)))
+        }
+        assertEquals((379L..380L).map { "event=27 session=1 timestamp_ms=10 trace=0 29=$it" }, records)
+    }
     @Test fun `target verdict records every fixed reason and preserves the decision`() {
         val codes = listOf(
             "route_unavailable", "snapshot_malformed", "snapshot_binding", "region_unavailable",

@@ -381,6 +381,15 @@ internal object GoogleMessagesLinkDiagnosticReason {
         ("signin" to "http_error") to 369L,
         ("signin" to "render_process_gone") to 370L,
         ("signin" to "cookies_missing") to 371L,
+        ("conversation_refresh" to "missing_id_empty_proto") to 372L,
+        ("conversation_refresh" to "missing_id_sms") to 373L,
+        ("conversation_refresh" to "missing_id_inactive") to 374L,
+        ("conversation_refresh" to "missing_id_non_phone") to 375L,
+        ("conversation_refresh" to "missing_id_unknown_sender") to 376L,
+        ("conversation_refresh" to "missing_id_group_id_present") to 377L,
+        ("conversation_refresh" to "missing_id_active_rcs") to 378L,
+        ("target" to "unidentified_record") to 379L,
+        ("target" to "unidentified_match") to 380L,
     )
 }
 
