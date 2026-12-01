@@ -3,6 +3,7 @@ package dev.peppy.mobile.settings
 import android.Manifest
 import android.app.Application
 import android.content.Context
+import android.os.Looper
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.rememberScrollState
@@ -13,7 +14,7 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
-import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
@@ -34,6 +35,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.RuleChain
@@ -45,6 +47,7 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class SettingsScreenTest {
+    // Queue IO completions instead of resuming recomposition inline on the worker.
     private val compose = createComposeRule()
     @get:Rule val rules: RuleChain = RuleChain.outerRule(ComposeTestActivityRule()).around(compose)
     private val context: Context = ApplicationProvider.getApplicationContext()
@@ -141,6 +144,34 @@ class SettingsScreenTest {
         compose.waitUntil(5_000) { !exists("vault-delete-dialog") }
         assertEquals(1, calls.get())
         assertEquals(1, changed.get())
+    }
+
+    @Test fun backgroundVaultDeleteCompletionResumesOnMainLooper() {
+        val deferred = CompletableDeferred<Boolean>()
+        val calls = AtomicInteger()
+        val changed = AtomicInteger()
+        val changedLooper = AtomicReference<Looper?>()
+
+        try {
+            confirmVaultDeleteThenLock(deferred, calls) {
+                changedLooper.set(Looper.myLooper())
+                changed.incrementAndGet()
+            }
+            compose.mainClock.autoAdvance = false
+            deferred.complete(true)
+
+            compose.waitUntil(5_000) {
+                compose.mainClock.advanceTimeByFrame()
+                changed.get() == 1
+            }
+            assertSame("vault delete continuation looper", Looper.getMainLooper(), changedLooper.get())
+            compose.mainClock.autoAdvance = true
+            compose.waitUntil(5_000) { !exists("vault-delete-dialog") }
+            assertEquals(1, calls.get())
+        } finally {
+            deferred.complete(false)
+            compose.mainClock.autoAdvance = true
+        }
     }
 
     @Test fun vaultDeleteFailingAfterLockingShowsFailureOnce() {
