@@ -1,17 +1,22 @@
 package gmlink
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 const (
@@ -92,15 +97,16 @@ type conversationCandidateRecord struct {
 }
 
 type conversationCandidateSnapshot struct {
-	Code              string                        `json:"code"`
-	SnapshotToken     string                        `json:"snapshot_token"`
-	Generation        uint64                        `json:"generation"`
-	StreamEpoch       uint64                        `json:"stream_epoch"`
-	Revision          uint64                        `json:"revision"`
-	RunIncarnation    string                        `json:"run_incarnation,omitempty"`
-	PairingEvidenceID string                        `json:"pairing_evidence_id,omitempty"`
-	Complete          bool                          `json:"complete"`
-	Conversations     []conversationCandidateRecord `json:"conversations"`
+	Code                      string                        `json:"code"`
+	SnapshotToken             string                        `json:"snapshot_token"`
+	Generation                uint64                        `json:"generation"`
+	StreamEpoch               uint64                        `json:"stream_epoch"`
+	Revision                  uint64                        `json:"revision"`
+	RunIncarnation            string                        `json:"run_incarnation,omitempty"`
+	PairingEvidenceID         string                        `json:"pairing_evidence_id,omitempty"`
+	Complete                  bool                          `json:"complete"`
+	Conversations             []conversationCandidateRecord `json:"conversations"`
+	UnidentifiedConversations []conversationCandidateRecord `json:"unidentified_conversations,omitempty"`
 }
 
 type conversationLastActivityResult struct {
@@ -112,11 +118,12 @@ type conversationLastActivityResult struct {
 type conversationPageLoader func(context.Context, *gmproto.ListConversationsRequest) (*gmproto.ListConversationsResponse, error)
 
 type conversationProbeBasis struct {
-	records    map[string]*gmproto.Conversation
-	generation uint64
-	capturedAt time.Time
-	fullScanAt time.Time
-	retiredAt  bool
+	records      map[string]*gmproto.Conversation
+	unidentified []*gmproto.Conversation
+	generation   uint64
+	capturedAt   time.Time
+	fullScanAt   time.Time
+	retiredAt    bool
 }
 
 func conversationJSON(code string) string {
@@ -223,6 +230,9 @@ func (link *Link) conversationCandidateSnapshotLocked() string {
 		Complete:          true,
 		Conversations:     records,
 	}
+	for _, conversation := range link.unidentifiedConversationRecords {
+		snapshot.UnidentifiedConversations = append(snapshot.UnidentifiedConversations, conversationCandidateRecordFor("", conversation))
+	}
 	encoded, _ := json.Marshal(snapshot)
 	return string(encoded)
 }
@@ -298,8 +308,16 @@ func scanConversationPages(ctx context.Context, load conversationPageLoader) ([]
 }
 
 func scanConversationPagesWithDiagnostic(ctx context.Context, load conversationPageLoader) ([]*gmproto.Conversation, string, string) {
+	conversations, code, diagnostic, _ := scanConversationPagesWithShapeDiagnostics(ctx, load)
+	return conversations, code, diagnostic
+}
+
+func scanConversationPagesWithShapeDiagnostics(ctx context.Context, load conversationPageLoader) ([]*gmproto.Conversation, string, string, []string) {
 	byID := make(map[string]*gmproto.Conversation)
 	var order []string
+	var unidentified []*gmproto.Conversation
+	unidentifiedByEncoding := make(map[string][]*gmproto.Conversation)
+	shapes := make(map[string]bool)
 	pages := 0
 	folders := []gmproto.ListConversationsRequest_Folder{
 		gmproto.ListConversationsRequest_INBOX,
@@ -311,10 +329,10 @@ func scanConversationPagesWithDiagnostic(ctx context.Context, load conversationP
 		var cursor *gmproto.Cursor
 		for {
 			if pages == conversationTotalPageLimit {
-				return nil, "conversation_lookup_incomplete", "page_limit"
+				return nil, "conversation_lookup_incomplete", "page_limit", nil
 			}
 			if ctx.Err() != nil {
-				return nil, "conversation_lookup_failed", "cancelled"
+				return nil, "conversation_lookup_failed", "cancelled", nil
 			}
 			pages++
 			pageCtx, cancel := context.WithTimeout(ctx, conversationPageTimeout)
@@ -322,28 +340,48 @@ func scanConversationPagesWithDiagnostic(ctx context.Context, load conversationP
 			pageErr := pageCtx.Err()
 			cancel()
 			if ctx.Err() != nil {
-				return nil, "conversation_lookup_failed", "cancelled"
+				return nil, "conversation_lookup_failed", "cancelled", nil
 			}
 			if pageErr != nil {
-				return nil, "conversation_lookup_failed", conversationRefreshRPCDiagnostic(folder)
+				return nil, "conversation_lookup_failed", conversationRefreshRPCDiagnostic(folder), nil
 			}
 			if err != nil || response == nil {
-				return nil, "conversation_lookup_failed", conversationRefreshRPCDiagnostic(folder)
+				return nil, "conversation_lookup_failed", conversationRefreshRPCDiagnostic(folder), nil
 			}
 			for _, conversation := range response.GetConversations() {
 				cloned := cloneConversation(conversation)
 				if cloned == nil || cloned.GetConversationID() == "" {
-					return nil, "conversation_lookup_incomplete", "missing_id"
+					if cloned == nil {
+						cloned = &gmproto.Conversation{}
+					}
+					shapes[missingIDShapeDiagnostic(cloned)] = true
+					key := conversationProtoBucketKey(cloned)
+					duplicate := false
+					for _, existing := range unidentifiedByEncoding[key] {
+						if proto.Equal(existing, cloned) {
+							duplicate = true
+							break
+						}
+					}
+					if duplicate {
+						continue
+					}
+					if len(byID)+len(unidentified) >= conversationItemLimit {
+						return nil, "conversation_lookup_incomplete", "item_limit", nil
+					}
+					unidentified = append(unidentified, cloned)
+					unidentifiedByEncoding[key] = append(unidentifiedByEncoding[key], cloned)
+					continue
 				}
 				id := cloned.GetConversationID()
 				if existing, exists := byID[id]; exists {
 					if !proto.Equal(existing, cloned) {
-						return nil, "conversation_lookup_incomplete", "conflicting_duplicate"
+						return nil, "conversation_lookup_incomplete", "conflicting_duplicate", nil
 					}
 					continue
 				}
-				if len(byID) >= conversationItemLimit {
-					return nil, "conversation_lookup_incomplete", "item_limit"
+				if len(byID)+len(unidentified) >= conversationItemLimit {
+					return nil, "conversation_lookup_incomplete", "item_limit", nil
 				}
 				order = append(order, id)
 				byID[id] = cloned
@@ -351,22 +389,22 @@ func scanConversationPagesWithDiagnostic(ctx context.Context, load conversationP
 			next := response.GetCursor()
 			if next == nil {
 				if len(response.GetCursorBytes()) != 0 {
-					return nil, "conversation_lookup_incomplete", "cursor_invalid"
+					return nil, "conversation_lookup_incomplete", "cursor_invalid", nil
 				}
 				break
 			}
 			encoded, err := proto.MarshalOptions{Deterministic: true}.Marshal(next)
 			if err != nil || len(encoded) == 0 {
-				return nil, "conversation_lookup_incomplete", "cursor_invalid"
+				return nil, "conversation_lookup_incomplete", "cursor_invalid", nil
 			}
 			key := string(encoded)
 			if _, repeated := seenCursors[key]; repeated {
-				return nil, "conversation_lookup_incomplete", "cursor_repeated"
+				return nil, "conversation_lookup_incomplete", "cursor_repeated", nil
 			}
 			seenCursors[key] = struct{}{}
 			cursor, _ = proto.Clone(next).(*gmproto.Cursor)
 			if pages == conversationTotalPageLimit {
-				return nil, "conversation_lookup_incomplete", "page_limit"
+				return nil, "conversation_lookup_incomplete", "page_limit", nil
 			}
 		}
 	}
@@ -374,7 +412,39 @@ func scanConversationPagesWithDiagnostic(ctx context.Context, load conversationP
 	for _, id := range order {
 		conversations = append(conversations, byID[id])
 	}
-	return conversations, "", ""
+	conversations = append(conversations, unidentified...)
+	var diagnostics []string
+	for shape := range shapes {
+		diagnostics = append(diagnostics, shape)
+	}
+	sort.Strings(diagnostics)
+	return conversations, "", "", diagnostics
+}
+
+func missingIDShapeDiagnostic(c *gmproto.Conversation) string {
+	if c == nil || c.GetType() == 0 && c.GetStatus() == 0 && len(c.GetParticipants()) == 0 && c.GetSomeKindOfGroupID().GetConversationID() == "" {
+		return "missing_id_empty_proto"
+	}
+	if c.GetSomeKindOfGroupID().GetConversationID() != "" {
+		return "missing_id_group_id_present"
+	}
+	if c.GetType() == gmproto.ConversationType_SMS {
+		return "missing_id_sms"
+	}
+	if c.GetStatus() >= gmproto.ConversationStatus_ARCHIVED && c.GetStatus() <= gmproto.ConversationStatus_TRASH_FOLDER {
+		return "missing_id_inactive"
+	}
+	others := visibleOtherParticipants(c)
+	if c.GetType() == gmproto.ConversationType_RCS && c.GetStatus() == gmproto.ConversationStatus_ACTIVE && len(others) == 1 &&
+		isNonPhoneIdentifierType(others[0].GetID().GetType()) && !isPhoneShaped(others[0].GetID().GetNumber()) && !isPhoneShaped(others[0].GetFormattedNumber()) {
+		return "missing_id_non_phone"
+	}
+	for _, p := range others {
+		if p.GetID().GetType() == gmproto.IdentifierType_UNKNOWN_SENDER || p.GetID().GetNumber() == "" {
+			return "missing_id_unknown_sender"
+		}
+	}
+	return "missing_id_active_rcs"
 }
 
 func conversationRefreshRPCDiagnostic(folder gmproto.ListConversationsRequest_Folder) string {
@@ -394,6 +464,66 @@ func cloneConversation(conversation *gmproto.Conversation) *gmproto.Conversation
 	}
 	cloned, _ := proto.Clone(conversation).(*gmproto.Conversation)
 	return cloned
+}
+
+func conversationProtoBucketKey(conversation *gmproto.Conversation) string {
+	cloned := cloneConversation(conversation)
+	if cloned == nil {
+		cloned = &gmproto.Conversation{}
+	}
+	canonicalizeConversationUnknownFields(cloned.ProtoReflect())
+	encoded, _ := proto.MarshalOptions{Deterministic: true}.Marshal(cloned)
+	digest := sha256.Sum256(encoded)
+	return string(digest[:])
+}
+
+func canonicalizeConversationUnknownFields(message protoreflect.Message) {
+	if !message.IsValid() {
+		return
+	}
+	raw := message.GetUnknown()
+	type unknownField struct {
+		number protowire.Number
+		raw    []byte
+	}
+	var fields []unknownField
+	remaining := raw
+	for len(remaining) > 0 {
+		number, _, n := protowire.ConsumeField(remaining)
+		if n < 0 {
+			break
+		}
+		fields = append(fields, unknownField{number, remaining[:n]})
+		remaining = remaining[n:]
+	}
+	if len(raw) > 0 {
+		slices.SortStableFunc(fields, func(a, b unknownField) int {
+			return cmp.Compare(a.number, b.number)
+		})
+		sorted := make([]byte, 0, len(raw))
+		for _, field := range fields {
+			sorted = append(sorted, field.raw...)
+		}
+		sorted = append(sorted, remaining...)
+		message.SetUnknown(sorted)
+	}
+	message.Range(func(field protoreflect.FieldDescriptor, value protoreflect.Value) bool {
+		switch {
+		case field.IsMap() && field.MapValue().Message() != nil:
+			value.Map().Range(func(_ protoreflect.MapKey, entry protoreflect.Value) bool {
+				canonicalizeConversationUnknownFields(entry.Message())
+				return true
+			})
+		case field.IsList() && field.Message() != nil:
+			list := value.List()
+			for i := 0; i < list.Len(); i++ {
+				canonicalizeConversationUnknownFields(list.Get(i).Message())
+			}
+		case !field.IsList() && !field.IsMap() && field.Message() != nil:
+			canonicalizeConversationUnknownFields(value.Message())
+		}
+		return true
+	})
 }
 
 // beginConversationIndexRefreshFor starts a probe or scan without dropping a retained probe basis.
@@ -569,6 +699,12 @@ func (link *Link) publishConversationIndexLocked(ctx context.Context, generation
 	link.conversationCandidates = make(map[string][]conversationSummary)
 	link.conversationTargets = make(map[string][]string)
 	link.conversationRecords = make(map[string]*gmproto.Conversation)
+	link.unidentifiedConversationRecords = nil
+	for _, conversation := range conversations {
+		if conversation == nil || conversation.GetConversationID() == "" {
+			link.unidentifiedConversationRecords = append(link.unidentifiedConversationRecords, cloneConversation(conversation))
+		}
+	}
 	link.indexConversationsLocked(conversations)
 	link.indexRevision++
 	link.conversationIndexComplete = true
@@ -589,7 +725,11 @@ func (link *Link) captureConversationProbeBasisLocked(retiredAt bool) *conversat
 	for id, conversation := range link.conversationRecords {
 		records[id] = cloneConversation(conversation)
 	}
-	return &conversationProbeBasis{records: records, generation: link.generation, capturedAt: link.nowForTicketLocked(), fullScanAt: link.conversationFullScanAt, retiredAt: retiredAt}
+	var unidentified []*gmproto.Conversation
+	for _, conversation := range link.unidentifiedConversationRecords {
+		unidentified = append(unidentified, cloneConversation(conversation))
+	}
+	return &conversationProbeBasis{records: records, unidentified: unidentified, generation: link.generation, capturedAt: link.nowForTicketLocked(), fullScanAt: link.conversationFullScanAt, retiredAt: retiredAt}
 }
 
 func (link *Link) conversationProbeBasisUsableLocked() bool {
@@ -612,11 +752,31 @@ func (link *Link) clearConversationProbeBasisLocked() {
 func (link *Link) conversationProbeMatches(basis *conversationProbeBasis, response *gmproto.ListConversationsResponse) bool {
 	conversations := response.GetConversations()
 	if len(conversations) == 0 {
-		return len(basis.records) == 0
+		return len(basis.records) == 0 && len(basis.unidentified) == 0
+	}
+	used := make([]bool, len(basis.unidentified))
+	basisUnidentified := make([]conversationCandidateRecord, len(basis.unidentified))
+	for i, conversation := range basis.unidentified {
+		basisUnidentified[i] = conversationCandidateRecordFor("", conversation)
 	}
 	for _, conversation := range conversations {
 		id := conversation.GetConversationID()
-		if id == "" || basis.records[id] == nil || !reflect.DeepEqual(conversationCandidateRecordFor(id, conversation), conversationCandidateRecordFor(id, basis.records[id])) {
+		if id == "" {
+			projection := conversationCandidateRecordFor("", conversation)
+			matched := false
+			for i, existing := range basisUnidentified {
+				if !used[i] && reflect.DeepEqual(projection, existing) {
+					used[i], matched = true, true
+					break
+				}
+			}
+			if !matched {
+				return false
+			}
+			continue
+		}
+		projection := conversationCandidateRecordFor(id, conversation)
+		if basis.records[id] == nil || !reflect.DeepEqual(projection, conversationCandidateRecordFor(id, basis.records[id])) {
 			return false
 		}
 	}
@@ -631,12 +791,18 @@ func (link *Link) probeConversations(basis *conversationProbeBasis, response *gm
 		}
 	}
 	for _, conversation := range response.GetConversations() {
+		if conversation.GetConversationID() == "" {
+			continue
+		}
 		for index, existing := range conversations {
 			if existing.GetConversationID() == conversation.GetConversationID() {
 				conversations[index] = cloneConversation(conversation)
 				break
 			}
 		}
+	}
+	for _, conversation := range basis.unidentified {
+		conversations = append(conversations, cloneConversation(conversation))
 	}
 	return conversations
 }
@@ -673,7 +839,40 @@ func (link *Link) indexBlocksCompleteAbsenceLocked() bool {
 			return true
 		}
 	}
+	for _, c := range link.unidentifiedConversationRecords {
+		if unidentifiedConversationBlocksCompleteAbsence(c) {
+			return true
+		}
+	}
 	return false
+}
+
+func unidentifiedConversationBlocksCompleteAbsence(c *gmproto.Conversation) bool {
+	if c == nil {
+		return true
+	}
+	if c.GetType() == gmproto.ConversationType_SMS && c.GetStatus() >= gmproto.ConversationStatus_ACTIVE && c.GetStatus() <= gmproto.ConversationStatus_TRASH_FOLDER ||
+		c.GetType() == gmproto.ConversationType_RCS && c.GetStatus() >= gmproto.ConversationStatus_ARCHIVED && c.GetStatus() <= gmproto.ConversationStatus_TRASH_FOLDER {
+		return false
+	}
+	if c.GetType() != gmproto.ConversationType_RCS || c.GetStatus() != gmproto.ConversationStatus_ACTIVE {
+		return true
+	}
+	for _, p := range c.GetParticipants() {
+		if p == nil {
+			continue
+		}
+		id := p.GetID()
+		if id.GetParticipantID() == "" || id.GetNumber() == "" || int32(id.GetType()) < 1 || int32(id.GetType()) > 23 || p.GetIsMe() {
+			return true
+		}
+	}
+	others := visibleOtherParticipants(c)
+	if len(others) > 1 {
+		return false
+	}
+	return len(others) != 1 || !isNonPhoneIdentifierType(others[0].GetID().GetType()) ||
+		isPhoneShaped(others[0].GetID().GetNumber()) || isPhoneShaped(others[0].GetFormattedNumber())
 }
 
 type absenceEvent struct {
@@ -912,6 +1111,7 @@ func (link *Link) invalidateConversationIndexLocked() {
 	link.conversationCandidates = make(map[string][]conversationSummary)
 	link.conversationTargets = make(map[string][]string)
 	link.conversationRecords = make(map[string]*gmproto.Conversation)
+	link.unidentifiedConversationRecords = nil
 	link.conversationEvents = []conversationEvent{{Code: "conversation_resync"}}
 	link.pendingConversationEvents = 0
 	link.indexRevision++
@@ -925,6 +1125,7 @@ func (link *Link) clearConversationIndexLocked() {
 	link.conversationCandidates = make(map[string][]conversationSummary)
 	link.conversationTargets = make(map[string][]string)
 	link.conversationRecords = make(map[string]*gmproto.Conversation)
+	link.unidentifiedConversationRecords = nil
 	link.conversationEvents = nil
 	link.pendingConversationEvents = 0
 	link.indexRevision++

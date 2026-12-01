@@ -26,6 +26,8 @@ func TestConversationRefreshDiagnosticsUseClosedCodes(t *testing.T) {
 	for _, code := range []string{
 		"verification_unavailable", "runtime_unavailable", "pending_events", "rpc_inbox", "rpc_archive", "rpc_spam",
 		"missing_id", "conflicting_duplicate", "cursor_invalid", "cursor_repeated", "page_limit", "item_limit",
+		"missing_id_empty_proto", "missing_id_sms", "missing_id_inactive", "missing_id_non_phone",
+		"missing_id_unknown_sender", "missing_id_group_id_present", "missing_id_active_rcs",
 		"publication_stale", "refreshed", "cancelled",
 	} {
 		if !isEventCode("conversation_refresh", code) {

@@ -36,6 +36,79 @@ func TestNonPhoneClassificationGuard(t *testing.T) {
 	}
 }
 
+func TestUnidentifiedAbsenceAndGroupGates(t *testing.T) {
+	sms := &gmproto.Conversation{Type: gmproto.ConversationType_SMS, Status: gmproto.ConversationStatus_ACTIVE}
+	archive := &gmproto.Conversation{Type: gmproto.ConversationType_RCS, Status: gmproto.ConversationStatus_ARCHIVED}
+	phone := syntheticRcsChat("", "+12025550123")
+	bot := syntheticRcsChat("", "bot@example.com")
+	bot.Participants[0].ID.Type = gmproto.IdentifierType_EMAIL
+	bot.Participants[0].ID.ParticipantID = "bot"
+	withSelf := cloneConversation(bot)
+	withSelf.Participants = append(withSelf.Participants, &gmproto.Participant{IsVisible: true, IsMe: true, ID: &gmproto.SmallInfo{ParticipantID: "self", Number: "self@example.com", Type: gmproto.IdentifierType_EMAIL}})
+	missingID := cloneConversation(bot)
+	missingID.Participants[0].ID.ParticipantID = ""
+	invalidType := cloneConversation(bot)
+	invalidType.Participants[0].ID.Type = gmproto.IdentifierType(24)
+	for _, tc := range []struct {
+		name    string
+		c       *gmproto.Conversation
+		blocked bool
+	}{
+		{"nil", nil, true}, {"empty", &gmproto.Conversation{}, true},
+		{"sms", sms, false}, {"archive", archive, false}, {"phone", phone, true}, {"bot", bot, false},
+		{"self unconfirmed", withSelf, true}, {"missing participant id", missingID, true}, {"invalid type", invalidType, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			link := &Link{unidentifiedConversationRecords: []*gmproto.Conversation{tc.c}}
+			if got := link.indexBlocksCompleteAbsenceLocked(); got != tc.blocked {
+				t.Fatalf("blocked = %t, want %t", got, tc.blocked)
+			}
+		})
+	}
+	link, _ := openSafetyLink(t, nil)
+	stage2SeedCompleteIndex(t, link, &gmproto.Conversation{})
+	view := link.captureGroupSnapshot()
+	if _, code := lookupGroup(view, view.binding.token, []string{"+12025550123"}); code != groupUnsupported {
+		t.Fatalf("group lookup = %s", code)
+	}
+}
+
+func TestMissingIDShapePriorities(t *testing.T) {
+	bot := syntheticRcsChat("", "bot@example.com")
+	bot.Participants[0].ID.Type = gmproto.IdentifierType_EMAIL
+	unknown := syntheticRcsChat("", "unknown")
+	unknown.Participants[0].ID.Type = gmproto.IdentifierType_UNKNOWN_SENDER
+	inactive := cloneConversation(unknown)
+	inactive.Status = gmproto.ConversationStatus_ARCHIVED
+	sms := cloneConversation(inactive)
+	sms.Type = gmproto.ConversationType_SMS
+	groupSMS := cloneConversation(sms)
+	groupSMS.SomeKindOfGroupID = &gmproto.SomeKindOfGroupID{ConversationID: "nested-group"}
+	groupArchived := cloneConversation(inactive)
+	groupArchived.SomeKindOfGroupID = &gmproto.SomeKindOfGroupID{ConversationID: "nested-group"}
+	for _, tc := range []struct {
+		name string
+		c    *gmproto.Conversation
+		want string
+	}{
+		{"nil", nil, "missing_id_empty_proto"},
+		{"empty", &gmproto.Conversation{}, "missing_id_empty_proto"},
+		{"sms before inactive", sms, "missing_id_sms"},
+		{"inactive before unknown", inactive, "missing_id_inactive"},
+		{"group before sms", groupSMS, "missing_id_group_id_present"},
+		{"group before inactive", groupArchived, "missing_id_group_id_present"},
+		{"non phone", bot, "missing_id_non_phone"},
+		{"unknown sender", unknown, "missing_id_unknown_sender"},
+		{"active", syntheticRcsChat("", "+12025550123"), "missing_id_active_rcs"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := missingIDShapeDiagnostic(tc.c); got != tc.want {
+				t.Fatalf("shape = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestNonPhoneClassificationPhoneShapes(t *testing.T) {
 	for _, tc := range []struct {
 		name, raw, formatted string

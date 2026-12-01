@@ -21,6 +21,32 @@ import (
 // probeSource is the stream every probe fixture is opened on.
 var probeSource = libgm.StreamSource{ListenID: 2, PollAttempt: 1}
 
+func TestUnidentifiedProbeSubMultisetAndPreservation(t *testing.T) {
+	first := stage2Conversation("", stage2Participant("+12025550123", true, false))
+	archive := stage2Conversation("", stage2Participant("+12025550456", true, false))
+	archive.Status = gmproto.ConversationStatus_ARCHIVED
+	basis := &conversationProbeBasis{records: map[string]*gmproto.Conversation{}, unidentified: []*gmproto.Conversation{first, archive}}
+	link := &Link{}
+	if link.conversationProbeMatches(basis, &gmproto.ListConversationsResponse{}) {
+		t.Fatal("empty page matched nonempty basis")
+	}
+	page := &gmproto.ListConversationsResponse{Conversations: []*gmproto.Conversation{first}}
+	if !link.conversationProbeMatches(basis, page) {
+		t.Fatal("matching page missed")
+	}
+	adopted := link.probeConversations(basis, page)
+	if len(adopted) != 2 || !proto.Equal(adopted[0], first) || !proto.Equal(adopted[1], archive) || adopted[0] == first {
+		t.Fatalf("adopted = %+v", adopted)
+	}
+	changed := cloneConversation(first)
+	changed.Name = "changed"
+	for _, conversations := range [][]*gmproto.Conversation{{changed}, {first, first}, {stage2Conversation("", stage2Participant("+12025550999", true, false))}} {
+		if link.conversationProbeMatches(basis, &gmproto.ListConversationsResponse{Conversations: conversations}) {
+			t.Fatal("new, changed or duplicated unidentified record matched")
+		}
+	}
+}
+
 // probeEpoch is the fixed instant the fake clock starts from; it only moves when a test advances it.
 var probeEpoch = time.Date(2026, time.November, 14, 9, 0, 0, 0, time.UTC)
 

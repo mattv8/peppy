@@ -83,46 +83,47 @@ type Link struct {
 	outputActive  int
 	closeReady    bool
 
-	changes                      chan any
-	conversationEvents           []conversationEvent
-	conversationCandidates       map[string][]conversationSummary
-	conversationTargets          map[string][]string
-	conversationRecords          map[string]*gmproto.Conversation
-	indexRevision                uint64
-	conversationIndexComplete    bool
-	absenceBlockedKnown          bool
-	absenceBlocked               bool
-	pendingAbsenceEvents         []absenceEvent
-	conversationIndexScannedAt   time.Time
-	conversationFullScanAt       time.Time
-	conversationProbeBasis       *conversationProbeBasis
-	conversationIndexGeneration  uint64
-	conversationIndexStreamEpoch uint64
-	pendingConversationEvents    uint64
-	pendingRoutingUpdate         bool
-	settings                     *gmproto.Settings
-	settingsAt                   time.Time
-	settingsStreamEpoch          uint64
-	typingIndicators             *bool
-	nativeTicket                 *nativeRcsTicket
-	nativeInFlight               *nativeRcsInFlight
-	settingsVersion              uint64
-	staleIndexEpoch              uint64
-	streamEpoch                  uint64
-	streamSource                 libgm.StreamSource
-	streamOpen                   bool
-	preparedTicket               *preparedRcsTicket
-	preparedReactionTicket       *preparedReactionTicket
-	sendAdmissionInFlight        bool
-	ticketNow                    func() time.Time
-	sendMessage                  func(context.Context, *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error)
-	sendReaction                 func(context.Context, *gmproto.SendReactionRequest) (*gmproto.SendReactionResponse, error)
-	activateSession              func(context.Context) error
-	sessionActivatedGeneration   uint64
-	sessionEvidenceRequestedAt   time.Time
-	uploadMedia                  func(context.Context, []byte, string, string) (*gmproto.MediaContent, error)
-	downloadMedia                func(context.Context, string, []byte) (io.ReadCloser, error)
-	transferMu                   sync.Mutex
+	changes                         chan any
+	conversationEvents              []conversationEvent
+	conversationCandidates          map[string][]conversationSummary
+	conversationTargets             map[string][]string
+	conversationRecords             map[string]*gmproto.Conversation
+	unidentifiedConversationRecords []*gmproto.Conversation
+	indexRevision                   uint64
+	conversationIndexComplete       bool
+	absenceBlockedKnown             bool
+	absenceBlocked                  bool
+	pendingAbsenceEvents            []absenceEvent
+	conversationIndexScannedAt      time.Time
+	conversationFullScanAt          time.Time
+	conversationProbeBasis          *conversationProbeBasis
+	conversationIndexGeneration     uint64
+	conversationIndexStreamEpoch    uint64
+	pendingConversationEvents       uint64
+	pendingRoutingUpdate            bool
+	settings                        *gmproto.Settings
+	settingsAt                      time.Time
+	settingsStreamEpoch             uint64
+	typingIndicators                *bool
+	nativeTicket                    *nativeRcsTicket
+	nativeInFlight                  *nativeRcsInFlight
+	settingsVersion                 uint64
+	staleIndexEpoch                 uint64
+	streamEpoch                     uint64
+	streamSource                    libgm.StreamSource
+	streamOpen                      bool
+	preparedTicket                  *preparedRcsTicket
+	preparedReactionTicket          *preparedReactionTicket
+	sendAdmissionInFlight           bool
+	ticketNow                       func() time.Time
+	sendMessage                     func(context.Context, *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error)
+	sendReaction                    func(context.Context, *gmproto.SendReactionRequest) (*gmproto.SendReactionResponse, error)
+	activateSession                 func(context.Context) error
+	sessionActivatedGeneration      uint64
+	sessionEvidenceRequestedAt      time.Time
+	uploadMedia                     func(context.Context, []byte, string, string) (*gmproto.MediaContent, error)
+	downloadMedia                   func(context.Context, string, []byte) (io.ReadCloser, error)
+	transferMu                      sync.Mutex
 
 	ownerVerification *ownerVerification
 }
@@ -754,7 +755,7 @@ func (link *Link) scanConversationIndexOnce(runCtx context.Context, generation, 
 	defer cancel()
 	// A scan that can no longer publish stops at its next page instead of running to the end.
 	abandoned := false
-	conversations, code, diagnostic := scanConversationPagesWithDiagnostic(ctx, func(ctx context.Context, request *gmproto.ListConversationsRequest) (*gmproto.ListConversationsResponse, error) {
+	conversations, code, diagnostic, shapes := scanConversationPagesWithShapeDiagnostics(ctx, func(ctx context.Context, request *gmproto.ListConversationsRequest) (*gmproto.ListConversationsResponse, error) {
 		if !link.conversationScanCurrent(generation, streamEpoch, indexRevision) {
 			abandoned = true
 			return nil, errConversationScanSuperseded
@@ -776,8 +777,35 @@ func (link *Link) scanConversationIndexOnce(runCtx context.Context, generation, 
 		link.emit("conversation_refresh", "publication_stale", 0)
 		return "conversation_lookup_stale", true
 	}
+	if len(shapes) > 0 {
+		link.emitMissingIDDiagnostic("missing_id")
+		for _, shape := range shapes {
+			link.emitMissingIDDiagnostic(shape)
+		}
+	}
 	link.emit("conversation_refresh", "refreshed", 0)
 	return "ok", false
+}
+
+func (link *Link) emitMissingIDDiagnostic(code string) {
+	switch code {
+	case "missing_id":
+		link.emit("conversation_refresh", "missing_id", 0)
+	case "missing_id_empty_proto":
+		link.emit("conversation_refresh", "missing_id_empty_proto", 0)
+	case "missing_id_sms":
+		link.emit("conversation_refresh", "missing_id_sms", 0)
+	case "missing_id_inactive":
+		link.emit("conversation_refresh", "missing_id_inactive", 0)
+	case "missing_id_non_phone":
+		link.emit("conversation_refresh", "missing_id_non_phone", 0)
+	case "missing_id_unknown_sender":
+		link.emit("conversation_refresh", "missing_id_unknown_sender", 0)
+	case "missing_id_group_id_present":
+		link.emit("conversation_refresh", "missing_id_group_id_present", 0)
+	case "missing_id_active_rcs":
+		link.emit("conversation_refresh", "missing_id_active_rcs", 0)
+	}
 }
 
 func (link *Link) conversationScanCurrent(generation, streamEpoch, revision uint64) bool {
