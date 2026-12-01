@@ -1209,7 +1209,7 @@ class GatewaySyncWorker(context: Context, params: WorkerParameters) : CoroutineW
         } catch (_: StaleGatewaySessionException) {
             return Result.success()
         }
-        if (result.commandsProgressed || result.carrierOnlyProofBlocked > 0) RcsSendWake.notifyCommandsJournaled()
+        if (result.commandsProgressed || result.carrierOnlyProofBlocked > 0) RcsSendWake.notifyCommandsJournaled(result.commandsProgressed)
         if (result.accountPaused) AccountAccessState.onPolicyDenial(applicationContext)
         runCatching { AccountAccessState.refreshIfDue(applicationContext) }
         if (result.producersReady && NativeGateway.markProducerReady(applicationContext, session)) {

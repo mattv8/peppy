@@ -1049,12 +1049,12 @@ class GoogleMessagesLinkService : Service() {
             }
         }
         internal fun registerSendWake() {
-            RcsSendWake.listener = {
+            RcsSendWake.listener = { commandsProgressed ->
                 runCatching {
                     recordGoogleMessagesLinkEvent("send_work", "wake", 0L)
                     active?.nativeRcsSendWork?.start()
                     active?.mediaRcsSendWork?.start()
-                    active?.mediaRcsReceiveWork?.start()
+                    if (commandsProgressed) active?.mediaRcsReceiveWork?.start()
                 }
                     .onFailure { recordGoogleMessagesLinkEvent("link", "rcs_callback_failed", 0) }
             }

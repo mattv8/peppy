@@ -71,6 +71,26 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
             unenrolled = description.getAnnotation(Unenrolled::class.java) != null
         }
     }
+    @Test fun `carrier proof wake starts sends but receive only on command progress`() {
+        installEngine(StatusHandle(UNLINKED_STATUS))
+        val controller = createService()
+        val calls = mutableListOf<String>()
+        for (field in listOf("nativeRcsSendWork", "mediaRcsSendWork", "mediaRcsReceiveWork")) {
+            val work = RcsNativeSendWork(
+                enabled = { true }, candidates = { calls += field; emptyList() },
+                execute = {}, current = { true }, executor = Executor(Runnable::run),
+            )
+            GoogleMessagesLinkService::class.java.getDeclaredField(field).apply { isAccessible = true }.set(controller.get(), work)
+        }
+        try {
+            GoogleMessagesLinkService.registerSendWake()
+            dev.peppy.mobile.RcsSendWake.notifyCommandsJournaled(commandsProgressed = false)
+            assertEquals(listOf("nativeRcsSendWork", "mediaRcsSendWork"), calls)
+            calls.clear()
+            dev.peppy.mobile.RcsSendWake.notifyCommandsJournaled(commandsProgressed = true)
+            assertEquals(listOf("nativeRcsSendWork", "mediaRcsSendWork", "mediaRcsReceiveWork"), calls)
+        } finally { controller.destroy() }
+    }
     @Test fun `journaled command wake starts media discovery without service restart`() {
         installEngine(StatusHandle(UNLINKED_STATUS))
         val controller = createService()
@@ -82,7 +102,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         GoogleMessagesLinkService::class.java.getDeclaredField("mediaRcsSendWork").apply { isAccessible = true }.set(controller.get(), work)
         try {
             GoogleMessagesLinkService.registerSendWake()
-            dev.peppy.mobile.RcsSendWake.notifyCommandsJournaled()
+            dev.peppy.mobile.RcsSendWake.notifyCommandsJournaled(commandsProgressed = true)
             assertEquals(1, sent)
         } finally { controller.destroy() }
     }
