@@ -287,14 +287,24 @@ pub(crate) fn ingest_snapshot(
         handled.insert(mapping.google_conversation_id.clone());
         match records.get(mapping.google_conversation_id.as_str()) {
             None => {
-                if withdraw(conn, ctx, mapping.conversation_id, now_ms)? {
+                if snapshot.unidentified_conversations.is_empty()
+                    && withdraw(conn, ctx, mapping.conversation_id, now_ms)?
+                {
                     report.withdrawn += 1;
                 }
             }
             Some(record) => reprove(conn, ctx, &mapping, record, token, now_ms, &mut report)?,
         }
     }
-    crate::rcs_group_create::resolve(conn, ctx, &records, token, now_ms, &mut report)?;
+    crate::rcs_group_create::resolve(
+        conn,
+        ctx,
+        &records,
+        &snapshot.unidentified_conversations,
+        token,
+        now_ms,
+        &mut report,
+    )?;
     let claimed = claimed_google_ids(conn)?;
     let mut candidates = None;
     for (google, record) in &records {
@@ -1990,7 +2000,16 @@ mod tests {
         gateway
             .ingest(&snapshot(1, vec![group("g1", &[ALEX, SAM], "", NOW)]))
             .unwrap();
-        let report = gateway.ingest(&snapshot(2, vec![])).unwrap();
+        let mut uncertain = snapshot(2, vec![]);
+        uncertain["unidentified_conversations"] = json!([group("", &[ALEX, SAM], "", NOW)]);
+        let report = gateway.ingest(&uncertain).unwrap();
+        assert_eq!(report.withdrawn, 0);
+        let conversation = gateway.mapping_by_google("g1").unwrap().conversation_id;
+        assert_eq!(
+            gateway.mapping(conversation).unwrap().state,
+            GroupMappingState::Live
+        );
+        let report = gateway.ingest(&snapshot(3, vec![])).unwrap();
         assert_eq!(report.withdrawn, 1);
         let conversation = gateway.mapping_by_google("g1").unwrap().conversation_id;
         assert_eq!(

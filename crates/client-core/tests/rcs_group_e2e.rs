@@ -1008,10 +1008,23 @@ fn an_unknown_create_message_stays_unsent_after_a_later_positive_reconciliation(
         GroupCreateOutcome::Unknown
     );
     let now = now_ms();
-    let report = group.ingest(
-        &snapshot(vec![group_at(GOOGLE, &[ALEX, SAM], now + 60_000)]),
-        now,
+    let mut uncertain: Value = serde_json::from_str(&snapshot(vec![group_at(
+        GOOGLE,
+        &[ALEX, SAM],
+        now + 60_000,
+    )]))
+    .unwrap();
+    uncertain["unidentified_conversations"] = json!([group_at("", &[ALEX, SAM], 0)]);
+    let deferred = group.ingest(&uncertain.to_string(), now);
+    assert_eq!(deferred.linked, 0);
+    assert_eq!(
+        group.gateway.group_create_state(conversation).unwrap(),
+        GroupCreateState::Unknown
     );
+    let mut archived = group_at("", &[ALEX, SAM], 0);
+    archived["conversation_status"] = json!(2);
+    uncertain["unidentified_conversations"] = json!([archived]);
+    let report = group.ingest(&uncertain.to_string(), now);
     assert_eq!(report.linked, 1);
     assert_eq!(
         group.gateway.group_create_state(conversation).unwrap(),

@@ -593,6 +593,119 @@ fn target_capable_unknown_record_mints_no_target_authority_or_absence_proof() {
 }
 
 #[test]
+fn unidentified_candidates_fence_absence_and_matching_targets() {
+    let lab = Lab::new(PEER);
+    lab.book("home", "US");
+    lab.link();
+    let empty = conversation("", 0, 0, "unknown", vec![]);
+    let matching = eligible_peer("", PEER);
+    let no_peers = conversation("", 2, 1, "unknown", vec![]);
+    let unknown_sender = conversation(
+        "",
+        2,
+        1,
+        "unknown",
+        vec![participant("ʼUNKNOWN_SENDER!ʼ", false)],
+    );
+    let short = conversation("", 2, 1, "unknown", vec![participant("12345", false)]);
+    for record in [empty, no_peers, unknown_sender] {
+        let mut data: Value = serde_json::from_str(&snapshot(vec![], 1)).unwrap();
+        data["unidentified_conversations"] = json!([record]);
+        assert!(matches!(
+            lab.classify(PEER, &data.to_string(), 1_000).unwrap(),
+            RcsTargetDecision::Unknown { .. }
+        ));
+        assert!(!lab.proof_stored());
+        data["conversations"] = json!([eligible_peer("exact", PEER)]);
+        assert!(matches!(
+            lab.classify(PEER, &data.to_string(), 1_000).unwrap(),
+            RcsTargetDecision::Found { .. }
+        ));
+    }
+    for record in [matching, short] {
+        for identified in [vec![], vec![eligible_peer("exact", PEER)]] {
+            let mut data: Value = serde_json::from_str(&snapshot(identified, 1)).unwrap();
+            data["unidentified_conversations"] = json!([record.clone()]);
+            assert!(matches!(
+                lab.classify(PEER, &data.to_string(), 1_000).unwrap(),
+                RcsTargetDecision::Unknown { .. }
+            ));
+            assert!(!lab.proof_stored());
+        }
+    }
+    let mut data: Value = serde_json::from_str(&snapshot(
+        vec![eligible_peer("one", PEER), eligible_peer("two", PEER)],
+        1,
+    ))
+    .unwrap();
+    data["unidentified_conversations"] = json!([eligible_peer("", PEER)]);
+    assert!(matches!(
+        lab.classify(PEER, &data.to_string(), 1_000).unwrap(),
+        RcsTargetDecision::Ambiguous { .. }
+    ));
+    let mut bot = participant("bot@example.com", false);
+    bot["identifier_type"] = json!(5);
+    let harmless = [
+        conversation("", 1, 1, "unknown", vec![]),
+        conversation("", 2, 2, "unknown", vec![]),
+        conversation("", 2, 8, "unknown", vec![]),
+        conversation(
+            "",
+            2,
+            1,
+            "unsupported",
+            vec![participant(PEER, false), participant(OTHER, false)],
+        ),
+        conversation("", 2, 1, "unsupported", vec![bot]),
+        eligible_peer("", OTHER),
+    ];
+    for record in harmless {
+        let mut data: Value = serde_json::from_str(&snapshot(vec![], 1)).unwrap();
+        data["unidentified_conversations"] = json!([record]);
+        assert!(matches!(
+            lab.classify(PEER, &data.to_string(), 1_000).unwrap(),
+            RcsTargetDecision::NotFoundComplete { .. }
+        ));
+    }
+}
+
+#[test]
+fn unidentified_formatted_target_blocks_found_and_carrier_absence() {
+    let lab = Lab::new(PEER);
+    lab.book("home", "US");
+    lab.link();
+    let mut peer = participant("2025550124", false);
+    peer["canonical_address"] = json!("");
+    peer["canonical_address_present"] = json!(false);
+    peer["formatted_number"] = json!("(202) 555-0123");
+    let record = conversation("", 2, 1, "eligible", vec![peer]);
+    for records in [vec![], vec![eligible_peer("exact", PEER)]] {
+        let mut data: Value = serde_json::from_str(&snapshot(records, 1)).unwrap();
+        data["unidentified_conversations"] = json!([record.clone()]);
+        let verdict = lab
+            .gateway
+            .classify_and_commit_rcs_target_verdict(
+                lab.conversation,
+                PEER,
+                &data.to_string(),
+                1_000,
+            )
+            .unwrap();
+        assert!(matches!(
+            verdict.decision,
+            RcsTargetDecision::Unknown { .. }
+        ));
+        assert!(
+            verdict
+                .reasons
+                .iter()
+                .any(|reason| reason.kind == "target" && reason.code == "unidentified_match")
+        );
+        assert!(!lab.proof_stored());
+    }
+}
+
+#[test]
 fn public_exact_match_with_unknown_candidates_never_persists_carrier_absence() {
     let mut empty_number = participant("", false);
     empty_number["number_present"] = json!(false);
