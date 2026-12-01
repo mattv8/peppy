@@ -2,7 +2,7 @@
 
 # Browser assets are portable, but their build toolchain must run natively on
 # the BuildKit builder platform.
-FROM --platform=$BUILDPLATFORM rust:1.98.1-slim-bookworm@sha256:ff521445a372125ed4f76e1453a1f8098f2d05332d1601d30db1c1f62757e730 AS web-build
+FROM --platform=$BUILDPLATFORM rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS web-build
 ARG BUILDARCH
 ARG BUILDPLATFORM
 ARG EMSDK_VERSION=6.0.11
@@ -55,12 +55,12 @@ RUN --mount=type=cache,id=peppy-browser-core-${BUILDARCH},target=/src/target/bro
     CARGO_TARGET_DIR=/src/target/browser-core \
     bash infra/build/build-web-client.sh
 
-FROM --platform=$BUILDPLATFORM debian:bookworm-slim@sha256:3783cc01769c7b2b1b83a5c5ad96c815348e28ed7da68e2e3687004faa906251 AS web-assets
+FROM --platform=$BUILDPLATFORM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS web-assets
 COPY infra/dev/copy-web-assets.sh /usr/local/bin/copy-web-assets
 COPY --from=web-build /src/apps/web/dist /web
 ENTRYPOINT ["/usr/local/bin/copy-web-assets"]
 
-FROM rust:1.98.1-slim-bookworm@sha256:ff521445a372125ed4f76e1453a1f8098f2d05332d1601d30db1c1f62757e730 AS build
+FROM rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS build
 ARG TARGETPLATFORM
 WORKDIR /src
 RUN apt-get update \
@@ -76,7 +76,7 @@ RUN --mount=type=cache,id=peppy-cargo-registry,target=/usr/local/cargo/registry 
     && mkdir -p /out \
     && cp /src/target/release/peppy-server /out/peppy-server
 
-FROM debian:bookworm-slim@sha256:3783cc01769c7b2b1b83a5c5ad96c815348e28ed7da68e2e3687004faa906251
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
