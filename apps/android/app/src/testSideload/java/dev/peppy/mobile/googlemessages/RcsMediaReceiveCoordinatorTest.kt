@@ -23,6 +23,23 @@ import uniffi.peppy_mobile_bindings.*
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class RcsMediaReceiveCoordinatorTest {
+    @Test fun `failure state is always marked but only transitions wake`() {
+        val cases = listOf(
+            Triple("downloading", "failed", true),
+            Triple("downloading", "quota_full", true),
+            Triple("failed", "failed", false),
+            Triple("quota_full", "quota_full", false),
+            Triple("failed", "expired", true),
+            Triple("failed", "quota_full", true),
+        )
+        for ((previous, next, wakes) in cases) Harness().use { h ->
+            if (next == "quota_full") h.storage = h.capacity(0)
+            else h.downloadCode = if (next == "expired") "expired" else "failed"
+            h.run(previous)
+            assertEquals(listOf(next), h.states)
+            assertEquals(wakes, h.events.contains("wake"))
+        }
+    }
     @Test fun `held download imports uploads finalizes and drains retention before waking`() = Harness().use { h ->
         h.run()
         assertEquals(listOf("download", "import", "reserve", "put", "hosted_finalize", "uploaded", "finalize", "retention", "wake"), h.events)
@@ -282,8 +299,8 @@ class RcsMediaReceiveCoordinatorTest {
         init { RcsMediaReceiveCoordinator.clearCapacityCache() }
         fun info() = NativeAttachmentInfo(id, "image/jpeg", "a.jpg", 5u, 6u, "a".repeat(64), attachmentState)
         fun capacity(bytes: Long) = AttachmentStorageLoad.Available(AttachmentStorageSnapshot(0, bytes, 0, AttachmentStorageCleanup.AVAILABLE, null))
-        fun run() {
-            coordinator.submit(NativePendingRcsMediaReceive("message", 2u, "private-ref", "image/jpeg", "a.jpg", 5u, "downloading"))
+        fun run(state: String = "downloading") {
+            coordinator.submit(NativePendingRcsMediaReceive("message", 2u, "private-ref", "image/jpeg", "a.jpg", 5u, state))
             executor.runAll()
         }
         override fun captureAccount() = scope

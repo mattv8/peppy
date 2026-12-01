@@ -3,9 +3,9 @@ package dev.peppy.mobile
 /** Optional sideload hook for newly journaled gateway commands. */
 object RcsSendWake {
     @Volatile
-    var listener: (() -> Unit)? = null
+    var listener: ((Boolean) -> Unit)? = null
 
-    fun notifyCommandsJournaled() {
-        listener?.invoke()
+    fun notifyCommandsJournaled(commandsProgressed: Boolean) {
+        listener?.invoke(commandsProgressed)
     }
 }

@@ -211,7 +211,7 @@ internal class RcsMediaReceiveCoordinator(
         lease.publish {
             if (valid(lease, scope)) {
                 client.gatewayMarkRcsMediaDownloadState(task.messageId, task.attachmentIndex, state)
-                if (valid(lease, scope)) io.wake()
+                if (task.state != state && valid(lease, scope)) io.wake()
             }
         }
     }
