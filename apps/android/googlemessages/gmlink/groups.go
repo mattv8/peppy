@@ -50,9 +50,10 @@ type groupProjection struct {
 }
 
 type groupSnapshot struct {
-	accepted bool
-	binding  groupSnapshotBinding
-	records  map[string]*gmproto.Conversation
+	accepted     bool
+	binding      groupSnapshotBinding
+	records      map[string]*gmproto.Conversation
+	unidentified []*gmproto.Conversation
 }
 
 // captureGroupSnapshot derives acceptance from Stage 2, never caller assertions.
@@ -75,6 +76,9 @@ func (link *Link) captureGroupSnapshot() groupSnapshot {
 	for id, conversation := range link.conversationRecords {
 		view.records[id] = cloneConversation(conversation)
 	}
+	for _, conversation := range link.unidentifiedConversationRecords {
+		view.unidentified = append(view.unidentified, cloneConversation(conversation))
+	}
 	return view
 }
 
@@ -92,6 +96,11 @@ func lookupGroup(view groupSnapshot, expectedToken string, requestedAddresses []
 	}
 	var match groupProjection
 	matches, uncertain := 0, false
+	for _, c := range view.unidentified {
+		if c == nil || c.GetIsGroupChat() || len(visibleOtherParticipants(c)) > 1 || !knownGroupType(c.GetType()) || !knownGroupStatus(c.GetStatus()) || !knownGroupSendMode(c.GetSendMode()) {
+			uncertain = true
+		}
+	}
 	for id, conversation := range view.records {
 		if conversation == nil || id != conversation.GetConversationID() {
 			uncertain = true

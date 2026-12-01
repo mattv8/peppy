@@ -10,6 +10,7 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -121,17 +122,6 @@ func TestConversationScanDiagnosticsIdentifySafeRefusal(t *testing.T) {
 			},
 		},
 		{
-			name:       "missing id",
-			wantCode:   "conversation_lookup_incomplete",
-			wantReason: "missing_id",
-			load: func(_ context.Context, request *gmproto.ListConversationsRequest) (*gmproto.ListConversationsResponse, error) {
-				if request.GetFolder() == gmproto.ListConversationsRequest_INBOX {
-					return &gmproto.ListConversationsResponse{Conversations: []*gmproto.Conversation{{}}}, nil
-				}
-				return &gmproto.ListConversationsResponse{}, nil
-			},
-		},
-		{
 			name:       "conflicting duplicate",
 			wantCode:   "conversation_lookup_incomplete",
 			wantReason: "conflicting_duplicate",
@@ -171,6 +161,119 @@ func TestConversationScanDiagnosticsIdentifySafeRefusal(t *testing.T) {
 	}
 }
 
+func TestScanRetainsUnidentifiedConversation(t *testing.T) {
+	conversations, code, reason := scanConversationPagesWithDiagnostic(context.Background(), func(_ context.Context, request *gmproto.ListConversationsRequest) (*gmproto.ListConversationsResponse, error) {
+		if request.GetFolder() == gmproto.ListConversationsRequest_INBOX {
+			return &gmproto.ListConversationsResponse{Conversations: []*gmproto.Conversation{{}}}, nil
+		}
+		return &gmproto.ListConversationsResponse{}, nil
+	})
+	if code != "" || reason != "" || len(conversations) != 1 || conversations[0].GetConversationID() != "" {
+		t.Fatalf("scan = (%v, %q, %q), want one unidentified conversation", conversations, code, reason)
+	}
+}
+
+func TestUnidentifiedSnapshotAndScanLimit(t *testing.T) {
+	link, _ := openSafetyLink(t, nil)
+	stage2SeedCompleteIndex(t, link, stage2Conversation("known"), &gmproto.Conversation{})
+	var snapshot conversationCandidateSnapshot
+	if err := json.Unmarshal([]byte(link.ConversationCandidateSnapshot()), &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if len(snapshot.Conversations) != 1 || len(snapshot.UnidentifiedConversations) != 1 || snapshot.UnidentifiedConversations[0].GoogleConversationID != "" {
+		t.Fatalf("snapshot = %+v", snapshot)
+	}
+	items := make([]*gmproto.Conversation, conversationItemLimit+1)
+	for i := range items {
+		items[i] = &gmproto.Conversation{Name: fmt.Sprint(i)}
+	}
+	_, code, reason := scanConversationPagesWithDiagnostic(context.Background(), func(_ context.Context, request *gmproto.ListConversationsRequest) (*gmproto.ListConversationsResponse, error) {
+		if request.GetFolder() == gmproto.ListConversationsRequest_INBOX {
+			return &gmproto.ListConversationsResponse{Conversations: items}, nil
+		}
+		return &gmproto.ListConversationsResponse{}, nil
+	})
+	if code != "conversation_lookup_incomplete" || reason != "item_limit" {
+		t.Fatalf("scan = %q / %q", code, reason)
+	}
+}
+
+func TestUnidentifiedDeduplicatesReorderedUnknownFieldsAtLimit(t *testing.T) {
+	field := func(number protowire.Number, value uint64) []byte {
+		return protowire.AppendVarint(protowire.AppendTag(nil, number, protowire.VarintType), value)
+	}
+	first := &gmproto.Conversation{}
+	second := &gmproto.Conversation{}
+	first.ProtoReflect().SetUnknown(append(field(900, 1), field(901, 2)...))
+	second.ProtoReflect().SetUnknown(append(field(901, 2), field(900, 1)...))
+	if !proto.Equal(first, second) {
+		t.Fatal("unknown-field order changed protobuf equality")
+	}
+	items := make([]*gmproto.Conversation, 0, conversationItemLimit+1)
+	for i := 0; i < conversationItemLimit-1; i++ {
+		items = append(items, stage2Conversation(fmt.Sprintf("id-%d", i)))
+	}
+	items = append(items, first, second)
+	conversations, code, reason, _ := scanConversationPagesWithShapeDiagnostics(context.Background(), func(_ context.Context, request *gmproto.ListConversationsRequest) (*gmproto.ListConversationsResponse, error) {
+		if request.GetFolder() == gmproto.ListConversationsRequest_INBOX {
+			return &gmproto.ListConversationsResponse{Conversations: items}, nil
+		}
+		return &gmproto.ListConversationsResponse{}, nil
+	})
+	if code != "" || reason != "" || len(conversations) != conversationItemLimit || conversations[len(conversations)-1].GetConversationID() != "" {
+		t.Fatalf("scan: count=%d code=%q reason=%q", len(conversations), code, reason)
+	}
+}
+
+func TestConversationProtoBucketKey(t *testing.T) {
+	first := &gmproto.Conversation{LatestMessageID: "first"}
+	second := &gmproto.Conversation{LatestMessageID: "second"}
+	if conversationProtoBucketKey(first) == conversationProtoBucketKey(second) {
+		t.Fatal("distinct unprojected known fields share a bucket key")
+	}
+	field := func(number protowire.Number, value uint64) []byte {
+		return protowire.AppendVarint(protowire.AppendTag(nil, number, protowire.VarintType), value)
+	}
+	repeatedFirst := &gmproto.Conversation{}
+	repeatedSecond := &gmproto.Conversation{}
+	repeatedFirst.ProtoReflect().SetUnknown(append(field(900, 1), field(900, 1)...))
+	repeatedSecond.ProtoReflect().SetUnknown(append(field(900, 2), field(900, 2)...))
+	if conversationProtoBucketKey(repeatedFirst) == conversationProtoBucketKey(repeatedSecond) {
+		t.Fatal("distinct repeated unknown fields share a bucket key")
+	}
+	second.LatestMessageID = first.LatestMessageID
+	first.ProtoReflect().SetUnknown(append(field(900, 1), field(901, 2)...))
+	second.ProtoReflect().SetUnknown(append(field(901, 2), field(900, 1)...))
+	if conversationProtoBucketKey(first) != conversationProtoBucketKey(second) {
+		t.Fatal("reordered unknown fields have different bucket keys")
+	}
+	first.Participants = []*gmproto.Participant{{ID: &gmproto.SmallInfo{Number: "peer"}}}
+	second.Participants = []*gmproto.Participant{{ID: &gmproto.SmallInfo{Number: "peer"}}}
+	first.Participants[0].ID.ProtoReflect().SetUnknown(append(field(902, 3), field(903, 4)...))
+	second.Participants[0].ID.ProtoReflect().SetUnknown(append(field(903, 4), field(902, 3)...))
+	if conversationProtoBucketKey(first) != conversationProtoBucketKey(second) {
+		t.Fatal("reordered nested unknown fields have different bucket keys")
+	}
+	if len(first.Participants[0].ID.ProtoReflect().GetUnknown()) == 0 {
+		t.Fatal("bucket key mutated the original conversation")
+	}
+}
+
+func TestUnidentifiedScanEmitsDiagnostics(t *testing.T) {
+	host := &testHost{}
+	link := openTestLink(t, nil, host)
+	generation, epoch := stage2SeedCompleteIndex(t, link)
+	code, _ := link.scanConversationIndexOnce(context.Background(), generation, epoch, func(_ context.Context, request *gmproto.ListConversationsRequest) (*gmproto.ListConversationsResponse, error) {
+		if request.GetFolder() == gmproto.ListConversationsRequest_INBOX {
+			return &gmproto.ListConversationsResponse{Conversations: []*gmproto.Conversation{{}, {}}}, nil
+		}
+		return &gmproto.ListConversationsResponse{}, nil
+	})
+	if code != "ok" || countHostEvent(host, "conversation_refresh", "missing_id") != 1 || countHostEvent(host, "conversation_refresh", "missing_id_empty_proto") != 1 {
+		t.Fatalf("scan = %q, missing=%d shape=%d", code, countHostEvent(host, "conversation_refresh", "missing_id"), countHostEvent(host, "conversation_refresh", "missing_id_empty_proto"))
+	}
+}
+
 func TestMultiPageScanPreservesDistinctCandidates(t *testing.T) {
 	calls := make(map[gmproto.ListConversationsRequest_Folder]int)
 	conversations, code := scanConversationPages(context.Background(), func(_ context.Context, request *gmproto.ListConversationsRequest) (*gmproto.ListConversationsResponse, error) {
@@ -195,15 +298,6 @@ func TestScanConversationPagesRejectsAmbiguousCandidates(t *testing.T) {
 		name string
 		load conversationPageLoader
 	}{
-		{
-			name: "missing id",
-			load: func(_ context.Context, request *gmproto.ListConversationsRequest) (*gmproto.ListConversationsResponse, error) {
-				if request.GetFolder() == gmproto.ListConversationsRequest_INBOX {
-					return &gmproto.ListConversationsResponse{Conversations: []*gmproto.Conversation{{}}}, nil
-				}
-				return &gmproto.ListConversationsResponse{}, nil
-			},
-		},
 		{
 			name: "conflicting later page",
 			load: func(_ context.Context, request *gmproto.ListConversationsRequest) (*gmproto.ListConversationsResponse, error) {
