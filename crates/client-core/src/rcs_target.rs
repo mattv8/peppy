@@ -160,6 +160,8 @@ pub(crate) struct ConversationCandidateSnapshot {
     _pairing_evidence_id: String,
     pub(crate) complete: bool,
     pub(crate) conversations: Vec<ConversationCandidateRecord>,
+    #[serde(default)]
+    pub(crate) unidentified_conversations: Vec<ConversationCandidateRecord>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -324,6 +326,7 @@ fn classify_rcs_target_inner(
 
     let (summary, causes) = classify_records_with_reasons(
         records.values(),
+        &snapshot.unidentified_conversations,
         &canonical_target,
         region.as_deref(),
         route_context.confirmed_own_identity.as_deref(),
@@ -423,11 +426,12 @@ fn classify_records<'a>(
     region: Option<&str>,
     confirmed_own_identity: Option<&str>,
 ) -> RecordSummary {
-    classify_records_with_reasons(records, target, region, confirmed_own_identity).0
+    classify_records_with_reasons(records, &[], target, region, confirmed_own_identity).0
 }
 
 fn classify_records_with_reasons<'a>(
     records: impl IntoIterator<Item = &'a ConversationCandidateRecord>,
+    unidentified: &[ConversationCandidateRecord],
     target: &str,
     region: Option<&str>,
     confirmed_own_identity: Option<&str>,
@@ -435,6 +439,8 @@ fn classify_records_with_reasons<'a>(
     let mut matches = BTreeSet::new();
     let mut has_unknown = false;
     let mut has_target_capable_unknown = false;
+    let mut has_identified_unknown = false;
+    let mut has_unidentified_match = false;
     let mut unknown_causes = BTreeSet::new();
     let mut target_capable_causes = BTreeSet::new();
     for record in records {
@@ -444,6 +450,7 @@ fn classify_records_with_reasons<'a>(
             }
             RecordClass::Unknown => {
                 has_unknown = true;
+                has_identified_unknown = true;
                 let target_capable = !unknown_record_is_provably_unrelated(
                     record,
                     target,
@@ -460,12 +467,57 @@ fn classify_records_with_reasons<'a>(
             RecordClass::NonMatch | RecordClass::Unsupported => {}
         }
     }
+    for record in unidentified {
+        match classify_unidentified_record(record, target, region, confirmed_own_identity) {
+            UnidentifiedClass::Harmless => {}
+            UnidentifiedClass::BlocksTargetAndAbsence => {
+                has_unknown = true;
+                has_target_capable_unknown = true;
+                has_unidentified_match = true;
+                if matches!(
+                    classify_record(record, target, region, confirmed_own_identity),
+                    RecordClass::Unknown
+                ) {
+                    let cause = unknown_record_reason(record, region, confirmed_own_identity);
+                    unknown_causes.insert(cause);
+                    target_capable_causes.insert(cause);
+                }
+            }
+            UnidentifiedClass::BlocksAbsence => {
+                has_unknown = true;
+                unknown_causes.insert(unknown_record_reason(
+                    record,
+                    region,
+                    confirmed_own_identity,
+                ));
+            }
+        }
+    }
     match matches.len() {
-        0 if has_unknown => (RecordSummary::Unknown, ("record_unknown", unknown_causes)),
+        0 if has_unknown => (
+            RecordSummary::Unknown,
+            (
+                if has_unidentified_match {
+                    "unidentified_match"
+                } else if has_identified_unknown {
+                    "record_unknown"
+                } else {
+                    "unidentified_record"
+                },
+                unknown_causes,
+            ),
+        ),
         0 => (RecordSummary::Absent, ("record_unknown", BTreeSet::new())),
         1 if has_target_capable_unknown => (
             RecordSummary::Unknown,
-            ("record_target_capable_unknown", target_capable_causes),
+            (
+                if has_unidentified_match {
+                    "unidentified_match"
+                } else {
+                    "record_target_capable_unknown"
+                },
+                target_capable_causes,
+            ),
         ),
         1 => (
             RecordSummary::Found(matches.into_iter().next().unwrap_or_default()),
@@ -476,6 +528,73 @@ fn classify_records_with_reasons<'a>(
             ("record_unknown", BTreeSet::new()),
         ),
     }
+}
+
+enum UnidentifiedClass {
+    Harmless,
+    BlocksTargetAndAbsence,
+    BlocksAbsence,
+}
+
+fn classify_unidentified_record(
+    record: &ConversationCandidateRecord,
+    target: &str,
+    region: Option<&str>,
+    confirmed_own_identity: Option<&str>,
+) -> UnidentifiedClass {
+    if (record.conversation_type == SMS_CONVERSATION_TYPE
+        && known_conversation_status(record.conversation_status))
+        || (record.conversation_type == RCS_CONVERSATION_TYPE
+            && (2..=8).contains(&record.conversation_status))
+    {
+        return UnidentifiedClass::Harmless;
+    }
+    let peers = record
+        .participants
+        .iter()
+        .filter(|p| p.visible && !p.self_)
+        .collect::<Vec<_>>();
+    if record.conversation_type == RCS_CONVERSATION_TYPE
+        && record.conversation_status == ACTIVE_CONVERSATION_STATUS
+        && participant_facts_consistent(record)
+        && self_participants_confirmed(record, region, confirmed_own_identity)
+        && peers.len() == record.visible_non_self_count
+        && record.group == (peers.len() > 1)
+        && (peers.len() > 1
+            || (peers.len() == 1
+                && (non_phone_peer(peers[0], region)
+                    || (telephone_peer(peers[0], region)
+                        && !peer_blocks_target(peers[0], target, region)))))
+    {
+        return UnidentifiedClass::Harmless;
+    }
+    if peers.iter().any(|p| peer_blocks_target(p, target, region)) {
+        UnidentifiedClass::BlocksTargetAndAbsence
+    } else {
+        UnidentifiedClass::BlocksAbsence
+    }
+}
+
+fn peer_blocks_target(
+    peer: &ConversationCandidateParticipant,
+    target: &str,
+    region: Option<&str>,
+) -> bool {
+    [
+        &peer.raw_number,
+        &peer.canonical_address,
+        &peer.formatted_number,
+    ]
+    .iter()
+    .any(|field| {
+        if field.trim().is_empty() {
+            return false;
+        }
+        let canonical = canonical_address(field, region);
+        canonical == target
+            || canonical_address(field, None) == target
+            || (is_phone_shaped(field) && !(is_valid_phone(&canonical) && canonical != target))
+    })
 }
 
 fn unknown_record_is_provably_unrelated(
@@ -1051,6 +1170,197 @@ mod tests {
     }
 
     #[test]
+    fn unidentified_records_fence_only_relevant_decisions() {
+        let target = record(
+            "",
+            CandidateClassification::Eligible,
+            vec![participant(TARGET, false)],
+        );
+        let identified = record(
+            "known",
+            CandidateClassification::Eligible,
+            vec![participant(TARGET, false)],
+        );
+        let mut sms = target.clone();
+        sms.conversation_type = SMS_CONVERSATION_TYPE;
+        let mut archived = target.clone();
+        archived.conversation_status = 2;
+        let group = record(
+            "",
+            CandidateClassification::Unsupported,
+            vec![
+                participant(TARGET, false),
+                participant("+12025550124", false),
+            ],
+        );
+        let different = record(
+            "",
+            CandidateClassification::Eligible,
+            vec![participant("+12025550124", false)],
+        );
+        let mut bot = record(
+            "",
+            CandidateClassification::Unsupported,
+            vec![participant("bot@example.com", false)],
+        );
+        bot.participants[0].identifier_type = 5;
+        let mut empty = record("", CandidateClassification::Unknown, vec![]);
+        empty.conversation_type = 0;
+        empty.conversation_status = 0;
+        let no_peers = record("", CandidateClassification::Unknown, vec![]);
+        let unknown = record(
+            "",
+            CandidateClassification::Unknown,
+            vec![participant("ʼUNKNOWN_SENDER!ʼ", false)],
+        );
+        let short = record(
+            "",
+            CandidateClassification::Unknown,
+            vec![participant("12345", false)],
+        );
+        for value in [sms, archived, group, different, bot] {
+            assert!(matches!(
+                classify_records_with_reasons([].iter(), &[value], TARGET, Some("US"), None).0,
+                RecordSummary::Absent
+            ));
+        }
+        for value in [empty, no_peers, unknown] {
+            let (summary, reasons) = classify_records_with_reasons(
+                [].iter(),
+                std::slice::from_ref(&value),
+                TARGET,
+                Some("US"),
+                None,
+            );
+            assert!(matches!(summary, RecordSummary::Unknown));
+            assert_eq!(reasons.0, "unidentified_record");
+            assert!(matches!(
+                classify_records_with_reasons([&identified], &[value], TARGET, Some("US"), None).0,
+                RecordSummary::Found(_)
+            ));
+        }
+        for value in [target, short] {
+            for records in [vec![], vec![&identified]] {
+                let (summary, reasons) = classify_records_with_reasons(
+                    records,
+                    std::slice::from_ref(&value),
+                    TARGET,
+                    Some("US"),
+                    None,
+                );
+                assert!(matches!(summary, RecordSummary::Unknown));
+                assert_eq!(reasons.0, "unidentified_match");
+            }
+        }
+        let second = record(
+            "second",
+            CandidateClassification::Eligible,
+            vec![participant(TARGET, false)],
+        );
+        let blank = record(
+            "",
+            CandidateClassification::Eligible,
+            vec![participant(TARGET, false)],
+        );
+        assert!(matches!(
+            classify_records_with_reasons(
+                [&identified, &second],
+                &[blank],
+                TARGET,
+                Some("US"),
+                None
+            )
+            .0,
+            RecordSummary::Ambiguous
+        ));
+    }
+
+    #[test]
+    fn unidentified_reason_precedence_and_partial_peer_facts() {
+        let exact = record(
+            "exact",
+            CandidateClassification::Eligible,
+            vec![participant(TARGET, false)],
+        );
+        let mut identified_unknown = record(
+            "unknown",
+            CandidateClassification::Unknown,
+            vec![participant(TARGET, false)],
+        );
+        identified_unknown.conversation_type = 0;
+        let blank = record("", CandidateClassification::Unknown, vec![]);
+        let (summary, reasons) = classify_records_with_reasons(
+            [&identified_unknown],
+            std::slice::from_ref(&blank),
+            TARGET,
+            Some("US"),
+            None,
+        );
+        assert!(matches!(summary, RecordSummary::Unknown));
+        assert_eq!(reasons.0, "record_unknown");
+        assert!(reasons.1.contains("go_unknown"));
+        let (summary, reasons) = classify_records_with_reasons(
+            [&exact, &identified_unknown],
+            std::slice::from_ref(&blank),
+            TARGET,
+            Some("US"),
+            None,
+        );
+        assert!(matches!(summary, RecordSummary::Unknown));
+        assert_eq!(reasons.0, "record_target_capable_unknown");
+        let mut formatted = record(
+            "",
+            CandidateClassification::Unknown,
+            vec![participant("unknown", false)],
+        );
+        formatted.participants[0].formatted_number = "(202) 555-0123".into();
+        let (summary, reasons) = classify_records_with_reasons(
+            [&exact, &identified_unknown],
+            &[formatted],
+            TARGET,
+            Some("US"),
+            None,
+        );
+        assert!(matches!(summary, RecordSummary::Unknown));
+        assert_eq!(reasons.0, "unidentified_match");
+        assert!(reasons.1.contains("go_unknown"));
+        let only_self = record(
+            "",
+            CandidateClassification::Unknown,
+            vec![participant("+12025550999", true)],
+        );
+        assert!(matches!(
+            classify_unidentified_record(&only_self, TARGET, Some("US"), Some("+12025550999")),
+            UnidentifiedClass::BlocksAbsence
+        ));
+    }
+
+    #[test]
+    fn unidentified_formatted_number_can_override_an_unrelated_raw_number() {
+        let mut peer = participant("2025550124", false);
+        peer.canonical_address.clear();
+        peer.canonical_address_present = false;
+        peer.formatted_number = "(202) 555-0123".into();
+        let candidate = record("", CandidateClassification::Eligible, vec![peer]);
+        let exact = record(
+            "exact",
+            CandidateClassification::Eligible,
+            vec![participant(TARGET, false)],
+        );
+        for identified in [vec![], vec![&exact]] {
+            let (summary, reasons) = classify_records_with_reasons(
+                identified,
+                std::slice::from_ref(&candidate),
+                TARGET,
+                Some("US"),
+                None,
+            );
+            assert!(matches!(summary, RecordSummary::Unknown));
+            assert_eq!(reasons.0, "unidentified_match");
+        }
+    }
+
+    #[test]
     fn parses_every_current_go_snapshot_field() {
         let snapshot = serde_json::from_str::<ConversationCandidateSnapshot>(
             r#"{
@@ -1397,6 +1707,7 @@ mod tests {
             _pairing_evidence_id: "pairing".into(),
             complete: true,
             conversations: Vec::new(),
+            unidentified_conversations: Vec::new(),
         };
 
         assert!(valid_snapshot(&snapshot, &route));

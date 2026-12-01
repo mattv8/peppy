@@ -616,6 +616,7 @@ pub(crate) fn resolve(
     conn: &Connection,
     ctx: &Ctx<'_>,
     records: &BTreeMap<&str, &ConversationCandidateRecord>,
+    unidentified: &[ConversationCandidateRecord],
     token: &str,
     now_ms: i64,
     report: &mut GroupIngestReport,
@@ -624,7 +625,16 @@ pub(crate) fn resolve(
         resolve_pending(conn, ctx, &current, records, token, now_ms, report)?;
     }
     for current in rows_in(conn, UNKNOWN)? {
-        resolve_unknown(conn, ctx, &current, records, token, now_ms, report)?;
+        resolve_unknown(
+            conn,
+            ctx,
+            &current,
+            records,
+            unidentified,
+            token,
+            now_ms,
+            report,
+        )?;
     }
     Ok(())
 }
@@ -680,15 +690,36 @@ fn resolve_pending(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_unknown(
     conn: &Connection,
     ctx: &Ctx<'_>,
     current: &Row,
     records: &BTreeMap<&str, &ConversationCandidateRecord>,
+    unidentified: &[ConversationCandidateRecord],
     token: &str,
     now_ms: i64,
     report: &mut GroupIngestReport,
 ) -> Result<(), Error> {
+    if unidentified.iter().any(|record| {
+        let known_status = (1..=8).contains(&record.conversation_status);
+        let known_sms = record.conversation_type == 1 && known_status;
+        let known_inactive_rcs =
+            record.conversation_type == 2 && (2..=8).contains(&record.conversation_status);
+        let single_peer = !record.group
+            && record.visible_non_self_count == 1
+            && record
+                .participants
+                .iter()
+                .filter(|p| p.visible && !p.self_)
+                .count()
+                == 1
+            && (1..=2).contains(&record.conversation_type)
+            && known_status;
+        !known_sms && !known_inactive_rcs && !single_peer
+    }) {
+        return Ok(());
+    }
     let roster = rcs_group::roster(conn, current.conversation)?;
     let claimed = rcs_group::claimed_google_ids(conn)?;
     let mut matches = Vec::new();
