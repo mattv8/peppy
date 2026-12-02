@@ -96,6 +96,9 @@ function associatedData(accountId: string, origin: string, identityDigest: Array
   return new TextEncoder().encode(`peppy.remembered-unlock.v${CACHE_VERSION}\0${accountId}\0${origin}\0${digest}`);
 }
 
+export type RememberOutcome = { remember: "saved" } | { remember: "failed"; reason: "no-account-session" | "unavailable" };
+export type BrowserUnlockResult = RememberOutcome | { remember: "skipped" };
+
 export class RememberedUnlock {
   private readonly origin: string;
   private readonly databaseName: string;
@@ -111,26 +114,52 @@ export class RememberedUnlock {
     this.crypto = options.crypto ?? globalThis.crypto;
   }
 
-  public async remember(wrappedIdentity: string, passphrase: string): Promise<void> {
-    await this.withDeadline(() => this.rememberInternal(wrappedIdentity, passphrase)).catch(() => undefined);
+  public async remember(wrappedIdentity: string, passphrase: string, signal?: AbortSignal): Promise<RememberOutcome> {
+    const controller = new AbortController();
+    const unavailable: RememberOutcome = { remember: "failed", reason: "unavailable" };
+    let transaction: IDBTransaction | undefined;
+    let completion: Promise<void> | undefined;
+    const cancelled = new Promise<RememberOutcome>(resolve => {
+      controller.signal.addEventListener("abort", () => {
+        this.fence += 1;
+        if (!transaction || !completion) { resolve(unavailable); return; }
+        try { transaction.abort(); } catch {}
+        void completion.then(() => resolve({ remember: "saved" }), () => resolve(unavailable));
+      }, { once: true });
+    });
+    const abort = () => controller.abort();
+    signal?.addEventListener("abort", abort, { once: true });
+    const timer = setTimeout(abort, OPERATION_TIMEOUT_MS);
+    if (signal?.aborted) abort();
+    try {
+      return await Promise.race([
+        this.rememberInternal(wrappedIdentity, passphrase, controller.signal, (active, done) => { transaction = active; completion = done; }).catch(() => unavailable),
+        cancelled,
+      ]);
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+    }
   }
 
-  private async rememberInternal(wrappedIdentity: string, passphrase: string): Promise<void> {
+  private async rememberInternal(wrappedIdentity: string, passphrase: string, signal: AbortSignal, onTransaction: (transaction: IDBTransaction, completion: Promise<void>) => void): Promise<RememberOutcome> {
     const fence = this.fence;
     const identity = parseWrappedIdentity(wrappedIdentity);
     const phrase = new TextEncoder().encode(passphrase);
     if (!identity || phrase.byteLength > MAX_PASSPHRASE_BYTES) {
       phrase.fill(0);
-      return;
+      return { remember: "failed", reason: "unavailable" };
     }
     const session = await this.authenticatedOwner(identity.vaultId);
+    if (signal.aborted) { phrase.fill(0); return { remember: "failed", reason: "unavailable" }; }
     if (session.kind === "clear") {
       phrase.fill(0);
-      return this.clear();
+      await this.clear();
+      return { remember: "failed", reason: "no-account-session" };
     }
     if (session.kind !== "authenticated" || !this.crypto) {
       phrase.fill(0);
-      return;
+      return { remember: "failed", reason: "unavailable" };
     }
 
     try {
@@ -143,14 +172,14 @@ export class RememberedUnlock {
         key,
         copyBuffer(phrase),
       );
-      await this.enqueue(async () => {
-        if (fence !== this.fence) return;
+      return await this.enqueue(async (): Promise<RememberOutcome> => {
+        if (fence !== this.fence) return { remember: "failed", reason: "unavailable" };
         const current = await this.authenticatedOwner(identity.vaultId);
         if (current.kind === "clear") {
           await this.deleteDirect();
-          return;
+          return { remember: "failed", reason: "no-account-session" };
         }
-        if (current.kind !== "authenticated" || current.accountId !== session.accountId || fence !== this.fence) return;
+        if (current.kind !== "authenticated" || current.accountId !== session.accountId || fence !== this.fence) return { remember: "failed", reason: "unavailable" };
         const recovery: StoredRecovery = {
           version: CACHE_VERSION,
           accountId: session.accountId,
@@ -161,14 +190,17 @@ export class RememberedUnlock {
           ciphertext: copyBuffer(ciphertext),
         };
         const database = await this.open();
+        if (signal.aborted || fence !== this.fence) return { remember: "failed", reason: "unavailable" };
         const transaction = database.transaction([RECORD_STORE, KEY_STORE], "readwrite", { durability: "strict" });
         const completion = transactionDone(transaction);
+        onTransaction(transaction, completion);
         transaction.objectStore(KEY_STORE).put(key, CURRENT_KEY);
         transaction.objectStore(RECORD_STORE).put(recovery, CURRENT_KEY);
         await completion;
+        return { remember: "saved" };
       });
     } catch {
-      // Recovery is a convenience cache; storage and crypto failures leave normal unlock available.
+      return { remember: "failed", reason: "unavailable" };
     } finally {
       phrase.fill(0);
     }
@@ -336,9 +368,9 @@ export class RememberedUnlock {
     await completion;
   }
 
-  private enqueue(operation: () => Promise<void>): Promise<void> {
+  private enqueue<T>(operation: () => Promise<T>): Promise<T> {
     const run = this.storageTail.then(operation, operation);
-    this.storageTail = run.catch(() => undefined);
+    this.storageTail = run.then(() => undefined, () => undefined);
     return run;
   }
 

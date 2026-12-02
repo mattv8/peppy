@@ -52,9 +52,50 @@ describe("RememberedUnlock", () => {
 
   it("restores a phrase only for the authenticated account", async () => {
     const databaseName = `remembered-${crypto.randomUUID()}`;
-    await unlock(sessionFetch(), databaseName).remember(identity, "phrase");
+    await expect(unlock(sessionFetch(), databaseName).remember(identity, "phrase")).resolves.toEqual({ remember: "saved" });
 
     await expect(unlock(sessionFetch(), databaseName).recover(identity)).resolves.toBe("phrase");
+  });
+
+  it("reports definitive and transient session failures", async () => {
+    for (const fetcher of [sessionFetch({ signed_in: false }), sessionFetch({}, 401), sessionFetch(undefined, 200, { account_id: otherAccount, vault_id: vault })]) {
+      await expect(unlock(fetcher).remember(identity, "phrase")).resolves.toEqual({ remember: "failed", reason: "no-account-session" });
+    }
+    await expect(unlock(sessionFetch({}, 503)).remember(identity, "phrase")).resolves.toEqual({ remember: "failed", reason: "unavailable" });
+    await expect(unlock().remember("invalid", "phrase")).resolves.toEqual({ remember: "failed", reason: "unavailable" });
+  });
+
+  it("reports crypto errors and a session cleared during the final check", async () => {
+    vi.spyOn(crypto.subtle, "digest").mockRejectedValueOnce(new Error("crypto unavailable"));
+    await expect(unlock().remember(identity, "phrase")).resolves.toEqual({ remember: "failed", reason: "unavailable" });
+    let calls = 0;
+    const fetcher = vi.fn(async input => {
+      calls += 1;
+      if (calls === 3) return new Response(JSON.stringify({ signed_in: false }));
+      return sessionFetch()(input);
+    }) as unknown as typeof fetch;
+    await expect(unlock(fetcher).remember(identity, "phrase")).resolves.toEqual({ remember: "failed", reason: "no-account-session" });
+  });
+
+  it("reports missing crypto, storage failure, and a transient final check", async () => {
+    const name = `remembered-${crypto.randomUUID()}`;
+    const savedCrypto = globalThis.crypto;
+    vi.stubGlobal("crypto", undefined);
+    try {
+      const cache = new RememberedUnlock(name, { origin, fetch: sessionFetch() });
+      await expect(cache.remember(identity, "phrase")).resolves.toEqual({ remember: "failed", reason: "unavailable" });
+    } finally {
+      vi.stubGlobal("crypto", savedCrypto);
+    }
+    vi.spyOn(indexedDB, "open").mockImplementationOnce(() => { throw new Error("storage unavailable"); });
+    await expect(unlock().remember(identity, "phrase")).resolves.toEqual({ remember: "failed", reason: "unavailable" });
+    let calls = 0;
+    const fetcher = vi.fn(async input => {
+      calls += 1;
+      if (calls === 3) return new Response("unavailable", { status: 503 });
+      return sessionFetch()(input);
+    }) as unknown as typeof fetch;
+    await expect(unlock(fetcher).remember(identity, "phrase")).resolves.toEqual({ remember: "failed", reason: "unavailable" });
   });
 
   it("deletes recovery when the session is signed out or belongs to another account", async () => {
@@ -87,7 +128,7 @@ describe("RememberedUnlock", () => {
 
   it("does not cache a phrase when the authenticated account does not own the identity vault", async () => {
     const databaseName = `remembered-${crypto.randomUUID()}`;
-    await unlock(sessionFetch(undefined, 200, { account_id: account, vault_id: otherAccount }), databaseName).remember(identity, "phrase");
+    await expect(unlock(sessionFetch(undefined, 200, { account_id: account, vault_id: otherAccount }), databaseName).remember(identity, "phrase")).resolves.toEqual({ remember: "failed", reason: "no-account-session" });
 
     expect((await cacheRecords(databaseName)).record).toBeUndefined();
   });
@@ -95,8 +136,8 @@ describe("RememberedUnlock", () => {
   it("does not allocate a cache record for oversized secrets or identities", async () => {
     const databaseName = `remembered-${crypto.randomUUID()}`;
     const cache = unlock(sessionFetch(), databaseName);
-    await cache.remember(identity, "p".repeat(4097));
-    await cache.remember(`${identity}${"x".repeat(64 * 1024)}`, "phrase");
+    await expect(cache.remember(identity, "p".repeat(4097))).resolves.toEqual({ remember: "failed", reason: "unavailable" });
+    await expect(cache.remember(`${identity}${"x".repeat(64 * 1024)}`, "phrase")).resolves.toEqual({ remember: "failed", reason: "unavailable" });
 
     expect((await cacheRecords(databaseName)).record).toBeUndefined();
   });
@@ -195,9 +236,63 @@ describe("RememberedUnlock", () => {
     await Promise.resolve();
     await cache.clear();
     release(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(identity)));
-    await save;
+    await expect(save).resolves.toEqual({ remember: "failed", reason: "unavailable" });
 
     expect((await cacheRecords(databaseName)).record).toBeUndefined();
+  });
+
+  it("cancels a slow session check without a later write", async () => {
+    const databaseName = `remembered-${crypto.randomUUID()}`;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let started = false;
+    const fetcher = vi.fn(async input => {
+      started = true;
+      await gate;
+      return sessionFetch()(input);
+    }) as unknown as typeof fetch;
+    const controller = new AbortController();
+    const save = unlock(fetcher, databaseName).remember(identity, "phrase", controller.signal);
+    await vi.waitFor(() => expect(started).toBe(true));
+    controller.abort();
+    await expect(save).resolves.toEqual({ remember: "failed", reason: "unavailable" });
+    release();
+    await vi.waitFor(async () => expect((await cacheRecords(databaseName)).record).toBeUndefined());
+  });
+
+  it("aborts an active transaction and reports a completed transaction as saved", async () => {
+    const databaseName = `remembered-${crypto.randomUUID()}`;
+    const controller = new AbortController();
+    const original = IDBObjectStore.prototype.put;
+    vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(function (this: IDBObjectStore, ...args) {
+      const result = original.apply(this, args);
+      controller.abort();
+      return result;
+    });
+    await expect(unlock(sessionFetch(), databaseName).remember(identity, "phrase", controller.signal)).resolves.toEqual({ remember: "failed", reason: "unavailable" });
+    vi.restoreAllMocks();
+    expect((await cacheRecords(databaseName)).record).toBeUndefined();
+    const completedController = new AbortController();
+    const saved = await unlock(sessionFetch(), databaseName).remember(identity, "phrase", completedController.signal);
+    completedController.abort();
+    expect(saved).toEqual({ remember: "saved" });
+    expect((await cacheRecords(databaseName)).record).toBeDefined();
+  });
+
+  it("reports saved if abort cannot stop a transaction that commits", async () => {
+    const databaseName = `remembered-${crypto.randomUUID()}`;
+    const controller = new AbortController();
+    const original = IDBObjectStore.prototype.put;
+    let puts = 0;
+    vi.spyOn(IDBTransaction.prototype, "abort").mockImplementationOnce(() => { throw new DOMException("finished", "InvalidStateError"); });
+    vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(function (this: IDBObjectStore, ...args) {
+      const result = original.apply(this, args);
+      if (++puts === 2) controller.abort();
+      return result;
+    });
+    await expect(unlock(sessionFetch(), databaseName).remember(identity, "phrase", controller.signal)).resolves.toEqual({ remember: "saved" });
+    vi.restoreAllMocks();
+    expect((await cacheRecords(databaseName)).record).toBeDefined();
   });
 
   it("does not return a decrypted phrase when clear fences recovery", async () => {
@@ -265,7 +360,7 @@ describe("RememberedUnlock", () => {
     const save = cache.remember(identity, "phrase");
     await vi.waitFor(() => expect(digestStarted).toBe(true));
     expire();
-    await save;
+    await expect(save).resolves.toEqual({ remember: "failed", reason: "unavailable" });
     release(await digest("SHA-256", new TextEncoder().encode(identity)));
     await vi.waitFor(async () => expect((await cacheRecords(databaseName)).record).toBeUndefined());
 
