@@ -54,6 +54,11 @@ not just Settings.
   settings. Structural borders, full legibility, no blur. Settings cards are opaque.
 - **Tier 3, floating:** opaque composer, recipient rail, popovers, pickers, and
   dialogs. Never blur a full scrolling list.
+- **Modal backdrop exception:** an open `.peppy-modal` blocks the app, so its
+  backdrop may blur the whole window, scrolling lists included. The panel stays
+  opaque. The `--peppy-backdrop-*` tokens turn the blur off and make the veil
+  near-opaque without backdrop-filter support, with reduced transparency, and in
+  the native Linux app; forced colors use `Canvas`.
 
 Preserve the composer's opaque gutters and fade, read-visibility geometry,
 recipient-rail boundaries, pane resizing, and saved layouts when restyling.
