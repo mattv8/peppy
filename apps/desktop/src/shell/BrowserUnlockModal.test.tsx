@@ -15,28 +15,30 @@ function openModal(overrides: Partial<DesktopBridge> = {}, mcpPending = false) {
 }
 
 describe("BrowserUnlockModal", () => {
-  it("hides unsupported remember and provides MCP context without dismissing on Escape", () => {
+  it("provides MCP context without dismissing on Escape", () => {
     const { onNotNow } = openModal({}, true);
     expect(screen.getByText(/AI client is waiting/)).toBeInTheDocument();
-    expect(screen.queryByLabelText("Remember on this browser")).not.toBeInTheDocument();
     fireEvent.keyDown(document, { key: "Escape" });
     expect(onNotNow).not.toHaveBeenCalled();
     fireEvent.click(screen.getByText("Not now"));
     expect(onNotNow).toHaveBeenCalledOnce();
   });
 
-  it("shows disabled remember and sign in without an account session", async () => {
-    const signIn = vi.fn().mockResolvedValue(undefined);
-    openModal({ remember_availability: vi.fn().mockResolvedValue("no-account-session"), hosted_app_sign_in: signIn });
-    expect(await screen.findByLabelText("Remember on this browser")).toBeDisabled();
+  it("offers remember immediately with an accessible warning", () => {
+    openModal();
+    const checkbox = screen.getByRole("checkbox", { name: "Remember on this browser" });
+    expect(checkbox).toBeEnabled();
+    expect(checkbox).not.toBeChecked();
+    expect(checkbox).toHaveAccessibleDescription("Anyone who uses this browser profile can open your vault without the key phrase.");
     expect(screen.getByText(/Anyone who uses this browser profile/)).toBeVisible();
-    fireEvent.click(screen.getByText("Sign in to Peppy"));
-    expect(signIn).toHaveBeenCalledOnce();
+    for (const id of ["browser-unlock-modal-remember-loading", "browser-unlock-modal-remember-reason", "browser-unlock-modal-sign-in"]) {
+      expect(document.getElementById(id)).toBeNull();
+    }
   });
 
   it("clears the phrase, reports wrong phrase, and allows retry with remember", async () => {
     const unlock = vi.fn().mockRejectedValueOnce({ code: "unlock-failed" }).mockResolvedValueOnce({ remember: "saved" });
-    const { onResult } = openModal({ remember_availability: vi.fn().mockResolvedValue("available"), unlock_with_passphrase: unlock });
+    const { onResult } = openModal({ unlock_with_passphrase: unlock });
     const checkbox = await screen.findByLabelText("Remember on this browser");
     expect(checkbox).not.toBeChecked();
     fireEvent.click(checkbox);
@@ -79,19 +81,6 @@ describe("BrowserUnlockModal", () => {
     }
   });
 
-  it("hides remember when availability rejects", async () => {
-    openModal({ remember_availability: vi.fn().mockRejectedValue(new Error("offline")) });
-    await waitFor(() => expect(screen.queryByLabelText("Remember on this browser")).not.toBeInTheDocument());
-  });
-
-  it("hides remember while availability loads and when unsupported", async () => {
-    let resolve!: (value: "unsupported") => void;
-    openModal({ remember_availability: vi.fn().mockReturnValue(new Promise(done => { resolve = done; })) });
-    expect(screen.queryByLabelText("Remember on this browser")).not.toBeInTheDocument();
-    resolve("unsupported");
-    await waitFor(() => expect(screen.queryByLabelText("Remember on this browser")).not.toBeInTheDocument());
-  });
-
   it("validates empty input without calling unlock", () => {
     const unlock = vi.fn();
     openModal({ unlock_with_passphrase: unlock });
@@ -107,6 +96,8 @@ describe("BrowserUnlockModal", () => {
       openModal({ unlock_with_passphrase: unlock });
       fireEvent.change(screen.getByLabelText("Vault key phrase"), { target: { value: "phrase" } });
       await act(async () => { fireEvent.submit(document.getElementById("browser-unlock-modal-form")!); });
+      expect(unlock).toHaveBeenCalledWith("phrase", false);
+      expect(screen.getByRole("checkbox", { name: "Remember on this browser" })).toBeDisabled();
       if (outcome === "busy") expect(screen.getByText("Another unlock is in progress…")).toBeVisible();
       act(() => vi.advanceTimersByTime(10_000));
       expect(screen.getByText("Peppy couldn't unlock. Try again.")).toBeVisible();
@@ -119,6 +110,7 @@ describe("BrowserUnlockModal", () => {
     const unlock = vi.fn().mockResolvedValue(undefined);
     openModal({ unlock_with_passphrase: undefined, unlock_sync: unlock });
     expect(screen.queryByLabelText("Vault key phrase")).not.toBeInTheDocument();
+    expect(screen.queryByRole("checkbox", { name: "Remember on this browser" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByText("Unlock"));
     await waitFor(() => expect(unlock).toHaveBeenCalledOnce());
     await waitFor(() => expect(screen.getByText("Unlock")).toBeEnabled());
@@ -131,18 +123,4 @@ describe("BrowserUnlockModal", () => {
     expect(screen.getByText("Unlock")).toBeEnabled();
   });
 
-  it("keeps sign-in single-flight and displays a rejection without invalidating the field", async () => {
-    let reject!: (error: Error) => void;
-    const signIn = vi.fn().mockReturnValue(new Promise((_, fail) => { reject = fail; }));
-    openModal({ remember_availability: vi.fn().mockResolvedValue("no-account-session"), hosted_app_sign_in: signIn });
-    const button = await screen.findByText("Sign in to Peppy");
-    fireEvent.click(button);
-    fireEvent.click(button);
-    expect(signIn).toHaveBeenCalledOnce();
-    expect(button).toBeDisabled();
-    await act(async () => reject(new Error("offline")));
-    expect(screen.getByText("Peppy couldn't open sign-in. Try again.")).toBeVisible();
-    expect(screen.getByLabelText("Vault key phrase")).not.toHaveAttribute("aria-invalid");
-    expect(button).toBeEnabled();
-  });
 });

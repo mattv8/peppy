@@ -229,12 +229,10 @@ export type HostedPreviewView = {
 /** App-open password state; no password or verifier crosses this boundary. */
 export type AppLockStatus = { enabled: boolean; locked: boolean; storageAvailable: boolean; pending: boolean };
 /**
- * `skipped`: not requested, or not applicable to this unlock (already unlocked by another tab). `failed` carries why, when known.
+ * `skipped`: not requested, or not applicable to this unlock (already unlocked by another tab).
  * Rejections carry `code`: `unlock-failed` means a wrong phrase; `busy` means another unlock is in progress.
  */
-export type BrowserUnlockResult = { remember: "saved" | "skipped" } | { remember: "failed"; reason: "no-account-session" | "unavailable" };
-/** Whether "Remember on this browser" can work right now. `unsupported`: not a hosted deployment. */
-export type BrowserRememberAvailability = "available" | "no-account-session" | "unsupported";
+export type BrowserUnlockResult = { remember: "saved" | "skipped" | "failed" };
 export type MaximizeButtonRegion = { x: number; y: number; width: number; height: number };
 /** A host without `account_access` reports `unsupported`; a thrown host error never shows a notice. */
 export const readAccountAccess = async (bridge: { account_access?(): Promise<AccountAccessResult> }): Promise<AccountAccessResult> => {
@@ -261,9 +259,6 @@ export interface DesktopBridge {
   unlock_sync(): Promise<void>;
   /** Browser-only: unlock with a phrase the app collected; reports whether the browser saved it when asked to. */
   unlock_with_passphrase?(passphrase: string, remember: boolean): Promise<BrowserUnlockResult>;
-  remember_availability?(): Promise<BrowserRememberAvailability>;
-  /** Hosted browser only: starts the app sign-in redirect so this browser gets the account session that remembering needs. Returns to the current `mcp_authorize` request, if any. */
-  hosted_app_sign_in?(): Promise<void>;
   get_app_lock_status(): Promise<AppLockStatus>;
   retry_app_lock_check(): Promise<AppLockStatus>;
   set_app_lock(enabled: boolean): Promise<boolean>;

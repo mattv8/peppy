@@ -40,7 +40,6 @@ const OWNER_NAME = "peppy-browser-v1";
 const SEARCH_INDEX_DELAY_MS = 1_000;
 const SEARCH_INDEX_MAX_RETRIES = 3;
 const SEARCH_INDEX_IDLE_RETRY_MS = 100;
-const REMEMBERED_UNLOCK_VALIDATION_INTERVAL_MS = 60_000;
 const DRAFT_SYNC_DEBOUNCE_MS = 2_000;
 const RECOVERY_CLEAR_ERROR: RpcError = { code: "recovery-clear-failed", message: "Browser recovery could not be forgotten." };
 
@@ -80,7 +79,6 @@ export interface HostSession {
   cancelRememberOutcome?(): void;
   enroll(metadata: unknown, deviceToken: string, passphrase: string): Promise<void>;
   clearRememberedUnlock?(): Promise<void>;
-  validateRememberedUnlock?(): Promise<void>;
   shutdown(): void | Promise<void>;
   drain?(): Promise<void>;
   tokenForTransport?(): string;
@@ -100,7 +98,7 @@ const REMEMBER_OUTCOME_TIMEOUT_MS = 5_000;
 async function rememberOutcome(session: HostSession, requested: boolean): Promise<BrowserUnlockResult> {
   if (!requested) return { remember: "skipped" };
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const unavailable: BrowserUnlockResult = { remember: "failed", reason: "unavailable" };
+  const unavailable: BrowserUnlockResult = { remember: "failed" };
   try {
     const result = session.getRememberOutcome?.() ?? Promise.resolve(unavailable);
     const value = await Promise.race([
@@ -112,7 +110,6 @@ async function rememberOutcome(session: HostSession, requested: boolean): Promis
       }, REMEMBER_OUTCOME_TIMEOUT_MS); }),
     ]);
     if (value?.remember === "saved") return { remember: "saved" };
-    if (value?.remember === "failed" && (value.reason === "no-account-session" || value.reason === "unavailable")) return { remember: "failed", reason: value.reason };
     return unavailable;
   } catch {
     return unavailable;
@@ -1022,12 +1019,10 @@ export class BrowserWorkerHost {
   private searchIndexCommits = 0;
   /** Dispatched RPCs in flight; maintenance waits for zero so its generation delta is exact. */
   private dispatchesInFlight = 0;
-  private rememberedUnlockValidation?: Promise<void>;
   private deviceSessionScope?: { binding: string; id: string };
   private producerAdmissionReady = false;
   private networkStarted = false;
   private networkStarting?: Promise<void>;
-  private lastRememberedUnlockValidationAt = 0;
 
   public constructor(private readonly dependencies: BrowserHostDependencies) {}
 
@@ -1606,15 +1601,6 @@ export class BrowserWorkerHost {
     this.searchIndexRetries = 0;
   }
 
-  private scheduleRememberedUnlockValidation(): void {
-    const session = this.owner?.owner;
-    if (!session?.validateRememberedUnlock || this.rememberedUnlockValidation || Date.now() - this.lastRememberedUnlockValidationAt < REMEMBERED_UNLOCK_VALIDATION_INTERVAL_MS) return;
-    this.lastRememberedUnlockValidationAt = Date.now();
-    this.rememberedUnlockValidation = session.validateRememberedUnlock()
-      .catch(() => undefined)
-      .finally(() => { this.rememberedUnlockValidation = undefined; });
-  }
-
   private async enrollment(request: RpcRequest): Promise<RpcResponse> {
     const network = this.dependencies.network;
     if (!network) return { id: request.id, ok: false, error: { code: "unavailable", message: "Browser operation failed." } };
@@ -1669,7 +1655,6 @@ export class BrowserWorkerHost {
         case "enrollment_deny_vault_request": if (typeof request.args.requestId === "string") await network.enrollmentDenyVaultRequest(request.args.requestId); break;
       }
       if (value === undefined && !["enrollment_cancel", "enrollment_sign_out", "enrollment_set_hosted_csrf", "enrollment_revoke_invite", "enrollment_approve_vault_request", "enrollment_deny_vault_request"].includes(request.command)) throw { code: "invalid-request" };
-      if (request.command === "enrollment_status") this.scheduleRememberedUnlockValidation();
       if (request.command === "enrollment_sign_out" && recoveryClearFailed) return { id: request.id, ok: false, error: RECOVERY_CLEAR_ERROR };
       return { id: request.id, ok: true, value };
     } catch (error: unknown) { return { id: request.id, ok: false, error: isFamilyEnrollmentCommand(request.command) ? familyEnrollmentErrorFor(error) : errorFor(error) }; }
@@ -2028,8 +2013,8 @@ function httpsOrigin(value: unknown): string | undefined {
   } catch { return undefined; }
 }
 
-export function browserRememberedUnlock(fetchBase: string, fetchImpl: typeof fetch = fetch.bind(globalThis)): RememberedUnlock {
-  return new RememberedUnlock(OWNER_NAME, { origin: fetchBase, fetch: fetchImpl });
+export function browserRememberedUnlock(fetchBase: string): RememberedUnlock {
+  return new RememberedUnlock(OWNER_NAME, { origin: fetchBase });
 }
 
 export async function sendBrowserDraft(options: {

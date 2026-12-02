@@ -174,7 +174,6 @@ function rememberedUnlock() {
     remember: vi.fn(async () => ({ remember: "saved" as const })),
     recover: vi.fn(async () => undefined as string | undefined),
     clear: vi.fn(async () => undefined),
-    validate: vi.fn(async () => undefined),
   };
 }
 
@@ -539,7 +538,7 @@ describe("BrowserSession", () => {
 
     expect(recovery.clear).toHaveBeenCalledTimes(1);
     expect(recovery.remember).not.toHaveBeenCalled();
-    await expect(session.getRememberOutcome()).resolves.toEqual({ remember: "failed", reason: "unavailable" });
+    await expect(session.getRememberOutcome()).resolves.toEqual({ remember: "failed" });
   });
 
   it("reports a remembered recovery clear failure without changing the checkpoint", async () => {

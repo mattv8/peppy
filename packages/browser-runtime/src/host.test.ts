@@ -34,7 +34,6 @@ class FakeSession implements HostSession {
   public exportAttachment?: (id: string) => Promise<Record<string, unknown> & { bytes: Uint8Array }>;
   public openMediaAttachment?: (id: string, maxBytes: number) => Promise<Record<string, unknown> & { bytes: Uint8Array }>;
   public clearRememberedUnlock?: () => Promise<void>;
-  public validateRememberedUnlock?: () => Promise<void>;
   public async query(command: string, args: Record<string, unknown>): Promise<import("./core.js").CoreResult> {
     this.calls.push({ command, args, mutation: false });
     if (command === "contact_snapshot" && !Array.isArray(args.addresses)) throw { code: "invalid-request" };
@@ -795,25 +794,11 @@ describe("browser host RPC", () => {
   });
 
   it("constructs worker recovery against the app origin when the logical API origin differs", async () => {
-    const fetch = vi.fn(async () => new Response(null, { status: 503 })) as unknown as typeof globalThis.fetch;
     const origins = { logicalOrigin: "https://api.peppy.pro", fetchBase: "https://app.peppy.pro" };
-    const recovery = browserRememberedUnlock(origins.fetchBase, fetch);
+    const recovery = browserRememberedUnlock(origins.fetchBase);
 
     expect(recovery).toBeInstanceOf(RememberedUnlock);
-    await recovery.remember(JSON.stringify({ metadata: { vaultId: "11111111-1111-7111-8111-111111111111" } }), "passphrase");
-    expect(fetch).toHaveBeenCalledWith("https://app.peppy.pro/hosted/v1/web/app-session", expect.objectContaining({ credentials: "include" }));
-  });
-
-  it("binds the default browser fetch to the worker global receiver", async () => {
-    const receiverSensitiveFetch = vi.fn(function (this: unknown) {
-      if (this !== globalThis) throw new TypeError("illegal invocation");
-      return Promise.resolve(new Response(null, { status: 503 }));
-    }) as unknown as typeof fetch;
-    vi.stubGlobal("fetch", receiverSensitiveFetch);
-
-    await browserRememberedUnlock("https://app.peppy.pro").remember(JSON.stringify({ metadata: { vaultId: "11111111-1111-7111-8111-111111111111" } }), "passphrase");
-
-    expect(receiverSensitiveFetch).toHaveBeenCalledWith("https://app.peppy.pro/hosted/v1/web/app-session", expect.objectContaining({ credentials: "include" }));
+    expect((recovery as unknown as { origin: string }).origin).toBe(origins.fetchBase);
   });
 
   it.each([
@@ -1007,7 +992,7 @@ describe("browser host RPC", () => {
     expect(response(attached, 1)).toBeUndefined();
     expire();
     await eventually(() => response(attached, 1) !== undefined);
-    expect(response(attached, 1)).toEqual({ id: 1, ok: true, value: { remember: "failed", reason: "unavailable" } });
+    expect(response(attached, 1)).toStrictEqual({ id: 1, ok: true, value: { remember: "failed" } });
     await host.stop();
   });
 
@@ -1017,7 +1002,24 @@ describe("browser host RPC", () => {
     await host.attach(attached);
     attached.emit({ id: 1, command: "unlock", args: { passphrase: "secret", remember: true } });
     await eventually(() => response(attached, 1) !== undefined);
-    expect(response(attached, 1)).toEqual({ id: 1, ok: true, value: { remember: "skipped" } });
+    expect(response(attached, 1)).toStrictEqual({ id: 1, ok: true, value: { remember: "skipped" } });
+    await host.stop();
+  });
+
+  it.each([
+    ["missing outcome", true, undefined, "failed"],
+    ["saved outcome", true, { remember: "saved" as const }, "saved"],
+    ["not requested", false, undefined, "skipped"],
+  ])("normalizes unlock reply for %s", async (_label, remember, outcome, expected) => {
+    const session = new FakeSession();
+    session.phase = "locked";
+    if (outcome) Object.assign(session, { getRememberOutcome: async () => outcome });
+    const host = new BrowserWorkerHost({ locks: locks(), boot: async () => session });
+    const attached = port();
+    await host.attach(attached);
+    attached.emit({ id: 1, command: "unlock", args: { passphrase: "secret", remember } });
+    await eventually(() => response(attached, 1) !== undefined);
+    expect(response(attached, 1)).toStrictEqual({ id: 1, ok: true, value: { remember: expected } });
     await host.stop();
   });
 
@@ -1026,7 +1028,7 @@ describe("browser host RPC", () => {
     session.phase = "locked";
     const networkGate = deferred();
     const result = createDeferred<import("./remembered-unlock.js").BrowserUnlockResult>();
-    const cancel = vi.fn(() => result.resolve({ remember: "failed", reason: "unavailable" }));
+    const cancel = vi.fn(() => result.resolve({ remember: "failed" }));
     Object.assign(session, { getRememberOutcome: () => result.promise, cancelRememberOutcome: cancel });
     const host = new BrowserWorkerHost({ locks: locks(), boot: async () => session, network: { start: () => networkGate.promise, stop: async () => undefined } as unknown as import("./host.js").BrowserNetwork });
     const attached = port();
@@ -1044,26 +1046,20 @@ describe("browser host RPC", () => {
     expect(response(attached, 1)).toBeUndefined();
     networkGate.release();
     await eventually(() => response(attached, 1) !== undefined);
-    expect(response(attached, 1)).toEqual({ id: 1, ok: true, value: { remember: "failed", reason: "unavailable" } });
+    expect(response(attached, 1)).toStrictEqual({ id: 1, ok: true, value: { remember: "failed" } });
     await host.stop();
   });
 
   it("cancels a real pending remember write at the host deadline", async () => {
     const session = new FakeSession();
     session.phase = "locked";
-    const gate = deferred();
-    const account = "11111111-1111-7111-8111-111111111111";
+    let release!: (value: ArrayBuffer) => void;
+    const gate = new Promise<ArrayBuffer>(resolve => { release = resolve; });
+    const digest = crypto.subtle.digest.bind(crypto.subtle);
     const vault = "33333333-3333-7333-8333-333333333333";
     const identity = JSON.stringify({ metadata: { vaultId: vault } });
-    let requests = 0;
-    const fetcher = vi.fn(async input => {
-      requests++;
-      await gate.promise;
-      return new Response(JSON.stringify(new URL(String(input)).pathname.endsWith("app-session")
-        ? { signed_in: true, account_id: account }
-        : { account_id: account, vault_id: vault }));
-    }) as unknown as typeof fetch;
-    const cache = new RememberedUnlock(`host-${crypto.randomUUID()}`, { origin: "https://peppy.test", fetch: fetcher, crypto });
+    vi.spyOn(crypto.subtle, "digest").mockImplementationOnce(() => gate);
+    const cache = new RememberedUnlock(`host-${crypto.randomUUID()}`, { origin: "https://peppy.test", crypto });
     const controller = new AbortController();
     let pending!: ReturnType<typeof cache.remember>;
     session.unlock = async phrase => { session.phase = "ready"; pending = cache.remember(identity, phrase, controller.signal); };
@@ -1074,15 +1070,15 @@ describe("browser host RPC", () => {
     let expire!: () => void;
     const realTimeout = globalThis.setTimeout;
     vi.spyOn(globalThis, "setTimeout").mockImplementation(((callback: TimerHandler, delay?: number, ...args: unknown[]) => {
-      if (delay === 5_000 && requests > 0) { expire = callback as () => void; return 0 as unknown as ReturnType<typeof setTimeout>; }
+      if (delay === 5_000) { expire = callback as () => void; return 0 as unknown as ReturnType<typeof setTimeout>; }
       return realTimeout(callback, delay, ...args);
     }) as typeof setTimeout);
     attached.emit({ id: 1, command: "unlock", args: { passphrase: "secret", remember: true } });
     await eventually(() => !!expire);
     expire();
     await eventually(() => response(attached, 1) !== undefined);
-    expect(response(attached, 1)).toEqual({ id: 1, ok: true, value: { remember: "failed", reason: "unavailable" } });
-    gate.release();
+    expect(response(attached, 1)).toStrictEqual({ id: 1, ok: true, value: { remember: "failed" } });
+    release(await digest("SHA-256", new TextEncoder().encode(identity)));
     await expect(cache.recover(identity)).resolves.toBeUndefined();
     await host.stop();
   });
@@ -2919,64 +2915,6 @@ describe("browser host RPC", () => {
     await eventually(() => attached.messages.some(message => typeof message === "object" && message !== null && "id" in message && message.id === 1));
     expect(attached.messages).toContainEqual({ id: 1, ok: false, error: { code: "recovery-clear-failed", message: "Browser recovery could not be forgotten." } });
     expect(enrollmentSignOut).toHaveBeenCalledTimes(1);
-  });
-
-  it("validates remembered recovery after enrollment status without stopping active sync", async () => {
-    const session = new FakeSession();
-    const validate = vi.fn(async () => undefined);
-    session.validateRememberedUnlock = validate;
-    const stop = vi.fn(async () => undefined);
-    const host = new BrowserWorkerHost({
-      locks: locks(),
-      boot: async () => session,
-      network: {
-        start: async () => undefined,
-        stop,
-        enrollmentStatus: async () => ({ mode: "hosted" as const, stage: "ready" as const }),
-      } as unknown as import("./host.js").BrowserNetwork,
-    });
-    const attached = port();
-    await host.attach(attached);
-
-    attached.emit({ id: 1, command: "enrollment_status", args: {} });
-
-    await eventually(() => attached.messages.some(message => typeof message === "object" && message !== null && "id" in message && message.id === 1));
-    expect(validate).toHaveBeenCalledTimes(1);
-    expect(stop).not.toHaveBeenCalled();
-  });
-
-  it("returns enrollment status before coalesced remembered recovery validation settles", async () => {
-    vi.useFakeTimers();
-    const session = new FakeSession();
-    const gate = deferred();
-    const validate = vi.fn(async () => gate.promise);
-    session.validateRememberedUnlock = validate;
-    const host = new BrowserWorkerHost({
-      locks: locks(),
-      boot: async () => session,
-      network: { start: async () => undefined, stop: async () => undefined, enrollmentStatus: async () => ({ mode: "hosted" as const, stage: "ready" as const }) } as unknown as import("./host.js").BrowserNetwork,
-    });
-    const attached = port();
-    await host.attach(attached);
-
-    attached.emit({ id: 1, command: "enrollment_status", args: {} });
-    (host as unknown as { dependencies: { network: { enrollmentStatus(): Promise<unknown> } } }).dependencies.network.enrollmentStatus = async () => ({ mode: "community", stage: "computer_connected" });
-    attached.emit({ id: 2, command: "enrollment_status", args: {} });
-    await vi.advanceTimersByTimeAsync(0);
-
-    expect(attached.messages).toContainEqual(expect.objectContaining({ id: 1, ok: true }));
-    expect(attached.messages).toContainEqual(expect.objectContaining({ id: 2, ok: true }));
-    expect(validate).toHaveBeenCalledTimes(1);
-    gate.release();
-    await Promise.resolve();
-    attached.emit({ id: 3, command: "enrollment_status", args: {} });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(validate).toHaveBeenCalledTimes(1);
-
-    await vi.advanceTimersByTimeAsync(60_000);
-    attached.emit({ id: 4, command: "enrollment_status", args: {} });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(validate).toHaveBeenCalledTimes(2);
   });
 
   it("validates and forwards waiting-only enrollment cancellation", async () => {
