@@ -36,16 +36,25 @@ class AndroidMmsCarrier(private val context: Context) : MmsCarrier {
 }
 
 /** Explicit-MMS carrier dispatch; all preflight work occurs before a durable permit. */
-class MmsDispatcher(
+class MmsDispatcher internal constructor(
     private val context: Context, private val client: NativeClientInterface, private val carrier: MmsCarrier,
     private val routes: List<SimRoute>, private val sendPermissionGranted: Boolean, private val enabled: Boolean,
-    private val limits: (Int) -> MmsLimits = { MmsLimits.forSubscription(context, it) },
+    private val limits: (Int) -> MmsLimits,
     private val callbacks: MmsCallbackStore = MmsCallbackStore(context),
     private val currentRoutes: () -> List<SimRoute> = { routes },
     private val mayIssueEffect: () -> Boolean = { true },
-    /** Test seam: replaces the platform image encoder used by [MmsImageFitter]. */
-    internal val fitEncoder: ((File, Int, Int, File) -> File)? = null,
+    /** Test seam: replaces the platform image encoder used by [MmsImageFitter]. Required, so the public constructor never competes with it. */
+    private val fitEncoder: ((File, Int, Int, File) -> File)?,
 ) {
+    constructor(
+        context: Context, client: NativeClientInterface, carrier: MmsCarrier,
+        routes: List<SimRoute>, sendPermissionGranted: Boolean, enabled: Boolean,
+        limits: (Int) -> MmsLimits = { MmsLimits.forSubscription(context, it) },
+        callbacks: MmsCallbackStore = MmsCallbackStore(context),
+        currentRoutes: () -> List<SimRoute> = { routes },
+        mayIssueEffect: () -> Boolean = { true },
+    ) : this(context, client, carrier, routes, sendPermissionGranted, enabled, limits, callbacks, currentRoutes, mayIssueEffect, null)
+
     fun dispatch(limit: Int = SmsDispatcher.MAX_COMMANDS_PER_RUN): DispatchSummary = synchronized(DISPATCH_LOCK) {
         var submitted = 0; var refused = 0; var waiting = 0; var permits = 0; var fitPreparations = 0; var more = false
         // A fit-budget exhaustion continues only when this dispatch changed something durable; see the return.

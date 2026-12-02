@@ -434,12 +434,12 @@ class GoogleMessagesLinkService : Service() {
         targetedBootstrap.kick()
         val schedule = synchronized(readinessLock) {
             if (readinessScheduled) {
-                if (!readinessPending) readinessQueuedTrigger = trigger
+                if (!readinessPending && SyncDiagnostics.enabled) readinessQueuedTrigger = trigger
                 readinessPending = true
                 false
             } else {
                 readinessScheduled = true
-                readinessTrigger = trigger
+                if (SyncDiagnostics.enabled) readinessTrigger = trigger
                 true
             }
         }
@@ -462,7 +462,7 @@ class GoogleMessagesLinkService : Service() {
             val rerun = synchronized(readinessLock) {
                 if (readinessPending) {
                     readinessPending = false
-                    readinessTrigger = readinessQueuedTrigger
+                    if (SyncDiagnostics.enabled) readinessTrigger = readinessQueuedTrigger
                     true
                 } else {
                     readinessScheduled = false
@@ -485,7 +485,7 @@ class GoogleMessagesLinkService : Service() {
         // Recording is read once; with diagnostics off the pass allocates nothing and takes no extra lock.
         val indexTap = if (SyncDiagnostics.enabled) IndexOutcomeTap() else null
         val trigger = if (indexTap != null) synchronized(readinessLock) { readinessTrigger } else READINESS_TRIGGER_OTHER
-        val startedAt = deps.elapsedRealtime()
+        val startedAt = if (indexTap != null) deps.elapsedRealtime() else 0L
         var success = false
         try {
             val generation = lifecycleGeneration
