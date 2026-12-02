@@ -1477,6 +1477,10 @@ button.message-reply-context:focus-visible { outline: 2px solid var(--peppy-focu
 }
 .destructive-button:focus-visible { outline: 2px solid var(--peppy-focus); outline-offset: 2px; }
 @media (forced-colors: active) {
+  .primary-button,
+  .primary-button:hover:not(:disabled) { forced-color-adjust: none; background: Highlight; color: HighlightText; border-color: Highlight; }
+  .primary-button:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+  .primary-button:disabled { forced-color-adjust: none; opacity: 1; background: ButtonFace; color: GrayText; border-color: GrayText; }
   .destructive-button,
   .destructive-button:hover:not(:disabled) { background: ButtonFace; color: ButtonText; border-color: ButtonText; }
   .destructive-button:disabled { background: ButtonFace; color: GrayText; border-color: GrayText; }
