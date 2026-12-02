@@ -1,36 +1,29 @@
 const CACHE_DATABASE_SUFFIX = "-remembered-unlock-v1";
-const CACHE_VERSION = 2;
+const DATABASE_VERSION = 2;
+const RECORD_VERSION = 3;
 const RECORD_STORE = "records";
 const KEY_STORE = "keys";
 const CURRENT_KEY = "current";
-const SESSION_PATH = "/hosted/v1/web/app-session";
-const ACCOUNT_PATH = "/hosted/v1/web/app-account";
-const SESSION_TIMEOUT_MS = 5_000;
 const OPERATION_TIMEOUT_MS = 10_000;
 const MAX_WRAPPED_IDENTITY_BYTES = 64 * 1024;
 const MAX_PASSPHRASE_BYTES = 4_096;
 const AES_GCM_TAG_BYTES = 16;
 const MAX_CIPHERTEXT_BYTES = MAX_PASSPHRASE_BYTES + AES_GCM_TAG_BYTES;
-const ACCOUNT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 interface RememberedUnlockOptions {
   origin: string;
-  fetch: typeof fetch;
   crypto?: Crypto;
 }
 
 interface StoredRecovery {
-  version: 2;
-  accountId: string;
+  version: 3;
   vaultId: string;
   origin: string;
   identityDigest: ArrayBuffer;
   iv: ArrayBuffer;
   ciphertext: ArrayBuffer;
 }
-
-type SessionResult = { kind: "authenticated"; accountId: string } | { kind: "clear" } | { kind: "transient" };
-type AccountResult = { kind: "authenticated"; accountId: string; vaultId: string } | { kind: "clear" } | { kind: "transient" };
 
 interface WrappedIdentity {
   vaultId: string;
@@ -61,8 +54,7 @@ function validBytes(value: unknown, length?: number): value is ArrayBuffer {
 function validRecovery(value: unknown): value is StoredRecovery {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const recovery = value as Partial<StoredRecovery>;
-  return recovery.version === CACHE_VERSION && typeof recovery.accountId === "string" && ACCOUNT_ID.test(recovery.accountId)
-    && typeof recovery.vaultId === "string" && ACCOUNT_ID.test(recovery.vaultId)
+  return recovery.version === RECORD_VERSION && typeof recovery.vaultId === "string" && UUID.test(recovery.vaultId)
     && typeof recovery.origin === "string" && validBytes(recovery.identityDigest, 32)
     && validBytes(recovery.iv, 12) && validBytes(recovery.ciphertext)
     && recovery.ciphertext.byteLength >= AES_GCM_TAG_BYTES && recovery.ciphertext.byteLength <= MAX_CIPHERTEXT_BYTES;
@@ -76,7 +68,7 @@ function parseWrappedIdentity(value: string): WrappedIdentity | undefined {
     const metadata = (parsed as { metadata?: unknown }).metadata;
     if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return undefined;
     const vaultId = (metadata as { vaultId?: unknown }).vaultId;
-    return typeof vaultId === "string" && ACCOUNT_ID.test(vaultId) ? { vaultId } : undefined;
+    return typeof vaultId === "string" && UUID.test(vaultId) ? { vaultId } : undefined;
   } catch {
     return undefined;
   }
@@ -91,12 +83,12 @@ function sameBytes(left: ArrayBuffer, right: ArrayBuffer): boolean {
   return difference === 0;
 }
 
-function associatedData(accountId: string, origin: string, identityDigest: ArrayBuffer): Uint8Array {
+function associatedData(vaultId: string, origin: string, identityDigest: ArrayBuffer): Uint8Array {
   const digest = [...new Uint8Array(identityDigest)].map(byte => byte.toString(16).padStart(2, "0")).join("");
-  return new TextEncoder().encode(`peppy.remembered-unlock.v${CACHE_VERSION}\0${accountId}\0${origin}\0${digest}`);
+  return new TextEncoder().encode(`peppy.remembered-unlock.v${RECORD_VERSION}\0${vaultId}\0${origin}\0${digest}`);
 }
 
-export type RememberOutcome = { remember: "saved" } | { remember: "failed"; reason: "no-account-session" | "unavailable" };
+export type RememberOutcome = { remember: "saved" | "failed" };
 export type BrowserUnlockResult = RememberOutcome | { remember: "skipped" };
 
 export class RememberedUnlock {
@@ -108,7 +100,7 @@ export class RememberedUnlock {
   private storageTail: Promise<void> = Promise.resolve();
   private fence = 0;
 
-  public constructor(databaseName: string, private readonly options: RememberedUnlockOptions) {
+  public constructor(databaseName: string, options: RememberedUnlockOptions) {
     this.origin = new URL(options.origin).origin;
     this.databaseName = `${databaseName}${CACHE_DATABASE_SUFFIX}`;
     this.crypto = options.crypto ?? globalThis.crypto;
@@ -116,7 +108,7 @@ export class RememberedUnlock {
 
   public async remember(wrappedIdentity: string, passphrase: string, signal?: AbortSignal): Promise<RememberOutcome> {
     const controller = new AbortController();
-    const unavailable: RememberOutcome = { remember: "failed", reason: "unavailable" };
+    const unavailable: RememberOutcome = { remember: "failed" };
     let transaction: IDBTransaction | undefined;
     let completion: Promise<void> | undefined;
     const cancelled = new Promise<RememberOutcome>(resolve => {
@@ -148,41 +140,32 @@ export class RememberedUnlock {
     const phrase = new TextEncoder().encode(passphrase);
     if (!identity || phrase.byteLength > MAX_PASSPHRASE_BYTES) {
       phrase.fill(0);
-      return { remember: "failed", reason: "unavailable" };
+      return { remember: "failed" };
     }
-    const session = await this.authenticatedOwner(identity.vaultId);
-    if (signal.aborted) { phrase.fill(0); return { remember: "failed", reason: "unavailable" }; }
-    if (session.kind === "clear") {
+    if (signal.aborted || !this.crypto) {
       phrase.fill(0);
-      await this.clear();
-      return { remember: "failed", reason: "no-account-session" };
-    }
-    if (session.kind !== "authenticated" || !this.crypto) {
-      phrase.fill(0);
-      return { remember: "failed", reason: "unavailable" };
+      return { remember: "failed" };
     }
 
     try {
       const identityDigest = await this.crypto.subtle.digest("SHA-256", new TextEncoder().encode(wrappedIdentity));
       const key = await this.crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
       const iv = this.crypto.getRandomValues(new Uint8Array(12));
-      const aad = associatedData(session.accountId, this.origin, identityDigest);
-      const ciphertext = await this.crypto.subtle.encrypt(
-        { name: "AES-GCM", iv: copyBuffer(iv), additionalData: copyBuffer(aad) },
-        key,
-        copyBuffer(phrase),
-      );
+      const aad = associatedData(identity.vaultId, this.origin, identityDigest);
+      let ciphertext: ArrayBuffer;
+      try {
+        ciphertext = await this.crypto.subtle.encrypt(
+          { name: "AES-GCM", iv: copyBuffer(iv), additionalData: copyBuffer(aad) },
+          key,
+          phrase,
+        );
+      } finally {
+        phrase.fill(0);
+      }
       return await this.enqueue(async (): Promise<RememberOutcome> => {
-        if (fence !== this.fence) return { remember: "failed", reason: "unavailable" };
-        const current = await this.authenticatedOwner(identity.vaultId);
-        if (current.kind === "clear") {
-          await this.deleteDirect();
-          return { remember: "failed", reason: "no-account-session" };
-        }
-        if (current.kind !== "authenticated" || current.accountId !== session.accountId || fence !== this.fence) return { remember: "failed", reason: "unavailable" };
+        if (fence !== this.fence) return { remember: "failed" };
         const recovery: StoredRecovery = {
-          version: CACHE_VERSION,
-          accountId: session.accountId,
+          version: RECORD_VERSION,
           vaultId: identity.vaultId,
           origin: this.origin,
           identityDigest: copyBuffer(identityDigest),
@@ -190,7 +173,7 @@ export class RememberedUnlock {
           ciphertext: copyBuffer(ciphertext),
         };
         const database = await this.open();
-        if (signal.aborted || fence !== this.fence) return { remember: "failed", reason: "unavailable" };
+        if (signal.aborted || fence !== this.fence) return { remember: "failed" };
         const transaction = database.transaction([RECORD_STORE, KEY_STORE], "readwrite", { durability: "strict" });
         const completion = transactionDone(transaction);
         onTransaction(transaction, completion);
@@ -200,7 +183,7 @@ export class RememberedUnlock {
         return { remember: "saved" };
       });
     } catch {
-      return { remember: "failed", reason: "unavailable" };
+      return { remember: "failed" };
     } finally {
       phrase.fill(0);
     }
@@ -213,18 +196,13 @@ export class RememberedUnlock {
   private async recoverInternal(wrappedIdentity: string): Promise<string | undefined> {
     const fence = this.fence;
     const identity = parseWrappedIdentity(wrappedIdentity);
-    if (!identity) return undefined;
+    if (!identity) { await this.clear(); return undefined; }
     const recovery = await this.readRecovery();
-    if (fence !== this.fence || !recovery || !this.crypto) return undefined;
-    const session = await this.authenticatedOwner(identity.vaultId);
-    if (session.kind === "clear" || (session.kind === "authenticated" && session.accountId !== recovery.accountId)) {
-      await this.clear();
-      return undefined;
-    }
-    if (session.kind !== "authenticated" || fence !== this.fence) return undefined;
+    if (fence !== this.fence || !recovery) return undefined;
+    if (!this.crypto) { await this.clear(); return undefined; }
     try {
       const identityDigest = await this.crypto.subtle.digest("SHA-256", new TextEncoder().encode(wrappedIdentity));
-      if (fence !== this.fence || recovery.origin !== this.origin || !sameBytes(recovery.identityDigest, identityDigest)) {
+      if (fence !== this.fence || recovery.origin !== this.origin || recovery.vaultId !== identity.vaultId || !sameBytes(recovery.identityDigest, identityDigest)) {
         await this.clear();
         return undefined;
       }
@@ -237,7 +215,7 @@ export class RememberedUnlock {
         {
           name: "AES-GCM",
           iv: recovery.iv,
-          additionalData: copyBuffer(associatedData(recovery.accountId, recovery.origin, recovery.identityDigest)),
+          additionalData: copyBuffer(associatedData(recovery.vaultId, recovery.origin, recovery.identityDigest)),
         },
         key,
         recovery.ciphertext,
@@ -245,11 +223,7 @@ export class RememberedUnlock {
       const phrase = new Uint8Array(plaintext);
       try {
         const passphrase = new TextDecoder("utf-8", { fatal: true }).decode(phrase);
-        const current = await this.authenticatedOwner(identity.vaultId);
-        if (fence !== this.fence || current.kind !== "authenticated" || current.accountId !== recovery.accountId) {
-          if (current.kind === "clear") await this.clear();
-          return undefined;
-        }
+        if (fence !== this.fence) return undefined;
         return passphrase;
       } finally {
         phrase.fill(0);
@@ -263,75 +237,6 @@ export class RememberedUnlock {
   public async clear(): Promise<void> {
     this.fence += 1;
     await this.withDeadline(() => this.enqueue(() => this.deleteDirect()));
-  }
-
-  public async validate(): Promise<void> {
-    await this.withDeadline(() => this.validateInternal()).catch(() => undefined);
-  }
-
-  private async validateInternal(): Promise<void> {
-    const recovery = await this.readRecovery();
-    if (!recovery) return;
-    const session = await this.authenticatedOwner(recovery.vaultId);
-    if (session.kind === "clear" || (session.kind === "authenticated" && session.accountId !== recovery.accountId)) await this.clear();
-  }
-
-  private async session(): Promise<SessionResult> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), SESSION_TIMEOUT_MS);
-    try {
-      const response = await this.options.fetch(new URL(SESSION_PATH, this.origin).toString(), {
-        credentials: "include",
-        cache: "no-store",
-        redirect: "error",
-        signal: controller.signal,
-      });
-      if (response.status === 401) return { kind: "clear" };
-      if (!response.ok) return { kind: "transient" };
-      const value: unknown = await response.json();
-      if (!value || typeof value !== "object" || Array.isArray(value)) return { kind: "transient" };
-      const session = value as { signed_in?: unknown; account_id?: unknown };
-      if (session.signed_in === false) return { kind: "clear" };
-      if (session.signed_in !== true || typeof session.account_id !== "string" || !ACCOUNT_ID.test(session.account_id)) return { kind: "transient" };
-      return { kind: "authenticated", accountId: session.account_id };
-    } catch {
-      return { kind: "transient" };
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  private async authenticatedOwner(vaultId: string): Promise<SessionResult> {
-    const session = await this.session();
-    if (session.kind !== "authenticated") return session;
-    const account = await this.account();
-    if (account.kind !== "authenticated") return account;
-    return account.accountId === session.accountId && account.vaultId === vaultId ? session : { kind: "clear" };
-  }
-
-  private async account(): Promise<AccountResult> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), SESSION_TIMEOUT_MS);
-    try {
-      const response = await this.options.fetch(new URL(ACCOUNT_PATH, this.origin).toString(), {
-        credentials: "include",
-        cache: "no-store",
-        redirect: "error",
-        signal: controller.signal,
-      });
-      if (response.status === 401) return { kind: "clear" };
-      if (!response.ok) return { kind: "transient" };
-      const value: unknown = await response.json();
-      if (!value || typeof value !== "object" || Array.isArray(value)) return { kind: "transient" };
-      const account = value as { account_id?: unknown; vault_id?: unknown };
-      if (typeof account.account_id !== "string" || !ACCOUNT_ID.test(account.account_id)
-        || typeof account.vault_id !== "string" || !ACCOUNT_ID.test(account.vault_id)) return { kind: "transient" };
-      return { kind: "authenticated", accountId: account.account_id, vaultId: account.vault_id };
-    } catch {
-      return { kind: "transient" };
-    } finally {
-      clearTimeout(timer);
-    }
   }
 
   private async readRecovery(): Promise<StoredRecovery | undefined> {
@@ -390,7 +295,7 @@ export class RememberedUnlock {
   private open(): Promise<IDBDatabase> {
     if (this.database) return Promise.resolve(this.database);
     this.opening ??= new Promise((resolve, reject) => {
-      const request = indexedDB.open(this.databaseName, CACHE_VERSION);
+      const request = indexedDB.open(this.databaseName, DATABASE_VERSION);
       request.onupgradeneeded = () => {
         if (!request.result.objectStoreNames.contains(RECORD_STORE)) request.result.createObjectStore(RECORD_STORE);
         if (!request.result.objectStoreNames.contains(KEY_STORE)) request.result.createObjectStore(KEY_STORE);

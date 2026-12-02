@@ -1199,7 +1199,7 @@ describe("MCP authorization routing", () => {
     const snapshot = await fixtureBridge.load_state();
     const locked = { ...snapshot, mode: "browser" as const, deviceRole: "owner" as const, sessionScopeId: "session-a", encryption: { ...snapshot.encryption, state: "locked" as const } };
     const load = vi.spyOn(bridge, "load_state").mockResolvedValue(locked);
-    bridge.unlock_with_passphrase = vi.fn().mockResolvedValue({ remember: "failed", reason: "no-account-session" });
+    bridge.unlock_with_passphrase = vi.fn().mockResolvedValue({ remember: "failed" });
     vi.spyOn(bridge, "mcp_authorization").mockResolvedValue({ id: "request-1", clientName: "Claude", requestedScopes: ["conversations:read"], serverOrigin: "https://push.example.com", resource: "https://push.example.com/mcp", clientId: "client-1", redirectOrigin: "https://client.example", redirectIsLoopback: false });
     vi.spyOn(bridge, "mcp_status").mockResolvedValue({ vaultId: "11111111-1111-4111-8111-111111111111", available: true, serverOrigin: "https://push.example.com", hosted: true, device: null });
     try {
@@ -1213,39 +1213,16 @@ describe("MCP authorization routing", () => {
       const consent = await screen.findByRole("dialog", { name: "Authorize MCP client" });
       expect(consent.closest("#conversation-pane")).toBeNull();
       expect(document.getElementById("browser-unlock-remember-failed")?.closest("#conversation-pane")).toBeNull();
-      expect(document.getElementById("browser-unlock-remember-failed")).toHaveTextContent("Peppy couldn't remember your key phrase on this browser");
-      expect(document.getElementById("browser-unlock-remember-failed")).not.toHaveTextContent("Sign in to Peppy with this vault's account");
+      const notice = document.getElementById("browser-unlock-remember-failed")!;
+      expect(notice.querySelector("p")?.textContent).toBe("Peppy couldn't remember your key phrase on this browser, so you'll be asked again next time.");
+      expect(notice).toHaveAttribute("data-app-notice-severity", "warning");
+      expect(notice).not.toHaveAttribute("data-remember-failed-reason");
+      expect(within(notice).getAllByRole("button")).toHaveLength(1);
+      fireEvent.click(within(notice).getByRole("button", { name: "Dismiss" }));
+      expect(document.getElementById("browser-unlock-remember-failed")).toBeNull();
+      expect(document.getElementById("browser-unlock-remember-failed-sign-in")).toBeNull();
     } finally {
       delete bridge.unlock_with_passphrase;
-    }
-  });
-
-  it("shows a single-flight sign-in failure in the remember notice", async () => {
-    const snapshot = await fixtureBridge.load_state();
-    const locked = { ...snapshot, mode: "browser" as const, encryption: { ...snapshot.encryption, state: "locked" as const } };
-    const load = vi.spyOn(bridge, "load_state").mockResolvedValue(locked);
-    bridge.unlock_with_passphrase = vi.fn().mockResolvedValue({ remember: "failed", reason: "no-account-session" });
-    const attempt = deferred<void>();
-    bridge.hosted_app_sign_in = vi.fn().mockReturnValue(attempt.promise);
-    try {
-      render(<App hostKind="browser" fixedOrigin="https://community.example" />);
-      await screen.findByRole("dialog", { name: "Unlock Peppy" });
-      fireEvent.change(screen.getByLabelText("Vault key phrase"), { target: { value: "phrase" } });
-      fireEvent.submit(document.getElementById("browser-unlock-modal-form")!);
-      await waitFor(() => expect(bridge.unlock_with_passphrase).toHaveBeenCalled());
-      load.mockResolvedValue({ ...locked, encryption: { ...locked.encryption, state: "unlocked" } });
-      await act(async () => hint?.());
-      const button = await screen.findByRole("button", { name: "Sign in to Peppy" });
-      fireEvent.click(button);
-      fireEvent.click(button);
-      expect(bridge.hosted_app_sign_in).toHaveBeenCalledOnce();
-      expect(button).toBeDisabled();
-      await act(async () => attempt.reject(new Error("offline")));
-      expect(document.getElementById("browser-unlock-remember-failed")).toHaveTextContent("Peppy couldn't open sign-in. Try again.");
-      expect(button).toBeEnabled();
-    } finally {
-      delete bridge.unlock_with_passphrase;
-      delete bridge.hosted_app_sign_in;
     }
   });
 

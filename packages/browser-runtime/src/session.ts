@@ -27,7 +27,6 @@ export interface RememberedUnlockLifecycle {
   remember(wrappedIdentity: string, passphrase: string, signal?: AbortSignal): Promise<RememberOutcome>;
   recover(wrappedIdentity: string): Promise<string | undefined>;
   clear(): Promise<void>;
-  validate(): Promise<void>;
 }
 
 export interface BrowserSessionOptions {
@@ -171,10 +170,6 @@ export class BrowserSession {
   public async clearRememberedUnlock(): Promise<void> {
     this.rememberedUnlockGeneration += 1;
     await this.options.rememberedUnlock?.clear();
-  }
-
-  public async validateRememberedUnlock(): Promise<void> {
-    await this.options.rememberedUnlock?.validate().catch(() => undefined);
   }
 
   private async unlockWithPassphrase(passphrase: string, signal: AbortSignal | undefined, remember: boolean, rememberedUnlockGeneration: number): Promise<void> {
@@ -517,8 +512,8 @@ export class BrowserSession {
 
   private rememberUnlock(passphrase: string, generation: number, signal?: AbortSignal): Promise<RememberOutcome> {
     const wrappedIdentity = this.wrappedIdentity;
-    if (!wrappedIdentity || generation !== this.rememberedUnlockGeneration || !this.options.rememberedUnlock) return Promise.resolve({ remember: "failed", reason: "unavailable" });
-    return this.options.rememberedUnlock.remember(wrappedIdentity, passphrase, signal).catch(() => ({ remember: "failed", reason: "unavailable" }));
+    if (!wrappedIdentity || generation !== this.rememberedUnlockGeneration || !this.options.rememberedUnlock) return Promise.resolve({ remember: "failed" });
+    return this.options.rememberedUnlock.remember(wrappedIdentity, passphrase, signal).catch(() => ({ remember: "failed" }));
   }
 
   private rekeyRememberedUnlock(previousWrappedIdentity: string, passphrase: string, generation: number): void {

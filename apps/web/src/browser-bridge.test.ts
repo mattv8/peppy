@@ -1,8 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { HistorySearchAttemptInput, StartHistorySearchInput } from "@peppy/desktop-ui/bridge-contracts";
 import { BrowserBridge, parseVaultRequestSnapshot } from "./browser-bridge";
-import { appSessionRenewal } from "./app-session-renewal";
-import * as hostedAuth from "./newhosted-app-auth";
 
 const originalCreateObjectURL = Object.getOwnPropertyDescriptor(URL, "createObjectURL");
 const originalRevokeObjectURL = Object.getOwnPropertyDescriptor(URL, "revokeObjectURL");
@@ -55,20 +53,23 @@ function installLocalStorage(): { storage: Storage; restore(): void } {
 
 describe("BrowserBridge", () => {
   it.each([
-    [{ remember: "saved" }, { remember: "saved" }],
-    [{ remember: "skipped" }, { remember: "skipped" }],
-    [{ remember: "failed", reason: "no-account-session" }, { remember: "failed", reason: "no-account-session" }],
-    [{ remember: "failed", reason: "unavailable" }, { remember: "failed", reason: "unavailable" }],
-    [undefined, { remember: "skipped" }],
-    [{ remember: "saved", reason: "extra" }, { remember: "failed", reason: "unavailable" }],
-    [null, { remember: "failed", reason: "unavailable" }],
-  ])("validates unlock result %s", async (value, expected) => {
+    [true, undefined, { remember: "failed" }],
+    [false, undefined, { remember: "skipped" }],
+    [true, { remember: "saved" }, { remember: "saved" }],
+    [true, { remember: "saved", extra: 1 }, { remember: "saved" }],
+    [true, { remember: "failed" }, { remember: "failed" }],
+    [true, { remember: "failed", reason: "no-account-session" }, { remember: "failed" }],
+    [false, { remember: "skipped" }, { remember: "skipped" }],
+    [true, null, { remember: "failed" }],
+    [true, "saved", { remember: "failed" }],
+    [true, { remember: "bogus" }, { remember: "failed" }],
+  ])("maps unlock reply with remember=%s and %j", async (remember, value, expected) => {
     const port = new TestPort();
     const bridge = new BrowserBridge(port as unknown as MessagePort);
-    const result = bridge.unlock_with_passphrase("phrase", true);
-    expect(port.sent[0]).toEqual({ id: 1, command: "unlock", args: { passphrase: "phrase", remember: true } });
+    const result = bridge.unlock_with_passphrase("phrase", remember);
+    expect(port.sent[0]).toEqual({ id: 1, command: "unlock", args: { passphrase: "phrase", remember } });
     port.reply({ id: 1, ok: true, value });
-    await expect(result).resolves.toEqual(expected);
+    expect(await result).toStrictEqual(expected);
   });
 
   it.each(["unlock-failed", "busy"])("preserves unlock rejection %s", async code => {
@@ -79,115 +80,6 @@ describe("BrowserBridge", () => {
     await expect(result).rejects.toMatchObject({ code });
   });
 
-  it.each([
-    [200, { signed_in: true, account_id: "123e4567-e89b-12d3-a456-426614174000" }, "available"],
-    [200, { signed_in: false }, "no-account-session"],
-    [401, null, "no-account-session"],
-    [500, null, "unsupported"],
-    [200, { signed_in: true, account_id: "invalid" }, "unsupported"],
-    [200, { signed_in: "true" }, "unsupported"],
-  ])("checks hosted session availability (%s, %j)", async (status, body, expected) => {
-    vi.spyOn(hostedAuth, "fetchHostedWebConfig").mockResolvedValue({ apiOrigin: "https://api.example.test", accountUrl: "https://account.example.test/" });
-    const fetch = vi.fn(async () => new Response(JSON.stringify(body), { status }));
-    vi.stubGlobal("fetch", fetch);
-    try {
-      const bridge = new BrowserBridge(new TestPort() as unknown as MessagePort);
-      await expect(bridge.remember_availability()).resolves.toBe(expected);
-      expect(fetch).toHaveBeenCalledWith("/hosted/v1/web/app-session", expect.objectContaining({ credentials: "include", cache: "no-store" }));
-    } finally { vi.restoreAllMocks(); vi.unstubAllGlobals(); }
-  });
-
-  it("fails closed for absent hosted config and network errors", async () => {
-    const config = vi.spyOn(hostedAuth, "fetchHostedWebConfig").mockResolvedValue(undefined);
-    const fetch = vi.fn().mockRejectedValue(new Error("offline"));
-    vi.stubGlobal("fetch", fetch);
-    try {
-      const bridge = new BrowserBridge(new TestPort() as unknown as MessagePort);
-      await expect(bridge.remember_availability()).resolves.toBe("unsupported");
-      await expect(bridge.hosted_app_sign_in()).rejects.toMatchObject({ code: "unsupported" });
-      expect(fetch).not.toHaveBeenCalled();
-      config.mockResolvedValue({ apiOrigin: "https://api.example.test", accountUrl: "https://account.example.test/" });
-      await expect(bridge.remember_availability()).resolves.toBe("unsupported");
-    } finally { vi.restoreAllMocks(); vi.unstubAllGlobals(); }
-  });
-
-  it("starts hosted sign-in within an auth transition", async () => {
-    const config = { apiOrigin: "https://api.example.test", accountUrl: "https://account.example.test/" };
-    vi.spyOn(hostedAuth, "fetchHostedWebConfig").mockResolvedValue(config);
-    const begin = vi.spyOn(hostedAuth, "beginHostedAuthorization").mockResolvedValue();
-    const transition = vi.spyOn(appSessionRenewal, "duringAuthTransition").mockImplementation(async action => { expect(begin).not.toHaveBeenCalled(); await action(); });
-    try {
-      await new BrowserBridge(new TestPort() as unknown as MessagePort).hosted_app_sign_in();
-      expect(transition).toHaveBeenCalledWith(expect.any(Function), { persistsUntilUnload: true });
-      expect(begin).toHaveBeenCalledWith(config);
-    } finally { vi.restoreAllMocks(); }
-  });
-
-  it("coalesces concurrent hosted sign-in attempts and retries after failure", async () => {
-    const config = { apiOrigin: "https://api.example.test", accountUrl: "https://account.example.test/" };
-    let finish: (() => void) | undefined;
-    const configFetch = vi.spyOn(hostedAuth, "fetchHostedWebConfig").mockResolvedValue(config);
-    const begin = vi.spyOn(hostedAuth, "beginHostedAuthorization").mockImplementation(() => new Promise(resolve => { finish = resolve; }));
-    vi.spyOn(appSessionRenewal, "duringAuthTransition").mockImplementation(async action => { await action(); });
-    try {
-      const bridge = new BrowserBridge(new TestPort() as unknown as MessagePort);
-      const first = bridge.hosted_app_sign_in();
-      const second = bridge.hosted_app_sign_in();
-      expect(second).toBe(first);
-      await vi.waitFor(() => expect(begin).toHaveBeenCalledTimes(1));
-      expect(configFetch).toHaveBeenCalledTimes(1);
-      finish?.();
-      await first;
-      begin.mockRejectedValueOnce(new Error("navigation failed"));
-      await expect(bridge.hosted_app_sign_in()).rejects.toThrow("Peppy couldn't open sign-in. Try again.");
-      begin.mockResolvedValueOnce();
-      await expect(bridge.hosted_app_sign_in()).resolves.toBeUndefined();
-    } finally { vi.restoreAllMocks(); }
-  });
-
-  it("navigates once with the challenge for the coalesced pending authorization", async () => {
-    const storage = new Map<string, string>();
-    const assign = vi.fn();
-    let finishDigest: ((value: ArrayBuffer) => void) | undefined;
-    const digest = vi.fn(() => new Promise<ArrayBuffer>(resolve => { finishDigest = resolve; }));
-    vi.stubGlobal("location", { href: "https://app.example.test/", assign });
-    vi.stubGlobal("sessionStorage", {
-      getItem: (key: string) => storage.get(key) ?? null,
-      setItem: (key: string, value: string) => storage.set(key, value),
-      removeItem: (key: string) => storage.delete(key),
-    });
-    vi.stubGlobal("crypto", { getRandomValues: (bytes: Uint8Array) => bytes.fill(1), subtle: { digest } });
-    vi.spyOn(hostedAuth, "fetchHostedWebConfig").mockResolvedValue({ apiOrigin: "https://api.example.test", accountUrl: "https://account.example.test/" });
-    vi.spyOn(appSessionRenewal, "duringAuthTransition").mockImplementation(async action => { await action(); });
-    try {
-      const bridge = new BrowserBridge(new TestPort() as unknown as MessagePort);
-      const first = bridge.hosted_app_sign_in();
-      const second = bridge.hosted_app_sign_in();
-      expect(second).toBe(first);
-      await vi.waitFor(() => expect(digest).toHaveBeenCalledTimes(1));
-      expect(storage.size).toBe(0);
-      finishDigest?.(new Uint8Array(32).fill(2).buffer);
-      await Promise.all([first, second]);
-      expect(assign).toHaveBeenCalledTimes(1);
-      expect(storage.size).toBe(1);
-      const saved = JSON.parse(storage.get("peppy.hosted-app-auth.v1") ?? "");
-      const url = new URL(assign.mock.calls[0][0]);
-      expect(digest).toHaveBeenCalledWith("SHA-256", new TextEncoder().encode(saved.verifier));
-      expect(url.searchParams.get("state")).toBe(saved.state);
-      expect(url.searchParams.get("challenge")).toBe(btoa(String.fromCharCode(...new Uint8Array(32).fill(2))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""));
-    } finally { vi.restoreAllMocks(); vi.unstubAllGlobals(); }
-  });
-
-  it("bounds availability even if the session request never settles", async () => {
-    vi.useFakeTimers();
-    vi.spyOn(hostedAuth, "fetchHostedWebConfig").mockResolvedValue({ apiOrigin: "https://api.example.test", accountUrl: "https://account.example.test/" });
-    vi.stubGlobal("fetch", vi.fn(() => new Promise(() => undefined)));
-    try {
-      const result = new BrowserBridge(new TestPort() as unknown as MessagePort).remember_availability();
-      await vi.advanceTimersByTimeAsync(5_000);
-      await expect(result).resolves.toBe("unsupported");
-    } finally { vi.restoreAllMocks(); vi.unstubAllGlobals(); }
-  });
   it("passes the worker-selected icon to forwarded browser notifications", () => {
     const port = new TestPort();
     const original = globalThis.Notification;

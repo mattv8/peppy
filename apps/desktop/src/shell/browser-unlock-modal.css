@@ -12,8 +12,12 @@
   border-radius: var(--peppy-control-radius);
 }
 
-#browser-unlock-modal-remember-group { display: grid; gap: 4px; }
-#browser-unlock-modal-remember-loading { min-height: 64px; }
+.browser-unlock-panel label[for="browser-unlock-modal-passphrase"] { margin-bottom: -4px; }
+#browser-unlock-modal-remember-group { display: grid; grid-template-columns: auto 1fr; column-gap: 8px; row-gap: 2px; align-items: center; margin-top: 4px; }
+#browser-unlock-modal-remember { margin: 0; accent-color: var(--peppy-accent); }
+#browser-unlock-modal-remember-warning { grid-column: 2; }
+#browser-unlock-modal-remember-label { cursor: pointer; }
+#browser-unlock-modal-remember:disabled + #browser-unlock-modal-remember-label { color: var(--peppy-text-secondary); cursor: default; }
 #browser-unlock-modal-error:empty { display: contents; }
 
 .browser-unlock-panel .peppy-modal-actions {
@@ -35,8 +39,10 @@
     min-height: 44px;
   }
   .browser-unlock-panel input[type="password"] { font-size: 16px; }
+  #browser-unlock-modal-remember-label { min-height: 44px; display: flex; align-items: center; }
 }
 
 @media (forced-colors: active) {
   .browser-unlock-mcp-context { color: CanvasText; background: Canvas; border-color: CanvasText; }
+  #browser-unlock-modal-remember { accent-color: auto; }
 }
