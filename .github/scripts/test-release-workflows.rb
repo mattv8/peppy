@@ -244,7 +244,7 @@ assert.call(link_prep && link_prep['working-directory'] == 'apps/android' && lin
 assert.call(link_test && Shellwords.shellsplit(link_test.fetch('run')) == link_argv && link_test['working-directory'] == 'apps/android' && link_job.fetch('timeout-minutes') == 35 && link_flag_count.call(link_job) == 2, 'the sideload link job must keep its watched link-on test with exact strict arguments, a 180 s stall / 1500 s cap, and a 35-minute job limit; the link flag appears exactly twice (prepare and test)')
 assert.call(android_ci_jobs.fetch('android-native-preparation').fetch('steps').any? { |step| step.fetch('run', '').include?('apps/android/googlemessages/test-build-aar.sh') }, 'Android native preparation must test the AAR build script')
 sideload_job = android_ci_jobs.fetch('android-sideload-unit-tests')
-assert.call(sideload_job.fetch('timeout-minutes') == 25, 'the default sideload job must keep its 25-minute limit above its 1080 s cap and setup')
+assert.call(sideload_job.fetch('timeout-minutes') == 35, 'the default sideload job must keep its 35-minute limit above its 1500 s cap and setup')
 Dir.mktmpdir('sideload-test-failure') do |fixture|
   project = File.join(fixture, 'apps', 'android')
   scripts = File.join(fixture, '.github', 'scripts')

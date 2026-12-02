@@ -110,8 +110,8 @@ if ! grep -Fq 'run-with-jvm-watchdog.sh 180 780' <<< "$debug_block" || ! grep -F
   echo 'debug unit tests must use the 180 s stall / 780 s cap watchdog inside a 20-minute job' >&2
   exit 1
 fi
-if ! grep -Fq 'run-with-jvm-watchdog.sh 300 1080' <<< "$sideload_block" || ! grep -Fq 'timeout-minutes: 25' <<< "$sideload_block"; then
-  echo 'sideload unit tests must use the 300 s stall / 1080 s cap watchdog inside a 25-minute job' >&2
+if ! grep -Fq 'run-with-jvm-watchdog.sh 300 1500' <<< "$sideload_block" || ! grep -Fq 'timeout-minutes: 35' <<< "$sideload_block"; then
+  echo 'sideload unit tests must use the 300 s stall / 1500 s cap watchdog inside a 35-minute job' >&2
   exit 1
 fi
 if ! grep -Fq 'run-with-jvm-watchdog.sh 180 1500' <<< "$link_block" || ! grep -Fq 'timeout-minutes: 35' <<< "$link_block"; then
