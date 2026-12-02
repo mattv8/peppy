@@ -67,11 +67,10 @@ pub(super) fn reset_capture_throttle() {
     CAPTURE_FAILURES.with(|slots| *slots.lock().unwrap() = [[None; REASON_COUNT]; STAGE_COUNT]);
 }
 
-/// Process-local, non-domain trace; zero when diagnostics are disabled.
+/// Process-local, non-domain trace for one foreground send. Allocated whether or not recording is
+/// on, so a send begun while off keeps a real trace once recording turns on mid-send. Emission
+/// still samples recording consent for every event.
 pub(crate) fn new_send_trace() -> u64 {
-    if !super::enabled() {
-        return 0;
-    }
     NEXT_TRACE
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
             value.checked_add(1)
@@ -383,5 +382,123 @@ mod tests {
             Reason::Failed,
             now + FAILURE_INTERVAL
         ));
+    }
+
+    fn draft_line_count(text: &str) -> usize {
+        text.lines()
+            .filter(|line| line.starts_with("event=37 "))
+            .count()
+    }
+
+    #[test]
+    fn a_full_queue_refusal_counts_as_dropped_and_keeps_the_cooldown_for_the_next_event() {
+        use super::super::recorder::{DiagnosticsLog, QUEUE_CAPACITY};
+        let dir = tempfile::tempdir().unwrap();
+        let log = DiagnosticsLog::new(dir.path().into(), "test".into());
+        log.set_enabled(true);
+        let generation = log.generation();
+        for index in 0..QUEUE_CAPACITY {
+            log.accept(format!(
+                "event=29 session=1 timestamp_ms={index} trace=0 29=1 19=1"
+            ));
+        }
+        assert_eq!(log.queued_records(), QUEUE_CAPACITY);
+        let slots = Mutex::new([[None; REASON_COUNT]; STAGE_COUNT]);
+        let now = Instant::now();
+        let send = |trace| {
+            emit(
+                Some(generation),
+                &slots,
+                now,
+                DraftEvent {
+                    trace,
+                    stage: Stage::Pull,
+                    reason: Reason::Failed,
+                    value: None,
+                },
+                |fields, admit| send_to(&log, generation, trace, fields, admit),
+            );
+        };
+
+        send(0);
+        assert_eq!(
+            log.status().dropped,
+            1,
+            "one refusal at capacity is one drop"
+        );
+        assert!(
+            slots.lock().unwrap()[Stage::Pull as usize][Reason::Failed as usize].is_none(),
+            "a capacity refusal consumes no cooldown"
+        );
+
+        log.process_pending();
+        assert_eq!(log.queued_records(), 0);
+        send(0);
+        assert_eq!(
+            log.status().dropped,
+            1,
+            "the next eligible event is admitted"
+        );
+        assert_eq!(log.queued_records(), 1);
+
+        log.process_pending();
+        let path = dir.path().join("export.txt");
+        log.export_to(&path).unwrap();
+        let text = std::fs::read_to_string(path).unwrap();
+        assert_eq!(draft_line_count(&text), 1);
+        assert!(text
+            .lines()
+            .any(|line| line.starts_with("event=24 ") && line.ends_with(" 34=1 35=1")));
+    }
+
+    #[test]
+    fn a_send_begun_while_off_keeps_a_foreground_trace_when_recording_turns_on() {
+        use super::super::recorder::DiagnosticsLog;
+        let dir = tempfile::tempdir().unwrap();
+        let log = DiagnosticsLog::new(dir.path().into(), "test".into());
+        // Allocated while recording is off: the trace is still real.
+        let trace = new_send_trace();
+        assert_ne!(trace, 0);
+        log.set_enabled(true);
+        let generation = log.generation();
+        let slots = Mutex::new([[None; REASON_COUNT]; STAGE_COUNT]);
+        let now = Instant::now();
+        let send = |trace| {
+            emit(
+                Some(generation),
+                &slots,
+                now,
+                DraftEvent {
+                    trace,
+                    stage: Stage::Put,
+                    reason: Reason::Failed,
+                    value: None,
+                },
+                |fields, admit| send_to(&log, generation, trace, fields, admit),
+            );
+        };
+
+        // A same-reason background failure takes the cooldown; the foreground one still records.
+        send(0);
+        send(0);
+        send(trace);
+        log.process_pending();
+        let path = dir.path().join("export.txt");
+        log.export_to(&path).unwrap();
+        let text = std::fs::read_to_string(path).unwrap();
+        let records: Vec<_> = text
+            .lines()
+            .filter(|line| line.starts_with("event=37 "))
+            .collect();
+        assert_eq!(records.len(), 2);
+        assert!(records
+            .iter()
+            .all(|line| super::super::recorder::is_valid_record(line)));
+        assert!(records
+            .iter()
+            .any(|line| line.contains(" trace=0 74=3 29=38")));
+        assert!(records
+            .iter()
+            .any(|line| line.contains(&format!(" trace={trace} 74=3 29=38"))));
     }
 }

@@ -23,16 +23,13 @@ use std::sync::{
 use tokio::time::{sleep, Duration};
 
 #[test]
-fn transient_preflight_and_post_queue_failure_have_distinct_stages() {
-    use crate::diagnostics::drafts::{record, Reason, Stage};
+fn preflight_failure_is_not_recorded_after_dispatch() {
     let guard = crate::diagnostics::start_capture();
     crate::record_preflight_failure(
         7,
         false,
         &BridgeError::new("server-unavailable", "transient"),
     );
-    record(8, Stage::Post, Reason::Accepted, None);
-    record(8, Stage::Queue, Reason::Failed, None);
     crate::record_preflight_failure(
         8,
         true,
@@ -48,7 +45,110 @@ fn transient_preflight_and_post_queue_failure_have_distinct_stages() {
             (stage, reason)
         })
         .collect();
-    assert_eq!(pairs, vec![(1, 24), (6, 14), (7, 38)]);
+    assert_eq!(pairs, vec![(1, 24)]);
+}
+
+#[tokio::test]
+async fn accepted_post_with_local_queue_failure_recovers_same_command() {
+    use crate::diagnostics::drafts::{Reason, Stage};
+    let client_slot = Arc::new(std::sync::Mutex::new(None::<peppy_client_core::Client>));
+    let server_slot = client_slot.clone();
+    let (origin, seen) = crate::contacts::tests::mock_server(move |method, path, body| {
+        if method == "PUT" && path.starts_with("/v1/drafts/") {
+            return (
+                200,
+                put_response(false, false, path.rsplit('/').next().unwrap()),
+            );
+        }
+        if method == "POST" && path.ends_with("/send") {
+            let client = server_slot.lock().unwrap().take().unwrap();
+            assert!(std::thread::spawn(move || {
+                let _guard = client.hold_store_lock_for_test().unwrap();
+                panic!("injected local store failure");
+            })
+            .join()
+            .is_err());
+            let command =
+                serde_json::from_str::<serde_json::Value>(body).unwrap()["command_id"].clone();
+            return (
+                200,
+                json!({"command_id": command, "duplicate": false}).to_string(),
+            );
+        }
+        (404, "{}".into())
+    })
+    .await;
+    let fixture = fixture_at(&origin);
+    let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+    unlock(&session, &fixture);
+    let gateway = known_gateway(&session);
+    let (target, _, pending) = synced_pending_draft(&session);
+    *client_slot.lock().unwrap() = Some(session.client.clone());
+    let capture = crate::diagnostics::start_capture();
+    let error = send_draft_for_window(
+        &state(&fixture),
+        &label(&target),
+        session.clone(),
+        pending_send_input(&target, &pending, &gateway),
+    )
+    .await
+    .unwrap_err();
+    let records = crate::diagnostics::finish_capture(capture);
+    assert_eq!(error.code, "draft-send-unconfirmed");
+    let pairs: Vec<_> = records
+        .iter()
+        .filter(|(event, _)| *event == 37)
+        .map(|(_, fields)| {
+            (
+                fields.iter().find(|(id, _)| *id == 74).unwrap().1,
+                fields.iter().find(|(id, _)| *id == 29).unwrap().1,
+            )
+        })
+        .collect();
+    assert!(pairs.contains(&(Stage::Post as i64, Reason::Accepted as i64)));
+    assert!(pairs.contains(&(Stage::Queue as i64, Reason::Failed as i64)));
+    assert!(pairs.contains(&(Stage::Preflight as i64, Reason::Ready as i64)));
+    assert_eq!(
+        pairs
+            .iter()
+            .filter(|(stage, _)| *stage == Stage::Preflight as i64)
+            .count(),
+        2
+    );
+    let requests = seen.lock().unwrap();
+    let posts: Vec<_> = requests
+        .iter()
+        .filter(|r| r.path.ends_with("/send"))
+        .collect();
+    assert_eq!(posts.len(), 1);
+    let command_id = serde_json::from_str::<serde_json::Value>(&posts[0].body).unwrap()
+        ["command_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    drop(requests);
+    drop(session);
+    let reopened = open(&fixture, &fixture.binding, &[]);
+    unlock(&reopened, &fixture);
+    let before = reopened.client.pending_outbox().unwrap();
+    let summary = reopened
+        .client
+        .apply_draft_changes_with_summary(
+            vec![peppy_client_core::RemoteDraftChange::Terminal {
+                draft_id: pending.id.parse().unwrap(),
+                reason: peppy_client_core::DraftTerminalReasonCore::Sent,
+                command_id: Some(command_id),
+            }],
+            "1",
+        )
+        .unwrap();
+    assert_eq!(summary.recovered_sends, 1);
+    assert!(summary.recovery_error.is_none());
+    let outbox = reopened.client.pending_outbox().unwrap();
+    reopened.client.apply_draft_changes(vec![], "2").unwrap();
+    assert_eq!(reopened.client.pending_outbox().unwrap(), outbox);
+    assert_eq!(outbox.len(), before.len() + 1);
 }
 
 fn unlock(session: &crate::session::Session, fixture: &Fixture) {
@@ -539,6 +639,55 @@ async fn foreign_old_draft_is_rejected_by_save_and_send_without_scope_change() {
 }
 
 #[tokio::test]
+async fn composer_cannot_observe_foreign_terminal_status() {
+    let (origin, seen) = crate::contacts::tests::mock_server(|_, _, _| (404, "{}".into())).await;
+    let fixture = fixture_at(&origin);
+    let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+    unlock(&session, &fixture);
+    let gateway = known_gateway(&session);
+    let (target, _, foreign) = synced_pending_draft(&session);
+    let other = incoming(&session, "+15555550199", "other");
+    let draft_id = foreign.id.parse().unwrap();
+    let state = state(&fixture);
+    let mut intact = pending_send_input(&target, &foreign, &gateway);
+    intact.conversation_id = other.clone();
+    let intact_error = send_draft_for_window(&state, &label(&other), session.clone(), intact)
+        .await
+        .unwrap_err();
+    session
+        .client
+        .record_draft_push(
+            draft_id,
+            uuid::Uuid::new_v4(),
+            peppy_client_core::DraftPushOutcome::Terminated(
+                peppy_client_core::DraftTerminalReasonCore::Discarded,
+            ),
+        )
+        .unwrap();
+    let mut input = pending_send_input(&target, &foreign, &gateway);
+    input.conversation_id = other.clone();
+    let foreign_error = send_draft_for_window(&state, &label(&other), session.clone(), input)
+        .await
+        .unwrap_err();
+    let mut unknown = pending_send_input(&target, &foreign, &gateway);
+    unknown.conversation_id = other.clone();
+    unknown.id = uuid::Uuid::new_v4().to_string();
+    let unknown_error = send_draft_for_window(&state, &label(&other), session, unknown)
+        .await
+        .unwrap_err();
+    assert_eq!(foreign_error.code, unknown_error.code);
+    assert!(!matches!(
+        intact_error.code,
+        "draft-sent" | "draft-discarded" | "draft-expired"
+    ));
+    assert!(!seen
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|request| request.method == "POST"));
+}
+
+#[tokio::test]
 async fn deleted_draft_is_not_found_by_save_and_send_without_scope_change() {
     let fixture = fixture_at("http://127.0.0.1:9");
     let session = Arc::new(open(&fixture, &fixture.binding, &[]));
@@ -896,7 +1045,7 @@ pub(super) fn synced_pending_draft(
             push.draft_id,
             push.revision_id,
             DraftPushOutcome::Accepted {
-                branch_id: uuid::Uuid::new_v4(),
+                branch_id: uuid::Uuid::from_u128(1),
                 expires_at_ms: 4_102_444_800_000,
                 conflict: false,
             },
@@ -938,7 +1087,7 @@ pub(super) fn pending_send_input(
 
 fn put_response(conflict: bool, duplicate: bool, revision_id: &str) -> String {
     json!({
-        "branch_id": uuid::Uuid::new_v4(),
+        "branch_id": uuid::Uuid::from_u128(1),
         "revision_id": revision_id,
         "expires_at": "2099-12-01T00:00:00Z",
         "conflict": conflict,
@@ -1001,6 +1150,217 @@ async fn pending_synced_draft_send_pushes_then_remotely_accepts_once() {
 }
 
 #[tokio::test]
+async fn bare_unauthorized_send_is_not_proof_of_refusal() {
+    for body in ["{}", "not-json"] {
+        let (origin, _) = crate::contacts::tests::mock_server(move |method, path, _| {
+            if method == "PUT" && path.starts_with("/v1/drafts/") {
+                return (
+                    200,
+                    put_response(false, false, path.rsplit('/').next().unwrap()),
+                );
+            }
+            if method == "POST" && path.ends_with("/send") {
+                return (401, body.into());
+            }
+            (404, "{}".into())
+        })
+        .await;
+        let fixture = fixture_at(&origin);
+        let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+        unlock(&session, &fixture);
+        let gateway = known_gateway(&session);
+        let (target, _, pending) = synced_pending_draft(&session);
+        let error = send_draft_for_window(
+            &state(&fixture),
+            &label(&target),
+            session.clone(),
+            pending_send_input(&target, &pending, &gateway),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "draft-send-unconfirmed");
+    }
+}
+
+#[tokio::test]
+async fn coded_unauthorized_refuses_only_fresh_send() {
+    for code in ["invalid_bearer", "missing_bearer"] {
+        for reused in [false, true] {
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let server_attempts = attempts.clone();
+            let (origin, seen) = crate::contacts::tests::mock_server(move |method, path, _| {
+                if method == "PUT" && path.starts_with("/v1/drafts/") {
+                    return (
+                        200,
+                        put_response(false, false, path.rsplit('/').next().unwrap()),
+                    );
+                }
+                if method == "POST" && path.ends_with("/send") {
+                    if reused && server_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return (500, "{}".into());
+                    }
+                    return (401, json!({"code": code}).to_string());
+                }
+                (404, "{}".into())
+            })
+            .await;
+            let fixture = fixture_at(&origin);
+            let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+            unlock(&session, &fixture);
+            let gateway = known_gateway(&session);
+            let (target, _, pending) = synced_pending_draft(&session);
+            if reused {
+                let error = send_draft_for_window(
+                    &state(&fixture),
+                    &label(&target),
+                    session.clone(),
+                    pending_send_input(&target, &pending, &gateway),
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(error.code, "draft-send-unconfirmed");
+            }
+            let mut input = pending_send_input(&target, &pending, &gateway);
+            input.expected_revision = session
+                .client
+                .compose_draft(pending.id.parse().unwrap())
+                .unwrap()
+                .unwrap()
+                .revision
+                .to_string();
+            let error = send_draft_for_window(
+                &state(&fixture),
+                &label(&target),
+                session.clone(),
+                crate::copy_draft_input(&input),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error.code,
+                if reused {
+                    "draft-send-unconfirmed"
+                } else {
+                    "revoked"
+                }
+            );
+            input.expected_revision = session
+                .client
+                .compose_draft(pending.id.parse().unwrap())
+                .unwrap()
+                .unwrap()
+                .revision
+                .to_string();
+            let gate = crate::gate_draft_send(&session, &input).unwrap().unwrap();
+            assert_eq!(gate.reused_intent, reused);
+            if reused {
+                let seen = seen.lock().unwrap();
+                let commands: Vec<_> = seen
+                    .iter()
+                    .filter(|r| r.path.ends_with("/send"))
+                    .map(|r| {
+                        serde_json::from_str::<serde_json::Value>(&r.body).unwrap()["command_id"]
+                            .clone()
+                    })
+                    .collect();
+                assert_eq!(commands.len(), 2);
+                assert_eq!(commands[0], commands[1]);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn fresh_policy_denial_refuses_but_retry_denial_remains_uncertain() {
+    for ambiguous_first in [false, true] {
+        let count = Arc::new(AtomicUsize::new(0));
+        let posts = count.clone();
+        let (origin, seen) = crate::contacts::tests::mock_server(move |method, path, _| {
+            if method == "PUT" && path.starts_with("/v1/drafts/") {
+                return (
+                    200,
+                    put_response(false, false, path.rsplit('/').next().unwrap()),
+                );
+            }
+            if method == "POST" && path.ends_with("/send") {
+                let attempt = posts.fetch_add(1, Ordering::SeqCst);
+                if ambiguous_first && attempt == 0 {
+                    return (500, "{}".into());
+                }
+                return (403, r#"{"code":"operation_not_permitted"}"#.into());
+            }
+            (404, "{}".into())
+        })
+        .await;
+        let fixture = fixture_at(&origin);
+        let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+        unlock(&session, &fixture);
+        let gateway = known_gateway(&session);
+        let (target, _, pending) = synced_pending_draft(&session);
+        if ambiguous_first {
+            let error = send_draft_for_window(
+                &state(&fixture),
+                &label(&target),
+                session.clone(),
+                pending_send_input(&target, &pending, &gateway),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.code, "draft-send-unconfirmed");
+        }
+        let mut retry_input = pending_send_input(&target, &pending, &gateway);
+        retry_input.expected_revision = session
+            .client
+            .compose_draft(pending.id.parse().unwrap())
+            .unwrap()
+            .unwrap()
+            .revision
+            .to_string();
+        let error = send_draft_for_window(
+            &state(&fixture),
+            &label(&target),
+            session.clone(),
+            retry_input,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.code,
+            if ambiguous_first {
+                "draft-send-unconfirmed"
+            } else {
+                "server-rejected"
+            }
+        );
+        let mut gate_input = pending_send_input(&target, &pending, &gateway);
+        gate_input.expected_revision = session
+            .client
+            .compose_draft(pending.id.parse().unwrap())
+            .unwrap()
+            .unwrap()
+            .revision
+            .to_string();
+        let gate = crate::gate_draft_send(&session, &gate_input)
+            .unwrap()
+            .unwrap();
+        assert_eq!(gate.reused_intent, ambiguous_first);
+        if ambiguous_first {
+            let seen = seen.lock().unwrap();
+            let commands: Vec<_> = seen
+                .iter()
+                .filter(|r| r.path.ends_with("/send"))
+                .map(|r| {
+                    serde_json::from_str::<serde_json::Value>(&r.body).unwrap()["command_id"]
+                        .clone()
+                })
+                .collect();
+            assert_eq!(commands.len(), 2);
+            assert_eq!(commands[0], commands[1]);
+        }
+    }
+}
+
+#[tokio::test]
 async fn ambiguous_post_requires_explicit_retry_with_same_command() {
     let (origin, seen) = crate::contacts::tests::mock_server(|method, path, _| {
         if method == "PUT" && path.starts_with("/v1/drafts/") {
@@ -1034,6 +1394,17 @@ async fn ambiguous_post_requires_explicit_retry_with_same_command() {
                 .await
                 .unwrap_err();
         assert_eq!(error.code, "draft-send-unconfirmed");
+        let prepared_revision = session
+            .client
+            .compose_draft(pending.id.parse().unwrap())
+            .unwrap()
+            .unwrap()
+            .revision;
+        assert!(prepared_revision > pending.revision.parse::<u64>().unwrap());
+        assert_eq!(
+            serde_json::to_value(&error).unwrap()["submittedRevision"],
+            prepared_revision.to_string()
+        );
     }
     let seen = seen.lock().unwrap();
     let posts: Vec<_> = seen
@@ -1136,6 +1507,81 @@ async fn edited_send_replaces_ambiguous_intent_only_after_fresh_head_ack() {
 }
 
 #[tokio::test]
+async fn newer_draft_blocked_by_older_terminal_is_not_the_current_send() {
+    let puts = Arc::new(AtomicUsize::new(0));
+    let count = puts.clone();
+    let (origin, seen) = crate::contacts::tests::mock_server(move |method, path, _| {
+        if method == "PUT" && path.starts_with("/v1/drafts/") {
+            if count.fetch_add(1, Ordering::SeqCst) > 0 {
+                return (410, json!({"code":"draft_sent"}).to_string());
+            }
+            return (
+                200,
+                put_response(false, false, path.rsplit('/').next().unwrap()),
+            );
+        }
+        if method == "POST" && path.ends_with("/send") {
+            return (500, "{}".into());
+        }
+        (404, "{}".into())
+    })
+    .await;
+    let fixture = fixture_at(&origin);
+    let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+    unlock(&session, &fixture);
+    let gateway = known_gateway(&session);
+    let (target, _, pending) = synced_pending_draft(&session);
+    let first = send_draft_for_window(
+        &state(&fixture),
+        &label(&target),
+        session.clone(),
+        pending_send_input(&target, &pending, &gateway),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(first.code, "draft-send-unconfirmed");
+    let current = session
+        .client
+        .compose_draft(pending.id.parse().unwrap())
+        .unwrap()
+        .unwrap();
+    let edited = session
+        .save_draft(&routed(
+            input(
+                &pending.id,
+                &target,
+                "newer",
+                &["+15555550100"],
+                &current.revision.to_string(),
+            ),
+            &gateway,
+            "sim-1",
+        ))
+        .unwrap();
+    let second = send_draft_for_window(
+        &state(&fixture),
+        &label(&target),
+        session,
+        pending_send_input(&target, &edited, &gateway),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(second.code, "draft-earlier-send-unconfirmed");
+    assert!(serde_json::to_value(&second)
+        .unwrap()
+        .get("submittedRevision")
+        .is_none());
+    assert_eq!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.path.ends_with("/send"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn duplicate_head_ack_does_not_release_an_ambiguous_old_intent() {
     let puts = Arc::new(AtomicUsize::new(0));
     let count = puts.clone();
@@ -1192,7 +1638,7 @@ async fn duplicate_head_ack_does_not_release_an_ambiguous_old_intent() {
     )
     .await
     .unwrap_err();
-    assert_eq!(second.code, "draft-send-unconfirmed");
+    assert_eq!(second.code, "draft-earlier-send-unconfirmed");
     assert_eq!(
         session.client.pending_outbox_count().unwrap(),
         outbox_before
@@ -1274,6 +1720,14 @@ async fn edited_send_can_join_worker_ack_of_new_head() {
         }
     ));
     drop(guard);
+    drop(lock);
+    drop(session);
+    let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+    unlock(&session, &fixture);
+    session.set_status(|status| {
+        status.gateways = vec![crate::tests::gateway(&gateway, true, true)];
+        status.gateways_known = true;
+    });
     let sent = send_draft_for_window(
         &state(&fixture),
         &label(&target),
@@ -1372,9 +1826,20 @@ async fn conflicting_ack_remains_review_required_after_reopen() {
     let gateway = known_gateway(&reopened);
     let mut input = pending_send_input(&target, &pending, &gateway);
     input.expected_revision = revision;
+    let capture = crate::diagnostics::start_capture();
     let second = send_draft_for_window(&state(&fixture), &label(&target), reopened, input)
         .await
         .unwrap_err();
+    let records = crate::diagnostics::finish_capture(capture);
+    let review_count = records
+        .iter()
+        .filter(|(event, fields)| {
+            *event == 37
+                && fields.contains(&(74, crate::diagnostics::drafts::Stage::Preflight as i64))
+                && fields.contains(&(29, crate::diagnostics::drafts::Reason::Review as i64))
+        })
+        .count();
+    assert_eq!(review_count, 1);
     assert_eq!(second.code, "draft-review-required");
     assert_eq!(
         seen.lock()
@@ -1412,6 +1877,7 @@ async fn pre_post_refusal_aborts_only_fresh_intent() {
     )
     .map_err(crate::session::compose_error)
     .unwrap();
+    let revision = prepared.expected_revision.parse().unwrap();
     let id = prepared.id.parse().unwrap();
     let lock = session.draft_push_lock(id);
     let _guard = lock.lock().await;
@@ -1423,9 +1889,14 @@ async fn pre_post_refusal_aborts_only_fresh_intent() {
         .unwrap();
     assert!(!fresh.reused_intent);
     let first_command = fresh.remote.as_ref().unwrap().command_id;
-    let error = crate::refuse_pre_post(&session, &fresh, BridgeError::new("stale-draft", "stale"))
-        .await
-        .unwrap();
+    let error = crate::refuse_pre_post(
+        &session,
+        &fresh,
+        revision,
+        BridgeError::new("stale-draft", "stale"),
+    )
+    .await
+    .unwrap();
     assert_eq!(error.code, "stale-draft");
     let replacement = crate::gate_draft_send(&session, &prepared)
         .unwrap()
@@ -1440,9 +1911,14 @@ async fn pre_post_refusal_aborts_only_fresh_intent() {
         .unwrap();
     assert!(reused.reused_intent);
     let command = reused.remote.as_ref().unwrap().command_id;
-    let error = crate::refuse_pre_post(&session, &reused, BridgeError::new("stale-draft", "stale"))
-        .await
-        .unwrap();
+    let error = crate::refuse_pre_post(
+        &session,
+        &reused,
+        revision,
+        BridgeError::new("stale-draft", "stale"),
+    )
+    .await
+    .unwrap();
     assert_eq!(error.code, "draft-send-unconfirmed");
     let still_pending = crate::gate_draft_send(&session, &prepared)
         .unwrap()

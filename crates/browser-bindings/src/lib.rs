@@ -148,6 +148,13 @@ pub(crate) fn core(error: CoreError) -> Failure {
             conversation_id: None,
             draft_id: None,
         },
+        CoreError::DraftClearedBySend { current_revision } => Failure {
+            code: "draft-cleared-by-send",
+            message: "The draft was cleared by a completed send.".into(),
+            current_revision: Some(current_revision.to_string()),
+            conversation_id: None,
+            draft_id: None,
+        },
         CoreError::DraftMoved {
             draft_id,
             conversation_id,
@@ -367,6 +374,8 @@ impl BrowserCore {
             | "acknowledge_draft_notice"
             | "_worker_draft_sync_supported"
             | "_worker_draft_sync_cursor"
+            | "_worker_draft_review_scan_candidates"
+            | "_worker_draft_finish_review_scan"
             | "_worker_draft_apply_changes"
             | "_worker_draft_bootstrap_required"
             | "_worker_draft_attachment_ids"

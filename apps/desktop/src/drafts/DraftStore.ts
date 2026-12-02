@@ -113,6 +113,7 @@ export type DraftStoreEvents = {
  */
 export class DraftStore {
   private slots = new Map<string, DraftSlot>();
+  private unconfirmedSuccessors = new WeakMap<DraftSlot, { id: string; revision: string; clearRevision?: string }>();
   private aliases = new Map<string, string>();
   private tombstones = new Set<string>();
   private retiredDraftIds = new Map<string, { conversationId: string; revision: string }>();
@@ -262,7 +263,8 @@ export class DraftStore {
   retry(key: string): Promise<SaveOutcome> {
     const slot = this.get(key);
     if (!slot) return Promise.resolve({ ok: false, error: "This draft was deleted or moved elsewhere." });
-    if (slot.error?.code === "not-found") return Promise.resolve({ ok: false, error: slot.error.message });
+    if (slot.error?.code === "not-found" || slot.error?.code === "send-clear-conflict")
+      return Promise.resolve({ ok: false, error: slot.error.message });
     slot.error = undefined;
     if (this.pendingSentVerification.has(slot.key)) return this.verifySentRevision(slot, this.pendingSentVerification.get(slot.key)!);
     if (!isDirty(slot)) {
@@ -295,12 +297,15 @@ export class DraftStore {
   /** Explicitly removes only this window's unrecoverable local state; it never writes to the host. */
   discardLocalChanges(key: string): boolean {
     const slot = this.get(key);
-    if (!slot || slot.error?.code !== "not-found" || this.recoverySaves.has(slot.key)) return false;
+    if (!slot || (slot.error?.code !== "not-found" && slot.error?.code !== "send-clear-conflict") || this.recoverySaves.has(slot.key)) return false;
+    const conflict = slot.error.code === "send-clear-conflict";
     if (slot.id) this.retireIdentity(slot);
     this.slots.delete(slot.key);
     this.hydrated.delete(slot.conversationId);
+    const undo = this.undoVersions.get(slot.key);
+    if (conflict && undo) this.retainCopy(slot.key, undo.content);
     this.undoVersions.delete(slot.key);
-    this.retainedVersions.delete(slot.key);
+    if (!conflict) this.retainedVersions.delete(slot.key);
     this.reviewRequired.delete(slot.key);
     this.pendingSentVerification.delete(slot.key);
     this.saveStates.delete(slot.key);
@@ -346,6 +351,10 @@ export class DraftStore {
     return [...this.slots.values()].filter((slot) => isLocalDraftKey(slot.key));
   }
 
+  conflictedDrafts(): DraftSlot[] {
+    return [...this.slots.values()].filter((slot) => isDirty(slot) && slot.error?.code === "send-clear-conflict");
+  }
+
   /** Starts a draft; the host assigns both IDs on save. */
   createNew(recipient?: string): { key: string; saved: Promise<SaveOutcome> } {
     const key = `${NEW_DRAFT_PREFIX}${++this.newCount}`;
@@ -363,7 +372,8 @@ export class DraftStore {
     if (!slot.content.text && !slot.content.attachmentIds.length) slot.recoveredCaptionSources.clear();
     slot.generation += 1;
     this.events.changed();
-    if (slot.error?.code === "not-found") return Promise.resolve({ ok: false, error: slot.error.message });
+    if (slot.error?.code === "not-found" || slot.error?.code === "send-clear-conflict")
+      return Promise.resolve({ ok: false, error: slot.error.message });
     this.reviewRequired.delete(slot.key);
     return this.enqueue(slot);
   }
@@ -524,6 +534,12 @@ export class DraftStore {
     if (from === to || this.resolve(to) === from) return false;
     const source = this.get(from);
     if (source?.held) return false;
+    const destination = this.slots.get(to);
+    if (source && destination && isDirty(source) && (this.unconfirmedSuccessors.has(source) || source.error?.code === "send-clear-conflict")) {
+      this.reviewRequired.add(source.key);
+      this.failSave(source, "Draft moved while the send was unconfirmed. Your new content is kept here for review.", "send-clear-conflict");
+      return false;
+    }
     this.aliases.set(from, to);
     if (!source) {
       this.events.changed();
@@ -533,7 +549,6 @@ export class DraftStore {
       this.events.changed();
       return true;
     }
-    const destination = this.slots.get(to);
     if (!destination) {
       this.moveSlot(source, to);
       this.events.changed();
@@ -556,6 +571,51 @@ export class DraftStore {
   hold(key: string) {
     const slot = this.get(key);
     if (slot) slot.held = true;
+  }
+
+  clearForSend(key: string) {
+    const slot = this.get(key);
+    if (!slot) return;
+    this.unconfirmedSuccessors.delete(slot);
+    slot.content = { ...slot.content, text: "", attachmentIds: [], groupName: undefined };
+    this.events.changed();
+  }
+
+  restoreForSend(key: string, content: DraftContent): void {
+    const slot = this.get(key);
+    if (!slot) return;
+    const cleared = { ...content, text: "", attachmentIds: [], groupName: undefined };
+    if (sameDraftContent(slot.content, cleared)) {
+      slot.content = content;
+      slot.savedGeneration = slot.generation;
+    } else {
+      const next = slot.content;
+      slot.content = {
+        ...next,
+        text: next.text === content.text || next.text.startsWith(`${content.text}\n`)
+          ? next.text
+          : [content.text, next.text].filter(Boolean).join("\n"),
+        attachmentIds: [...new Set([...content.attachmentIds, ...next.attachmentIds])],
+        groupName: next.groupName ?? content.groupName,
+      };
+    }
+    this.events.changed();
+  }
+
+  preserveUnconfirmedSend(key: string, content: DraftContent, submittedRevision?: string): void {
+    const slot = this.get(key);
+    if (!slot) return;
+    const cleared = { ...content, text: "", attachmentIds: [], groupName: undefined };
+    if (sameDraftContent(slot.content, cleared)) {
+      slot.content = content;
+      slot.savedGeneration = slot.generation;
+    } else {
+      this.retainCopy(slot.key, content);
+      if (submittedRevision && /^[1-9]\d*$/.test(submittedRevision) && /^\d+$/.test(slot.revision) && BigInt(submittedRevision) >= BigInt(slot.revision))
+        slot.revision = submittedRevision;
+      this.unconfirmedSuccessors.set(slot, { id: slot.id, revision: slot.revision });
+    }
+    this.events.changed();
   }
 
   release(key: string) {
@@ -718,6 +778,7 @@ export class DraftStore {
     if (!this.isCurrent(slot, key, session)) return { ok: true };
     if (this.isUnavailable(slot))
       return { ok: false, error: "This draft was deleted or moved elsewhere." };
+    if (slot.error?.code === "send-clear-conflict") return this.unsavedOutcome(slot);
     if (slot.held)
       return {
         ok: false,
@@ -756,7 +817,23 @@ export class DraftStore {
         if (this.isUnavailable(slot) || slot.held)
           return this.failSave(slot, "This draft changed while saving. Retry after it is available.");
         const code = errorCode(error);
+        const successor = this.unconfirmedSuccessors.get(slot);
+        if ((code === "stale-draft" || code === "draft-moved") && successor?.id === input.id
+          && (successor.revision === input.expectedRevision || successor.clearRevision === input.expectedRevision)) {
+          this.reviewRequired.add(slot.key);
+          return this.failSave(slot, "Draft changed while the send was unconfirmed. Your new content is kept here for review.", "send-clear-conflict");
+        }
+        if (code === "draft-cleared-by-send" && successor?.id === input.id && successor.revision === input.expectedRevision) {
+          const revision = errorDetail(error, "currentRevision");
+          if (revision && /^\d+$/.test(revision) && /^\d+$/.test(input.expectedRevision) && BigInt(revision) > BigInt(input.expectedRevision)) {
+            slot.revision = revision;
+            slot.acknowledgedContent = { ...slot.acknowledgedContent, text: "", attachmentIds: [], groupName: undefined };
+            this.unconfirmedSuccessors.set(slot, { ...successor, clearRevision: revision });
+            continue;
+          }
+        }
         if (code === "stale-draft") {
+          this.unconfirmedSuccessors.delete(slot);
           const caughtUp = await this.catchUpStaleSave(slot, session);
           if (session !== this.sessionGeneration) return { ok: true };
           if (caughtUp) continue;
@@ -771,6 +848,7 @@ export class DraftStore {
       }
     }
     if (!saved) return this.failSave(slot, "Draft save could not be reconciled after 3 attempts.", "stale-draft");
+    this.unconfirmedSuccessors.delete(slot);
     if (this.isUnavailable(slot)) return { ok: false, error: "This draft was deleted or moved elsewhere." };
     if (saved.conversationId && saved.conversationId !== slot.conversationId) {
       if (!slot.id && !slot.conversationId) {

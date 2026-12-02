@@ -67,6 +67,145 @@ const draft = (overrides: Partial<Draft> = {}): Draft => ({
 
 const events = { changed: () => {}, rekeyed: () => {} };
 
+describe("send-clear proof", () => {
+  it.each(["stale-draft", "draft-moved"])("keeps an uncertain successor active on first %s without overwriting the remote", async (code) => {
+    const original = draft({ text: "original", attachmentIds: ["old"] });
+    const remote = draft({ revision: "2", text: "other window", attachmentIds: ["old"] });
+    const persist = vi.fn(async (input: DraftInput) => {
+      if (input.expectedRevision === "1") throw { code, details: { conversationId: "conversation-one" } };
+      return draft({ ...input, revision: "3" });
+    });
+    const store = new DraftStore(persist, events, async () => remote);
+    store.adopt("conversation-one", original);
+    const content = store.get("conversation-one")!.content;
+    store.hold("conversation-one");
+    store.clearForSend("conversation-one");
+    await store.edit("conversation-one", { text: "", attachmentIds: ["new"] });
+    store.preserveUnconfirmedSend("conversation-one", content);
+    store.release("conversation-one");
+    expect((await store.flush("conversation-one")).ok).toBe(false);
+    expect(persist).toHaveBeenCalledTimes(1);
+    expect(store.get("conversation-one")?.content).toMatchObject({ text: "", attachmentIds: ["new"] });
+    expect((await store.retry("conversation-one")).ok).toBe(false);
+  });
+
+  it("uses verified prepared submission revision only with exact clear proof", async () => {
+    const original = draft({ attachmentIds: ["old"] });
+    const persist = vi.fn(async (input: DraftInput) => {
+      if (input.expectedRevision === "2") throw { code: "draft-cleared-by-send", currentRevision: "3" };
+      if (input.expectedRevision === "3") return draft({ ...input, revision: "4" });
+      throw { code: "stale-draft" };
+    });
+    const store = new DraftStore(persist, events, async () => draft({ revision: "3", text: "", attachmentIds: [] }));
+    store.adopt("conversation-one", original);
+    const content = store.get("conversation-one")!.content;
+    store.hold("conversation-one");
+    store.clearForSend("conversation-one");
+    await store.edit("conversation-one", { text: "successor", attachmentIds: ["new"] });
+    store.preserveUnconfirmedSend("conversation-one", content, "2");
+    store.release("conversation-one");
+    await store.flush("conversation-one");
+    expect(persist.mock.calls.map(([input]) => input.expectedRevision)).toEqual(["2", "3"]);
+    expect(store.get("conversation-one")?.content).toMatchObject({ text: "successor", attachmentIds: ["new"] });
+  });
+
+  it.each(["", "0", "01", "-1", "1.0", "garbage"])("ignores invalid submitted revision %s", async (revision) => {
+    const persist = vi.fn(async (_input: DraftInput) => { throw { code: "stale-draft" }; });
+    const store = new DraftStore(persist, events, async () => draft({ revision: "2", text: "remote" }));
+    store.adopt("conversation-one", draft());
+    const content = store.get("conversation-one")!.content;
+    store.hold("conversation-one");
+    store.clearForSend("conversation-one");
+    await store.edit("conversation-one", { text: "successor" });
+    store.preserveUnconfirmedSend("conversation-one", content, revision);
+    store.release("conversation-one");
+    await store.flush("conversation-one");
+    expect(persist.mock.calls[0][0].expectedRevision).toBe("1");
+    expect(persist).toHaveBeenCalledTimes(1);
+    expect(store.get("conversation-one")?.content.text).toBe("successor");
+  });
+
+  it("does not use a submitted revision older than the attempted draft", async () => {
+    const persist = vi.fn(async (_input: DraftInput) => { throw { code: "stale-draft" }; });
+    const store = new DraftStore(persist, events);
+    store.adopt("conversation-one", draft({ revision: "5" }));
+    const content = store.get("conversation-one")!.content;
+    store.hold("conversation-one");
+    store.clearForSend("conversation-one");
+    await store.edit("conversation-one", { text: "successor" });
+    store.preserveUnconfirmedSend("conversation-one", content, "4");
+    store.release("conversation-one");
+    await store.flush("conversation-one");
+    expect(persist.mock.calls.map(([input]) => input.expectedRevision)).toEqual(["5"]);
+    expect(store.get("conversation-one")?.content.text).toBe("successor");
+  });
+
+  it("does not rebase an ordinary edit on a send-clear error", async () => {
+    const persist = vi.fn(async () => { throw { code: "draft-cleared-by-send", details: { currentRevision: "2" } }; });
+    const store = new DraftStore(persist, events);
+    store.adopt("conversation-one", draft());
+    const result = await store.edit("conversation-one", { text: "ordinary edit" });
+    expect(result.ok).toBe(false);
+    expect(persist).toHaveBeenCalledTimes(1);
+    expect(store.get("conversation-one")?.content.text).toBe("ordinary edit");
+    expect(store.get("conversation-one")?.revision).toBe("1");
+  });
+
+  it("does not overwrite a structural change after the proven clear revision", async () => {
+    const original = draft({ attachmentIds: ["old"] });
+    const remote = draft({ revision: "3", text: "remote", attachmentIds: ["remote"] });
+    const persist = vi.fn(async (input: DraftInput) => {
+      if (input.expectedRevision === "1")
+        throw { code: "draft-cleared-by-send", details: { currentRevision: "2" } };
+      throw { code: "stale-draft" };
+    });
+    const store = new DraftStore(persist, events, async () => remote);
+    store.adopt("conversation-one", original);
+    const content = store.get("conversation-one")!.content;
+    store.hold("conversation-one");
+    store.clearForSend("conversation-one");
+    await store.edit("conversation-one", { text: "successor", attachmentIds: ["new"] });
+    store.preserveUnconfirmedSend("conversation-one", content);
+    store.release("conversation-one");
+    await store.flush("conversation-one");
+    expect(persist.mock.calls.map(([input]) => input.expectedRevision)).toEqual(["1", "2"]);
+    expect(store.get("conversation-one")?.content).toMatchObject({ text: "successor", attachmentIds: ["new"] });
+    expect((await store.flush("conversation-one")).ok).toBe(false);
+  });
+
+  it("retains a successor when another window reattaches the original media after a proven clear", async () => {
+    const original = draft({ attachmentIds: ["original-media"] });
+    const remote = draft({ revision: "3", text: "other window", attachmentIds: ["original-media"] });
+    const persist = vi.fn(async (input: DraftInput) => {
+      if (input.expectedRevision === "1")
+        throw { code: "draft-cleared-by-send", details: { currentRevision: "2" } };
+      if (input.expectedRevision === "2") throw { code: "stale-draft" };
+      return draft({ ...input, revision: "4" });
+    });
+    const store = new DraftStore(persist, events, async () => remote);
+    store.adopt("conversation-one", original);
+    const content = store.get("conversation-one")!.content;
+    store.hold("conversation-one");
+    store.clearForSend("conversation-one");
+    await store.edit("conversation-one", { text: "", attachmentIds: ["new-media"] });
+    store.preserveUnconfirmedSend("conversation-one", content);
+    store.release("conversation-one");
+    await store.flush("conversation-one");
+    expect(persist.mock.calls.map(([input]) => input.expectedRevision)).toEqual(["1", "2"]);
+    expect(store.get("conversation-one")?.content).toMatchObject({ text: "", attachmentIds: ["new-media"] });
+    expect((await store.flush("conversation-one")).ok).toBe(false);
+    expect((await store.edit("conversation-one", { text: "further edit" })).ok).toBe(false);
+    expect((await store.retry("conversation-one")).ok).toBe(false);
+    expect((await store.flushAll()).ok).toBe(false);
+    expect(persist).toHaveBeenCalledTimes(2);
+    expect(store.discardLocalChanges("conversation-one")).toBe(true);
+    expect(store.retainedTexts("conversation-one")).toContain("stored text");
+    store.adopt("conversation-one", remote);
+    expect(store.get("conversation-one")?.content).toMatchObject({ text: "other window", attachmentIds: ["original-media"] });
+    expect(persist).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe("DraftStore authoritative coordination", () => {
   it.each(["snapshot then event", "event then snapshot"] as const)("preserves an observed rotation across %s", async order => {
     const before = draft({ id: "D1", revision: "7", text: "" });

@@ -2624,7 +2624,7 @@ describe("browser host RPC", () => {
     expect(accept).not.toHaveBeenCalled();
   });
 
-  it("surfaces an unconfirmed old intent without retrying or posting it", async () => {
+  it.each(["draft-send-unconfirmed", "draft-earlier-send-unconfirmed"])("surfaces %s without retrying or posting it", async (code) => {
     const session = new FakeSession();
     const accept = vi.fn();
     const synchronizeDraft = vi.fn();
@@ -2632,7 +2632,7 @@ describe("browser host RPC", () => {
     session.mutate = async (command, args) => {
       session.calls.push({ command, args, mutation: true });
       if (command === "_worker_draft_prepare_send") return args.input as import("./core.js").CoreResult;
-      if (command === "_worker_draft_begin_send") throw new CoreRejectedError("draft-send-unconfirmed");
+      if (command === "_worker_draft_begin_send") throw Object.assign(new CoreRejectedError(code), { submittedRevision: "9", details: { submittedRevision: "9" } });
       throw new Error(`unexpected command ${command}`);
     };
     const host = new BrowserWorkerHost({
@@ -2648,10 +2648,68 @@ describe("browser host RPC", () => {
     await host.attach(attached);
     attached.emit({ id: 1, command: "send_draft", args: { input: { id: "00000000-0000-4000-8000-000000000001", expectedRevision: "8" } } });
     await eventually(() => attached.messages.some(message => typeof message === "object" && message !== null && "id" in message && message.id === 1));
-    expect(attached.messages).toContainEqual(expect.objectContaining({ id: 1, ok: false, error: expect.objectContaining({ code: "draft-send-unconfirmed" }) }));
+    expect(response(attached, 1)).toMatchObject({ id: 1, ok: false, error: { code } });
+    expect((response(attached, 1) as { error: Record<string, unknown> }).error).not.toHaveProperty("submittedRevision");
     expect(session.calls.filter(call => call.command === "_worker_draft_begin_send")).toHaveLength(1);
     expect(synchronizeDraft).not.toHaveBeenCalled();
     expect(accept).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { preparedRevision: "9", remoteDraft: "same", expected: "9" },
+    { preparedRevision: "0", remoteDraft: "same", expected: undefined },
+    { preparedRevision: "01", remoteDraft: "same", expected: undefined },
+    { preparedRevision: "18446744073709551616", remoteDraft: "same", expected: undefined },
+    { preparedRevision: "18446744073709551615", remoteDraft: "same", expected: "18446744073709551615" },
+    { preparedRevision: "9", remoteDraft: "other", expected: undefined },
+  ])("exposes only verified prepared revision $preparedRevision for $remoteDraft draft", async ({ preparedRevision, remoteDraft, expected }) => {
+    const draftId = "00000000-0000-4000-8000-000000000001";
+    const session = new FakeSession();
+    session.mutate = async (command, args) => {
+      session.calls.push({ command, args, mutation: true });
+      if (command === "_worker_draft_prepare_send") return { ...(args.input as Record<string, unknown>), expectedRevision: preparedRevision };
+      if (command === "_worker_draft_begin_send") return { remote: { draftId: remoteDraft === "same" ? draftId : "00000000-0000-4000-8000-000000000004", revisionId: "00000000-0000-4000-8000-000000000002", commandId: "00000000-0000-4000-8000-000000000003" } };
+      throw new Error(`unexpected command ${command}`);
+    };
+    const host = new BrowserWorkerHost({
+      locks: locks(), boot: async () => session,
+      network: {
+        start: async () => undefined, stop: async () => undefined, producerReady: () => true,
+        sendDraft: async (args: Record<string, unknown>) => sendBrowserDraft({
+          session: { mutate: (command, input) => session.mutate(command, input), signal: new AbortController().signal },
+          transport: { json: async () => { throw new TransportError("offline"); }, discard: vi.fn() },
+          synchronizeDraft: async () => undefined, args,
+        }),
+      } as unknown as import("./host.js").BrowserNetwork,
+    });
+    const attached = port();
+    await host.attach(attached);
+    attached.emit({ id: 1, command: "send_draft", args: { input: { id: draftId, expectedRevision: "8" } } });
+    await eventually(() => response(attached, 1) !== undefined);
+    expect(response(attached, 1)).toEqual({ id: 1, ok: false, error: {
+      code: "draft-send-unconfirmed", message: "The earlier send has not been confirmed.",
+      ...(expected === undefined ? {} : { submittedRevision: expected }),
+    } });
+    await host.stop();
+  });
+
+  it.each([
+    { revision: "8", expected: { currentRevision: "8" } },
+    { revision: "08", expected: {} },
+  ])("sanitizes cleared-by-send revision $revision through save RPC", async ({ revision, expected }) => {
+    const session = new FakeSession();
+    session.mutate = async () => {
+      throw new CoreRejectedError("draft-cleared-by-send", { currentRevision: revision, draftId: "secret-draft", conversationId: "secret-conversation" });
+    };
+    const host = new BrowserWorkerHost({ locks: locks(), boot: async () => session });
+    const attached = port();
+    await host.attach(attached);
+    attached.emit({ id: 1, command: "save_draft", args: { input: { id: "00000000-0000-4000-8000-000000000001", expectedRevision: "7" } } });
+    await eventually(() => response(attached, 1) !== undefined);
+    expect(response(attached, 1)).toEqual({
+      id: 1, ok: false, error: { code: "draft-cleared-by-send", message: "Browser operation failed.", ...expected },
+    });
+    await host.stop();
   });
 
   it("does not accept when content changes during the preflight sync", async () => {
@@ -2721,11 +2779,97 @@ describe("browser host RPC", () => {
       args: { input: { id: draftId, expectedRevision: "8" } },
     };
 
-    await expect(sendBrowserDraft(request)).rejects.toMatchObject({ code: "draft-reconnect" });
+    await expect(sendBrowserDraft(request)).rejects.toMatchObject({ code: "draft-send-unconfirmed" });
     await expect(sendBrowserDraft(request)).resolves.toEqual({ accepted: true });
     expect(request.synchronizeDraft).not.toHaveBeenCalled();
     expect(calls).not.toContain("_worker_draft_abort_send_intent");
     expect(accept).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["lost-response", "queue-failure", "review", "cancelled", "sync-offline", "terminal", "authorization"] as const)("reports %s through worker dispatch", async (scenario) => {
+    const session = new FakeSession();
+    const controller = new AbortController();
+    if (scenario === "cancelled") controller.abort();
+    const signal = controller.signal;
+    const draftId = "00000000-0000-4000-8000-000000000001";
+    const commandId = "00000000-0000-4000-8000-000000000003";
+    const accept = vi.fn(async () => {
+      if (scenario === "lost-response") throw new TransportError("offline");
+      if (scenario === "terminal") throw new TransportError("status", 409, "draft_revision_not_head");
+      if (scenario === "authorization") throw new TransportError("status", 403);
+      return { command_id: commandId, duplicate: false };
+    });
+    session.mutate = async (command, args) => {
+      session.calls.push({ command, args, mutation: true });
+      if (command === "_worker_draft_prepare_send") return scenario === "sync-offline" ? { ...(args.input as Record<string, unknown>), expectedRevision: "9" } : args.input as import("./core.js").CoreResult;
+      if (command === "_worker_draft_begin_send") {
+        if (scenario === "review") throw new CoreRejectedError("draft-review-required");
+        return { remote: { draftId, revisionId: "00000000-0000-4000-8000-000000000002", commandId } };
+      }
+      if (command === "_worker_draft_send_accepted") throw new CoreRejectedError("invalid-route");
+      if (command === "_worker_draft_abort_send_intent") return {};
+      throw new Error(`unexpected command ${command}`);
+    };
+    const host = new BrowserWorkerHost({
+      locks: locks(), boot: async () => session,
+      network: {
+        start: async () => undefined, stop: async () => undefined, producerReady: () => true,
+        sendDraft: async (args: Record<string, unknown>) => sendBrowserDraft({
+          session: { mutate: (command, input) => session.mutate(command, input), signal },
+          transport: { json: accept, discard: vi.fn() }, synchronizeDraft: async () => { if (scenario === "sync-offline") throw new TransportError("offline"); }, args,
+        }),
+      } as unknown as import("./host.js").BrowserNetwork,
+    });
+    const attached = port();
+    await host.attach(attached);
+    attached.emit({ id: 1, command: "send_draft", args: { input: { id: draftId, expectedRevision: "8" } } });
+    await eventually(() => attached.messages.some(message => typeof message === "object" && message !== null && "id" in message && message.id === 1));
+    expect(attached.messages).toContainEqual(expect.objectContaining({ id: 1, ok: false, error: expect.objectContaining({
+      code: scenario === "review" ? "draft-review-required" : scenario === "cancelled" || scenario === "sync-offline" ? "draft-sync-offline" : scenario === "terminal" ? "draft-revision-not-head" : "draft-send-unconfirmed",
+    }) }));
+    if (scenario === "queue-failure") expect(response(attached, 1)).toMatchObject({ error: { submittedRevision: "8" } });
+    expect(accept).toHaveBeenCalledTimes(scenario === "review" || scenario === "cancelled" || scenario === "sync-offline" ? 0 : 1);
+    expect(session.calls.some(call => call.command === "_worker_draft_abort_send_intent")).toBe(scenario === "terminal");
+    await host.stop();
+  });
+
+  it.each([
+    { status: 409, code: "draft_already_sent" },
+    { status: 410, code: "draft_sent" },
+    { status: 410, code: "draft_discarded" },
+    { status: 410, code: "draft_expired" },
+  ])("preserves terminal $code and aborts its matching intent", async ({ status, code }) => {
+    const draftId = "00000000-0000-4000-8000-000000000001";
+    const revisionId = "00000000-0000-4000-8000-000000000002";
+    const commandId = "00000000-0000-4000-8000-000000000003";
+    const session = new FakeSession();
+    session.mutate = async (command, args) => {
+      session.calls.push({ command, args, mutation: true });
+      if (command === "_worker_draft_prepare_send") return args.input as import("./core.js").CoreResult;
+      if (command === "_worker_draft_begin_send") return { remote: { draftId, revisionId, commandId } };
+      if (command === "_worker_draft_abort_send_intent") return {};
+      throw new Error(`unexpected command ${command}`);
+    };
+    const host = new BrowserWorkerHost({
+      locks: locks(), boot: async () => session,
+      network: {
+        start: async () => undefined, stop: async () => undefined, producerReady: () => true,
+        sendDraft: async (args: Record<string, unknown>) => sendBrowserDraft({
+          session: { mutate: (command, input) => session.mutate(command, input), signal: new AbortController().signal },
+          transport: { json: async () => { throw new TransportError("status", status, code); }, discard: vi.fn() },
+          synchronizeDraft: async () => undefined, args,
+        }),
+      } as unknown as import("./host.js").BrowserNetwork,
+    });
+    const attached = port();
+    await host.attach(attached);
+    attached.emit({ id: 1, command: "send_draft", args: { input: { id: draftId, expectedRevision: "8" } } });
+    await eventually(() => response(attached, 1) !== undefined);
+    expect(response(attached, 1)).toEqual(expect.objectContaining({ id: 1, ok: false, error: expect.objectContaining({ code }) }));
+    expect(session.calls.filter(call => call.command === "_worker_draft_abort_send_intent")).toEqual([
+      { command: "_worker_draft_abort_send_intent", args: { draftId, commandId }, mutation: true },
+    ]);
+    await host.stop();
   });
 
   it("locks all ports and terminates the worker without restoring a live filesystem", async () => {

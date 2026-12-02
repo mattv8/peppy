@@ -1,4 +1,4 @@
-export type SendSettlement = "sent" | "unsent";
+export type SendSettlement = "sent" | "unsent" | "unknown";
 export const CLOSE_SEND_WAIT_MS = 6_000;
 
 export function createInFlightSend(): { settled: Promise<SendSettlement>; submitted: Promise<boolean>; submit(): void; settle(settlement: SendSettlement): void } {
@@ -22,7 +22,7 @@ export async function waitForSend<T>(settled: Promise<T>, timeoutMs: number): Pr
 }
 
 /** Why a close cannot go ahead yet, in order of precedence. */
-export type CloseWaitReason = "still-sending" | "reaction-still-sending" | "send-unsent" | "reaction-unsent";
+export type CloseWaitReason = "still-sending" | "reaction-still-sending" | "send-unsent" | "send-unknown" | "reaction-unsent";
 
 export async function closeWaitOutcome(send: Promise<SendSettlement> | undefined, reactions: Promise<SendSettlement>[], timeoutMs: number): Promise<CloseWaitReason | undefined> {
   const sendResult: { value: SendSettlement | undefined } = { value: send ? undefined : "sent" };
@@ -33,6 +33,7 @@ export async function closeWaitOutcome(send: Promise<SendSettlement> | undefined
   if (!sendResult.value) return "still-sending";
   if (reactionResults.some((result) => !result)) return "reaction-still-sending";
   if (sendResult.value === "unsent") return "send-unsent";
+  if (sendResult.value === "unknown") return "send-unknown";
   if (reactionResults.includes("unsent")) return "reaction-unsent";
   return undefined;
 }

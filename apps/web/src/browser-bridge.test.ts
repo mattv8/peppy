@@ -661,6 +661,20 @@ describe("BrowserBridge", () => {
     bridge.dispose();
   });
 
+  it.each([
+    { code: "draft-send-unconfirmed", revision: "9", expected: "9" },
+    { code: "draft-send-unconfirmed", revision: "0", expected: undefined },
+    { code: "draft-send-unconfirmed", revision: "18446744073709551616", expected: undefined },
+    { code: "draft-earlier-send-unconfirmed", revision: "9", expected: undefined },
+  ])("sanitizes submitted revision for $code ($revision)", async ({ code, revision, expected }) => {
+    const port = new TestPort();
+    const bridge = new BrowserBridge(port as unknown as MessagePort);
+    const result = bridge.load_state();
+    port.reply({ id: 1, ok: false, error: { code, message: "Unavailable", submittedRevision: revision } });
+    await expect(result).rejects.toMatchObject({ code, submittedRevision: expected });
+    bridge.dispose();
+  });
+
   it("routes roster and revoke requests through the active browser worker", async () => {
     const port = new TestPort();
     const bridge = new BrowserBridge(port as unknown as MessagePort);

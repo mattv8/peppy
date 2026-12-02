@@ -207,8 +207,9 @@ impl DiagnosticsLog {
         self.shared.wake.notify_one();
     }
 
-    /// Admits a sampled-generation record and its throttle decision atomically.
-    /// Contention drops the record rather than blocking its producer.
+    /// Admits a sampled-generation record and its throttle decision atomically. Contention or a
+    /// full queue of the sampled generation counts as dropped; a throttle refusal does not, and
+    /// consumes no cooldown because `admit` runs only after capacity is confirmed.
     pub(super) fn accept_generation(
         &self,
         line: String,
@@ -222,7 +223,11 @@ impl DiagnosticsLog {
             self.shared.count_dropped();
             return;
         };
-        if !self.enabled() || queue.generation != generation || queue.records >= QUEUE_CAPACITY {
+        if !self.enabled() || queue.generation != generation {
+            return;
+        }
+        if queue.records >= QUEUE_CAPACITY {
+            self.shared.count_dropped();
             return;
         }
         if !admit() {

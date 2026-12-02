@@ -101,6 +101,9 @@ pub enum FailureKind {
     ApplyFailed,
 }
 
+/// Send acceptance may be unknown here, so this copy must not claim the message failed or was unsent.
+const SEND_UNFINISHED_MESSAGE: &str = "A message may still be sending or may have been submitted. Check the conversation for its status, then try again.";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failure {
     pub operation: Operation,
@@ -115,9 +118,7 @@ impl Failure {
     fn message(&self) -> &'static str {
         match self.kind {
             FailureKind::Rejected => "Draft saving failed. Peppy remains available.",
-            FailureKind::SendUnfinished => {
-                "A message is still sending or was not sent. Check it, then try again."
-            }
+            FailureKind::SendUnfinished => SEND_UNFINISHED_MESSAGE,
             FailureKind::TimedOut => "Draft saving timed out. Peppy remains available.",
             FailureKind::EmitFailed => "A window closed before Peppy could request draft saving.",
             FailureKind::ApplyFailed => "The requested window action could not be completed.",
@@ -1015,10 +1016,7 @@ mod tests {
                     if matches!(operation, Operation::Window(_)) {
                         None
                     } else {
-                        Some((
-                            "Peppy stayed open",
-                            "A message is still sending or was not sent. Check it, then try again.",
-                        ))
+                        Some(("Peppy stayed open", SEND_UNFINISHED_MESSAGE))
                     }
                 } else {
                     Some(("Drafts were not closed", failure.message()))
@@ -1026,6 +1024,28 @@ mod tests {
                 assert_eq!(failure_dialog(&failure), expected);
             }
         }
+    }
+
+    #[test]
+    fn send_unfinished_copy_is_accurate_and_non_final() {
+        let message = SEND_UNFINISHED_MESSAGE;
+        for final_wording in [
+            "was not sent",
+            "wasn't sent",
+            "not sent",
+            "failed",
+            "did not send",
+            "is still sending or was not sent",
+        ] {
+            assert!(
+                !message.contains(final_wording),
+                "send-unknown copy must not claim final non-delivery: {final_wording}"
+            );
+        }
+        assert!(message.contains("may still be sending"));
+        assert!(message.contains("may have been submitted"));
+        assert!(message.contains("Check the conversation for its status"));
+        assert!(message.contains("then try again"));
     }
 
     #[test]

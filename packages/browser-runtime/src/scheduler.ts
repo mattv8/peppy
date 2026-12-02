@@ -17,6 +17,8 @@ const SNAPSHOT_TOO_LARGE_RETRY_MS = 6 * 60 * 60 * 1000;
 /** Manifest request limit; the server clamps any larger limit to this same maximum. */
 const MAX_MANIFEST_PAGE = 5000;
 const PAGE_BYTES = 8 * 1024 * 1024;
+const REVIEW_BATCH_SIZE = 4;
+const MAX_DRAFT_SEQUENCE = 9223372036854775807n;
 const REPLAY_DISPATCH_BYTES = PAGE_BYTES - 64 * 1024;
 /** Exact UTF-8 size of the ingest_batch dispatch body with an empty events array. */
 const EMPTY_INGEST_DISPATCH_BYTES = utf8ByteLength(JSON.stringify({ command: "ingest_batch", args: { events: [] } }));
@@ -78,6 +80,7 @@ export class BrowserScheduler {
   private retentionNegotiationResolved = false;
   private draftSyncEnabled?: boolean;
   private snapshotTooLargeAt?: number;
+  private reviewOffset = 0;
 
   public constructor(
     private readonly session: SchedulerSession,
@@ -240,6 +243,15 @@ export class BrowserScheduler {
     if (bootstrap) {
       await this.session.mutate("_worker_draft_finish_bootstrap", { draftIds: [...seenDraftIds] });
     }
+    try {
+      incompletePush = await this.reviewDrafts(drafts, signal);
+    } catch (error) {
+      if (signal.aborted || !(error instanceof CoreRejectedError || error instanceof TransportError && error.kind === "invalid")) {
+        throwIfFatalDraftError(error, signal);
+      }
+      this.draftSyncFailed ||= isActionableDraftError(error);
+      incompletePush = true;
+    }
     if (allowDraftUploads) {
       const uploads = await transferDraftUploads(this.session, this.transport, this.options.media, signal, this.deferredMediaIds);
       this.recordMediaTransfer(uploads);
@@ -256,7 +268,9 @@ export class BrowserScheduler {
       if (checkpoint.attempted !== true) throw new TransportError("invalid");
       try {
         const outcome = await drafts.putDraft(input, signal);
-        await this.session.mutate("_worker_draft_record_push", { draftId: input.draftId, revisionId: input.revisionId, outcome });
+        const baseRevisionId = input.request.base_revision_id ?? null;
+        if (baseRevisionId !== null) draftUuid(baseRevisionId);
+        await this.session.mutate("_worker_draft_record_push", { draftId: input.draftId, revisionId: input.revisionId, baseRevisionId, outcome });
       } catch (error) {
         throwIfFatalDraftError(error, signal);
         incompletePush = true;
@@ -271,6 +285,91 @@ export class BrowserScheduler {
       await this.session.mutate("_worker_draft_record_discard", { draftId });
     }
     if (!incompletePush) this.draftSyncFailed = false;
+  }
+
+  private async reviewDrafts(drafts: DraftTransport, signal: AbortSignal): Promise<boolean> {
+    const candidates = object(await this.session.query("_worker_draft_review_scan_candidates", {})).candidates;
+    if (!Array.isArray(candidates)) throw new TransportError("invalid");
+    if (candidates.length === 0) return false;
+    const selected = Array.from({ length: Math.min(REVIEW_BATCH_SIZE, candidates.length) }, (_, index) =>
+      object(candidates[(this.reviewOffset + index) % candidates.length]));
+    this.reviewOffset = (this.reviewOffset + selected.length) % candidates.length;
+    const batches = new Map<string, { candidate: Record<string, unknown>; heads: Map<string, { change: Record<string, unknown>; bytes: number }>; bytes: number; overflow: boolean }>();
+    for (const candidate of selected) {
+      const draftId = draftUuid(candidate.draftId);
+      const normalized = {
+        draftId,
+        branchId: draftUuid(candidate.branchId),
+        revisionId: draftUuid(candidate.revisionId),
+        scanFence: draftScanFence(candidate.scanFence),
+      };
+      if (batches.has(draftId)) throw new TransportError("invalid");
+      const bytes = utf8ByteLength(JSON.stringify({ command: "_worker_draft_finish_review_scan", args: { candidates: [normalized], heads: [] } }));
+      batches.set(draftId, { candidate: normalized, heads: new Map(), bytes, overflow: false });
+    }
+    // Terminal identities stay sticky for this scan; the set is bounded by the selected candidates.
+    const terminated = new Set<string>();
+    let after = "0";
+    for (;;) {
+      throwIfAborted(signal);
+      const page = await drafts.draftChanges(after, signal);
+      let last = BigInt(after);
+      for (const change of page.changes) {
+        const seq = stringField(change, "seq");
+        const current = draftSequence(seq);
+        if (current <= last) throw new TransportError("invalid");
+        last = current;
+        const draftId = draftUuid(change.draft_id);
+        const kind = stringField(change, "kind");
+        if (kind !== "head" && kind !== "branch_closed" && kind !== "terminal") throw new TransportError("invalid");
+        const branchId = kind === "terminal" ? undefined : draftUuid(change.branch_id);
+        validateReviewChange(change, kind);
+        const batch = batches.get(draftId);
+        if (!batch) continue;
+        if (kind === "head" && terminated.has(draftId)) throw new TransportError("invalid");
+        if (kind === "terminal") terminated.add(draftId);
+        if (batch.overflow) continue;
+        if (kind === "terminal") {
+          batch.heads.clear();
+          batch.bytes = utf8ByteLength(JSON.stringify({ command: "_worker_draft_finish_review_scan", args: { candidates: [batch.candidate], heads: [] } }));
+        } else if (kind === "branch_closed") {
+          const prior = batch.heads.get(branchId!);
+          if (prior) {
+            batch.bytes -= prior.bytes + (batch.heads.size > 1 ? 1 : 0);
+            batch.heads.delete(branchId!);
+          }
+        } else {
+          const prior = batch.heads.get(branchId!);
+          const bytes = utf8ByteLength(JSON.stringify(change));
+          const nextBytes = batch.bytes - (prior?.bytes ?? 0) + bytes + (!prior && batch.heads.size > 0 ? 1 : 0);
+          if (nextBytes > PAGE_BYTES) {
+            batch.overflow = true;
+            batch.heads.clear();
+          } else {
+            batch.bytes = nextBytes;
+            batch.heads.set(branchId!, { change, bytes });
+          }
+        }
+      }
+      if (draftSequence(page.next_after) !== last || (page.more && last === BigInt(after))) throw new TransportError("invalid");
+      after = page.next_after;
+      if (!page.more) break;
+    }
+    throwIfAborted(signal);
+    let rejected = false;
+    for (const batch of batches.values()) {
+      throwIfAborted(signal);
+      if (batch.overflow) continue;
+      try {
+        await this.session.mutate("_worker_draft_finish_review_scan", { candidates: [batch.candidate], heads: [...batch.heads.values()].map(head => head.change) });
+      } catch (error) {
+        throwIfAborted(signal);
+        if (!(error instanceof CoreRejectedError)) throw error;
+        this.draftSyncFailed = true;
+        rejected = true;
+      }
+    }
+    return rejected;
   }
 
   private async setDraftSyncSupport(supported: boolean): Promise<void> {
@@ -694,6 +793,56 @@ function object(value: unknown): Record<string, unknown> {
 function stringField(value: unknown, key: string): string { return requiredString(object(value)[key]); }
 function collectDraftIds(response: DraftChangesResponse, seen: Set<string>): void {
   for (const change of response.changes) seen.add(stringField(change, "draft_id"));
+}
+function draftUuid(value: unknown): string {
+  if (typeof value !== "string" || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(value)) throw new TransportError("invalid");
+  return value;
+}
+/** Core's per-candidate evidence fingerprint: exactly 64 lowercase hex characters, forwarded unchanged. */
+function draftScanFence(value: unknown): string {
+  if (typeof value !== "string" || !/^[0-9a-f]{64}$/.test(value)) throw new TransportError("invalid");
+  return value;
+}
+function draftSequence(value: unknown): bigint {
+  if (typeof value !== "string" || !/^(0|[1-9][0-9]*)$/.test(value) || value.length > 19) throw new TransportError("invalid");
+  const sequence = BigInt(value);
+  if (sequence > MAX_DRAFT_SEQUENCE) throw new TransportError("invalid");
+  return sequence;
+}
+function canonicalBase64Url(value: unknown): boolean {
+  if (typeof value !== "string" || !/^[A-Za-z0-9_-]*$/.test(value) || value.length % 4 === 1) return false;
+  const tail = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".indexOf(value.slice(-1));
+  return value.length % 4 === 0 || (value.length % 4 === 2 ? (tail & 15) === 0 : (tail & 3) === 0);
+}
+function validDraftTimestamp(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?Z$/.exec(value);
+  if (!match) return false;
+  const [, yearText, monthText, dayText, hourText, minuteText, secondText] = match;
+  const year = Number(yearText), month = Number(monthText), day = Number(dayText);
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  return month >= 1 && month <= 12 && day >= 1 && day <= days[month - 1]!
+    && Number(hourText) <= 23 && Number(minuteText) <= 59 && Number(secondText) <= 59;
+}
+function validateReviewChange(change: Record<string, unknown>, kind: string): void {
+  if (kind === "head") {
+    draftUuid(change.revision_id);
+    if (change.parent_revision_id !== null) draftUuid(change.parent_revision_id);
+    draftUuid(change.producer_device_id);
+    if (!canonicalBase64Url(change.sealed_record)
+      || !Array.isArray(change.attachment_ids)) throw new TransportError("invalid");
+    change.attachment_ids.forEach(draftUuid);
+    for (const field of ["expires_at", "accepted_at"]) {
+      if (!validDraftTimestamp(change[field])) throw new TransportError("invalid");
+    }
+  } else if (kind === "branch_closed") {
+    if (!["superseded", "resolved", "expired"].includes(change.reason as string)) throw new TransportError("invalid");
+  } else {
+    if (!["sent", "discarded", "expired"].includes(change.reason as string)) throw new TransportError("invalid");
+    if (change.command_id !== null) draftUuid(change.command_id);
+    if (!validDraftTimestamp(change.terminated_at)) throw new TransportError("invalid");
+  }
 }
 function draftPush(value: unknown): DraftPushWire {
   const push = object(value);

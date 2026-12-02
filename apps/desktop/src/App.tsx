@@ -222,7 +222,7 @@ import { PendingReactionStore, usePendingReactions } from "./reactions/usePendin
 import { useReactionTarget } from "./reactions/useReactionTarget";
 import { useRovingMessages } from "./reactions/useRovingMessages";
 import { normalizeReactionText, quoteMatches } from "./reactions/parse";
-import { FALLBACK_ERROR, errorCode, errorText } from "./bridge/bridgeErrors";
+import { FALLBACK_ERROR, errorCode, errorDetail, errorText } from "./bridge/bridgeErrors";
 import { OneTimeCodeButton } from "./one-time-code/OneTimeCodeButton";
 import { CancelSendControl, SendCancellationPending } from "./messages/CancelSendControl";
 import {
@@ -262,7 +262,7 @@ type RefreshRequest = {
 type ActionNotice = Omit<AppNotice, "source">;
 type CloseOutcome = SaveOutcome | { ok: false; reason: CloseWaitReason };
 type CloseNotices = Record<Exclude<CloseWaitReason, "send-unsent">, string> & { "send-unsent"?: string };
-const CLOSE_SEND_NOTICES: CloseNotices = { "still-sending": "Your message is still sending. You can close this window again once it finishes.", "reaction-still-sending": "Your reaction is still sending. You can close this window again once it finishes.", "reaction-unsent": "Your reaction wasn't sent, so the window stayed open. You can close it again now." };
+const CLOSE_SEND_NOTICES: CloseNotices = { "still-sending": "Your message is still sending. You can close this window again once it finishes.", "send-unknown": "The window stayed open while the message status is uncertain.", "reaction-still-sending": "Your reaction is still sending. You can close this window again once it finishes.", "reaction-unsent": "Your reaction wasn't sent, so the window stayed open. You can close it again now." };
 type ComposerFeedback = { key: string; message: string; severity: AppNotice["severity"]; kind?: "attachment-feedback" | "send-unconfirmed" | "send-review" };
 type LocalCancellationState = "requested" | "too-late" | "unknown" | "failed";
 type CancellationState = NonNullable<MessageView["sendCancellation"]>["state"];
@@ -3127,6 +3127,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
    */
   const followRequestedRedirect = (redirect: { from: string; to: string }, survivorDraft?: Draft, readAt?: number) => {
     followMergedDraft(redirect.from, redirect.to, survivorDraft, readAt);
+    if (store.get(redirect.from)?.error?.code === "send-clear-conflict" && store.resolve(redirect.from) !== redirect.to) return;
     if (latestRequiredConversationRef.current === redirect.from) latestRequiredConversationRef.current = redirect.to;
     // An open gallery keeps its loaded items and cursors, and paginates under the survivor's ID from now on.
     if (sameGalleryConversation(galleryCacheRef.current.conversationId, redirect.from)) {
@@ -3530,6 +3531,13 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     const followRedirect = () => {
       if (redirect) followRequestedRedirect(redirect, survivorDraftOf(state, redirect.to), readAt);
     };
+    const redirectedConflictSnapshot = (current: DesktopSnapshot | null): DesktopSnapshot | undefined => {
+      if (!redirect || selectedRef.current !== redirect.from || store.get(redirect.from)?.error?.code !== "send-clear-conflict" || store.resolve(redirect.from) === redirect.to) return undefined;
+      const source = current?.conversations.find(item => item.id === redirect.from)
+        ?? state.conversations.find(item => item.id === redirect.to);
+      if (!source) return undefined;
+      return { ...state, activeConversationId: redirect.from, conversations: [...state.conversations.filter(item => item.id !== redirect.from), { ...source, id: redirect.from }] };
+    };
     const detachedIsCurrent = () => Boolean(detached && detachedHistoryRef.current?.generation === detached.generation);
 
     if (detached && (detached.pendingLoad || !detached.messageIds.length)) {
@@ -3537,6 +3545,8 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       flushSync(() => {
         followRedirect();
         setSnapshot((current) => {
+          const conflict = redirectedConflictSnapshot(current);
+          if (conflict) return conflict;
           if (!current || current.activeConversationId !== conversationId) return state;
           const currentConversation = current.conversations.find((item) => item.id === conversationId);
           return {
@@ -3575,6 +3585,8 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     const shouldPreserveScrollPosition = Boolean(!nearBottom.current && !historyLoadingRef.current);
     if (shouldPreserveScrollPosition) historyAnchorRef.current = captureHistoryAnchor(historyFromMessageId);
     const updateSnapshot = () => setSnapshot((current) => {
+      const conflict = redirectedConflictSnapshot(current);
+      if (conflict) return conflict;
       if (detached && refreshedWindow && current?.activeConversationId === conversationId) {
         const currentMessages = current.conversations.find((item) => item.id === conversationId)?.messages ?? [];
         const detachedMessages = mergeDetachedMessages(currentMessages, refreshedWindow.messages, "refresh").messages;
@@ -5214,15 +5226,10 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       // The composer's revision: the caller's (a resend after a refusal), else the latest snapshot's.
       const reviewedRevision = groupNotice?.kind === "members-changed" && groupNotice.key === current.key ? groupNotice.memberRevision : undefined;
       const expectedMemberRevision = groupSend ? options.expectedMemberRevision ?? reviewedRevision ?? latestConversation?.group?.memberRevision : undefined;
-      const restoreUnsent = async () => {
-        const next = store.get(current.key)?.content ?? blankContent();
-        await editDraft(current.key, {
-          text: next.text === sendContent.text || next.text.startsWith(`${sendContent.text}\n`)
-            ? next.text
-            : [sendContent.text, next.text].filter(Boolean).join("\n"),
-          attachmentIds: [...new Set([...sendContent.attachmentIds, ...next.attachmentIds])],
-          groupName: next.groupName ?? sendContent.groupName,
-        });
+      const sentGeneration = current.generation;
+      const sentDraftId = current.id;
+      const restoreUnsent = () => {
+        store.restoreForSend(current.key, sendContent);
         store.release(current.key);
       };
       const pendingSend: PendingSend = {
@@ -5236,10 +5243,9 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       setPendingSends((sends) => [...sends, pendingSend]);
       if (!detachedHistoryRef.current) nearBottom.current = true;
       store.hold(current.key);
-      await editDraft(current.key, { text: "", attachmentIds: [], groupName: undefined });
+      store.clearForSend(current.key);
       const sentSlot = store.get(current.key);
       if (!sentSlot || !mountedRef.current || session !== currentSearchSessionKey()) return;
-      const sentGeneration = sentSlot.generation;
       // The reply travels only with the draft it was chosen for. If a merge put another draft in the slot, this sends
       // that draft exactly as a plain Send does.
       const replyTo = reply && replyBelongsTo(reply, draftIdentityOf(current)) ? reply.messageId : undefined;
@@ -5259,7 +5265,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
         });
         if (!mountedRef.current || session !== currentSearchSessionKey() || !store.get(current.key)) return;
         if (!result.accepted) {
-          await restoreUnsent();
+          restoreUnsent();
           if (result.refusedAttachmentIds?.length) {
             const refused = new Set(result.refusedAttachmentIds);
             const first = sendContent.attachmentIds.find((id) => refused.has(id));
@@ -5278,7 +5284,8 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
             result.reason ?? `${STATUS_LABEL[result.status]}. The draft was preserved.`,
           );
         }
-        const postSendContent = store.get(current.key)?.content;
+        const postSendSlot = store.get(current.key);
+        const postSendContent = postSendSlot && postSendSlot.generation > sentGeneration ? postSendSlot.content : undefined;
         store.markSent(current.key, sentGeneration, result.revision, postSendContent);
         inFlightSend.settle("sent");
         if (reply) clearReplyTarget(reply.selection);
@@ -5304,7 +5311,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
             const state = await bridge.load_state(destinationId);
             if (!mountedRef.current || session !== currentSearchSessionKey() || !store.get(current.key)) return;
             if (verificationSequence !== loadSequence.current) {
-              await restoreUnsent();
+              restoreUnsent();
               draftNoticeSequence.current += 1;
               const retryNotice = { key: current.key, event: "save-failed" as const, sequence: draftNoticeSequence.current, persistent: true };
               draftNoticesRef.current.set(current.key, retryNotice);
@@ -5319,7 +5326,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
               ? state.draft
               : undefined;
             if (!verifiedHost) {
-              await restoreUnsent();
+              restoreUnsent();
               draftNoticeSequence.current += 1;
               setDraftNotice({ key: current.key, event: "save-failed", sequence: draftNoticeSequence.current, persistent: true });
               return;
@@ -5344,19 +5351,27 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
             return;
           } catch (lookupError) {
             if (!mountedRef.current || session !== currentSearchSessionKey() || !store.get(current.key)) return;
-            await restoreUnsent();
+            restoreUnsent();
             draftNoticeSequence.current += 1;
             setDraftNotice({ key: current.key, event: "save-failed", sequence: draftNoticeSequence.current, persistent: true });
             return;
           }
         }
-        await restoreUnsent();
-        if (code === "draft-send-unconfirmed") {
-          void refresh(current.conversationId).catch(reportRefresh(""));
-          return setComposerNotice(current.key, "This message may have been submitted. Check the conversation for its status.", "warning", "send-unconfirmed");
+        if (code === "draft-send-unconfirmed" || code === "draft-earlier-send-unconfirmed") {
+          if (code === "draft-earlier-send-unconfirmed") restoreUnsent();
+          else if (store.get(current.key) === current && current.id === sentDraftId) {
+            store.preserveUnconfirmedSend(current.key, sendContent, errorDetail(error, "submittedRevision"));
+            store.release(current.key);
+          }
+          inFlightSend.settle("unknown");
+          void refresh().catch(reportRefresh(""));
+          return setComposerNotice(current.key, code === "draft-earlier-send-unconfirmed"
+            ? "An earlier message may have been submitted. Check the conversation for its status."
+            : "This message may have been submitted. Check the conversation for its status.", "warning", "send-unconfirmed");
         }
+        restoreUnsent();
         if (code === "draft-review-required" || code === "draft-revision-not-head") {
-          void refresh(current.conversationId).catch(reportRefresh(""));
+          void refresh().catch(reportRefresh(""));
           return setComposerNotice(current.key, "Not sent: Check the latest draft before sending.", "warning", "send-review");
         }
         if (code === "draft-syncing" || code === "draft-not-synced")
@@ -5741,7 +5756,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   const lockSync = lock ? async () => {
     const saved = await flushForClose("close");
     if (!saved.ok) {
-      showFlushFailure(saved, "Not locked: the draft could not be saved", { "still-sending": "Not locked: your message is still sending. Try again once it finishes.", "send-unsent": "Not locked: your message was not sent.", "reaction-still-sending": "Not locked: your reaction is still sending. Try again once it finishes.", "reaction-unsent": "Not locked: your reaction was not sent." });
+      showFlushFailure(saved, "Not locked: the draft could not be saved", { "still-sending": "Not locked: your message is still sending. Try again once it finishes.", "send-unsent": "Not locked: your message was not sent.", "send-unknown": "Not locked: your message may have been submitted. Check the conversation for its status.", "reaction-still-sending": "Not locked: your reaction is still sending. Try again once it finishes.", "reaction-unsent": "Not locked: your reaction was not sent." });
       return;
     }
     try {
@@ -5802,15 +5817,15 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   useLayoutEffect(() => {
     if (nearBottom.current && !searchReadGate.current && !detachedHistoryRef.current) stickToBottom();
   }, [messageIds, trailingRowsKey, typingRowsKey]);
-  // Keystrokes bump draftsVersion through draft text edits; rows read only each local draft's key and recipients.
-  const localDraftRowsKey = JSON.stringify(store.localDrafts().map((local) => [local.key, local.content.recipientIds]));
+  // Rows depend on draft identity and recipients, not draft text.
+  const localDraftRowsKey = JSON.stringify([...store.localDrafts(), ...store.conflictedDrafts()].map((local) => [local.key, local.content.recipientIds, local.error?.code]));
   const localDraftRows = useMemo(
-    () => store.localDrafts().map((local) => ({ key: local.key, recipientIds: local.content.recipientIds })),
+    () => [...store.localDrafts(), ...store.conflictedDrafts().filter(local => !isLocalDraftKey(local.key))].map((local) => ({ key: local.key, recipientIds: local.content.recipientIds, conflict: local.error?.code === "send-clear-conflict" })),
     [localDraftRowsKey, store],
   );
   const conversationRows = useMemo<Conversation[]>(() => {
     const combined = [
-      ...localDraftRows.map(({ key, recipientIds }) => ({
+      ...localDraftRows.filter(({ key, conflict }) => !conflict || !snapshot?.conversations.some(conversation => conversation.id === key)).map(({ key, recipientIds, conflict }) => ({
         id: key,
         name: recipientIds.map((id) => displayAddressName(id, resolution)).join(", ") || "New message",
         avatar: avatarFor(
@@ -5818,7 +5833,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
           recipientIds,
           resolution,
         ),
-        preview: "Not saved yet",
+        preview: conflict ? "Unsaved changes" : "Not saved yet",
         unread: 0,
         draftOnly: true,
         pinned: false,
@@ -6372,7 +6387,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     const undoAvailable = store.hasUndo(slotKey);
     if (draftNotice.event === "send-failed") noticeCandidates.push({ kind: "send-failed", detail: draftNotice.detail ?? "Draft updates are unavailable.", sequence: draftNotice.sequence });
     else if (draftNotice.event === "moved") noticeCandidates.push({ kind: "moved", detail: activeDisplay?.name ?? "this conversation", sequence: draftNotice.sequence, undoAvailable, retainedTextAvailable });
-    else noticeCandidates.push({ kind: draftNotice.event, sequence: draftNotice.sequence, undoAvailable, retainedTextAvailable });
+    else noticeCandidates.push({ kind: draftNotice.event, sequence: draftNotice.sequence, undoAvailable, retainedTextAvailable, errorCode: draftNotice.event === "save-failed" ? slot?.error?.code : undefined });
   } else if (retainedTextAvailable) {
     noticeCandidates.push({ kind: "remote-update", sequence: -1, retainedTextAvailable: true });
   }

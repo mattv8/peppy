@@ -1,9 +1,9 @@
 use super::*;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use peppy_client_core::{
-    Cursor, DraftPushOutcome, DraftTerminalReasonCore, EnvelopeId, GatewayRoute, IngestResult,
-    MAX_REPLAY_PAGE, RawReplayRecord, RawSnapshotRecord, RemoteDraftChange, SnapshotProgress,
-    SnapshotPurpose,
+    Cursor, DraftPushOutcome, DraftReviewCandidate, DraftTerminalReasonCore, EnvelopeId,
+    GatewayRoute, IngestResult, MAX_REPLAY_PAGE, RawReplayRecord, RawSnapshotRecord,
+    RemoteDraftChange, SnapshotProgress, SnapshotPurpose,
 };
 use peppy_hosted_api::drafts::{
     DraftChange, DraftChangesResponse, DraftTerminalReason, PutDraftRevisionRequest,
@@ -207,6 +207,80 @@ impl BrowserCore {
                 require_empty(args)?;
                 Ok(json!({"cursor": self.client()?.draft_sync_cursor().map_err(core)?}))
             }
+            "_worker_draft_review_scan_candidates" => {
+                require_empty(args)?;
+                let candidates = self
+                    .client()?
+                    .draft_review_scan_candidates()
+                    .map_err(core)?;
+                Ok(
+                    json!({"candidates": candidates.into_iter().map(|candidate| json!({
+                    "draftId": candidate.draft_id.to_string(),
+                    "branchId": candidate.branch_id.to_string(),
+                    "revisionId": candidate.revision_id.to_string(),
+                    "scanFence": candidate.scan_fence,
+                })).collect::<Vec<_>>() }),
+                )
+            }
+            "_worker_draft_finish_review_scan" => {
+                let candidates = args
+                    .get("candidates")
+                    .and_then(Value::as_array)
+                    .ok_or_else(invalid)?
+                    .iter()
+                    .map(|entry| {
+                        let scan_fence = required_string(entry, "scanFence")?;
+                        hex_digest(scan_fence)?;
+                        Ok(DraftReviewCandidate {
+                            draft_id: draft_id(entry)?,
+                            branch_id: required_string(entry, "branchId")?
+                                .parse()
+                                .map_err(|_| invalid())?,
+                            revision_id: required_string(entry, "revisionId")?
+                                .parse()
+                                .map_err(|_| invalid())?,
+                            scan_fence: scan_fence.to_owned(),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, Failure>>()?;
+                let mut seen = std::collections::HashSet::new();
+                if candidates
+                    .iter()
+                    .any(|candidate| !seen.insert(candidate.draft_id))
+                {
+                    return Err(invalid());
+                }
+                let mut branches = std::collections::HashSet::new();
+                let heads = args
+                    .get("heads")
+                    .and_then(Value::as_array)
+                    .ok_or_else(invalid)?
+                    .iter()
+                    .map(|value| {
+                        let change: DraftChange =
+                            serde_json::from_value(value.clone()).map_err(|_| invalid())?;
+                        let seq = change_seq(&change);
+                        let parsed: i64 = seq.parse().map_err(|_| invalid())?;
+                        if parsed <= 0 || parsed.to_string() != seq {
+                            return Err(invalid());
+                        }
+                        match &change {
+                            DraftChange::Head {
+                                draft_id,
+                                branch_id,
+                                ..
+                            } if seen.contains(&DraftId(*draft_id))
+                                && branches.insert((*draft_id, *branch_id)) => {}
+                            _ => return Err(invalid()),
+                        }
+                        remote_draft_change(change)
+                    })
+                    .collect::<Result<Vec<_>, Failure>>()?;
+                self.client()?
+                    .finish_draft_review_scan(&candidates, heads)
+                    .map_err(core)?;
+                Ok(json!({}))
+            }
             "_worker_draft_bootstrap_required" => {
                 require_empty(args)?;
                 Ok(json!({"required": self.client()?.draft_bootstrap_required().map_err(core)?}))
@@ -290,12 +364,46 @@ impl BrowserCore {
                 Ok(json!({"attempted": attempted}))
             }
             "_worker_draft_record_push" => {
-                let revision_id = required_string(&args, "revisionId")?
+                let revision_id: uuid::Uuid = required_string(&args, "revisionId")?
                     .parse()
                     .map_err(|_| invalid())?;
-                self.client()?
-                    .record_draft_push(draft_id(&args)?, revision_id, draft_push_outcome(&args)?)
-                    .map_err(core)?;
+                let outcome = draft_push_outcome(&args)?;
+                let accepted = args.get("outcome").ok_or_else(invalid)?;
+                let has_receipt_revision = if let Some(value) = accepted.get("revisionId") {
+                    let receipt_revision: uuid::Uuid = value
+                        .as_str()
+                        .ok_or_else(invalid)?
+                        .parse()
+                        .map_err(|_| invalid())?;
+                    if receipt_revision != revision_id {
+                        return Err(invalid());
+                    }
+                    true
+                } else {
+                    false
+                };
+                let base_revision_id = match args.get("baseRevisionId") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(value)) => Some(value.parse().map_err(|_| invalid())?),
+                    Some(_) => return Err(invalid()),
+                };
+                let duplicate = match accepted.get("duplicate") {
+                    None => true,
+                    Some(value) => value.as_bool().ok_or_else(invalid)?,
+                };
+                let client = self.client()?;
+                if has_receipt_revision {
+                    client.record_draft_push_receipt(
+                        draft_id(&args)?,
+                        revision_id,
+                        outcome,
+                        base_revision_id,
+                        duplicate,
+                    )
+                } else {
+                    client.record_draft_push(draft_id(&args)?, revision_id, outcome)
+                }
+                .map_err(core)?;
                 Ok(json!({}))
             }
             "_worker_draft_pending_discards" => {
@@ -393,28 +501,35 @@ impl BrowserCore {
                     .map_err(compose_failure)?;
                 let group = compose::prepared_draft_send_group(&input).map_err(compose_failure)?;
                 let reply_to = compose::draft_reply_target(&input).map_err(compose_failure)?;
-                let gate = client
-                    .begin_draft_send_for_group_with_reply(
-                        draft_id,
-                        expected_revision,
-                        parts,
-                        group,
-                        reply_to,
-                    )
-                    .map_err(|error| {
+                let gate = match client.begin_draft_send_for_group_with_reply(
+                    draft_id,
+                    expected_revision,
+                    parts,
+                    group,
+                    reply_to,
+                ) {
+                    Ok(gate) => gate,
+                    Err(error) => {
                         if compose::is_reply_target_refusal(&error) {
-                            compose_failure(compose::reply_target_unavailable())
-                        } else {
-                            draft_send_failure(error, expected_revision)
+                            return Err(compose_failure(compose::reply_target_unavailable()));
+                        } else if error == CoreError::DraftNotSynced
+                            && client.draft_send_review_required(draft_id).map_err(core)?
+                        {
+                            return Err(Failure::new(
+                                "draft-review-required",
+                                "Review the conflicting draft before sending.",
+                            ));
                         }
-                    })?;
+                        return Err(draft_send_failure(error, expected_revision));
+                    }
+                };
                 if gate
                     .remote
                     .as_ref()
                     .is_some_and(|remote| remote.expected_revision != expected_revision)
                 {
                     return Err(Failure::new(
-                        "draft-send-unconfirmed",
+                        "draft-earlier-send-unconfirmed",
                         "The earlier send has not been confirmed.",
                     ));
                 }
@@ -1000,16 +1115,293 @@ mod tests {
     }
 
     #[test]
+    fn draft_cleared_by_send_maps_exact_revision() {
+        let failure = core(CoreError::DraftClearedBySend {
+            current_revision: 17,
+        });
+        assert_eq!(failure.code, "draft-cleared-by-send");
+        assert_eq!(failure.current_revision.as_deref(), Some("17"));
+    }
+
+    #[test]
+    fn begin_send_rejects_mismatched_accepted_receipt_revision() {
+        let fixture = open_core();
+        let revision = uuid::Uuid::new_v4();
+        let result = fixture.core.draft_sync_command(
+            "_worker_draft_record_push",
+            json!({
+                "draftId": peppy_client_core::DraftId::new().to_string(),
+                "revisionId": revision.to_string(),
+                "baseRevisionId": null,
+                "outcome": {
+                    "kind": "accepted", "branchId": uuid::Uuid::new_v4().to_string(),
+                    "revisionId": uuid::Uuid::new_v4().to_string(),
+                    "expiresAtMs": 1000, "conflict": false, "duplicate": false
+                }
+            }),
+        );
+        assert_eq!(result.unwrap_err().code, "invalid-request");
+    }
+
+    #[test]
+    fn review_scan_worker_rejects_invalid_inputs_without_advancing_cursor() {
+        let mut fixture = open_core();
+        let candidates = response(
+            &mut fixture.core,
+            "_worker_draft_review_scan_candidates",
+            json!({}),
+        );
+        assert_eq!(candidates["value"]["candidates"], json!([]));
+        for args in [
+            json!({"candidates":[{"draftId":"bad","branchId":uuid::Uuid::new_v4().to_string(),"revisionId":uuid::Uuid::new_v4().to_string()}],"heads":[]}),
+            json!({"candidates":[],"heads":[{"kind":"terminal"}]}),
+        ] {
+            let result = response(&mut fixture.core, "_worker_draft_finish_review_scan", args);
+            assert_eq!(result["error"]["code"], "invalid-request");
+        }
+        let cursor = response(&mut fixture.core, "_worker_draft_sync_cursor", json!({}));
+        assert_eq!(cursor["value"]["cursor"], "0");
+    }
+
+    #[test]
     fn begin_send_refuses_an_older_intent_without_destroying_it() {
+        assert_successor_receipt(false, false, true);
+    }
+
+    #[test]
+    fn begin_send_accepts_successor_after_reopen() {
+        assert_successor_receipt(true, false, true);
+    }
+
+    #[test]
+    fn begin_send_duplicate_receipt_preserves_matching_terminal() {
+        assert_successor_receipt(false, true, true);
+    }
+
+    #[test]
+    fn begin_send_legacy_receipt_does_not_retire_intent() {
+        assert_successor_receipt(false, false, false);
+    }
+
+    #[test]
+    fn begin_send_reports_durable_review_marker() {
+        use peppy_client_core::ComposeDraftUpdate;
+
+        let root = tempfile::tempdir().unwrap();
+        let vault = peppy_client_core::VaultId::new();
+        let device = peppy_client_core::DeviceId::new();
+        let open = || {
+            Client::open(
+                ClientConfig {
+                    database_path: root.path().join("client.db"),
+                    vault_id: vault,
+                    device_id: device,
+                },
+                DatabaseKey::new(&[7; 32]).unwrap(),
+            )
+            .unwrap()
+        };
+        let profile = peppy_client_core::KeyProfile::new(vault.0, 1).unwrap();
+        let header = create_vault_check_header(
+            &derive_root_key("passphrase", &profile).unwrap(),
+            profile.clone(),
+        )
+        .unwrap();
+        let client = open();
+        client.unlock(&profile, &header, "passphrase").unwrap();
+        let draft = client
+            .save_new_compose_draft(ComposeDraftUpdate {
+                group_name: None,
+                text: "review".into(),
+                recipients: vec!["+14155552671".into()],
+                attachment_ids: vec![],
+                route: Some(GatewayRoute::Carrier {
+                    gateway_device_id: peppy_client_core::DeviceId::new(),
+                    subscription_id: "sim".into(),
+                }),
+            })
+            .unwrap();
+        let push = client.pending_draft_pushes().unwrap().remove(0);
+        let branch = uuid::Uuid::new_v4();
+        client
+            .record_draft_push(
+                draft.draft_id,
+                push.revision_id,
+                peppy_client_core::DraftPushOutcome::Accepted {
+                    branch_id: branch,
+                    expires_at_ms: 1000,
+                    conflict: true,
+                },
+            )
+            .unwrap();
+        drop(client);
+        let client = open();
+        client.unlock(&profile, &header, "passphrase").unwrap();
+        let mut core = BrowserCore::new(root.path().to_owned());
+        core.client = Some(client);
+        let result = response(
+            &mut core,
+            "_worker_draft_begin_send",
+            json!({"draftId": draft.draft_id.to_string(), "expectedRevision": draft.revision.to_string()}),
+        );
+        assert_eq!(result["error"]["code"], "draft-review-required");
+        let candidates = response(&mut core, "_worker_draft_review_scan_candidates", json!({}));
+        assert_eq!(
+            candidates["value"]["candidates"].as_array().unwrap().len(),
+            1
+        );
+        let fence = candidates["value"]["candidates"][0]["scanFence"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(hex_digest(&fence).is_ok());
+        let head = json!({
+            "kind": "head", "seq": "1", "draft_id": draft.draft_id.to_string(),
+            "branch_id": branch.to_string(), "revision_id": push.revision_id.to_string(),
+            "parent_revision_id": null, "producer_device_id": device.to_string(),
+            "sealed_record": URL_SAFE_NO_PAD.encode(push.sealed_record),
+            "attachment_ids": [], "expires_at": "2030-01-01T00:00:00Z",
+            "accepted_at": "2030-01-01T00:00:00Z"
+        });
+        for token in [
+            json!(null),
+            json!(""),
+            json!("0".repeat(63)),
+            json!("A".repeat(64)),
+            json!("g".repeat(64)),
+            json!(1),
+        ] {
+            let mut invalid_candidates = candidates["value"]["candidates"].clone();
+            invalid_candidates[0]["scanFence"] = token;
+            let result = response(
+                &mut core,
+                "_worker_draft_finish_review_scan",
+                json!({
+                    "candidates": invalid_candidates, "heads": [head]
+                }),
+            );
+            assert_eq!(result["error"]["code"], "invalid-request");
+            assert!(
+                core.client
+                    .as_ref()
+                    .unwrap()
+                    .draft_send_review_required(draft.draft_id)
+                    .unwrap()
+            );
+            assert_eq!(
+                core.client.as_ref().unwrap().draft_sync_cursor().unwrap(),
+                "0"
+            );
+        }
+        let mut missing = candidates["value"]["candidates"].clone();
+        missing[0].as_object_mut().unwrap().remove("scanFence");
+        let result = response(
+            &mut core,
+            "_worker_draft_finish_review_scan",
+            json!({
+                "candidates": missing, "heads": [head]
+            }),
+        );
+        assert_eq!(result["error"]["code"], "invalid-request");
+        let mut stale_fence = candidates["value"]["candidates"].clone();
+        stale_fence[0]["scanFence"] = json!(if fence == "0".repeat(64) {
+            "1".repeat(64)
+        } else {
+            "0".repeat(64)
+        });
+        let result = response(
+            &mut core,
+            "_worker_draft_finish_review_scan",
+            json!({
+                "candidates": stale_fence, "heads": [head]
+            }),
+        );
+        assert_eq!(result["ok"], true);
+        assert!(
+            core.client
+                .as_ref()
+                .unwrap()
+                .draft_send_review_required(draft.draft_id)
+                .unwrap()
+        );
+        assert_eq!(
+            core.client.as_ref().unwrap().draft_sync_cursor().unwrap(),
+            "0"
+        );
+        core.client
+            .as_ref()
+            .unwrap()
+            .apply_draft_changes(vec![], "1")
+            .unwrap();
+        let stale = response(
+            &mut core,
+            "_worker_draft_finish_review_scan",
+            json!({
+                "candidates": candidates["value"]["candidates"], "heads": [head]
+            }),
+        );
+        assert_eq!(stale["ok"], true);
+        assert!(
+            core.client
+                .as_ref()
+                .unwrap()
+                .draft_send_review_required(draft.draft_id)
+                .unwrap()
+        );
+        assert_eq!(
+            core.client.as_ref().unwrap().draft_sync_cursor().unwrap(),
+            "1"
+        );
+        let candidates = response(&mut core, "_worker_draft_review_scan_candidates", json!({}));
+        assert_ne!(candidates["value"]["candidates"][0]["scanFence"], fence);
+        for seq in ["", "0", "01", "9223372036854775808", "-1"] {
+            let mut invalid_head = head.clone();
+            invalid_head["seq"] = json!(seq);
+            let result = response(
+                &mut core,
+                "_worker_draft_finish_review_scan",
+                json!({
+                    "candidates": candidates["value"]["candidates"], "heads": [invalid_head]
+                }),
+            );
+            assert_eq!(result["error"]["code"], "invalid-request", "{seq:?}");
+            let client = core.client.as_ref().unwrap();
+            assert!(client.draft_send_review_required(draft.draft_id).unwrap());
+            assert_eq!(client.draft_sync_cursor().unwrap(), "1");
+        }
+        let finished = response(
+            &mut core,
+            "_worker_draft_finish_review_scan",
+            json!({
+                "candidates": candidates["value"]["candidates"], "heads": [head]
+            }),
+        );
+        assert_eq!(finished["ok"], true, "{finished}");
+        assert!(
+            !core
+                .client
+                .as_ref()
+                .unwrap()
+                .draft_send_review_required(draft.draft_id)
+                .unwrap()
+        );
+        assert_eq!(
+            core.client.as_ref().unwrap().draft_sync_cursor().unwrap(),
+            "1"
+        );
+    }
+
+    fn assert_successor_receipt(reopen: bool, duplicate: bool, has_receipt_revision: bool) {
         use peppy_client_core::{ComposeDraftUpdate, DraftPushOutcome};
 
         let root = tempfile::tempdir().unwrap();
         let vault = peppy_client_core::VaultId::new();
+        let device = peppy_client_core::DeviceId::new();
         let client = Client::open(
             ClientConfig {
                 database_path: root.path().join("client.db"),
                 vault_id: vault,
-                device_id: peppy_client_core::DeviceId::new(),
+                device_id: device,
             },
             DatabaseKey::new(&[7; 32]).unwrap(),
         )
@@ -1037,12 +1429,13 @@ mod tests {
         };
         let first = client.save_new_compose_draft(update("first")).unwrap();
         let push = client.pending_draft_pushes().unwrap().remove(0);
+        let branch = uuid::Uuid::new_v4();
         client
             .record_draft_push(
                 push.draft_id,
                 push.revision_id,
                 DraftPushOutcome::Accepted {
-                    branch_id: uuid::Uuid::new_v4(),
+                    branch_id: branch,
                     expires_at_ms: 1000,
                     conflict: false,
                 },
@@ -1058,7 +1451,7 @@ mod tests {
             .save_compose_draft(first.draft_id, first.revision, update("edited"))
             .unwrap();
         let refused = response(&mut core, "_worker_draft_begin_send", args(edited.revision));
-        assert_eq!(refused["error"]["code"], "draft-send-unconfirmed");
+        assert_eq!(refused["error"]["code"], "draft-earlier-send-unconfirmed");
         let retained = core
             .client
             .as_ref()
@@ -1070,6 +1463,86 @@ mod tests {
         assert_eq!(
             retained.command_id.to_string(),
             original["value"]["remote"]["commandId"].as_str().unwrap()
+        );
+        let successor = core
+            .client
+            .as_ref()
+            .unwrap()
+            .pending_draft_pushes()
+            .unwrap()
+            .remove(0);
+        for revision in ["invalid".to_owned(), uuid::Uuid::new_v4().to_string()] {
+            let rejected = response(
+                &mut core,
+                "_worker_draft_record_push",
+                json!({
+                    "draftId": first.draft_id.to_string(), "revisionId": successor.revision_id.to_string(),
+                    "baseRevisionId": successor.base_revision_id.unwrap().to_string(),
+                    "outcome": {"kind":"accepted", "branchId":branch.to_string(), "revisionId":revision,
+                        "expiresAtMs":1000, "conflict":false, "duplicate":false}
+                }),
+            );
+            assert_eq!(rejected["error"]["code"], "invalid-request");
+            let refused = response(&mut core, "_worker_draft_begin_send", args(edited.revision));
+            assert_eq!(refused["error"]["code"], "draft-earlier-send-unconfirmed");
+        }
+        let mut outcome = json!({"kind": "accepted", "branchId": branch.to_string(),
+            "expiresAtMs": 1000, "conflict": false, "duplicate": duplicate});
+        if has_receipt_revision {
+            outcome["revisionId"] = json!(successor.revision_id.to_string());
+        }
+        let recorded = response(
+            &mut core,
+            "_worker_draft_record_push",
+            json!({
+                "draftId": first.draft_id.to_string(),
+                "revisionId": successor.revision_id.to_string(),
+                "baseRevisionId": successor.base_revision_id.unwrap().to_string(),
+                "outcome": outcome
+            }),
+        );
+        assert_eq!(recorded["ok"], true);
+        if !has_receipt_revision {
+            let refused = response(&mut core, "_worker_draft_begin_send", args(edited.revision));
+            assert_eq!(refused["error"]["code"], "draft-earlier-send-unconfirmed");
+            return;
+        }
+        if duplicate {
+            let client = core.client.as_ref().unwrap();
+            client
+                .apply_draft_changes(
+                    vec![RemoteDraftChange::Terminal {
+                        draft_id: first.draft_id,
+                        reason: DraftTerminalReasonCore::Sent,
+                        command_id: Some(retained.command_id),
+                    }],
+                    "1",
+                )
+                .unwrap();
+            let pending = client.pending_outbox().unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].command_id, Some(retained.command_id));
+            return;
+        }
+        if reopen {
+            drop(core.client.take());
+            let reopened = Client::open(
+                ClientConfig {
+                    database_path: root.path().join("client.db"),
+                    vault_id: vault,
+                    device_id: device,
+                },
+                DatabaseKey::new(&[7; 32]).unwrap(),
+            )
+            .unwrap();
+            reopened.unlock(&profile, &header, "passphrase").unwrap();
+            core.client = Some(reopened);
+        }
+        let accepted = response(&mut core, "_worker_draft_begin_send", args(edited.revision));
+        assert_eq!(accepted["ok"], true, "{accepted}");
+        assert_ne!(
+            accepted["value"]["remote"]["commandId"],
+            original["value"]["remote"]["commandId"]
         );
     }
 

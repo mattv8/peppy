@@ -4,7 +4,7 @@ export type DraftChangesResponse = { changes: DraftChangeWire[]; next_after: str
 export type DraftChangeWire = Record<string, unknown>;
 export type DraftPushWire = { draftId: string; revisionId: string; request: Record<string, unknown> };
 export type DraftPushOutcomeWire =
-  | { kind: "accepted"; branchId: string; expiresAtMs: number; conflict: boolean }
+  | { kind: "accepted"; revisionId: string; branchId: string; expiresAtMs: number; conflict: boolean; duplicate: boolean }
   | { kind: "terminated"; reason: "sent" | "discarded" | "expired" }
   | { kind: "branch-limit" }
   | { kind: "attachment-unavailable" }
@@ -31,7 +31,8 @@ export class DraftTransport {
   public async putDraft(push: DraftPushWire, signal: AbortSignal): Promise<DraftPushOutcomeWire> {
     try {
       const response = draftRevision(await this.transport.json(`/v1/drafts/${id(push.draftId)}/revisions/${id(push.revisionId)}`, { method: "PUT", body: push.request, signal }));
-      return { kind: "accepted", branchId: response.branch_id, expiresAtMs: rfc3339Ms(response.expires_at), conflict: response.conflict };
+      if (response.revision_id !== push.revisionId) throw new TransportError("invalid");
+      return { kind: "accepted", revisionId: response.revision_id, branchId: response.branch_id, expiresAtMs: rfc3339Ms(response.expires_at), conflict: response.conflict, duplicate: response.duplicate };
     } catch (error) {
       return pushOutcome(error);
     }
@@ -82,10 +83,10 @@ function draftChanges(value: unknown): DraftChangesResponse {
   return { changes: response.changes.map(change => object(change)), next_after: response.next_after, more: response.more };
 }
 
-function draftRevision(value: unknown): { branch_id: string; expires_at: string; conflict: boolean } {
+function draftRevision(value: unknown): { revision_id: string; branch_id: string; expires_at: string; conflict: boolean; duplicate: boolean } {
   const response = object(value);
-  if (typeof response.conflict !== "boolean") throw new TransportError("invalid");
-  return { branch_id: id(response.branch_id), expires_at: rfc3339(response.expires_at), conflict: response.conflict };
+  if (typeof response.conflict !== "boolean" || typeof response.duplicate !== "boolean") throw new TransportError("invalid");
+  return { revision_id: id(response.revision_id), branch_id: id(response.branch_id), expires_at: rfc3339(response.expires_at), conflict: response.conflict, duplicate: response.duplicate };
 }
 
 function object(value: unknown): Record<string, unknown> {
