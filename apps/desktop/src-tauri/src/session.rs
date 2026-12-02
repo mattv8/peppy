@@ -604,8 +604,9 @@ pub struct Session {
     pub(crate) draft_review_offset: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     pub(crate) draft_page_wait: tokio::sync::Notify,
+    /// Opt-in test signal for the send lock-wait ordering fixture; `None` keeps the production timer.
     #[cfg(test)]
-    pub(crate) draft_send_wait: tokio::sync::Notify,
+    pub(crate) draft_send_wait: Option<Arc<tokio::sync::Notify>>,
     #[cfg(test)]
     pub(crate) draft_discard_wait: tokio::sync::Notify,
     /// Supervisor tasks are retained until an update restart has observed their completion.
@@ -1056,7 +1057,7 @@ pub(crate) fn open_session_with_progress(
         #[cfg(test)]
         draft_page_wait: tokio::sync::Notify::new(),
         #[cfg(test)]
-        draft_send_wait: tokio::sync::Notify::new(),
+        draft_send_wait: None,
         #[cfg(test)]
         draft_discard_wait: tokio::sync::Notify::new(),
         workers: Mutex::new(Vec::new()),
