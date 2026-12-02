@@ -2624,6 +2624,36 @@ describe("browser host RPC", () => {
     expect(accept).not.toHaveBeenCalled();
   });
 
+  it("surfaces an unconfirmed old intent without retrying or posting it", async () => {
+    const session = new FakeSession();
+    const accept = vi.fn();
+    const synchronizeDraft = vi.fn();
+    const sendSession = { mutate: (command: string, args: Record<string, unknown>) => session.mutate(command, args), signal: new AbortController().signal };
+    session.mutate = async (command, args) => {
+      session.calls.push({ command, args, mutation: true });
+      if (command === "_worker_draft_prepare_send") return args.input as import("./core.js").CoreResult;
+      if (command === "_worker_draft_begin_send") throw new CoreRejectedError("draft-send-unconfirmed");
+      throw new Error(`unexpected command ${command}`);
+    };
+    const host = new BrowserWorkerHost({
+      locks: locks(), boot: async () => session,
+      network: {
+        start: async () => undefined, stop: async () => undefined, producerReady: () => true,
+        sendDraft: async (args: Record<string, unknown>) => sendBrowserDraft({
+          session: sendSession, transport: { json: accept, discard: vi.fn() }, synchronizeDraft, args,
+        }),
+      } as unknown as import("./host.js").BrowserNetwork,
+    });
+    const attached = port();
+    await host.attach(attached);
+    attached.emit({ id: 1, command: "send_draft", args: { input: { id: "00000000-0000-4000-8000-000000000001", expectedRevision: "8" } } });
+    await eventually(() => attached.messages.some(message => typeof message === "object" && message !== null && "id" in message && message.id === 1));
+    expect(attached.messages).toContainEqual(expect.objectContaining({ id: 1, ok: false, error: expect.objectContaining({ code: "draft-send-unconfirmed" }) }));
+    expect(session.calls.filter(call => call.command === "_worker_draft_begin_send")).toHaveLength(1);
+    expect(synchronizeDraft).not.toHaveBeenCalled();
+    expect(accept).not.toHaveBeenCalled();
+  });
+
   it("does not accept when content changes during the preflight sync", async () => {
     const draftId = "00000000-0000-4000-8000-000000000001";
     const accept = vi.fn();

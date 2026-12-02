@@ -408,6 +408,16 @@ impl BrowserCore {
                             draft_send_failure(error, expected_revision)
                         }
                     })?;
+                if gate
+                    .remote
+                    .as_ref()
+                    .is_some_and(|remote| remote.expected_revision != expected_revision)
+                {
+                    return Err(Failure::new(
+                        "draft-send-unconfirmed",
+                        "The earlier send has not been confirmed.",
+                    ));
+                }
                 Ok(
                     json!({"remote": gate.remote.map(|value| json!({"draftId": value.draft_id.to_string(), "revisionId": value.revision_id.to_string(), "commandId": value.command_id.to_string()}))}),
                 )
@@ -987,6 +997,80 @@ mod tests {
         let failure = draft_send_failure(CoreError::DraftNotSynced, 8);
         assert_eq!(failure.code, "draft-not-synced");
         assert_eq!(failure.current_revision.as_deref(), Some("8"));
+    }
+
+    #[test]
+    fn begin_send_refuses_an_older_intent_without_destroying_it() {
+        use peppy_client_core::{ComposeDraftUpdate, DraftPushOutcome};
+
+        let root = tempfile::tempdir().unwrap();
+        let vault = peppy_client_core::VaultId::new();
+        let client = Client::open(
+            ClientConfig {
+                database_path: root.path().join("client.db"),
+                vault_id: vault,
+                device_id: peppy_client_core::DeviceId::new(),
+            },
+            DatabaseKey::new(&[7; 32]).unwrap(),
+        )
+        .unwrap();
+        let profile = peppy_client_core::KeyProfile::new(vault.0, 1).unwrap();
+        let header = create_vault_check_header(
+            &derive_root_key("passphrase", &profile).unwrap(),
+            profile.clone(),
+        )
+        .unwrap();
+        client.unlock(&profile, &header, "passphrase").unwrap();
+        let mut core = BrowserCore::new(root.path().to_owned());
+        core.client = Some(client);
+        let client = core.client.as_ref().unwrap();
+        let route = GatewayRoute::Carrier {
+            gateway_device_id: peppy_client_core::DeviceId::new(),
+            subscription_id: "sim".into(),
+        };
+        let update = |text: &str| ComposeDraftUpdate {
+            group_name: None,
+            text: text.into(),
+            recipients: vec!["+14155552671".into()],
+            attachment_ids: vec![],
+            route: Some(route.clone()),
+        };
+        let first = client.save_new_compose_draft(update("first")).unwrap();
+        let push = client.pending_draft_pushes().unwrap().remove(0);
+        client
+            .record_draft_push(
+                push.draft_id,
+                push.revision_id,
+                DraftPushOutcome::Accepted {
+                    branch_id: uuid::Uuid::new_v4(),
+                    expires_at_ms: 1000,
+                    conflict: false,
+                },
+            )
+            .unwrap();
+        let args = |revision: u64| json!({"draftId": first.draft_id.to_string(), "expectedRevision": revision.to_string()});
+        let original = response(&mut core, "_worker_draft_begin_send", args(first.revision));
+        assert_eq!(original["ok"], true);
+        let edited = core
+            .client
+            .as_ref()
+            .unwrap()
+            .save_compose_draft(first.draft_id, first.revision, update("edited"))
+            .unwrap();
+        let refused = response(&mut core, "_worker_draft_begin_send", args(edited.revision));
+        assert_eq!(refused["error"]["code"], "draft-send-unconfirmed");
+        let retained = core
+            .client
+            .as_ref()
+            .unwrap()
+            .begin_draft_send(first.draft_id, edited.revision, None)
+            .unwrap()
+            .remote
+            .unwrap();
+        assert_eq!(
+            retained.command_id.to_string(),
+            original["value"]["remote"]["commandId"].as_str().unwrap()
+        );
     }
 
     struct CoreFixture {
