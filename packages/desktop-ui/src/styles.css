@@ -1034,12 +1034,28 @@ select:focus-visible {
 @media (forced-colors: active) {
   #sync-too-large { border-bottom-color: CanvasText; }
 }
+#recipient-stage-status {
+  position: absolute;
+  left: 0;
+  right: 0;
+  display: flex;
+  justify-content: center;
+  padding-inline: 16px;
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+#recipient-stage-status .busy-indicator {
+  white-space: nowrap;
+}
+#recipient-stage-status[data-fits="false"] {
+  visibility: hidden;
+}
 #draft-recipients {
   position: absolute;
   z-index: 10;
   display: flex;
   box-sizing: border-box;
-  width: max-content;
+  width: min(calc(100% - 24px), 480px);
   max-width: calc(100% - 24px);
   max-height: 100%;
   align-items: center;
@@ -1096,6 +1112,9 @@ select:focus-visible {
   list-style: none;
 }
 #draft-recipients > .recipient-chip-input {
+  display: contents;
+}
+#draft-recipients #recipient-chips {
   display: contents;
 }
 .recipient-chip-input--standalone {
@@ -1220,16 +1239,20 @@ select:focus-visible {
   color: var(--peppy-text-secondary);
   font-size: 11px;
 }
-#draft-recipients input {
+#draft-recipients .recipient-chip-input input {
   height: 24px;
-  min-width: 3ch;
+  min-width: 16ch;
   max-width: 100%;
-  flex: 0 1 auto;
+  flex: 1 1 16ch;
   padding: 0;
   border: 0;
   background: transparent;
   color: var(--peppy-text-primary);
   font-size: 12px;
+  cursor: text;
+}
+#draft-recipients .recipient-chip-input input::placeholder {
+  color: var(--peppy-text-muted);
 }
 .recipient-chip-input--standalone input {
   height: 24px;
@@ -1242,7 +1265,7 @@ select:focus-visible {
   color: var(--peppy-text-primary);
   font-size: 12px;
 }
-#draft-recipients input:focus-visible {
+#draft-recipients .recipient-chip-input input:focus-visible {
   outline: none;
 }
 .recipient-chip-input--standalone input:focus-visible {

@@ -243,7 +243,7 @@ import {
   settleCancelledSendRestore,
   type CancelledSendRestore,
 } from "./drafts/cancelledSendRestore";
-import { DraftNotice } from "./drafts/DraftNotice";
+import { DraftNotice, useDelayedFlag } from "./drafts/DraftNotice";
 import { CLOSE_SEND_WAIT_MS, closeWaitOutcome, createInFlightSend, waitForSend, type CloseWaitReason } from "./drafts/sendSettlement";
 import { DraftSyncStatus } from "./drafts/DraftSyncStatus";
 import type { DraftResolutionResult } from "./drafts/DraftConflictReviewDialog";
@@ -991,9 +991,19 @@ function PendingSendRow({ pending, message, attachmentViews, onOpenExternal }: {
   );
 }
 
+/** A recipient-stage compose that follows its draft across moves; `key` is the draft's current slot key. */
+type ComposeSession = { id: number; key: string };
+/** Waits before the recipient-stage status shows, so quick history loads stay quiet. */
+const HISTORY_STATUS_DELAY_MS = 250;
+/** How long the reveal marker remains on the current list. */
+const HISTORY_REVEAL_MARKER_MS = 200;
+
 function MessageList({
   conversation,
   loading,
+  historyHidden = false,
+  historyRevealed = false,
+  suppressEmptyPrompt = false,
   registerRow,
   publicCopies,
   onPublish,
@@ -1066,6 +1076,11 @@ function MessageList({
   takeSendCancellationSequence?(): number;
   onSendCancellationRequested?(message: MessageView, sequence: number): void;
   loading: boolean;
+  /** Hides the list while a compose's recipients move drafts and the earlier history is still unsettled. */
+  historyHidden?: boolean;
+  suppressEmptyPrompt?: boolean;
+  /** Marks the list for the one-time reveal fade after `historyHidden` clears. */
+  historyRevealed?: boolean;
   registerRow: RowRegistry;
   publicCopies: Record<string, PublicCopy>;
   onPublish(attachment: AttachmentView): void;
@@ -1340,7 +1355,7 @@ function MessageList({
     && (seenReactions.has(conversation.id, message.id) || pendingSeenReactionIds.has(message.id)) && !showsReactionNoticeMeta(message)
     && pendingReactionId !== message.id && reactionFeedback?.reactionId !== message.id
     && searchTargetId !== message.id && focusedNoticeId !== message.id).map(message => message.id));
-  if (loading)
+  if (loading || historyHidden)
     return (
       <div
         ref={listRef}
@@ -1352,7 +1367,7 @@ function MessageList({
         onScroll={onScroll}
         onWheel={onWheel}
       >
-        <p>Loading conversation…</p>
+        {historyHidden ? null : <p>Loading conversation…</p>}
       </div>
     );
   if (!conversation)
@@ -1481,6 +1496,7 @@ function MessageList({
       id="message-list"
       role="log"
       aria-label="Messages"
+      data-history-revealed={historyRevealed ? "" : undefined}
       tabIndex={-1}
       onScroll={onScroll}
       onWheel={onWheel}
@@ -1504,7 +1520,7 @@ function MessageList({
       <div ref={setReactionContent} id="message-list-content" aria-live={suppressHistoryAnnouncements ? "off" : undefined} onKeyDown={roving.onKeyDown}>
         {conversation.messages.filter(message => suppressed.has(message.id)).map(message => <ReactionNotice key={message.id} reaction={message} notice={reactions.notices.get(message.id)!} actorName={actorName} rowRef={row => registerRow(message.id, row)} onOpen={onOpenReactionTarget} suppressedHint />)}
         {historyExhausted && <p id="history-beginning-marker" className="history-load-band" data-history-state="beginning">Beginning of conversation</p>}
-        {!visualMessages.length && <p>Start the conversation.</p>}
+        {!visualMessages.length && !suppressEmptyPrompt && <p>Start the conversation.</p>}
         {timeline.map((item) => {
           if (item.kind === "notice") return <GroupNotice key={item.id} notice={item.notice} displayName={(address) => displayAddressName(address, resolution)} />;
           const group = item.group;
@@ -2824,8 +2840,50 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   const [mobileConversationListOpen, setMobileConversationListOpen] = useState(false);
   const [composerHeight, setComposerHeight] = useState<number | null>(null);
   const [recipientPosition, setRecipientPosition] = useState<RecipientPosition | null>(null);
+  const [recipientClearance, setRecipientClearance] = useState(0);
   const [pendingRecipient, setPendingRecipient] = useState(false);
   const [newComposeKey, setNewComposeKey] = useState<string | null>(null);
+  const [composeSession, setComposeSession] = useState<ComposeSession | null>(null);
+  const composeSessionRef = useRef<ComposeSession | null>(null);
+  const composeSessionCounter = useRef(0);
+  const [latestCommitUnsettled, setLatestCommitUnsettled] = useState(false);
+  const latestCommitUnsettledRef = useRef(false);
+  const commitGenerationRef = useRef(0);
+  const nonRecipientEditPendingRef = useRef(false);
+  const nonRecipientEditGenerationRef = useRef(0);
+  const [awaitingDestination, setAwaitingDestination] = useState(false);
+  const [destinationReason, setDestinationReason] = useState<{ generation: number; observedCommit: number; recipientDriven: boolean }>();
+  const destinationGenerationRef = useRef(0);
+  const [revealedHistoryIdentity, setRevealedHistoryIdentity] = useState<string | undefined>();
+  const resetComposeHistory = () => {
+    commitGenerationRef.current += 1;
+    nonRecipientEditGenerationRef.current += 1;
+    destinationGenerationRef.current += 1;
+    setLatestCommitUnsettled(false);
+    latestCommitUnsettledRef.current = false;
+    nonRecipientEditPendingRef.current = false;
+    setAwaitingDestination(false);
+    setDestinationReason(undefined);
+  };
+  const beginComposeSession = (key: string) => {
+    const session = { id: ++composeSessionCounter.current, key };
+    composeSessionRef.current = session;
+    setComposeSession(session);
+    resetComposeHistory();
+  };
+  const followComposeSession = (key: string) => {
+    const session = composeSessionRef.current;
+    if (!session) return;
+    const followed = { id: session.id, key };
+    composeSessionRef.current = followed;
+    setComposeSession(followed);
+    setAwaitingDestination(true);
+  };
+  const endComposeSession = () => {
+    composeSessionRef.current = null;
+    setComposeSession(null);
+    resetComposeHistory();
+  };
   const [groupDetailsOpen, setGroupDetailsOpen] = useState(false);
   const [groupNotice, setGroupNotice] = useState<GroupComposerNotice | null>(null);
   const groupDetailsButtonRef = useRef<HTMLButtonElement>(null);
@@ -2986,6 +3044,24 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       return state.draft;
     });
   const store = storeRef.current;
+  const trackNonRecipientEdit = <T,>(key: string, operation: () => Promise<T>) => {
+    const session = composeSessionRef.current;
+    const tracksEdit = session && store.resolve(session.key) === store.resolve(key);
+    const generation = tracksEdit ? ++nonRecipientEditGenerationRef.current : undefined;
+    if (tracksEdit) nonRecipientEditPendingRef.current = true;
+    const result = operation();
+    if (generation !== undefined) {
+      const settle = () => {
+        if (nonRecipientEditGenerationRef.current === generation) nonRecipientEditPendingRef.current = false;
+      };
+      void result.then(settle, settle);
+    }
+    return result;
+  };
+  const editDraft = (key: string, patch: Partial<DraftContent>) =>
+    Object.keys(patch).some(field => field !== "recipientIds")
+      ? trackNonRecipientEdit(key, () => store.edit(key, patch))
+      : store.edit(key, patch);
   const setDetached = (next: DetachedHistory | undefined) => {
     detachedHistoryRef.current = next;
     setDetachedHistory(next);
@@ -3341,6 +3417,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   }, []);
 
   const choose = (key: string) => {
+    if (composeSessionRef.current && store.resolve(composeSessionRef.current.key) !== key) endComposeSession();
     if (key) setFolderView(snapshotRef.current?.conversations.find((conversation) => conversation.id === key)?.folder ?? "inbox");
     if (selectedRef.current !== key) invalidateReactionNavigation();
     if (detachedHistoryRef.current && detachedHistoryRef.current.conversationId !== key) clearDetached();
@@ -3624,6 +3701,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     nearBottom.current = true;
     setSnapshot(state);
     adoptHostDraft(survivorId, state.draft, readAt);
+    if (composeSessionRef.current && store.resolve(composeSessionRef.current.key) === survivorId) endComposeSession();
     setNewComposeKey(null);
     setNotice(unavailableNotice);
     const conversation = state.conversations.find(item => item.id === survivorId);
@@ -3718,6 +3796,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
         setSearchTargetId(hit.messageId);
       });
       adoptHostDraft(hit.conversationId, metadata.draft, readAt);
+      if (composeSessionRef.current && store.resolve(composeSessionRef.current.key) === hit.conversationId) endComposeSession();
       setNewComposeKey(null);
       hasOlderMessagesRef.current = window.hasOlder;
       setHasOlderMessages(window.hasOlder);
@@ -3747,8 +3826,17 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
 
   handlers.current.rekeyed = (from, to) => {
     if (selectedRef.current !== from) return;
+    const session = composeSessionRef.current;
+    const follows = session && (session.key === from || store.resolve(session.key) === from);
+    const destinationGeneration = follows ? ++destinationGenerationRef.current : undefined;
+    if (follows && destinationGeneration !== undefined) {
+      setDestinationReason({ generation: destinationGeneration, observedCommit: commitGenerationRef.current, recipientDriven: latestCommitUnsettledRef.current && !nonRecipientEditPendingRef.current });
+      followComposeSession(to);
+    }
     choose(to);
-    void refresh(to).catch(reportRefresh(""));
+    void refresh(to).catch(reportRefresh("")).finally(() => {
+      if (destinationGeneration !== undefined && destinationGenerationRef.current === destinationGeneration) setAwaitingDestination(false);
+    });
   };
 
   useEffect(() => {
@@ -3855,6 +3943,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
        setAttachmentViews({});
        setDraftViews({});
        store.reset();
+       endComposeSession();
        setCancelledSendRestore(undefined);
        draftNoticesRef.current.clear();
     };
@@ -3873,6 +3962,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     setReplyScope(NO_REPLY_SCOPE);
     setAnnouncement(NO_SCOPED_ANNOUNCEMENT);
     store.reset();
+    endComposeSession();
     setCancelledSendRestore(undefined);
     saveFailedKeysRef.current.clear();
     draftNoticesRef.current.clear();
@@ -3969,6 +4059,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
         setSnapshot(state);
         setActiveViewNow("conversations");
         choose(found ? targetId : "");
+        if (composeSessionRef.current && store.resolve(composeSessionRef.current.key) === targetId) endComposeSession();
         setNewComposeKey(null);
         setNotice(found ? "" : "This conversation is no longer available.", "warning");
         if (found) {
@@ -4069,6 +4160,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       setResolvingDraftConflict(false);
       pastedAttachmentInFlight.current.clear();
       store.reset();
+      endComposeSession();
       setCancelledSendRestore(undefined);
       saveFailedKeysRef.current.clear();
       draftNoticesRef.current.clear();
@@ -4149,7 +4241,6 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   }
   const composerDraftKey = composerDraftKeyRef.current;
   useEffect(() => {
-    setPendingRecipient(false);
     setComposerFeedback(current => current?.key === slotKey ? current : undefined);
     setDraftNotice(slotKey ? draftNoticesRef.current.get(slotKey) : undefined);
   }, [slotKey]);
@@ -4179,7 +4270,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       store.get(cancelledSendRestore.draftKey),
     );
     if (settlement === "roll-back") {
-      void store.edit(cancelledSendRestore.draftKey, cancelledSendRestore.previous);
+      void editDraft(cancelledSendRestore.draftKey, cancelledSendRestore.previous);
       setComposerFeedback((feedback) => feedback?.key === cancelledSendRestore.draftKey && feedback.message === CANCELLED_ATTACHMENTS_SKIPPED_NOTICE ? undefined : feedback);
       setCancelledSendRestore(undefined);
     } else if (settlement === "clear") {
@@ -4600,11 +4691,49 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     mmsPlan,
     mmsPlan.kind === "error" ? attachmentViews[mmsPlan.imageId ?? ""]?.name : undefined,
   );
-  const isNewConversation = Boolean(slotKey) && (
+  const legacyNewConversation = Boolean(slotKey) && (
     isLocalDraftKey(slotKey) ||
     (newComposeKey !== null && store.resolve(newComposeKey) === slotKey) ||
     active?.draftOnly === true
   );
+  const isNewConversation = legacyNewConversation || Boolean(slotKey && composeSession && store.resolve(composeSession.key) === slotKey);
+  const composeSessionIdentity = composeSession ? `compose-${composeSession.id}` : undefined;
+  const panelIdentity = composeSessionIdentity ?? newComposeKey ?? composerDraftKey;
+  const historyHidden = Boolean(composeSession) && (latestCommitUnsettled || awaitingDestination);
+  const recipientHistoryHidden = historyHidden && (
+    (awaitingDestination && destinationReason?.generation === destinationGenerationRef.current && destinationReason.recipientDriven) ||
+    (latestCommitUnsettled && destinationReason?.observedCommit !== commitGenerationRef.current)
+  );
+  const historyStatusVisible = useDelayedFlag(historyHidden, HISTORY_STATUS_DELAY_MS);
+  useEffect(() => {
+    if (!legacyNewConversation || appLock?.locked || snapshot?.encryption.state !== "unlocked") return;
+    if (composeSessionRef.current && store.resolve(composeSessionRef.current.key) === slotKey) return;
+    beginComposeSession(slotKey);
+  }, [slotKey, legacyNewConversation, appLock?.locked, snapshot?.encryption.state]);
+  useEffect(() => {
+    setPendingRecipient(false);
+  }, [panelIdentity]);
+  const previousHistoryHiddenRef = useRef(false);
+  const previousRevealViewRef = useRef(viewIdentity);
+  const historyRevealTimer = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    const revealed = previousRevealViewRef.current === viewIdentity && previousHistoryHiddenRef.current && !historyHidden;
+    previousRevealViewRef.current = viewIdentity;
+    previousHistoryHiddenRef.current = historyHidden;
+    window.clearTimeout(historyRevealTimer.current);
+    if (!revealed) {
+      setRevealedHistoryIdentity(undefined);
+      return;
+    }
+    nearBottom.current = true;
+    stickToBottom();
+    setRevealedHistoryIdentity(viewIdentity);
+    historyRevealTimer.current = window.setTimeout(() => setRevealedHistoryIdentity(undefined), HISTORY_REVEAL_MARKER_MS);
+  }, [historyHidden, viewIdentity]);
+  useEffect(() => () => window.clearTimeout(historyRevealTimer.current), []);
+  useEffect(() => {
+    if (nearBottom.current && !searchReadGate.current && !detachedHistoryRef.current) stickToBottom();
+  }, [recipientClearance, isNewConversation]);
   const pendingRecipientReason = "finish adding the recipient before sending";
   const effectivePendingRecipient = pendingRecipient && isNewConversation;
   const rcsBlockReason = rcsComposerReason(rcsBlock);
@@ -4652,12 +4781,23 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     autoAcknowledgeDraftSyncNotice();
     setDraftNotice((notice) => notice?.key === slotKey && notice.event === "stale-send" ? undefined : notice);
     draftNoticesRef.current.delete(slotKey);
-    void store.edit(slotKey, patch);
+    void editDraft(slotKey, patch);
   };
   const commitRecipients = (recipientIds: string[]) => {
     if (!slotKey || resolvingDraftConflict) return;
     autoAcknowledgeDraftSyncNotice();
     const previous = content.recipientIds;
+    const generation = ++commitGenerationRef.current;
+    if (composeSessionRef.current) {
+      latestCommitUnsettledRef.current = true;
+      setLatestCommitUnsettled(true);
+    }
+    const settle = () => {
+      if (commitGenerationRef.current === generation) {
+        latestCommitUnsettledRef.current = false;
+        setLatestCommitUnsettled(false);
+      }
+    };
     void store.edit(slotKey, { recipientIds }).then(outcome => {
       const current = store.get(slotKey);
       if (!outcome.ok && current?.error?.code === "recipientless-draft-exists") {
@@ -4666,7 +4806,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       } else if (!outcome.ok && current?.error?.code === "draft-merge-overflow") {
         setNotice("These drafts are too large to combine. Your draft is still available to edit.", "warning");
       }
-    });
+    }).then(settle, settle);
   };
   const changeRecipientPosition = (position: RecipientPosition) => {
     setRecipientPosition(position);
@@ -4680,6 +4820,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     if (previousSlot && isDirty(previousSlot)) await store.flush(previous);
     const { key } = store.createNew(recipient);
     const draftKey = store.resolve(key);
+    beginComposeSession(draftKey);
     setNewComposeKey(draftKey);
     choose(draftKey);
     setNotice("");
@@ -4693,6 +4834,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     const { key } = store.createNew();
     const draftKey = store.resolve(key);
     void store.edit(draftKey, { recipientIds });
+    beginComposeSession(draftKey);
     setNewComposeKey(draftKey);
     choose(draftKey);
     setNotice("");
@@ -4743,6 +4885,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       const { key } = store.createNew(address);
       const draftKey = store.resolve(key);
       setActiveViewNow("conversations");
+      beginComposeSession(draftKey);
       setNewComposeKey(draftKey);
       choose(draftKey);
       setNotice("");
@@ -4886,6 +5029,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       setNewComposeKey((current) =>
         current && store.resolve(current) === conversationId ? null : current,
       );
+      if (composeSessionRef.current && store.resolve(composeSessionRef.current.key) === conversationId) endComposeSession();
       if (selectedRef.current === conversationId) {
         const next = snapshotRef.current?.conversations.find(item => item.id !== conversationId)?.id ?? "";
         choose(next);
@@ -4947,7 +5091,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       }));
       const resolvedKey = store.resolve(draftKey);
       const existing = store.get(resolvedKey)?.content.attachmentIds ?? [];
-      const outcome = await store.edit(resolvedKey, {
+      const outcome = await editDraft(resolvedKey, {
         attachmentIds: [...existing, ...selectedFiles.map((file) => file.id)],
       });
       if (!outcome.ok) setComposerNotice(store.resolve(draftKey), `Couldn't add attachment: ${outcome.error}`, "error", "attachment-feedback");
@@ -4986,7 +5130,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       setAttachmentViews((current) => ({ ...current, ...Object.fromEntries(views.map((file) => [file.id, file])) }));
       const current = store.get(resolvedKey)?.content.attachmentIds ?? [];
       const available = Math.max(0, MAX_DRAFT_ATTACHMENTS - current.length);
-      const outcome = await store.edit(resolvedKey, { attachmentIds: [...current, ...views.slice(0, available).map((file) => file.id)] });
+      const outcome = await editDraft(resolvedKey, { attachmentIds: [...current, ...views.slice(0, available).map((file) => file.id)] });
       if (!outcome.ok) setComposerNotice(store.resolve(draftKey), `Couldn't add pasted image: ${outcome.error}`, "error", "attachment-feedback");
       else if (failures.length || views.length > available) setComposerNotice(resolvedKey, [...failures, ...(views.length > available ? [`You can attach up to ${MAX_DRAFT_ATTACHMENTS} images.`] : [])].join(" "), "warning", "attachment-feedback");
     } catch (error) {
@@ -5000,13 +5144,15 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   };
 
   const send = async (options: GroupSendOptions = {}) => {
-    if (sendingRef.current || !slotKey || groupLeft || (!active && !isNewConversation)) return;
+    if (sendingRef.current || !slotKey || groupLeft || effectivePendingRecipient || (!active && !legacyNewConversation)) return;
     if (isWritesPaused(snapshotRef.current)) {
       setComposerNotice(slotKey, UPDATE_SEND_FAILURE, "warning");
       return;
     }
     autoAcknowledgeDraftSyncNotice();
     const session = currentSearchSessionKey();
+    const sendComposeSessionId = composeSessionRef.current?.id;
+    const sendComposeKey = newComposeKey;
     // The reply shown when Send was pressed, if it was chosen for this draft. Captured before the flush, so a merge during the flush cannot change it.
     const reply = active && replyBelongsTo(replyTargets[active.id], store.identityOf(slotKey)) ? replyTargets[active.id] : undefined;
     sendingRef.current = true;
@@ -5070,7 +5216,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       const expectedMemberRevision = groupSend ? options.expectedMemberRevision ?? reviewedRevision ?? latestConversation?.group?.memberRevision : undefined;
       const restoreUnsent = async () => {
         const next = store.get(current.key)?.content ?? blankContent();
-        await store.edit(current.key, {
+        await editDraft(current.key, {
           text: next.text === sendContent.text || next.text.startsWith(`${sendContent.text}\n`)
             ? next.text
             : [sendContent.text, next.text].filter(Boolean).join("\n"),
@@ -5090,7 +5236,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       setPendingSends((sends) => [...sends, pendingSend]);
       if (!detachedHistoryRef.current) nearBottom.current = true;
       store.hold(current.key);
-      await store.edit(current.key, { text: "", attachmentIds: [], groupName: undefined });
+      await editDraft(current.key, { text: "", attachmentIds: [], groupName: undefined });
       const sentSlot = store.get(current.key);
       if (!sentSlot || !mountedRef.current || session !== currentSearchSessionKey()) return;
       const sentGeneration = sentSlot.generation;
@@ -5136,7 +5282,10 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
         store.markSent(current.key, sentGeneration, result.revision, postSendContent);
         inFlightSend.settle("sent");
         if (reply) clearReplyTarget(reply.selection);
-        setNewComposeKey(null);
+        if (composeSessionRef.current?.id === sendComposeSessionId) {
+          setNewComposeKey(currentKey => currentKey === sendComposeKey ? null : currentKey);
+          if (sendComposeSessionId !== undefined) endComposeSession();
+        }
         if (result.reason === "create_not_rcs") setGroupNotice({ kind: "create-not-rcs", key: store.resolve(current.key) });
         if (detachedHistoryRef.current?.conversationId === current.conversationId) clearDetached();
       } catch (error) {
@@ -6082,7 +6231,9 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     const conversationId = selectedRef.current;
     if (conversationId) activateSearchHit({ kind: "message", conversationId, messageId, title: "", snippet: "", timestamp: "" });
   };
-  const title = active?.group
+  const title = recipientHistoryHidden
+    ? content.recipientIds.map((id) => displayAddressName(id, resolution)).join(", ") || "New message"
+    : active?.group
     ? groupTitle({ name: active.group.name, memberNames: groupMembers(active).map((part) => displayAddressName(part, resolution)) })
     : activeDisplay?.name ??
       (isLocalDraftKey(slotKey)
@@ -6103,10 +6254,10 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     if (!draft) return;
     const recoveryId = `${message.id}\u0000${captionCarrier?.id ?? "body"}`;
     setAttachmentViews((views) => ({ ...views, ...Object.fromEntries(unsentAttachments.map((attachment) => [attachment.id, attachment])) }));
-    await store.recoverRcsContent(draftKey, recoveryId, {
+    await trackNonRecipientEdit(draftKey, () => store.recoverRcsContent(draftKey, recoveryId, {
       caption: restoreCaption ? message.body : undefined,
       attachmentIds: unsentAttachments.map((attachment) => attachment.id),
-    });
+    }));
   };
   const restoreCancelledSend = (message: MessageView, sequence: number) => {
     if (!slotKey || !active || sequence <= appliedCancelledSendSequence.current) return;
@@ -6120,7 +6271,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     const { skippedAttachments, ...restored } = restorableContent(message);
     const restoredAttachments = message.attachments.filter((attachment) => restored.attachmentIds.includes(attachment.id));
     setAttachmentViews((views) => ({ ...views, ...Object.fromEntries(restoredAttachments.map((attachment) => [attachment.id, attachment])) }));
-    void store.edit(draftKey, restored);
+    void editDraft(draftKey, restored);
     const after = store.get(draftKey);
     if (!after || after.generation === generationBefore) return;
     setCancelledSendRestore({
@@ -6214,7 +6365,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   const hasDraftConflicts = Boolean(activeDraftView?.sync?.conflicts.length);
   const draftSyncLocalSaveState = visibleDraftNotice?.kind === "save-failed" ? "idle" : localSaveState;
   const groupStatusItems = groupComposerStatusItems({
-    creating: sending && isNewConversation && content.recipientIds.length > 1,
+    creating: sending && legacyNewConversation && content.recipientIds.length > 1,
     notice: composerGroupNotice?.kind === "members-changed"
       ? { kind: "members-changed", memberRevision: composerGroupNotice.memberRevision ?? active?.group?.memberRevision ?? "", members: composerGroupNotice.members }
       : composerGroupNotice ? { kind: composerGroupNotice.kind } : null,
@@ -6227,7 +6378,12 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     onReview: () => setGroupDetailsOpen(true),
     onCreateAgain: () => void send({ groupCreateConfirmDuplicate: true }),
     onStartNewMms: () => void startGroupMmsDraft(active ? groupMembers(active) : []),
-  });
+  }).map(item => effectivePendingRecipient ? {
+    ...item,
+    actions: item.actions?.map(action => action.id === "group-send-updated" || action.id === "group-create-again"
+      ? { ...action, disabled: true, ariaLabel: `${action.ariaLabel ?? action.label}: ${pendingRecipientReason}` }
+      : action),
+  } : item);
   const draftBlockKind = attachments.some((attachment) => attachment.block)
     ? "attachment" as const
     : draftConflict ? "conflict" as const
@@ -6411,7 +6567,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       <Composer
         draft={content.text}
         attachments={attachments}
-        sendSupported={Boolean(slotKey) && (Boolean(active) || isNewConversation) && draftHydrated && !draftSubscriptionError && !unavailableReason && !sending && !resolvingDraftConflict && !isWritesPaused(snapshot)}
+        sendSupported={Boolean(slotKey) && (Boolean(active) || legacyNewConversation) && draftHydrated && !draftSubscriptionError && !unavailableReason && !sending && !resolvingDraftConflict && !isWritesPaused(snapshot)}
         hideSmsCounter={rcsRoute.current || rcsBlock.kind !== "none"}
         replySlot={replySlot}
         counterPrefix={replyTarget?.quote ? replyCounterPrefix(replyTarget.quote) : undefined}
@@ -6443,7 +6599,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
         }}
         attachmentLayout={attachmentLayout}
         draftKey={slotKey}
-        draftIdentity={composerDraftKey}
+        draftIdentity={composeSessionIdentity ?? composerDraftKey}
         attachmentHeaderDetail={rcsRoute.current ? <span>{peppyCopy.rcs_media_tray_limit.replace("{limit}", "32 MiB")}</span> : mmsHeader && route.kind === "route" ? <span className="mms-size-header-detail" data-mms-size-tone={mmsHeader.tone}>
           <span>{mmsHeader.text}</span>
           <MmsSizeHelp
@@ -6486,7 +6642,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
                 const text = currentDraft?.content.text && body ? `${currentDraft.content.text}\n${body}` : `${currentDraft?.content.text ?? ""}${body}`;
                 if (new TextEncoder().encode(text).byteLength > 64 * 1024) throw new DefinitivePreEditRefusal();
                 autoAcknowledgeDraftSyncNotice();
-                const outcome = await store.edit(slotKey, { text });
+                const outcome = await editDraft(slotKey, { text });
                 if (!outcome.ok) throw new Error(outcome.error);
               }}
             />
@@ -6514,7 +6670,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   );
   const recipientPanel = isNewConversation ? (
     <RecipientPanel
-      key={newComposeKey ?? composerDraftKey}
+      key={panelIdentity}
       recipients={content.recipientIds.map((id) => ({
         id,
         label: resolution[id]?.displayName ?? id,
@@ -6528,6 +6684,8 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       position={recipientPosition}
       onPositionChange={changeRecipientPosition}
       onPendingChange={setPendingRecipient}
+      onBottomClearanceChange={setRecipientClearance}
+      stageStatus={historyStatusVisible ? <BusyIndicator id="message-history-loading" label="Looking for earlier messages…" /> : undefined}
       bottomOffset={8}
       hint="Separate numbers with commas. SMS goes to one recipient; group messages need an MMS-capable route."
       nameField={<GroupNameField value={content.groupName ?? ""} onChange={(groupName) => edit({ groupName })} recipientCount={content.recipientIds.length} rcsLinked={groupRcsLinked} />}
@@ -6585,6 +6743,9 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       reactionRouteOffline={Boolean(active?.reactionGatewayId) && snapshot?.gateways.find((gateway) => gateway.id === active?.reactionGatewayId)?.online !== true}
       attachmentViews={attachmentViews}
       loading={Boolean(active) && !conversationLoaded}
+      historyHidden={historyHidden}
+      historyRevealed={viewIdentity !== undefined && revealedHistoryIdentity === viewIdentity}
+      suppressEmptyPrompt={isNewConversation}
       registerRow={registerRow}
       publicCopies={publicCopies}
       onPublish={(file) => void publish(file)}
@@ -6766,7 +6927,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
           {appNoticeBanner}
           <div
             id="conversation-stage"
-            style={overlayHeight === null ? undefined : { "--composer-overlay-height": `${overlayHeight}px` } as CSSProperties}
+            style={{ ...(overlayHeight === null ? {} : { "--composer-overlay-height": `${overlayHeight}px` }), "--recipient-rail-clearance": `${recipientPanel ? recipientClearance : 0}px` } as CSSProperties}
           >
             {revoked ? <p id="composer-recovery-notice" role="status">Reconnect this computer in the main Peppy window.</p> : <>
               <SendAgainHost conversation={active} gateways={gateways} routeLabel={sendAgainRouteLabel(gateways, accountReadOnly)} serverOffline={serverOffline} writesPaused={isWritesPaused(snapshot)} onUpdateInProgress={reportAction("Message not sent: ")} onGoToLatest={goToLatest}>{messages}</SendAgainHost>
@@ -7003,10 +7164,10 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
             )}
             <div className="header-copy">
               <div className="header-copy-details">
-                <div data-header-title-row><b data-header-title title={title}>{revoked ? "Set up Peppy" : title ?? (showSetup ? "Set up Peppy" : "Peppy")}</b>{!revoked && !headPanel && rcsRoute.current && <RcsBadge encryptionReported={active?.rcsEncryption === true} paused={active?.group?.state === "paused"} />}{!revoked && !headPanel && active?.group && !rcsRoute.current && active.group.state !== "withdrawn" && <MmsGroupBadge />}</div>
-                {active?.group
+                <div data-header-title-row><b data-header-title title={title}>{revoked ? "Set up Peppy" : title ?? (showSetup ? "Set up Peppy" : "Peppy")}</b>{!recipientHistoryHidden && !revoked && !headPanel && rcsRoute.current && <RcsBadge encryptionReported={active?.rcsEncryption === true} paused={active?.group?.state === "paused"} />}{!recipientHistoryHidden && !revoked && !headPanel && active?.group && !rcsRoute.current && active.group.state !== "withdrawn" && <MmsGroupBadge />}</div>
+                {!recipientHistoryHidden && (active?.group
                   ? <small data-conversation-participants>{groupSubtitle({ name: active.group.name, memberNames: groupMembers(active).map((part) => displayAddressName(part, resolution)) })}</small>
-                  : participantsLine && participantsLine !== title && <small data-conversation-participants>{participantsLine}</small>}
+                  : participantsLine && participantsLine !== title && <small data-conversation-participants>{participantsLine}</small>)}
               </div>
             </div>
             <div id="conversation-header-actions" className="header-actions" hidden={revoked}>
@@ -7278,13 +7439,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
                 <>
                   <div
                     id="conversation-stage"
-                    style={
-                      !slotKey
-                        ? { "--composer-overlay-height": "0px" } as CSSProperties
-                        : overlayHeight === null
-                          ? undefined
-                          : { "--composer-overlay-height": `${overlayHeight}px` } as CSSProperties
-                    }
+                    style={{ ...(!slotKey ? { "--composer-overlay-height": "0px" } : overlayHeight === null ? {} : { "--composer-overlay-height": `${overlayHeight}px` }), "--recipient-rail-clearance": `${recipientPanel ? recipientClearance : 0}px` } as CSSProperties}
                   >
                     <SendAgainHost conversation={active} gateways={gateways} routeLabel={sendAgainRouteLabel(gateways, accountReadOnly)} serverOffline={serverOffline} writesPaused={isWritesPaused(snapshot)} onUpdateInProgress={reportAction("Message not sent: ")} onGoToLatest={goToLatest}>{messages}</SendAgainHost>
                     {recipientRail}

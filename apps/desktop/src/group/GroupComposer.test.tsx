@@ -41,23 +41,24 @@ describe("GroupNameField", () => {
     expect(container).toBeEmptyDOMElement();
   });
 
-  it("offers a 100-character name row and the RCS help line when the link is live", () => {
+  it("offers a 100-character name row and group pill when the link is live", () => {
     const { container } = render(<GroupNameField value="" onChange={vi.fn()} recipientCount={2} rcsLinked />);
     const input = container.querySelector<HTMLInputElement>("#new-group-name")!;
     expect(container.querySelector("#new-group-name-row")).toBeInTheDocument();
     expect(input).toHaveAttribute("maxLength", "100");
-    expect(input).toHaveAttribute("aria-describedby", "new-group-help");
+    expect(input).toHaveAttribute("aria-describedby", "new-group-kind");
     expect(input).toHaveAttribute("autocomplete", "off");
     expect(input).toHaveAttribute("placeholder", peppyCopy.group_name_label);
     expect(screen.getByRole("textbox", { name: peppyCopy.group_name_label })).toBe(input);
-    expect(container.querySelector("#new-group-help")).toHaveTextContent(peppyCopy.group_name_help_rcs);
-    expect(container.querySelector("#new-group-help")).toHaveAttribute("data-group-name-help", "rcs");
+    expect(container.querySelector("#new-group-kind")).toHaveTextContent(peppyCopy.group_tag_group);
+    expect(container.querySelector("#new-group-help")).not.toBeInTheDocument();
   });
 
-  it("uses the MMS help line when the link is not live", () => {
+  it("uses the MMS pill when the link is not live", () => {
     const { container } = render(<GroupNameField value="" onChange={vi.fn()} recipientCount={3} rcsLinked={false} />);
-    expect(container.querySelector("#new-group-help")).toHaveTextContent(peppyCopy.group_name_help_mms);
-    expect(container.querySelector("#new-group-help")).toHaveAttribute("data-group-name-help", "mms");
+    expect(container.querySelector("#new-group-kind")).toHaveTextContent(peppyCopy.group_tag_mms);
+    expect(container.querySelector("#new-group-name")).toHaveAttribute("aria-describedby", "new-group-kind");
+    expect(container.querySelector("#new-group-help")).not.toBeInTheDocument();
   });
 
   it("passes the raw value up on every change", () => {

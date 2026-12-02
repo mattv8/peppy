@@ -175,7 +175,7 @@ describe("group name and send", () => {
     useSnapshot([newGroupConversation()], { recipientIds: MEMBERS });
     render(<App />);
     await waitFor(() => expect(document.getElementById("new-group-name")).toBeInTheDocument());
-    expect(document.getElementById("new-group-help")).toHaveAttribute("data-group-name-help");
+    expect(document.getElementById("new-group-kind")).toHaveAttribute("data-recipient-group");
   });
 
   it("sends the trimmed group name with the new group's draft", async () => {

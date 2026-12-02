@@ -1168,8 +1168,6 @@ export const peppyCopy = {
   group_tag_mms: "MMS group",
   group_name_row_label: "Name",
   group_name_label: "Group name (optional)",
-  group_name_help_rcs: "Peppy will try to make this an RCS group in Google Messages. If that can't be done, it sends as an MMS group without a name.",
-  group_name_help_mms: "This will be an MMS group. Group names need a working Google Messages link.",
   group_create_fell_back_mms: "Couldn't make an RCS group, so this was sent as an MMS group.",
   group_create_fell_back_name: "The group name wasn't used.",
   group_create_unconfirmed: "Peppy couldn't confirm the group was created. Check Google Messages on your phone before trying again. Peppy won't send this again by itself.",
