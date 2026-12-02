@@ -3,6 +3,7 @@
 //! lives in `recorder.rs`. Other modules record through `record`, which costs one atomic load while
 //! recording is off.
 
+pub(crate) mod drafts;
 mod recorder;
 #[cfg(test)]
 mod tests;
@@ -99,6 +100,7 @@ pub(crate) type Captured = Vec<(u32, Vec<(u32, i64)>)>;
 #[cfg(test)]
 thread_local! {
     static CAPTURE: std::cell::RefCell<Option<Captured>> = const { std::cell::RefCell::new(None) };
+    static CAPTURE_LINES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Keeps this thread's capture on. Dropping it, including while a test panics, turns the capture off.
@@ -109,6 +111,7 @@ pub(crate) struct CaptureGuard;
 impl Drop for CaptureGuard {
     fn drop(&mut self) {
         CAPTURE.with(|slot| *slot.borrow_mut() = None);
+        CAPTURE_LINES.with(|slot| slot.borrow_mut().clear());
     }
 }
 
@@ -116,7 +119,17 @@ impl Drop for CaptureGuard {
 #[cfg(test)]
 pub(crate) fn start_capture() -> CaptureGuard {
     CAPTURE.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+    CAPTURE_LINES.with(|slot| slot.borrow_mut().clear());
+    drafts::reset_capture_throttle();
     CaptureGuard
+}
+
+/// Ends this thread's capture and returns the actual formatted records.
+#[cfg(test)]
+pub(crate) fn finish_capture_lines(guard: CaptureGuard) -> Vec<String> {
+    let lines = CAPTURE_LINES.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+    drop(guard);
+    lines
 }
 
 /// Ends the capture and returns what it recorded.
@@ -136,6 +149,17 @@ pub fn enabled() -> bool {
         return true;
     }
     ACTIVE.get().is_some_and(DiagnosticsLog::enabled)
+}
+
+fn recording_generation() -> Option<u64> {
+    #[cfg(test)]
+    if CAPTURE.with(|slot| slot.borrow().is_some()) {
+        return Some(0);
+    }
+    ACTIVE
+        .get()
+        .filter(|log| log.enabled())
+        .map(DiagnosticsLog::generation)
 }
 
 /// Records the last SQLite failure converted on this thread, if one was present.
@@ -169,6 +193,10 @@ pub fn record_database_fault(fault: Option<DatabaseFault>) {
 /// Records `event` with `fields` (`(field code, value)` pairs). Returns immediately when recording
 /// is off; never blocks or panics.
 pub fn record(event: u32, fields: &[(u32, i64)]) {
+    record_traced(event, 0, fields);
+}
+
+fn record_traced(event: u32, trace: u64, fields: &[(u32, i64)]) {
     #[cfg(test)]
     if CAPTURE.with(|slot| {
         let mut slot = slot.borrow_mut();
@@ -176,24 +204,56 @@ pub fn record(event: u32, fields: &[(u32, i64)]) {
             return false;
         };
         records.push((event, fields.to_vec()));
+        CAPTURE_LINES.with(|lines| {
+            lines.borrow_mut().push(format_traced_record(
+                event,
+                session_token(),
+                elapsed_ms(),
+                trace,
+                fields,
+            ));
+        });
         true
     }) {
         return;
     }
     if let Some(log) = ACTIVE.get() {
-        record_to(log, event, fields);
+        record_traced_to(log, event, trace, fields);
     }
 }
 
+#[cfg(test)]
 fn record_to(log: &DiagnosticsLog, event: u32, fields: &[(u32, i64)]) {
+    record_traced_to(log, event, 0, fields);
+}
+
+fn record_traced_to(log: &DiagnosticsLog, event: u32, trace: u64, fields: &[(u32, i64)]) {
     if !log.enabled() {
         return;
     }
-    log.accept(format_record(event, session_token(), elapsed_ms(), fields));
+    log.accept(format_traced_record(
+        event,
+        session_token(),
+        elapsed_ms(),
+        trace,
+        fields,
+    ));
 }
 
+#[cfg(test)]
 fn format_record(event: u32, session: u64, timestamp_ms: u64, fields: &[(u32, i64)]) -> String {
-    let mut line = format!("event={event} session={session} timestamp_ms={timestamp_ms} trace=0");
+    format_traced_record(event, session, timestamp_ms, 0, fields)
+}
+
+fn format_traced_record(
+    event: u32,
+    session: u64,
+    timestamp_ms: u64,
+    trace: u64,
+    fields: &[(u32, i64)],
+) -> String {
+    let mut line =
+        format!("event={event} session={session} timestamp_ms={timestamp_ms} trace={trace}");
     for (code, value) in fields {
         let _ = write!(line, " {code}={value}");
     }
@@ -222,7 +282,10 @@ pub fn install(app: &tauri::AppHandle) {
     };
     let directory = local.join(DIRECTORY);
     let _ = elapsed_ms();
-    let log = DiagnosticsLog::new(directory.clone(), header());
+    let log = DiagnosticsLog::new(
+        directory.clone(),
+        header(&app.package_info().version.to_string()),
+    );
     log.set_enabled(read_preference(&directory));
     log.spawn_worker();
     let _ = ACTIVE.set(log);
@@ -240,14 +303,11 @@ fn write_preference(directory: &Path, enabled: bool) -> io::Result<()> {
 
 /// Header line of every export, written by the desktop app. Lists the events, fields and reason
 /// tables that the Android header also uses, so both exports read the same way.
-fn header() -> String {
-    let mut header = format!(
-        "schema=2 platform=desktop version={}",
-        env!("CARGO_PKG_VERSION")
-    );
-    header.push_str(" events=24:diagnostic_state,29:live_typing(reason=cause,count=delta),30:live_socket,31:typing_send,32:typing_inbound,33:head_typing,36:database_fault(reason=kind)");
+fn header(version: &str) -> String {
+    let mut header = format!("schema=2 platform=desktop version={}", version);
+    header.push_str(" events=24:diagnostic_state,29:live_typing(reason=cause,count=delta),30:live_socket,31:typing_send,32:typing_inbound,33:head_typing,36:database_fault(reason=kind),37:draft");
     header.push_str(
-        " fields=4:delay_ms,5:attempt,19:count,28:outcome,29:reason,34:dropped,35:enabled,70:sqlite_code,71:site,72:line,73:age_ms",
+        " fields=4:delay_ms,5:attempt,19:count,28:outcome,29:reason,34:dropped,35:enabled,70:sqlite_code,71:site,72:line,73:age_ms,74:draft_stage",
     );
     header.push_str(" live_socket_reasons=1:connecting,2:hello_ok,3:hello_rejected,4:connect_failed,5:closed,6:backoff,7:context_wake,8:typing_enabled,9:typing_no_context,10:typing_disabled,11:suspend_detected");
     header.push_str(
@@ -255,6 +315,7 @@ fn header() -> String {
     );
     header.push_str(" typing_inbound_outcomes=1:display_started,2:display_stopped,3:reply_sent,4:follow_ups_sent,5:nothing,6:not_current,7:reply_refused");
     header.push_str(" head_typing_outcomes=0:hidden,1:shown");
+    drafts::append_legend(&mut header);
     append_core_cause_table(&mut header);
     header.push_str(" database_fault_kinds=0:none");
     for kind in DatabaseFaultKind::ALL {
@@ -280,7 +341,7 @@ mod header_tests {
 
     #[test]
     fn live_typing_causes_lists_every_core_cause_in_code_order() {
-        let header = header();
+        let header = header("test");
         let listed = header
             .split_once(" live_typing_causes=")
             .map(|(_, rest)| rest.split(' ').next().unwrap_or_default())
@@ -300,20 +361,20 @@ mod header_tests {
 
     #[test]
     fn fields_lists_exactly_the_field_codes_desktop_writes() {
-        let header = header();
+        let header = header("test");
         let fields = header
             .split_once(" fields=")
             .map(|(_, rest)| rest.split(' ').next().unwrap_or_default())
             .expect("header carries the field table");
         assert_eq!(
             fields,
-            "4:delay_ms,5:attempt,19:count,28:outcome,29:reason,34:dropped,35:enabled,70:sqlite_code,71:site,72:line,73:age_ms"
+            "4:delay_ms,5:attempt,19:count,28:outcome,29:reason,34:dropped,35:enabled,70:sqlite_code,71:site,72:line,73:age_ms,74:draft_stage"
         );
     }
 
     #[test]
     fn database_fault_kinds_lists_every_core_kind_in_code_order() {
-        let header = header();
+        let header = header("test");
         assert!(header.contains("36:database_fault(reason=kind)"));
         let listed = header
             .split_once(" database_fault_kinds=")

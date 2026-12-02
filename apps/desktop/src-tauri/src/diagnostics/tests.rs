@@ -10,6 +10,80 @@ use super::{
     ExportOutcome, EVENT_LIVE_SOCKET, EVENT_LIVE_TYPING, FIELD_COUNT, FIELD_REASON,
 };
 
+#[test]
+fn draft_trace_is_correlated_and_has_a_numeric_legend() {
+    let guard = super::start_capture();
+    let trace = super::drafts::new_send_trace();
+    assert_ne!(trace, 0);
+    assert_ne!(trace, super::drafts::new_send_trace());
+    super::drafts::record(
+        trace,
+        super::drafts::Stage::Wait,
+        super::drafts::Reason::Ready,
+        Some(12),
+    );
+    let captured = super::finish_capture_lines(guard);
+    assert_eq!(captured.len(), 1);
+    let line = &captured[0];
+    assert!(is_valid_record(line));
+    assert!(line.contains(&format!("trace={trace} ")));
+    let header = super::header("1.2.3");
+    assert!(header.contains("version=1.2.3"));
+    assert!(header.contains("draft_stages=1:preflight,2:wait"));
+    assert!(header.contains("draft_reasons=1:started,2:ready"));
+}
+
+#[test]
+fn draft_values_are_restricted_to_nonnegative_timings_and_counts() {
+    use super::drafts::{record, Reason, Stage};
+    let guard = super::start_capture();
+    record(1, Stage::Put, Reason::Accepted, Some(99));
+    record(1, Stage::Wait, Reason::Ready, Some(-1));
+    record(1, Stage::Apply, Reason::Committed, Some(3));
+    let records = super::finish_capture(guard);
+    assert_eq!(records[0].1, vec![(74, 3), (29, 14)]);
+    assert_eq!(records[1].1, vec![(74, 2), (29, 2)]);
+    assert_eq!(records[2].1, vec![(74, 5), (29, 37), (19, 3)]);
+}
+
+#[test]
+fn draft_capture_throttles_failures_but_not_progress_or_foreground() {
+    use super::drafts::{record, Reason, Stage};
+    let guard = super::start_capture();
+    for _ in 0..2 {
+        record(0, Stage::Pull, Reason::Failed, None);
+        record(0, Stage::Apply, Reason::Conflict, Some(1));
+        record(0, Stage::Apply, Reason::Terminal, Some(1));
+        record(21, Stage::Pull, Reason::Failed, None);
+    }
+    let lines = super::finish_capture_lines(guard);
+    assert_eq!(lines.len(), 7);
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.contains("trace=21 "))
+            .count(),
+        2
+    );
+    assert!(lines.iter().all(|line| is_valid_record(line)));
+}
+
+#[test]
+fn draft_trace_survives_the_recorder_export() {
+    let temporary = tempfile::tempdir().unwrap();
+    let log = recording_log_with_header(temporary.path(), super::header("1.2.3"));
+    log.spawn_worker();
+    super::record_traced_to(&log, 37, 42, &[(74, 2), (29, 2), (4, 12)]);
+    let staged = log.stage_export().unwrap();
+    let destination = temporary.path().join("export.txt");
+    log.persist_export(staged, &destination).unwrap();
+    let lines = lines_of(&destination);
+    assert!(lines[0].contains("version=1.2.3"));
+    assert!(lines
+        .iter()
+        .any(|line| is_valid_record(line) && line.contains("trace=42 74=2 29=2 4=12")));
+}
+
 const COMMANDS: [&str; 4] = [
     "get_diagnostics_state",
     "set_diagnostics_enabled",

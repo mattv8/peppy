@@ -598,8 +598,13 @@ pub struct Session {
     pub attachment_retention_epoch: std::sync::atomic::AtomicU64,
     /// Serializes host maintenance triggered by the outbound and replay workers.
     pub attachment_retention_maintenance: tokio::sync::Mutex<()>,
-    /// Serializes draft revision pushes between the worker and an immediate send.
-    pub(crate) draft_push_lock: tokio::sync::Mutex<()>,
+    /// Weak entries keep waiting operations on the same draft coordinated without retaining idle drafts.
+    pub(crate) draft_push_locks: Mutex<HashMap<DraftId, Weak<tokio::sync::Mutex<()>>>>,
+    pub(crate) draft_push_evidence: Mutex<HashMap<DraftId, crate::sync::DraftPushEvidence>>,
+    #[cfg(test)]
+    pub(crate) draft_page_wait: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(crate) draft_send_wait: tokio::sync::Notify,
     /// Supervisor tasks are retained until an update restart has observed their completion.
     workers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     pub notifier: Notifier,
@@ -1042,7 +1047,12 @@ pub(crate) fn open_session_with_progress(
         attachment_retention_replay_observed: AtomicBool::new(false),
         attachment_retention_epoch: std::sync::atomic::AtomicU64::new(0),
         attachment_retention_maintenance: tokio::sync::Mutex::new(()),
-        draft_push_lock: tokio::sync::Mutex::new(()),
+        draft_push_locks: Mutex::new(HashMap::new()),
+        draft_push_evidence: Mutex::new(HashMap::new()),
+        #[cfg(test)]
+        draft_page_wait: tokio::sync::Notify::new(),
+        #[cfg(test)]
+        draft_send_wait: tokio::sync::Notify::new(),
         workers: Mutex::new(Vec::new()),
         notifier,
         mismatch: AtomicBool::new(false),
@@ -1068,6 +1078,19 @@ pub(crate) fn open_session_with_progress(
 }
 
 impl Session {
+    pub(crate) fn draft_push_lock(&self, draft_id: DraftId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .draft_push_locks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(&draft_id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(draft_id, Arc::downgrade(&lock));
+        lock
+    }
     pub(crate) fn mark_first_snapshot_served(&self) {
         self.first_snapshot.send_replace(true);
     }
