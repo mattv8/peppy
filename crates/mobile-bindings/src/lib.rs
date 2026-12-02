@@ -3515,20 +3515,22 @@ impl NativeClient {
             }
         })
     }
+    /// Returns true when a removal envelope was enqueued.
     pub fn remove_notification(
         &self,
         notification_key: String,
         instance: String,
-    ) -> Result<(), MobileBindingsError> {
+    ) -> Result<bool, MobileBindingsError> {
         with_client(&self.client, |client| {
             client.remove_notification(&notification_key, &instance)
         })
     }
+    /// Returns true when a removal envelope was enqueued.
     pub fn remove_notification_if_current_instance(
         &self,
         notification_key: String,
         instance: String,
-    ) -> Result<(), MobileBindingsError> {
+    ) -> Result<bool, MobileBindingsError> {
         with_client(&self.client, |client| {
             client.remove_notification_if_current_instance(&notification_key, &instance)
         })

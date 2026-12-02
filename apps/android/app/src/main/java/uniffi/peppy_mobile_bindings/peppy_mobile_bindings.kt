@@ -1794,9 +1794,9 @@ internal object UniffiLib {
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_register_no_device_hint(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_remove_notification(`ptr`: Long,`notificationKey`: RustBuffer.ByValue,`instance`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
+    ): Byte
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_remove_notification_if_current_instance(`ptr`: Long,`notificationKey`: RustBuffer.ByValue,`instance`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
+    ): Byte
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_report_attachment_removed_by_storage_policy(`ptr`: Long,`attachmentId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_report_contact_sync_blocked(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1920,7 +1920,7 @@ internal object UniffiLib {
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_invalidate_rcs_context_for_google_event(`ptr`: Long,`conversationId`: RustBuffer.ByValue,`googleConversationId`: RustBuffer.ByValue,`expected`: RustBuffer.ByValue,`eventAtMs`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_mark_rcs_media_download_state(`ptr`: Long,`messageId`: RustBuffer.ByValue,`attachmentIndex`: Int,`state`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
-    ): Unit
+    ): Byte
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_pending_rcs_media_receive_tasks(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_rcs_cutover_alerts(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
@@ -3103,10 +3103,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_register_no_device_hint() and 0xFFFF) != 50092) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_remove_notification() and 0xFFFF) != 35619) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_remove_notification() and 0xFFFF) != 45339) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_remove_notification_if_current_instance() and 0xFFFF) != 13196) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_remove_notification_if_current_instance() and 0xFFFF) != 56122) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_report_attachment_removed_by_storage_policy() and 0xFFFF) != 55290) {
@@ -3292,7 +3292,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_invalidate_rcs_context_for_google_event() and 0xFFFF) != 57246) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_mark_rcs_media_download_state() and 0xFFFF) != 37355) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_mark_rcs_media_download_state() and 0xFFFF) != 35545) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_pending_rcs_media_receive_tasks() and 0xFFFF) != 38493) {
@@ -4515,9 +4515,15 @@ public interface NativeClientInterface {
      */
     fun `registerNoDeviceHint`()
     
-    fun `removeNotification`(`notificationKey`: kotlin.String, `instance`: kotlin.String)
+    /**
+     * Returns true when a removal envelope was enqueued.
+     */
+    fun `removeNotification`(`notificationKey`: kotlin.String, `instance`: kotlin.String): kotlin.Boolean
     
-    fun `removeNotificationIfCurrentInstance`(`notificationKey`: kotlin.String, `instance`: kotlin.String)
+    /**
+     * Returns true when a removal envelope was enqueued.
+     */
+    fun `removeNotificationIfCurrentInstance`(`notificationKey`: kotlin.String, `instance`: kotlin.String): kotlin.Boolean
     
     fun `reportAttachmentRemovedByStoragePolicy`(`attachmentId`: kotlin.String)
     
@@ -4695,8 +4701,9 @@ public interface NativeClientInterface {
     /**
      * Marks a trusted host download as retryable/terminal without allowing a caller to fabricate
      * `Stored`; stored requires a real hosted descriptor through `gateway_finalize_rcs_media_download`.
+     * Returns true when a state checkpoint was enqueued.
      */
-    fun `gatewayMarkRcsMediaDownloadState`(`messageId`: kotlin.String, `attachmentIndex`: kotlin.UInt, `state`: kotlin.String)
+    fun `gatewayMarkRcsMediaDownloadState`(`messageId`: kotlin.String, `attachmentIndex`: kotlin.UInt, `state`: kotlin.String): kotlin.Boolean
     
     /**
      * Trusted Android gateway work only. The returned opaque reference must be supplied solely to
@@ -7502,8 +7509,11 @@ open class NativeClient: Disposable, AutoCloseable, NativeClientInterface
     
 
     
-    @Throws(MobileBindingsException::class)override fun `removeNotification`(`notificationKey`: kotlin.String, `instance`: kotlin.String)
-        = 
+    /**
+     * Returns true when a removal envelope was enqueued.
+     */
+    @Throws(MobileBindingsException::class)override fun `removeNotification`(`notificationKey`: kotlin.String, `instance`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
     callWithHandle {
     uniffiRustCallWithError(MobileBindingsException) { _status ->
     UniffiLib.uniffi_peppy_mobile_bindings_fn_method_nativeclient_remove_notification(
@@ -7513,12 +7523,16 @@ open class NativeClient: Disposable, AutoCloseable, NativeClientInterface
         FfiConverterString.lower(`instance`),_status)
 }
     }
-    
+    )
+    }
     
 
     
-    @Throws(MobileBindingsException::class)override fun `removeNotificationIfCurrentInstance`(`notificationKey`: kotlin.String, `instance`: kotlin.String)
-        = 
+    /**
+     * Returns true when a removal envelope was enqueued.
+     */
+    @Throws(MobileBindingsException::class)override fun `removeNotificationIfCurrentInstance`(`notificationKey`: kotlin.String, `instance`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
     callWithHandle {
     uniffiRustCallWithError(MobileBindingsException) { _status ->
     UniffiLib.uniffi_peppy_mobile_bindings_fn_method_nativeclient_remove_notification_if_current_instance(
@@ -7528,7 +7542,8 @@ open class NativeClient: Disposable, AutoCloseable, NativeClientInterface
         FfiConverterString.lower(`instance`),_status)
 }
     }
-    
+    )
+    }
     
 
     
@@ -8546,9 +8561,10 @@ open class NativeClient: Disposable, AutoCloseable, NativeClientInterface
     /**
      * Marks a trusted host download as retryable/terminal without allowing a caller to fabricate
      * `Stored`; stored requires a real hosted descriptor through `gateway_finalize_rcs_media_download`.
+     * Returns true when a state checkpoint was enqueued.
      */
-    @Throws(MobileBindingsException::class)override fun `gatewayMarkRcsMediaDownloadState`(`messageId`: kotlin.String, `attachmentIndex`: kotlin.UInt, `state`: kotlin.String)
-        = 
+    @Throws(MobileBindingsException::class)override fun `gatewayMarkRcsMediaDownloadState`(`messageId`: kotlin.String, `attachmentIndex`: kotlin.UInt, `state`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
     callWithHandle {
     uniffiRustCallWithError(MobileBindingsException) { _status ->
     UniffiLib.uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_mark_rcs_media_download_state(
@@ -8559,7 +8575,8 @@ open class NativeClient: Disposable, AutoCloseable, NativeClientInterface
         FfiConverterString.lower(`state`),_status)
 }
     }
-    
+    )
+    }
     
 
     

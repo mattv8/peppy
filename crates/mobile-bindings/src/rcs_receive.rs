@@ -959,12 +959,13 @@ impl NativeClient {
 
     /// Marks a trusted host download as retryable/terminal without allowing a caller to fabricate
     /// `Stored`; stored requires a real hosted descriptor through `gateway_finalize_rcs_media_download`.
+    /// Returns true when a state checkpoint was enqueued.
     pub fn gateway_mark_rcs_media_download_state(
         &self,
         message_id: String,
         attachment_index: u32,
         state: String,
-    ) -> Result<(), MobileBindingsError> {
+    ) -> Result<bool, MobileBindingsError> {
         let message_id = message_id
             .parse()
             .map_err(|_| MobileBindingsError::InvalidRequest)?;

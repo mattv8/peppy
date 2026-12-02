@@ -458,6 +458,20 @@ fn legacy_receive_slot_accepts_first_metadata_and_rejects_conflicts() {
         .mark_attachment_uploaded(attachment.attachment_id, &uuid::Uuid::new_v4().to_string())
         .unwrap();
     gateway.finalize_rcs_media_download(message_id, 1).unwrap();
+    let db = sqlcipher(&gateway_config.database_path);
+    let outbox_count = || {
+        db.query_row("SELECT COUNT(*) FROM outbox", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    let before = outbox_count();
+    assert!(
+        !gateway
+            .mark_rcs_media_download_state(message_id, 1, RcsMediaSyncState::Failed)
+            .unwrap()
+    );
+    assert_eq!(outbox_count(), before);
     let mut payload: serde_json::Value = decrypted_outbox(&gateway, &vault)
         .into_iter()
         .find(|value| value["kind"] == "rcs_media_state" && value["state"] == "stored")
@@ -1997,7 +2011,18 @@ fn unprepared_failed_and_quota_full_downloads_wait_for_explicit_retry() {
             .payload
             .record
             .message_id;
-        gateway.mark_rcs_media_download_state(id, 1, state).unwrap();
+        let db = sqlcipher(&gateway_config.database_path);
+        let outbox_count = || {
+            db.query_row("SELECT COUNT(*) FROM outbox", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        let before = outbox_count();
+        assert!(gateway.mark_rcs_media_download_state(id, 1, state).unwrap());
+        assert_eq!(outbox_count(), before + 1);
+        assert!(!gateway.mark_rcs_media_download_state(id, 1, state).unwrap());
+        assert_eq!(outbox_count(), before + 1);
         assert!(
             gateway
                 .pending_rcs_media_receive_tasks()
