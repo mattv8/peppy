@@ -5,6 +5,8 @@ import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
 import java.io.File
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -125,7 +127,7 @@ class DiagnosticsRollupSummaryTest {
         assertEquals(QUEUE_CAPACITY + OVERFLOW_RECORDS.toLong(), countRows(lines, KIND_ENQUEUE).getValue(REASON_KEY))
     }
 
-    @Test fun rejectedSessionHandOffIsWrittenByTheNextOwnerTask() {
+    @Test fun rejectedSessionHandOffIsWrittenByTheQueuedWorkWithoutAnyRecord() {
         val log = log()
         withRecording(log) {
             val release = blockOwner(log)
@@ -135,15 +137,119 @@ class DiagnosticsRollupSummaryTest {
             log.setEnabled(true)
             release.countDown()
             done.await()
-            assertFalse(summaryCurrent.isFile)
+            // FIFO: this task runs after every queued one, each of which ended by servicing the pending lifecycle.
+            settleOwner(log)
+        }
 
-            SyncDiagnostics.record(SyncTraceEvent.GATEWAY_ENQUEUE, SyncTraceField.REASON to 3L)
+        assertEquals(1, summaryCurrent.readLines().count { it.startsWith("event=31 ") })
+    }
+
+    @Test fun countsRecordedWhileAClearIsBuildingItsSessionRecordNeverReachTheNextExport() {
+        val gate = Gate()
+        val log = log(gate)
+        withRecording(log) {
+            log.setEnabled(true)
+            settleOwner(log)
+            gate.arm()
+            val clearing = Thread { runBlocking { log.clear() } }
+            clearing.start()
+            gate.awaitEntered()
+            // The reset is installed and the owner is inside the new session build: these counts go to the new rollup
+            // before its window starts, and the start discards them.
+            val producer = Thread { repeat(PRODUCER_RECORDS) { SyncDiagnostics.record(SyncTraceEvent.GATEWAY_ENQUEUE, SyncTraceField.REASON to PRODUCER_REASON) } }
+            producer.start()
+            producer.join()
+            gate.release()
+            clearing.join()
             exportNow(log)
         }
 
-        val lines = summaryCurrent.readLines()
-        assertEquals(1, lines.count { it.startsWith("event=31 ") })
-        assertTrue(lines.first().startsWith("event=31 "))
+        assertTrue(countRows(summaryCurrent.readLines(), KIND_ENQUEUE).isEmpty())
+    }
+
+    @Test fun countsRecordedAfterTheNewWindowStartsButBeforeClearCompletesNeverReachTheNextExport() {
+        val gate = Gate()
+        val log = log(gate)
+        withRecording(log) {
+            log.setEnabled(true)
+            settleOwner(log)
+            gate.armPublish()
+            val clearing = Thread { runBlocking { log.clear() } }
+            clearing.start()
+            // The owner has started the new window (its state publish is the next step) and the reset has not completed.
+            gate.awaitPublishEntered()
+            val producer = Thread { repeat(PRODUCER_RECORDS) { SyncDiagnostics.record(SyncTraceEvent.GATEWAY_ENQUEUE, SyncTraceField.REASON to PRODUCER_REASON) } }
+            producer.start()
+            producer.join()
+            gate.releasePublish()
+            clearing.join()
+            exportNow(log)
+        }
+
+        assertTrue(countRows(summaryCurrent.readLines(), KIND_ENQUEUE).isEmpty())
+    }
+
+    @Test fun disablingWhileTheSessionRecordIsBeingBuiltWritesNothingAfterward() {
+        val gate = Gate()
+        val log = log(gate)
+        withRecording(log) {
+            gate.arm()
+            log.setEnabled(true)
+            gate.awaitEntered()
+            log.setEnabled(false)
+            gate.release()
+            settleOwner(log)
+            exportNow(log)
+        }
+
+        assertFalse(summaryCurrent.isFile)
+    }
+
+    @Test fun aFailedSessionRecordAfterClearLeavesNoSampleOfTheOldBaseline() {
+        val gate = Gate()
+        val log = log(gate)
+        withRecording(log) {
+            log.setEnabled(true)
+            settleOwner(log)
+            SyncDiagnostics.record(SyncTraceEvent.GATEWAY_ENQUEUE, SyncTraceField.REASON to PRODUCER_REASON)
+            gate.failReads(FAILING_READS)
+            runBlocking { log.clear() }
+            now.addAndGet(POST_CLEAR_MS)
+            exportNow(log)
+        }
+
+        assertFalse(summaryCurrent.isFile)
+    }
+
+    @Test fun aRecordRemovedAfterAdmissionCountsAsDroppedAndAcceptedNeverDecreases() {
+        val log = log()
+        withRecording(log) {
+            log.setEnabled(true)
+            settleOwner(log)
+            val release = blockOwner(log)
+            val done = CountDownLatch(1)
+            repeat(OWNER_CONTROL_CAPACITY - 1) { assertTrue(log.submitOwnerTask {}) }
+            assertTrue(log.submitOwnerTask { done.countDown() })
+            // Admitted to the queue, then its drain hand-off is rejected and the record is removed.
+            SyncDiagnostics.record(SyncTraceEvent.GATEWAY_ENQUEUE, SyncTraceField.REASON to PRODUCER_REASON)
+            release.countDown()
+            done.await()
+            settleOwner(log)
+            exportNow(log)
+            SyncDiagnostics.record(SyncTraceEvent.GATEWAY_ENQUEUE, SyncTraceField.REASON to PRODUCER_REASON)
+            exportNow(log)
+        }
+
+        val samples = samplesIn(summaryCurrent.readLines()).map(::fieldsOf)
+        assertEquals(2, samples.size)
+        samples.forEach {
+            assertTrue("$it", it.getValue(RECORDS_ACCEPTED) >= 0L)
+            assertTrue("$it", it.getValue(DROPPED) >= 0L)
+        }
+        assertEquals(1L, samples[0].getValue(RECORDS_ACCEPTED))
+        assertEquals(1L, samples[0].getValue(DROPPED))
+        assertEquals(1L, samples[1].getValue(RECORDS_ACCEPTED))
+        assertEquals(0L, samples[1].getValue(DROPPED))
     }
 
     @Test fun clearDropsPreClearCountsAndRestartsTheWindow() {
@@ -259,14 +365,52 @@ class DiagnosticsRollupSummaryTest {
         return release
     }
 
-    private fun log(): DiagnosticsLog =
+    private fun log(gate: Gate = Gate()): DiagnosticsLog =
         DiagnosticsLog(
             context,
             { file -> Uri.fromFile(file) },
             { emptyList() },
-            SessionStartRecord(session = { 7L }, elapsedMs = { 1L }, wallClockMs = { 2L }, uptimeMs = { 3L }),
-            { _, _, _ -> },
+            SessionStartRecord(session = { 7L }, elapsedMs = { 1L }, wallClockMs = { 2L }, uptimeMs = { gate.read() }),
+            { _, _, _ -> gate.onPublish() },
         )
+
+    /**
+     * Parks the owner at known points. [arm] blocks the next session-value read and [awaitEntered] returns once it is
+     * blocked; [failReads] makes the next reads throw. [armPublish] blocks the next owner-side state publish the same way.
+     */
+    private class Gate {
+        private val armed = AtomicBoolean(false)
+        private val failingReads = AtomicInteger(0)
+        private val entered = CountDownLatch(1)
+        private val released = CountDownLatch(1)
+        private val publishArmed = AtomicBoolean(false)
+        private val publishEntered = CountDownLatch(1)
+        private val publishReleased = CountDownLatch(1)
+
+        fun arm() = armed.set(true)
+        fun failReads(count: Int) = failingReads.set(count)
+        fun awaitEntered() = entered.await()
+        fun release() = released.countDown()
+        fun armPublish() = publishArmed.set(true)
+        fun awaitPublishEntered() = publishEntered.await()
+        fun releasePublish() = publishReleased.countDown()
+
+        fun read(): Long {
+            if (failingReads.getAndUpdate { if (it > 0) it - 1 else 0 } > 0) error("session value unavailable")
+            if (armed.compareAndSet(true, false)) {
+                entered.countDown()
+                released.await()
+            }
+            return SESSION_VALUE
+        }
+
+        fun onPublish() {
+            if (publishArmed.compareAndSet(true, false)) {
+                publishEntered.countDown()
+                publishReleased.await()
+            }
+        }
+    }
 
     private fun samplesIn(lines: List<String>): List<String> = lines.filter { it.startsWith("event=32 ") }
 
@@ -316,6 +460,10 @@ class DiagnosticsRollupSummaryTest {
         /** Reason code used by the enqueue-count records in this file. */
         const val REASON_KEY = 3L
         const val PRODUCER_REASON = 1L
+        const val PRODUCER_RECORDS = 50
+        const val SESSION_VALUE = 3L
+        /** Enough failing session builds to outlast the retries of one clear and one export. */
+        const val FAILING_READS = 50
         const val KIND_ENQUEUE = 1L
         const val KIND_HTTP = 2L
         const val KIND_GM_LINK = 3L

@@ -60,6 +60,19 @@ internal object SyncDiagnostics {
     /** The rollup of the current recording configuration, or null when recording is off. Owner thread reads it; it never writes. */
     internal fun currentRollup(): DiagnosticsRollup? = configuration.rollup
 
+    /** A rollup for a new recording lifecycle, not yet counting: it is installed by [installRollup] once the reset completes. Null when rollup is off. */
+    internal fun newRollup(): DiagnosticsRollup? {
+        val current = configuration
+        if (current.rollup == null) return null
+        return DiagnosticsRollup(current.clock, AndroidRollupSource, current.sessionToken ?: sessionToken())
+    }
+
+    /** Makes [rollup] the counter target. Increments made to the previous object from now on are never read. */
+    internal fun installRollup(rollup: DiagnosticsRollup) {
+        val current = configuration
+        if (current.rollup != null) configuration = current.copy(rollup = rollup)
+    }
+
     fun nowMs(): Long {
         val current = configuration
         return if (current.acceptsCurrentThread()) current.clock() else 0L

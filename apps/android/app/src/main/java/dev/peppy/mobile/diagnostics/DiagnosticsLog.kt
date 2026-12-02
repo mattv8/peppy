@@ -37,6 +37,11 @@ internal class DiagnosticsLog(
 ) {
     private data class Record(val generation: Long, val sequence: Long, val text: String)
 
+    /** One recording generation: the rollup its counts belong to, and whether its session record and window start are written. */
+    private class Lifecycle(val rollup: DiagnosticsRollup?) {
+        var started = false
+    }
+
     private val records = ArrayBlockingQueue<Record>(QUEUE_CAPACITY)
     private val dropped = AtomicLong()
     /** Issues the drain barrier: every record that takes a sequence before an export is drained by it. */
@@ -46,8 +51,10 @@ internal class DiagnosticsLog(
     private val enabled = AtomicBoolean(false)
     private val clearing = AtomicBoolean(false)
     private val generation = AtomicLong()
-    /** Generation whose build-identity record and rollup start are still owed; [NO_GENERATION] when none is owed. */
-    private val sessionPending = AtomicLong(NO_GENERATION)
+    /** Orders the generation flip, the lifecycle swap and every owner write that depends on them. Never held by record(). */
+    private val lifecycleLock = Any()
+    /** Guarded by [lifecycleLock]: the current generation's lifecycle, or null while recording is off. */
+    private var lifecycle: Lifecycle? = null
     private val drainScheduled = AtomicBoolean(false)
     private val startupScheduled = AtomicBoolean(false)
     private val owner = ThreadPoolExecutor(
@@ -106,13 +113,16 @@ internal class DiagnosticsLog(
     }
 
     fun setEnabled(value: Boolean) {
-        val nextGeneration = generation.incrementAndGet()
-        enabled.set(value)
+        val nextGeneration = synchronized(lifecycleLock) {
+            val next = generation.incrementAndGet()
+            enabled.set(value)
+            lifecycle = if (value) Lifecycle(SyncDiagnostics.currentRollup()) else null
+            next
+        }
         if (!value) {
             records.removeIf { it.generation < nextGeneration }
         } else {
-            sessionPending.set(nextGeneration)
-            // A rejected hand-off leaves the marker set; the next owner task (drain or export) writes it.
+            // A rejected hand-off is serviced by the end-of-task check in submitOwner.
             submitOwner { beginRecordingOnOwner() }
             if (records.isNotEmpty()) scheduleDrain()
         }
@@ -150,7 +160,12 @@ internal class DiagnosticsLog(
 
     suspend fun clear() {
         clearing.set(true)
-        generation.incrementAndGet()
+        val fresh = synchronized(lifecycleLock) {
+            generation.incrementAndGet()
+            val next = if (enabled.get()) Lifecycle(SyncDiagnostics.newRollup()) else null
+            lifecycle = next
+            next
+        }
         records.clear()
         try {
             onOwner {
@@ -159,12 +174,16 @@ internal class DiagnosticsLog(
                 failed = deleteContents(shareDirectory) || failed
                 retentions.forEach(Retention::measure)
                 repaired = true
-                if (enabled.get()) sessionPending.set(generation.get())
                 beginRecordingOnOwner()
                 publish(if (failed) DiagnosticsError.CLEAR else null)
             }
         } finally {
+            // Counts taken during the reset went to the previous object, so they are never exported. The fresh object
+            // is installed only after the reset, and only while it still belongs to the current lifecycle.
             clearing.set(false)
+            synchronized(lifecycleLock) {
+                if (lifecycle === fresh) fresh?.rollup?.let(SyncDiagnostics::installRollup)
+            }
         }
     }
 
@@ -184,10 +203,8 @@ internal class DiagnosticsLog(
                 }
             }) {
             drainScheduled.set(false)
-            if (record != null && records.remove(record)) {
-                admitted.decrementAndGet()
-                dropped.incrementAndGet()
-            }
+            // Admitted stays admitted (RECORDS_ACCEPTED never decreases); the removal is a drop.
+            if (record != null && records.remove(record)) dropped.incrementAndGet()
         }
     }
 
@@ -259,18 +276,22 @@ internal class DiagnosticsLog(
     }
 
     /**
-     * Owner thread: writes the build-identity record and starts the rollup window for the current generation, once.
-     * The marker is cleared only after both succeed, so a failed write or a rejected hand-off is retried by the next
-     * owner task. A task from an earlier generation finds the marker moved or cleared and writes nothing.
+     * Owner thread: writes the build-identity record and starts the rollup window of the current lifecycle, once.
+     * The value source is read outside [lifecycleLock] (it may be slow), then the lifecycle is checked again under
+     * the lock, immediately before anything is appended, so a disable that lands meanwhile writes nothing.
+     * A failed write leaves the lifecycle unstarted; the next owner task retries it.
      */
     private fun beginRecordingOnOwner() {
-        val current = generation.get()
-        if (!enabled.get() || sessionPending.get() != current) return
+        val owed = synchronized(lifecycleLock) { lifecycle?.takeUnless { it.started } } ?: return
         try {
-            repairRetainedFiles()
-            appendLines(summary, listOf(sessionStart.line()))
-            SyncDiagnostics.currentRollup()?.startOnOwner(admitted.get(), dropped.get())
-            sessionPending.compareAndSet(current, NO_GENERATION)
+            val line = sessionStart.line()
+            synchronized(lifecycleLock) {
+                if (lifecycle !== owed || owed.started || !enabled.get()) return
+                repairRetainedFiles()
+                appendLines(summary, listOf(line))
+                owed.started = true
+                owed.rollup?.startOnOwner(admitted.get(), dropped.get())
+            }
             publish(null)
         } catch (_: Exception) {
             handleStorageFailure()
@@ -278,54 +299,32 @@ internal class DiagnosticsLog(
     }
 
     /**
-     * Owner thread, from a drain or an export: writes the rollup lines that are due (or forced). Lines are dropped
-     * when recording turned off or changed generation while they were being built.
+     * Owner thread, from a drain or an export: samples the started lifecycle's rollup (when due, or forced) and
+     * appends the lines under [lifecycleLock], so recording turned off meanwhile writes nothing.
      */
     private fun sampleRollupOnOwner(forced: Boolean) {
-        val current = generation.get()
-        if (!enabled.get()) return
-        val rollup = SyncDiagnostics.currentRollup() ?: return
-        val lines = if (forced) {
-            rollup.flushOnOwner(admitted.get(), dropped.get())
-        } else {
-            rollup.sampleIfDueOnOwner(admitted.get(), dropped.get())
-        }
-        if (lines.isEmpty() || generation.get() != current || !enabled.get()) return
-        try {
-            repairRetainedFiles()
-            appendLines(summary, lines)
-            publish(null)
-        } catch (_: Exception) {
-            handleStorageFailure()
-        }
-    }
-
-    /**
-     * Owner thread only, test seam: writes one summary record now, without the 256-record queue. Invalid or
-     * non-summary lines are counted as dropped. Never throws; a storage failure is published.
-     */
-    @VisibleForTesting
-    internal fun writeSummaryOnOwner(line: String) {
-        if (!enabled.get()) return
-        try {
-            repairRetainedFiles()
-            if (!isAcceptable(line) || !isSummaryRecord(line)) {
-                dropped.incrementAndGet()
-                return
+        synchronized(lifecycleLock) {
+            val current = lifecycle?.takeIf { it.started && enabled.get() } ?: return
+            val rollup = current.rollup ?: return
+            val lines = if (forced) {
+                rollup.flushOnOwner(admitted.get(), dropped.get())
+            } else {
+                rollup.sampleIfDueOnOwner(admitted.get(), dropped.get())
             }
-            appendLines(summary, listOf(line))
-            publish(null)
-        } catch (_: Exception) {
-            handleStorageFailure()
+            if (lines.isEmpty()) return
+            try {
+                repairRetainedFiles()
+                appendLines(summary, lines)
+                publish(null)
+            } catch (_: Exception) {
+                handleStorageFailure()
+            }
         }
     }
 
     /** Test seam: hands [task] to the owner thread without blocking. Returns false when the owner's control queue rejects it. */
     @VisibleForTesting
     internal fun submitOwnerTask(task: () -> Unit): Boolean = submitOwner(task)
-
-    private fun isAcceptable(line: String): Boolean =
-        RECORD_PATTERN.matches(line) && line.toByteArray(StandardCharsets.UTF_8).size + NEWLINE_BYTES <= MAX_RECORD_BYTES
 
     private fun isSummaryRecord(line: String): Boolean = SUMMARY_PREFIXES.any { line.startsWith(it) }
 
@@ -475,8 +474,18 @@ internal class DiagnosticsLog(
         return count
     }
 
+    /**
+     * Every owner task ends by servicing an unstarted lifecycle. A lifecycle whose hand-off was rejected is then
+     * started by the work already queued, so no further record is needed. The check is a no-op when nothing is owed.
+     */
     private fun submitOwner(task: () -> Unit): Boolean = try {
-        owner.execute(task)
+        owner.execute {
+            try {
+                task()
+            } finally {
+                beginRecordingOnOwner()
+            }
+        }
         true
     } catch (_: RejectedExecutionException) {
         false
@@ -503,7 +512,6 @@ internal class DiagnosticsLog(
         private const val SUMMARY_PREVIOUS_FILE = "summary-previous.log"
         private const val NEWLINE_BYTES = 1
         private const val SESSION_START_PREFIX = "event=31 "
-        private const val NO_GENERATION = -1L
         private val SUMMARY_PREFIXES = listOf("event=31 ", "event=32 ", "event=33 ")
         private val NEWLINE = byteArrayOf('\n'.code.toByte())
         @VisibleForTesting const val MAX_RECORD_BYTES = 512

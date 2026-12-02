@@ -105,7 +105,10 @@ class DiagnosticsSummaryRetentionTest {
     @Test fun summaryRotationReopensTheFileWithItsSessionStart() = runBlocking {
         val log = log()
         log.setEnabled(true)
-        assertTrue(log.submitOwnerTask { repeat(1_000) { log.writeSummaryOnOwner(record(33, " 19=$it 31=${digits(400)}")) } })
+        repeat(1_000) { index ->
+            log.record(record(33, " 19=$index 31=${digits(400)}"))
+            if (index % SUMMARY_BATCH == SUMMARY_BATCH - 1) log.export()
+        }
 
         log.export()
 
@@ -221,8 +224,10 @@ class DiagnosticsSummaryRetentionTest {
 
     private fun sessionLine(): String = SessionStartRecord(session = { 7L }, elapsedMs = { 1L }, wallClockMs = { 2L }, uptimeMs = { 3L }).line()
 
-    private fun submitSummary(log: DiagnosticsLog, line: String) {
-        assertTrue(log.submitOwnerTask { log.writeSummaryOnOwner(line) })
+    /** Summary rows travel the real path: queued by record, routed to the summary class by the drain that export runs. */
+    private suspend fun submitSummary(log: DiagnosticsLog, line: String) {
+        log.record(line)
+        log.export()
     }
 
     private fun retainedBytes(): Long = retainedDirectory.listFiles().orEmpty().filter(File::isFile).sumOf(File::length)
@@ -236,5 +241,7 @@ class DiagnosticsSummaryRetentionTest {
     private companion object {
         const val MAX_TOTAL_BYTES = 4L * 1024 * 1024
         const val DETAIL_CAP = 1792L * 1024
+        /** Records per export in the summary flood: below the 256-record queue, so none is dropped. */
+        const val SUMMARY_BATCH = 100
     }
 }
