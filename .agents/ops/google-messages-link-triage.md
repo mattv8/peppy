@@ -48,6 +48,7 @@ Observed with `content query` on the evidence device. Query IDs, dates, boxes, a
 - The route-only observation before classification records `211` (`mapping_refusal/google_conversation_ambiguous`). It appears on both successful and failed sends, so it does not by itself prove that the phone accepted its SIM or settings route.
 - One chat in the link index that cannot be classified blocks SMS fallback (`0 if has_unknown`). Provably non-phone active one-to-one RCS chats do not block it: they are classified as `Unsupported` when their `IdentifierType` is a known non-phone type (`BOT`, `PENPAL_BOT`, `EMAIL`, `ALPHA_SHORT_*`, etc.) and none of their raw, canonical, or formatted addresses is phone-shaped or a valid E.164 number. Any phone-shaped numeric RCS peer or malformed phone string stays unknown (ordinary SMS short codes are already `Unsupported` by conversation type).
 - A live routing-relevant conversation update emits `conversation/updated` (36) when any candidate field changes other than `LastMessageMS`. That wakes pending sends without rescanning the index. `BlockedSendRetry` retries a blocked send on a bounded `15s → 30s → 60s → 120s` schedule, logged as `363` (`readiness/retry_timer`). `nativeRcsSendWork` starts before the periodic background receive-bootstrap, so a send does not wait for it.
+- A proof-only send wake, one where no command progressed, still starts the native text send worker on every pass. It is deliberately not gated: a dropped wake can delay a refused text until the 15 to 120 second `BlockedSendRetry` timer, and a refusal for one command would suppress the wake for another. Each such wake is visible as `send_work/wake` (reason 200) in the trace and in the rollup's gm_link counts. Duplicate-active outbound media restarts media send discovery only and enqueues no gateway pass; a real settlement still runs the full status change. A media-receive mark wakes the receive worker only when core reports that it wrote the state and enqueued a checkpoint. The owner accepted these gates on 2026-12-01. The effect on a device is not established.
 
 ## Reactions
 
@@ -89,6 +90,26 @@ libgm reopens its long-poll stream about every 16 minutes on the evidence device
 - A full scan runs at least every two hours (`conversationFullScanMaxAge`). An adopted index does not reset that clock.
 - A probe whose page matched but whose result could not be published, because the stream epoch moved during the request, returns the stale code and keeps the basis. The settings event that lands about two seconds after a reopen does this. The event's own `index/stale` starts the next readiness pass, which probes again.
 
+When a probe misses, the link records why. One sub-reason is emitted before the existing `probe_missed` (283); code 390 follows it when it applies. All are `conversation_refresh` codes. They are diagnostic-only: they do not signal the link panel or the Android service, and they are not posted at all when recording is off. The basis rules above are unchanged; these codes only describe a miss. Rows 383 to 388 name the first failing row in page order.
+
+| Code | Name | Meaning |
+| --- | --- | --- |
+| 381 | `probe_miss_load_failed` | The probe's page did not load. |
+| 382 | `probe_miss_empty_page` | The page was empty while the basis held conversations. |
+| 383 | `probe_miss_identified_missing` | A row with a conversation ID that the basis does not hold. |
+| 384 | `probe_miss_identified_last_message` | The row differs only in its last-message time. |
+| 385 | `probe_miss_identified_participants` | The participant list or member digest differs, with or without the time. |
+| 386 | `probe_miss_identified_other` | Another served field differs. |
+| 387 | `probe_miss_unidentified_missing` | A row without a conversation ID has no equal basis projection. |
+| 388 | `probe_miss_unidentified_multiplicity` | A row without a conversation ID matches a basis projection that an earlier row already used. |
+| 389 | `probe_miss_ceiling_expired` | The page matched, but the two-hour ceiling expired before the result was published. |
+| 390 | `probe_dedup_would_match` | The page would match if exact duplicate rows without IDs were collapsed the way the full scan collapses them. It is emitted in addition to a miss. |
+| 391 | `superseded_retry` | Immediately before the `index/stale` that Go emits itself after a refresh was superseded, either when its attempts ran out or when waiting for the events to apply failed. |
+
+The order on a miss is fixed: one of 381 to 389, then 390 when it applies, then 283.
+
+Observed on 2026-12-01 on one Pixel 7 running 0.56.2: 21 of 22 probes missed. After the basis had been cleared, the fallback full scan was refused for a stale epoch, so every reopen listed every conversation: about 100 list requests per hour, against 16 per hour in the 2026-11-16 measurement. The cause of the mismatch is not established. The strongest candidate from the code alone is exact duplicate rows without a conversation ID: the full scan collapses them, while the probe compares each row, so 390 is the code to read first.
+
 What the probe cannot see: a change to a conversation outside the first inbox page that happened during a reopen and that Google did not redeliver. Such a record can be stale for up to two hours. While it is, a message to a chat that only just became RCS-capable can go out as SMS, outbound typing can use the chat's previous SIM (`typing.go` reads the cached `DefaultOutgoingID`), and group reconcile and eligibility for that chat can be late. The owner accepted this on 2026-11-15. A fresh fetch before a carrier-only decision would remove the SMS case and is not built.
 
 ## Receive sweep
@@ -111,6 +132,21 @@ What the memo cannot see: a delivery or read status that changed during a reopen
 Not fixed: the watermark advances only to a projected record. A chat whose new traffic is never projectable keeps its watermark, so each new message there costs one walk from the newest page down to it, and the walk grows. Past 3,200 such messages it would reach the page cap on every sweep again. Advancing the watermark after a walk with no projected record would change what recovery may skip for messages that become projectable later (`status_unproven`, `message_unproven`), so it needs a core decision first.
 
 A page entirely below the floor is still offered to `core.invalidate` for protocol-switch signals before the walk ends; deeper pages no longer are. The 1,081 signals the measured walks offered were all older than 24 hours and all skipped.
+
+Refused pages are explained in the diagnostics. A non-`ok` gap page carries `refusal`, a reason word, and `rpc_entered: true` when the attempt reached libgm's `FetchMessages`. An `ok` page carries neither field and is unchanged. Each sweep counts its refusals by reason and records one `sweep_refusal` code per distinct reason, with its occurrence count:
+
+| Code | Reason | Code | Reason |
+| --- | --- | --- | --- |
+| 392 | `runtime_unavailable` | 398 | `conversation_unsupported_type` |
+| 393 | `rpc_busy` | 399 | `token_invalid` |
+| 394 | `verification_unavailable` | 400 | `rpc_failed` |
+| 395 | `index_incomplete` | 401 | `bridge_failed` |
+| 396 | `pending_events` | 402 | `other` |
+| 397 | `conversation_missing` | | |
+
+Go never emits `token_invalid`: the pinned libgm exposes no typed error for an invalid token, so a fetch error stays `rpc_failed`. `bridge_failed` is Kotlin's reason for a thrown call or an unparseable response, and an absent or unknown `refusal` counts as `other`. The page result is still `page_failed`; what the sweep attempts is unchanged. Kotlin counts every `ok` page as having reached the RPC, so `RPC_ENTERED` (92) on `RCS_SWEEP` includes those pages.
+
+The same 2026-12-01 observation recorded 47 sweeps in 5.36 hours, each over 25 chats. None completed, and every page was refused locally in about 41 ms. The cause is not established. Once the refusal is fixed, each reopen may issue real history requests, which the sweep does not issue today.
 
 ## Typing indicators
 
@@ -226,6 +262,9 @@ On the phone, diagnostics are off unless enabled in **Settings → Advanced → 
 | 282 after 26, 48, 199, 33 | A stream reopen followed by a one-page probe that adopted the kept index. Expect one or two list requests (178) per reopen. |
 | 283, then many 168 and 171 and a final 169 to 173 | The probe found a difference or failed, and a full scan ran (every inbox page, then archive and spam). A probe on its own shows one 168 and one 171. On every reopen it means the first inbox page never matches the kept index. See the evidence boundary. |
 | 161 between a probe's list request and a later 282 | The probe matched but the stream epoch moved during the request. The next readiness pass probes again. |
+| 381 to 390 | Why a probe missed, one sub-reason per miss, and 390 when a duplicate collapse would have matched. See [conversation index revalidation](#conversation-index-revalidation). |
+| 391 | A refresh was superseded; the `index/stale` event that Go emits right after it follows. |
+| 392 to 402 | Receive-sweep refusals, counted once per sweep and reason. See [receive sweep](#receive-sweep). |
 | 45 with 284 on every sweep | A recovery reached the 32-page cap (`recovery_incomplete/page_cap`). The chat has more unprojectable history above its watermark than one walk covers. See [Receive sweep](#receive-sweep). |
 | 45 with 285 or 286 | A history page failed to load (285), or its cursor was missing or repeated (286). The hint is cleared and the next sweep starts at the newest page. |
 | Event 28 with `PAGE_QUERIES` near zero after a 282 | The expected idle sweep: the probe adopted the index and unchanged chats were skipped. A sweep that fetches after a 283 is expected too, because the full scan cleared the memo. |
