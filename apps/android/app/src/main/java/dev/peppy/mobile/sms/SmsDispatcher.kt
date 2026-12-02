@@ -3,6 +3,9 @@ package dev.peppy.mobile.sms
 import android.app.PendingIntent
 import android.content.Context
 import android.telephony.SmsManager
+import dev.peppy.mobile.diagnostics.BackgroundDiagnostics
+import dev.peppy.mobile.diagnostics.CarrierWaitReason
+import dev.peppy.mobile.diagnostics.SyncDiagnostics
 import dev.peppy.mobile.telephony.SimRoute
 import dev.peppy.mobile.telephony.SimRoutes
 import dev.peppy.mobile.telephony.subscriptionSmsManager
@@ -40,12 +43,13 @@ data class DispatchSummary(
     val submitted: Int,
     /** Commands terminally recorded FAILED_BEFORE_SUBMISSION without any OS call. */
     val refusedBeforeCarrier: Int,
-    /** Commands left pending: missing permission, no matching live route, or media blocked. */
+    /** Commands deferred or without a usable permit in this dispatch. */
     val waiting: Int,
     /** The per-run budget stopped the loop with commands still unexamined: schedule another pass. */
     val moreRemaining: Boolean,
     /** Commands blocked specifically because a fresh carrier-only proof has not been supplied. */
     val carrierOnlyProofBlocked: Int = 0,
+    val proofBlockedCommandIds: Set<String> = emptySet(),
 )
 
 /**
@@ -70,14 +74,16 @@ class SmsDispatcher(
     private val currentRoutes: () -> List<SimRoute> = { routes },
     private val mayIssueEffect: () -> Boolean = { true },
 ) {
-    fun dispatch(limit: Int = MAX_COMMANDS_PER_RUN): DispatchSummary {
+    fun dispatch(limit: Int = MAX_COMMANDS_PER_RUN, proofBlockedSink: MutableSet<String>? = null): DispatchSummary {
         var submitted = 0
         var refused = 0
         var waiting = 0
         var carrierOnlyProofBlocked = 0
+        val reasons = if (SyncDiagnostics.enabled) IntArray(CarrierWaitReason.SIZE) else null
+        var proofBlockedCommandIds: MutableSet<String>? = null
         var permits = 0
         var more = false
-        for (pending in client.pendingCommands()) {
+        try { for (pending in client.pendingCommands()) {
             if (!mayIssueEffect()) break
             // Bound permit/carrier work per run; waiting commands do not starve later ones.
             if (permits >= limit) {
@@ -96,14 +102,22 @@ class SmsDispatcher(
             val route = SimRoutes.resolve(pending.subscriptionId, currentRoutes())
             if (!sendPermissionGranted || route == null) {
                 waiting++
+                if (reasons != null) reasons[if (!sendPermissionGranted) CarrierWaitReason.PERMISSION_MISSING else CarrierWaitReason.ROUTE_UNRESOLVED]++
                 continue
             }
             if (message.recipients.size != 1 || message.body.isEmpty() || attachments > 0uL) {
-                if (refuseBeforeCarrier(pending.commandId, pending.subscriptionId, route)) {
+                val outcome = refuseBeforeCarrier(pending.commandId, pending.subscriptionId, route, reasons != null)
+                if (outcome == 0) {
                     refused++
                     permits++
                 } else {
+                    if (outcome == CarrierWaitReason.PROOF_BLOCKED) {
+                        carrierOnlyProofBlocked++
+                        (proofBlockedCommandIds ?: mutableSetOf<String>().also { proofBlockedCommandIds = it }).add(pending.commandId)
+                        proofBlockedSink?.add(pending.commandId)
+                    }
                     waiting++
+                    if (reasons != null) reasons[outcome]++
                 }
                 continue
             }
@@ -113,35 +127,51 @@ class SmsDispatcher(
             } catch (_: MobileBindingsException.NotFound) {
                 continue // no longer pending
             } catch (_: MobileBindingsException) {
-                waiting++ // unreadable now: left pending, as for a divide failure
+                waiting++
+                if (reasons != null) reasons[CarrierWaitReason.BODY_UNREADABLE]++
                 continue
             }
             val parts = try {
                 carrier.divide(route.subscriptionId, body)
             } catch (_: RuntimeException) {
                 waiting++
+                if (reasons != null) reasons[CarrierWaitReason.PREPARATION_FAILED]++
                 continue
             }
             if (parts.isEmpty() || parts.size > CallbackIdentity.MAX_PARTS) {
-                if (refuseBeforeCarrier(pending.commandId, pending.subscriptionId, route)) {
+                val outcome = refuseBeforeCarrier(pending.commandId, pending.subscriptionId, route, reasons != null)
+                if (outcome == 0) {
                     refused++
                     permits++
                 } else {
+                    if (outcome == CarrierWaitReason.PROOF_BLOCKED) {
+                        carrierOnlyProofBlocked++
+                        (proofBlockedCommandIds ?: mutableSetOf<String>().also { proofBlockedCommandIds = it }).add(pending.commandId)
+                        proofBlockedSink?.add(pending.commandId)
+                    }
                     waiting++
+                    if (reasons != null) reasons[outcome]++
                 }
                 continue
             }
             // A route is a current default-SMS route, not a physical-SIM identity. Recheck it
             // immediately before the durable permit so a changed default never authorizes a send.
-            if (!mayIssueEffect() || SimRoutes.resolve(pending.subscriptionId, currentRoutes()) != route) {
+            val effectPermitted = mayIssueEffect()
+            if (!effectPermitted || SimRoutes.resolve(pending.subscriptionId, currentRoutes()) != route) {
                 waiting++
+                if (reasons != null) reasons[if (!effectPermitted) CarrierWaitReason.EFFECT_NOT_PERMITTED else CarrierWaitReason.ROUTE_CHANGED]++
                 continue
             }
             val permit = client.beginSendAttempt(pending.commandId)
             val command = permit.command
             if (permit.state != NativePermitState.PERMIT || command == null || command.commandId != pending.commandId) {
                 waiting++
-                if (isCarrierOnlyProofBlocked(permit.state)) carrierOnlyProofBlocked++
+                if (reasons != null) reasons[CarrierWaitReason.permit(permit.state)]++
+                if (isCarrierOnlyProofBlocked(permit.state)) {
+                    carrierOnlyProofBlocked++
+                    (proofBlockedCommandIds ?: mutableSetOf<String>().also { proofBlockedCommandIds = it }).add(pending.commandId)
+                    proofBlockedSink?.add(pending.commandId)
+                }
                 continue
             }
             permits++
@@ -172,17 +202,21 @@ class SmsDispatcher(
             }
             record(command.commandId, NativeSendResult.SUBMITTED)
             submitted++
+        } } finally {
+            if (reasons != null) BackgroundDiagnostics.carrierDispatch(1, submitted, refused, waiting, reasons)
         }
-        return DispatchSummary(submitted, refused, waiting, more, carrierOnlyProofBlocked)
+        return DispatchSummary(submitted, refused, waiting, more, carrierOnlyProofBlocked, proofBlockedCommandIds.orEmpty())
     }
 
     /** Takes the permit only to record a truthful terminal refusal; never calls the OS. */
-    private fun refuseBeforeCarrier(commandId: String, subscriptionId: String, route: SimRoute): Boolean {
-        if (!mayIssueEffect() || SimRoutes.resolve(subscriptionId, currentRoutes()) != route) return false
+    private fun refuseBeforeCarrier(commandId: String, subscriptionId: String, route: SimRoute, diagnostics: Boolean): Int {
+        if (!mayIssueEffect()) return CarrierWaitReason.EFFECT_NOT_PERMITTED
+        if (SimRoutes.resolve(subscriptionId, currentRoutes()) != route) return CarrierWaitReason.ROUTE_CHANGED
         val permit = client.beginSendAttempt(commandId)
-        if (permit.state != NativePermitState.PERMIT || permit.command?.commandId != commandId) return false
+        if (isCarrierOnlyProofBlocked(permit.state)) return CarrierWaitReason.PROOF_BLOCKED
+        if (permit.state != NativePermitState.PERMIT || permit.command?.commandId != commandId) return if (diagnostics) CarrierWaitReason.permit(permit.state) else CarrierWaitReason.PERMIT_INVALID
         record(commandId, NativeSendResult.FAILED_BEFORE_SUBMISSION)
-        return true
+        return 0
     }
 
     /** A racing SENT callback may already have advanced the state; the core rejects regressions. */

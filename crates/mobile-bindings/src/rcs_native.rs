@@ -100,6 +100,42 @@ pub struct NativePendingRcsCommand {
     pub recipient: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NativeGroupCarrierRouteProbe {
+    pub command_id: String,
+    pub conversation_id: String,
+    pub subscription_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NativePendingGroupCarrierRoute {
+    pub probes: Vec<NativeGroupCarrierRouteProbe>,
+    pub unproven: u32,
+}
+
+#[uniffi::export]
+pub fn gateway_pending_group_carrier_route(
+    client: Arc<NativeClient>,
+    subscription_id: String,
+    now_ms: i64,
+) -> Result<NativePendingGroupCarrierRoute, MobileBindingsError> {
+    with_client(&client.client, |core| {
+        core.pending_group_carrier_route_at(&subscription_id, now_ms)
+    })
+    .map(|pending| NativePendingGroupCarrierRoute {
+        probes: pending
+            .probes
+            .into_iter()
+            .map(|probe| NativeGroupCarrierRouteProbe {
+                command_id: probe.command_id.to_string(),
+                conversation_id: probe.conversation_id.to_string(),
+                subscription_id: probe.subscription_id,
+            })
+            .collect(),
+        unproven: pending.unproven,
+    })
+}
+
 #[uniffi::export]
 pub fn gateway_pending_native_rcs_commands(
     client: Arc<NativeClient>,
@@ -623,6 +659,22 @@ pub fn gateway_verify_rcs_group_route(
     with_client(&client.client, |core| {
         let observation = mapping_observation(&observation_json)?;
         core.verify_rcs_group_route(&observation, now_ms)
+    })
+}
+
+#[uniffi::export]
+pub fn gateway_verify_rcs_group_carrier_route(
+    client: Arc<NativeClient>,
+    command_id: String,
+    observation_json: String,
+    now_ms: i64,
+) -> Result<bool, MobileBindingsError> {
+    with_client(&client.client, |core| {
+        let command_id = command_id
+            .parse()
+            .map_err(|_| peppy_client_core::Error::InvalidRequest("invalid command id"))?;
+        let observation = mapping_observation(&observation_json)?;
+        core.verify_group_carrier_route(command_id, &observation, now_ms)
     })
 }
 

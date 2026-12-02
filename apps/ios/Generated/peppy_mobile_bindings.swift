@@ -7519,6 +7519,64 @@ public func FfiConverterTypeNativeGatewaySettings_lower(_ value: NativeGatewaySe
 }
 
 
+public struct NativeGroupCarrierRouteProbe: Equatable, Hashable {
+    public var commandId: String
+    public var conversationId: String
+    public var subscriptionId: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(commandId: String, conversationId: String, subscriptionId: String) {
+        self.commandId = commandId
+        self.conversationId = conversationId
+        self.subscriptionId = subscriptionId
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension NativeGroupCarrierRouteProbe: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeGroupCarrierRouteProbe: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeGroupCarrierRouteProbe {
+        return
+            try NativeGroupCarrierRouteProbe(
+                commandId: FfiConverterString.read(from: &buf), 
+                conversationId: FfiConverterString.read(from: &buf), 
+                subscriptionId: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: NativeGroupCarrierRouteProbe, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.commandId, into: &buf)
+        FfiConverterString.write(value.conversationId, into: &buf)
+        FfiConverterString.write(value.subscriptionId, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeGroupCarrierRouteProbe_lift(_ buf: RustBuffer) throws -> NativeGroupCarrierRouteProbe {
+    return try FfiConverterTypeNativeGroupCarrierRouteProbe.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeGroupCarrierRouteProbe_lower(_ value: NativeGroupCarrierRouteProbe) -> RustBuffer {
+    return FfiConverterTypeNativeGroupCarrierRouteProbe.lower(value)
+}
+
+
 /**
  * Counts from one group candidate snapshot. Google identifiers never cross this boundary.
  */
@@ -10122,6 +10180,60 @@ public func FfiConverterTypeNativePendingAttachmentRetentionOperation_lift(_ buf
 #endif
 public func FfiConverterTypeNativePendingAttachmentRetentionOperation_lower(_ value: NativePendingAttachmentRetentionOperation) -> RustBuffer {
     return FfiConverterTypeNativePendingAttachmentRetentionOperation.lower(value)
+}
+
+
+public struct NativePendingGroupCarrierRoute: Equatable, Hashable {
+    public var probes: [NativeGroupCarrierRouteProbe]
+    public var unproven: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(probes: [NativeGroupCarrierRouteProbe], unproven: UInt32) {
+        self.probes = probes
+        self.unproven = unproven
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension NativePendingGroupCarrierRoute: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativePendingGroupCarrierRoute: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativePendingGroupCarrierRoute {
+        return
+            try NativePendingGroupCarrierRoute(
+                probes: FfiConverterSequenceTypeNativeGroupCarrierRouteProbe.read(from: &buf), 
+                unproven: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: NativePendingGroupCarrierRoute, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeNativeGroupCarrierRouteProbe.write(value.probes, into: &buf)
+        FfiConverterUInt32.write(value.unproven, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativePendingGroupCarrierRoute_lift(_ buf: RustBuffer) throws -> NativePendingGroupCarrierRoute {
+    return try FfiConverterTypeNativePendingGroupCarrierRoute.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativePendingGroupCarrierRoute_lower(_ value: NativePendingGroupCarrierRoute) -> RustBuffer {
+    return FfiConverterTypeNativePendingGroupCarrierRoute.lower(value)
 }
 
 
@@ -19764,6 +19876,31 @@ fileprivate struct FfiConverterSequenceTypeNativeConversation: FfiConverterRustB
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeNativeGroupCarrierRouteProbe: FfiConverterRustBuffer {
+    typealias SwiftType = [NativeGroupCarrierRouteProbe]
+
+    public static func write(_ value: [NativeGroupCarrierRouteProbe], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeNativeGroupCarrierRouteProbe.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [NativeGroupCarrierRouteProbe] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [NativeGroupCarrierRouteProbe]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeNativeGroupCarrierRouteProbe.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeNativeLiveTypingCauseName: FfiConverterRustBuffer {
     typealias SwiftType = [NativeLiveTypingCauseName]
 
@@ -21001,6 +21138,16 @@ public func gatewayNextRcsMediaAttachment(client: NativeClient, commandId: Strin
     )
 })
 }
+public func gatewayPendingGroupCarrierRoute(client: NativeClient, subscriptionId: String, nowMs: Int64)throws  -> NativePendingGroupCarrierRoute  {
+    return try  FfiConverterTypeNativePendingGroupCarrierRoute_lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_func_gateway_pending_group_carrier_route(
+        FfiConverterTypeNativeClient_lower(client),
+        FfiConverterString.lower(subscriptionId),
+        FfiConverterInt64.lower(nowMs),uniffiCallStatus
+    )
+})
+}
 public func gatewayPendingNativeRcsCommands(client: NativeClient)throws  -> [NativePendingRcsCommand]  {
     return try  FfiConverterSequenceTypeNativePendingRcsCommand.lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
         uniffiCallStatus in
@@ -21169,6 +21316,17 @@ public func gatewaySettleRcsGroupCreate(client: NativeClient, commandId: String)
         FfiConverterString.lower(commandId),uniffiCallStatus
     )
 }
+}
+public func gatewayVerifyRcsGroupCarrierRoute(client: NativeClient, commandId: String, observationJson: String, nowMs: Int64)throws  -> Bool  {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_func_gateway_verify_rcs_group_carrier_route(
+        FfiConverterTypeNativeClient_lower(client),
+        FfiConverterString.lower(commandId),
+        FfiConverterString.lower(observationJson),
+        FfiConverterInt64.lower(nowMs),uniffiCallStatus
+    )
+})
 }
 /**
  * Re-proves a live group against the fresh target observation the send will use. Call it where
@@ -21428,6 +21586,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_peppy_mobile_bindings_checksum_func_gateway_next_rcs_media_attachment() != 39010) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_peppy_mobile_bindings_checksum_func_gateway_pending_group_carrier_route() != 32315) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_peppy_mobile_bindings_checksum_func_gateway_pending_native_rcs_commands() != 31102) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -21471,6 +21632,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_peppy_mobile_bindings_checksum_func_gateway_settle_rcs_group_create() != 28103) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_peppy_mobile_bindings_checksum_func_gateway_verify_rcs_group_carrier_route() != 49858) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_peppy_mobile_bindings_checksum_func_gateway_verify_rcs_group_observation() != 3893) {

@@ -5,8 +5,12 @@ import android.app.Application
 import android.app.Notification
 import android.app.NotificationManager
 import androidx.test.core.app.ApplicationProvider
+import androidx.work.Configuration
+import androidx.work.testing.SynchronousExecutor
+import androidx.work.testing.WorkManagerTestInitHelper
 import java.util.UUID
 import dev.peppy.mobile.R
+import dev.peppy.mobile.GatewayEnqueueCause
 import dev.peppy.mobile.diagnostics.SyncDiagnostics
 import dev.peppy.mobile.diagnostics.SyncTraceEvent
 import dev.peppy.mobile.diagnostics.SyncTraceField
@@ -57,6 +61,8 @@ import uniffi.peppy_mobile_bindings.NativeRcsReceiveContext
 import uniffi.peppy_mobile_bindings.NativeRcsReceiveOwner
 import uniffi.peppy_mobile_bindings.NativeRcsLinkState
 import uniffi.peppy_mobile_bindings.NativeRcsLinkStatus
+import uniffi.peppy_mobile_bindings.NativeGroupCarrierRouteProbe
+import uniffi.peppy_mobile_bindings.NativePendingGroupCarrierRoute
 
 @Target(AnnotationTarget.FUNCTION)
 @Retention(AnnotationRetention.RUNTIME)
@@ -68,6 +74,117 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
     private var unenrolled = false
     private val serviceControllers = mutableListOf<ServiceController<GoogleMessagesLinkService>>()
     private val typingBridgeExecutors = mutableListOf<ExecutorService>()
+    @Test fun `text candidates append group probe but media candidates do not`() {
+        installEngine(StatusHandle(UNLINKED_STATUS))
+        var listing = 0
+        val probe = NativePendingGroupCarrierRoute(listOf(NativeGroupCarrierRouteProbe("group", "chat", "sim")), 0u)
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(groupRouteListing = {
+            when (listing) {
+                0 -> null
+                1 -> probe
+                else -> error("listing failed")
+            }
+        })
+        val controller = createService()
+        try {
+            fun candidates(name: String): List<RcsNativeCommand> {
+                val work = GoogleMessagesLinkService::class.java.getDeclaredField(name)
+                    .apply { isAccessible = true }.get(controller.get())
+                @Suppress("UNCHECKED_CAST")
+                val read = RcsNativeSendWork::class.java.getDeclaredField("candidates")
+                    .apply { isAccessible = true }.get(work) as () -> List<RcsNativeCommand>
+                return read()
+            }
+            val ordinary = candidates("nativeRcsSendWork")
+            listing = 1
+            val text = candidates("nativeRcsSendWork")
+            assertEquals(ordinary + RcsNativeCommand("group", "chat", "", "sim"), text)
+            assertEquals(1, text.count { it.carrierRouteSubscriptionId != null })
+            assertTrue(candidates("mediaRcsSendWork").none { it.carrierRouteSubscriptionId != null })
+            listing = 2
+            assertEquals(ordinary, candidates("nativeRcsSendWork"))
+        } finally { controller.destroy() }
+    }
+
+    @Test fun `route success requests gateway handoff without one to one side effects`() {
+        installEngine(StatusHandle(UNLINKED_STATUS))
+        WorkManagerTestInitHelper.initializeTestWorkManager(context, Configuration.Builder().setExecutor(SynchronousExecutor()).build())
+        var publications = 0
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            nativeSendExecution = { _, _ -> RcsNativeSendOutcome.CARRIER_ONLY },
+            eligibilityPortFactory = { publications++; CountingEligibilityPort() },
+        )
+        val controller = createService()
+        try {
+            val service = controller.get()
+            fun field(name: String) = GoogleMessagesLinkService::class.java.getDeclaredField(name)
+                .apply { isAccessible = true }.get(service)
+            val sharedTasks = mutableListOf<() -> Unit>()
+            val groupTasks = mutableListOf<() -> Unit>()
+            GoogleMessagesLinkService::class.java.getDeclaredField("blockedSendRetry").apply { isAccessible = true }
+                .set(service, BlockedSendRetry({ _, task -> sharedTasks += task }, { true }, {}))
+            GoogleMessagesLinkService::class.java.getDeclaredField("groupBlockedSendRetry").apply { isAccessible = true }
+                .set(service, BlockedSendRetry({ _, task -> groupTasks += task }, { true }, {}))
+            val records = mutableListOf<String>()
+            val send = GoogleMessagesLinkService::class.java.getDeclaredMethod("runNativeRcsSend", RcsNativeCommand::class.java)
+                .apply { isAccessible = true }
+            SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, records::add) {
+                send.invoke(service, RcsNativeCommand("group", "chat", "", "sim"))
+            }
+            val budget = field("groupCarrierRouteBudget") as GroupCarrierRouteBudget
+            assertTrue(budget.spend("group"))
+            assertTrue(budget.spend("group"))
+            assertFalse(budget.spend("group"))
+            assertTrue((field("carrierHandoffRequested") as AtomicBoolean).get())
+            val enqueues = records.filter { it.startsWith("event=${SyncTraceEvent.GATEWAY_ENQUEUE.code} ") }
+            assertEquals(1, enqueues.size)
+            assertTrue(enqueues.single().split(" ").contains("${SyncTraceField.REASON.code}=${GatewayEnqueueCause.RCS_SEND.code}"))
+            assertTrue(sharedTasks.isEmpty())
+            assertTrue(groupTasks.isEmpty())
+            val tracker = field("carrierProofWakes") as CarrierProofWakeTracker
+            val entries = CarrierProofWakeTracker::class.java.getDeclaredField("consecutive").apply { isAccessible = true }
+                .get(tracker) as Map<*, *>
+            assertFalse(entries.containsKey("group"))
+            assertEquals(0, publications)
+        } finally {
+            controller.destroy()
+            WorkManagerTestInitHelper.closeWorkDatabase()
+        }
+    }
+    @Test fun `group refusal does not rearm readiness on persistent failure`() {
+        installEngine(StatusHandle(UNLINKED_STATUS))
+        val controller = createService()
+        val service = controller.get()
+        val groupTasks = mutableListOf<() -> Unit>()
+        val sharedTasks = mutableListOf<() -> Unit>()
+        val shared = BlockedSendRetry({ _, task -> sharedTasks += task }, { true }, {})
+        val group = BlockedSendRetry({ _, task -> groupTasks += task }, { true }, { shared.stillBlocked() })
+        GoogleMessagesLinkService::class.java.getDeclaredField("blockedSendRetry").apply { isAccessible = true }.set(service, shared)
+        GoogleMessagesLinkService::class.java.getDeclaredField("groupBlockedSendRetry").apply { isAccessible = true }.set(service, group)
+        val send = GoogleMessagesLinkService::class.java.getDeclaredMethod("runNativeRcsSend", RcsNativeCommand::class.java).apply { isAccessible = true }
+        send.invoke(service, RcsNativeCommand("group", "chat", "", "sim"))
+        assertEquals(1, groupTasks.size)
+        groupTasks.removeAt(0).invoke()
+        assertTrue(groupTasks.isEmpty())
+        assertTrue(sharedTasks.isEmpty())
+        controller.destroy()
+    }
+    @Test fun `proof blocked wake refills active service budget`() {
+        installEngine(StatusHandle(UNLINKED_STATUS))
+        var elapsed = 0L
+        LinkTestDeps.service = (LinkTestDeps.service ?: LinkServiceDeps.DEFAULTS).copy(elapsedRealtime = { elapsed })
+        val controller = createService()
+        val field = GoogleMessagesLinkService::class.java.getDeclaredField("groupCarrierRouteBudget").apply { isAccessible = true }
+        val budget = field.get(controller.get()) as GroupCarrierRouteBudget
+        repeat(3) { assertTrue(budget.spend("group")) }
+        assertFalse(budget.admits("group"))
+        GoogleMessagesLinkService.registerSendWake()
+        elapsed = 600_000L
+        dev.peppy.mobile.RcsSendWake.notifyProofBlocked(setOf("group"))
+        assertTrue(budget.admits("group"))
+        controller.destroy()
+        dev.peppy.mobile.RcsSendWake.notifyProofBlocked(setOf("group"))
+    }
     @get:Rule val enrollmentRule = object : TestWatcher() {
         override fun starting(description: Description) {
             unenrolled = description.getAnnotation(Unenrolled::class.java) != null

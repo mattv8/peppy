@@ -22,6 +22,15 @@ import uniffi.peppy_mobile_bindings.gatewayRecordRcsOutcomeUnknown
 import uniffi.peppy_mobile_bindings.gatewayVerifyRcsGroupRoute
 
 class RcsNativeCoreAdapterTest {
+    @Test fun `carrier route verification forwards exact values and rejects a closed lease`() {
+        val port = FakePort()
+        val lease = lease(port)
+        assertTrue(lease.verifyGroupCarrierRoute("command", " { route } "))
+        assertEquals(Triple("command", " { route } ", 101L), port.carrierRoute)
+        lease.close()
+        assertTrue(runCatching { lease.verifyGroupCarrierRoute("command", "route") }.isFailure)
+    }
+
     @Test fun `unidentified target reasons record appended codes`() {
         val records = mutableListOf<String>()
         val reasons = listOf("unidentified_record", "unidentified_match").map { NativeRcsTargetReason("target", it) }
@@ -207,6 +216,11 @@ class RcsNativeCoreAdapterTest {
         private val target: RcsNativeTarget = RcsNativeTarget.Found("google", "token"),
         private val preparation: FakePreparation = FakePreparation(),
     ) : NativeRcsCorePort {
+        var carrierRoute: Triple<String, String, Long>? = null
+        override fun verifyGroupCarrierRoute(commandId: String, observationJson: String, nowMs: Long): Boolean {
+            carrierRoute = Triple(commandId, observationJson, nowMs)
+            return true
+        }
         var observation = ""
         var snapshot = ""
         val nowValues = mutableListOf<Long>()
@@ -304,6 +318,7 @@ class RcsNativeCoreAdapterGatewaySmokeTest : GatewayTestBase() {
         val adapter = RcsNativeCoreAdapter(context, RcsNativeClock { 1L })
         var revocations = 0
         val retiredLease = checkNotNull(adapter.acquire("ticket-retired") { revocations++ })
+        assertTrue(runCatching { retiredLease.verifyGroupCarrierRoute("00000000-0000-4000-8000-000000000001", "not json") }.isFailure)
         assertEquals(
             RcsNativeContextTuple(1u, 1u, 1u),
             retiredLease.nextContextTuple("runtime-a", 3u, 5u, "pairing-a"),

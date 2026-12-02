@@ -186,6 +186,13 @@ class DiagnosticsLogTest {
         assertTrue(header.contains("26:phone_read_pass"))
         assertTrue(header.contains("27:gm_link"))
         assertTrue(header.contains("28:rcs_sweep(rows=considered,count=skipped,processed=complete,pending=incomplete,unavailable=aborted,page_queries=pages)"))
+        assertTrue(header.contains("35:carrier_dispatch"))
+        assertTrue(header.contains("36:carrier_dispatch_wait"))
+        assertTrue(header.contains("96:transport,97:submitted,98:refused,99:waiting"))
+        assertTrue(header.contains("22:carrier_only_proof_unavailable"))
+        assertTrue(header.contains("403:carrier_route"))
+        assertTrue(header.contains("404:group_unproven"))
+        assertTrue(header.contains("405:carrier_route_budget"))
         assertTrue(header.contains("gateway_enqueue(reason=cause)"))
         val routes = GatewayHttpRoute.entries.joinToString(",") { "${it.code}:${it.name.lowercase()}" }
         assertTrue(header.contains("http_routes=$routes"))

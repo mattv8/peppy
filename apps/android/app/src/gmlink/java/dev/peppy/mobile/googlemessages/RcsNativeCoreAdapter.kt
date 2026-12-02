@@ -29,6 +29,7 @@ import uniffi.peppy_mobile_bindings.gatewayRecordRcsSubmitted
 import uniffi.peppy_mobile_bindings.gatewayRecordRcsTransportAck
 import uniffi.peppy_mobile_bindings.gatewayVerifyRcsGroupObservation
 import uniffi.peppy_mobile_bindings.gatewayVerifyRcsGroupRoute
+import uniffi.peppy_mobile_bindings.gatewayVerifyRcsGroupCarrierRoute
 import uniffi.peppy_mobile_bindings.gatewayVerifyRcsMappingVerdict
 import uniffi.peppy_mobile_bindings.gatewayVerifyRcsSendMappingVerdict
 
@@ -70,6 +71,7 @@ internal interface NativeRcsCorePort {
     fun beforeEffect(commandId: String) = Unit
     fun provedGroupMemberRevision(conversationId: String): ULong? = null
     fun verifyGroupRoute(observationJson: String, nowMs: Long): Boolean = false
+    fun verifyGroupCarrierRoute(commandId: String, observationJson: String, nowMs: Long): Boolean = false
     fun classifyGroupTarget(conversationId: String, snapshotJson: String): RcsNativeTarget = RcsNativeTarget.Unknown
     fun verifyGroupObservation(observationJson: String, nowMs: Long): RcsNativeGroupVerification = RcsNativeGroupVerification.Refused
 }
@@ -152,6 +154,11 @@ internal class NativeRcsCoreLease(
     override fun verifyGroupRoute(exactObservationJson: String): Boolean {
         requireOpen()
         return port.verifyGroupRoute(exactObservationJson, clock.wallTimeMs())
+    }
+
+    override fun verifyGroupCarrierRoute(commandId: String, exactObservationJson: String): Boolean {
+        requireOpen()
+        return port.verifyGroupCarrierRoute(commandId, exactObservationJson, clock.wallTimeMs())
     }
 
     override fun classifyGroupTarget(conversationId: String, exactSnapshotJson: String): RcsNativeTarget {
@@ -347,6 +354,9 @@ private class GeneratedNativeRcsCorePort(private val client: NativeClient) : Nat
     }
 
     override fun verifyGroupRoute(observationJson: String, nowMs: Long) = gatewayVerifyRcsGroupRoute(client, observationJson, nowMs)
+
+    override fun verifyGroupCarrierRoute(commandId: String, observationJson: String, nowMs: Long) =
+        gatewayVerifyRcsGroupCarrierRoute(client, commandId, observationJson, nowMs)
 
     override fun verifyGroupObservation(observationJson: String, nowMs: Long) =
         nativeRcsGroupVerification(gatewayVerifyRcsGroupObservation(client, observationJson, nowMs))

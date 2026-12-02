@@ -1,6 +1,8 @@
 package dev.peppy.mobile.googlemessages
 
 import dev.peppy.mobile.diagnostics.recordGoogleMessagesLinkEvent
+import uniffi.peppy_mobile_bindings.NativeGroupCreateState
+import uniffi.peppy_mobile_bindings.gatewayGroupCreateState
 import org.json.JSONArray
 import org.json.JSONObject
 import uniffi.peppy_mobile_bindings.NativeClient
@@ -39,6 +41,7 @@ internal class RcsGroupReconciler(
 
 /** Gateway-owned create lifecycle for one carrier-pending group text. The Go create is never retried here. */
 internal interface RcsGroupCreateCore {
+    fun state(conversationId: String): NativeGroupCreateState
     fun begin(conversationId: String, commandId: String, nowMs: Long): NativeGroupCreateBegin
     fun commit(commandId: String, resultJson: String): NativeGroupCreateOutcome
 
@@ -66,6 +69,8 @@ internal class RcsGroupCreateCoordinator(
 ) {
     /** Returns the outcome when a permit ran, or null when no create was needed or it was refused before Google. */
     fun create(conversationId: String, commandId: String): NativeGroupCreateOutcome? {
+        val state = runCatching { core.state(conversationId) }.getOrNull()
+        if (state == NativeGroupCreateState.NotRcs || state == NativeGroupCreateState.Linked) return null
         val begin = runCatching { core.begin(conversationId, commandId, clock.nowMs()) }
         if (begin.isFailure) recordGoogleMessagesLinkEvent("create", "begin_failed", 0)
         val permit = begin.getOrNull() as? NativeGroupCreateBegin.Permit ?: return null
@@ -103,6 +108,7 @@ internal class NativeRcsGroupIngestPort(private val client: NativeClient) : RcsG
 }
 
 internal class NativeRcsGroupCreateCore(private val client: NativeClient) : RcsGroupCreateCore {
+    override fun state(conversationId: String) = gatewayGroupCreateState(client, conversationId)
     override fun begin(conversationId: String, commandId: String, nowMs: Long) = gatewayBeginRcsGroupCreate(client, conversationId, commandId, nowMs)
     override fun commit(commandId: String, resultJson: String) = gatewayCommitRcsGroupCreate(client, commandId, resultJson)
     override fun settle(commandId: String) = gatewaySettleRcsGroupCreate(client, commandId)

@@ -10,6 +10,7 @@ import dev.peppy.mobile.gateway.NativeGateway
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
 import uniffi.peppy_mobile_bindings.NativeClient
+import uniffi.peppy_mobile_bindings.NativePendingGroupCarrierRoute
 
 /** Collaborators used by the link runtime. */
 internal data class LinkRuntimeDeps(
@@ -51,6 +52,8 @@ internal data class LinkServiceDeps(
     val peersPresent: () -> Boolean?,
     val publishReactionCapability: (Context, Boolean) -> Boolean,
     val wakeGatewayForReactionCapability: (Context) -> Unit,
+    val groupRouteListing: (() -> NativePendingGroupCarrierRoute?) -> NativePendingGroupCarrierRoute?,
+    val nativeSendExecution: (RcsNativeCommand, () -> RcsNativeSendOutcome?) -> RcsNativeSendOutcome?,
 ) {
     companion object {
         val DEFAULTS = LinkServiceDeps(
@@ -80,6 +83,8 @@ internal data class LinkServiceDeps(
             wakeGatewayForReactionCapability = { context ->
                 GatewayWork.enqueueAfterCapture(context.applicationContext, GatewayEnqueueCause.RCS_REACTION_CAPABILITY)
             },
+            groupRouteListing = { list -> list() },
+            nativeSendExecution = { _, execute -> execute() },
         )
     }
 }

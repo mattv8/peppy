@@ -12,11 +12,29 @@ import org.robolectric.annotation.Config
 import uniffi.peppy_mobile_bindings.NativeGroupClassification
 import uniffi.peppy_mobile_bindings.NativeGroupCreateBegin
 import uniffi.peppy_mobile_bindings.NativeGroupCreateOutcome
+import uniffi.peppy_mobile_bindings.NativeGroupCreateState
 import uniffi.peppy_mobile_bindings.NativePermitState
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class RcsGroupReconcileTest {
+    @Test fun `settled create states do not begin and other states still begin`() {
+        val states = listOf(
+            NativeGroupCreateState.NotRcs, NativeGroupCreateState.Linked,
+            NativeGroupCreateState.NotRequested, NativeGroupCreateState.Begun,
+            NativeGroupCreateState.Pending, NativeGroupCreateState.Unknown,
+            NativeGroupCreateState.Refused(NativePermitState.GROUP_CREATE_UNCONFIRMED),
+        )
+        states.forEachIndexed { index, state ->
+            val core = FakeCreate(null).apply { createState = state }
+            RcsGroupCreateCoordinator(core, { null }, { true }, FixedClock).create("conversation", "command")
+            assertEquals(if (index < 2) 0 else 1, core.beginCalls)
+        }
+        val core = FakeCreate(null).apply { stateFailure = true }
+        RcsGroupCreateCoordinator(core, { null }, { true }, FixedClock).create("conversation", "command")
+        assertEquals(1, core.beginCalls)
+    }
+
     @Test fun `a complete snapshot is ingested once and an incomplete one never reaches core`() {
         val port = FakeIngest()
         val reconciler = RcsGroupReconciler(port, FixedClock)
@@ -172,14 +190,23 @@ class RcsGroupReconcileTest {
     }
 
     private class FakeCreate(private val begin: NativeGroupCreateBegin?) : RcsGroupCreateCore {
+        var createState: NativeGroupCreateState = NativeGroupCreateState.NotRequested
+        var stateFailure = false
+        var beginCalls = 0
+        override fun state(conversationId: String): NativeGroupCreateState {
+            if (stateFailure) throw IllegalStateException("state")
+            return createState
+        }
         val commits = mutableListOf<Pair<String, String>>()
         val settles = mutableListOf<String>()
         /** When set, the durable result commit throws after Google answered. */
         var commitFailure: Throwable? = null
         /** When set, the settlement throws too, so core keeps it retained. */
         var settleFailure: Throwable? = null
-        override fun begin(conversationId: String, commandId: String, nowMs: Long): NativeGroupCreateBegin =
-            begin ?: throw IllegalStateException("group create not permitted")
+        override fun begin(conversationId: String, commandId: String, nowMs: Long): NativeGroupCreateBegin {
+            beginCalls++
+            return begin ?: throw IllegalStateException("group create not permitted")
+        }
         override fun commit(commandId: String, resultJson: String): NativeGroupCreateOutcome {
             commits += commandId to resultJson
             commitFailure?.let { throw it }

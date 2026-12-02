@@ -290,6 +290,30 @@ class SyncDiagnosticsTest : GatewayTestBase() {
         assertEquals(11L, event.getValue(SyncTraceField.PROVIDER_DURATION_MS.code.toString()))
     }
 
+    @Test fun carrierDispatchRecordsCountsAndNonzeroWaitReasonsOnlyWhenEnabled() {
+        val events = mutableListOf<String>()
+        fun record(enabled: Boolean) = SyncDiagnostics.withTestConfiguration(enabled, { 1L }, { 1L }, events::add) {
+            BackgroundDiagnostics.carrierDispatch(1, 2, 3, 4, intArrayOf(0, 4, 0))
+        }
+        record(false)
+        assertTrue(events.isEmpty())
+        record(true)
+        assertEquals(2, events.size)
+        assertEquals(SyncTraceEvent.CARRIER_DISPATCH.code, traceFields(events[0]).getValue("event"))
+        assertEquals(1L, traceFields(events[0]).getValue(SyncTraceField.TRANSPORT.code.toString()))
+        assertEquals(2L, traceFields(events[0]).getValue(SyncTraceField.SUBMITTED.code.toString()))
+        assertEquals(3L, traceFields(events[0]).getValue(SyncTraceField.REFUSED.code.toString()))
+        assertEquals(4L, traceFields(events[0]).getValue(SyncTraceField.WAITING.code.toString()))
+        assertEquals(SyncTraceEvent.CARRIER_DISPATCH_WAIT.code, traceFields(events[1]).getValue("event"))
+        assertEquals(4L, traceFields(events[1]).getValue(SyncTraceField.COUNT.code.toString()))
+    }
+
+    @Test fun everyPermitStateHasADistinctCarrierWaitReason() {
+        val reasons = uniffi.peppy_mobile_bindings.NativePermitState.entries.map(CarrierWaitReason::permit)
+        assertEquals(reasons.size, reasons.toSet().size)
+        assertTrue(reasons.all { it in 1 until CarrierWaitReason.SIZE })
+    }
+
     @Test fun gatewayWorkerRetainsSameSessionDiagnosticMetadataAndMeasuresQueueDelay() {
         WorkManagerTestInitHelper.initializeTestWorkManager(
             context,

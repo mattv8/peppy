@@ -140,6 +140,33 @@ pub(crate) fn carrier_admission(
     now_ms: i64,
     expected_member_revision: Option<u64>,
 ) -> Result<CarrierAdmission, Error> {
+    carrier_admission_with_route(
+        conn,
+        conversation_id,
+        recipients,
+        transport,
+        media,
+        subscription_id,
+        now_ms,
+        expected_member_revision,
+        None,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn carrier_admission_with_route(
+    conn: &Connection,
+    conversation_id: ConversationId,
+    recipients: &[String],
+    transport: Transport,
+    media: bool,
+    subscription_id: &str,
+    now_ms: i64,
+    expected_member_revision: Option<u64>,
+    route_current: Option<bool>,
+    diagnostic: bool,
+) -> Result<CarrierAdmission, Error> {
     if rcs_mapping::has_live_mapping(conn, conversation_id)? {
         return Ok(CarrierAdmission::Blocked);
     }
@@ -172,6 +199,8 @@ pub(crate) fn carrier_admission(
                 transport,
                 subscription_id,
                 now_ms,
+                route_current,
+                diagnostic,
             );
         }
         return match mapping.state {
@@ -210,6 +239,8 @@ pub(crate) fn carrier_admission(
                 transport,
                 subscription_id,
                 now_ms,
+                route_current,
+                diagnostic,
             ),
         };
     }
@@ -220,9 +251,12 @@ pub(crate) fn carrier_admission(
         transport,
         subscription_id,
         now_ms,
+        route_current,
+        diagnostic,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn carrier_admission_unmapped(
     conn: &Connection,
     conversation_id: ConversationId,
@@ -230,6 +264,8 @@ fn carrier_admission_unmapped(
     transport: Transport,
     subscription_id: &str,
     now_ms: i64,
+    route_current: Option<bool>,
+    diagnostic: bool,
 ) -> Result<CarrierAdmission, Error> {
     let Some(linked) = rcs_mapping::current_link_state(conn)? else {
         return Ok(CarrierAdmission::Permitted);
@@ -244,14 +280,19 @@ fn carrier_admission_unmapped(
         );
     }
     let region = crate::rcs_target::resolved_region(conn).map_err(|_| Error::Database)?;
-    let current_route = rcs_mapping::carrier_route_is_current(conn, subscription_id, now_ms)?;
+    let current_route = match route_current {
+        Some(current) => current,
+        None => rcs_mapping::carrier_route_is_current(conn, subscription_id, now_ms)?,
+    };
     if current_route && transport == Transport::Sms && is_short_code(recipients, region.as_deref())
     {
-        record_admission_diagnostic(
-            conn,
-            conversation_id,
-            "rcs_carrier_admission_short_code_sms",
-        )?;
+        if diagnostic {
+            record_admission_diagnostic(
+                conn,
+                conversation_id,
+                "rcs_carrier_admission_short_code_sms",
+            )?;
+        }
         return Ok(CarrierAdmission::ShortCodeSms);
     }
     if current_route
@@ -259,11 +300,13 @@ fn carrier_admission_unmapped(
         && group_recipients_are_provable(recipients, region.as_deref())
         && nonself_recipient_count(conn, recipients, region.as_deref())? > 1
     {
-        record_admission_diagnostic(
-            conn,
-            conversation_id,
-            "rcs_carrier_admission_group_mms_pre_m4",
-        )?;
+        if diagnostic {
+            record_admission_diagnostic(
+                conn,
+                conversation_id,
+                "rcs_carrier_admission_group_mms_pre_m4",
+            )?;
+        }
         return Ok(CarrierAdmission::GroupMmsPreM4);
     }
     let Some(value) = conn

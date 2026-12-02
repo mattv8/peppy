@@ -342,6 +342,17 @@ enum Gate {
     Refused(SendRefusalReason),
 }
 
+pub(crate) fn gate_not_handled(
+    conn: &Connection,
+    command_id: CommandId,
+    conversation_id: ConversationId,
+) -> Result<bool, Error> {
+    Ok(matches!(
+        gate(conn, command_id, conversation_id)?,
+        Gate::NotHandled
+    ))
+}
+
 /// Whether this command has ever consumed a create permit. A consumed command never permits again,
 /// even after a later user command has taken over the conversation's ledger row.
 fn consumed(conn: &Connection, command_id: CommandId) -> Result<bool, Error> {

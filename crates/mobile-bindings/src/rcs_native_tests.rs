@@ -14,6 +14,107 @@ use uuid::Uuid;
 
 const PASSPHRASE: &str = "correct horse battery staple";
 
+#[test]
+fn group_carrier_route_listing_maps_empty_core_result() {
+    let fixture = fixture();
+    let result = gateway_pending_group_carrier_route(
+        fixture.gateway,
+        "android-subscription-7".into(),
+        1_000,
+    )
+    .unwrap();
+    assert!(result.probes.is_empty());
+    assert_eq!(result.unproven, 0);
+}
+
+#[test]
+fn group_carrier_route_verification_rejects_malformed_observation() {
+    let fixture = fixture();
+    assert!(
+        gateway_verify_rcs_group_carrier_route(
+            fixture.gateway,
+            fixture.command_id,
+            "{".into(),
+            1_000
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn group_carrier_route_exports_map_a_proven_probe_and_verify_it() {
+    use group_fixture::{GROUP_MEMBERS, group_fixture, group_observation};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let group = group_fixture(&GROUP_MEMBERS);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let route_observation = |at| {
+        let mut observation = group_observation(&GROUP_MEMBERS, at);
+        observation.selected_sim_id = "android-subscription-1".into();
+        observation.carrier_binding.carrier_route_id = "android-subscription-1".into();
+        observation.carrier_binding.android_subscription_id = 1;
+        observation.outgoing.sim_payload.sim_number = 1;
+        observation.native_evidence.current_settings_sims[0]
+            .sim_payload
+            .sim_number = 1;
+        observation
+    };
+    let observation = route_observation(now);
+    assert!(group.advance_route(&observation, now));
+    gateway_begin_rcs_group_create(
+        group.gateway.clone(),
+        group.conversation_id.to_string(),
+        group.command_id.clone(),
+        now,
+    )
+    .unwrap();
+    gateway_commit_rcs_group_create(
+        group.gateway.clone(),
+        group.command_id.clone(),
+        r#"{"code":"not_rcs"}"#.into(),
+    )
+    .unwrap();
+    let stale = now + 31_000;
+    assert!(
+        gateway_pending_group_carrier_route(
+            group.gateway.clone(),
+            "android-subscription-2".into(),
+            stale,
+        )
+        .unwrap()
+        .probes
+        .is_empty()
+    );
+    let pending = gateway_pending_group_carrier_route(
+        group.gateway.clone(),
+        "android-subscription-1".into(),
+        stale,
+    )
+    .unwrap();
+    assert_eq!(pending.unproven, 0);
+    assert_eq!(
+        pending.probes,
+        vec![NativeGroupCarrierRouteProbe {
+            command_id: group.command_id.clone(),
+            conversation_id: group.conversation_id.to_string(),
+            subscription_id: "android-subscription-1".into(),
+        }]
+    );
+    let fresh = route_observation(stale);
+    assert!(
+        gateway_verify_rcs_group_carrier_route(
+            group.gateway.clone(),
+            group.command_id.clone(),
+            serde_json::to_string(&fresh).unwrap(),
+            stale,
+        )
+        .unwrap()
+    );
+}
+
 struct TempDir {
     path: PathBuf,
 }

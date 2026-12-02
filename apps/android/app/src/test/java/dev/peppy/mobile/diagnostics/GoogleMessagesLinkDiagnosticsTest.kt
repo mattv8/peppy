@@ -12,6 +12,15 @@ import org.robolectric.shadows.ShadowLog
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class GoogleMessagesLinkDiagnosticsTest {
+    @Test fun `group carrier route diagnostic codes are appended`() {
+        val pairs = listOf(
+            "group_send" to "carrier_route",
+            "send_pending" to "group_unproven",
+            "group_send" to "carrier_route_budget",
+        )
+        assertEquals((403L..405L).toList(), pairs.map { GoogleMessagesLinkDiagnosticReason.codes[it] })
+    }
+
     @Test fun missingIdAndUnidentifiedDiagnosticsAppendStableCodes() {
         val pairs = listOf(
             "conversation_refresh" to "missing_id_empty_proto",

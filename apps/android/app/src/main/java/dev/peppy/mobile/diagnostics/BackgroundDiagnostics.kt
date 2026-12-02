@@ -2,10 +2,49 @@ package dev.peppy.mobile.diagnostics
 
 import dev.peppy.mobile.RemoteMessagingStatus
 import dev.peppy.mobile.contacts.ContactPassReport
+import uniffi.peppy_mobile_bindings.NativePermitState
+
+internal object CarrierWaitReason {
+    const val PERMISSION_MISSING = 1; const val ROUTE_UNRESOLVED = 2; const val MMS_DISABLED = 3
+    const val EARLIER_IN_THREAD = 4; const val PDU_UNAVAILABLE = 5; const val BODY_UNREADABLE = 6
+    const val PREPARATION_FAILED = 7; const val ROUTE_CHANGED = 8; const val EFFECT_NOT_PERMITTED = 9
+    const val PERMIT_INVALID = 10
+    const val PROOF_BLOCKED = 22
+    const val SIZE = 30
+    fun permit(state: NativePermitState): Int = when (state) {
+        NativePermitState.PERMIT -> PERMIT_INVALID
+        NativePermitState.ALREADY_ATTEMPTED -> 11
+        NativePermitState.NOT_RECEIVED -> 12
+        NativePermitState.STALE_EPOCH -> 13
+        NativePermitState.EPOCH_NOT_ACTIVE -> 14
+        NativePermitState.MEDIA_UNAVAILABLE -> 15
+        NativePermitState.HISTORICAL -> 16
+        NativePermitState.CANCELLATION_REQUESTED -> 17
+        NativePermitState.RESTORE_GUARDED -> 18
+        NativePermitState.ROUTE_UNAVAILABLE -> 19
+        NativePermitState.UNKNOWN_ROUTE -> 20
+        NativePermitState.MAPPING_UNPROVEN -> 21
+        NativePermitState.CARRIER_ONLY_PROOF_UNAVAILABLE -> PROOF_BLOCKED
+        NativePermitState.GROUP_MEMBERS_CHANGED -> 23
+        NativePermitState.GROUP_UPDATE_REQUIRED -> 24
+        NativePermitState.GROUP_WITHDRAWN -> 25
+        NativePermitState.GROUP_CREATE_UNCONFIRMED -> 26
+        NativePermitState.GROUP_CREATE_NOT_RCS -> 27
+        NativePermitState.GROUP_CREATE_PENDING -> 28
+    }
+}
 
 /** Numeric, phase-level summaries for background work. */
 internal object BackgroundDiagnostics {
     const val MMS_CLEANUP_PHASE = 20L
+
+    fun carrierDispatch(transport: Int, submitted: Int, refused: Int, waiting: Int, reasons: IntArray) {
+        if (!SyncDiagnostics.enabled) return
+        SyncDiagnostics.record(SyncTraceEvent.CARRIER_DISPATCH, SyncTraceField.TRANSPORT to transport.toLong(), SyncTraceField.SUBMITTED to submitted.toLong(), SyncTraceField.REFUSED to refused.toLong(), SyncTraceField.WAITING to waiting.toLong())
+        reasons.forEachIndexed { reason, count ->
+            if (count > 0) SyncDiagnostics.record(SyncTraceEvent.CARRIER_DISPATCH_WAIT, SyncTraceField.TRANSPORT to transport.toLong(), SyncTraceField.REASON to reason.toLong(), SyncTraceField.COUNT to count.toLong())
+        }
+    }
 
     fun mmsCleanup(marked: Long, unlinked: Long, pending: Long) {
         SyncDiagnostics.record(
