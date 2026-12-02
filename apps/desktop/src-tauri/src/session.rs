@@ -91,6 +91,19 @@ pub const GATEWAYS_FILE: &str = "gateways.json";
 const REVOKED_DEVICES_FILE: &str = "revoked-devices.json";
 const MAX_REVOKED_DEVICES: usize = 1024;
 
+/// Which conversations a snapshot projects: every conversation for the main window, or only the
+/// requested conversation for a composer or floating panel.
+enum SnapshotScope<'a> {
+    All(Option<&'a str>),
+    Conversation(&'a str),
+}
+
+impl SnapshotScope<'_> {
+    fn includes(&self, conversation: ConversationId, active: Option<ConversationId>) -> bool {
+        matches!(self, Self::All(_)) || Some(conversation) == active
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VaultSummary {
     pub epoch: u32,
@@ -2594,6 +2607,29 @@ impl Session {
         notification_preferences: NotificationPreferences,
         metadata_only: bool,
     ) -> BridgeResult<(Snapshot, DeferredHydration)> {
+        self.snapshot_projected(
+            history_from_message_id,
+            head,
+            origin,
+            notification_preferences,
+            metadata_only,
+            SnapshotScope::All(requested),
+        )
+    }
+
+    fn snapshot_projected(
+        &self,
+        history_from_message_id: Option<&str>,
+        head: Head,
+        origin: Option<String>,
+        notification_preferences: NotificationPreferences,
+        metadata_only: bool,
+        scope: SnapshotScope<'_>,
+    ) -> BridgeResult<(Snapshot, DeferredHydration)> {
+        let requested = match scope {
+            SnapshotScope::All(requested) => requested,
+            SnapshotScope::Conversation(requested) => Some(requested),
+        };
         let conversations = self.client.list_conversations().map_err(core_error)?;
         let drafts = self.client.compose_drafts().map_err(core_error)?;
         let (reaction_gateways, _) = self.gateways();
@@ -2634,9 +2670,20 @@ impl Session {
                 .or_else(|| conversations.first().map(|c| c.conversation_id))
                 .or_else(|| drafts.first().map(|d| d.conversation_id))
         };
+        if let SnapshotScope::Conversation(id) = scope {
+            if active.map(|active| active.to_string()).as_deref() != Some(id) {
+                return Err(BridgeError::new(
+                    "not-found",
+                    "The requested stored item was not found.",
+                ));
+            }
+        }
         let (mut budget, mut hydration) = (MAX_PREVIEWS_PER_SNAPSHOT, DeferredHydration::default());
         let mut views = Vec::new();
         for conversation in &conversations {
+            if !scope.includes(conversation.conversation_id, active) {
+                continue;
+            }
             let latest = self
                 .client
                 .latest_message(conversation.conversation_id)
@@ -2741,11 +2788,10 @@ impl Session {
                 reaction_gateway_id: reactions.gateway_id,
             });
         }
-        let listed: HashSet<ConversationId> =
-            conversations.iter().map(|c| c.conversation_id).collect();
         for draft in drafts
             .iter()
-            .filter(|d| !listed.contains(&d.conversation_id))
+            .filter(|d| !conversation_ids.contains(&d.conversation_id))
+            .filter(|d| scope.includes(d.conversation_id, active))
         {
             views.push(ConversationView {
                 id: draft.conversation_id.to_string(),
@@ -2873,7 +2919,10 @@ impl Session {
                 addresses.push((address.clone(), None));
             }
         }
-        for draft in &drafts {
+        for draft in drafts
+            .iter()
+            .filter(|draft| scope.includes(draft.conversation_id, active))
+        {
             let source = draft.route.as_ref().map(|route| match route {
                 GatewayRoute::Carrier {
                     gateway_device_id, ..
@@ -2941,20 +2990,14 @@ impl Session {
         origin: Option<String>,
         notification_preferences: NotificationPreferences,
     ) -> BridgeResult<(Snapshot, DeferredHydration)> {
-        let snapshot = self.snapshot(
-            Some(requested),
+        self.snapshot_projected(
             history_from_message_id,
             head,
             origin,
             notification_preferences,
-        )?;
-        if snapshot.0.active_conversation_id.as_deref() != Some(requested) {
-            return Err(BridgeError::new(
-                "not-found",
-                "The requested stored item was not found.",
-            ));
-        }
-        Ok(snapshot)
+            false,
+            SnapshotScope::Conversation(requested),
+        )
     }
 
     pub fn snapshot_scoped_metadata_only(
@@ -2964,21 +3007,14 @@ impl Session {
         origin: Option<String>,
         notification_preferences: NotificationPreferences,
     ) -> BridgeResult<(Snapshot, DeferredHydration)> {
-        let snapshot = self.snapshot_with_metadata_only(
-            Some(requested),
+        self.snapshot_projected(
             None,
             head,
             origin,
             notification_preferences,
             true,
-        )?;
-        if snapshot.0.active_conversation_id.as_deref() != Some(requested) {
-            return Err(BridgeError::new(
-                "not-found",
-                "The requested stored item was not found.",
-            ));
-        }
-        Ok(snapshot)
+            SnapshotScope::Conversation(requested),
+        )
     }
 
     /// Persists the last reported gateway views (non-secret display/routing data, mode 0600).
