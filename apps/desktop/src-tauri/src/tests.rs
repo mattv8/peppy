@@ -3114,12 +3114,30 @@ mod real_server {
         .await;
 
         let draft = session
-            .save_draft(&input(
-                "draft-new",
-                "",
-                "hello from desktop",
-                &[ADDRESS],
-                "0",
+            .save_draft(&routed(
+                input("draft-new", "", "hello", &[ADDRESS], "0"),
+                &gateway_id.to_string(),
+                "sim-1",
+            ))
+            .unwrap();
+        let draft_id: peppy_client_core::DraftId = draft.id.parse().unwrap();
+        session.request_work();
+        until("first draft revision accepted on the server", 20, || {
+            session.client.draft_sync_status(draft_id).unwrap().state
+                == peppy_client_core::DraftSyncState::Synced
+        })
+        .await;
+        let draft = session
+            .save_draft(&routed(
+                input(
+                    &draft.id,
+                    &draft.conversation_id,
+                    "hello from desktop",
+                    &[ADDRESS],
+                    &draft.revision,
+                ),
+                &gateway_id.to_string(),
+                "sim-1",
             ))
             .unwrap();
         let send = routed(
@@ -3127,7 +3145,9 @@ mod real_server {
             &gateway_id.to_string(),
             "sim-1",
         );
-        let result = session.send_draft(&send).unwrap();
+        let result = crate::send_draft_for_window(&state, crate::tray::MAIN, session.clone(), send)
+            .await
+            .unwrap();
         assert!(result.accepted && result.status == "queued-local");
         until("outbox uploaded and acknowledged", 20, || {
             session.client.pending_outbox_batch(10).unwrap().is_empty()
@@ -3144,6 +3164,20 @@ mod real_server {
             .next()
             .expect("gateway received the routed command");
         assert_eq!(command.subscription_id, "sim-1");
+        let changes: peppy_hosted_api::drafts::DraftChangesResponse = session
+            .api
+            .get_json("/v1/drafts?after=0&limit=10", crate::net::MAX_JSON_BYTES)
+            .await
+            .unwrap();
+        assert!(changes.changes.iter().any(|change| matches!(
+            change,
+            peppy_hosted_api::drafts::DraftChange::Terminal {
+                draft_id: sent_draft,
+                reason: peppy_hosted_api::drafts::DraftTerminalReason::Sent,
+                command_id: Some(sent_command),
+                ..
+            } if *sent_draft == draft_id.0 && *sent_command == command.command_id.0
+        )));
         assert!(matches!(
             gateway
                 .client
@@ -3164,7 +3198,10 @@ mod real_server {
                 .messages(conversation)
                 .unwrap()
                 .iter()
-                .any(|m| m.send_state == Some(peppy_client_core::SendState::Sent))
+                .any(|message| {
+                    message.send_state == Some(peppy_client_core::SendState::Sent)
+                        && message.payload.body == "hello from desktop"
+                })
         })
         .await;
 

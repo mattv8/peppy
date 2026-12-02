@@ -36,9 +36,9 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const WORK_INTERVAL: Duration = Duration::from_secs(15);
 const DRAFT_SAVE_WAKE_DELAY: Duration = Duration::from_secs(2);
 #[cfg(test)]
-const DRAFT_SEND_PUSH_LOCK_WAIT: Duration = Duration::from_millis(200);
+pub(crate) const DRAFT_SEND_PUSH_LOCK_WAIT: Duration = Duration::from_millis(200);
 #[cfg(not(test))]
-const DRAFT_SEND_PUSH_LOCK_WAIT: Duration = Duration::from_secs(10);
+pub(crate) const DRAFT_SEND_PUSH_LOCK_WAIT: Duration = Duration::from_secs(10);
 const GATEWAY_REFRESH_EVERY: u32 = 4;
 const WS_MAX_MESSAGE: usize = 2 * 1024 * 1024;
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1962,13 +1962,42 @@ async fn upload_draft_attachment(session: &Arc<Session>, upload: DraftUpload) ->
 
 /// Marks, PUTs and records one pending revision. Returns the recorded outcome, or `None` when the
 /// push was no longer eligible or failed transiently.
+#[derive(Clone)]
+pub(crate) struct DraftPushEvidence {
+    local_revision: u64,
+    revision_id: uuid::Uuid,
+    base_revision_id: Option<uuid::Uuid>,
+    duplicate: bool,
+    conflict: bool,
+}
+
+struct DraftPushResult {
+    outcome: DraftPushOutcome,
+    revision_id: uuid::Uuid,
+    base_revision_id: Option<uuid::Uuid>,
+    duplicate: bool,
+}
+
 async fn push_draft_revision(
     session: &Arc<Session>,
     push: DraftPush,
-) -> BridgeResult<Option<DraftPushOutcome>> {
+    trace: u64,
+) -> BridgeResult<Option<DraftPushResult>> {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     use peppy_hosted_api::drafts::{PutDraftRevisionRequest, PutDraftRevisionResponse};
 
+    let c = client(session);
+    let draft_id = push.draft_id;
+    let revision_id = push.revision_id;
+    let local_revision = blocking(move || {
+        let draft = c.compose_draft(draft_id).map_err(core_error)?;
+        let Some(draft) = draft else { return Ok(None); };
+        let current = c.pending_draft_push_for(draft_id, Some(draft.revision)).map_err(core_error)?;
+        Ok(matches!(current, peppy_client_core::DraftSendPush::Ready(ref pending) if pending.revision_id == revision_id).then_some(draft.revision))
+    }).await?;
+    let Some(local_revision) = local_revision else {
+        return Ok(None);
+    };
     let c = client(session);
     let attempted = blocking(move || {
         c.mark_draft_push_attempt(push.draft_id, push.revision_id)
@@ -1978,6 +2007,9 @@ async fn push_draft_revision(
     if !attempted {
         return Ok(None);
     }
+    if session.cancel.is_cancelled() {
+        return Err(BridgeError::new("cancelled", "The session was cancelled."));
+    }
     let request = PutDraftRevisionRequest {
         base_revision_id: push.base_revision_id,
         sealed_record: URL_SAFE_NO_PAD.encode(push.sealed_record),
@@ -1985,6 +2017,7 @@ async fn push_draft_revision(
         authored: push.authored,
         resolves_branch_ids: push.resolves_branch_ids,
     };
+    let mut duplicate = false;
     let outcome = match session
         .api
         .put_json::<_, PutDraftRevisionResponse>(
@@ -1996,11 +2029,32 @@ async fn push_draft_revision(
         )
         .await
     {
-        Ok(response) => DraftPushOutcome::Accepted {
-            branch_id: response.branch_id,
-            expires_at_ms: draft_timestamp_ms(&response.expires_at).map_err(BridgeError::from)?,
-            conflict: response.conflict,
-        },
+        Ok(response) => {
+            if response.revision_id != push.revision_id {
+                crate::diagnostics::drafts::record(
+                    trace,
+                    crate::diagnostics::drafts::Stage::Put,
+                    crate::diagnostics::drafts::Reason::Inconclusive,
+                    None,
+                );
+                return Ok(None);
+            }
+            duplicate = response.duplicate;
+            if response.duplicate {
+                crate::diagnostics::drafts::record(
+                    trace,
+                    crate::diagnostics::drafts::Stage::Put,
+                    crate::diagnostics::drafts::Reason::Duplicate,
+                    None,
+                );
+            }
+            DraftPushOutcome::Accepted {
+                branch_id: response.branch_id,
+                expires_at_ms: draft_timestamp_ms(&response.expires_at)
+                    .map_err(BridgeError::from)?,
+                conflict: response.conflict,
+            }
+        }
         Err(NetError::Status {
             status: 410,
             code: Some(code),
@@ -2021,14 +2075,92 @@ async fn push_draft_revision(
         Err(NetError::Status {
             status: 413,
             code: Some(code),
-        }) if code == "draft_record_too_large" => DraftPushOutcome::Rejected,
+        }) if code == "draft_record_too_large" => {
+            crate::diagnostics::drafts::record(
+                trace,
+                crate::diagnostics::drafts::Stage::Put,
+                crate::diagnostics::drafts::Reason::RecordTooLarge,
+                None,
+            );
+            DraftPushOutcome::Rejected
+        }
         Err(NetError::Status {
             status: 422,
             code: Some(code),
-        }) if code == "draft_invalid_request" => DraftPushOutcome::Rejected,
-        Err(error) if transport_fatal(&error) => return Err(error.into()),
-        Err(_) => return Ok(None),
+        }) if code == "draft_invalid_request" => {
+            crate::diagnostics::drafts::record(
+                trace,
+                crate::diagnostics::drafts::Stage::Put,
+                crate::diagnostics::drafts::Reason::InvalidRequest,
+                None,
+            );
+            DraftPushOutcome::Rejected
+        }
+        Err(NetError::Status {
+            status: 403,
+            code: Some(code),
+        }) if code == "operation_not_permitted" => {
+            crate::diagnostics::drafts::record(
+                trace,
+                crate::diagnostics::drafts::Stage::Put,
+                crate::diagnostics::drafts::Reason::Rejected,
+                None,
+            );
+            return Err(BridgeError::new(
+                "draft-sync-rejected",
+                "This account cannot sync the draft.",
+            ));
+        }
+        Err(error) if transport_fatal(&error) => {
+            let reason = match error {
+                NetError::Offline => crate::diagnostics::drafts::Reason::Offline,
+                NetError::Cancelled => crate::diagnostics::drafts::Reason::Cancelled,
+                _ => crate::diagnostics::drafts::Reason::Other,
+            };
+            crate::diagnostics::drafts::record(
+                trace,
+                crate::diagnostics::drafts::Stage::Put,
+                reason,
+                None,
+            );
+            return Err(error.into());
+        }
+        Err(_) => {
+            crate::diagnostics::drafts::record(
+                trace,
+                crate::diagnostics::drafts::Stage::Put,
+                crate::diagnostics::drafts::Reason::Transient,
+                None,
+            );
+            return Err(BridgeError::new(
+                "server-unavailable",
+                "The server could not sync this draft. Try again.",
+            ));
+        }
     };
+    let reason = match &outcome {
+        DraftPushOutcome::Accepted { conflict: true, .. } => {
+            crate::diagnostics::drafts::Reason::Conflict
+        }
+        DraftPushOutcome::Accepted {
+            conflict: false, ..
+        } => crate::diagnostics::drafts::Reason::Accepted,
+        DraftPushOutcome::Terminated(DraftTerminalReasonCore::Sent) => {
+            crate::diagnostics::drafts::Reason::Sent
+        }
+        DraftPushOutcome::Terminated(DraftTerminalReasonCore::Discarded) => {
+            crate::diagnostics::drafts::Reason::Discarded
+        }
+        DraftPushOutcome::Terminated(DraftTerminalReasonCore::Expired) => {
+            crate::diagnostics::drafts::Reason::Expired
+        }
+        DraftPushOutcome::BranchLimit => crate::diagnostics::drafts::Reason::BranchLimit,
+        DraftPushOutcome::AttachmentUnavailable => {
+            crate::diagnostics::drafts::Reason::AttachmentUnavailable
+        }
+        DraftPushOutcome::Rejected => crate::diagnostics::drafts::Reason::Rejected,
+    };
+    crate::diagnostics::drafts::record(trace, crate::diagnostics::drafts::Stage::Put, reason, None);
     let recorded = outcome.clone();
     let c = client(session);
     blocking(move || {
@@ -2036,22 +2168,96 @@ async fn push_draft_revision(
             .map_err(core_error)
     })
     .await?;
-    Ok(Some(outcome))
+    if let DraftPushOutcome::Accepted { conflict, .. } = &outcome {
+        let mut evidence = session
+            .draft_push_evidence
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        // Evidence is an optimization; eviction only forces conservative reconciliation.
+        if evidence.len() >= 256 && !evidence.contains_key(&push.draft_id) {
+            evidence.clear();
+        }
+        evidence.insert(
+            push.draft_id,
+            DraftPushEvidence {
+                local_revision,
+                revision_id: push.revision_id,
+                base_revision_id: push.base_revision_id,
+                duplicate,
+                conflict: *conflict,
+            },
+        );
+    } else if matches!(outcome, DraftPushOutcome::Terminated(_)) {
+        session
+            .draft_push_evidence
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&push.draft_id);
+    }
+    Ok(Some(DraftPushResult {
+        outcome,
+        revision_id: push.revision_id,
+        base_revision_id: push.base_revision_id,
+        duplicate,
+    }))
 }
 
 pub(crate) enum DraftPushNow {
-    Accepted { conflict: bool },
+    Accepted {
+        conflict: bool,
+        revision_id: uuid::Uuid,
+        base_revision_id: Option<uuid::Uuid>,
+        duplicate: bool,
+    },
     Terminated(DraftTerminalReasonCore),
     NotPushed,
+    Transient,
+}
+
+pub(crate) fn record_joined_draft_push(
+    session: &Session,
+    draft_id: peppy_client_core::DraftId,
+    expected_revision: u64,
+    trace: u64,
+) {
+    let evidence = session
+        .draft_push_evidence
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&draft_id)
+        .cloned();
+    if let Some(e) = evidence.filter(|e| e.local_revision == expected_revision) {
+        use crate::diagnostics::drafts::{record, Reason, Stage};
+        record(
+            trace,
+            Stage::Put,
+            if e.conflict {
+                Reason::Conflict
+            } else if e.duplicate {
+                Reason::Duplicate
+            } else {
+                Reason::Accepted
+            },
+            None,
+        );
+    }
 }
 
 /// Uploads one draft's pending attachments and pushes its pending revision for an immediate send.
-/// Waits for an in-flight worker push rather than racing it; a bounded wait yields `NotPushed`.
+/// The caller holds the draft's coordination guard through settlement.
 pub(crate) async fn push_draft_now(
     session: &Arc<Session>,
     draft_id: peppy_client_core::DraftId,
+    expected_revision: u64,
+    trace: u64,
 ) -> BridgeResult<DraftPushNow> {
-    if retention_maintenance_ready(session).await? {
+    let c = client(session);
+    let uploads = blocking(move || c.pending_draft_uploads().map_err(core_error)).await?;
+    let uploads: Vec<_> = uploads
+        .into_iter()
+        .filter(|upload| upload.draft_id == draft_id)
+        .collect();
+    if !uploads.is_empty() && retention_maintenance_ready(session).await? {
         let failed = session
             .transfer_errors
             .lock()
@@ -2059,31 +2265,123 @@ pub(crate) async fn push_draft_now(
             .keys()
             .copied()
             .collect::<Vec<_>>();
-        let c = client(session);
-        let uploads = blocking(move || c.pending_draft_uploads().map_err(core_error)).await?;
         for upload in uploads.into_iter().filter(|upload| {
             upload.draft_id == draft_id && !failed.contains(&upload.object.attachment_id)
         }) {
             upload_draft_attachment(session, upload).await?;
         }
     }
-    let Ok(_lock) = timeout(DRAFT_SEND_PUSH_LOCK_WAIT, session.draft_push_lock.lock()).await else {
-        return Ok(DraftPushNow::NotPushed);
-    };
     let c = client(session);
     let push = blocking(move || {
-        c.pending_draft_pushes()
+        c.pending_draft_push_for(draft_id, Some(expected_revision))
             .map_err(core_error)
-            .map(|pushes| pushes.into_iter().find(|push| push.draft_id == draft_id))
     })
     .await?;
-    let Some(push) = push else {
-        return Ok(DraftPushNow::NotPushed);
+    let push = match push {
+        peppy_client_core::DraftSendPush::Ready(push) => push,
+        peppy_client_core::DraftSendPush::NotPending => {
+            crate::diagnostics::drafts::record(
+                trace,
+                crate::diagnostics::drafts::Stage::Preflight,
+                crate::diagnostics::drafts::Reason::NoPending,
+                None,
+            );
+            let evidence = session
+                .draft_push_evidence
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&draft_id)
+                .cloned();
+            return Ok(
+                match evidence.filter(|e| e.local_revision == expected_revision) {
+                    Some(e) => {
+                        crate::diagnostics::drafts::record(
+                            trace,
+                            crate::diagnostics::drafts::Stage::Put,
+                            if e.conflict {
+                                crate::diagnostics::drafts::Reason::Conflict
+                            } else if e.duplicate {
+                                crate::diagnostics::drafts::Reason::Duplicate
+                            } else {
+                                crate::diagnostics::drafts::Reason::Accepted
+                            },
+                            None,
+                        );
+                        DraftPushNow::Accepted {
+                            conflict: e.conflict,
+                            revision_id: e.revision_id,
+                            base_revision_id: e.base_revision_id,
+                            duplicate: e.duplicate,
+                        }
+                    }
+                    None => DraftPushNow::NotPushed,
+                },
+            );
+        }
+        peppy_client_core::DraftSendPush::MediaPending => {
+            return Err(BridgeError::new(
+                "draft-sync-media-pending",
+                "Draft attachments are still syncing.",
+            ))
+        }
+        peppy_client_core::DraftSendPush::Paused => {
+            crate::diagnostics::drafts::record(
+                trace,
+                crate::diagnostics::drafts::Stage::Preflight,
+                crate::diagnostics::drafts::Reason::Paused,
+                None,
+            );
+            return Err(BridgeError::new(
+                "draft-syncing",
+                "Draft syncing is paused.",
+            ));
+        }
+        peppy_client_core::DraftSendPush::Unavailable => {
+            crate::diagnostics::drafts::record(
+                trace,
+                crate::diagnostics::drafts::Stage::Preflight,
+                crate::diagnostics::drafts::Reason::Unavailable,
+                None,
+            );
+            return Err(BridgeError::new(
+                "draft-sync-rejected",
+                "This draft cannot be synced right now.",
+            ));
+        }
     };
-    Ok(match push_draft_revision(session, push).await? {
-        Some(DraftPushOutcome::Accepted { conflict, .. }) => DraftPushNow::Accepted { conflict },
-        Some(DraftPushOutcome::Terminated(reason)) => DraftPushNow::Terminated(reason),
-        _ => DraftPushNow::NotPushed,
+    let result = match push_draft_revision(session, push, trace).await {
+        Err(error) if error.code == "server-unavailable" => return Ok(DraftPushNow::Transient),
+        other => other?,
+    };
+    Ok(match result {
+        Some(DraftPushResult {
+            outcome: DraftPushOutcome::Accepted { conflict, .. },
+            revision_id,
+            base_revision_id,
+            duplicate,
+        }) => DraftPushNow::Accepted {
+            conflict,
+            revision_id,
+            base_revision_id,
+            duplicate,
+        },
+        Some(DraftPushResult {
+            outcome: DraftPushOutcome::Terminated(reason),
+            ..
+        }) => DraftPushNow::Terminated(reason),
+        Some(DraftPushResult {
+            outcome:
+                DraftPushOutcome::BranchLimit
+                | DraftPushOutcome::AttachmentUnavailable
+                | DraftPushOutcome::Rejected,
+            ..
+        }) => {
+            return Err(BridgeError::new(
+                "draft-sync-rejected",
+                "The server rejected this draft revision.",
+            ))
+        }
+        None => DraftPushNow::NotPushed,
     })
 }
 
@@ -2119,6 +2417,12 @@ async fn sync_drafts(
             status: 404 | 405,
             code: Some(code),
         }) if code != NON_API_ERROR_CODE => {
+            crate::diagnostics::drafts::record(
+                0,
+                crate::diagnostics::drafts::Stage::Pull,
+                crate::diagnostics::drafts::Reason::Unsupported,
+                None,
+            );
             let c = client(session);
             blocking(move || c.set_draft_sync_supported(false).map_err(core_error)).await?;
             return Ok(false);
@@ -2132,6 +2436,12 @@ async fn sync_drafts(
             .await
         {
             Ok(_) => {
+                crate::diagnostics::drafts::record(
+                    0,
+                    crate::diagnostics::drafts::Stage::Pull,
+                    crate::diagnostics::drafts::Reason::Unsupported,
+                    None,
+                );
                 let c = client(session);
                 blocking(move || c.set_draft_sync_supported(false).map_err(core_error)).await?;
                 return Ok(false);
@@ -2139,8 +2449,29 @@ async fn sync_drafts(
             Err(error) if transport_fatal(&error) => return Err(error.into()),
             Err(_) => return Ok(false),
         },
-        Err(error) if transport_fatal(&error) => return Err(error.into()),
-        Err(_) => return Ok(false),
+        Err(error) if transport_fatal(&error) => {
+            let reason = match error {
+                NetError::Offline => crate::diagnostics::drafts::Reason::Offline,
+                NetError::Cancelled => crate::diagnostics::drafts::Reason::Cancelled,
+                _ => crate::diagnostics::drafts::Reason::Other,
+            };
+            crate::diagnostics::drafts::record(
+                0,
+                crate::diagnostics::drafts::Stage::Pull,
+                reason,
+                None,
+            );
+            return Err(error.into());
+        }
+        Err(_) => {
+            crate::diagnostics::drafts::record(
+                0,
+                crate::diagnostics::drafts::Stage::Pull,
+                crate::diagnostics::drafts::Reason::Transient,
+                None,
+            );
+            return Ok(false);
+        }
     };
     let c = client(session);
     blocking(move || c.set_draft_sync_supported(true).map_err(core_error)).await?;
@@ -2157,19 +2488,137 @@ async fn sync_drafts(
                 }
             }));
         }
+        let terminal_ids: Vec<_> = page
+            .changes
+            .iter()
+            .filter_map(|change| match change {
+                peppy_hosted_api::drafts::DraftChange::Terminal { draft_id, .. } => {
+                    Some(peppy_client_core::DraftId(*draft_id))
+                }
+                _ => None,
+            })
+            .collect();
+        let mut page_ids: Vec<_> = page
+            .changes
+            .iter()
+            .map(|change| match change {
+                peppy_hosted_api::drafts::DraftChange::Head { draft_id, .. }
+                | peppy_hosted_api::drafts::DraftChange::BranchClosed { draft_id, .. }
+                | peppy_hosted_api::drafts::DraftChange::Terminal { draft_id, .. } => *draft_id,
+            })
+            .collect();
+        page_ids.sort_unstable();
+        page_ids.dedup();
+        let locks: Vec<_> = page_ids
+            .into_iter()
+            .map(|id| session.draft_push_lock(peppy_client_core::DraftId(id)))
+            .collect();
+        let page_guards = loop {
+            if session.cancel.is_cancelled() {
+                return Ok(false);
+            }
+            let mut guards = Vec::with_capacity(locks.len());
+            let mut contended = None;
+            for lock in &locks {
+                match lock.clone().try_lock_owned() {
+                    Ok(guard) => guards.push(guard),
+                    Err(_) => {
+                        contended = Some(lock.clone());
+                        break;
+                    }
+                }
+            }
+            if let Some(lock) = contended {
+                drop(guards);
+                #[cfg(test)]
+                session.draft_page_wait.notify_one();
+                tokio::select! {
+                    _ = session.cancel.cancelled() => return Ok(false),
+                    guard = lock.lock_owned() => drop(guard),
+                }
+            } else {
+                break guards;
+            }
+        };
         let changes = page
             .changes
             .into_iter()
             .map(remote_draft_change)
             .collect::<Result<Vec<_>, _>>()
-            .map_err(BridgeError::from)?;
+            .map_err(|error| {
+                crate::diagnostics::drafts::record(
+                    0,
+                    crate::diagnostics::drafts::Stage::Apply,
+                    crate::diagnostics::drafts::Reason::Failed,
+                    None,
+                );
+                BridgeError::from(error)
+            })?;
         let next_after = page.next_after.clone();
         let c = client(session);
         let applied_cursor = next_after.clone();
-        let applied =
-            tokio::task::spawn_blocking(move || c.apply_draft_changes(changes, &applied_cursor))
-                .await
-                .map_err(|_| BridgeError::host_state())?;
+        let applied = tokio::task::spawn_blocking(move || {
+            c.apply_draft_changes_with_summary(changes, &applied_cursor)
+        })
+        .await
+        .map_err(|_| {
+            crate::diagnostics::drafts::record(
+                0,
+                crate::diagnostics::drafts::Stage::Apply,
+                crate::diagnostics::drafts::Reason::Failed,
+                None,
+            );
+            BridgeError::host_state()
+        })?;
+        let applied = match applied {
+            Ok(summary) => {
+                use crate::diagnostics::drafts::{record, Reason, Stage};
+                for (reason, count) in [
+                    (Reason::OwnEcho, summary.own_echoes),
+                    (Reason::StaleOwnHead, summary.stale_own_heads),
+                    (Reason::Adopted, summary.adopted),
+                    (Reason::Merged, summary.merged),
+                    (Reason::Conflict, summary.conflicts),
+                    (Reason::BranchClosed, summary.branches_closed),
+                    (Reason::Terminal, summary.terminals),
+                    (Reason::Quarantined, summary.quarantined),
+                    (Reason::Recovered, summary.recovered_sends),
+                ] {
+                    if count > 0 {
+                        record(
+                            0,
+                            Stage::Apply,
+                            reason,
+                            Some(count.min(i64::MAX as usize) as i64),
+                        );
+                    }
+                }
+                if !terminal_ids.is_empty() {
+                    let mut evidence = session
+                        .draft_push_evidence
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    for draft_id in &terminal_ids {
+                        evidence.remove(draft_id);
+                    }
+                }
+                if let Some(error) = summary.recovery_error {
+                    record(0, Stage::Apply, Reason::RecoveryFailed, None);
+                    Err(error)
+                } else {
+                    Ok(())
+                }
+            }
+            Err(error) => {
+                crate::diagnostics::drafts::record(
+                    0,
+                    crate::diagnostics::drafts::Stage::Apply,
+                    crate::diagnostics::drafts::Reason::Failed,
+                    None,
+                );
+                Err(error)
+            }
+        };
         if let Err(error) = applied {
             match error {
                 peppy_client_core::Error::KeysUnavailable
@@ -2183,6 +2632,7 @@ async fn sync_drafts(
                 error => return Err(core_error(error)),
             }
         }
+        drop(page_guards);
         if session.cancel.is_cancelled() {
             return Ok(false);
         }
@@ -2196,7 +2646,15 @@ async fn sync_drafts(
                 MAX_PAGE_BYTES,
             )
             .await
-            .map_err(BridgeError::from)?;
+            .map_err(|error| {
+                crate::diagnostics::drafts::record(
+                    0,
+                    crate::diagnostics::drafts::Stage::Pull,
+                    crate::diagnostics::drafts::Reason::Failed,
+                    None,
+                );
+                BridgeError::from(error)
+            })?;
     }
     if bootstrap && fully_applied {
         let c = client(session);
@@ -2220,15 +2678,65 @@ async fn sync_drafts(
             upload_draft_attachment(session, upload).await?;
         }
     }
-    let _lock = session.draft_push_lock.lock().await;
     let c = client(session);
     let pushes = blocking(move || c.pending_draft_pushes().map_err(core_error)).await?;
     for push in pushes {
-        push_draft_revision(session, push).await?;
+        if session.cancel.is_cancelled() {
+            return Ok(false);
+        }
+        let draft_id = push.draft_id;
+        let lock = session.draft_push_lock(draft_id);
+        let _guard = tokio::select! {
+            _ = session.cancel.cancelled() => return Ok(false),
+            guard = lock.lock() => guard,
+        };
+        let c = client(session);
+        let fresh =
+            match blocking(move || c.pending_draft_push_for(draft_id, None).map_err(core_error))
+                .await
+            {
+                Err(error) if error.code == "not-found" => continue,
+                other => other?,
+            };
+        if session.cancel.is_cancelled() {
+            return Ok(false);
+        }
+        if let peppy_client_core::DraftSendPush::Ready(push) = fresh {
+            match push_draft_revision(session, push, 0).await {
+                Err(error)
+                    if matches!(
+                        error.code,
+                        "not-found" | "stale-draft" | "draft-sync-rejected" | "server-unavailable"
+                    ) =>
+                {
+                    continue
+                }
+                other => {
+                    other?;
+                }
+            }
+        }
     }
     let c = client(session);
     let discards = blocking(move || c.pending_draft_discards().map_err(core_error)).await?;
     for draft_id in discards {
+        if session.cancel.is_cancelled() {
+            return Ok(false);
+        }
+        let lock = session.draft_push_lock(draft_id);
+        let _guard = tokio::select! {
+            _ = session.cancel.cancelled() => return Ok(false),
+            guard = lock.lock() => guard,
+        };
+        let c = client(session);
+        let still_pending =
+            blocking(move || c.pending_draft_discards().map_err(core_error)).await?;
+        if !still_pending.contains(&draft_id) {
+            continue;
+        }
+        if session.cancel.is_cancelled() {
+            return Ok(false);
+        }
         match session
             .api
             .post_discard(
@@ -2240,6 +2748,11 @@ async fn sync_drafts(
             Ok(()) => {
                 let c = client(session);
                 blocking(move || c.record_draft_discard(draft_id).map_err(core_error)).await?;
+                session
+                    .draft_push_evidence
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&draft_id);
             }
             Err(error) if transport_fatal(&error) => return Err(error.into()),
             Err(_) => {}
@@ -2280,6 +2793,203 @@ mod draft_push_outcome_tests {
     };
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_discarded_terminal_is_returned_before_foreground_gate() {
+        use crate::draft_command_tests::{
+            known_gateway, label, pending_send_input, state, synced_pending_draft,
+        };
+        let started = Arc::new(tokio::sync::Notify::new());
+        let signal = started.clone();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Arc::new(std::sync::Mutex::new(wait));
+        let (origin, seen) = mock_server(move |method, path, _| {
+            if method == "GET" && path.starts_with("/v1/drafts?") {
+                return (
+                    200,
+                    serde_json::json!({"changes": [], "next_after": "0", "more": false})
+                        .to_string(),
+                );
+            }
+            if method == "PUT" && path.starts_with("/v1/drafts/") {
+                signal.notify_one();
+                wait.lock().unwrap().recv().unwrap();
+                return (
+                    410,
+                    serde_json::json!({"code": "draft_discarded"}).to_string(),
+                );
+            }
+            (404, "{}".into())
+        })
+        .await;
+        let fixture = fixture_at(&origin);
+        let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+        session
+            .client
+            .unlock(&fixture.profile, &fixture.header, crate::tests::PHRASE)
+            .unwrap();
+        let gateway = known_gateway(&session);
+        let (target, _, draft) = synced_pending_draft(&session);
+        let draft_id = draft.id.parse().unwrap();
+        session.client.finish_draft_bootstrap(&[draft_id]).unwrap();
+        let worker_session = session.clone();
+        let worker = tokio::spawn(async move { sync_drafts(&worker_session, false, &[]).await });
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        let send_state = state(&fixture);
+        let send_label = label(&target);
+        let send_input = pending_send_input(&target, &draft, &gateway);
+        let send_session = session.clone();
+        let send = tokio::spawn(async move {
+            crate::send_draft_for_window(&send_state, &send_label, send_session, send_input).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), session.draft_send_wait.notified())
+            .await
+            .unwrap();
+        release.send(()).unwrap();
+        worker.await.unwrap().unwrap();
+        let error = send.await.unwrap().unwrap_err();
+        assert_eq!(error.code, "draft-discarded");
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|request| request.path.ends_with("/send"))
+                .count(),
+            0
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn page_waiting_on_b_does_not_hold_a_from_foreground_send() {
+        use crate::draft_command_tests::{
+            known_gateway, label, pending_send_input, state, synced_pending_draft,
+        };
+        use std::sync::Mutex as StdMutex;
+        let page = Arc::new(StdMutex::new(serde_json::json!({})));
+        let response = page.clone();
+        let (origin, seen) = mock_server(move |method, path, body| {
+            if method == "GET" && path.starts_with("/v1/drafts?") {
+                return (200, response.lock().unwrap().to_string());
+            }
+            if method == "PUT" && path.starts_with("/v1/drafts/") {
+                return (
+                    200,
+                    serde_json::json!({
+                        "branch_id": uuid::Uuid::new_v4(),
+                        "revision_id": path.rsplit('/').next().unwrap(),
+                        "expires_at": "2099-12-01T00:00:00Z",
+                        "conflict": false, "duplicate": false
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "POST" && path.ends_with("/send") {
+                let command_id =
+                    serde_json::from_str::<serde_json::Value>(body).unwrap()["command_id"].clone();
+                return (
+                    200,
+                    serde_json::json!({"command_id": command_id, "duplicate": false}).to_string(),
+                );
+            }
+            (404, "{}".into())
+        })
+        .await;
+        let fixture = fixture_at(&origin);
+        let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+        session
+            .client
+            .unlock(&fixture.profile, &fixture.header, crate::tests::PHRASE)
+            .unwrap();
+        let gateway = known_gateway(&session);
+        let (target, _, draft) = synced_pending_draft(&session);
+        let a: peppy_client_core::DraftId = draft.id.parse().unwrap();
+        let b = loop {
+            let candidate = uuid::Uuid::new_v4();
+            if candidate > a.0 {
+                break peppy_client_core::DraftId(candidate);
+            }
+        };
+        *page.lock().unwrap() = serde_json::json!({
+            "changes": [
+                {"kind":"branch_closed","seq":"1","draft_id":a.0,"branch_id":uuid::Uuid::new_v4(),"reason":"resolved"},
+                {"kind":"branch_closed","seq":"2","draft_id":b.0,"branch_id":uuid::Uuid::new_v4(),"reason":"resolved"}
+            ], "next_after":"2", "more":false
+        });
+        let lock_b = session.draft_push_lock(b);
+        let guard_b = lock_b.lock().await;
+        let worker_session = session.clone();
+        let worker = tokio::spawn(async move { sync_drafts(&worker_session, false, &[]).await });
+        tokio::time::timeout(Duration::from_secs(5), session.draft_page_wait.notified())
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::send_draft_for_window(
+                &state(&fixture),
+                &label(&target),
+                session.clone(),
+                pending_send_input(&target, &draft, &gateway),
+            ),
+        )
+        .await
+        .expect("page must release A before waiting for B")
+        .unwrap();
+        assert!(result.accepted);
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|request| request.method == "PUT")
+                .count(),
+            1
+        );
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|request| request.method == "POST" && request.path.ends_with("/send"))
+                .count(),
+            1
+        );
+        session.cancel.cancel();
+        drop(guard_b);
+        worker.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn coded_policy_denial_is_not_a_transient_push() {
+        let (origin, _) = mock_server(|_, _, _| {
+            (
+                403,
+                serde_json::json!({"code": "operation_not_permitted"}).to_string(),
+            )
+        })
+        .await;
+        let fixture = fixture_at(&origin);
+        let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+        session
+            .client
+            .unlock(&fixture.profile, &fixture.header, crate::tests::PHRASE)
+            .unwrap();
+        session.client.set_draft_sync_supported(true).unwrap();
+        session
+            .save_draft(&crate::tests::input(
+                "",
+                "",
+                "draft",
+                &["+15555550100"],
+                "0",
+            ))
+            .unwrap();
+        let push = session.client.pending_draft_pushes().unwrap().remove(0);
+        let error = match push_draft_revision(&session, push, 0).await {
+            Err(error) => error,
+            Ok(_) => panic!("policy denial must not be treated as transient"),
+        };
+        assert_eq!(error.code, "draft-sync-rejected");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn only_documented_client_rejections_are_permanent() {
         let cases = [
             (413, "draft_record_too_large", true),
@@ -2311,12 +3021,24 @@ mod draft_push_outcome_tests {
                 .unwrap();
             let push = session.client.pending_draft_pushes().unwrap().remove(0);
             let draft_id = push.draft_id;
-            let outcome = push_draft_revision(&session, push).await.unwrap();
+            let outcome = push_draft_revision(&session, push, 0).await;
             assert!(
                 if rejected {
-                    matches!(outcome, Some(DraftPushOutcome::Rejected))
+                    matches!(
+                        outcome,
+                        Ok(Some(DraftPushResult {
+                            outcome: DraftPushOutcome::Rejected,
+                            ..
+                        }))
+                    )
                 } else {
-                    outcome.is_none()
+                    matches!(
+                        outcome,
+                        Err(BridgeError {
+                            code: "server-unavailable",
+                            ..
+                        })
+                    )
                 },
                 "{status} {code}"
             );

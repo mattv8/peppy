@@ -22,6 +22,35 @@ use std::sync::{
 };
 use tokio::time::{sleep, Duration};
 
+#[test]
+fn transient_preflight_and_post_queue_failure_have_distinct_stages() {
+    use crate::diagnostics::drafts::{record, Reason, Stage};
+    let guard = crate::diagnostics::start_capture();
+    crate::record_preflight_failure(
+        7,
+        false,
+        &BridgeError::new("server-unavailable", "transient"),
+    );
+    record(8, Stage::Post, Reason::Accepted, None);
+    record(8, Stage::Queue, Reason::Failed, None);
+    crate::record_preflight_failure(
+        8,
+        true,
+        &BridgeError::new("draft-send-unconfirmed", "unconfirmed"),
+    );
+    let records = crate::diagnostics::finish_capture(guard);
+    let pairs: Vec<_> = records
+        .iter()
+        .filter(|(event, _)| *event == 37)
+        .map(|(_, fields)| {
+            let stage = fields.iter().find(|(field, _)| *field == 74).unwrap().1;
+            let reason = fields.iter().find(|(field, _)| *field == 29).unwrap().1;
+            (stage, reason)
+        })
+        .collect();
+    assert_eq!(pairs, vec![(1, 24), (6, 14), (7, 38)]);
+}
+
 fn unlock(session: &crate::session::Session, fixture: &Fixture) {
     session
         .client
@@ -29,7 +58,7 @@ fn unlock(session: &crate::session::Session, fixture: &Fixture) {
         .unwrap();
 }
 
-fn state(fixture: &Fixture) -> AppState {
+pub(super) fn state(fixture: &Fixture) -> AppState {
     AppState::new(
         fixture.dir.path().to_path_buf(),
         Arc::new(MemoryStore::default()),
@@ -37,7 +66,7 @@ fn state(fixture: &Fixture) -> AppState {
     )
 }
 
-fn label(conversation: &str) -> String {
+pub(super) fn label(conversation: &str) -> String {
     format!("composer-{conversation}")
 }
 
@@ -855,7 +884,7 @@ fn saved_draft_for_target(
     (target, saved)
 }
 
-fn synced_pending_draft(
+pub(super) fn synced_pending_draft(
     session: &crate::session::Session,
 ) -> (String, crate::DraftView, crate::DraftView) {
     session.client.set_draft_sync_supported(true).unwrap();
@@ -886,7 +915,7 @@ fn synced_pending_draft(
     (target, accepted, pending)
 }
 
-fn known_gateway(session: &crate::session::Session) -> String {
+pub(super) fn known_gateway(session: &crate::session::Session) -> String {
     let gateway_id = uuid::Uuid::new_v4().to_string();
     session.set_status(|status| {
         status.gateways = vec![gateway(&gateway_id, true, true)];
@@ -895,7 +924,7 @@ fn known_gateway(session: &crate::session::Session) -> String {
     gateway_id
 }
 
-fn pending_send_input(
+pub(super) fn pending_send_input(
     target: &str,
     draft: &crate::DraftView,
     gateway_id: &str,
@@ -972,6 +1001,299 @@ async fn pending_synced_draft_send_pushes_then_remotely_accepts_once() {
 }
 
 #[tokio::test]
+async fn ambiguous_post_requires_explicit_retry_with_same_command() {
+    let (origin, seen) = crate::contacts::tests::mock_server(|method, path, _| {
+        if method == "PUT" && path.starts_with("/v1/drafts/") {
+            return (
+                200,
+                put_response(false, false, path.rsplit('/').next().unwrap()),
+            );
+        }
+        if method == "POST" && path.ends_with("/send") {
+            return (500, "{}".into());
+        }
+        (404, "{}".into())
+    })
+    .await;
+    let fixture = fixture_at(&origin);
+    let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+    unlock(&session, &fixture);
+    let gateway_id = known_gateway(&session);
+    let (target, _, pending) = synced_pending_draft(&session);
+    for _ in 0..2 {
+        let mut input = pending_send_input(&target, &pending, &gateway_id);
+        input.expected_revision = session
+            .client
+            .compose_draft(pending.id.parse().unwrap())
+            .unwrap()
+            .unwrap()
+            .revision
+            .to_string();
+        let error =
+            send_draft_for_window(&state(&fixture), &label(&target), session.clone(), input)
+                .await
+                .unwrap_err();
+        assert_eq!(error.code, "draft-send-unconfirmed");
+    }
+    let seen = seen.lock().unwrap();
+    let posts: Vec<_> = seen
+        .iter()
+        .filter(|request| request.path.ends_with("/send"))
+        .collect();
+    assert_eq!(posts.len(), 2);
+    let first: serde_json::Value = serde_json::from_str(&posts[0].body).unwrap();
+    let second: serde_json::Value = serde_json::from_str(&posts[1].body).unwrap();
+    assert_eq!(first["command_id"], second["command_id"]);
+}
+
+#[tokio::test]
+async fn edited_send_replaces_ambiguous_intent_only_after_fresh_head_ack() {
+    let posts = Arc::new(AtomicUsize::new(0));
+    let count = posts.clone();
+    let (origin, seen) = crate::contacts::tests::mock_server(move |method, path, body| {
+        if method == "PUT" && path.starts_with("/v1/drafts/") {
+            return (
+                200,
+                put_response(false, false, path.rsplit('/').next().unwrap()),
+            );
+        }
+        if method == "POST" && path.ends_with("/send") {
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                return (500, "{}".into());
+            }
+            let command_id =
+                serde_json::from_str::<serde_json::Value>(body).unwrap()["command_id"].clone();
+            return (
+                200,
+                json!({ "command_id": command_id, "duplicate": false }).to_string(),
+            );
+        }
+        (404, "{}".into())
+    })
+    .await;
+    let fixture = fixture_at(&origin);
+    let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+    unlock(&session, &fixture);
+    let gateway_id = known_gateway(&session);
+    let (target, _, pending) = synced_pending_draft(&session);
+    let first = send_draft_for_window(
+        &state(&fixture),
+        &label(&target),
+        session.clone(),
+        pending_send_input(&target, &pending, &gateway_id),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(first.code, "draft-send-unconfirmed");
+    let current_revision = session
+        .client
+        .compose_draft(pending.id.parse().unwrap())
+        .unwrap()
+        .unwrap()
+        .revision
+        .to_string();
+    let edited = session
+        .save_draft(&input(
+            &pending.id,
+            &target,
+            "edited",
+            &["+15555550100"],
+            &current_revision,
+        ))
+        .unwrap();
+    let sent = send_draft_for_window(
+        &state(&fixture),
+        &label(&target),
+        session.clone(),
+        pending_send_input(&target, &edited, &gateway_id),
+    )
+    .await
+    .unwrap();
+    assert!(sent.accepted);
+    let messages = session.client.messages(target.parse().unwrap()).unwrap();
+    assert!(messages
+        .iter()
+        .any(|message| message.payload.body == "edited"));
+    assert!(!messages
+        .iter()
+        .any(|message| message.payload.body == "pending"));
+    let seen = seen.lock().unwrap();
+    let posts: Vec<_> = seen
+        .iter()
+        .filter(|request| request.path.ends_with("/send"))
+        .collect();
+    assert_eq!(posts.len(), 2);
+    let first: serde_json::Value = serde_json::from_str(&posts[0].body).unwrap();
+    let second: serde_json::Value = serde_json::from_str(&posts[1].body).unwrap();
+    assert_ne!(first["command_id"], second["command_id"]);
+    let puts: Vec<_> = seen
+        .iter()
+        .filter(|request| request.method == "PUT")
+        .collect();
+    assert_eq!(puts.len(), 2);
+    let second_put: serde_json::Value = serde_json::from_str(&puts[1].body).unwrap();
+    assert_eq!(second_put["base_revision_id"], first["revision_id"]);
+}
+
+#[tokio::test]
+async fn duplicate_head_ack_does_not_release_an_ambiguous_old_intent() {
+    let puts = Arc::new(AtomicUsize::new(0));
+    let count = puts.clone();
+    let (origin, seen) = crate::contacts::tests::mock_server(move |method, path, _| {
+        if method == "PUT" && path.starts_with("/v1/drafts/") {
+            let duplicate = count.fetch_add(1, Ordering::SeqCst) > 0;
+            return (
+                200,
+                put_response(false, duplicate, path.rsplit('/').next().unwrap()),
+            );
+        }
+        if method == "POST" && path.ends_with("/send") {
+            return (500, "{}".into());
+        }
+        (404, "{}".into())
+    })
+    .await;
+    let fixture = fixture_at(&origin);
+    let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+    unlock(&session, &fixture);
+    let gateway_id = known_gateway(&session);
+    let (target, _, pending) = synced_pending_draft(&session);
+    let outbox_before = session.client.pending_outbox_count().unwrap();
+    let first = send_draft_for_window(
+        &state(&fixture),
+        &label(&target),
+        session.clone(),
+        pending_send_input(&target, &pending, &gateway_id),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(first.code, "draft-send-unconfirmed");
+    let current_revision = session
+        .client
+        .compose_draft(pending.id.parse().unwrap())
+        .unwrap()
+        .unwrap()
+        .revision
+        .to_string();
+    let edited = session
+        .save_draft(&input(
+            &pending.id,
+            &target,
+            "edited",
+            &["+15555550100"],
+            &current_revision,
+        ))
+        .unwrap();
+    let second = send_draft_for_window(
+        &state(&fixture),
+        &label(&target),
+        session.clone(),
+        pending_send_input(&target, &edited, &gateway_id),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(second.code, "draft-send-unconfirmed");
+    assert_eq!(
+        session.client.pending_outbox_count().unwrap(),
+        outbox_before
+    );
+    assert_eq!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.path.ends_with("/send"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn edited_send_can_join_worker_ack_of_new_head() {
+    let posts = Arc::new(AtomicUsize::new(0));
+    let count = posts.clone();
+    let (origin, seen) = crate::contacts::tests::mock_server(move |method, path, body| {
+        if method == "PUT" && path.starts_with("/v1/drafts/") {
+            return (
+                200,
+                put_response(false, false, path.rsplit('/').next().unwrap()),
+            );
+        }
+        if method == "POST" && path.ends_with("/send") {
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                return (500, "{}".into());
+            }
+            let command_id =
+                serde_json::from_str::<serde_json::Value>(body).unwrap()["command_id"].clone();
+            return (
+                200,
+                json!({"command_id": command_id, "duplicate": false}).to_string(),
+            );
+        }
+        (404, "{}".into())
+    })
+    .await;
+    let fixture = fixture_at(&origin);
+    let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+    unlock(&session, &fixture);
+    let gateway = known_gateway(&session);
+    let (target, _, pending) = synced_pending_draft(&session);
+    let first = send_draft_for_window(
+        &state(&fixture),
+        &label(&target),
+        session.clone(),
+        pending_send_input(&target, &pending, &gateway),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(first.code, "draft-send-unconfirmed");
+    let current = session
+        .client
+        .compose_draft(pending.id.parse().unwrap())
+        .unwrap()
+        .unwrap()
+        .revision
+        .to_string();
+    let edited = session
+        .save_draft(&routed(
+            input(&pending.id, &target, "edited", &["+15555550100"], &current),
+            &gateway,
+            "sim-1",
+        ))
+        .unwrap();
+    let id = pending.id.parse().unwrap();
+    let lock = session.draft_push_lock(id);
+    let guard = lock.lock().await;
+    let result = crate::sync::push_draft_now(&session, id, edited.revision.parse().unwrap(), 0)
+        .await
+        .unwrap();
+    assert!(matches!(
+        result,
+        crate::sync::DraftPushNow::Accepted {
+            conflict: false,
+            ..
+        }
+    ));
+    drop(guard);
+    let sent = send_draft_for_window(
+        &state(&fixture),
+        &label(&target),
+        session,
+        pending_send_input(&target, &edited, &gateway),
+    )
+    .await
+    .unwrap();
+    assert!(sent.accepted);
+    assert_eq!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.method == "PUT")
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
 async fn conflicting_inline_push_requires_review_without_remote_send() {
     for duplicate in [false, true] {
         let (origin, seen) = crate::contacts::tests::mock_server(move |method, path, _| {
@@ -1012,6 +1334,123 @@ async fn conflicting_inline_push_requires_review_without_remote_send() {
 }
 
 #[tokio::test]
+async fn conflicting_ack_remains_review_required_after_reopen() {
+    let (origin, seen) = crate::contacts::tests::mock_server(|method, path, _| {
+        if method == "PUT" && path.starts_with("/v1/drafts/") {
+            return (
+                200,
+                put_response(true, false, path.rsplit('/').next().unwrap()),
+            );
+        }
+        (404, "{}".into())
+    })
+    .await;
+    let fixture = fixture_at(&origin);
+    let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+    unlock(&session, &fixture);
+    let gateway = known_gateway(&session);
+    let (target, _, pending) = synced_pending_draft(&session);
+    let first = send_draft_for_window(
+        &state(&fixture),
+        &label(&target),
+        session.clone(),
+        pending_send_input(&target, &pending, &gateway),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(first.code, "draft-review-required");
+    let revision = session
+        .client
+        .compose_draft(pending.id.parse().unwrap())
+        .unwrap()
+        .unwrap()
+        .revision
+        .to_string();
+    drop(session);
+    let reopened = Arc::new(open(&fixture, &fixture.binding, &[]));
+    unlock(&reopened, &fixture);
+    let gateway = known_gateway(&reopened);
+    let mut input = pending_send_input(&target, &pending, &gateway);
+    input.expected_revision = revision;
+    let second = send_draft_for_window(&state(&fixture), &label(&target), reopened, input)
+        .await
+        .unwrap_err();
+    assert_eq!(second.code, "draft-review-required");
+    assert_eq!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.path.ends_with("/send"))
+            .count(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn pre_post_refusal_aborts_only_fresh_intent() {
+    let (origin, _) = crate::contacts::tests::mock_server(|method, path, _| {
+        if method == "PUT" && path.starts_with("/v1/drafts/") {
+            return (
+                200,
+                put_response(false, false, path.rsplit('/').next().unwrap()),
+            );
+        }
+        (404, "{}".into())
+    })
+    .await;
+    let fixture = fixture_at(&origin);
+    let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+    unlock(&session, &fixture);
+    let gateway = known_gateway(&session);
+    let (target, _, pending) = synced_pending_draft(&session);
+    let input = pending_send_input(&target, &pending, &gateway);
+    let (gateways, known) = session.gateways();
+    let prepared = peppy_desktop_api::compose::prepare_draft_send(
+        &session.client,
+        &input,
+        known.then_some(gateways.as_slice()),
+    )
+    .map_err(crate::session::compose_error)
+    .unwrap();
+    let id = prepared.id.parse().unwrap();
+    let lock = session.draft_push_lock(id);
+    let _guard = lock.lock().await;
+    crate::sync::push_draft_now(&session, id, prepared.expected_revision.parse().unwrap(), 0)
+        .await
+        .unwrap();
+    let fresh = crate::gate_draft_send(&session, &prepared)
+        .unwrap()
+        .unwrap();
+    assert!(!fresh.reused_intent);
+    let first_command = fresh.remote.as_ref().unwrap().command_id;
+    let error = crate::refuse_pre_post(&session, &fresh, BridgeError::new("stale-draft", "stale"))
+        .await
+        .unwrap();
+    assert_eq!(error.code, "stale-draft");
+    let replacement = crate::gate_draft_send(&session, &prepared)
+        .unwrap()
+        .unwrap();
+    assert!(!replacement.reused_intent);
+    assert_ne!(
+        replacement.remote.as_ref().unwrap().command_id,
+        first_command
+    );
+    let reused = crate::gate_draft_send(&session, &prepared)
+        .unwrap()
+        .unwrap();
+    assert!(reused.reused_intent);
+    let command = reused.remote.as_ref().unwrap().command_id;
+    let error = crate::refuse_pre_post(&session, &reused, BridgeError::new("stale-draft", "stale"))
+        .await
+        .unwrap();
+    assert_eq!(error.code, "draft-send-unconfirmed");
+    let still_pending = crate::gate_draft_send(&session, &prepared)
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_pending.remote.unwrap().command_id, command);
+}
+
+#[tokio::test]
 async fn offline_inline_push_returns_sync_offline_without_remote_send() {
     let fixture = fixture_at("http://127.0.0.1:9");
     let session = Arc::new(open(&fixture, &fixture.binding, &[]));
@@ -1029,6 +1468,39 @@ async fn offline_inline_push_returns_sync_offline_without_remote_send() {
     .unwrap_err();
 
     assert_eq!(error.code, "draft-sync-offline");
+}
+
+#[tokio::test]
+async fn transient_inline_put_returns_server_unavailable_without_post() {
+    let (origin, seen) = crate::contacts::tests::mock_server(|method, path, _| {
+        if method == "PUT" && path.starts_with("/v1/drafts/") {
+            return (503, "{}".into());
+        }
+        (404, "{}".into())
+    })
+    .await;
+    let fixture = fixture_at(&origin);
+    let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+    unlock(&session, &fixture);
+    let gateway = known_gateway(&session);
+    let (target, _, pending) = synced_pending_draft(&session);
+    let error = send_draft_for_window(
+        &state(&fixture),
+        &label(&target),
+        session,
+        pending_send_input(&target, &pending, &gateway),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "server-unavailable");
+    assert_eq!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.path.ends_with("/send"))
+            .count(),
+        0
+    );
 }
 
 #[tokio::test]
@@ -1067,6 +1539,170 @@ async fn terminal_inline_push_returns_draft_sent_without_remote_send() {
 }
 
 #[tokio::test]
+async fn unrelated_draft_work_does_not_block_send() {
+    let (origin, seen) = crate::contacts::tests::mock_server(|method, path, body| {
+        if method == "PUT" && path.starts_with("/v1/drafts/") {
+            return (
+                200,
+                put_response(false, false, path.rsplit('/').next().unwrap()),
+            );
+        }
+        if method == "POST" && path.ends_with("/send") {
+            let command_id = serde_json::from_str::<serde_json::Value>(body).unwrap()["command_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            return (
+                200,
+                json!({ "command_id": command_id, "duplicate": false }).to_string(),
+            );
+        }
+        (404, "{}".into())
+    })
+    .await;
+    let fixture = fixture_at(&origin);
+    let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+    unlock(&session, &fixture);
+    let gateway_id = known_gateway(&session);
+    let (target, _, pending) = synced_pending_draft(&session);
+    let unrelated = session.draft_push_lock(peppy_client_core::DraftId(uuid::Uuid::new_v4()));
+    let lock = unrelated.lock().await;
+
+    let sent = send_draft_for_window(
+        &state(&fixture),
+        &label(&target),
+        session.clone(),
+        pending_send_input(&target, &pending, &gateway_id),
+    )
+    .await
+    .expect("unrelated work must not block this draft");
+    drop(lock);
+    assert!(sent.accepted);
+    assert_eq!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.path.ends_with("/send"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unrelated_inflight_put_does_not_block_target_send() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let unrelated = uuid::Uuid::new_v4();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let (server_started, server_release, server_seen) =
+        (started.clone(), release.clone(), seen.clone());
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let (started, release, seen) = (
+                server_started.clone(),
+                server_release.clone(),
+                server_seen.clone(),
+            );
+            tokio::spawn(async move {
+                let mut data = Vec::new();
+                let mut buffer = [0; 8192];
+                let end = loop {
+                    let n = socket.read(&mut buffer).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    data.extend_from_slice(&buffer[..n]);
+                    if let Some(index) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break index + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&data[..end]).to_string();
+                let length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())?
+                    })
+                    .unwrap_or(0);
+                while data.len() < end + length {
+                    let n = socket.read(&mut buffer).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    data.extend_from_slice(&buffer[..n]);
+                }
+                let mut words = head.split_whitespace();
+                let method = words.next().unwrap_or("").to_owned();
+                let path = words.next().unwrap_or("").to_owned();
+                let body = String::from_utf8_lossy(&data[end..]).to_string();
+                seen.lock().unwrap().push((method.clone(), path.clone()));
+                let reply = if method == "PUT" {
+                    if path.contains(&unrelated.to_string()) {
+                        started.notify_one();
+                        release.notified().await;
+                    }
+                    put_response(false, false, path.rsplit('/').next().unwrap())
+                } else if method == "POST" && path.ends_with("/send") {
+                    let command_id = serde_json::from_str::<serde_json::Value>(&body).unwrap()
+                        ["command_id"]
+                        .clone();
+                    json!({"command_id": command_id, "duplicate": false}).to_string()
+                } else {
+                    "{}".to_string()
+                };
+                let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", reply.len(), reply);
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    let fixture = fixture_at(&origin);
+    let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+    unlock(&session, &fixture);
+    let gateway = known_gateway(&session);
+    let (target, _, pending) = synced_pending_draft(&session);
+    let worker_session = session.clone();
+    let worker = tokio::spawn(async move {
+        let lock = worker_session.draft_push_lock(peppy_client_core::DraftId(unrelated));
+        let _guard = lock.lock().await;
+        let revision = uuid::Uuid::new_v4();
+        worker_session
+            .api
+            .put_json::<_, serde_json::Value>(
+                &format!("/v1/drafts/{unrelated}/revisions/{revision}"),
+                &json!({}),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    let sent = send_draft_for_window(
+        &state(&fixture),
+        &label(&target),
+        session,
+        pending_send_input(&target, &pending, &gateway),
+    )
+    .await
+    .unwrap();
+    assert!(sent.accepted);
+    assert!(!worker.is_finished());
+    assert_eq!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|(method, path)| method == "POST" && path.ends_with("/send"))
+            .count(),
+        1
+    );
+    release.notify_one();
+    worker.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn held_draft_push_lock_times_out_then_allows_a_later_send() {
     let (origin, seen) = crate::contacts::tests::mock_server(|method, path, body| {
         if method == "PUT" && path.starts_with("/v1/drafts/") {
@@ -1093,7 +1729,8 @@ async fn held_draft_push_lock_times_out_then_allows_a_later_send() {
     unlock(&session, &fixture);
     let gateway_id = known_gateway(&session);
     let (target, _, pending) = synced_pending_draft(&session);
-    let lock = session.draft_push_lock.lock().await;
+    let draft_lock = session.draft_push_lock(pending.id.parse().unwrap());
+    let lock = draft_lock.lock().await;
 
     let error = send_draft_for_window(
         &state(&fixture),
@@ -1104,10 +1741,7 @@ async fn held_draft_push_lock_times_out_then_allows_a_later_send() {
     .await
     .unwrap_err();
     assert_eq!(error.code, "draft-syncing");
-    assert_eq!(
-        error.message,
-        "This draft could not be synced. Try sending again."
-    );
+    assert_eq!(error.message, "This draft is still syncing. Try again.");
     drop(lock);
 
     let mut current = pending_send_input(&target, &pending, &gateway_id);
@@ -1160,7 +1794,8 @@ async fn released_draft_push_lock_before_timeout_allows_send() {
     unlock(&session, &fixture);
     let gateway_id = known_gateway(&session);
     let (target, _, pending) = synced_pending_draft(&session);
-    let lock = session.draft_push_lock.lock().await;
+    let draft_lock = session.draft_push_lock(pending.id.parse().unwrap());
+    let lock = draft_lock.lock().await;
     let send_state = state(&fixture);
     let send_label = label(&target);
     let send_session = session.clone();

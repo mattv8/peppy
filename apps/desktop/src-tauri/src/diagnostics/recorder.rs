@@ -108,6 +108,7 @@ struct Shared {
     queue: Mutex<Queue>,
     wake: Condvar,
     enabled: AtomicBool,
+    generation: AtomicU64,
     dropped: AtomicU64,
     retained: AtomicU64,
     worker: AtomicBool,
@@ -127,6 +128,7 @@ impl DiagnosticsLog {
             queue: Mutex::new(Queue::default()),
             wake: Condvar::new(),
             enabled: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             retained: AtomicU64::new(0),
             worker: AtomicBool::new(false),
@@ -162,12 +164,20 @@ impl DiagnosticsLog {
         self.shared.enabled.load(Ordering::Acquire)
     }
 
+    /// Nonblocking recording generation, advanced on switch changes and clear.
+    pub fn generation(&self) -> u64 {
+        self.shared.generation.load(Ordering::Acquire)
+    }
+
     /// Changing the switch invalidates every record accepted before it, and clears a storage error.
     /// Waits for a batch that is being appended, so nothing is written after this returns.
     pub fn set_enabled(&self, enabled: bool) {
         let _storage = lock(&self.shared.storage);
         let mut queue = lock(&self.shared.queue);
         queue.generation = queue.generation.wrapping_add(1);
+        self.shared
+            .generation
+            .store(queue.generation, Ordering::Release);
         queue.storage_error = false;
         self.shared.enabled.store(enabled, Ordering::Release);
     }
@@ -189,6 +199,35 @@ impl DiagnosticsLog {
             return;
         }
         let generation = queue.generation;
+        queue
+            .items
+            .push_back(Item::Record(Entry { generation, line }));
+        queue.records += 1;
+        drop(queue);
+        self.shared.wake.notify_one();
+    }
+
+    /// Admits a sampled-generation record and its throttle decision atomically.
+    /// Contention drops the record rather than blocking its producer.
+    pub(super) fn accept_generation(
+        &self,
+        line: String,
+        generation: u64,
+        admit: impl FnOnce() -> bool,
+    ) {
+        if !self.enabled() || !fits(line.len()) || !is_valid_record(&line) {
+            return;
+        }
+        let Ok(mut queue) = self.shared.queue.try_lock() else {
+            self.shared.count_dropped();
+            return;
+        };
+        if !self.enabled() || queue.generation != generation || queue.records >= QUEUE_CAPACITY {
+            return;
+        }
+        if !admit() {
+            return;
+        }
         queue
             .items
             .push_back(Item::Record(Entry { generation, line }));
@@ -306,6 +345,9 @@ impl DiagnosticsLog {
         let mut queue = lock(&self.shared.queue);
         if new_generation {
             queue.generation = queue.generation.wrapping_add(1);
+            self.shared
+                .generation
+                .store(queue.generation, Ordering::Release);
         }
         queue.items.push_back(Item::Control(control));
         drop(queue);

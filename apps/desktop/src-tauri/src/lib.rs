@@ -2767,8 +2767,7 @@ fn copy_draft_input(input: &DraftInput) -> DraftInput {
     }
 }
 
-type DraftSendGateResult =
-    Result<Option<peppy_client_core::RemoteDraftSend>, peppy_client_core::Error>;
+type DraftSendGateResult = Result<peppy_client_core::DraftSendGate, peppy_client_core::Error>;
 
 /// Runs the core send gate; the inner result keeps `DraftNotSynced` distinguishable.
 fn gate_draft_send(session: &Session, input: &DraftInput) -> BridgeResult<DraftSendGateResult> {
@@ -2797,7 +2796,7 @@ fn gate_draft_send(session: &Session, input: &DraftInput) -> BridgeResult<DraftS
         Err(error) if compose::is_reply_target_refusal(&error) => {
             Err(session::compose_error(compose::reply_target_unavailable()))
         }
-        gate => Ok(gate.map(|gate| gate.remote)),
+        gate => Ok(gate),
     }
 }
 
@@ -2820,10 +2819,15 @@ fn terminated_draft_send_error(reason: peppy_client_core::DraftTerminalReasonCor
 async fn push_and_regate_draft_send(
     session: &Arc<Session>,
     input: &DraftInput,
-) -> BridgeResult<Option<peppy_client_core::RemoteDraftSend>> {
+    trace: u64,
+) -> BridgeResult<peppy_client_core::DraftSendGate> {
     let draft_id = DraftId::from_str(&input.id)
         .map_err(|_| BridgeError::new("invalid-draft", "Save the draft before sending it."))?;
-    match sync::push_draft_now(session, draft_id).await {
+    let expected_revision = input
+        .expected_revision
+        .parse()
+        .map_err(|_| BridgeError::new("invalid-draft", "The draft revision is invalid."))?;
+    match sync::push_draft_now(session, draft_id, expected_revision, trace).await {
         Err(error) if error.code == "offline" => {
             return Err(BridgeError::new(
                 "draft-sync-offline",
@@ -2831,7 +2835,7 @@ async fn push_and_regate_draft_send(
             ));
         }
         Err(error) => return Err(error),
-        Ok(sync::DraftPushNow::Accepted { conflict: true }) => {
+        Ok(sync::DraftPushNow::Accepted { conflict: true, .. }) => {
             session.request_work();
             return Err(BridgeError::new(
                 "draft-review-required",
@@ -2842,7 +2846,36 @@ async fn push_and_regate_draft_send(
             session.notify();
             return Err(terminated_draft_send_error(reason));
         }
-        Ok(sync::DraftPushNow::Accepted { conflict: false } | sync::DraftPushNow::NotPushed) => {}
+        Ok(sync::DraftPushNow::Transient) => {
+            return Err(BridgeError::new(
+                "server-unavailable",
+                "The server could not sync this draft. Try again.",
+            ));
+        }
+        Ok(
+            sync::DraftPushNow::Accepted {
+                conflict: false, ..
+            }
+            | sync::DraftPushNow::NotPushed,
+        ) => {}
+    }
+    let c = session.client.clone();
+    let review_required = blocking(move || {
+        Ok(c.draft_conflict_review_pending(draft_id)
+            .map_err(core_error)?
+            || !c
+                .draft_sync_status(draft_id)
+                .map_err(core_error)?
+                .conflicts
+                .is_empty())
+    })
+    .await?;
+    if review_required {
+        session.request_work();
+        return Err(BridgeError::new(
+            "draft-review-required",
+            "Another device changed this draft. Review the versions before sending.",
+        ));
     }
     let gate_session = session.clone();
     let gate_input = copy_draft_input(input);
@@ -2856,12 +2889,83 @@ async fn push_and_regate_draft_send(
     }
 }
 
+async fn refuse_pre_post(
+    session: &Arc<Session>,
+    gate: &peppy_client_core::DraftSendGate,
+    error: BridgeError,
+) -> BridgeResult<BridgeError> {
+    let Some(remote) = &gate.remote else {
+        return Ok(error);
+    };
+    if gate.reused_intent {
+        session.request_work();
+        return Ok(BridgeError::new(
+            "draft-send-unconfirmed",
+            "An earlier send could not be confirmed. Check this draft before sending again.",
+        ));
+    }
+    let client = session.client.clone();
+    let draft_id = remote.draft_id;
+    let command_id = remote.command_id;
+    blocking(move || {
+        client
+            .abort_draft_send_intent(draft_id, command_id)
+            .map_err(core_error)
+    })
+    .await?;
+    Ok(error)
+}
+
 async fn send_draft_for_window(
     state: &AppState,
     label: &str,
     session: Arc<Session>,
     input: DraftInput,
 ) -> BridgeResult<SendResultView> {
+    use diagnostics::drafts::{record, Reason, Stage};
+    let trace = diagnostics::drafts::new_send_trace();
+    record(trace, Stage::Preflight, Reason::Started, None);
+    let mut dispatched = false;
+    let result =
+        send_draft_for_window_traced(state, label, session, input, trace, &mut dispatched).await;
+    if let Err(error) = &result {
+        record_preflight_failure(trace, dispatched, error);
+    }
+    result
+}
+
+fn record_preflight_failure(trace: u64, dispatched: bool, error: &BridgeError) {
+    if !dispatched {
+        use diagnostics::drafts::{record, Reason, Stage};
+        let reason = match error.code {
+            "draft-syncing" => Reason::Busy,
+            "server-unavailable" => Reason::Transient,
+            "draft-sync-media-pending" => Reason::MediaPending,
+            "draft-sync-offline" => Reason::Offline,
+            "stale-draft" | "draft-moved" => Reason::Stale,
+            "draft-review-required" | "draft-revision-not-head" => Reason::Review,
+            "draft-sync-rejected" => Reason::Rejected,
+            "draft-send-unconfirmed" => Reason::Inconclusive,
+            "draft-sent" => Reason::Sent,
+            "draft-discarded" => Reason::Discarded,
+            "draft-expired" => Reason::Expired,
+            "session-changed" => Reason::Cancelled,
+            _ => Reason::Other,
+        };
+        record(trace, Stage::Preflight, reason, None);
+    }
+}
+
+async fn send_draft_for_window_traced(
+    state: &AppState,
+    label: &str,
+    session: Arc<Session>,
+    input: DraftInput,
+    trace: u64,
+    dispatched: &mut bool,
+) -> BridgeResult<SendResultView> {
+    use diagnostics::drafts::{record, Reason, Stage};
+    let preflight_started = std::time::Instant::now();
     if label != tray::MAIN {
         effective_composer_conversation(
             state,
@@ -2869,6 +2973,45 @@ async fn send_draft_for_window(
             &session,
             Some(input.conversation_id.as_str()),
         )?;
+    }
+    let draft_id = DraftId::from_str(&input.id)
+        .map_err(|_| BridgeError::new("invalid-draft", "Save the draft before sending it."))?;
+    let draft_lock = session.draft_push_lock(draft_id);
+    let started = std::time::Instant::now();
+    #[cfg(test)]
+    session.draft_send_wait.notify_one();
+    let _draft_guard = match tokio::select! {
+        _ = session.cancel.cancelled() => return Err(BridgeError::new("session-changed", "The session changed before sending.")),
+        result = tokio::time::timeout(sync::DRAFT_SEND_PUSH_LOCK_WAIT, draft_lock.lock()) => result,
+    } {
+        Ok(guard) => {
+            record(
+                trace,
+                Stage::Wait,
+                Reason::Ready,
+                Some(started.elapsed().as_millis().min(i64::MAX as u128) as i64),
+            );
+            guard
+        }
+        Err(_) => {
+            record(
+                trace,
+                Stage::Wait,
+                Reason::Busy,
+                Some(started.elapsed().as_millis().min(i64::MAX as u128) as i64),
+            );
+            return Err(BridgeError::new(
+                "draft-syncing",
+                "This draft is still syncing. Try again.",
+            ));
+        }
+    };
+    let c = session.client.clone();
+    if let Some(reason) =
+        blocking(move || c.draft_terminal_reason(draft_id).map_err(core_error)).await?
+    {
+        session.request_work();
+        return Err(terminated_draft_send_error(reason));
     }
     let input = blocking({
         let session = session.clone();
@@ -2887,24 +3030,219 @@ async fn send_draft_for_window(
         attachment_retention::ensure_negotiated(&session)?;
     }
     let binding = session.binding.clone();
+    let expected_revision = input
+        .expected_revision
+        .parse::<u64>()
+        .map_err(|_| BridgeError::new("invalid-draft", "The draft revision is invalid."))?;
+    sync::record_joined_draft_push(&session, draft_id, expected_revision, trace);
+    let c = session.client.clone();
+    blocking(move || {
+        c.pending_draft_push_for(draft_id, Some(expected_revision))
+            .map(|_| ())
+            .map_err(core_error)
+    })
+    .await?;
+    let c = session.client.clone();
+    let has_core_conflicts = blocking(move || {
+        Ok(c.draft_conflict_review_pending(draft_id)
+            .map_err(core_error)?
+            || !c
+                .draft_sync_status(draft_id)
+                .map_err(core_error)?
+                .conflicts
+                .is_empty())
+    })
+    .await?;
+    if has_core_conflicts {
+        session.request_work();
+        record(trace, Stage::Preflight, Reason::Review, None);
+        return Err(BridgeError::new(
+            "draft-review-required",
+            "Another device changed this draft. Review the versions before sending.",
+        ));
+    }
     let gate = blocking({
         let session = session.clone();
         let input = copy_draft_input(&input);
         move || gate_draft_send(&session, &input)
     })
     .await?;
-    let remote_send = match gate {
-        Ok(remote) => remote,
+    let mut send_gate = match gate {
+        Ok(gate) => gate,
         Err(peppy_client_core::Error::DraftNotSynced) => {
-            push_and_regate_draft_send(&session, &input).await?
+            push_and_regate_draft_send(&session, &input, trace).await?
         }
         Err(error) => return Err(core_error(error)),
     };
-    let result = if let Some(remote) = remote_send {
+    let c = session.client.clone();
+    let conflict_check = blocking(move || {
+        Ok(c.draft_conflict_review_pending(draft_id)
+            .map_err(core_error)?
+            || !c
+                .draft_sync_status(draft_id)
+                .map_err(core_error)?
+                .conflicts
+                .is_empty())
+    })
+    .await;
+    let conflict = match conflict_check {
+        Ok(conflict) => conflict,
+        Err(error) => return Err(refuse_pre_post(&session, &send_gate, error).await?),
+    };
+    if conflict {
+        session.request_work();
+        return Err(refuse_pre_post(
+            &session,
+            &send_gate,
+            BridgeError::new(
+                "draft-review-required",
+                "Another device changed this draft. Review the versions before sending.",
+            ),
+        )
+        .await?);
+    }
+    if let Some(remote) = send_gate.remote.as_ref() {
+        if expected_revision != remote.expected_revision {
+            let proof = sync::push_draft_now(&session, draft_id, expected_revision, trace).await;
+            if matches!(
+                &proof,
+                Ok(sync::DraftPushNow::Accepted { conflict: true, .. })
+            ) {
+                session.request_work();
+                record(trace, Stage::Preflight, Reason::Review, None);
+                return Err(BridgeError::new(
+                    "draft-review-required",
+                    "Another device changed this draft. Review the versions before sending.",
+                ));
+            }
+            if let Ok(sync::DraftPushNow::Terminated(reason)) = &proof {
+                session.notify();
+                return Err(terminated_draft_send_error(*reason));
+            }
+            if let Err(error) = &proof {
+                if matches!(
+                    error.code,
+                    "stale-draft" | "draft-moved" | "draft-sync-rejected"
+                ) {
+                    return Err(refuse_pre_post(&session, &send_gate, error.clone()).await?);
+                }
+            }
+            let proven = matches!(
+                proof,
+                Ok(sync::DraftPushNow::Accepted {
+                    conflict: false,
+                    revision_id,
+                    base_revision_id: Some(base),
+                    duplicate: false,
+                }) if base == remote.revision_id && revision_id != remote.revision_id
+            );
+            if !proven {
+                session.request_work();
+                record(trace, Stage::Preflight, Reason::Inconclusive, None);
+                return Err(BridgeError::new(
+                    "draft-send-unconfirmed",
+                    "An earlier send could not be confirmed. Check this draft before sending again.",
+                ));
+            }
+            let c = session.client.clone();
+            let command_id = remote.command_id;
+            blocking(move || {
+                c.abort_draft_send_intent(draft_id, command_id)
+                    .map_err(core_error)
+            })
+            .await?;
+            let gate_session = session.clone();
+            let gate_input = copy_draft_input(&input);
+            send_gate = blocking(move || gate_draft_send(&gate_session, &gate_input))
+                .await?
+                .map_err(core_error)?;
+        }
+    }
+    if session.cancel.is_cancelled() {
+        record(trace, Stage::Preflight, Reason::Cancelled, None);
+        return Err(refuse_pre_post(
+            &session,
+            &send_gate,
+            BridgeError::new("session-changed", "The session changed before sending."),
+        )
+        .await?);
+    }
+    let result: BridgeResult<(BridgeResult<SendResultView>, Option<String>)> = if let Some(remote) =
+        send_gate.remote.clone()
+    {
+        if expected_revision != remote.expected_revision {
+            session.request_work();
+            return Err(BridgeError::new(
+                "draft-send-unconfirmed",
+                "An earlier send could not be confirmed. Check this draft before sending again.",
+            ));
+        }
         let request = peppy_hosted_api::drafts::AcceptDraftSendRequest {
             revision_id: remote.revision_id,
             command_id: remote.command_id.0,
         };
+        if session.cancel.is_cancelled() {
+            record(trace, Stage::Preflight, Reason::Cancelled, None);
+            return Err(refuse_pre_post(
+                &session,
+                &send_gate,
+                BridgeError::new("session-changed", "The session changed before sending."),
+            )
+            .await?);
+        }
+        let c = session.client.clone();
+        let expected_revision = remote.expected_revision;
+        let still_current = blocking(move || {
+            let pending = c
+                .pending_draft_push_for(draft_id, Some(expected_revision))
+                .map_err(core_error)?;
+            if c.draft_conflict_review_pending(draft_id)
+                .map_err(core_error)?
+                || !c
+                    .draft_sync_status(draft_id)
+                    .map_err(core_error)?
+                    .conflicts
+                    .is_empty()
+            {
+                return Err(BridgeError::new(
+                    "draft-review-required",
+                    "Another device changed this draft. Review the versions before sending.",
+                ));
+            }
+            if !matches!(pending, peppy_client_core::DraftSendPush::NotPending) {
+                return Err(BridgeError::new(
+                    "draft-syncing",
+                    "This draft is still syncing. Try again.",
+                ));
+            }
+            Ok(())
+        })
+        .await;
+        if let Err(error) = still_current {
+            session.request_work();
+            return Err(refuse_pre_post(&session, &send_gate, error).await?);
+        }
+        if session.cancel.is_cancelled() {
+            return Err(refuse_pre_post(
+                &session,
+                &send_gate,
+                BridgeError::new("session-changed", "The session changed before sending."),
+            )
+            .await?);
+        }
+        record(
+            trace,
+            Stage::Preflight,
+            Reason::Ready,
+            Some(
+                preflight_started
+                    .elapsed()
+                    .as_millis()
+                    .min(i64::MAX as u128) as i64,
+            ),
+        );
+        *dispatched = true;
+        record(trace, Stage::Post, Reason::Started, None);
         match session
             .api
             .post_json::<_, peppy_hosted_api::drafts::AcceptDraftSendResponse>(
@@ -2914,36 +3252,44 @@ async fn send_draft_for_window(
             .await
         {
             Ok(response) if response.command_id == remote.command_id.0 => {
-                let session = session.clone();
+                if response.duplicate {
+                    record(trace, Stage::Post, Reason::Duplicate, None);
+                }
+                record(trace, Stage::Post, Reason::Accepted, None);
+                let queue_session = session.clone();
                 let conversation_id = input.conversation_id.clone();
-                blocking(move || {
-                    compose::send_draft_accepted(&session.client, &input, remote.command_id)
+                let queued = blocking(move || {
+                    compose::send_draft_accepted(&queue_session.client, &input, remote.command_id)
                         .map_err(session::compose_error)
                 })
-                .await
-                .map(|sent| {
-                    (
+                .await;
+                match queued {
+                    Ok(sent) if sent.accepted => Ok((
                         Ok(sent),
                         (!conversation_id.is_empty()).then_some(conversation_id),
-                    )
-                })
+                    )),
+                    _ => {
+                        record(trace, Stage::Queue, Reason::Failed, None);
+                        session.request_work();
+                        Ok((Err(BridgeError::new("draft-send-unconfirmed", "The send was accepted but could not be saved locally. Check this draft before sending again.")), None))
+                    }
+                }
             }
-            Ok(_) => Ok((
-                Err(BridgeError::new(
-                    "server-response",
-                    "The server returned an invalid draft send response.",
-                )),
-                None,
-            )),
-            Err(crate::net::NetError::Offline) => Ok((
-                Err(BridgeError::new(
-                    "draft-sync-offline",
-                    "Reconnect to check this draft before sending.",
-                )),
-                None,
-            )),
+            Ok(_) => {
+                record(trace, Stage::Post, Reason::Inconclusive, None);
+                session.request_work();
+                Ok((
+                    Err(BridgeError::new(
+                        "draft-send-unconfirmed",
+                        "The send could not be confirmed. Check this draft before sending again.",
+                    )),
+                    None,
+                ))
+            }
             Err(error) if permanent_draft_send_rejection(&error).is_some() => {
+                record(trace, Stage::Post, Reason::Rejected, None);
                 let error = permanent_draft_send_rejection(&error).expect("checked above");
+                session.request_work();
                 let session = session.clone();
                 blocking(move || {
                     session
@@ -2954,9 +3300,30 @@ async fn send_draft_for_window(
                 .await?;
                 Ok((Err(error), None))
             }
-            Err(error) => Ok((Err(error.into()), None)),
+            Err(_) => {
+                record(trace, Stage::Post, Reason::Inconclusive, None);
+                session.request_work();
+                Ok((
+                    Err(BridgeError::new(
+                        "draft-send-unconfirmed",
+                        "The send could not be confirmed. Check this draft before sending again.",
+                    )),
+                    None,
+                ))
+            }
         }
     } else {
+        record(
+            trace,
+            Stage::Preflight,
+            Reason::Local,
+            Some(
+                preflight_started
+                    .elapsed()
+                    .as_millis()
+                    .min(i64::MAX as u128) as i64,
+            ),
+        );
         let s = session.clone();
         Ok(blocking(move || {
             let conversation_id = if input.conversation_id.is_empty() {
@@ -2973,6 +3340,9 @@ async fn send_draft_for_window(
         .await?)
     };
     let (result, conversation_id) = result?;
+    if result.as_ref().is_ok_and(|sent| sent.accepted) {
+        record(trace, Stage::Queue, Reason::Committed, None);
+    }
     if result.as_ref().is_ok_and(|sent| sent.accepted) {
         if let Some(conversation_id) = conversation_id {
             state.record_recent(&binding, &conversation_id);
