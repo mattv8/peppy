@@ -169,7 +169,7 @@ impl Api {
     }
 
     async fn execute(&self, request: RequestBuilder) -> Result<Response, NetError> {
-        self.execute_preserving_unauthorized_status(request, false)
+        self.execute_preserving_unauthorized_status(request, false, false)
             .await
     }
 
@@ -177,6 +177,7 @@ impl Api {
         &self,
         request: RequestBuilder,
         preserve_unauthorized_status: bool,
+        preserve_draft_send_status: bool,
     ) -> Result<Response, NetError> {
         let response = request
             .bearer_auth(self.token.as_str())
@@ -207,6 +208,7 @@ impl Api {
             Some("mcp_enrollment_unauthorized" | "enrollment_unauthorized")
         );
         if status == StatusCode::UNAUTHORIZED
+            && !preserve_draft_send_status
             && (!preserve_unauthorized_status || !account_enrollment_unauthorized)
         {
             return Err(NetError::Revoked);
@@ -232,7 +234,7 @@ impl Api {
         cap: usize,
     ) -> Result<T, NetError> {
         let body = read_bounded(
-            self.execute_preserving_unauthorized_status(request, true)
+            self.execute_preserving_unauthorized_status(request, true, false)
                 .await?,
             cap,
         )
@@ -272,6 +274,22 @@ impl Api {
             MAX_JSON_BYTES,
         )
         .await
+    }
+
+    /// Preserves the sanitized 401 code for draft send settlement, without changing other callers.
+    pub async fn post_draft_send<B: Serialize + ?Sized, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, NetError> {
+        let request = self
+            .retention_mutation(self.http.post(self.url(path)))
+            .json(body);
+        let response = self
+            .execute_preserving_unauthorized_status(request, false, true)
+            .await?;
+        let body = read_bounded(response, MAX_JSON_BYTES).await?;
+        serde_json::from_slice(&body).map_err(|_| NetError::Invalid)
     }
 
     pub async fn post_json_with_account<B: Serialize + ?Sized, T: DeserializeOwned>(

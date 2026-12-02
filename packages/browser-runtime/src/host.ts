@@ -55,7 +55,7 @@ function catchingUp(progress: SchedulerSyncProgress | undefined, replayPageInFli
   return receivedThrough !== undefined && targetHighWater !== undefined && receivedThrough < targetHighWater;
 }
 
-export type RpcError = { code: string; message: string; conversationId?: string; currentRevision?: string; draftId?: string };
+export type RpcError = { code: string; message: string; conversationId?: string; currentRevision?: string; draftId?: string; submittedRevision?: string };
 export type RpcResponse = { id: number; ok: true; value: unknown } | { id: number; ok: false; error: RpcError };
 export type RpcRequest = { id: number; command: string; args: Record<string, unknown> };
 export type BrowserDispatchContext = { sessionScopeId?: string };
@@ -388,14 +388,19 @@ function safeSnapshot(phase: BrowserSessionPhase): Record<string, unknown> {
 }
 
 function errorFor(error: unknown): RpcError {
-  if (typeof error === "object" && error !== null && (error as { code?: unknown }).code === "draft-reconnect") {
-    return { code: "unavailable", message: "Reconnect to check this draft before sending." };
-  }
   if (typeof error === "object" && error !== null && (error as { code?: unknown }).code === "draft-not-synced") {
     return { code: "draft-not-synced", message: "This draft could not be synced. Try sending again.", ...errorDetails(error) };
   }
   if (typeof error === "object" && error !== null && (error as { code?: unknown }).code === "draft-send-unconfirmed") {
-    return { code: "draft-send-unconfirmed", message: "The earlier send has not been confirmed.", ...errorDetails(error) };
+    const submittedRevision = error instanceof UnconfirmedDraftSend ? error.submittedRevision : undefined;
+    return { code: "draft-send-unconfirmed", message: "The earlier send has not been confirmed.", ...errorDetails(error), ...(submittedRevision && safeRevision(submittedRevision) && submittedRevision !== "0" ? { submittedRevision } : {}) };
+  }
+  if (typeof error === "object" && error !== null && (error as { code?: unknown }).code === "draft-cleared-by-send") {
+    const { currentRevision } = errorDetails(error);
+    return { code: "draft-cleared-by-send", message: "Browser operation failed.", ...(currentRevision === undefined ? {} : { currentRevision }) };
+  }
+  if (typeof error === "object" && error !== null && ["draft-review-required", "draft-sync-offline", "draft-revision-not-head", "draft-earlier-send-unconfirmed"].includes((error as { code?: string }).code ?? "")) {
+    return { code: (error as { code: string }).code, message: "Browser operation failed.", ...errorDetails(error) };
   }
   if (typeof error === "object" && error !== null && typeof (error as { code?: unknown }).code === "string") {
     const code = (error as { code: string }).code;
@@ -2033,7 +2038,15 @@ export async function sendBrowserDraft(options: {
   const draftId = requiredId(prepared);
   const expectedRevision = requiredString(prepared.expectedRevision);
   const revisionChanged = expectedRevision !== requiredString(input.expectedRevision);
-  if (revisionChanged) await synchronizeDraft();
+  const synchronizeBeforeSend = async () => {
+    try {
+      await synchronizeDraft();
+    } catch (error) {
+      if (error instanceof TransportError && (error.kind === "offline" || error.kind === "cancelled")) throw { code: "draft-sync-offline" };
+      throw error;
+    }
+  };
+  if (revisionChanged) await synchronizeBeforeSend();
   // The group expectations are persisted with the intent, so the accepted send carries them.
   const beginArgs = {
     draftId,
@@ -2047,26 +2060,38 @@ export async function sendBrowserDraft(options: {
     gate = object(await session.mutate("_worker_draft_begin_send", beginArgs));
   } catch (error) {
     if (!(error instanceof CoreRejectedError && error.code === "draft-not-synced")) throw error;
-    await synchronizeDraft();
+    await synchronizeBeforeSend();
     gate = object(await session.mutate("_worker_draft_begin_send", beginArgs));
   }
   if (gate.remote === null) return session.mutate("send_draft", prepared);
   const remote = object(gate.remote);
+  if (session.signal.aborted) throw { code: "draft-sync-offline" };
+  // The binding rejects a reused intent whose expected revision differs from this prepared revision.
+  const submittedRevision = input.id === draftId && remote.draftId === draftId && safeRevision(expectedRevision) && expectedRevision !== "0" ? expectedRevision : undefined;
+  let accepted: { commandId: string; duplicate: boolean };
   try {
-    const accepted = await new DraftTransport(transport).acceptDraftSend({
+    accepted = await new DraftTransport(transport).acceptDraftSend({
       draftId: requiredString(remote.draftId),
       revisionId: requiredString(remote.revisionId),
       commandId: requiredString(remote.commandId),
     }, session.signal);
-    return session.mutate("_worker_draft_send_accepted", { input: prepared, commandId: accepted.commandId });
   } catch (error) {
     if (isTerminalDraftSendRejection(error)) {
       await session.mutate("_worker_draft_abort_send_intent", { draftId, commandId: requiredString(remote.commandId) });
-      throw { code: error.code };
+      throw { code: error.code === "draft_revision_not_head" ? "draft-revision-not-head" : error.code };
     }
-    if (error instanceof TransportError && (error.kind === "offline" || error.kind === "cancelled" || error.kind === "status")) throw { code: "draft-reconnect" };
-    throw error;
+    throw new UnconfirmedDraftSend(submittedRevision);
   }
+  try {
+    return await session.mutate("_worker_draft_send_accepted", { input: prepared, commandId: accepted.commandId });
+  } catch {
+    throw new UnconfirmedDraftSend(submittedRevision);
+  }
+}
+
+class UnconfirmedDraftSend {
+  public readonly code = "draft-send-unconfirmed";
+  public constructor(public readonly submittedRevision?: string) {}
 }
 
 export function browserHostDependencies(locks: OwnerLockManager | undefined, terminate: () => void): BrowserHostDependencies {
@@ -2140,7 +2165,7 @@ export function browserHostDependencies(locks: OwnerLockManager | undefined, ter
   const sendDraft = async (args: Record<string, unknown>): Promise<unknown> => {
     const session = activeSession;
     const sendScheduler = scheduler;
-    if (!session || !publicTransport || !sendScheduler) throw { code: "draft-reconnect" };
+    if (!session || !publicTransport || !sendScheduler) throw { code: "draft-sync-offline" };
     return sendBrowserDraft({ session, transport: publicTransport, synchronizeDraft: async () => { await sendScheduler.poll().finally(clearReplayPageInFlight); }, args });
   };
   return {

@@ -105,6 +105,14 @@ describe("selectDraftNotice", () => {
     expect(notice).toMatchObject({ action: "save-new", message: expect.stringContaining("no longer exists") });
   });
 
+  it("offers confirmed local discard rather than retry or save as new for a send-clear conflict", () => {
+    const notice = draftNoticeView({ kind: "save-failed", errorCode: "send-clear-conflict", sequence: 1 });
+    expect(notice.action).toBeUndefined();
+    expect(notice.secondaryAction).toBe("discard-local");
+    expect(notice.message).toMatch(/kept.*window/i);
+    expect(notice.message).toMatch(/saved.*discard/i);
+  });
+
   it("offers Undo for recovery notices only when undo is available", () => {
     for (const kind of RECOVERY_KINDS) {
       expect(draftNoticeView(candidateOf(kind, 1, { undoAvailable: true })).action).toBe("undo");

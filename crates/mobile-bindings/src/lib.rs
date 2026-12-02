@@ -1004,7 +1004,9 @@ impl From<CoreError> for MobileBindingsError {
             | CoreError::ExistingCommandConflict
             | CoreError::AlreadySentAgain => Self::Conflict,
             CoreError::NotFound | CoreError::SendAgainAttachmentsUnavailable => Self::NotFound,
-            CoreError::StaleDraft { .. } | CoreError::DraftMoved { .. } => Self::StaleDraft,
+            CoreError::StaleDraft { .. }
+            | CoreError::DraftClearedBySend { .. }
+            | CoreError::DraftMoved { .. } => Self::StaleDraft,
             CoreError::DraftNotDiscardable
             | CoreError::DraftNotSynced
             | CoreError::RecipientlessDraftExists

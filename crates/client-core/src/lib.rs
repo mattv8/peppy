@@ -123,9 +123,9 @@ pub use ephemeral_v2::{
 mod mcp_commands;
 pub use draft_sync::{
     DraftApplySummary, DraftAttachmentState, DraftConflictVersion, DraftNotice, DraftPush,
-    DraftPushOutcome, DraftRecordAttachmentV1, DraftRecordV1, DraftSendGate, DraftSendPush,
-    DraftSyncState, DraftSyncStatus, DraftTerminalReasonCore, DraftTransferDirection, DraftUpload,
-    RemoteDraftChange, RemoteDraftSend,
+    DraftPushOutcome, DraftRecordAttachmentV1, DraftRecordV1, DraftReviewCandidate, DraftSendGate,
+    DraftSendPush, DraftSyncState, DraftSyncStatus, DraftTerminalReasonCore,
+    DraftTransferDirection, DraftUpload, RemoteDraftChange, RemoteDraftSend,
 };
 mod media_paging;
 mod mms;
@@ -431,6 +431,8 @@ pub enum Error {
     NotFound,
     #[error("stale draft; current revision is {current_revision}")]
     StaleDraft { current_revision: u64 },
+    #[error("draft cleared by send; current revision is {current_revision}")]
+    DraftClearedBySend { current_revision: u64 },
     #[error(
         "draft moved to conversation {conversation_id}; current revision is {current_revision}"
     )]
@@ -4497,6 +4499,13 @@ impl Client {
             return Err(unavailable_draft_error(&tx, draft_id)?);
         };
         if current.revision != expected_revision {
+            if expected_revision.checked_add(1) == Some(current.revision)
+                && draft_sync::retired_draft_revision(&tx, draft_id)? == Some(current.revision)
+            {
+                return Err(Error::DraftClearedBySend {
+                    current_revision: current.revision,
+                });
+            }
             return Err(Error::StaleDraft {
                 current_revision: current.revision,
             });
@@ -12030,6 +12039,7 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
     }
     mms_backfill::initialize(conn)?;
     sms_acquisition::initialize(conn)?;
+    draft_sync::initialize_review_evidence(conn)?;
     attachment_retention::initialize(conn)?;
     mcp_commands::initialize(conn)?;
     rcs_mirror::initialize(conn)?;

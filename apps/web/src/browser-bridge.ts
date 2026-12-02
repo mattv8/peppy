@@ -81,7 +81,13 @@ class BrowserBridgeError extends Error implements BridgeError {
     public readonly currentRevision?: string,
     public readonly conversationId?: string,
     public readonly draftId?: string,
+    public readonly submittedRevision?: string,
   ) { super(message); }
+}
+
+function submittedRevision(error: BridgeError & { submittedRevision?: unknown }): string | undefined {
+  const value = error.submittedRevision;
+  return error.code === "draft-send-unconfirmed" && typeof value === "string" && /^[1-9][0-9]{0,19}$/.test(value) && BigInt(value) <= 18_446_744_073_709_551_615n ? value : undefined;
 }
 
 /** The browser has no hosted billing data source, so it reports a website-only, unsubscribed default. */
@@ -386,7 +392,7 @@ export class BrowserBridge implements DesktopBridge {
     this.pending.delete(message.id);
     window.clearTimeout(request.timer);
     if (message.ok) request.resolve(message.value);
-    else request.reject(new BrowserBridgeError(message.error.code, message.error.message, message.error.currentRevision, message.error.conversationId, message.error.draftId));
+    else request.reject(new BrowserBridgeError(message.error.code, message.error.message, message.error.currentRevision, message.error.conversationId, message.error.draftId, submittedRevision(message.error)));
   }
 
   private stop(reason: string): void {

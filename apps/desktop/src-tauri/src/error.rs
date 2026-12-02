@@ -2,6 +2,7 @@
 //! contents, server bodies, filesystem paths or key material.
 use peppy_client_core::Error as CoreError;
 use serde::Serialize;
+use std::num::NonZeroU64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -10,8 +11,16 @@ pub struct BridgeError {
     pub message: String,
     /// The stored draft revision when it is known to differ from the caller's, so the UI can
     /// continue without a stale-revision conflict.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub current_revision: Option<String>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_revision"
+    )]
+    pub current_revision: Option<u64>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_revision"
+    )]
+    pub submitted_revision: Option<NonZeroU64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -24,12 +33,17 @@ impl BridgeError {
             code,
             message: message.into(),
             current_revision: None,
+            submitted_revision: None,
             conversation_id: None,
             draft_id: None,
         }
     }
     pub fn with_revision(mut self, revision: u64) -> Self {
-        self.current_revision = Some(revision.to_string());
+        self.current_revision = Some(revision);
+        self
+    }
+    pub fn with_submitted_revision(mut self, revision: u64) -> Self {
+        self.submitted_revision = NonZeroU64::new(revision);
         self
     }
     pub fn with_draft_identity(
@@ -40,7 +54,7 @@ impl BridgeError {
     ) -> Self {
         self.draft_id = Some(draft_id.to_string());
         self.conversation_id = Some(conversation_id.to_string());
-        self.current_revision = Some(revision.to_string());
+        self.current_revision = Some(revision);
         self
     }
     pub fn host_state() -> Self {
@@ -51,6 +65,16 @@ impl BridgeError {
             "credentials-required",
             "Import a device credential for the configured server first.",
         )
+    }
+}
+
+fn serialize_revision<T: std::fmt::Display, S: serde::Serializer>(
+    revision: &Option<T>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match revision {
+        Some(revision) => serializer.collect_str(revision),
+        None => serializer.serialize_none(),
     }
 }
 
@@ -71,6 +95,11 @@ pub fn core_error(error: CoreError) -> BridgeError {
         CoreError::StaleDraft { current_revision } => BridgeError::new(
             "stale-draft",
             format!("The draft changed elsewhere (current revision {current_revision}); both versions were kept."),
+        )
+        .with_revision(current_revision),
+        CoreError::DraftClearedBySend { current_revision } => BridgeError::new(
+            "draft-cleared-by-send",
+            "This draft was cleared by a completed send.",
         )
         .with_revision(current_revision),
         CoreError::DraftMoved { draft_id, conversation_id, current_revision } => BridgeError::new(
@@ -142,6 +171,44 @@ pub fn core_error(error: CoreError) -> BridgeError {
 mod tests {
     use super::*;
 
+    #[test]
+    fn submitted_revision_serializes_as_optional_decimal_string() {
+        let error = BridgeError::new("draft-send-unconfirmed", "unknown");
+        assert!(serde_json::to_value(&error)
+            .unwrap()
+            .get("submittedRevision")
+            .is_none());
+        assert!(
+            serde_json::to_value(error.clone().with_submitted_revision(0))
+                .unwrap()
+                .get("submittedRevision")
+                .is_none()
+        );
+        assert_eq!(
+            serde_json::to_value(error.with_submitted_revision(u64::MAX)).unwrap()
+                ["submittedRevision"],
+            u64::MAX.to_string()
+        );
+        assert!(std::mem::size_of::<BridgeError>() < 128);
+    }
+
+    #[test]
+    fn current_revision_serializes_as_optional_decimal_string_including_zero() {
+        let error = BridgeError::new("stale-draft", "changed");
+        assert!(serde_json::to_value(&error)
+            .unwrap()
+            .get("currentRevision")
+            .is_none());
+        assert_eq!(
+            serde_json::to_value(error.clone().with_revision(0)).unwrap()["currentRevision"],
+            "0"
+        );
+        assert_eq!(
+            serde_json::to_value(error.with_revision(u64::MAX)).unwrap()["currentRevision"],
+            u64::MAX.to_string()
+        );
+    }
+
     fn sqlite_open_failure() -> CoreError {
         let directory = tempfile::tempdir().unwrap();
         let config = peppy_client_core::ClientConfig {
@@ -208,6 +275,20 @@ mod tests {
 
     #[test]
     fn core_errors_map_to_stable_codes() {
+        let cleared = core_error(CoreError::DraftClearedBySend {
+            current_revision: 9,
+        });
+        assert_eq!(cleared.code, "draft-cleared-by-send");
+        assert_eq!(cleared.current_revision, Some(9));
+        let routed =
+            crate::session::compose_error(peppy_desktop_api::compose::ComposeError::AfterRoute {
+                source: CoreError::DraftClearedBySend {
+                    current_revision: 9,
+                },
+                current_revision: 8,
+            });
+        assert_eq!(routed.code, "draft-cleared-by-send");
+        assert_eq!(routed.current_revision, Some(9));
         let recovery = core_error(CoreError::RecoveryPending);
         assert_eq!(recovery.code, "update-in-progress");
         assert_eq!(
@@ -232,7 +313,7 @@ mod tests {
             current_revision: 7,
         });
         assert_eq!(moved.code, "draft-moved");
-        assert_eq!(moved.current_revision.as_deref(), Some("7"));
+        assert_eq!(moved.current_revision, Some(7));
         assert!(moved.draft_id.is_some() && moved.conversation_id.is_some());
     }
 }

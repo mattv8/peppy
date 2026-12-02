@@ -34,14 +34,18 @@ function rcsStatus(block: RcsBlock): InlineStatusItem | undefined {
   return { key: "rcs-phone", tone: "warning", message: peppyCopy.rcs_composer_status_phone, detail: peppyCopy.rcs_composer_detail_phone, hooks: { "data-route-block": "link-phone" } };
 }
 
+function normalizeReason(reason: string): string {
+  return reason.trim().replace(/\.$/, "").trim().toLocaleLowerCase().replace(/ in the main window$/, "");
+}
+
 function feedbackReason(feedback: ComposerStatusInput["composerFeedback"]): string | undefined {
-  const match = feedback?.message.match(/^Not sent: (.*?)\.?$/i);
-  return match?.[1].trim().toLocaleLowerCase().replace(/ in the main window$/, "");
+  const match = feedback?.message.match(/^Not sent: (.*)$/i);
+  return match ? normalizeReason(match[1]) : undefined;
 }
 
 function dedupe(item: InlineStatusItem, rawReason: string | undefined, feedback: ComposerStatusInput["composerFeedback"]): InlineStatusItem {
   const reason = feedbackReason(feedback);
-  return reason && rawReason?.trim().toLocaleLowerCase().replace(/\.$/, "").replace(/ in the main window$/, "") === reason
+  return reason && rawReason !== undefined && normalizeReason(rawReason) === reason
     ? { ...item, srOnly: true }
     : item;
 }

@@ -48,7 +48,7 @@ Floating heads on macOS and Windows show a contact's typing as a pill in the unr
 
 Diagnostics is off by default. Turn on **Verbose logging** in **Settings → Diagnostics**; it is the last category in the Settings navigation. It appears only where the host provides the four diagnostics commands, so the desktop app has it and the web app does not. The commands are not on the locked-app allowlist in [lib.rs](../../apps/desktop/src-tauri/src/lib.rs), so the section works only while the app is unlocked. Android keeps its Diagnostics entry on a locked screen; the desktop does not.
 
-When recording is on, the recorder writes content-free numeric records for the live socket, typing sends, inbound typing, floating-head typing, the core's typing cause counters, and database faults. The records hold numbers only: no message text, contacts, identifiers, or credentials. The core counters are read only while recording is on, so turn it on before the test.
+When recording is on, the recorder writes content-free numeric records for the live socket, typing sends, inbound typing, floating-head typing, the core's typing cause counters, database faults, and draft send and sync stages. The records hold numbers only: no message text, contacts, identifiers, or credentials. The core counters are read only while recording is on, so turn it on before the test.
 
 The log lives in the `diagnostics` folder under the app's local data directory. Tauri resolves that directory as the platform's local data folder joined with the bundle identifier. For the base development identifier in [tauri.conf.json](../../apps/desktop/src-tauri/tauri.conf.json), that gives:
 
@@ -70,9 +70,9 @@ Each record is one line:
 event=<code> session=<token> timestamp_ms=<ms> trace=0 <field>=<value> ...
 ```
 
-`session` is random per app process, `timestamp_ms` counts from app start, and `trace` is always `0` on desktop. Values are integers. The state record (event 24) writes `session` and `timestamp_ms` as `0`, `34` as the dropped count, and `35` as `1` when recording is on or `0` when it is off. A line is at most 512 bytes, including its newline.
+`session` is random per app process, `timestamp_ms` counts from app start, and `trace` is `0` except on draft send records (event 37). A foreground send gets one nonzero `trace` number from a per-process counter, so its records correlate within one app run; the number is not a draft, message, or contact identifier. A send that starts while recording is off still gets a number, so records written after recording is switched on mid-send keep it. Values are integers. The state record (event 24) writes `session` and `timestamp_ms` as `0`, `34` as the dropped count, and `35` as `1` when recording is on or `0` when it is off. A line is at most 512 bytes, including its newline.
 
-The first line of an export is `schema=2 platform=desktop version=<app version>`, followed by the event, field, and value tables, `live_typing_causes=`, and `database_fault_kinds=`. The desktop header records the app version but no source commit, so the commit check used for phone exports does not apply here.
+The first line of an export is `schema=2 platform=desktop version=<app version>`, followed by the event, field, and value tables, `draft_stages=`, `draft_reasons=`, `live_typing_causes=`, and `database_fault_kinds=`. The desktop header records the app version but no source commit, so the commit check used for phone exports does not apply here.
 
 | Event | Name | Fields | Recorded when |
 | --- | --- | --- | --- |
@@ -83,6 +83,7 @@ The first line of an export is `schema=2 platform=desktop version=<app version>`
 | 32 | `typing_inbound` | `28` outcome; `19` count with outcome 4 | Each inbound frame's result: a display change, a reply sent or refused, follow-ups sent, nothing to do, or not current |
 | 33 | `head_typing` | `28` outcome | A floating head's displayed typing flag changes |
 | 36 | `database_fault` | `29` kind, `70` SQLite code when present, `71` site, `72` line, `73` age_ms | A database error reaches the bridge; kind 0 carries only kind |
+| 37 | `draft` | `74` draft_stage, `29` reason; `4` delay_ms on stages 1 and 2, `19` count on stage 5 | A draft send or draft sync step reports its stage and outcome |
 
 Values by event:
 
@@ -97,9 +98,13 @@ Values by event:
 | 36 | `71` site | Source path hash |
 | 36 | `72` line | Source line of the conversion |
 | 36 | `73` age_ms | Milliseconds since the conversion, at least 0 |
+| 37 | `74` draft_stage | 1 `preflight`, 2 `wait`, 3 `put`, 4 `pull`, 5 `apply`, 6 `post`, 7 `queue` |
+| 37 | `29` reason | 1 `started`, 2 `ready`, 3 `local`, 4 `busy`, 5 `media_pending`, 6 `offline`, 7 `stale`, 8 `review`, 9 `rejected`, 10 `unavailable`, 11 `paused`, 12 `no_pending`, 13 `cancelled`, 14 `accepted`, 15 `duplicate`, 16 `conflict`, 17 `branch_limit`, 18 `attachment_unavailable`, 19 `record_too_large`, 20 `invalid_request`, 21 `sent`, 22 `discarded`, 23 `expired`, 24 `transient`, 25 `unsupported`, 26 `other`, 27 `own_echo`, 28 `stale_own_head`, 29 `adopted`, 30 `merged`, 31 `branch_closed`, 32 `terminal`, 33 `quarantined`, 34 `recovered`, 35 `recovery_failed`, 36 `inconclusive`, 37 `committed`, 38 `failed` |
 
 Event 29 cause codes and names are listed in the export header's `live_typing_causes` table and in the [typing indicators notes](../ops/google-messages-link-triage.md#typing-indicators).
 
 Event 36 records the last SQLite failure converted on that thread before a `database unavailable or corrupt` error reached the bridge, with its age. It can belong to a nearby error that was handled; kind 0 means no SQLite failure was converted on that thread since the last bridge error mapping. To decode `site`, use `database_fault_site` to hash source paths after `src/` (for example `draft_sync.rs`) under `crates/client-core/src`.
+
+Event 37 holds behavioral metadata only: which stage a draft send or sync step reached, its outcome, and a timing or count. It holds no draft text, attachment names, recipients, or identifiers. A failure reason outside a foreground send is recorded at most once per stage and reason every 60 seconds within one recording generation, so a repeated background failure does not flood the log. The generation changes when recording is switched or the log is cleared, and that resets the interval. Progress reasons are never limited. A foreground send record (nonzero `trace`) skips the interval. A record refused by a full queue of 256 is counted in Dropped events, foreground or not; a refusal by the interval is not counted. For example, `event=37 session=<token> timestamp_ms=<ms> trace=<n> 74=3 29=38` records a failed draft PUT (stage 3 `put`, reason 38 `failed`). The same `<n>` ties it to the send's other records in that export. The send POST has its own stage (6 `post`).
 
 The recorder and the Settings section have unit tests. Nothing here has been seen in a running desktop app.

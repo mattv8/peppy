@@ -12,7 +12,7 @@ export const errorText = (error: unknown): string =>
 
 export const errorDetail = (
   error: unknown,
-  key: "conversationId" | "draftId" | "currentRevision",
+  key: "conversationId" | "draftId" | "currentRevision" | "submittedRevision",
 ): string | undefined => {
   if (typeof error !== "object" || error === null) return undefined;
   const record = error as Record<string, unknown>;

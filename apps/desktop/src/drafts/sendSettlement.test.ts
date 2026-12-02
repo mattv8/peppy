@@ -24,6 +24,14 @@ describe("createInFlightSend", () => {
 describe("closeWaitOutcome", () => {
   afterEach(() => vi.useRealTimers());
 
+  it("blocks close when a submitted send has an unknown outcome", async () => {
+    const send = createInFlightSend();
+    send.submit();
+    const outcome = closeWaitOutcome(send.settled, [], 6000);
+    send.settle("unknown");
+    await expect(outcome).resolves.toBe("send-unknown");
+  });
+
   it.each([
     ["sent", ["sent"], undefined],
     ["unsent", ["unsent"], "send-unsent"],

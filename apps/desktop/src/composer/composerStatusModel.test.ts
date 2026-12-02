@@ -95,6 +95,21 @@ describe("composerStatusItems", () => {
     }
   });
 
+  it.each([
+    ["choose a phone", "Not sent: choose a phone. "],
+    ["choose a phone.", "Not sent:  Choose a phone  "],
+    ["choose a phone in the main window", "Not sent: choose a phone."],
+    ["choose a phone in the main window.", "Not sent: choose a phone in the main window ."],
+  ])("deduplicates reason %j against feedback %j regardless of punctuation or suffix", (reason, message) => {
+    const [item] = composerStatusItems({ ...input(), routeProblem: reason, composerFeedback: { key: "draft", message } });
+    expect(item).toMatchObject({ srOnly: true });
+  });
+
+  it("keeps a distinct notice visible beside feedback for another reason", () => {
+    const [item] = composerStatusItems({ ...input(), routeProblem: "choose a phone", composerFeedback: { key: "draft", message: "Not sent: choose a SIM." } });
+    expect(item.srOnly).toBeUndefined();
+  });
+
   it("uses the RCS status copy and data hook", () => {
     const [item] = composerStatusItems({ ...input(), rcsBlock: { kind: "link", help: "relink" } });
 

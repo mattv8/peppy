@@ -1294,6 +1294,7 @@ it("replays and applies server events after a photo reference request fails", as
         : { uploads: [], registrations: [], reclaims: [] };
       if (command === "contact_repair_status") return { repairRequired: false };
       if (command === "pending_outbox") return { envelopes: [] };
+      if (command === "_worker_draft_review_scan_candidates") return { candidates: [] };
       if (command === "_worker_draft_bootstrap_required") return { required: false };
       if (command === "_worker_draft_sync_cursor") return { cursor: "0" };
       if (command === "_worker_draft_pending_uploads") return { uploads: [] };
@@ -1342,6 +1343,7 @@ it("replays and applies server events when a photo release proof requests resync
       if (command === "contact_photo_transfer_state") return { uploads: [], registrations: [], reclaims: [{ attachment_id: "photo", remote_object_id: "remote", release_after_cursor: "1" }] };
       if (command === "contact_repair_status") return { repairRequired: false };
       if (command === "pending_outbox") return { envelopes: [] };
+      if (command === "_worker_draft_review_scan_candidates") return { candidates: [] };
       if (command === "_worker_draft_bootstrap_required") return { required: false };
       if (command === "_worker_draft_sync_cursor") return { cursor: "0" };
       if (command === "_worker_draft_pending_uploads") return { uploads: [] };
@@ -1391,6 +1393,7 @@ it("starts one contact repair and drains its remaining apply work across later p
       if (command === "contact_repair_status") return { repairRequired: true };
       if (command === "snapshot_progress") return { progress: null };
       if (command === "pending_outbox") return { envelopes: [] };
+      if (command === "_worker_draft_review_scan_candidates") return { candidates: [] };
       if (command === "_worker_draft_bootstrap_required") return { required: false };
       if (command === "_worker_draft_sync_cursor") return { cursor: "0" };
       if (command === "_worker_draft_pending_uploads") return { uploads: [] };
@@ -1572,6 +1575,7 @@ it("seals and sends text through the real protocol while retention backlog defer
       if (command === "pending_uploads") return [{ id: "photo", ciphertextBytes: 1 }];
       if (command === "pending_downloads") return [];
       if (command === "pending_outbox") return { envelopes: sealed && !acknowledged ? [envelope] : [] };
+      if (command === "_worker_draft_review_scan_candidates") return { candidates: [] };
       if (command === "_worker_draft_bootstrap_required") return { required: false };
       if (command === "_worker_draft_sync_cursor") return { cursor: "0" };
       if (command === "_worker_draft_pending_uploads") return { uploads: [] };
@@ -1670,6 +1674,220 @@ it("generic download 404 and non-policy 410 remain retryable without tombstones"
 
 const DRAFT_ID = "00000000-0000-0000-0000-000000000001";
 const REVISION_ID = "00000000-0000-0000-0000-000000000002";
+const SCAN_FENCE = "0123456789abcdef".repeat(4);
+const reviewHead = (seq: number, branch: string, draft = DRAFT_ID, record = "AQ") => ({
+  kind: "head", seq: String(seq), draft_id: draft, branch_id: branch, revision_id: REVISION_ID,
+  parent_revision_id: null, producer_device_id: DRAFT_ID, sealed_record: record, attachment_ids: [],
+  expires_at: "2026-12-01T00:00:00Z", accepted_at: "2026-12-01T00:00:00Z",
+});
+const reviewId = (n: number) => `00000000-0000-0000-0000-${String(n).padStart(12, "0")}`;
+
+it("accepts four intermediate heads followed by a close", async () => {
+  const candidate = { draftId: DRAFT_ID, branchId: DRAFT_ID, revisionId: REVISION_ID, scanFence: SCAN_FENCE };
+  let calls = 0;
+  const changes = [1, 2, 3, 4].map(n => reviewHead(n, reviewId(n)));
+  const close = { kind: "branch_closed", seq: "5", draft_id: DRAFT_ID, branch_id: reviewId(4), reason: "expired" };
+  const fixture = draftSyncFixture({ candidates: [candidate], draftJson: async () => ++calls === 1
+    ? { changes: [], next_after: "0", more: false }
+    : { changes: [...changes, close], next_after: "5", more: false } });
+  await fixture.scheduler.poll();
+  expect(fixture.mutations).toContainEqual(["_worker_draft_finish_review_scan", { candidates: [candidate], heads: changes.slice(0, 3) }]);
+});
+
+it.each([
+  { changes: [reviewHead(1, DRAFT_ID, DRAFT_ID, "AB")], next_after: "1", more: false },
+  { changes: [{ ...reviewHead(1, DRAFT_ID), seq: "9223372036854775808" }], next_after: "9223372036854775808", more: false },
+  { changes: [{ kind: "terminal", seq: "1", draft_id: DRAFT_ID, reason: "invalid", command_id: null, terminated_at: "2026-12-01T00:00:00Z" }], next_after: "1", more: false },
+])("never finishes a malformed final review page", async page => {
+  let calls = 0;
+  const fixture = draftSyncFixture({ candidates: [{ draftId: DRAFT_ID, branchId: DRAFT_ID, revisionId: REVISION_ID, scanFence: SCAN_FENCE }],
+    draftJson: async () => ++calls === 1 ? { changes: [], next_after: "0", more: false } : page });
+  await fixture.scheduler.poll();
+  expect(fixture.mutations.some(([command]) => command === "_worker_draft_finish_review_scan")).toBe(false);
+});
+
+it("keeps an oversized candidate blocked without poisoning another candidate or discard", async () => {
+  const candidates = [DRAFT_ID, reviewId(9)].map(draftId => ({ draftId, branchId: draftId, revisionId: REVISION_ID, scanFence: SCAN_FENCE }));
+  const record = "A".repeat(349_528);
+  const changes = Array.from({ length: 25 }, (_, i) => reviewHead(i + 1, reviewId(i + 100), DRAFT_ID, record));
+  changes.push(reviewHead(26, reviewId(9), reviewId(9)));
+  let calls = 0;
+  const fixture = draftSyncFixture({ candidates, pendingDiscards: [DRAFT_ID], draftJson: async () => {
+    if (calls++ === 0) return { changes: [], next_after: "0", more: false };
+    const offset = (calls - 2) * 2;
+    const page = changes.slice(offset, offset + 2);
+    return { changes: page, next_after: page.at(-1)!.seq, more: offset + page.length < changes.length };
+  } });
+  const mutate = fixture.session.mutate;
+  fixture.session.mutate = async (command, args) => {
+    if (command === "_worker_draft_finish_review_scan") {
+      expect(new TextEncoder().encode(JSON.stringify({ command, args })).length).toBeLessThanOrEqual(8 * 1024 * 1024);
+    }
+    return mutate(command, args);
+  };
+  await fixture.scheduler.poll();
+  const finished = fixture.mutations.filter(([command]) => command === "_worker_draft_finish_review_scan");
+  expect(finished).toEqual([["_worker_draft_finish_review_scan", { candidates: [candidates[1]], heads: [changes.at(-1)] }]]);
+  expect(fixture.calls).toContain(`discard:bound-transport:/v1/drafts/${DRAFT_ID}/discard`);
+});
+
+it("finishes a near-cap candidate with the complete command envelope under the ABI limit", async () => {
+  const candidate = { draftId: DRAFT_ID, branchId: DRAFT_ID, revisionId: REVISION_ID, scanFence: SCAN_FENCE };
+  const changes = Array.from({ length: 23 }, (_, i) => reviewHead(i + 1, reviewId(i + 100), DRAFT_ID, "A".repeat(349_528)));
+  let calls = 0;
+  const fixture = draftSyncFixture({ candidates: [candidate], draftJson: async () => {
+    if (calls++ === 0) return { changes: [], next_after: "0", more: false };
+    const offset = (calls - 2) * 2;
+    const page = changes.slice(offset, offset + 2);
+    return { changes: page, next_after: page.at(-1)!.seq, more: offset + page.length < changes.length };
+  } });
+  await fixture.scheduler.poll();
+  const finish = fixture.mutations.find(([command]) => command === "_worker_draft_finish_review_scan");
+  expect(finish?.[1].heads).toHaveLength(23);
+  const size = new TextEncoder().encode(JSON.stringify({ command: finish![0], args: finish![1] })).length;
+  expect(size).toBeGreaterThan(7 * 1024 * 1024);
+  expect(size).toBeLessThanOrEqual(8 * 1024 * 1024);
+});
+
+it("keeps latest heads across pages and removes a terminal draft", async () => {
+  const candidates = [DRAFT_ID, reviewId(9)].map(draftId => ({ draftId, branchId: draftId, revisionId: REVISION_ID, scanFence: SCAN_FENCE }));
+  const latest = reviewHead(3, DRAFT_ID);
+  const terminal = { kind: "terminal", seq: "4", draft_id: reviewId(9), reason: "sent", command_id: null, terminated_at: "2026-12-01T00:00:00Z" };
+  let calls = 0;
+  const fixture = draftSyncFixture({ candidates, draftJson: async () => {
+    if (++calls === 1) return { changes: [], next_after: "0", more: false };
+    if (calls === 2) return { changes: [reviewHead(1, DRAFT_ID), reviewHead(2, reviewId(9), reviewId(9))], next_after: "2", more: true };
+    return { changes: [latest, terminal], next_after: "4", more: false };
+  } });
+  await fixture.scheduler.poll();
+  expect(fixture.mutations).toContainEqual(["_worker_draft_finish_review_scan", { candidates: [candidates[0]], heads: [latest] }]);
+  expect(fixture.mutations).toContainEqual(["_worker_draft_finish_review_scan", { candidates: [candidates[1]], heads: [] }]);
+});
+
+it.each(["0", "2026-02-30T00:00:00Z", "2026-12-01T24:00:00Z"])("does not finish any candidate after a later malformed timestamp %s", async timestamp => {
+  const candidates = [DRAFT_ID, reviewId(9)].map(draftId => ({ draftId, branchId: draftId, revisionId: REVISION_ID, scanFence: SCAN_FENCE }));
+  let calls = 0;
+  const fixture = draftSyncFixture({ candidates, draftJson: async () => {
+    if (++calls === 1) return { changes: [], next_after: "0", more: false };
+    if (calls === 2) return { changes: [reviewHead(1, DRAFT_ID)], next_after: "1", more: true };
+    return { changes: [{ ...reviewHead(2, reviewId(9), reviewId(9)), expires_at: timestamp }], next_after: "2", more: false };
+  } });
+  await fixture.scheduler.poll();
+  expect(fixture.mutations.some(([command]) => command === "_worker_draft_finish_review_scan")).toBe(false);
+});
+
+it("continues other candidate finishes and discard after a candidate-local core rejection", async () => {
+  const candidates = [DRAFT_ID, reviewId(9)].map(draftId => ({ draftId, branchId: draftId, revisionId: REVISION_ID, scanFence: SCAN_FENCE }));
+  const fixture = draftSyncFixture({ candidates, pendingDiscards: [DRAFT_ID], draftJson: async () => ({ changes: [], next_after: "0", more: false }) });
+  const mutate = fixture.session.mutate;
+  fixture.session.mutate = async (command, args) => {
+    if (command === "_worker_draft_finish_review_scan" && (args.candidates as typeof candidates)[0].draftId === DRAFT_ID) throw new CoreRejectedError("core");
+    return mutate(command, args);
+  };
+  await fixture.scheduler.poll();
+  expect(fixture.mutations).toContainEqual(["_worker_draft_finish_review_scan", { candidates: [candidates[1]], heads: [] }]);
+  expect(fixture.calls).toContain(`discard:bound-transport:/v1/drafts/${DRAFT_ID}/discard`);
+  expect(fixture.scheduler.status.connection).toBe("error");
+});
+
+it("rejects malformed terminal timestamps and accepts a valid leap-day head", async () => {
+  const candidate = { draftId: DRAFT_ID, branchId: DRAFT_ID, revisionId: REVISION_ID, scanFence: SCAN_FENCE };
+  let malformed = true;
+  let calls = 0;
+  const head = { ...reviewHead(1, DRAFT_ID), accepted_at: "2024-02-29T23:59:59.123456Z" };
+  const fixture = draftSyncFixture({ candidates: [candidate], draftJson: async () => {
+    if (++calls % 2 === 1) return { changes: [], next_after: "0", more: false };
+    return malformed
+      ? { changes: [{ kind: "terminal", seq: "1", draft_id: DRAFT_ID, reason: "sent", command_id: null, terminated_at: "2023-02-29T00:00:00Z" }], next_after: "1", more: false }
+      : { changes: [head], next_after: "1", more: false };
+  } });
+  await fixture.scheduler.poll();
+  expect(fixture.mutations.some(([command]) => command === "_worker_draft_finish_review_scan")).toBe(false);
+  malformed = false;
+  await fixture.scheduler.poll();
+  expect(fixture.mutations).toContainEqual(["_worker_draft_finish_review_scan", { candidates: [candidate], heads: [head] }]);
+});
+
+it("rotates bounded candidate batches across rounds", async () => {
+  const candidates = Array.from({ length: 6 }, (_, i) => ({ draftId: reviewId(i + 10), branchId: reviewId(i + 10), revisionId: REVISION_ID, scanFence: SCAN_FENCE }));
+  const fixture = draftSyncFixture({ candidates, draftJson: async () => ({ changes: [], next_after: "0", more: false }) });
+  await fixture.scheduler.poll();
+  await fixture.scheduler.poll();
+  const finished = fixture.mutations.filter(([command]) => command === "_worker_draft_finish_review_scan");
+  const processed = finished.flatMap(([, args]) => args.candidates as typeof candidates);
+  expect(processed.slice(0, 4)).toEqual(candidates.slice(0, 4));
+  expect(processed.slice(4, 6)).toEqual(candidates.slice(4));
+});
+
+it("rejects a later exact head after a paginated terminal without finishing", async () => {
+  const candidate = { draftId: DRAFT_ID, branchId: DRAFT_ID, revisionId: REVISION_ID, scanFence: SCAN_FENCE };
+  let calls = 0;
+  const fixture = draftSyncFixture({ candidates: [candidate], draftJson: async () => {
+    if (++calls === 1) return { changes: [], next_after: "0", more: false };
+    if (calls === 2) return { changes: [{ kind: "terminal", seq: "1", draft_id: DRAFT_ID, reason: "sent", command_id: null, terminated_at: "2026-12-01T00:00:00Z" }], next_after: "1", more: true };
+    return { changes: [reviewHead(2, DRAFT_ID)], next_after: "2", more: false };
+  } });
+  await fixture.scheduler.poll();
+  expect(fixture.mutations.some(([command]) => command === "_worker_draft_finish_review_scan")).toBe(false);
+});
+
+it("rejects a mixed-case terminal then exact lowercase head without finishing", async () => {
+  const lettered = "0000000a-0000-0000-0000-00000000000b";
+  const candidate = { draftId: lettered, branchId: lettered, revisionId: REVISION_ID, scanFence: SCAN_FENCE };
+  let calls = 0;
+  const fixture = draftSyncFixture({ candidates: [candidate], draftJson: async () => {
+    if (++calls === 1) return { changes: [], next_after: "0", more: false };
+    if (calls === 2) return { changes: [{ kind: "terminal", seq: "1", draft_id: lettered.toUpperCase(), reason: "sent", command_id: null, terminated_at: "2026-12-01T00:00:00Z" }], next_after: "1", more: true };
+    return { changes: [reviewHead(2, lettered, lettered)], next_after: "2", more: false };
+  } });
+  await fixture.scheduler.poll();
+  expect(fixture.mutations.some(([command]) => command === "_worker_draft_finish_review_scan")).toBe(false);
+});
+
+it("accepts a paginated terminal followed by a close for the same draft", async () => {
+  const candidate = { draftId: DRAFT_ID, branchId: DRAFT_ID, revisionId: REVISION_ID, scanFence: SCAN_FENCE };
+  let calls = 0;
+  const fixture = draftSyncFixture({ candidates: [candidate], draftJson: async () => {
+    if (++calls === 1) return { changes: [], next_after: "0", more: false };
+    if (calls === 2) return { changes: [{ kind: "terminal", seq: "1", draft_id: DRAFT_ID, reason: "sent", command_id: null, terminated_at: "2026-12-01T00:00:00Z" }], next_after: "1", more: true };
+    return { changes: [{ kind: "branch_closed", seq: "2", draft_id: DRAFT_ID, branch_id: DRAFT_ID, reason: "superseded" }], next_after: "2", more: false };
+  } });
+  await fixture.scheduler.poll();
+  expect(fixture.mutations).toContainEqual(["_worker_draft_finish_review_scan", { candidates: [candidate], heads: [] }]);
+});
+
+it("forwards the scan fence unchanged in the private finish DTO", async () => {
+  const candidate = { draftId: DRAFT_ID, branchId: DRAFT_ID, revisionId: REVISION_ID, scanFence: SCAN_FENCE };
+  const fixture = draftSyncFixture({ candidates: [candidate], draftJson: async () => ({ changes: [], next_after: "0", more: false }) });
+  await fixture.scheduler.poll();
+  expect(fixture.mutations).toContainEqual(["_worker_draft_finish_review_scan", { candidates: [candidate], heads: [] }]);
+});
+
+it.each([
+  { label: "missing", value: undefined },
+  { label: "uppercase", value: SCAN_FENCE.toUpperCase() },
+  { label: "short", value: SCAN_FENCE.slice(1) },
+  { label: "long", value: `${SCAN_FENCE}0` },
+  { label: "non-hex", value: `${SCAN_FENCE.slice(1)}g` },
+  { label: "legacy decimal cursor", value: "0" },
+])("never finishes a candidate with a $label scan fence", async ({ value }) => {
+  const candidate = { draftId: DRAFT_ID, branchId: DRAFT_ID, revisionId: REVISION_ID, scanFence: value };
+  const fixture = draftSyncFixture({ candidates: [candidate], draftJson: async () => ({ changes: [], next_after: "0", more: false }) });
+  await fixture.scheduler.poll();
+  expect(fixture.mutations.some(([command]) => command === "_worker_draft_finish_review_scan")).toBe(false);
+});
+
+it("forwards duplicate receipts and the original non-null base", async () => {
+  const push = { ...pendingDraftPush, request: { ...pendingDraftPush.request, base_revision_id: DRAFT_ID } };
+  const fixture = draftSyncFixture({
+    pendingPushes: [push],
+    draftJson: async (path, request) => request.method === "PUT"
+      ? { revision_id: REVISION_ID, branch_id: DRAFT_ID, expires_at: "2026-12-01T00:00:00Z", conflict: false, duplicate: true }
+      : acceptedDraftPush(path, request),
+  });
+  await fixture.scheduler.poll();
+  expect(fixture.mutations).toContainEqual(["_worker_draft_record_push", expect.objectContaining({ baseRevisionId: DRAFT_ID, outcome: expect.objectContaining({ revisionId: REVISION_ID, duplicate: true }) })]);
+});
 
 function draftSyncFixture(overrides: {
   draftJson: (path: string, request: { method: string; body?: unknown; signal?: AbortSignal; limit?: number }) => Promise<unknown>;
@@ -1677,6 +1895,8 @@ function draftSyncFixture(overrides: {
   pendingPushes?: unknown[];
   pendingDiscards?: unknown[];
   pendingOutbox?: unknown[];
+  candidates?: unknown[];
+  cursor?: string;
   media?: { readCiphertext(file: string, expectedBytes: number, signal: AbortSignal): Promise<Uint8Array>; stageDownload(bytes: Uint8Array, signal: AbortSignal): Promise<string> };
 }) {
   const calls: string[] = [];
@@ -1695,7 +1915,9 @@ function draftSyncFixture(overrides: {
       if (command === "sync_work_status") return { pendingSeal: false, pendingApply: false, pendingSnapshot: false };
       if (command === "contact_repair_status") return { repairRequired: false };
       if (command === "pending_outbox") return { envelopes: pendingOutbox };
-      if (command === "_worker_draft_bootstrap_required") return { required: true };
+      if (command === "_worker_draft_bootstrap_required") return { required: overrides.cursor === undefined };
+      if (command === "_worker_draft_sync_cursor") return { cursor: overrides.cursor };
+      if (command === "_worker_draft_review_scan_candidates") return { candidates: overrides.candidates ?? [] };
       if (command === "_worker_draft_pending_uploads") return { uploads: overrides.pendingUploads ?? [] };
       if (command === "_worker_draft_pending_pushes") return { pushes: overrides.pendingPushes ?? [] };
       if (command === "_worker_draft_pending_discards") return { draftIds: overrides.pendingDiscards ?? [] };
@@ -1751,7 +1973,74 @@ const pendingDraftPush = {
 const acceptedDraftPush = async (_path: string, request: { method: string }) =>
   request.method === "GET"
     ? { changes: [], next_after: "0", more: false }
-    : { branch_id: DRAFT_ID, expires_at: "2026-12-01T00:00:00Z", conflict: false };
+    : { revision_id: REVISION_ID, branch_id: DRAFT_ID, expires_at: "2026-12-01T00:00:00Z", conflict: false, duplicate: false };
+
+it("passes push provenance to the worker", async () => {
+  const fixture = draftSyncFixture({ draftJson: acceptedDraftPush, pendingPushes: [pendingDraftPush] });
+  await fixture.scheduler.poll();
+  expect(fixture.mutations).toContainEqual(["_worker_draft_record_push", expect.objectContaining({
+    baseRevisionId: null, outcome: expect.objectContaining({ revisionId: REVISION_ID, duplicate: false }),
+  })]);
+});
+
+it("finishes a complete review scan with only latest candidate heads", async () => {
+  const candidate = { draftId: DRAFT_ID, branchId: DRAFT_ID, revisionId: REVISION_ID, scanFence: SCAN_FENCE };
+  const head = { kind: "head", seq: "1", draft_id: DRAFT_ID, branch_id: DRAFT_ID, revision_id: REVISION_ID, parent_revision_id: null, producer_device_id: DRAFT_ID, sealed_record: "AQ", attachment_ids: [], expires_at: "2026-12-01T00:00:00Z", accepted_at: "2026-12-01T00:00:00Z" };
+  let requests = 0;
+  const fixture = draftSyncFixture({
+    candidates: [candidate],
+    draftJson: async () => ++requests === 1
+      ? { changes: [], next_after: "0", more: false }
+      : { changes: [head], next_after: "1", more: false },
+  });
+  await fixture.scheduler.poll();
+  expect(fixture.mutations).toContainEqual(["_worker_draft_finish_review_scan", { candidates: [candidate], heads: [head] }]);
+  expect(fixture.mutations.filter(([command]) => command === "_worker_draft_apply_changes")).toHaveLength(0);
+});
+
+it("does not finish an incomplete review scan and continues discards", async () => {
+  const candidate = { draftId: DRAFT_ID, branchId: DRAFT_ID, revisionId: REVISION_ID, scanFence: SCAN_FENCE };
+  let requests = 0;
+  const fixture = draftSyncFixture({
+    candidates: [candidate], pendingDiscards: [DRAFT_ID],
+    draftJson: async () => ++requests === 1
+      ? { changes: [], next_after: "0", more: false }
+      : { changes: [], next_after: "0", more: true },
+  });
+  await fixture.scheduler.poll();
+  expect(fixture.mutations.some(([command]) => command === "_worker_draft_finish_review_scan")).toBe(false);
+  expect(fixture.calls).toContain(`discard:bound-transport:/v1/drafts/${DRAFT_ID}/discard`);
+});
+
+it("scans from zero without changing the incremental cursor and removes closed heads", async () => {
+  const candidate = { draftId: DRAFT_ID, branchId: DRAFT_ID, revisionId: REVISION_ID, scanFence: SCAN_FENCE };
+  const head = { kind: "head", seq: "1", draft_id: DRAFT_ID, branch_id: DRAFT_ID, revision_id: REVISION_ID, parent_revision_id: null, producer_device_id: DRAFT_ID, sealed_record: "AQ", attachment_ids: [], expires_at: "2026-12-01T00:00:00Z", accepted_at: "2026-12-01T00:00:00Z" };
+  const fixture = draftSyncFixture({
+    candidates: [candidate], cursor: "9",
+    draftJson: async path => path.includes("after=9") ? { changes: [], next_after: "9", more: false }
+      : path.includes("after=0") ? { changes: [head], next_after: "1", more: true }
+      : { changes: [{ kind: "branch_closed", seq: "2", draft_id: DRAFT_ID, branch_id: DRAFT_ID, reason: "resolved" }], next_after: "2", more: false },
+  });
+  await fixture.scheduler.poll();
+  expect(fixture.mutations).toContainEqual(["_worker_draft_finish_review_scan", { candidates: [candidate], heads: [] }]);
+  expect(fixture.mutations.some(([command]) => command === "_worker_draft_apply_changes" || command === "_worker_draft_finish_bootstrap")).toBe(false);
+});
+
+it("does not finish a cancelled review scan", async () => {
+  const candidate = { draftId: DRAFT_ID, branchId: DRAFT_ID, revisionId: REVISION_ID, scanFence: SCAN_FENCE };
+  let requests = 0;
+  let fixture: ReturnType<typeof draftSyncFixture>;
+  fixture = draftSyncFixture({
+    candidates: [candidate],
+    draftJson: async () => {
+      if (++requests === 1) return { changes: [], next_after: "0", more: false };
+      fixture.scheduler.stop();
+      return { changes: [], next_after: "0", more: false };
+    },
+  });
+  await expect(fixture.scheduler.poll()).rejects.toBeDefined();
+  expect(fixture.mutations.some(([command]) => command === "_worker_draft_finish_review_scan")).toBe(false);
+});
 
 it("checkpoints a draft push attempt before its PUT", async () => {
   const fixture = draftSyncFixture({ draftJson: acceptedDraftPush, pendingPushes: [pendingDraftPush] });

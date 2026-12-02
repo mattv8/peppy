@@ -74,6 +74,15 @@ export function selectDraftNotice(candidates: readonly DraftNoticeCandidate[]): 
 export function draftNoticeView(candidate: DraftNoticeCandidate): DraftNoticeView {
   switch (candidate.kind) {
     case "save-failed":
+      if (candidate.errorCode === "send-clear-conflict")
+        return {
+          kind: candidate.kind,
+          errorCode: candidate.errorCode,
+          message: "Your unsaved content is kept in this window. To reload the saved version, discard local changes.",
+          tone: "error",
+          role: "alert",
+          secondaryAction: "discard-local",
+        };
       if (candidate.errorCode === "not-found")
         return {
           kind: candidate.kind,

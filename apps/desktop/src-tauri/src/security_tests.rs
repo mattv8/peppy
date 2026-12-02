@@ -2597,8 +2597,8 @@ fn refused_sends_keep_the_revision_and_results_report_it() {
         ))
         .unwrap_err();
     assert_eq!(
-        (stale.code, stale.current_revision.as_deref()),
-        ("stale-draft", Some(draft.revision.as_str()))
+        (stale.code, stale.current_revision),
+        ("stale-draft", Some(draft.revision.parse::<u64>().unwrap()))
     );
     assert!(serde_json::to_string(&stale)
         .unwrap()
