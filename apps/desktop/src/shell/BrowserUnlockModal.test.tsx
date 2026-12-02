@@ -10,11 +10,43 @@ function openModal(overrides: Partial<DesktopBridge> = {}, mcpPending = false) {
   const bridge = { unlock_sync: vi.fn().mockResolvedValue(undefined), unlock_with_passphrase: vi.fn().mockResolvedValue({ remember: "skipped" }), ...overrides } as DesktopBridge;
   const onNotNow = vi.fn();
   const onResult = vi.fn();
-  render(<BrowserUnlockModal bridge={bridge} mcpPending={mcpPending} focusFallback={{ current: null }} onNotNow={onNotNow} onResult={onResult} />);
+  render(<BrowserUnlockModal variant="locked" bridge={bridge} mcpPending={mcpPending} focusFallback={{ current: null }} onNotNow={onNotNow} onResult={onResult} />);
   return { bridge, onNotNow, onResult };
 }
 
 describe("BrowserUnlockModal", () => {
+  it("handles the key-changed variant, dismissal, and wrong phrases", async () => {
+    const unlock = vi.fn().mockRejectedValue({ code: "unlock-failed" });
+    const cancel = vi.fn();
+    const bridge = { unlock_with_passphrase: unlock } as unknown as DesktopBridge;
+    render(<BrowserUnlockModal bridge={bridge} variant="key-changed" mcpPending focusFallback={{ current: null }} onCancel={cancel} />);
+    expect(screen.getByRole("heading", { name: "Unlock new messages" })).toBeVisible();
+    expect(screen.getByText(/Older messages stay readable/)).toBeVisible();
+    expect(screen.getByText(/AI client is waiting/)).toBeVisible();
+    expect(document.getElementById("browser-unlock-modal-form")).toHaveAttribute("data-unlock-variant", "key-changed");
+    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+    const input = screen.getByLabelText("Vault key phrase") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "phrase" } });
+    fireEvent.submit(document.getElementById("browser-unlock-modal-form")!);
+    expect(input.value).toBe("");
+    expect(await screen.findByText("That Vault key phrase didn't work. Use your current key phrase and try again.")).toBeVisible();
+    expect(unlock).toHaveBeenCalledWith("phrase", false);
+    fireEvent.keyDown(document, { key: "Escape" });
+    fireEvent.click(screen.getByText("Cancel"));
+    expect(cancel).toHaveBeenCalledTimes(2);
+  });
+
+  it("blocks key-changed dismissal while unlocking", () => {
+    const cancel = vi.fn();
+    const bridge = { unlock_with_passphrase: vi.fn().mockReturnValue(new Promise(() => {})) } as unknown as DesktopBridge;
+    render(<BrowserUnlockModal bridge={bridge} variant="key-changed" mcpPending={false} focusFallback={{ current: null }} onCancel={cancel} />);
+    fireEvent.change(screen.getByLabelText("Vault key phrase"), { target: { value: "phrase" } });
+    fireEvent.submit(document.getElementById("browser-unlock-modal-form")!);
+    expect(screen.getByText("Cancel")).toBeDisabled();
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(cancel).not.toHaveBeenCalled();
+  });
+
   it("provides MCP context without dismissing on Escape", () => {
     const { onNotNow } = openModal({}, true);
     expect(screen.getByText(/AI client is waiting/)).toBeInTheDocument();

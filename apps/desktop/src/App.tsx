@@ -2053,8 +2053,10 @@ function SettingsView({
           )}
           {syncText}
         </p>
+        {browserHost && encryption === "mismatch" && <p id="settings-sync-key-changed-note" className="settings-note">Your vault's key was changed on another device. Unlock to read new messages.</p>}
         {canUnlock && (
           <button
+            id={browserHost ? "settings-sync-unlock" : undefined}
             className="secondary-button"
             disabled={Boolean(pendingAction)} aria-busy={actionPending("unlock") || undefined}
             onClick={() => void runAction("unlock")}
@@ -2376,8 +2378,11 @@ function AccountDeletionResultDialog({ result, onDone }: { result: { outcome: "d
 
 /* ------------------------------------------------------------------ app */
 
-function browserVaultLocked(browserHost: boolean, loading: boolean, showSetup: boolean, snapshot: DesktopSnapshot | null) {
-  return browserHost && !loading && !showSetup && snapshot?.mode === "browser" && snapshot.encryption.state === "locked";
+function browserUnlockVariant(browserHost: boolean, loading: boolean, showSetup: boolean, snapshot: DesktopSnapshot | null): "locked" | "key-changed" | null {
+  if (!browserHost || loading || showSetup || snapshot?.mode !== "browser") return null;
+  if (snapshot.encryption.state === "locked") return "locked";
+  if (snapshot.encryption.state === "mismatch") return "key-changed";
+  return null;
 }
 
 function mcpWaitingNotice(snapshot: DesktopSnapshot, timedOut: boolean) {
@@ -5556,7 +5561,14 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       await bridge.configure_server(origin);
       onConfigured?.();
     }
-    else await bridge.unlock_sync();
+    else if (browserHost && bridge.unlock_with_passphrase) {
+      if (unlockVariant === "locked") setUnlockDeferred(false);
+      else if (unlockVariant === "key-changed") {
+        keyChangedOpener.current = document.getElementById("settings-sync-unlock");
+        setKeyChangedOpen(true);
+      }
+      return;
+    } else await bridge.unlock_sync();
     await refresh();
   };
   const lock = bridge.lock_sync?.bind(bridge);
@@ -5785,11 +5797,17 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   const [ribbonBilling, setRibbonBilling] = useState<(RibbonBillingFacts & { identityKey: string }) | null>(null);
   const accountNoticeKind = accountNotice.notice?.kind ?? null;
   const [unlockDeferred, setUnlockDeferred] = useState(false);
+  const [keyChangedOpen, setKeyChangedOpen] = useState(false);
+  const keyChangedOpener = useRef<HTMLElement | null>(null);
   const [rememberFailure, setRememberFailure] = useState(false);
   const [approvalTimedOut, setApprovalTimedOut] = useState(false);
   const needsServerSetup = snapshot?.connection.errorCode === "server-required" || snapshot?.connection.errorCode === "credentials-required";
   const showSetup = Boolean(snapshot && (revoked || addingPhone || initialEnrollmentActive || (!selected && (needsServerSetup || (ownerWithoutPhone(snapshot) && phoneDeferredOrigin !== snapshot.connection.origin && !phoneSetupDeferred(snapshot.connection.origin)) || (browserHost && snapshot.mode === "browser" && snapshot.encryption.state === "preview")))));
-  const browserLocked = browserVaultLocked(browserHost, loading, showSetup, snapshot);
+  const unlockVariant = browserUnlockVariant(browserHost, loading, showSetup, snapshot);
+  const browserLocked = unlockVariant === "locked";
+  useEffect(() => {
+    if (unlockVariant !== "key-changed") setKeyChangedOpen(false);
+  }, [unlockVariant]);
   const mcpNotice = mcpAuthorizationId && snapshot && !browserLocked ? mcpWaitingNotice(snapshot, approvalTimedOut) : null;
   const waitingForApprovalScope = Boolean(mcpAuthorizationId && snapshot?.encryption.state === "unlocked" && snapshot.deviceRole === "owner" && !snapshot.sessionScopeId);
   useEffect(() => {
@@ -5850,7 +5868,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   const canUnlock = snapshot?.mode === "native"
     ? snapshot.encryption.state !== "unlocked" && nativeCredentialed
     : browserHost && snapshot?.mode === "browser" && (snapshot.encryption.state === "locked" || snapshot.encryption.state === "mismatch");
-  const canRecoverNativeSync = canUnlock || nativeCredentialed;
+  const canRecoverNativeSync = browserHost && bridge.unlock_with_passphrase ? Boolean(unlockVariant) : canUnlock || nativeCredentialed;
   const narrowConversationListMode = narrowBrowserViewport && !showSetup && activeView === "conversations";
   const showingMobileConversationList = narrowConversationListMode && (!selected || mobileConversationListOpen);
   const hideThreadList = settingsOpen || notificationsOpen || contactsOpen || (narrowConversationListMode ? !showingMobileConversationList : listCollapsed);
@@ -6847,10 +6865,11 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       <SystemRibbonAnnouncement model={systemRibbon} />
       {appNoticeBanner}
       {syncProgressBanner}
-      {browserLocked && !unlockDeferred && <BrowserUnlockModal bridge={bridge} mcpPending={Boolean(mcpAuthorizationId)} focusFallback={mainRef} onNotNow={() => setUnlockDeferred(true)} onResult={result => { if (result.remember === "failed") setRememberFailure(true); }} />}
+      {browserLocked && !unlockDeferred && <BrowserUnlockModal variant="locked" bridge={bridge} mcpPending={Boolean(mcpAuthorizationId)} focusFallback={mainRef} onNotNow={() => setUnlockDeferred(true)} onResult={result => { if (result.remember === "failed") setRememberFailure(true); }} />}
+      {unlockVariant === "key-changed" && keyChangedOpen && <BrowserUnlockModal variant="key-changed" bridge={bridge} mcpPending={Boolean(mcpAuthorizationId)} focusFallback={mainRef} opener={keyChangedOpener} onCancel={() => setKeyChangedOpen(false)} />}
       {browserLocked && unlockDeferred && <div id="browser-locked-notice" className="app-notice-row" data-app-notice-severity="warning" role="status"><p>{mcpAuthorizationId ? "An AI client is waiting for your approval. Unlock Peppy to review it." : "Peppy is locked. Unlock to read and send messages."}</p><button id="browser-locked-notice-unlock" type="button" className="secondary-button" onClick={() => setUnlockDeferred(false)}>Unlock</button></div>}
       {rememberFailure && !browserLocked && <div id="browser-unlock-remember-failed" className="app-notice-row" data-app-notice-severity="warning" role="status"><p>Peppy couldn't remember your key phrase on this browser, so you'll be asked again next time.</p><button id="browser-unlock-remember-failed-dismiss" className="app-notice-dismiss" type="button" onClick={() => setRememberFailure(false)}>Dismiss</button></div>}
-      {mcpNotice && snapshot && <div id="mcp-authorization-waiting" className="app-notice-row" role="status" data-mcp-authorization-waiting={mcpNotice.state} data-app-notice-severity={mcpNotice.state === "timed-out" ? "warning" : undefined}><p>{mcpNotice.message}</p>{browserHost && snapshot.mode === "browser" && snapshot.encryption.state === "mismatch" && <button id="mcp-authorization-mismatch-unlock" type="button" className="secondary-button" onClick={() => void bridge.unlock_sync().catch(() => setNotice("Peppy couldn't unlock. Try again."))}>Unlock</button>}<button className="app-notice-dismiss" type="button" onClick={dismissMcpAuthorization}>Dismiss</button></div>}
+      {mcpNotice && snapshot && <div id="mcp-authorization-waiting" className="app-notice-row" role="status" data-mcp-authorization-waiting={mcpNotice.state} data-app-notice-severity={mcpNotice.state === "timed-out" ? "warning" : undefined}><p>{mcpNotice.message}</p>{browserHost && snapshot.mode === "browser" && snapshot.encryption.state === "mismatch" && (!bridge.unlock_with_passphrase || unlockVariant === "key-changed") && <button id="mcp-authorization-mismatch-unlock" type="button" className="secondary-button" onClick={event => { if (bridge.unlock_with_passphrase) { if (unlockVariant === "key-changed") { keyChangedOpener.current = event.currentTarget; setKeyChangedOpen(true); } } else void bridge.unlock_sync().catch(() => setNotice("Peppy couldn't unlock. Try again.")); }}>Unlock</button>}<button className="app-notice-dismiss" type="button" onClick={dismissMcpAuthorization}>Dismiss</button></div>}
       {mcpAuthorizationId && snapshot?.encryption.state === "unlocked" && snapshot.deviceRole === "owner" && snapshot.sessionScopeId && <McpAuthorizationConsent key={`${snapshot.sessionScopeId}:${mcpAuthorizationId}`} authorizationId={mcpAuthorizationId} browserHost={browserHost} sessionKey={snapshot.sessionScopeId} focusFallback={mainRef} onClose={dismissMcpAuthorization} />}
       <div ref={desktopBodyRef} id="desktop-body" className="desktop-layout">
         {navigationPosition === "side-rail" && <Panel
