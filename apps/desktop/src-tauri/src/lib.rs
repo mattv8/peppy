@@ -73,6 +73,8 @@ mod recents;
 mod recents_command_tests;
 #[cfg(test)]
 mod revision_fixture_tests;
+#[cfg(test)]
+mod scoped_snapshot_tests;
 mod search_history;
 mod secure_store;
 #[cfg(test)]
