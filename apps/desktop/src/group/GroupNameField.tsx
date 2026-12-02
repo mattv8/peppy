@@ -11,7 +11,7 @@ type GroupNameFieldProps = {
 
 /**
  * Optional group name for a new conversation with two or more recipients. Renders nothing for a
- * one-to-one draft. The help line says whether the name can reach Google Messages.
+ * one-to-one draft. The pill identifies the group route.
  */
 export function GroupNameField({ value, onChange, recipientCount, rcsLinked }: GroupNameFieldProps) {
   if (recipientCount < 2) return null;
@@ -19,10 +19,8 @@ export function GroupNameField({ value, onChange, recipientCount, rcsLinked }: G
   return <>
     <label id="new-group-name-row" className="recipient-group-name">
       <span aria-hidden="true">{peppyCopy.group_name_row_label}</span>
-      <input id="new-group-name" type="text" maxLength={GROUP_NAME_MAX_LENGTH} aria-label={label} placeholder={label} autoComplete="off" aria-describedby="new-group-help" value={value} onChange={(event) => onChange(event.currentTarget.value)} />
+      <input id="new-group-name" type="text" maxLength={GROUP_NAME_MAX_LENGTH} aria-label={label} placeholder={label} autoComplete="off" aria-describedby="new-group-kind" value={value} onChange={(event) => onChange(event.currentTarget.value)} />
+      <span id="new-group-kind" className="recipient-group-tag" data-recipient-group>{rcsLinked ? peppyCopy.group_tag_group : peppyCopy.group_tag_mms}</span>
     </label>
-    <p id="new-group-help" className="recipient-chip-hint" data-group-name-help={rcsLinked ? "rcs" : "mms"}>
-      {rcsLinked ? peppyCopy.group_name_help_rcs : peppyCopy.group_name_help_mms}
-    </p>
   </>;
 }

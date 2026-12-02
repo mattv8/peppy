@@ -303,7 +303,6 @@ export type RecipientChipInputProps = {
   chipsId?: string;
   hintId?: string;
   errorId?: string;
-  showGroupTag?: boolean;
   id?: string;
   inputRef?: Ref<HTMLInputElement>;
   /** Marks the input invalid for an owning form's field error (aria-invalid). */
@@ -373,7 +372,6 @@ export function RecipientChipInput({
   chipsId,
   hintId,
   errorId,
-  showGroupTag = false,
   id,
   inputRef: externalInputRef,
   invalid = false,
@@ -495,19 +493,7 @@ export function RecipientChipInput({
   const rootClass = ["recipient-chip-input", variant === "standalone" ? "recipient-chip-input--standalone" : undefined].filter(Boolean).join(" ");
   const describedByIds = [resolvedHintId, error ? resolvedErrorId : undefined, describedBy].filter(Boolean).join(" ");
 
-  return <div className={rootClass} id={id} data-recipient-chip-input>
-    <ul id={resolvedChipsId} aria-label={listLabel}>
-      {recipients.map((recipient) => <li key={recipient.id} data-recipient-id={recipient.id} className="recipient-chip">
-        <ContactAvatar seed={recipient.avatarSeed ?? seedKey(recipient.id)} photoDataUrl={recipient.avatarUrl} name={recipient.avatarName} size={18} className="recipient-avatar" />
-        <span className="recipient-chip-label">{recipientLabel(recipient.label)}</span>
-        <button type="button" data-recipient-remove aria-label={`Remove ${recipientLabel(recipient.label)}`} title={`Remove ${recipientLabel(recipient.label)}`} onPointerDown={() => { skipBlurCommitRef.current = true; }} onClick={() => {
-          onCommit(recipients.filter((item) => item.id !== recipient.id).map((item) => item.id));
-          inputRef.current?.focus();
-          skipBlurCommitRef.current = false;
-        }}><X size={12} aria-hidden /></button>
-      </li>)}
-    </ul>
-    <input
+  const input = <input
       ref={setInputRef}
       aria-label={inputLabel}
       aria-controls={suggestionRows.length ? suggestionListId : undefined}
@@ -518,7 +504,6 @@ export function RecipientChipInput({
       autoComplete="tel"
       inputMode="tel"
       placeholder={recipients.length ? placeholder : emptyPlaceholder}
-      size={Math.min(Math.max(value.length, recipients.length ? 3 : 16), 24)}
       value={value}
       onChange={(event) => updateValue(event.target.value, event.target.selectionStart, (event.nativeEvent as InputEvent).isComposing)}
       onKeyDown={(event) => {
@@ -565,7 +550,21 @@ export function RecipientChipInput({
         event.preventDefault();
         commitTokens(`${value}${pasted}`, true);
       }}
-    />
+    />;
+
+  return <div className={rootClass} id={id} data-recipient-chip-input>
+    <ul id={resolvedChipsId} aria-label={listLabel} role={variant === "inline" ? "list" : undefined}>
+      {recipients.map((recipient) => <li key={recipient.id} data-recipient-id={recipient.id} className="recipient-chip" role={variant === "inline" ? "listitem" : undefined}>
+        <ContactAvatar seed={recipient.avatarSeed ?? seedKey(recipient.id)} photoDataUrl={recipient.avatarUrl} name={recipient.avatarName} size={18} className="recipient-avatar" />
+        <span className="recipient-chip-label">{recipientLabel(recipient.label)}</span>
+        <button type="button" data-recipient-remove aria-label={`Remove ${recipientLabel(recipient.label)}`} title={`Remove ${recipientLabel(recipient.label)}`} onPointerDown={() => { skipBlurCommitRef.current = true; }} onClick={() => {
+          onCommit(recipients.filter((item) => item.id !== recipient.id).map((item) => item.id));
+          inputRef.current?.focus();
+          skipBlurCommitRef.current = false;
+        }}><X size={12} aria-hidden /></button>
+      </li>)}
+    </ul>
+    {input}
     {suggestionRows.length > 0 && <ul id={suggestionListId} role="listbox" aria-label="Contact suggestions" className="recipient-suggestions" data-recipient-suggestions>
       {suggestionRows.map(({ suggestion, rowId }, index) => <li key={rowId} id={recipientSuggestionOptionId(suggestionListId, rowId)} role="option" aria-selected={index === activeSuggestion} data-suggestion-address={suggestion.id} onMouseDown={(event) => {
         event.preventDefault();
@@ -575,7 +574,6 @@ export function RecipientChipInput({
         <span className="recipient-suggestion-copy"><b>{suggestion.label}</b>{suggestion.detail && <small>{suggestion.detail}</small>}</span>
       </li>)}
     </ul>}
-    {showGroupTag && recipients.length > 1 && <span className="recipient-group-tag" data-recipient-group>Group · MMS</span>}
     <span id={resolvedHintId} className={hintVisible ? "recipient-chip-hint" : "sr-only"}>{hint}</span>
     {error && <span id={resolvedErrorId} className="recipient-error" role="alert">{error}</span>}
   </div>;
@@ -592,6 +590,8 @@ export function RecipientPanel({
   searchContacts,
   onSuggestionChosen,
   nameField,
+  stageStatus,
+  onBottomClearanceChange,
 }: {
   recipients: RecipientChip[];
   onCommit(ids: string[]): void;
@@ -605,14 +605,21 @@ export function RecipientPanel({
   onSuggestionChosen?(suggestion: RecipientSuggestion): void;
   /** Optional row under the recipient chips, such as the group name field. */
   nameField?: ReactNode;
+  /** Optional status shown in the open stage area beside the panel, such as history loading. */
+  stageStatus?: ReactNode;
+  /** Reports how many pixels the panel covers at the bottom of its boundary, or 0 when it sits in the upper half. */
+  onBottomClearanceChange?(pixels: number): void;
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
   const panelRef = useRef<HTMLElement>(null);
+  const statusRef = useRef<HTMLDivElement>(null);
   const boundaryRef = useRef<HTMLElement>(null);
   const [dimensions, setDimensions] = useState({ boundaryWidth: 0, boundaryHeight: 0, panelWidth: 0, panelHeight: 0 });
+  const [statusHeight, setStatusHeight] = useState<number | null>(null);
   const [livePosition, setLivePosition] = useState<RecipientPosition | null>(null);
   const [dragging, setDragging] = useState(false);
   const latestCommittedPositionRef = useRef<RecipientPosition | null>(null);
+  const lastBottomClearanceRef = useRef<number | null>(null);
   const controlledPositionRef = useRef<RecipientPosition | null>(null);
   const dragRef = useRef<{
     pointerId: number;
@@ -632,6 +639,11 @@ export function RecipientPanel({
     boundaryRef.current = boundary;
     const boundaryRect = boundary.getBoundingClientRect();
     const panelRect = panel.getBoundingClientRect();
+    const status = statusRef.current;
+    if (status) {
+      const height = status.getBoundingClientRect().height;
+      if (Number.isFinite(height)) setStatusHeight(height);
+    }
     const next = {
       boundaryWidth: boundaryRect.width,
       boundaryHeight: boundaryRect.height,
@@ -644,14 +656,19 @@ export function RecipientPanel({
   };
   useLayoutEffect(() => {
     measure();
+    window.addEventListener("resize", measure);
     const boundary = boundaryRef.current;
     const panel = panelRef.current;
-    if (!boundary || !panel || typeof ResizeObserver === "undefined") return;
+    if (!boundary || !panel || typeof ResizeObserver === "undefined") return () => window.removeEventListener("resize", measure);
     const observer = new ResizeObserver(measure);
     observer.observe(boundary);
     observer.observe(panel);
-    return () => observer.disconnect();
-  }, [bottomOffset, recipients.length]);
+    if (statusRef.current) observer.observe(statusRef.current);
+    return () => {
+      window.removeEventListener("resize", measure);
+      observer.disconnect();
+    };
+  }, [bottomOffset, recipients.length, Boolean(stageStatus)]);
 
   const hasBounds = (current = dimensions) => current.boundaryWidth > 0 && current.boundaryHeight > 0 && current.panelWidth > 0 && current.panelHeight > 0;
   const clamp = (candidate: RecipientPosition, current = dimensions): RecipientPosition => !hasBounds(current) ? candidate : {
@@ -666,6 +683,21 @@ export function RecipientPanel({
     latestCommittedPositionRef.current = { ...position };
   }
   const displayedPosition = clamp(livePosition ?? position ?? defaultPosition);
+  useLayoutEffect(() => {
+    if (!hasBounds() || !onBottomClearanceChange) return;
+    const clearance = displayedPosition.y + dimensions.panelHeight / 2 > dimensions.boundaryHeight / 2
+      ? Math.round(dimensions.boundaryHeight - displayedPosition.y)
+      : 0;
+    if (lastBottomClearanceRef.current === clearance) return;
+    lastBottomClearanceRef.current = clearance;
+    onBottomClearanceChange(clearance);
+  }, [dimensions, displayedPosition.y, onBottomClearanceChange]);
+  const gapAbove = displayedPosition.y;
+  const gapBelow = Math.max(dimensions.boundaryHeight - displayedPosition.y - dimensions.panelHeight, 0);
+  const useBelow = gapBelow > gapAbove;
+  const largestGap = useBelow ? gapBelow : gapAbove;
+  const statusMeasured = hasBounds() && statusHeight !== null;
+  const statusTop = useBelow ? displayedPosition.y + dimensions.panelHeight + gapBelow / 2 : gapAbove / 2;
   const currentBounds = () => {
     const panel = panelRef.current;
     const boundary = boundaryForPanel(panel);
@@ -732,7 +764,9 @@ export function RecipientPanel({
     onPositionChange(next);
   };
 
-  return <section
+  return <>
+    {stageStatus && <div id="recipient-stage-status" ref={statusRef} data-fits={statusMeasured && largestGap < statusHeight ? "false" : undefined} style={{ top: statusMeasured ? statusTop : "50%" }}>{stageStatus}</div>}
+    <section
       id="draft-recipients"
       ref={panelRef}
       aria-label="Message recipients"
@@ -761,14 +795,16 @@ export function RecipientPanel({
         onSuggestionChosen={onSuggestionChosen}
         onPendingChange={onPendingChange}
         hint={hint}
+        placeholder="Add another"
+        emptyPlaceholder="Name or phone number"
         chipsId="recipient-chips"
         hintId="draft-recipients-hint"
         errorId="draft-recipients-error"
-        showGroupTag
         inputRef={inputRef}
       />
       {nameField}
-    </section>;
+    </section>
+  </>;
 }
 
 const GSM_BASIC_CHARACTERS = new Set(

@@ -645,7 +645,6 @@ describe("desktop UI controls", () => {
     fireEvent.keyDown(input, { key: "Enter" });
 
     expect(committed).toHaveBeenCalledWith(["aurora", "+12025550100"]);
-    expect(screen.queryByText("Group · MMS")).not.toBeInTheDocument();
   });
 
   it("removes standalone recipient chips by Backspace and remove button", () => {
@@ -1188,6 +1187,76 @@ describe("desktop UI controls", () => {
     expect(screen.getByLabelText("Message")).toHaveStyle({ height: "176px" });
   });
 
+  it("uses panel-specific placeholders without a size attribute", () => {
+    const { unmount } = renderRecipientPanel();
+    expect(screen.getByLabelText("Recipients")).toHaveAttribute("placeholder", "Name or phone number");
+    expect(screen.getByLabelText("Recipients")).not.toHaveAttribute("size");
+    unmount();
+    renderRecipientPanel({ recipients: [{ id: "one", label: "One" }] });
+    expect(screen.getByLabelText("Recipients")).toHaveAttribute("placeholder", "Add another");
+  });
+
+  it("keeps only recipients in the inline list and the input outside both variants' lists", () => {
+    const { container, unmount } = renderRecipientPanel({ recipients: [{ id: "one", label: "One" }, { id: "two", label: "Two" }] });
+    const list = container.querySelector("#recipient-chips")!;
+    expect(list).toHaveAttribute("role", "list");
+    expect(list.querySelector("[data-recipient-id='one']")).toBeInTheDocument();
+    expect(list.querySelector("[data-recipient-id='two']")).toBeInTheDocument();
+    expect(list.querySelectorAll("li")).toHaveLength(2);
+    list.querySelectorAll("li").forEach((item) => expect(item).toHaveAttribute("role", "listitem"));
+    expect(list).not.toContainElement(screen.getByLabelText("Recipients"));
+    unmount();
+    const standalone = render(<RecipientChipInput variant="standalone" recipients={[]} onCommit={() => {}} />);
+    expect(standalone.container.querySelector("ul")).not.toContainElement(screen.getByLabelText("Recipients"));
+  });
+
+  it("reports bottom clearance only after measurement and when it changes", () => {
+    const changed = vi.fn();
+    const { rerender } = renderRecipientPanel({ position: null, onBottomClearanceChange: changed }, true);
+    expect(changed).toHaveBeenLastCalledWith(48);
+    rerender(<div id="conversation-stage"><div id="recipient-rail-layer"><RecipientPanel
+      recipients={[]} onCommit={() => {}} position={{ x: 20, y: 10 }} onPositionChange={() => {}}
+      onBottomClearanceChange={changed}
+    /></div></div>);
+    expect(changed).toHaveBeenLastCalledWith(0);
+    expect(changed).toHaveBeenCalledTimes(2);
+  });
+
+  it("renders stage status before bounds are measured", () => {
+    const changed = vi.fn();
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+      width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0, x: 0, y: 0, toJSON: () => ({}),
+    } as DOMRect);
+    const { container } = render(<div id="recipient-rail-layer"><RecipientPanel
+      recipients={[]} onCommit={() => {}} position={null} onPositionChange={() => {}}
+      stageStatus={<span>Loading</span>} onBottomClearanceChange={changed}
+    /></div>);
+    expect(container.querySelector("#recipient-stage-status")).toHaveTextContent("Loading");
+    expect(changed).not.toHaveBeenCalled();
+  });
+
+  it("places the stage status in the larger gap and omits it when unset", () => {
+    const { container, unmount } = renderRecipientPanel({ stageStatus: <span role="status">Loading</span> }, true);
+    const status = container.querySelector("#recipient-stage-status");
+    expect(status).toHaveStyle({ top: "145px" });
+    expect(status).not.toHaveAttribute("data-fits", "false");
+    expect(screen.getByRole("status")).toHaveTextContent("Loading");
+    unmount();
+    const withoutStatus = renderRecipientPanel({}, true);
+    expect(withoutStatus.container.querySelector("#recipient-stage-status")).not.toBeInTheDocument();
+  });
+
+  it("hides a measured stage status when neither gap fits", () => {
+    const { container } = renderRecipientPanel({ position: { x: 20, y: 20 }, stageStatus: <span>Loading</span> }, true);
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const height = this.id === "recipient-rail-layer" ? 80 : 40;
+      return { width: 400, height, top: 0, left: 0, right: 400, bottom: height, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+    });
+    fireEvent(window, new Event("resize"));
+    const status = container.querySelector("#recipient-stage-status")!;
+    expect(status).toHaveAttribute("data-fits", "false");
+  });
+
   it("formats a pending recipient without committing until a commit action", () => {
     const committed = vi.fn();
     renderRecipientPanel({ onCommit: committed });
@@ -1330,7 +1399,6 @@ describe("desktop UI controls", () => {
     fireEvent.click(screen.getByRole("button", { name: "Remove One" }));
     expect(committed).toHaveBeenLastCalledWith(["two"]);
     expect(input).toHaveFocus();
-    expect(screen.getByText("Group · MMS")).toBeInTheDocument();
   });
 
   it("removes the last chip by its stored id with an empty recipient commit", () => {
@@ -1423,14 +1491,6 @@ describe("desktop UI controls", () => {
     rerender(<div id="conversation-stage"><div id="recipient-rail-layer"><RecipientPanel recipients={[{ id: "one", label: "One" }]} onCommit={() => {}} position={{ x: 20, y: 180 }} onPositionChange={changed} /></div></div>);
     expect(document.getElementById("draft-recipients")).toHaveStyle({ top: "40px" });
     expect(changed).not.toHaveBeenCalled();
-  });
-
-  it("binds recipient input sizing to its compact and empty placeholders", () => {
-    const { rerender } = renderRecipientPanel();
-    const input = screen.getByLabelText("Recipients");
-    expect(input).toHaveAttribute("size", "16");
-    rerender(<div id="conversation-stage"><RecipientPanel recipients={[{ id: "one", label: "One" }]} onCommit={() => {}} position={{ x: 20, y: 30 }} onPositionChange={() => {}} /></div>);
-    expect(screen.getByLabelText("Recipients")).toHaveAttribute("size", "3");
   });
 
   it("preserves a supplied position until geometry is measurable", () => {
