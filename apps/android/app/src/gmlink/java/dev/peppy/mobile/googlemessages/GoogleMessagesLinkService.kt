@@ -335,11 +335,11 @@ class GoogleMessagesLinkService : Service() {
         }
         RcsMediaSendCoordinator(mediaFiles, mediaQueue, core, RcsMediaSendGoAdapter(lease), { mediaCommand, index, onRefusalRecorded ->
             runNativeRcsSend(mediaCommand, index, onRefusalRecorded)
-        }, now) {
+        }, now, statusChanged = {
             GatewayWork.enqueueAfterCapture(applicationContext, GatewayEnqueueCause.RCS_MEDIA)
             // Continue only after the coordinator has durably settled this index.
             mediaRcsSendWork.start()
-        }.submit(attachment)
+        }, rediscover = { mediaRcsSendWork.start() }).submit(attachment)
     }
 
     private fun runMediaRcsReceive(messageId: String, attachmentIndex: UInt) {

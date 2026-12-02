@@ -452,4 +452,58 @@ class MmsDispatcherTest : GatewayTestBase() {
         assertTrue(restartedCarrier.calls.isEmpty())
     }
 
+    /** A JPEG larger than the fit threshold, so every send with a 50 KB limit needs a fit preparation. */
+    private fun largeJpeg(): File = File.createTempFile("large", ".jpg").apply { writeBytes(ByteArray(100 * 1024)); deleteOnExit() }
+
+    private fun fittingDispatcher(client: NativeClient, carrier: MmsCarrier, encoder: (File, Int, Int, File) -> File) =
+        MmsDispatcher(context, client, carrier, routes, true, true, { generous.copy(maximumPduBytes = 50L * 1024) }, fitEncoder = encoder)
+
+    @Test
+    fun fitSavedBeforeAFailedFinalWriteAsksForAnotherPass() {
+        val client = enrollAndUnlock()
+        queueMms(client, "", listOf("+15551234567"), largeJpeg(), mediaType = "image/jpeg")
+        queueMms(client, "", listOf("+15557654321"), largeJpeg(), mediaType = "image/jpeg")
+        val carrier = FakeMmsCarrier()
+        val encoder = { _: File, _: Int, _: Int, destination: File ->
+            destination.writeBytes(ByteArray(500))
+            // A directory at <commandId>.pdu makes the final write fail after the fit has been saved.
+            File(context.filesDir, "mms-pdu/${destination.parentFile!!.name}.pdu").mkdirs()
+            destination
+        }
+
+        val summary = fittingDispatcher(client, carrier, encoder).dispatch(limit = 1)
+
+        assertTrue(carrier.calls.isEmpty())
+        assertEquals(0, summary.submitted + summary.refusedBeforeCarrier)
+        assertTrue("the saved fit is reusable by the next pass", summary.moreRemaining)
+    }
+
+    @Test
+    fun exhaustedTransientFitsWithNothingDurableDoNotAskForAnotherPass() {
+        val client = enrollAndUnlock()
+        queueMms(client, "", listOf("+15551234567"), largeJpeg(), mediaType = "image/jpeg")
+        queueMms(client, "", listOf("+15557654321"), largeJpeg(), mediaType = "image/jpeg")
+        val carrier = FakeMmsCarrier()
+        val encoder = { _: File, _: Int, _: Int, _: File -> throw java.io.IOException("encoder unavailable") }
+
+        val summary = fittingDispatcher(client, carrier, encoder).dispatch(limit = 1)
+
+        assertTrue(carrier.calls.isEmpty())
+        assertEquals(0, summary.submitted)
+        assertEquals(0, summary.refusedBeforeCarrier)
+        assertFalse("transient fits delete their work; repeating them gains nothing", summary.moreRemaining)
+    }
+
+    @Test
+    fun permitBudgetStillAsksForAnotherPassWhenMoreCommandsRemain() {
+        val client = enrollAndUnlock()
+        queueMms(client, "first", listOf("+15551234567", "+15557654321"))
+        queueMms(client, "second", listOf("+15551112222", "+15553334444"))
+        val carrier = FakeMmsCarrier()
+
+        val summary = dispatcher(client, carrier).dispatch(limit = 1)
+
+        assertEquals(1, summary.submitted)
+        assertTrue(summary.moreRemaining)
+    }
 }

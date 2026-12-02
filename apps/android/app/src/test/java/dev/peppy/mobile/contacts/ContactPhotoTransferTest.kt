@@ -94,6 +94,57 @@ class ContactPhotoTransferTest {
         assertTrue(fake.removed.isEmpty())
     }
 
+    @Test fun registrationsThatAllConflictDoNotAskForAnotherPassEvenWhenMoreRowsRemain() {
+        val fake = fakeClient(JSONObject().put("registrations", registrationRows(21)).toString())
+        var requests = 0
+        LoopbackHttpServer { requests++; LoopbackHttpServer.Response(409, "{}") }.use { server ->
+            assertFalse(ContactPhotoTransfer(fake.client, GatewayHttp(server.origin, "token")).run())
+        }
+        assertEquals("only the first page of registrations is attempted", 20, requests)
+        assertEquals(0, fake.acks)
+    }
+
+    @Test fun oneAcknowledgedRegistrationKeepsTheContinuationWhenMoreRowsRemain() {
+        val fake = fakeClient(JSONObject().put("registrations", registrationRows(21)).toString())
+        var requests = 0
+        LoopbackHttpServer { requests++; LoopbackHttpServer.Response(if (requests == 1) 200 else 409, "{}") }.use { server ->
+            assertTrue(ContactPhotoTransfer(fake.client, GatewayHttp(server.origin, "token")).run())
+        }
+        assertEquals(1, fake.acks)
+    }
+
+    @Test fun reclaimsBehindTheReplayFloorDoNotAskForAnotherPass() {
+        val fake = fakeClient(JSONObject().put("reclaims", reclaimRows(11, releaseAfter = "99")).toString())
+        var deletes = 0
+        LoopbackHttpServer { request ->
+            if (request.method == "GET") LoopbackHttpServer.Response(200, """{"compaction_supported":true,"compaction_generation":"2","replay_floor_cursor":"3"}""")
+            else { deletes++; LoopbackHttpServer.Response(204) }
+        }.use { server ->
+            assertFalse(ContactPhotoTransfer(fake.client, GatewayHttp(server.origin, "token")).run())
+        }
+        assertEquals(0, deletes)
+        assertEquals(0, fake.acks)
+    }
+
+    @Test fun acknowledgedReclaimsKeepTheContinuationWhenMoreRowsRemain() {
+        val fake = fakeClient(JSONObject().put("reclaims", reclaimRows(11, releaseAfter = "1")).toString())
+        LoopbackHttpServer { request ->
+            if (request.method == "GET") LoopbackHttpServer.Response(200, """{"compaction_supported":true,"compaction_generation":"2","replay_floor_cursor":"3"}""")
+            else LoopbackHttpServer.Response(204)
+        }.use { server ->
+            assertTrue(ContactPhotoTransfer(fake.client, GatewayHttp(server.origin, "token")).run())
+        }
+        assertEquals(10, fake.acks)
+    }
+
+    private fun registrationRows(count: Int) = JSONArray().apply { repeat(count) { put(registrationRow("envelope-$it")) } }
+
+    private fun reclaimRows(count: Int, releaseAfter: String) = JSONArray().apply {
+        repeat(count) {
+            put(JSONObject().put("attachment_id", attachmentId).put("remote_object_id", attachmentId).put("release_after_cursor", releaseAfter))
+        }
+    }
+
     private fun registrationRow(envelopeId: String) = JSONObject().put("envelope_id", envelopeId).put("attachment_id", attachmentId)
         .put("producer_device_id", "device").put("producer_sequence", "1")
 

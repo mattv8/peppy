@@ -210,8 +210,9 @@ internal class RcsMediaReceiveCoordinator(
     private fun mark(lease: RcsMediaTransferQueue.Lease, task: NativePendingRcsMediaReceive, scope: GatewayAccountHost.AttachmentStorageScope, state: String) {
         lease.publish {
             if (valid(lease, scope)) {
-                client.gatewayMarkRcsMediaDownloadState(task.messageId, task.attachmentIndex, state)
-                if (task.state != state && valid(lease, scope)) io.wake()
+                // Core wakes only for a state write that enqueued a checkpoint; an unchanged mark enqueues nothing.
+                val written = client.gatewayMarkRcsMediaDownloadState(task.messageId, task.attachmentIndex, state)
+                if (written && valid(lease, scope)) io.wake()
             }
         }
     }

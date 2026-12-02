@@ -107,14 +107,16 @@ data class ObservedNotificationApp(val packageName: String, val label: String)
 
 /** The listener's production removal boundary; OS facts select the core's lifetime-safe operation. */
 internal object NotificationRemovalExecutor {
-    fun remove(client: NativeClientInterface, key: String, instance: String, activeInstances: Map<String, String>) {
-        if (key in activeInstances) {
+    /** True exactly when core enqueued a removal envelope. */
+    fun remove(client: NativeClientInterface, key: String, instance: String, activeInstances: Map<String, String>): Boolean {
+        return if (key in activeInstances) {
             client.removeNotificationIfCurrentInstance(key, instance)
         } else {
             client.removeNotification(key, instance)
         }
     }
 }
+
 
 object NotificationMirrorAccess {
     fun granted(context: Context): Boolean = NotificationManagerCompat.getEnabledListenerPackages(context).contains(context.packageName)
@@ -233,13 +235,15 @@ class NotificationMirrorService : NotificationListenerService() {
             callbacks.remove(key, it)
             handler.removeCallbacks(it)
         }
-        // A repost with the same key must retire only the old core lifetime. Once the OS no
-        // longer reports the key, retain the historic unconditional reconciliation behavior.
+        // A repost with the same key must retire only the old core lifetime. A gateway pass is
+        // requested only when core actually enqueued a removal for this lifetime.
         val session = NativeGateway.session(applicationContext) ?: return
-        try {
+        val enqueued = try {
             NotificationRemovalExecutor.remove(session.client, key, instance, active.associate { it.key to "${it.key}:${it.postTime}" })
         } catch (_: MobileBindingsException) { return }
-        GatewayWork.enqueueUrgent(applicationContext, GatewayEnqueueCause.NOTIFICATION_REMOVED)
+        if (enqueued) GatewayWork.enqueueUrgent(applicationContext, GatewayEnqueueCause.NOTIFICATION_REMOVED)
+        // Default-SMS notifications have no core row, so without this their removal would not reach the phone-read phase.
+        else if (phoneReadPendingHint && sbn.packageName == defaultSmsPackage()) schedulePhoneReads()
     }
 
     private fun capturePending(key: String, instance: String) {

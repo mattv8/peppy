@@ -28,17 +28,22 @@ class ContactPhotoTransfer(private val client: NativeClientInterface, private va
             .mapTo(HashSet()) { it.getString("attachment_id") }
     }
 
-    /** Returns true when more registration/reclaim work remains for a follow-up pass. */
+    /**
+     * Returns true when more registration/reclaim work remains for a follow-up pass. A run with no
+     * durable progress (every row refused or failed, no removal reported) never asks for another
+     * pass: the next run would read the same head rows and repeat the same work.
+     */
     fun run(): Boolean {
         val state = JSONObject(client.contactPhotoTransferStateJson())
         val registrations = state.optJSONArray("registrations")
         var more = false
+        var progressed = false
         var transient: Exception? = null
         if (registrations != null) {
             for (index in 0 until minOf(registrations.length(), MAX_REGISTRATIONS)) {
                 val row = registrations.getJSONObject(index)
                 try {
-                    register(row)
+                    if (register(row)) progressed = true
                 } catch (error: GatewayAuthException) {
                     throw error
                 } catch (error: GatewayTransportException) {
@@ -53,7 +58,7 @@ class ContactPhotoTransfer(private val client: NativeClientInterface, private va
             if (fence != null) {
                 for (index in 0 until minOf(reclaims.length(), MAX_RECLAIMS)) {
                     try {
-                        reclaim(reclaims.getJSONObject(index), fence)
+                        if (reclaim(reclaims.getJSONObject(index), fence)) progressed = true
                     } catch (error: GatewayAuthException) {
                         throw error
                     } catch (error: GatewayTransportException) {
@@ -64,10 +69,11 @@ class ContactPhotoTransfer(private val client: NativeClientInterface, private va
             }
         }
         transient?.let { throw it }
-        return more
+        return more && progressed
     }
 
-    private fun register(row: JSONObject) {
+    /** True when this registration was durably acknowledged or a storage-policy removal was reported. */
+    private fun register(row: JSONObject): Boolean {
         val remote = UUID.fromString(row.getString("attachment_id")).toString()
         val body = JSONObject().put(
             "references",
@@ -76,15 +82,18 @@ class ContactPhotoTransfer(private val client: NativeClientInterface, private va
             ),
         )
         val response = http.postJson("/v1/attachments/$remote/references", body.toString())
-        when {
-            reportRemoval(response, row.getString("attachment_id")) -> Unit
-            response.ok -> client.acknowledgeContactPhotoReferenceJson(
-                JSONObject().put("schema_version", 1).put("envelope_id", row.getString("envelope_id")).put("attachment_id", remote).toString(),
-            )
+        return when {
+            reportRemoval(response, row.getString("attachment_id")) -> true
+            response.ok -> {
+                client.acknowledgeContactPhotoReferenceJson(
+                    JSONObject().put("schema_version", 1).put("envelope_id", row.getString("envelope_id")).put("attachment_id", remote).toString(),
+                )
+                true
+            }
             response.isAccountPolicyDenial() -> throw GatewayAccountPausedException()
             response.code == 401 || response.code == 403 -> throw GatewayAuthException()
             // Untracked upload: the envelope stays held (never published unregistered); visible as stuck work.
-            response.code == 409 -> Unit
+            response.code == 409 -> false
             else -> throw GatewayTransportException("reference registration HTTP ${response.code}")
         }
     }
@@ -102,20 +111,24 @@ class ContactPhotoTransfer(private val client: NativeClientInterface, private va
         return Fence(generation, floor)
     }
 
-    private fun reclaim(row: JSONObject, fence: Fence) {
+    /** True when this reclaim was durably acknowledged or a storage-policy removal was reported. */
+    private fun reclaim(row: JSONObject, fence: Fence): Boolean {
         // The server can only prove release once every own reference was echoed back and the
         // replay floor has passed it; earlier DELETEs would just 409 and back off.
-        val releaseAfter = row.optString("release_after_cursor").toULongOrNull() ?: return
-        if (fence.replayFloor < releaseAfter) return
+        val releaseAfter = row.optString("release_after_cursor").toULongOrNull() ?: return false
+        if (fence.replayFloor < releaseAfter) return false
         val remote = UUID.fromString(row.getString("remote_object_id")).toString()
         val body = JSONObject().put("compaction_generation", fence.generation).put("release_before_cursor", fence.replayFloor.toString())
         val response = http.deleteJson("/v1/attachments/$remote", body.toString())
-        if (reportRemoval(response, row.getString("attachment_id"))) return
+        if (reportRemoval(response, row.getString("attachment_id"))) return true
         if (response.isAccountPolicyDenial()) throw GatewayAccountPausedException()
-        when (response.code) {
-            204, 404, 409 -> client.acknowledgeContactPhotoReclaimJson(
-                JSONObject().put("schema_version", 1).put("attachment_id", row.getString("attachment_id")).put("http_status", response.code).toString(),
-            )
+        return when (response.code) {
+            204, 404, 409 -> {
+                client.acknowledgeContactPhotoReclaimJson(
+                    JSONObject().put("schema_version", 1).put("attachment_id", row.getString("attachment_id")).put("http_status", response.code).toString(),
+                )
+                true
+            }
             401, 403 -> throw GatewayAuthException()
             else -> throw GatewayTransportException("reclaim HTTP ${response.code}")
         }

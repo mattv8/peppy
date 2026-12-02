@@ -23,21 +23,25 @@ import uniffi.peppy_mobile_bindings.*
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class RcsMediaReceiveCoordinatorTest {
-    @Test fun `failure state is always marked but only transitions wake`() {
+    @Test fun `failure state is always marked and wakes exactly when core wrote it`() {
+        // (snapshot state, marked state, whether core reports it wrote the state)
         val cases = listOf(
             Triple("downloading", "failed", true),
             Triple("downloading", "quota_full", true),
+            Triple("downloading", "failed", false),
             Triple("failed", "failed", false),
-            Triple("quota_full", "quota_full", false),
+            Triple("failed", "failed", true),
             Triple("failed", "expired", true),
             Triple("failed", "quota_full", true),
+            Triple("quota_full", "quota_full", false),
         )
-        for ((previous, next, wakes) in cases) Harness().use { h ->
+        for ((previous, next, coreWrote) in cases) Harness().use { h ->
             if (next == "quota_full") h.storage = h.capacity(0)
             else h.downloadCode = if (next == "expired") "expired" else "failed"
+            h.markWrites = coreWrote
             h.run(previous)
             assertEquals(listOf(next), h.states)
-            assertEquals(wakes, h.events.contains("wake"))
+            assertEquals(coreWrote, h.events.contains("wake"))
         }
     }
     @Test fun `held download imports uploads finalizes and drains retention before waking`() = Harness().use { h ->
@@ -232,6 +236,8 @@ class RcsMediaReceiveCoordinatorTest {
         var attachmentState = NativeAttachmentState.PENDING_UPLOAD
         var hostedCode = 200
         var downloadCode = "ok"
+        /** What core reports for `gatewayMarkRcsMediaDownloadState`: true when it wrote the state and enqueued a checkpoint. */
+        var markWrites = true
         var networkAllowed = true
         @Volatile var retired = false
         var clockMs = 0L
@@ -282,7 +288,7 @@ class RcsMediaReceiveCoordinatorTest {
                 "attachmentUploadRetention" -> NativeAttachmentUploadRetention(NativeAttachmentRetentionClass.MESSAGE_MEDIA, true)
                 "markAttachmentUploaded" -> { events += "uploaded"; attachmentState = NativeAttachmentState.UPLOADED; Unit }
                 "gatewayFinalizeRcsMediaDownload" -> { check(attachmentState == NativeAttachmentState.UPLOADED); events += "finalize"; retentionPending = true; Unit }
-                "gatewayMarkRcsMediaDownloadState" -> { states += args!![2] as String; Unit }
+                "gatewayMarkRcsMediaDownloadState" -> { states += args!![2] as String; markWrites }
                 "attachmentRetentionProtocolEnabled" -> true
                 "prepareAttachmentRetentionOperations" -> if (retentionPending) listOf(NativePendingAttachmentRetentionOperation(NativeAttachmentUseOperationKind.REGISTER, "22222222-2222-2222-2222-222222222222", id, "33333333-3333-3333-3333-333333333333", NativeAttachmentUseKind.MESSAGE_HISTORY)) else emptyList()
                 "applyAttachmentRetentionResponse" -> { retentionPending = false; Unit }
