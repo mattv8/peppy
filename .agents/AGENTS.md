@@ -46,11 +46,12 @@ This reference records non-obvious Peppy domain constraints.
   persistent plaintext key. Browser restart requires the vault passphrase
   (`open_identity`) unless the user explicitly chose **Remember on this browser**
   during a later manual unlock. That separate opt-in stores a recoverable encrypted
-  phrase and its wrapping CryptoKey in the browser profile; same-origin code or
-  profile access can bypass its hosted-session policy gate. Lock, sign-out, and
-  observed device revocation attempt local cleanup, not deletion from offline or
-  copied profiles. Enrollment and handoff do not opt in; do not describe the
-  handoff path as restart recovery. See [key lifecycle](../crates/client-core/src/lib.rs) and
+  phrase and its wrapping CryptoKey in the browser profile, with no account
+  session check; same-origin code or profile access can decrypt it. Lock,
+  sign-out, and observed device revocation attempt local cleanup, not deletion
+  from offline or copied profiles. Enrollment and handoff do not opt in; do not
+  describe the handoff path as restart recovery. See
+  [key lifecycle](../crates/client-core/src/lib.rs) and
   [browser identity](../crates/browser-bindings/src/local_identity.rs).
 - Phone transfer approval on desktop and browser uses the active Rust client's
   verified root handoff capability, without collecting an approval passphrase.
