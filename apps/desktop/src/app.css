@@ -980,8 +980,16 @@ button.message-reply-context:focus-visible { outline: 2px solid var(--peppy-focu
 }
 .file-card > span {
   min-width: 0;
-  flex: 1 1 0;
+  flex: 1 1 4em;
   overflow-wrap: anywhere;
+}
+.file-card > .secondary-button {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 /* Incoming RCS placeholder: status and actions take their own line under the file name. */
 .rcs-media-placeholder > p {
