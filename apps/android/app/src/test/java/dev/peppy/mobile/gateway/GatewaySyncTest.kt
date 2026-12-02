@@ -1059,6 +1059,32 @@ class GatewaySyncTest : GatewayTestBase() {
         assertEquals(RecoveryReason.REUSED_DEVICE_IDENTITY, state.recoveryReason)
     }
 
+    @Test
+    fun passReportsProgressOnlyWhenItReceivedOrAppliedWork() {
+        val client = live()
+        SyncDiagnostics.withTestConfiguration(true, { 1L }, { 1L }, {}) {
+            assertFalse(sync(client).run().progress)
+        }
+        val (_, wire) = desktopCommandEnvelope(SimRoutes.routeId(3), "arrives during this pass")
+        events = JSONArray().put(record(1, wire))
+        SyncDiagnostics.withTestConfiguration(true, { 1L }, { 1L }, {}) {
+            assertTrue(sync(client).run().progress)
+        }
+    }
+
+    @Test
+    fun mediaOnlyPassReportsProgress() {
+        val client = live()
+        SyncDiagnostics.withTestConfiguration(true, { 1L }, { 1L }, {}) {
+            val uploaded = sync(client, media = { MmsTransferResult(false, uploaded = 1, downloaded = 0, failures = emptyList()) }).run()
+            assertTrue(uploaded.progress)
+        }
+        SyncDiagnostics.withTestConfiguration(true, { 1L }, { 1L }, {}) {
+            val downloaded = sync(client, media = { MmsTransferResult(false, uploaded = 0, downloaded = 2, failures = emptyList()) }).run()
+            assertTrue(downloaded.progress)
+        }
+    }
+
     private fun live(): NativeClient = enrollAndUnlock().also { state.advance(SyncPhase.LIVE) }
 
     @Test

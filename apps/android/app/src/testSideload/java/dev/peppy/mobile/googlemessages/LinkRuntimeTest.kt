@@ -868,8 +868,82 @@ class LinkRuntimeTest : GatewayTestBase() {
 
     private class QueueExecutor : Executor {
         private val tasks = ArrayDeque<Runnable>()
+        val size: Int get() = tasks.size
         override fun execute(command: Runnable) { tasks += command }
         fun runAll() { while (tasks.isNotEmpty()) tasks.removeFirst().run() }
+    }
+
+    @Test
+    fun `diagnostic-only probe events are not posted at all while recording is off`() {
+        val (host, queued) = handleWithQueuedCallbacks()
+        val before = LinkRuntime.changes.value
+        val records = mutableListOf<String>()
+
+        SyncDiagnostics.withTestConfiguration(false, { 10L }, { 0L }, records::add) {
+            host.eventOwned("conversation_refresh", "probe_miss_load_failed", 0, 0, 0)
+            host.eventOwned("conversation_refresh", "superseded_retry", 0, 0, 0)
+        }
+
+        assertEquals(0, queued.size)
+        assertEquals(before, LinkRuntime.changes.value)
+        assertTrue(records.isEmpty())
+    }
+
+    @Test
+    fun `diagnostic-only probe events record on the callback executor with no signal`() {
+        val (host, queued) = handleWithQueuedCallbacks()
+        val before = LinkRuntime.changes.value
+        val records = mutableListOf<String>()
+
+        SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, records::add) {
+            host.eventOwned("conversation_refresh", "probe_miss_load_failed", 0, 0, 0)
+            assertEquals(1, queued.size)
+            assertTrue(records.isEmpty())
+            queued.runAll()
+        }
+
+        assertEquals(1, records.size)
+        assertTrue(records.single().endsWith("29=381"))
+        assertEquals(before, LinkRuntime.changes.value)
+    }
+
+    @Test
+    fun `other link events still post and signal the change counter`() {
+        val (host, queued) = handleWithQueuedCallbacks()
+        val before = LinkRuntime.changes.value
+
+        host.eventOwned("link", "pair_ok", 0, 0, 0)
+        assertEquals(1, queued.size)
+        queued.runAll()
+
+        assertEquals(before + 1, LinkRuntime.changes.value)
+    }
+
+    @Test
+    fun `diagnostic-only predicate names the probe-miss, dedup and superseded events only`() {
+        assertTrue(isDiagnosticOnlyLinkEvent("conversation_refresh", "probe_miss_load_failed"))
+        assertTrue(isDiagnosticOnlyLinkEvent("conversation_refresh", "probe_miss_ceiling_expired"))
+        assertTrue(isDiagnosticOnlyLinkEvent("conversation_refresh", "probe_dedup_would_match"))
+        assertTrue(isDiagnosticOnlyLinkEvent("conversation_refresh", "superseded_retry"))
+        assertFalse(isDiagnosticOnlyLinkEvent("conversation_refresh", "refresh_ok"))
+        assertFalse(isDiagnosticOnlyLinkEvent("conversation_refresh", "probe_missing"))
+        assertFalse(isDiagnosticOnlyLinkEvent("conversation_scan", "probe_miss_load_failed"))
+        assertFalse(isDiagnosticOnlyLinkEvent("readiness", "superseded_retry"))
+    }
+
+    /** Handle with the callback executor queued; setup callbacks are drained so each test starts empty. */
+    private fun handleWithQueuedCallbacks(): Pair<LinkHost, QueueExecutor> {
+        lateinit var host: LinkHost
+        val queued = QueueExecutor()
+        LinkTestDeps.callbackExecutor = queued
+        LinkTestDeps.engine = object : LinkEngine {
+            override val available = true
+            override fun open(state: ByteArray, callback: LinkHost): LinkHandle = FakeHandle().also { host = callback }
+        }
+        LinkTestDeps.storeFactory = { InMemoryStore() }
+        LinkRuntime.handle(context)
+        queued.runAll()
+        return host to queued
     }
 
     private fun availableEngine(handle: LinkHandle) = object : LinkEngine {

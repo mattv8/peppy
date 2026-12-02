@@ -97,6 +97,7 @@ internal class ContactSyncCoordinator(
     // ---- pass -----------------------------------------------------------------------------------
 
     fun run(charging: Boolean, forceFull: Boolean = false): ContactPassReport {
+        providerMeter = if (SyncDiagnostics.enabled) ProviderReadMeter() else null
         recoverPhotoScratch()
         retireSupersededBooks()
         val selection = core.contactBookSelection()
@@ -136,8 +137,28 @@ internal class ContactSyncCoordinator(
         // A request received after this scan began remains waiting for the next full scan. Keep a
         // bounded gateway pass queued, but do not replace the associated scan on every pass.
         report = report.copy(more = report.more || hasPendingSyncScan(bookId))
-        if (SyncDiagnostics.enabled) BackgroundDiagnostics.contact(full, report)
+        if (SyncDiagnostics.enabled) BackgroundDiagnostics.contact(full, report, providerMeter?.reads ?: 0, providerMeter?.durationMs ?: 0L)
         return report
+    }
+
+    /** Provider reads of the current pass, allocated per pass and only while diagnostics are enabled. */
+    private var providerMeter: ProviderReadMeter? = null
+
+    private class ProviderReadMeter {
+        var reads = 0
+        var durationMs = 0L
+    }
+
+    /** Counts and times one provider read into the pass meter; the disabled path is the bare read, with no lambda. */
+    private inline fun <T> timedRead(block: () -> T): T {
+        val meter = providerMeter ?: return block()
+        val startedMs = SyncDiagnostics.nowMs()
+        try {
+            return block()
+        } finally {
+            meter.reads++
+            meter.durationMs += SyncDiagnostics.nowMs() - startedMs
+        }
     }
 
     /** Reports pending remote scan work that this host cannot execute without touching the OS. */
@@ -188,7 +209,7 @@ internal class ContactSyncCoordinator(
         var observed = 0
         while (budget > 0) {
             val after = if (checkpoint.has("scan_after")) checkpoint.getLong("scan_after") else null
-            when (val page = os.scan(after, minOf(PAGE, budget), null)) {
+            when (val page = timedRead { os.scan(after, minOf(PAGE, budget), null) }) {
                 is Page.Failed -> {
                     // Cancelled by revocation or provider loss: terminal, never authoritative.
                     finish(scanId, complete = false)
@@ -250,7 +271,7 @@ internal class ContactSyncCoordinator(
         var captured = 0
         while (budget > 0) {
             val after = if (checkpoint.has("inc_after")) checkpoint.getLong("inc_after") else null
-            when (val page = os.scan(after, minOf(PAGE, budget), since)) {
+            when (val page = timedRead { os.scan(after, minOf(PAGE, budget), since) }) {
                 is Page.Failed -> {
                     saveCheckpoint(bookId, checkpoint)
                     return ContactPassReport(ContactPassReport.Outcome.PARTIAL, bookId, captured = captured)
@@ -279,7 +300,7 @@ internal class ContactSyncCoordinator(
                         val startedAt = checkpoint.optLong("inc_started_at", clock())
                         // Deletions are only ever inferred by a full scan; history merely schedules one.
                         val deletedSince = checkpoint.optLong("deleted_since", since)
-                        when (val deleted = os.deletedSince(deletedSince)) {
+                        when (val deleted = timedRead { os.deletedSince(deletedSince) }) {
                             null -> Unit
                             else -> {
                                 if (deleted > 0) checkpoint.put("full_requested", true)
@@ -353,7 +374,7 @@ internal class ContactSyncCoordinator(
             ?.optJSONObject("provenance")?.optString("photo_source_hash")?.ifEmpty { null }
         if (stored == fingerprint) return PhotoChoice(ContactMapping.PhotoField.Inherit, null, false)
         if (budget <= 0) return null
-        return when (val read = os.readPhoto(contact.contactId)) {
+        return when (val read = timedRead { os.readPhoto(contact.contactId) }) {
             is PhotoRead.Bytes -> {
                 photoTempDirectory.mkdirs()
                 val temp = File.createTempFile("contact-photo-", ".img", photoTempDirectory)
@@ -494,7 +515,7 @@ internal class ContactSyncCoordinator(
     private fun resolve(captured: Set<Long>): Resolved {
         var changed: Contact? = null
         for (raw in captured.sorted()) {
-            when (val lookup = os.contactByRawContact(raw)) {
+            when (val lookup = timedRead { os.contactByRawContact(raw) }) {
                 is Lookup.Found -> {
                     if (ContactMapping.rawIds(lookup.contact) == captured) return Resolved.Match(lookup.contact)
                     if (changed == null) changed = lookup.contact
@@ -547,7 +568,7 @@ internal class ContactSyncCoordinator(
     private fun createAccount(permit: JSONObject, defaultAccountId: String?): Pair<Boolean, ContactAccount?> {
         val wanted = permit.optJSONObject("book_source")?.optString("default_account_id")?.ifEmpty { null } ?: defaultAccountId
         if (wanted == null || wanted == ContactMapping.LOCAL_ACCOUNT_ID) return true to null
-        val account = os.accounts().firstOrNull { ContactMapping.accountId(it) == wanted } ?: return false to null
+        val account = timedRead { os.accounts() }.firstOrNull { ContactMapping.accountId(it) == wanted } ?: return false to null
         return true to account
     }
 
@@ -560,7 +581,7 @@ internal class ContactSyncCoordinator(
             photoBytes(request.optJSONObject("photo")) ?: return Outcome.Failed("photo_unavailable")
         } else null
         // Durable, write-once evidence of pre-existing matches BEFORE the OS create.
-        val before = os.findCreateMatches(account, fields) ?: return Outcome.Failed("unattributable_create")
+        val before = timedRead { os.findCreateMatches(account, fields) } ?: return Outcome.Failed("unattributable_create")
         if (before.size > MAX_EVIDENCE) return Outcome.Failed("ambiguous_existing_contacts")
         val requestId = permit.getString("request_id")
         core.applyEvidence(JSONObject().put("schema_version", 1).put("request_id", requestId).put("before_source_ids", JSONArray(before.map(Long::toString))))
@@ -583,7 +604,7 @@ internal class ContactSyncCoordinator(
      * request never binds to contacts it did not create.
      */
     private fun observedRaw(rawContactId: Long, defaultAccountId: String?, writtenPhoto: String? = null): Outcome.Applied? {
-        return when (val lookup = os.contactByRawContact(rawContactId)) {
+        return when (val lookup = timedRead { os.contactByRawContact(rawContactId) }) {
             is Lookup.Found -> {
                 val contact = lookup.contact
                 if (rawContactId !in ContactMapping.rawIds(contact)) return null
@@ -715,7 +736,7 @@ internal class ContactSyncCoordinator(
                     ?: return Outcome.Unknown
                 val (known, account) = createAccount(permit, defaultAccountId)
                 if (!known) return Outcome.Unknown
-                val after = os.findCreateMatches(account, ContactMapping.newFields(request)) ?: return Outcome.Unknown
+                val after = timedRead { os.findCreateMatches(account, ContactMapping.newFields(request)) } ?: return Outcome.Unknown
                 // Adopt only a uniquely attributable new contact; anything else needs a local decision.
                 val created = (after - before).singleOrNull() ?: return Outcome.Unknown
                 observedRaw(created, defaultAccountId) ?: Outcome.Unknown
@@ -745,7 +766,7 @@ internal class ContactSyncCoordinator(
 
     private fun bookBody(id: String, generation: String, granted: ContactsAccess, isNew: Boolean, state: String? = null): JSONObject {
         val accounts = JSONArray().put(JSONObject().put("id", ContactMapping.LOCAL_ACCOUNT_ID).put("name", ContactMapping.accountName(null)).put("writable", granted.write))
-        val listed = if (granted.read) runCatching { os.accounts() }.getOrDefault(emptyList()) else emptyList()
+        val listed = if (granted.read) runCatching { timedRead { os.accounts() } }.getOrDefault(emptyList()) else emptyList()
         for (account in listed) {
             accounts.put(JSONObject().put("id", ContactMapping.accountId(account)).put("name", ContactMapping.accountName(account)).put("writable", granted.write))
         }
@@ -758,7 +779,7 @@ internal class ContactSyncCoordinator(
         deviceName?.takeIf { it.isNotBlank() }?.let { book.put("device_name", it.take(128)) }
         region?.takeIf { it.length == 2 && it.all(Char::isLetter) }?.let { book.put("region", it.uppercase()) }
         // A suggestion only: core keeps the owner's stored default while it is still listed.
-        val osDefault = (if (granted.read) os.osDefaultAccount() else null) as? AndroidContactsProvider.DefaultAccount.Cloud
+        val osDefault = (if (granted.read) timedRead { os.osDefaultAccount() } else null) as? AndroidContactsProvider.DefaultAccount.Cloud
         book.put("default_account_id", osDefault?.account?.takeIf { it in listed }?.let(ContactMapping::accountId) ?: ContactMapping.LOCAL_ACCOUNT_ID)
         if (isNew) book.put("policy", JSONObject().put("remote_edits", "auto").put("large_delete_requires_approval", true))
         currentBookId = id

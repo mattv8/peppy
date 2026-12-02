@@ -25,6 +25,7 @@ import dev.peppy.mobile.RemoteMessagingRuntime
 import dev.peppy.mobile.R
 import dev.peppy.mobile.GatewayWork
 import dev.peppy.mobile.GatewayEnqueueCause
+import dev.peppy.mobile.diagnostics.BackgroundDiagnostics
 import dev.peppy.mobile.diagnostics.SyncDiagnostics
 import dev.peppy.mobile.diagnostics.recordGoogleMessagesLinkEvent
 import dev.peppy.mobile.gateway.NativeGateway
@@ -95,13 +96,17 @@ class GoogleMessagesLinkService : Service() {
     private val readinessLock = Any()
     private var readinessScheduled = false
     private var readinessPending = false
+    /** Trigger of the pass that is running or starts next. Read once when a pass starts. */
+    private var readinessTrigger = READINESS_TRIGGER_OTHER
+    /** Trigger of the first request that queued the rerun in [readinessPending]. */
+    private var readinessQueuedTrigger = READINESS_TRIGGER_OTHER
     private val blockedSendRetry = BlockedSendRetry(
         schedule = { delayMs, task -> BLOCKED_SEND_RETRY_SCHEDULER.schedule(task, delayMs, TimeUnit.MILLISECONDS) },
         sendWaiting = ::nativeSendWaiting,
         retry = {
             if (isCurrent(lifecycleGeneration)) {
                 recordGoogleMessagesLinkEvent("readiness", "retry_timer", 0L)
-                requestRcsBootstrap()
+                requestRcsBootstrap(READINESS_TRIGGER_RETRY_TIMER)
             }
         },
     )
@@ -424,15 +429,17 @@ class GoogleMessagesLinkService : Service() {
     }
 
     /** Coalesces readiness work; only full ownership bootstrap observes the five-minute throttle. */
-    private fun requestRcsBootstrap() {
+    private fun requestRcsBootstrap(trigger: Long = READINESS_TRIGGER_OTHER) {
         recordGoogleMessagesLinkEvent("readiness", "requested", 0L)
         targetedBootstrap.kick()
         val schedule = synchronized(readinessLock) {
             if (readinessScheduled) {
+                if (!readinessPending) readinessQueuedTrigger = trigger
                 readinessPending = true
                 false
             } else {
                 readinessScheduled = true
+                readinessTrigger = trigger
                 true
             }
         }
@@ -455,6 +462,7 @@ class GoogleMessagesLinkService : Service() {
             val rerun = synchronized(readinessLock) {
                 if (readinessPending) {
                     readinessPending = false
+                    readinessTrigger = readinessQueuedTrigger
                     true
                 } else {
                     readinessScheduled = false
@@ -474,28 +482,38 @@ class GoogleMessagesLinkService : Service() {
     }.getOrDefault(true)
 
     private fun runRcsReadinessPass() {
-        val generation = lifecycleGeneration
-        val bootstrap = currentBootstrap(generation) ?: run {
-            recordGoogleMessagesLinkEvent("readiness", "bootstrap_unavailable", 0L)
-            blockedSendRetry.stillBlocked()
-            return
+        // Recording is read once; with diagnostics off the pass allocates nothing and takes no extra lock.
+        val indexTap = if (SyncDiagnostics.enabled) IndexOutcomeTap() else null
+        val trigger = if (indexTap != null) synchronized(readinessLock) { readinessTrigger } else READINESS_TRIGGER_OTHER
+        val startedAt = deps.elapsedRealtime()
+        var success = false
+        try {
+            val generation = lifecycleGeneration
+            val bootstrap = currentBootstrap(generation) ?: run {
+                recordGoogleMessagesLinkEvent("readiness", "bootstrap_unavailable", 0L)
+                blockedSendRetry.stillBlocked()
+                return
+            }
+            if (!ensureConversationIndex(bootstrapLease, indexTap)) {
+                blockedSendRetry.stillBlocked()
+                return
+            }
+            reconcileRcsGroups(bootstrapLease)
+            nativeRcsSendWork.start()
+            reactionWork.start()
+            mediaRcsSendWork.start()
+            mediaRcsReceiveWork.start()
+            val now = deps.currentTimeMillis()
+            val lastBootstrap = lastBootstrapAtMs
+            if ((lastBootstrap == null || now - lastBootstrap >= FULL_BOOTSTRAP_INTERVAL_MS) && bootstrap.run() != RcsBootstrapResult.STOPPED) {
+                lastBootstrapAtMs = now
+            }
+            targetedBootstrap.drainNow()
+            success = true
+            sweepOwnedConversations(generation)
+        } finally {
+            if (indexTap != null) BackgroundDiagnostics.linkReadiness(trigger, indexTap.outcome, deps.elapsedRealtime() - startedAt, success)
         }
-        if (!ensureConversationIndex(bootstrapLease)) {
-            blockedSendRetry.stillBlocked()
-            return
-        }
-        reconcileRcsGroups(bootstrapLease)
-        nativeRcsSendWork.start()
-        reactionWork.start()
-        mediaRcsSendWork.start()
-        mediaRcsReceiveWork.start()
-        val now = deps.currentTimeMillis()
-        val lastBootstrap = lastBootstrapAtMs
-        if ((lastBootstrap == null || now - lastBootstrap >= FULL_BOOTSTRAP_INTERVAL_MS) && bootstrap.run() != RcsBootstrapResult.STOPPED) {
-            lastBootstrapAtMs = now
-        }
-        targetedBootstrap.drainNow()
-        sweepOwnedConversations(generation)
     }
 
     private fun offerTargetedBootstrap(googleConversationId: String) {
@@ -559,15 +577,23 @@ class GoogleMessagesLinkService : Service() {
 
     /** Refresh is serialized by the bootstrap executor; a pending-event refusal gets one retry, never a loop. */
     /** A readiness pass needs a usable index, not a new one: a rescan refuses sends while it runs. */
-    private fun ensureConversationIndex(lease: LinkHandleLease?): Boolean =
-        conversationIndexReady(lease, LinkHandle::ensureConversationIndex)
+    /** Diagnostic-only: the readiness record's index outcome, kept only while diagnostics record a pass. */
+    private class IndexOutcomeTap {
+        var outcome = INDEX_OUTCOME_UNKNOWN
+    }
+
+    private fun ensureConversationIndex(lease: LinkHandleLease?, tap: IndexOutcomeTap?): Boolean =
+        conversationIndexReady(lease, LinkHandle::ensureConversationIndex, tap)
 
     /** A rescan, for a caller that must see a conversation created moments ago. */
     private fun refreshConversationIndex(lease: LinkHandleLease?): Boolean =
         conversationIndexReady(lease, LinkHandle::refreshConversationIndex)
 
-    private fun conversationIndexReady(lease: LinkHandleLease?, request: (LinkHandle) -> String): Boolean {
-        val activeLease = lease ?: return false
+    private fun conversationIndexReady(lease: LinkHandleLease?, request: (LinkHandle) -> String, tap: IndexOutcomeTap? = null): Boolean {
+        val activeLease = lease ?: run {
+            tap?.outcome = INDEX_OUTCOME_FAILED
+            return false
+        }
         val handle = activeLease.handle
         val refresh = {
             runCatching { request(handle) }.getOrDefault("{\"code\":\"unavailable\"}").also { response ->
@@ -581,12 +607,20 @@ class GoogleMessagesLinkService : Service() {
                     !response.contains("\"index\":\"adopted\"")) {
                     deps.invalidateSweepMemo(activeLease)
                 }
+                if (tap != null) tap.outcome = indexOutcomeOf(response)
             }
         }
         val first = refresh()
         if (first.contains("\"code\":\"ok\"")) return true
         if (!first.contains("pending")) return false
         return refresh().contains("\"code\":\"ok\"")
+    }
+
+    private fun indexOutcomeOf(response: String): Long = when {
+        !response.contains("\"code\":\"ok\"") -> INDEX_OUTCOME_FAILED
+        response.contains("\"index\":\"reused\"") -> INDEX_OUTCOME_REUSED
+        response.contains("\"index\":\"adopted\"") -> INDEX_OUTCOME_ADOPTED
+        else -> INDEX_OUTCOME_SCANNED
     }
 
     private fun sweepOwnedConversations(generation: Long) {
@@ -1040,7 +1074,7 @@ class GoogleMessagesLinkService : Service() {
                     }
                     service.requestLiveTypingUpdate()
                     if (publishesEligibility && lifecycleRecorded) {
-                        service.requestRcsBootstrap()
+                        service.requestRcsBootstrap(READINESS_TRIGGER_LINK_EVENT)
                         if (connectionReady) service.publishNativeRcsEligibility()
                         else service.queueNativeRcsEligibility()
                     }
@@ -1077,6 +1111,14 @@ class GoogleMessagesLinkService : Service() {
                 NotificationManagerCompat.from(context).areNotificationsEnabled()
         private const val SERVICE_STOP_JOIN_MS = 2_000L
         private const val NATIVE_RCS_ENABLED = true
+        private const val READINESS_TRIGGER_LINK_EVENT = 1L
+        private const val READINESS_TRIGGER_RETRY_TIMER = 2L
+        private const val READINESS_TRIGGER_OTHER = 3L
+        private const val INDEX_OUTCOME_UNKNOWN = 0L
+        private const val INDEX_OUTCOME_REUSED = 1L
+        private const val INDEX_OUTCOME_ADOPTED = 2L
+        private const val INDEX_OUTCOME_SCANNED = 3L
+        private const val INDEX_OUTCOME_FAILED = 4L
         private val REACTION_PASS = RcsNativeCommand("reactions", "", "")
         private val NATIVE_RCS_SEND_EXECUTOR = Executors.newSingleThreadExecutor()
         private val BLOCKED_SEND_RETRY_SCHEDULER = Executors.newSingleThreadScheduledExecutor()

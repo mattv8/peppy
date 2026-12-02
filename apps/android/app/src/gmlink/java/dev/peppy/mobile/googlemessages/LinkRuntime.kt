@@ -2,6 +2,7 @@ package dev.peppy.mobile.googlemessages
 
 import android.content.Context
 import androidx.annotation.VisibleForTesting
+import dev.peppy.mobile.diagnostics.SyncDiagnostics
 import dev.peppy.mobile.diagnostics.recordGoogleMessagesLinkEvent
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
@@ -289,6 +290,15 @@ object LinkRuntime {
 
         override fun eventOwned(kind: String, code: String, value: Long, ownerGeneration: Long, ownerRevision: Long) {
             val safeCode = filterReasonCode(code)
+            if (isDiagnosticOnlyLinkEvent(kind, safeCode)) {
+                // Recording off: nothing is posted. Recording on: only the trace record, with no signal or service callback.
+                if (!SyncDiagnostics.enabled) return
+                callbackExecutor(context).execute {
+                    if (!acceptsCallback(generation, ownerGeneration, ownerRevision)) return@execute
+                    recordEvent(kind, safeCode, value)
+                }
+                return
+            }
             callbackExecutor(context).execute {
                 if (!acceptsCallback(generation, ownerGeneration, ownerRevision)) return@execute
                 recordEvent(kind, safeCode, value)
@@ -409,6 +419,14 @@ internal class LinkStateStoreAdapter(private val store: LinkStateStore) : LinkSt
 
 internal fun filterReasonCode(code: String?): String =
     code?.takeIf { REASON_CODE.matches(it) } ?: "unknown"
+
+/**
+ * Go events that only feed diagnostics: the conversation probe-miss sub-reasons, dedup-would-match and superseded retry.
+ * They never drive the link service, so they skip the change signal and the service callback.
+ */
+internal fun isDiagnosticOnlyLinkEvent(kind: String, code: String): Boolean =
+    kind == "conversation_refresh" &&
+        (code.startsWith("probe_miss_") || code == "probe_dedup_would_match" || code == "superseded_retry")
 
 private val REASON_CODE = Regex("[a-z][a-z0-9_]{0,39}")
 

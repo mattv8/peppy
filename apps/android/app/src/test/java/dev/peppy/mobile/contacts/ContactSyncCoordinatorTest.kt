@@ -14,6 +14,9 @@ import dev.peppy.mobile.contacts.AndroidContactsProvider.PhotoOp
 import dev.peppy.mobile.contacts.AndroidContactsProvider.PhotoRead
 import dev.peppy.mobile.contacts.AndroidContactsProvider.RawSource
 import dev.peppy.mobile.contacts.AndroidContactsProvider.WriteResult
+import dev.peppy.mobile.diagnostics.SyncDiagnostics
+import dev.peppy.mobile.diagnostics.SyncTraceEvent
+import dev.peppy.mobile.diagnostics.SyncTraceField
 import dev.peppy.mobile.gateway.GatewayTestBase
 import dev.peppy.mobile.gateway.NativeGateway
 import dev.peppy.mobile.gateway.SharedVault
@@ -160,6 +163,23 @@ class ContactSyncCoordinatorTest : GatewayTestBase() {
         assertEquals("Pixel Test", book.getString("device_name"))
         assertEquals("US", book.getString("region"))
         assertFalse(book.toString().contains("android:local")) // account IDs stay native-only
+    }
+
+    @Test fun contactRecordCountsTheProviderReadsOfItsPass() {
+        val gateway = enrollAndUnlock()
+        gateway.setServerCompactionState(true, true)
+        os.add(1, "Ada Lovelace", "+12025550100")
+        val lines = mutableListOf<String>()
+        var ticks = 0L
+        // A ticking clock gives the provider reads a nonzero duration; zero fields are omitted by design.
+        SyncDiagnostics.withTestConfiguration(true, { ++ticks }, { 1L }, lines::add) {
+            coordinator(gateway).run(charging = false)
+        }
+        val contact = lines.map { line ->
+            line.split(' ').associate { token -> token.split('=', limit = 2).let { it[0] to it[1].toLong() } }
+        }.single { it["event"] == SyncTraceEvent.CONTACT_PROGRESS.code }
+        assertTrue(contact.getValue(SyncTraceField.PROVIDER_READS.code.toString()) >= 1L)
+        assertNotNull(contact[SyncTraceField.PROVIDER_DURATION_MS.code.toString()])
     }
 
     @Test fun unchangedIncrementalPassMintsNothing() {

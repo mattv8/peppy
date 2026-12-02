@@ -1112,6 +1112,67 @@ class RcsReceiveCoordinatorTest {
         assertEquals(listOf(47L), records.linkReasons())
     }
 
+    @Test fun `a sweep tallies all eleven refusal words, rpc entry, and keeps every failed page as page_failed`() {
+        val goWords = listOf(
+            "runtime_unavailable", "rpc_busy", "verification_unavailable", "index_incomplete", "pending_events",
+            "conversation_missing", "conversation_unsupported_type", "token_invalid", "rpc_failed",
+        )
+        val goPages = goWords.associate { word ->
+            "g-$word" to JSONObject().put("code", "gap_failed").put("refusal", word).apply {
+                if (word == "rpc_failed") put("rpc_entered", true)
+            }.toString()
+        }
+        val responses = goPages + mapOf(
+            "g-unknown" to """{"code":"gap_failed","refusal":"not_a_word","rpc_entered":true}""",
+            "g-absent" to """{"code":"cursor_invalid"}""",
+            "g-garbage" to "not json",
+            "g-thrown" to "",
+            "g-ok" to gapPage(hasMore = false),
+        )
+        val google = FakeGoogle(emptyMap()).apply {
+            fetchHook = { googleId, _ ->
+                if (googleId == "g-thrown") throw IllegalStateException("synthetic")
+                responses.getValue(googleId)
+            }
+        }
+        val core = FakeCore(responses.keys.map { conv("core-$it", it) })
+
+        val (_, records) = recordedDiagnostics { coordinator(core).resume(google) }
+
+        val sweep = records.sweeps().single()
+        assertEquals(responses.size.toLong(), sweep.field(SyncTraceField.PAGE_QUERIES))
+        assertEquals(1L, sweep.field(SyncTraceField.PROCESSED))
+        assertEquals(responses.size - 1L, sweep.field(SyncTraceField.PENDING))
+        assertEquals(0L, sweep.field(SyncTraceField.UNAVAILABLE))
+        // rpc_failed page, unknown-word page (non-ok with rpc_entered), and the ok page.
+        assertEquals(3L, sweep.field(SyncTraceField.RPC_ENTERED))
+        // Every failed page still reports the existing page_failed reason (285).
+        assertEquals(responses.size - 1, records.linkReasons().count { it == 285L })
+        val refusals = records
+            .filter { it["event"] == SyncTraceEvent.GM_LINK.code && it.containsKey(SyncTraceField.COUNT.code.toString()) }
+            .associate { it.field(SyncTraceField.REASON) to it.field(SyncTraceField.COUNT) }
+        assertEquals(
+            goWords.indices.associate { (392L + it) to 1L } + mapOf(
+                401L to 2L, // bridge_failed: thrown call and unparseable response
+                402L to 2L, // other: unknown word and absent word
+            ),
+            refusals,
+        )
+    }
+
+    @Test fun `a sweep with diagnostics off records no refusal counts and keeps the failed page`() {
+        val records = mutableListOf<String>()
+        val google = FakeGoogle(emptyMap()).apply { fetchHook = { _, _ -> """{"code":"gap_failed","refusal":"rpc_busy"}""" } }
+        val core = FakeCore(listOf(conv("core-a", "google-a")))
+
+        SyncDiagnostics.withTestConfiguration(false, { 10L }, { 0L }, records::add) { coordinator(core).resume(google) }
+
+        assertEquals(1, google.requests.size)
+        assertTrue(records.isEmpty())
+        assertTrue(core.completions.isEmpty())
+        assertEquals(BASE, core.conversation("core-a").watermarkMs)
+    }
+
     private fun activity(vararg lastMessages: Pair<String, Long>) = JSONObject().put("code", "ok").put("complete", true)
         .put("last_message_ms", JSONObject().apply { lastMessages.forEach { (googleId, ms) -> put(googleId, ms) } }).toString()
 
