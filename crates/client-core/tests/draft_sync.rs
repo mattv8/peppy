@@ -9,8 +9,8 @@ fn discarded_draft_attachment_states_are_not_found() {
     let vault = Vault::new();
     let client = unlocked(&config(&dir, "receiver", &vault), &vault);
     let draft_id = client.create_compose_draft(None).unwrap().draft_id;
-    client
-        .apply_draft_changes(
+    let summary = client
+        .apply_draft_changes_with_summary(
             vec![RemoteDraftChange::Terminal {
                 draft_id,
                 reason: DraftTerminalReasonCore::Discarded,
@@ -19,6 +19,9 @@ fn discarded_draft_attachment_states_are_not_found() {
             "1",
         )
         .unwrap();
+    assert_eq!(summary.terminals, 1);
+    assert_eq!(summary.recovered_sends, 0);
+    assert!(summary.recovery_error.is_none());
     assert!(
         !client
             .compose_drafts()
@@ -772,6 +775,38 @@ fn remote_head(push: &DraftPush, branch_id: uuid::Uuid) -> RemoteDraftChange {
     }
 }
 
+fn conflict_head(
+    vault: &Vault,
+    draft_id: DraftId,
+    text: &str,
+    branch_id: uuid::Uuid,
+) -> (RemoteDraftChange, uuid::Uuid) {
+    let revision_id = uuid::Uuid::new_v4();
+    let mut head = sealed_head(
+        vault,
+        draft_id,
+        DraftRecordV1 {
+            version: 1,
+            draft_id,
+            revision_id,
+            text: text.into(),
+            recipients: vec![ADDRESS.into()],
+            route: None,
+            attachments: vec![],
+            authored_at_ms: 0,
+            group_name: None,
+        },
+    );
+    let RemoteDraftChange::Head {
+        branch_id: branch, ..
+    } = &mut head
+    else {
+        unreachable!()
+    };
+    *branch = branch_id;
+    (head, revision_id)
+}
+
 fn accept_push(client: &Client, push: &DraftPush, branch_id: uuid::Uuid) {
     client
         .record_draft_push(
@@ -784,6 +819,1056 @@ fn accept_push(client: &Client, push: &DraftPush, branch_id: uuid::Uuid) {
             },
         )
         .unwrap();
+}
+
+#[test]
+fn attempted_current_head_echo_before_response_acknowledges_tracked_branch() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let sender = unlocked(&config(&dir, "sender", &vault), &vault);
+    let client = unlocked(&config(&dir, "client", &vault), &vault);
+    let initial = save_draft(&sender, "initial", vec![ADDRESS.into()]);
+    let branch = uuid::Uuid::new_v4();
+    let base = sender.pending_draft_pushes().unwrap().remove(0);
+    client
+        .apply_draft_changes(vec![remote_head(&base, branch)], "1")
+        .unwrap();
+    let adopted = client.compose_draft(initial.draft_id).unwrap().unwrap();
+    let edited = client
+        .save_compose_draft(
+            adopted.draft_id,
+            adopted.revision,
+            ComposeDraftUpdate {
+                group_name: None,
+                text: "edited".into(),
+                recipients: adopted.recipients,
+                attachment_ids: vec![],
+                route: None,
+            },
+        )
+        .unwrap();
+    let push = client.pending_draft_pushes().unwrap().remove(0);
+    assert!(
+        client
+            .mark_draft_push_attempt(push.draft_id, push.revision_id)
+            .unwrap()
+    );
+    client
+        .apply_draft_changes(vec![remote_head(&push, branch)], "2")
+        .unwrap();
+    assert_eq!(
+        client.compose_draft(edited.draft_id).unwrap().unwrap(),
+        edited
+    );
+    assert!(client.pending_draft_pushes().unwrap().is_empty());
+    assert!(
+        client
+            .draft_sync_status(edited.draft_id)
+            .unwrap()
+            .conflicts
+            .is_empty()
+    );
+}
+
+#[test]
+fn attempted_first_push_echo_waits_for_response_and_send_keeps_intent_revision() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let client = unlocked(&config(&dir, "client", &vault), &vault);
+    let saved = save_draft(&client, "first", vec![ADDRESS.into()]);
+    let push = client.pending_draft_pushes().unwrap().remove(0);
+    assert!(
+        client
+            .mark_draft_push_attempt(push.draft_id, push.revision_id)
+            .unwrap()
+    );
+    let branch = uuid::Uuid::new_v4();
+    let summary = client
+        .apply_draft_changes_with_summary(vec![remote_head(&push, branch)], "1")
+        .unwrap();
+    assert_eq!(summary.own_echoes, 0);
+    assert_eq!(
+        client.compose_draft(saved.draft_id).unwrap().unwrap(),
+        saved
+    );
+    assert_eq!(client.pending_draft_pushes().unwrap(), vec![push.clone()]);
+    assert!(matches!(
+        client.begin_draft_send(saved.draft_id, saved.revision, None),
+        Err(Error::DraftNotSynced)
+    ));
+    client
+        .record_draft_push(saved.draft_id, push.revision_id, DraftPushOutcome::Rejected)
+        .unwrap();
+    assert!(
+        client
+            .draft_sync_status(saved.draft_id)
+            .unwrap()
+            .conflicts
+            .is_empty()
+    );
+    accept_push(&client, &push, branch);
+    assert!(
+        client
+            .draft_sync_status(saved.draft_id)
+            .unwrap()
+            .conflicts
+            .is_empty()
+    );
+    let first_gate = client
+        .begin_draft_send(saved.draft_id, saved.revision, None)
+        .unwrap();
+    assert!(!first_gate.reused_intent);
+    let first = first_gate.remote.unwrap();
+    let second_gate = client
+        .begin_draft_send(saved.draft_id, saved.revision + 1, None)
+        .unwrap();
+    assert!(second_gate.reused_intent);
+    let second = second_gate.remote.unwrap();
+    assert_eq!(first.expected_revision, saved.revision);
+    assert_eq!(second.expected_revision, saved.revision);
+    assert_eq!(first.command_id, second.command_id);
+}
+
+#[test]
+fn confirmed_conflict_survives_reopen_and_edit_until_real_branch_is_reviewed() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let config = config(&dir, "client", &vault);
+    let client = unlocked(&config, &vault);
+    let saved = save_draft(&client, "local", vec![ADDRESS.into()]);
+    let push = client.pending_draft_pushes().unwrap().remove(0);
+    let branch = uuid::Uuid::new_v4();
+    client
+        .record_draft_push(
+            saved.draft_id,
+            push.revision_id,
+            DraftPushOutcome::Accepted {
+                branch_id: branch,
+                expires_at_ms: 1000,
+                conflict: true,
+            },
+        )
+        .unwrap();
+    assert!(
+        client
+            .draft_conflict_review_pending(saved.draft_id)
+            .unwrap()
+    );
+    assert!(matches!(
+        client.begin_draft_send(saved.draft_id, saved.revision, None),
+        Err(Error::DraftNotSynced)
+    ));
+    assert!(
+        client
+            .draft_sync_status(saved.draft_id)
+            .unwrap()
+            .conflicts
+            .is_empty()
+    );
+    drop(client);
+    let client = unlocked(&config, &vault);
+    assert!(
+        client
+            .draft_conflict_review_pending(saved.draft_id)
+            .unwrap()
+    );
+    let edited = client
+        .save_compose_draft(
+            saved.draft_id,
+            saved.revision,
+            ComposeDraftUpdate {
+                group_name: None,
+                text: "edited".into(),
+                recipients: saved.recipients,
+                attachment_ids: vec![],
+                route: None,
+            },
+        )
+        .unwrap();
+    assert!(
+        client
+            .draft_conflict_review_pending(saved.draft_id)
+            .unwrap()
+    );
+    client
+        .apply_draft_changes(vec![remote_head(&push, branch)], "1")
+        .unwrap();
+    assert!(
+        client
+            .draft_conflict_review_pending(saved.draft_id)
+            .unwrap()
+    );
+    let edited_push = client.pending_draft_pushes().unwrap().remove(0);
+    accept_push(&client, &edited_push, branch);
+    assert!(
+        client
+            .draft_conflict_review_pending(saved.draft_id)
+            .unwrap()
+    );
+    client
+        .apply_draft_changes(
+            vec![RemoteDraftChange::BranchClosed {
+                draft_id: saved.draft_id,
+                branch_id: uuid::Uuid::new_v4(),
+            }],
+            "2",
+        )
+        .unwrap();
+    assert!(
+        client
+            .draft_conflict_review_pending(saved.draft_id)
+            .unwrap()
+    );
+    let competing_branch = uuid::Uuid::new_v4();
+    let (head, _) = conflict_head(&vault, edited.draft_id, "remote", competing_branch);
+    client.apply_draft_changes(vec![head], "3").unwrap();
+    assert!(
+        !client
+            .draft_conflict_review_pending(saved.draft_id)
+            .unwrap()
+    );
+    assert_eq!(
+        client.draft_sync_status(saved.draft_id).unwrap().conflicts[0].branch_id,
+        competing_branch
+    );
+    client.resolve_draft_conflict(saved.draft_id, None).unwrap();
+    let resolution = client.pending_draft_pushes().unwrap().remove(0);
+    assert!(resolution.resolves_branch_ids.contains(&competing_branch));
+    accept_push(&client, &resolution, branch);
+    assert!(client.pending_draft_pushes().unwrap().is_empty());
+    assert!(
+        !client
+            .draft_conflict_review_pending(saved.draft_id)
+            .unwrap()
+    );
+}
+
+#[test]
+fn normal_ack_does_not_create_or_clear_a_confirmed_conflict_barrier() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let client = unlocked(&config(&dir, "client", &vault), &vault);
+    let saved = save_draft(&client, "local", vec![ADDRESS.into()]);
+    let push = client.pending_draft_pushes().unwrap().remove(0);
+    let branch = uuid::Uuid::new_v4();
+    accept_push(&client, &push, branch);
+    assert!(
+        !client
+            .draft_conflict_review_pending(saved.draft_id)
+            .unwrap()
+    );
+    client
+        .record_draft_push(
+            saved.draft_id,
+            push.revision_id,
+            DraftPushOutcome::Accepted {
+                branch_id: branch,
+                expires_at_ms: 1000,
+                conflict: true,
+            },
+        )
+        .unwrap();
+    accept_push(&client, &push, branch);
+    assert!(
+        client
+            .draft_conflict_review_pending(saved.draft_id)
+            .unwrap()
+    );
+}
+
+#[test]
+fn send_gate_blocks_conflict_before_reusing_an_existing_intent() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let client = unlocked(&config(&dir, "client", &vault), &vault);
+    let saved = save_draft(&client, "local", vec![ADDRESS.into()]);
+    let push = client.pending_draft_pushes().unwrap().remove(0);
+    let branch = uuid::Uuid::new_v4();
+    accept_push(&client, &push, branch);
+    let gate = client
+        .begin_draft_send(saved.draft_id, saved.revision, None)
+        .unwrap();
+    assert!(!gate.reused_intent);
+    client
+        .record_draft_push(
+            saved.draft_id,
+            push.revision_id,
+            DraftPushOutcome::Accepted {
+                branch_id: branch,
+                expires_at_ms: 1000,
+                conflict: true,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        client.begin_draft_send(saved.draft_id, saved.revision, None),
+        Err(Error::DraftNotSynced)
+    ));
+    let competing_branch = uuid::Uuid::new_v4();
+    let (head, _) = conflict_head(&vault, saved.draft_id, "remote", competing_branch);
+    client.apply_draft_changes(vec![head], "1").unwrap();
+    assert!(
+        !client
+            .draft_conflict_review_pending(saved.draft_id)
+            .unwrap()
+    );
+    assert!(matches!(
+        client.begin_draft_send(saved.draft_id, saved.revision, None),
+        Err(Error::DraftNotSynced)
+    ));
+}
+
+#[test]
+fn duplicate_conflict_ack_does_not_rearm_after_branch_evidence_or_resolution() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let client = unlocked(&config(&dir, "client", &vault), &vault);
+    let saved = save_draft(&client, "local", vec![ADDRESS.into()]);
+    let push = client.pending_draft_pushes().unwrap().remove(0);
+    let branch = uuid::Uuid::new_v4();
+    let competing_branch = uuid::Uuid::new_v4();
+    let (head, _) = conflict_head(&vault, saved.draft_id, "remote", competing_branch);
+    client.apply_draft_changes(vec![head], "1").unwrap();
+    let outcome = DraftPushOutcome::Accepted {
+        branch_id: branch,
+        expires_at_ms: 1000,
+        conflict: true,
+    };
+    client
+        .record_draft_push(saved.draft_id, push.revision_id, outcome.clone())
+        .unwrap();
+    assert!(
+        !client
+            .draft_conflict_review_pending(saved.draft_id)
+            .unwrap()
+    );
+    assert!(matches!(
+        client.begin_draft_send(saved.draft_id, saved.revision, None),
+        Err(Error::DraftNotSynced)
+    ));
+    client
+        .record_draft_push(saved.draft_id, push.revision_id, outcome.clone())
+        .unwrap();
+    assert!(
+        !client
+            .draft_conflict_review_pending(saved.draft_id)
+            .unwrap()
+    );
+    client
+        .resolve_draft_conflict(saved.draft_id, Some(competing_branch))
+        .unwrap();
+    let resolution = client.pending_draft_pushes().unwrap().remove(0);
+    accept_push(&client, &resolution, competing_branch);
+    client
+        .record_draft_push(saved.draft_id, push.revision_id, outcome)
+        .unwrap();
+    assert!(
+        !client
+            .draft_conflict_review_pending(saved.draft_id)
+            .unwrap()
+    );
+}
+
+#[test]
+fn conflict_ack_bookkeeping_rolls_back_together_on_database_failure() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let config = config(&dir, "client", &vault);
+    let client = unlocked(&config, &vault);
+    let saved = save_draft(&client, "local", vec![ADDRESS.into()]);
+    let push = client.pending_draft_pushes().unwrap().remove(0);
+    let connection = encrypted_connection(&config);
+    connection.execute_batch("CREATE TRIGGER reject_ack BEFORE UPDATE OF accepted_revision_id ON draft_sync BEGIN SELECT RAISE(ABORT, 'injected failure'); END;").unwrap();
+    assert!(
+        client
+            .record_draft_push(
+                saved.draft_id,
+                push.revision_id,
+                DraftPushOutcome::Accepted {
+                    branch_id: uuid::Uuid::new_v4(),
+                    expires_at_ms: 1000,
+                    conflict: true,
+                }
+            )
+            .is_err()
+    );
+    assert!(
+        !client
+            .draft_conflict_review_pending(saved.draft_id)
+            .unwrap()
+    );
+    assert_eq!(client.pending_draft_pushes().unwrap(), vec![push]);
+}
+
+#[test]
+fn first_push_echo_does_not_authorize_before_competing_branch_on_later_page() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let client = unlocked(&config(&dir, "client", &vault), &vault);
+    let saved = save_draft(&client, "local", vec![ADDRESS.into()]);
+    let push = client.pending_draft_pushes().unwrap().remove(0);
+    assert!(
+        client
+            .mark_draft_push_attempt(push.draft_id, push.revision_id)
+            .unwrap()
+    );
+    client
+        .apply_draft_changes(vec![remote_head(&push, uuid::Uuid::new_v4())], "1")
+        .unwrap();
+    assert!(matches!(
+        client.begin_draft_send(saved.draft_id, saved.revision, None),
+        Err(Error::DraftNotSynced)
+    ));
+    let branch = uuid::Uuid::new_v4();
+    let (competitor, _) = conflict_head(&vault, saved.draft_id, "competitor", branch);
+    client.apply_draft_changes(vec![competitor], "2").unwrap();
+    assert_eq!(
+        client.compose_draft(saved.draft_id).unwrap().unwrap(),
+        saved
+    );
+    assert_eq!(client.pending_draft_pushes().unwrap(), vec![push]);
+    assert!(matches!(
+        client.begin_draft_send(saved.draft_id, saved.revision, None),
+        Err(Error::DraftNotSynced)
+    ));
+    assert_eq!(
+        client.draft_sync_status(saved.draft_id).unwrap().conflicts[0].branch_id,
+        branch
+    );
+}
+
+#[test]
+fn lost_initial_ack_keeps_echo_as_reviewable_fork_after_later_conflicting_put() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let config = config(&dir, "client", &vault);
+    let client = unlocked(&config, &vault);
+    let source = dir.path().join("first.png");
+    std::fs::write(&source, b"first attachment").unwrap();
+    let attachment = client
+        .prepare_attachment(&source, "image/png", "first.png")
+        .unwrap();
+    client
+        .mark_attachment_uploaded(attachment.attachment_id, &uuid::Uuid::new_v4().to_string())
+        .unwrap();
+    let saved = client
+        .save_new_compose_draft(ComposeDraftUpdate {
+            group_name: None,
+            text: "first".into(),
+            recipients: vec![ADDRESS.into()],
+            attachment_ids: vec![attachment.attachment_id],
+            route: None,
+        })
+        .unwrap();
+    let first = client.pending_draft_pushes().unwrap().remove(0);
+    assert!(
+        client
+            .mark_draft_push_attempt(first.draft_id, first.revision_id)
+            .unwrap()
+    );
+    let first_branch = uuid::Uuid::new_v4();
+    client
+        .apply_draft_changes(vec![remote_head(&first, first_branch)], "1")
+        .unwrap();
+    assert!(matches!(
+        client.begin_draft_send(saved.draft_id, saved.revision, None),
+        Err(Error::DraftNotSynced)
+    ));
+    assert!(
+        client
+            .draft_sync_status(saved.draft_id)
+            .unwrap()
+            .conflicts
+            .is_empty()
+    );
+    let edited = client
+        .save_compose_draft(
+            saved.draft_id,
+            saved.revision,
+            ComposeDraftUpdate {
+                group_name: None,
+                text: "second".into(),
+                recipients: saved.recipients,
+                attachment_ids: vec![],
+                route: None,
+            },
+        )
+        .unwrap();
+    let second = client.pending_draft_pushes().unwrap().remove(0);
+    let connection = encrypted_connection(&config);
+    let pinned: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM draft_media_references WHERE kind='fallback' AND owner_id=? AND attachment_id=?)",
+        rusqlite::params![edited.draft_id.to_string(), attachment.attachment_id.to_string()],
+        |row| row.get(0),
+    ).unwrap();
+    assert!(pinned);
+    assert!(
+        client
+            .mark_draft_push_attempt(second.draft_id, second.revision_id)
+            .unwrap()
+    );
+    let second_branch = uuid::Uuid::new_v4();
+    client
+        .record_draft_push(
+            edited.draft_id,
+            second.revision_id,
+            DraftPushOutcome::Accepted {
+                branch_id: second_branch,
+                expires_at_ms: 1000,
+                conflict: true,
+            },
+        )
+        .unwrap();
+    let status = client.draft_sync_status(edited.draft_id).unwrap();
+    assert_eq!(status.conflicts.len(), 1);
+    assert_eq!(status.conflicts[0].branch_id, first_branch);
+    assert_eq!(status.conflicts[0].text, "first");
+    assert_eq!(
+        status.conflicts[0].attachment_ids,
+        vec![attachment.attachment_id]
+    );
+    let conflict_pin: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM draft_media_references WHERE kind='conflict' AND owner_id=? AND attachment_id=?)",
+        rusqlite::params![first_branch.to_string(), attachment.attachment_id.to_string()],
+        |row| row.get(0),
+    ).unwrap();
+    assert!(conflict_pin);
+    assert!(matches!(
+        client.begin_draft_send(edited.draft_id, edited.revision, None),
+        Err(Error::DraftNotSynced)
+    ));
+    client
+        .resolve_draft_conflict(edited.draft_id, None)
+        .unwrap();
+    let resolution = client.pending_draft_pushes().unwrap().remove(0);
+    assert!(resolution.resolves_branch_ids.contains(&first_branch));
+    accept_push(&client, &resolution, second_branch);
+}
+
+#[test]
+fn deferred_evidence_echo_after_edit_still_becomes_reviewable_on_fork() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let client = unlocked(&config(&dir, "client", &vault), &vault);
+    let first = save_draft(&client, "first", vec![ADDRESS.into()]);
+    let a = client.pending_draft_pushes().unwrap().remove(0);
+    assert!(
+        client
+            .mark_draft_push_attempt(a.draft_id, a.revision_id)
+            .unwrap()
+    );
+    let edited = client
+        .save_compose_draft(
+            first.draft_id,
+            first.revision,
+            ComposeDraftUpdate {
+                group_name: None,
+                text: "second".into(),
+                recipients: first.recipients,
+                attachment_ids: vec![],
+                route: None,
+            },
+        )
+        .unwrap();
+    let b = client.pending_draft_pushes().unwrap().remove(0);
+    let first_branch = uuid::Uuid::new_v4();
+    client
+        .apply_draft_changes(vec![remote_head(&a, first_branch)], "1")
+        .unwrap();
+    assert_eq!(
+        client.compose_draft(edited.draft_id).unwrap().unwrap(),
+        edited
+    );
+    assert_eq!(client.pending_draft_pushes().unwrap(), vec![b.clone()]);
+    assert!(matches!(
+        client.begin_draft_send(edited.draft_id, edited.revision, None),
+        Err(Error::DraftNotSynced)
+    ));
+    client
+        .record_draft_push(
+            edited.draft_id,
+            b.revision_id,
+            DraftPushOutcome::Accepted {
+                branch_id: uuid::Uuid::new_v4(),
+                expires_at_ms: 1000,
+                conflict: true,
+            },
+        )
+        .unwrap();
+    let status = client.draft_sync_status(edited.draft_id).unwrap();
+    assert_eq!(status.conflicts.len(), 1);
+    assert_eq!(status.conflicts[0].branch_id, first_branch);
+    assert_eq!(status.conflicts[0].text, "first");
+}
+
+#[test]
+fn deferred_evidence_does_not_replace_newer_feed_head() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let config = config(&dir, "client", &vault);
+    let client = unlocked(&config, &vault);
+    let first = save_draft(&client, "first", vec![ADDRESS.into()]);
+    let a = client.pending_draft_pushes().unwrap().remove(0);
+    assert!(
+        client
+            .mark_draft_push_attempt(a.draft_id, a.revision_id)
+            .unwrap()
+    );
+    let branch = uuid::Uuid::new_v4();
+    client
+        .apply_draft_changes(vec![remote_head(&a, branch)], "1")
+        .unwrap();
+    let edited = client
+        .save_compose_draft(
+            first.draft_id,
+            first.revision,
+            ComposeDraftUpdate {
+                group_name: None,
+                text: "second".into(),
+                recipients: first.recipients,
+                attachment_ids: vec![],
+                route: None,
+            },
+        )
+        .unwrap();
+    let b = client.pending_draft_pushes().unwrap().remove(0);
+    let source = dir.path().join("newer.png");
+    std::fs::write(&source, b"newer attachment").unwrap();
+    let attachment = client
+        .prepare_attachment(&source, "image/png", "newer.png")
+        .unwrap();
+    client
+        .mark_attachment_uploaded(attachment.attachment_id, &uuid::Uuid::new_v4().to_string())
+        .unwrap();
+    let mut head = sealed_head(
+        &vault,
+        edited.draft_id,
+        DraftRecordV1 {
+            version: 1,
+            draft_id: edited.draft_id,
+            revision_id: uuid::Uuid::new_v4(),
+            text: "newer remote".into(),
+            recipients: vec![ADDRESS.into()],
+            route: None,
+            attachments: vec![descriptor(&config, attachment.attachment_id)],
+            authored_at_ms: 0,
+            group_name: None,
+        },
+    );
+    let RemoteDraftChange::Head { branch_id, .. } = &mut head else {
+        unreachable!()
+    };
+    *branch_id = branch;
+    client.apply_draft_changes(vec![head], "2").unwrap();
+    client
+        .record_draft_push(
+            edited.draft_id,
+            b.revision_id,
+            DraftPushOutcome::Accepted {
+                branch_id: uuid::Uuid::new_v4(),
+                expires_at_ms: 1000,
+                conflict: true,
+            },
+        )
+        .unwrap();
+    let status = client.draft_sync_status(edited.draft_id).unwrap();
+    assert_eq!(status.conflicts.len(), 1);
+    assert_eq!(status.conflicts[0].branch_id, branch);
+    assert_eq!(status.conflicts[0].text, "newer remote");
+    assert_eq!(
+        status.conflicts[0].attachment_ids,
+        vec![attachment.attachment_id]
+    );
+    let connection = encrypted_connection(&config);
+    let fallback_count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM draft_media_references WHERE kind='fallback' AND owner_id=?",
+            [edited.draft_id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(fallback_count, 0);
+}
+
+#[test]
+fn closed_deferred_first_branch_is_not_promoted_by_later_conflict() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let client = unlocked(&config(&dir, "client", &vault), &vault);
+    let saved = save_draft(&client, "first", vec![ADDRESS.into()]);
+    let first = client.pending_draft_pushes().unwrap().remove(0);
+    assert!(
+        client
+            .mark_draft_push_attempt(first.draft_id, first.revision_id)
+            .unwrap()
+    );
+    let branch = uuid::Uuid::new_v4();
+    client
+        .apply_draft_changes(vec![remote_head(&first, branch)], "1")
+        .unwrap();
+    let edited = client
+        .save_compose_draft(
+            saved.draft_id,
+            saved.revision,
+            ComposeDraftUpdate {
+                group_name: None,
+                text: "second".into(),
+                recipients: saved.recipients,
+                attachment_ids: vec![],
+                route: None,
+            },
+        )
+        .unwrap();
+    let second = client.pending_draft_pushes().unwrap().remove(0);
+    client
+        .apply_draft_changes(
+            vec![RemoteDraftChange::BranchClosed {
+                draft_id: edited.draft_id,
+                branch_id: branch,
+            }],
+            "2",
+        )
+        .unwrap();
+    client
+        .record_draft_push(
+            edited.draft_id,
+            second.revision_id,
+            DraftPushOutcome::Accepted {
+                branch_id: uuid::Uuid::new_v4(),
+                expires_at_ms: 1000,
+                conflict: true,
+            },
+        )
+        .unwrap();
+    assert!(
+        client
+            .draft_sync_status(edited.draft_id)
+            .unwrap()
+            .conflicts
+            .is_empty()
+    );
+    assert!(
+        client
+            .draft_conflict_review_pending(edited.draft_id)
+            .unwrap()
+    );
+}
+
+#[test]
+fn terminal_reason_requires_durable_server_evidence() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let client = unlocked(&config(&dir, "client", &vault), &vault);
+    let saved = save_draft(&client, "draft", vec![ADDRESS.into()]);
+    assert_eq!(client.draft_terminal_reason(saved.draft_id).unwrap(), None);
+    client
+        .apply_draft_changes(
+            vec![RemoteDraftChange::Terminal {
+                draft_id: saved.draft_id,
+                reason: DraftTerminalReasonCore::Discarded,
+                command_id: None,
+            }],
+            "1",
+        )
+        .unwrap();
+    assert_eq!(
+        client.draft_terminal_reason(saved.draft_id).unwrap(),
+        Some(DraftTerminalReasonCore::Discarded)
+    );
+}
+
+#[test]
+fn keyed_pending_push_checks_revision_and_returns_current_work() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let client = unlocked(&config(&dir, "client", &vault), &vault);
+    let saved = save_draft(&client, "pending", vec![ADDRESS.into()]);
+    let push = client.pending_draft_pushes().unwrap().remove(0);
+    assert_eq!(
+        client
+            .pending_draft_push_for(saved.draft_id, Some(saved.revision))
+            .unwrap(),
+        DraftSendPush::Ready(push)
+    );
+    assert!(matches!(
+        client.pending_draft_push_for(saved.draft_id, Some(saved.revision + 1)),
+        Err(Error::StaleDraft { .. })
+    ));
+    client.set_draft_sync_supported(false).unwrap();
+    assert_eq!(
+        client.pending_draft_push_for(saved.draft_id, None).unwrap(),
+        DraftSendPush::Paused
+    );
+}
+
+#[test]
+fn keyed_push_reports_missing_attachment_descriptor_as_media_pending() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let client = unlocked(&config(&dir, "client", &vault), &vault);
+    let draft = client.recipientless_compose_draft().unwrap();
+    let saved = client
+        .save_compose_draft(
+            draft.draft_id,
+            draft.revision,
+            ComposeDraftUpdate {
+                group_name: None,
+                text: "with attachment".into(),
+                recipients: vec![ADDRESS.into()],
+                attachment_ids: vec![AttachmentId::new()],
+                route: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        client
+            .pending_draft_push_for(saved.draft_id, Some(saved.revision))
+            .unwrap(),
+        DraftSendPush::MediaPending
+    );
+}
+
+#[test]
+fn stale_own_echo_and_response_cannot_replace_a_newer_accepted_head() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let client = unlocked(&config(&dir, "client", &vault), &vault);
+    let first = save_draft(&client, "first", vec![ADDRESS.into()]);
+    let r1 = client.pending_draft_pushes().unwrap().remove(0);
+    assert!(
+        client
+            .mark_draft_push_attempt(r1.draft_id, r1.revision_id)
+            .unwrap()
+    );
+    let branch = uuid::Uuid::new_v4();
+    accept_push(&client, &r1, branch);
+    let second = client
+        .save_compose_draft(
+            first.draft_id,
+            first.revision,
+            ComposeDraftUpdate {
+                group_name: None,
+                text: "second".into(),
+                recipients: first.recipients,
+                attachment_ids: vec![],
+                route: None,
+            },
+        )
+        .unwrap();
+    let r2 = client.pending_draft_pushes().unwrap().remove(0);
+    assert!(
+        client
+            .mark_draft_push_attempt(r2.draft_id, r2.revision_id)
+            .unwrap()
+    );
+    accept_push(&client, &r2, branch);
+    let summary = client
+        .apply_draft_changes_with_summary(vec![remote_head(&r1, branch)], "1")
+        .unwrap();
+    assert_eq!(summary.stale_own_heads, 1);
+    accept_push(&client, &r1, branch);
+    let send = client
+        .begin_draft_send(second.draft_id, second.revision, None)
+        .unwrap()
+        .remote
+        .unwrap();
+    assert_eq!(send.revision_id, r2.revision_id);
+    assert!(
+        client
+            .draft_sync_status(second.draft_id)
+            .unwrap()
+            .conflicts
+            .is_empty()
+    );
+}
+
+#[test]
+fn first_push_echo_with_fork_ambiguity_does_not_acknowledge() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let client = unlocked(&config(&dir, "client", &vault), &vault);
+    let first = save_draft(&client, "first", vec![ADDRESS.into()]);
+    let r1 = client.pending_draft_pushes().unwrap().remove(0);
+    assert!(
+        client
+            .mark_draft_push_attempt(r1.draft_id, r1.revision_id)
+            .unwrap()
+    );
+    client
+        .save_compose_draft(
+            first.draft_id,
+            first.revision,
+            ComposeDraftUpdate {
+                group_name: None,
+                text: "second".into(),
+                recipients: first.recipients,
+                attachment_ids: vec![],
+                route: None,
+            },
+        )
+        .unwrap();
+    let r2 = client.pending_draft_pushes().unwrap().remove(0);
+    assert!(
+        client
+            .mark_draft_push_attempt(r2.draft_id, r2.revision_id)
+            .unwrap()
+    );
+    let summary = client
+        .apply_draft_changes_with_summary(vec![remote_head(&r2, uuid::Uuid::new_v4())], "1")
+        .unwrap();
+    assert_eq!(summary.own_echoes, 0);
+    assert_eq!(client.pending_draft_pushes().unwrap(), vec![r2]);
+}
+
+#[test]
+fn older_attempted_echo_advances_base_without_clearing_later_edit() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let client = unlocked(&config(&dir, "client", &vault), &vault);
+    let original = save_draft(&client, "base", vec![ADDRESS.into()]);
+    let base = client.pending_draft_pushes().unwrap().remove(0);
+    let branch = uuid::Uuid::new_v4();
+    accept_push(&client, &base, branch);
+    let first = client
+        .save_compose_draft(
+            original.draft_id,
+            original.revision,
+            ComposeDraftUpdate {
+                group_name: None,
+                text: "first".into(),
+                recipients: original.recipients,
+                attachment_ids: vec![],
+                route: None,
+            },
+        )
+        .unwrap();
+    let r1 = client.pending_draft_pushes().unwrap().remove(0);
+    assert!(
+        client
+            .mark_draft_push_attempt(r1.draft_id, r1.revision_id)
+            .unwrap()
+    );
+    let later = client
+        .save_compose_draft(
+            first.draft_id,
+            first.revision,
+            ComposeDraftUpdate {
+                group_name: None,
+                text: "later".into(),
+                recipients: first.recipients,
+                attachment_ids: vec![],
+                route: None,
+            },
+        )
+        .unwrap();
+    let summary = client
+        .apply_draft_changes_with_summary(vec![remote_head(&r1, branch)], "1")
+        .unwrap();
+    assert_eq!(summary.own_echoes, 1);
+    let pending = client.pending_draft_pushes().unwrap().remove(0);
+    assert_eq!(pending.base_revision_id, Some(r1.revision_id));
+    assert_eq!(
+        client.compose_draft(later.draft_id).unwrap().unwrap(),
+        later
+    );
+    accept_push(&client, &r1, branch);
+    assert_eq!(client.pending_draft_pushes().unwrap(), vec![pending]);
+}
+
+#[test]
+fn older_untracked_attempted_echo_is_inert() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let client = unlocked(&config(&dir, "client", &vault), &vault);
+    let first = save_draft(&client, "first", vec![ADDRESS.into()]);
+    let r1 = client.pending_draft_pushes().unwrap().remove(0);
+    assert!(
+        client
+            .mark_draft_push_attempt(r1.draft_id, r1.revision_id)
+            .unwrap()
+    );
+    let second = client
+        .save_compose_draft(
+            first.draft_id,
+            first.revision,
+            ComposeDraftUpdate {
+                group_name: None,
+                text: "later".into(),
+                recipients: first.recipients,
+                attachment_ids: vec![],
+                route: None,
+            },
+        )
+        .unwrap();
+    let r2 = client.pending_draft_pushes().unwrap().remove(0);
+    assert!(
+        client
+            .mark_draft_push_attempt(r2.draft_id, r2.revision_id)
+            .unwrap()
+    );
+    let summary = client
+        .apply_draft_changes_with_summary(vec![remote_head(&r1, uuid::Uuid::new_v4())], "1")
+        .unwrap();
+    assert_eq!(summary.conflicts, 0);
+    assert!(
+        client
+            .draft_sync_status(second.draft_id)
+            .unwrap()
+            .conflicts
+            .is_empty()
+    );
+    assert_eq!(client.pending_draft_pushes().unwrap(), vec![r2]);
+}
+
+#[test]
+fn route_only_echo_requires_attempt_and_acknowledges_without_changing_local_revision() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let config = config(&dir, "client", &vault);
+    let client = unlocked(&config, &vault);
+    let first = save_draft(&client, "first", vec![ADDRESS.into()]);
+    let r1 = client.pending_draft_pushes().unwrap().remove(0);
+    let branch = uuid::Uuid::new_v4();
+    accept_push(&client, &r1, branch);
+    let edited = client
+        .save_compose_draft(
+            first.draft_id,
+            first.revision,
+            ComposeDraftUpdate {
+                group_name: None,
+                text: first.text,
+                recipients: first.recipients,
+                attachment_ids: vec![],
+                route: Some(GatewayRoute::Carrier {
+                    gateway_device_id: config.device_id,
+                    subscription_id: "sim-2".into(),
+                }),
+            },
+        )
+        .unwrap();
+    let push = client.pending_draft_pushes().unwrap().remove(0);
+    let ignored = client
+        .apply_draft_changes_with_summary(vec![remote_head(&push, branch)], "1")
+        .unwrap();
+    assert_eq!(ignored.own_echoes, 0);
+    assert_eq!(
+        client.compose_draft(edited.draft_id).unwrap().unwrap(),
+        edited
+    );
+    assert!(
+        client
+            .mark_draft_push_attempt(push.draft_id, push.revision_id)
+            .unwrap()
+    );
+    let acknowledged = client
+        .apply_draft_changes_with_summary(vec![remote_head(&push, branch)], "2")
+        .unwrap();
+    assert_eq!(acknowledged.own_echoes, 1);
+    assert_eq!(
+        client.compose_draft(edited.draft_id).unwrap().unwrap(),
+        edited
+    );
+    assert!(client.pending_draft_pushes().unwrap().is_empty());
 }
 
 #[test]
@@ -800,8 +1885,15 @@ fn undecryptable_head_is_quarantined_and_advances_the_page_cursor() {
     };
     sealed_record[4] ^= 1;
 
-    receiver.apply_draft_changes(vec![change], "1").unwrap();
-    assert_eq!(receiver.draft_sync_cursor().unwrap(), "1");
+    let first = receiver
+        .apply_draft_changes_with_summary(vec![change.clone()], "1")
+        .unwrap();
+    let replay = receiver
+        .apply_draft_changes_with_summary(vec![change], "2")
+        .unwrap();
+    assert_eq!(first.quarantined, 1);
+    assert_eq!(replay.quarantined, 0);
+    assert_eq!(receiver.draft_sync_cursor().unwrap(), "2");
     assert!(receiver.compose_draft(saved.draft_id).unwrap().is_none());
 }
 
@@ -1645,7 +2737,7 @@ fn clean_remote_head_adopts_into_matching_conversation() {
 }
 
 #[test]
-fn dirty_local_head_is_stored_as_a_conflict() {
+fn unattempted_current_head_is_inert() {
     let dir = tempfile::TempDir::new().unwrap();
     let vault = Vault::new();
     let client = unlocked(&config(&dir, "client", &vault), &vault);
@@ -1658,12 +2750,335 @@ fn dirty_local_head_is_stored_as_a_conflict() {
         .unwrap();
 
     let status = client.draft_sync_status(saved.draft_id).unwrap();
-    assert_eq!(status.conflicts.len(), 1);
-    assert_eq!(status.conflicts[0].branch_id, branch_id);
+    assert!(status.conflicts.is_empty());
+    assert_eq!(client.pending_draft_pushes().unwrap(), vec![push]);
     assert_eq!(
         client.compose_draft(saved.draft_id).unwrap().unwrap().text,
         "local"
     );
+}
+
+#[test]
+fn synthetic_terminal_does_not_write_the_feed_cursor() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let client_config = config(&dir, "client", &vault);
+    let client = unlocked(&client_config, &vault);
+    let saved = save_draft(&client, "draft", vec![ADDRESS.into()]);
+    let push = client.pending_draft_pushes().unwrap().remove(0);
+    let connection = rusqlite::Connection::open(&client_config.database_path).unwrap();
+    connection.execute_batch("PRAGMA key = \"x'0707070707070707070707070707070707070707070707070707070707070707'\"; PRAGMA cipher_compatibility = 4; CREATE TRIGGER cursor_advanced BEFORE INSERT ON draft_sync_terminals BEGIN UPDATE draft_sync_meta SET cursor='42' WHERE id=1; END;").unwrap();
+    client
+        .record_draft_push(
+            saved.draft_id,
+            push.revision_id,
+            DraftPushOutcome::Terminated(DraftTerminalReasonCore::Discarded),
+        )
+        .unwrap();
+    assert_eq!(client.draft_sync_cursor().unwrap(), "42");
+}
+
+#[test]
+fn delayed_acceptance_after_terminal_is_inert_even_if_revision_mapping_was_deleted() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let client = unlocked(&config(&dir, "client", &vault), &vault);
+    let saved = save_draft(&client, "draft", vec![ADDRESS.into()]);
+    let push = client.pending_draft_pushes().unwrap().remove(0);
+    client
+        .apply_draft_changes(
+            vec![RemoteDraftChange::Terminal {
+                draft_id: saved.draft_id,
+                reason: DraftTerminalReasonCore::Discarded,
+                command_id: None,
+            }],
+            "1",
+        )
+        .unwrap();
+    assert!(
+        client
+            .record_draft_push(
+                saved.draft_id,
+                push.revision_id,
+                DraftPushOutcome::Accepted {
+                    branch_id: uuid::Uuid::new_v4(),
+                    expires_at_ms: 1000,
+                    conflict: false,
+                }
+            )
+            .is_ok()
+    );
+}
+
+#[test]
+fn fetched_old_head_cannot_readopt_a_terminal_draft() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let client = unlocked(&config(&dir, "client", &vault), &vault);
+    let saved = save_draft(&client, "draft", vec![ADDRESS.into()]);
+    let push = client.pending_draft_pushes().unwrap().remove(0);
+    assert!(
+        client
+            .mark_draft_push_attempt(push.draft_id, push.revision_id)
+            .unwrap()
+    );
+    let old_page = remote_head(&push, uuid::Uuid::new_v4());
+    let mut unavailable_key_page = old_page.clone();
+    let RemoteDraftChange::Head { sealed_record, .. } = &mut unavailable_key_page else {
+        unreachable!()
+    };
+    sealed_record[..4].copy_from_slice(&999_u32.to_be_bytes());
+    client
+        .record_draft_push(
+            saved.draft_id,
+            push.revision_id,
+            DraftPushOutcome::Terminated(DraftTerminalReasonCore::Discarded),
+        )
+        .unwrap();
+    let summary = client
+        .apply_draft_changes_with_summary(vec![old_page], "1")
+        .unwrap();
+    assert!(client.compose_draft(saved.draft_id).unwrap().is_none());
+    assert_eq!(summary.adopted, 0);
+    assert_eq!(client.draft_sync_cursor().unwrap(), "1");
+    client
+        .apply_draft_changes(vec![unavailable_key_page], "2")
+        .unwrap();
+    assert_eq!(client.draft_sync_cursor().unwrap(), "2");
+}
+
+#[test]
+fn older_attempted_ambiguous_fork_is_not_automatically_merged() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let client = unlocked(&config(&dir, "client", &vault), &vault);
+    let sender = unlocked(&config(&dir, "sender", &vault), &vault);
+    let original = save_draft(&sender, "a b c", vec![ADDRESS.into()]);
+    let base = sender.pending_draft_pushes().unwrap().remove(0);
+    let branch = uuid::Uuid::new_v4();
+    client
+        .apply_draft_changes(vec![remote_head(&base, branch)], "1")
+        .unwrap();
+    let local = client.compose_draft(original.draft_id).unwrap().unwrap();
+    let first = client
+        .save_compose_draft(
+            local.draft_id,
+            local.revision,
+            ComposeDraftUpdate {
+                group_name: None,
+                text: "x b c".into(),
+                recipients: local.recipients,
+                attachment_ids: vec![],
+                route: None,
+            },
+        )
+        .unwrap();
+    let attempted = client.pending_draft_pushes().unwrap().remove(0);
+    assert!(
+        client
+            .mark_draft_push_attempt(attempted.draft_id, attempted.revision_id)
+            .unwrap()
+    );
+    let later = client
+        .save_compose_draft(
+            first.draft_id,
+            first.revision,
+            ComposeDraftUpdate {
+                group_name: None,
+                text: "a b y".into(),
+                recipients: first.recipients,
+                attachment_ids: vec![],
+                route: None,
+            },
+        )
+        .unwrap();
+    let pending = client.pending_draft_pushes().unwrap().remove(0);
+    let summary = client
+        .apply_draft_changes_with_summary(vec![remote_head(&attempted, uuid::Uuid::new_v4())], "2")
+        .unwrap();
+    assert_eq!(summary.conflicts, 1);
+    assert_eq!(summary.merged, 0);
+    assert_eq!(
+        client.compose_draft(later.draft_id).unwrap().unwrap(),
+        later
+    );
+    assert_eq!(client.pending_draft_pushes().unwrap(), vec![pending]);
+}
+
+#[test]
+fn rejection_for_superseded_revision_does_not_fail_the_new_pending_revision() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let client = unlocked(&config(&dir, "client", &vault), &vault);
+    let saved = save_draft(&client, "first", vec![ADDRESS.into()]);
+    let old = client.pending_draft_pushes().unwrap().remove(0);
+    let newer = client
+        .save_compose_draft(
+            saved.draft_id,
+            saved.revision,
+            ComposeDraftUpdate {
+                group_name: None,
+                text: "newer".into(),
+                recipients: saved.recipients,
+                attachment_ids: vec![],
+                route: None,
+            },
+        )
+        .unwrap();
+    let pending = client.pending_draft_pushes().unwrap();
+    client
+        .record_draft_push(saved.draft_id, old.revision_id, DraftPushOutcome::Rejected)
+        .unwrap();
+    assert_eq!(client.pending_draft_pushes().unwrap(), pending);
+    assert_ne!(
+        client.draft_sync_status(newer.draft_id).unwrap().state,
+        DraftSyncState::Failed
+    );
+}
+
+#[test]
+fn late_ack_does_not_regress_a_clean_remote_fast_forward() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let client_config = config(&dir, "client", &vault);
+    let client = unlocked(&client_config, &vault);
+    let sender = unlocked(&config(&dir, "sender", &vault), &vault);
+    let original = save_draft(&sender, "initial", vec![ADDRESS.into()]);
+    let base = sender.pending_draft_pushes().unwrap().remove(0);
+    let branch = uuid::Uuid::new_v4();
+    accept_push(&sender, &base, branch);
+    client
+        .apply_draft_changes(vec![remote_head(&base, branch)], "1")
+        .unwrap();
+    let local = client.compose_draft(original.draft_id).unwrap().unwrap();
+    let route_only = client
+        .save_compose_draft(
+            local.draft_id,
+            local.revision,
+            ComposeDraftUpdate {
+                group_name: None,
+                text: local.text,
+                recipients: local.recipients,
+                attachment_ids: vec![],
+                route: Some(GatewayRoute::Carrier {
+                    gateway_device_id: client_config.device_id,
+                    subscription_id: "sim".into(),
+                }),
+            },
+        )
+        .unwrap();
+    let old = client.pending_draft_pushes().unwrap().remove(0);
+    assert!(
+        client
+            .mark_draft_push_attempt(old.draft_id, old.revision_id)
+            .unwrap()
+    );
+    sender
+        .save_compose_draft(
+            original.draft_id,
+            original.revision,
+            ComposeDraftUpdate {
+                group_name: None,
+                text: "remote".into(),
+                recipients: original.recipients,
+                attachment_ids: vec![],
+                route: None,
+            },
+        )
+        .unwrap();
+    let remote = sender.pending_draft_pushes().unwrap().remove(0);
+    client
+        .apply_draft_changes(vec![remote_head(&remote, branch)], "2")
+        .unwrap();
+    accept_push(&client, &old, uuid::Uuid::new_v4());
+    let current = client.compose_draft(route_only.draft_id).unwrap().unwrap();
+    let gate = client
+        .begin_draft_send(current.draft_id, current.revision, None)
+        .unwrap()
+        .remote
+        .unwrap();
+    assert_eq!(gate.revision_id, remote.revision_id);
+}
+
+#[test]
+fn late_ack_does_not_regress_remote_merge_base() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let client = unlocked(&config(&dir, "client", &vault), &vault);
+    let sender = unlocked(&config(&dir, "sender", &vault), &vault);
+    let original = save_draft(&sender, "a b c", vec![ADDRESS.into()]);
+    let base = sender.pending_draft_pushes().unwrap().remove(0);
+    let branch = uuid::Uuid::new_v4();
+    accept_push(&sender, &base, branch);
+    client
+        .apply_draft_changes(vec![remote_head(&base, branch)], "1")
+        .unwrap();
+    let local = client.compose_draft(original.draft_id).unwrap().unwrap();
+    client
+        .save_compose_draft(
+            local.draft_id,
+            local.revision,
+            ComposeDraftUpdate {
+                group_name: None,
+                text: "x b c".into(),
+                recipients: local.recipients,
+                attachment_ids: vec![],
+                route: None,
+            },
+        )
+        .unwrap();
+    let old = client.pending_draft_pushes().unwrap().remove(0);
+    assert!(
+        client
+            .mark_draft_push_attempt(old.draft_id, old.revision_id)
+            .unwrap()
+    );
+    sender
+        .save_compose_draft(
+            original.draft_id,
+            original.revision,
+            ComposeDraftUpdate {
+                group_name: None,
+                text: "a b y".into(),
+                recipients: original.recipients,
+                attachment_ids: vec![],
+                route: None,
+            },
+        )
+        .unwrap();
+    let remote = sender.pending_draft_pushes().unwrap().remove(0);
+    client
+        .apply_draft_changes(vec![remote_head(&remote, branch)], "2")
+        .unwrap();
+    let merged = client.pending_draft_pushes().unwrap().remove(0);
+    assert_eq!(merged.base_revision_id, Some(remote.revision_id));
+    let offered_branch = uuid::Uuid::new_v4();
+    client
+        .apply_draft_changes(
+            vec![RemoteDraftChange::BranchClosed {
+                draft_id: original.draft_id,
+                branch_id: branch,
+            }],
+            "3",
+        )
+        .unwrap();
+    accept_push(&client, &old, offered_branch);
+    assert_eq!(client.pending_draft_pushes().unwrap(), vec![merged.clone()]);
+    let summary = client
+        .apply_draft_changes_with_summary(vec![remote_head(&old, offered_branch)], "4")
+        .unwrap();
+    assert_eq!(summary.conflicts, 1);
+    assert_eq!(
+        client
+            .draft_sync_status(original.draft_id)
+            .unwrap()
+            .conflicts[0]
+            .branch_id,
+        offered_branch
+    );
+    assert_eq!(client.pending_draft_pushes().unwrap(), vec![merged.clone()]);
+    accept_push(&client, &merged, branch);
+    assert!(client.pending_draft_pushes().unwrap().is_empty());
 }
 
 #[test]
@@ -1722,11 +3137,9 @@ fn resolving_conflict_keeps_local_and_queues_other_branches() {
     let vault = Vault::new();
     let client = unlocked(&config(&dir, "client", &vault), &vault);
     let saved = save_draft(&client, "local", vec![ADDRESS.into()]);
-    let push = client.pending_draft_pushes().unwrap().remove(0);
     let branch_id = uuid::Uuid::new_v4();
-    client
-        .apply_draft_changes(vec![remote_head(&push, branch_id)], "1")
-        .unwrap();
+    let (head, _) = conflict_head(&vault, saved.draft_id, "remote", branch_id);
+    client.apply_draft_changes(vec![head], "1").unwrap();
 
     let resolved = client.resolve_draft_conflict(saved.draft_id, None).unwrap();
     let pending = client.pending_draft_pushes().unwrap().remove(0);
@@ -1741,11 +3154,9 @@ fn resolving_conflict_with_remote_version_applies_it_and_closed_branch_removes_i
     let vault = Vault::new();
     let client = unlocked(&config(&dir, "client", &vault), &vault);
     let saved = save_draft(&client, "remote", vec![ADDRESS.into()]);
-    let push = client.pending_draft_pushes().unwrap().remove(0);
     let branch_id = uuid::Uuid::new_v4();
-    client
-        .apply_draft_changes(vec![remote_head(&push, branch_id)], "1")
-        .unwrap();
+    let (head, _) = conflict_head(&vault, saved.draft_id, "remote", branch_id);
+    client.apply_draft_changes(vec![head], "1").unwrap();
 
     let resolved = client
         .resolve_draft_conflict(saved.draft_id, Some(branch_id))
@@ -2222,24 +3633,22 @@ fn resolving_same_draft_conflicts_uses_the_selected_branch_as_the_next_base() {
                 },
             )
             .unwrap();
-        let push_b = client.pending_draft_pushes().unwrap().remove(0);
         let branch_b = uuid::Uuid::new_v4();
+        let (head_b, revision_b) = conflict_head(&vault, saved.draft_id, "C", branch_b);
         client
             .apply_draft_changes(vec![remote_head(&push_a, branch_a)], "1")
             .unwrap();
-        client
-            .apply_draft_changes(vec![remote_head(&push_b, branch_b)], "2")
-            .unwrap();
+        client.apply_draft_changes(vec![head_b], "2").unwrap();
 
         let resolved = client
             .resolve_draft_conflict(saved.draft_id, keep_remote.then_some(branch_b))
             .unwrap();
         let pending = client.pending_draft_pushes().unwrap().remove(0);
-        assert_eq!(resolved.text, "B");
+        assert_eq!(resolved.text, if keep_remote { "C" } else { "B" });
         assert_eq!(
             pending.base_revision_id,
             Some(if keep_remote {
-                push_b.revision_id
+                revision_b
             } else {
                 push_a.revision_id
             })
@@ -2256,6 +3665,17 @@ fn resolving_same_draft_conflicts_uses_the_selected_branch_as_the_next_base() {
         }));
         assert_eq!(resolved.attachment_ids, edited.attachment_ids);
         assert_eq!(resolved.route, edited.route);
+        accept_push(&client, &push_a, branch_a);
+        assert_eq!(
+            client.pending_draft_pushes().unwrap(),
+            vec![pending.clone()]
+        );
+        accept_push(
+            &client,
+            &pending,
+            if keep_remote { branch_b } else { branch_a },
+        );
+        assert!(client.pending_draft_pushes().unwrap().is_empty());
     }
 }
 
@@ -2504,6 +3924,7 @@ fn local_send_retires_the_old_remote_identity_before_a_delayed_acceptance() {
     client
         .send_compose_draft(saved.draft_id, saved.revision)
         .unwrap();
+    assert_eq!(client.draft_terminal_reason(saved.draft_id).unwrap(), None);
     client.set_draft_sync_supported(true).unwrap();
     assert!(client.pending_draft_pushes().unwrap().is_empty());
     let cleared = client.compose_draft(saved.draft_id).unwrap().unwrap();
@@ -2985,8 +4406,8 @@ fn matching_sent_terminal_recovers_one_snapshot_command_after_empty_apply() {
         .unwrap()
         .remote
         .unwrap();
-    client
-        .apply_draft_changes(
+    let summary = client
+        .apply_draft_changes_with_summary(
             vec![RemoteDraftChange::Terminal {
                 draft_id: saved.draft_id,
                 reason: DraftTerminalReasonCore::Sent,
@@ -2995,6 +4416,9 @@ fn matching_sent_terminal_recovers_one_snapshot_command_after_empty_apply() {
             "1",
         )
         .unwrap();
+    assert_eq!(summary.terminals, 1);
+    assert_eq!(summary.recovered_sends, 1);
+    assert!(summary.recovery_error.is_none());
     let first = client.pending_outbox().unwrap();
     client.apply_draft_changes(vec![], "2").unwrap();
     assert_eq!(client.pending_outbox().unwrap(), first);

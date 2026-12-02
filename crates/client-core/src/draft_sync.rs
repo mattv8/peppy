@@ -178,10 +178,35 @@ pub struct RemoteDraftSend {
     pub draft_id: DraftId,
     pub revision_id: Uuid,
     pub command_id: CommandId,
+    pub expected_revision: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DraftSendPush {
+    Ready(DraftPush),
+    NotPending,
+    MediaPending,
+    Paused,
+    Unavailable,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DraftApplySummary {
+    pub own_echoes: usize,
+    pub stale_own_heads: usize,
+    pub adopted: usize,
+    pub merged: usize,
+    pub conflicts: usize,
+    pub branches_closed: usize,
+    pub terminals: usize,
+    pub quarantined: usize,
+    pub recovered_sends: usize,
+    pub recovery_error: Option<Error>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DraftSendGate {
     pub remote: Option<RemoteDraftSend>,
+    pub reused_intent: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -245,8 +270,51 @@ type PendingPushRow = (
     Option<String>,
 );
 type AttachmentDescriptorRow = (String, String, i64, i64, String, i64, Vec<u8>);
+type PendingEligibilityRow = (String, Option<String>, Option<Vec<u8>>, i64, i64);
+type OwnHeadRow = (
+    i64,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    i64,
+    Option<String>,
+    Option<Vec<u8>>,
+    bool,
+    bool,
+);
 
 impl Client {
+    pub fn draft_terminal_reason(
+        &self,
+        draft_id: DraftId,
+    ) -> Result<Option<DraftTerminalReasonCore>, Error> {
+        let store = self.lock()?;
+        let reason: Option<String> = store
+            .conn
+            .query_row(
+                "SELECT reason FROM draft_sync_terminals WHERE draft_id=?",
+                [draft_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        reason
+            .map(|reason| match reason.as_str() {
+                "sent" => Ok(DraftTerminalReasonCore::Sent),
+                "discarded" => Ok(DraftTerminalReasonCore::Discarded),
+                "expired" => Ok(DraftTerminalReasonCore::Expired),
+                _ => Err(Error::Database),
+            })
+            .transpose()
+    }
+
+    pub fn draft_conflict_review_pending(&self, draft_id: DraftId) -> Result<bool, Error> {
+        self.lock()?.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM draft_sync WHERE draft_id=? AND state='review_pending')",
+            [draft_id.to_string()],
+            |row| row.get(0),
+        ).map_err(Into::into)
+    }
+
     pub fn set_draft_sync_supported(&self, supported: bool) -> Result<(), Error> {
         let store = self.lock()?;
         store.conn.execute(
@@ -265,7 +333,8 @@ impl Client {
             )?;
         }
         drop(store);
-        self.recover_terminal_send_intents()?;
+        let mut recovered = 0;
+        self.recover_terminal_send_intents(&mut recovered)?;
         Ok(())
     }
 
@@ -293,7 +362,7 @@ impl Client {
     pub fn pending_draft_uploads(&self) -> Result<Vec<DraftUpload>, Error> {
         let store = self.lock()?;
         let ids: Vec<(String, String)> = store.conn.prepare(
-            "SELECT DISTINCT a.attachment_id, d.draft_id FROM attachments a JOIN compose_drafts c ON instr(c.attachment_ids,a.attachment_id)>0 JOIN draft_sync d ON d.draft_id=c.draft_id WHERE a.state='pending_upload' AND d.state NOT IN ('local_only','paused') AND NOT EXISTS(SELECT 1 FROM draft_sync_resurrection_attachments r WHERE r.new_attachment_id=a.attachment_id AND r.available=0)"
+            "SELECT DISTINCT a.attachment_id, d.draft_id FROM attachments a JOIN compose_drafts c ON instr(c.attachment_ids,a.attachment_id)>0 JOIN draft_sync d ON d.draft_id=c.draft_id WHERE a.state='pending_upload' AND d.state NOT IN ('local_only','paused') AND (d.state!='review_pending' OR (SELECT supported FROM draft_sync_meta WHERE id=1)=1) AND NOT EXISTS(SELECT 1 FROM draft_sync_resurrection_attachments r WHERE r.new_attachment_id=a.attachment_id AND r.available=0)"
         )?.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
         ids.into_iter()
             .map(|(attachment, draft)| {
@@ -317,9 +386,98 @@ impl Client {
     /// attachments are already stored by the server, so they never hold a push back.
     pub fn pending_draft_pushes(&self) -> Result<Vec<DraftPush>, Error> {
         let store = self.lock()?;
-        let rows: Vec<PendingPushRow> = store.conn.prepare(
-            "SELECT d.draft_id,d.pending_revision_id,d.accepted_revision_id,d.pending_sealed_record,d.authored_dirty,c.attachment_ids,d.resolves_json FROM draft_sync d JOIN compose_drafts c ON c.draft_id=d.draft_id WHERE d.pending_revision_id IS NOT NULL AND d.pending_sealed_record IS NOT NULL AND d.state NOT IN ('paused','local_only') AND d.discard_pending=0 AND NOT EXISTS(SELECT 1 FROM json_each(c.attachment_ids) ids JOIN attachments a ON a.attachment_id=ids.value WHERE a.state='pending_upload')"
-        )?.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)))?.collect::<Result<_, _>>()?;
+        Self::pending_pushes(&store.conn, None)
+    }
+
+    pub fn pending_draft_push_for(
+        &self,
+        draft_id: DraftId,
+        expected_revision: Option<u64>,
+    ) -> Result<DraftSendPush, Error> {
+        let store = self.lock()?;
+        let draft = crate::load_compose_draft(&store.conn, "draft_id", &draft_id.to_string())?
+            .ok_or(Error::NotFound)?;
+        if expected_revision.is_some_and(|revision| revision != draft.revision) {
+            return Err(Error::StaleDraft {
+                current_revision: draft.revision,
+            });
+        }
+        let sync: Option<PendingEligibilityRow> = store.conn.query_row(
+            "SELECT state,pending_revision_id,pending_sealed_record,discard_pending,authored_dirty FROM draft_sync WHERE draft_id=?",
+            [draft_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        ).optional()?;
+        let Some((state, revision, sealed, discard, dirty)) = sync else {
+            return Ok(DraftSendPush::NotPending);
+        };
+        if state == "paused" {
+            return Ok(DraftSendPush::Paused);
+        }
+        if state == "review_pending"
+            && !store.conn.query_row(
+                "SELECT supported FROM draft_sync_meta WHERE id=1",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Ok(DraftSendPush::Paused);
+        }
+        if state == "local_only" || state == "retired" {
+            return Ok(DraftSendPush::Unavailable);
+        }
+        if discard != 0 || (revision.is_none() && dirty == 0) {
+            return Ok(DraftSendPush::NotPending);
+        }
+        for id in &draft.attachment_ids {
+            if attachment_state(&store, *id, true)? == DraftAttachmentState::Unavailable {
+                return Ok(DraftSendPush::Unavailable);
+            }
+            let row = attachment_row(&store.conn, *id)?;
+            match row {
+                None => return Ok(DraftSendPush::MediaPending),
+                Some(row) if row.state == AttachmentState::PendingUpload => {
+                    return Ok(DraftSendPush::MediaPending);
+                }
+                _ => {}
+            }
+        }
+        if revision.is_none() || sealed.is_none() || discard != 0 {
+            return Ok(DraftSendPush::NotPending);
+        }
+        Ok(Self::pending_pushes(&store.conn, Some(draft_id))?
+            .into_iter()
+            .next()
+            .map(DraftSendPush::Ready)
+            .unwrap_or(DraftSendPush::Unavailable))
+    }
+
+    fn pending_pushes(
+        conn: &Connection,
+        draft_id: Option<DraftId>,
+    ) -> Result<Vec<DraftPush>, Error> {
+        let filter = if draft_id.is_some() {
+            " AND d.draft_id=?1"
+        } else {
+            ""
+        };
+        let query = format!(
+            "SELECT d.draft_id,d.pending_revision_id,d.accepted_revision_id,d.pending_sealed_record,d.authored_dirty,c.attachment_ids,d.resolves_json FROM draft_sync d JOIN compose_drafts c ON c.draft_id=d.draft_id WHERE d.pending_revision_id IS NOT NULL AND d.pending_sealed_record IS NOT NULL AND d.state NOT IN ('paused','local_only') AND (d.state!='review_pending' OR (SELECT supported FROM draft_sync_meta WHERE id=1)=1) AND d.discard_pending=0 AND NOT EXISTS(SELECT 1 FROM json_each(c.attachment_ids) ids JOIN attachments a ON a.attachment_id=ids.value WHERE a.state='pending_upload'){filter}"
+        );
+        let params = draft_id.map(|id| id.to_string()).into_iter();
+        let rows: Vec<PendingPushRow> = conn
+            .prepare(&query)?
+            .query_map(rusqlite::params_from_iter(params), |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            })?
+            .collect::<Result<_, _>>()?;
         rows.into_iter()
             .map(
                 |(draft, revision, base, sealed_record, authored, attachments, resolves)| {
@@ -377,61 +535,106 @@ impl Client {
         outcome: DraftPushOutcome,
     ) -> Result<(), Error> {
         if let DraftPushOutcome::Terminated(reason) = outcome {
-            return self.apply_draft_changes(
+            let summary = self.apply_draft_changes_inner(
                 vec![RemoteDraftChange::Terminal {
                     draft_id,
                     reason,
                     command_id: None,
                 }],
-                &self.draft_sync_cursor()?,
-            );
+                None,
+            )?;
+            return summary.recovery_error.map_or(Ok(()), Err);
         }
         let store = self.lock()?;
+        let live: bool = store.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM draft_sync d WHERE d.draft_id=? AND d.state!='retired' AND d.discard_pending=0 AND NOT EXISTS(SELECT 1 FROM draft_sync_terminals t WHERE t.draft_id=d.draft_id))",
+            [draft_id.to_string()],
+            |row| row.get(0),
+        )?;
+        if !live {
+            return Ok(());
+        }
         match outcome {
             DraftPushOutcome::Accepted {
                 branch_id,
                 expires_at_ms,
-                ..
+                conflict,
             } => {
-                let pending: Option<Vec<u8>> = store.conn.query_row(
+                let tx = store.conn.unchecked_transaction()?;
+                let local_revision: i64 = tx.query_row(
+                    "SELECT local_revision FROM draft_sync_revisions WHERE draft_id=? AND revision_id=?",
+                    params![draft_id.to_string(), revision_id.to_string()],
+                    |row| row.get(0),
+                ).optional()?.ok_or(Error::Database)?;
+                let stale: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM draft_sync WHERE draft_id=?1 AND accepted_revision_id IS NOT ?2 AND (accepted_local_revision>?3 OR (accepted_local_revision=?3 AND pending_revision_id IS NOT ?2)))",
+                    params![draft_id.to_string(), revision_id.to_string(), local_revision],
+                    |row| row.get(0),
+                )?;
+                if stale {
+                    return Ok(());
+                }
+                if conflict {
+                    promote_distinct_fallback(&tx, draft_id, branch_id)?;
+                    tx.execute(
+                        "UPDATE draft_sync SET state=CASE WHEN EXISTS(SELECT 1 FROM draft_sync_conflicts WHERE draft_id=?1 AND remote_draft_id=?1) THEN CASE WHEN state='review_pending' THEN CASE WHEN (SELECT supported FROM draft_sync_meta WHERE id=1)=0 THEN 'paused' WHEN pending_revision_id IS NULL THEN 'synced' ELSE 'syncing' END ELSE state END ELSE 'review_pending' END WHERE draft_id=?1",
+                        [draft_id.to_string()],
+                    )?;
+                }
+                let already: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM draft_sync WHERE draft_id=? AND accepted_revision_id=?)",
+                    params![draft_id.to_string(), revision_id.to_string()],
+                    |row| row.get(0),
+                )?;
+                if already {
+                    tx.commit()?;
+                    return Ok(());
+                }
+                let pending: Option<Vec<u8>> = tx.query_row(
                     "SELECT pending_sealed_record FROM draft_sync WHERE draft_id=? AND pending_revision_id=?",
                     params![draft_id.to_string(), revision_id.to_string()],
                     |row| row.get(0),
                 ).optional()?;
                 if let Some(sealed) = pending {
                     let record = open_record(&store, draft_id, revision_id, &sealed)?;
-                    store_merge_base(&store.conn, &record)?;
+                    store_merge_base(&tx, &record)?;
                 } else {
-                    clear_merge_state(&store.conn, draft_id)?;
+                    clear_merge_state(&tx, draft_id)?;
                 }
-                let local_revision: i64 = store.conn.query_row(
-                    "SELECT local_revision FROM draft_sync_revisions WHERE draft_id=? AND revision_id=?",
-                    params![draft_id.to_string(), revision_id.to_string()],
-                    |row| row.get(0),
-                ).optional()?.ok_or(Error::Database)?;
-                store.conn.execute(
-                    "UPDATE draft_sync SET branch_id=?,branch_closed=0,accepted_revision_id=?,accepted_local_revision=?,pending_revision_id=CASE WHEN pending_revision_id=? THEN NULL ELSE pending_revision_id END,pending_sealed_record=CASE WHEN pending_revision_id=? THEN NULL ELSE pending_sealed_record END,pending_local_revision=CASE WHEN pending_revision_id=? THEN NULL ELSE pending_local_revision END,authored_dirty=CASE WHEN pending_revision_id=? THEN 0 ELSE authored_dirty END,expires_at_ms=?,resolves_json=CASE WHEN pending_revision_id=? THEN NULL ELSE resolves_json END,state=CASE WHEN pending_revision_id=? THEN 'synced' ELSE state END WHERE draft_id=? AND state!='retired' AND (accepted_local_revision IS NULL OR accepted_local_revision<=?)",
-                    params![branch_id.to_string(), revision_id.to_string(), local_revision, revision_id.to_string(), revision_id.to_string(), revision_id.to_string(), revision_id.to_string(), expires_at_ms, revision_id.to_string(), revision_id.to_string(), draft_id.to_string(), local_revision],
+                acknowledge_revision(
+                    &tx,
+                    draft_id,
+                    revision_id,
+                    local_revision,
+                    branch_id,
+                    expires_at_ms,
                 )?;
-                store.conn.execute(
-                    "DELETE FROM draft_sync_merge_fallbacks WHERE draft_id=? AND NOT EXISTS(SELECT 1 FROM draft_sync WHERE draft_id=? AND pending_revision_id=?)",
-                    params![draft_id.to_string(), draft_id.to_string(), revision_id.to_string()],
-                )?;
+                tx.commit()?;
             }
             DraftPushOutcome::Terminated(_) => {
                 unreachable!("handled before acquiring the store lock")
             }
             DraftPushOutcome::BranchLimit | DraftPushOutcome::Rejected => {
-                store.conn.execute(
-                    "UPDATE draft_sync SET state='failed' WHERE draft_id=? AND state!='retired'",
-                    [draft_id.to_string()],
+                let changed = store.conn.execute(
+                    "UPDATE draft_sync SET state=CASE WHEN state='review_pending' THEN state ELSE 'failed' END WHERE draft_id=? AND pending_revision_id=? AND state!='retired'",
+                    params![draft_id.to_string(), revision_id.to_string()],
                 )?;
-                promote_merge_fallback(&store.conn, draft_id)?;
+                let review_pending: bool = store.conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM draft_sync WHERE draft_id=? AND state='review_pending')",
+                    [draft_id.to_string()],
+                    |row| row.get(0),
+                )?;
+                if changed != 0
+                    && !review_pending
+                    && fallback_is_tracked_base(&store.conn, draft_id)?
+                {
+                    promote_merge_fallback(&store.conn, draft_id)?;
+                }
             }
             DraftPushOutcome::AttachmentUnavailable => {
                 store.conn.execute(
-                    "UPDATE draft_sync SET state='failed' WHERE draft_id=? AND state!='retired'",
-                    [draft_id.to_string()],
+                    "UPDATE draft_sync SET state=CASE WHEN state='review_pending' THEN state ELSE 'failed' END WHERE draft_id=? AND pending_revision_id=? AND state!='retired'",
+                    params![draft_id.to_string(), revision_id.to_string()],
                 )?;
             }
         }
@@ -461,7 +664,28 @@ impl Client {
         changes: Vec<RemoteDraftChange>,
         next_after: &str,
     ) -> Result<(), Error> {
-        if !canonical_cursor(next_after) {
+        let summary = self.apply_draft_changes_with_summary(changes, next_after)?;
+        if let Some(error) = summary.recovery_error {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn apply_draft_changes_with_summary(
+        &self,
+        changes: Vec<RemoteDraftChange>,
+        next_after: &str,
+    ) -> Result<DraftApplySummary, Error> {
+        self.apply_draft_changes_inner(changes, Some(next_after))
+    }
+
+    fn apply_draft_changes_inner(
+        &self,
+        changes: Vec<RemoteDraftChange>,
+        next_after: Option<&str>,
+    ) -> Result<DraftApplySummary, Error> {
+        let mut summary = DraftApplySummary::default();
+        if next_after.is_some_and(|cursor| !canonical_cursor(cursor)) {
             return Err(Error::InvalidCursor);
         }
         let records = {
@@ -474,14 +698,24 @@ impl Client {
                         revision_id,
                         sealed_record,
                         ..
-                    } => match open_record(&store, *draft_id, *revision_id, sealed_record) {
-                        Ok(record) => Ok(Some(record)),
-                        // A malformed or unauthentic record can never become valid on retry.
-                        // Preserve only opaque identities and let unrelated records progress.
-                        Err(Error::Crypto) => Ok(None),
-                        // Historical keys may arrive after this page; do not advance the cursor.
-                        Err(error) => Err(error),
-                    },
+                    } => {
+                        let terminal: bool = store.conn.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM draft_sync_terminals WHERE draft_id=?)",
+                            [draft_id.to_string()],
+                            |row| row.get(0),
+                        )?;
+                        if terminal {
+                            return Ok(None);
+                        }
+                        match open_record(&store, *draft_id, *revision_id, sealed_record) {
+                            Ok(record) => Ok(Some(record)),
+                            // A malformed or unauthentic record can never become valid on retry.
+                            // Preserve only opaque identities and let unrelated records progress.
+                            Err(Error::Crypto) => Ok(None),
+                            // Historical keys may arrive after this page; do not advance the cursor.
+                            Err(error) => Err(error),
+                        }
+                    }
                     _ => Ok(None),
                 })
                 .collect::<Result<Vec<Option<DraftRecordV1>>, Error>>()?
@@ -514,31 +748,114 @@ impl Client {
                     draft_id,
                     branch_id,
                     revision_id,
-                    sealed_record: _,
+                    parent_revision_id,
+                    sealed_record,
                     attachment_ids,
                     expires_at_ms,
                     ..
                 } => {
+                    let terminal: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM draft_sync_terminals WHERE draft_id=?)",
+                        [draft_id.to_string()],
+                        |row| row.get(0),
+                    )?;
+                    if terminal {
+                        continue;
+                    }
                     let Some(record) = record else {
-                        quarantine_draft_head(&tx, draft_id, revision_id)?;
+                        summary.quarantined +=
+                            usize::from(quarantine_draft_head(&tx, draft_id, revision_id)?);
                         continue;
                     };
                     tx.execute_batch("SAVEPOINT draft_head")?;
-                    if let Err(error) = apply_head(
+                    if attachment_ids != record_attachment_ids(&record) {
+                        tx.execute_batch("ROLLBACK TO draft_head; RELEASE draft_head")?;
+                        summary.quarantined +=
+                            usize::from(quarantine_draft_head(&tx, draft_id, revision_id)?);
+                        continue;
+                    }
+                    let force_conflict = match own_head(
+                        &tx,
+                        draft_id,
+                        branch_id,
+                        revision_id,
+                        parent_revision_id,
+                        &sealed_record,
+                    )? {
+                        OwnHead::Accepted(local_revision) => {
+                            store_merge_base(&tx, &record)?;
+                            acknowledge_revision(
+                                &tx,
+                                draft_id,
+                                revision_id,
+                                local_revision,
+                                branch_id,
+                                expires_at_ms,
+                            )?;
+                            summary.own_echoes += 1;
+                            tx.execute_batch("RELEASE draft_head")?;
+                            continue;
+                        }
+                        OwnHead::Stale => {
+                            summary.stale_own_heads += 1;
+                            tx.execute_batch("RELEASE draft_head")?;
+                            continue;
+                        }
+                        OwnHead::Ignore => {
+                            tx.execute_batch("RELEASE draft_head")?;
+                            continue;
+                        }
+                        OwnHead::Deferred => {
+                            if let Err(error) = store_deferred_head(&tx, branch_id, &record) {
+                                if error == Error::Crypto {
+                                    tx.execute_batch("ROLLBACK TO draft_head; RELEASE draft_head")?;
+                                    summary.quarantined += usize::from(quarantine_draft_head(
+                                        &tx,
+                                        draft_id,
+                                        revision_id,
+                                    )?);
+                                    continue;
+                                }
+                                return Err(error);
+                            }
+                            tx.execute_batch("RELEASE draft_head")?;
+                            continue;
+                        }
+                        OwnHead::Ambiguous => true,
+                        OwnHead::Other => false,
+                    };
+                    let encoded_record =
+                        serde_json::to_vec(&record).map_err(|_| Error::Database)?;
+                    let existing_conflict: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM draft_sync_conflicts WHERE remote_draft_id=? AND branch_id=? AND record=?)",
+                        params![draft_id.to_string(), branch_id.to_string(), encoded_record],
+                        |row| row.get(0),
+                    )?;
+                    match apply_head(
                         &tx,
                         branch_id,
                         expires_at_ms,
                         attachment_ids,
                         record,
-                        vault_id,
-                        merge_key.as_ref(),
+                        HeadContext {
+                            vault_id,
+                            merge_key: merge_key.as_ref(),
+                            force_conflict,
+                        },
                     ) {
-                        if error == Error::Crypto {
+                        Ok(HeadApplied::Adopted) => summary.adopted += 1,
+                        Ok(HeadApplied::Merged) => summary.merged += 1,
+                        Ok(HeadApplied::Conflict) => {
+                            summary.conflicts += usize::from(!existing_conflict)
+                        }
+                        Ok(HeadApplied::Ignored) => {}
+                        Err(Error::Crypto) => {
                             tx.execute_batch("ROLLBACK TO draft_head; RELEASE draft_head")?;
-                            quarantine_draft_head(&tx, draft_id, revision_id)?;
+                            summary.quarantined +=
+                                usize::from(quarantine_draft_head(&tx, draft_id, revision_id)?);
                             continue;
                         }
-                        return Err(error);
+                        Err(error) => return Err(error),
                     }
                     tx.execute_batch("RELEASE draft_head")?;
                 }
@@ -546,6 +863,19 @@ impl Client {
                     draft_id,
                     branch_id,
                 } => {
+                    let was_open: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM draft_sync WHERE draft_id=? AND branch_id=? AND branch_closed=0) OR EXISTS(SELECT 1 FROM draft_sync_conflicts WHERE remote_draft_id=? AND branch_id=?)",
+                        params![draft_id.to_string(), branch_id.to_string(), draft_id.to_string(), branch_id.to_string()],
+                        |row| row.get(0),
+                    )?;
+                    let removed = tx.execute(
+                        "DELETE FROM draft_sync_merge_fallbacks WHERE draft_id=? AND branch_id=?",
+                        params![draft_id.to_string(), branch_id.to_string()],
+                    )?;
+                    if removed != 0 {
+                        remove_media_references(&tx, "fallback", &draft_id.to_string())?;
+                    }
+                    summary.branches_closed += usize::from(was_open || removed != 0);
                     remove_media_references(&tx, "conflict", &branch_id.to_string())?;
                     tx.execute(
                         "DELETE FROM draft_sync_conflicts WHERE remote_draft_id=? AND branch_id=?",
@@ -562,6 +892,17 @@ impl Client {
                     reason,
                     command_id,
                 } => {
+                    tx.execute(
+                        "DELETE FROM draft_sync_merge_fallbacks WHERE draft_id=?",
+                        [draft_id.to_string()],
+                    )?;
+                    remove_media_references(&tx, "fallback", &draft_id.to_string())?;
+                    let changed: bool = tx.query_row(
+                        "SELECT NOT EXISTS(SELECT 1 FROM draft_sync_terminals WHERE draft_id=? AND reason=? AND (command_id IS ? OR ? IS NULL))",
+                        params![draft_id.to_string(), terminal_code(reason), command_id.map(|id| id.to_string()), command_id.map(|id| id.to_string())],
+                        |row| row.get(0),
+                    )?;
+                    summary.terminals += usize::from(changed);
                     tx.execute(
                         "INSERT INTO draft_sync_terminals(draft_id,reason,command_id) VALUES(?,?,?) ON CONFLICT(draft_id) DO UPDATE SET reason=excluded.reason,command_id=COALESCE(excluded.command_id,draft_sync_terminals.command_id)",
                         params![draft_id.to_string(), terminal_code(reason), command_id.map(|id| id.to_string())],
@@ -593,14 +934,18 @@ impl Client {
                 }
             }
         }
-        tx.execute(
-            "UPDATE draft_sync_meta SET cursor=? WHERE id=1",
-            [next_after],
-        )?;
+        if let Some(next_after) = next_after {
+            tx.execute(
+                "UPDATE draft_sync_meta SET cursor=? WHERE id=1",
+                [next_after],
+            )?;
+        }
         tx.commit()?;
         drop(store);
-        self.recover_terminal_send_intents()?;
-        Ok(())
+        summary.recovery_error = self
+            .recover_terminal_send_intents(&mut summary.recovered_sends)
+            .err();
+        Ok(summary)
     }
 
     /// Call this only after an entire `after=0` bootstrap has completed. Partial pages never
@@ -674,15 +1019,23 @@ impl Client {
         reply_to: Option<MessageId>,
     ) -> Result<DraftSendGate, Error> {
         let mut store = self.lock()?;
-        let existing: Option<(String, String, i64, Vec<u8>)> = store
+        let review_required: bool = store.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM draft_sync WHERE draft_id=?1 AND state='review_pending') OR EXISTS(SELECT 1 FROM draft_sync_conflicts WHERE draft_id=?1 AND remote_draft_id=?1)",
+            [draft_id.to_string()],
+            |row| row.get(0),
+        )?;
+        if review_required {
+            return Err(Error::DraftNotSynced);
+        }
+        let existing: Option<(String, String, i64, Vec<u8>, i64)> = store
             .conn
             .query_row(
-                "SELECT revision_id,command_id,queued,sealed_snapshot FROM draft_send_intents WHERE draft_id=?",
+                "SELECT revision_id,command_id,queued,sealed_snapshot,expected_revision FROM draft_send_intents WHERE draft_id=?",
                 [draft_id.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             )
             .optional()?;
-        if let Some((revision_id, command_id, queued, snapshot)) = existing {
+        if let Some((revision_id, command_id, queued, snapshot, intent_revision)) = existing {
             if queued == 0 {
                 let snapshot: SendIntentSnapshot =
                     serde_json::from_slice(&snapshot).map_err(|_| Error::Database)?;
@@ -696,10 +1049,13 @@ impl Client {
                 tx.commit()?;
             }
             return Ok(DraftSendGate {
+                reused_intent: true,
                 remote: Some(RemoteDraftSend {
                     draft_id,
                     revision_id: parse_uuid(&revision_id)?,
                     command_id: CommandId(parse_uuid(&command_id)?),
+                    expected_revision: u64::try_from(intent_revision)
+                        .map_err(|_| Error::Database)?,
                 }),
             });
         }
@@ -712,7 +1068,10 @@ impl Client {
             )
             .optional()?;
         let Some((accepted, pending, dirty)) = row else {
-            return Ok(DraftSendGate { remote: None });
+            return Ok(DraftSendGate {
+                remote: None,
+                reused_intent: false,
+            });
         };
         if accepted.is_none() {
             let attempted = match pending.as_deref() {
@@ -726,7 +1085,10 @@ impl Client {
             if attempted {
                 return Err(Error::DraftNotSynced);
             }
-            return Ok(DraftSendGate { remote: None });
+            return Ok(DraftSendGate {
+                remote: None,
+                reused_intent: false,
+            });
         }
         if dirty != 0 || pending.is_some() {
             return Err(Error::DraftNotSynced);
@@ -777,10 +1139,12 @@ impl Client {
         }
         tx.commit()?;
         Ok(DraftSendGate {
+            reused_intent: false,
             remote: Some(RemoteDraftSend {
                 draft_id,
                 revision_id,
                 command_id,
+                expected_revision,
             }),
         })
     }
@@ -804,7 +1168,7 @@ impl Client {
 
     /// Replays the narrow crash window after a sent terminal commits but before its matching
     /// immutable intent has been queued. The command ID remains the queue idempotency key.
-    fn recover_terminal_send_intents(&self) -> Result<(), Error> {
+    fn recover_terminal_send_intents(&self, recovered: &mut usize) -> Result<(), Error> {
         let intents: Vec<(String, String, i64, Vec<u8>)> = {
             let store = self.lock()?;
             store.conn.prepare(
@@ -821,6 +1185,7 @@ impl Client {
                 CommandId(parse_uuid(&command_id)?),
                 parts,
             )?;
+            *recovered += 1;
         }
         Ok(())
     }
@@ -1011,6 +1376,7 @@ impl Client {
                 identity_base = Some((branch_id, record.revision_id));
             }
         }
+        fence_prior_local_revisions(&tx, draft_id)?;
         seal_pending(&tx, &next, true, vault_id, epoch, &key)?;
         // Versions from another remote identity cannot be closed by this draft's push.
         let effective_target = identity_base
@@ -1248,6 +1614,19 @@ fn attachment_state(
     })
 }
 
+enum HeadApplied {
+    Adopted,
+    Merged,
+    Conflict,
+    Ignored,
+}
+
+struct HeadContext<'a> {
+    vault_id: VaultId,
+    merge_key: Option<&'a (u32, PurposeKey)>,
+    force_conflict: bool,
+}
+
 /// Stores or adopts one verified remote head. A head never overwrites locally dirty content.
 fn apply_head(
     conn: &Connection,
@@ -1255,43 +1634,53 @@ fn apply_head(
     expires_at_ms: i64,
     attachment_ids: Vec<AttachmentId>,
     record: DraftRecordV1,
-    vault_id: VaultId,
-    merge_key: Option<&(u32, PurposeKey)>,
-) -> Result<(), Error> {
+    context: HeadContext<'_>,
+) -> Result<HeadApplied, Error> {
     if attachment_ids != record_attachment_ids(&record) {
         return Err(Error::Crypto);
     }
     let draft_id = record.draft_id;
     if is_retired_draft(conn, draft_id)? || discard_pending(conn, draft_id)? {
-        return Ok(());
+        return Ok(HeadApplied::Ignored);
     }
     install_remote_attachments(conn, &record)?;
     if crate::load_compose_draft(conn, "draft_id", &draft_id.to_string())?.is_some() {
+        if context.force_conflict {
+            store_conflict(conn, draft_id, branch_id, &record)?;
+            return Ok(HeadApplied::Conflict);
+        }
         if let Some(sync) = sync_row(conn, draft_id)? {
+            if sync.state == "review_pending" && sync.branch_id != Some(branch_id) {
+                store_conflict(conn, draft_id, branch_id, &record)?;
+                return Ok(HeadApplied::Conflict);
+            }
             if sync.branch_id == Some(branch_id)
                 && sync.accepted_revision == Some(record.revision_id)
             {
-                return acknowledge_echo(conn, &record, branch_id, expires_at_ms);
+                acknowledge_echo(conn, &record, branch_id, expires_at_ms)?;
+                return Ok(HeadApplied::Ignored);
             }
             if (sync.branch_id.is_some() && sync.branch_id != Some(branch_id)) || sync.dirty {
-                if let Some((epoch, key)) = merge_key
+                if let Some((epoch, key)) = context.merge_key
                     && try_merge_head(
                         conn,
                         draft_id,
                         branch_id,
                         expires_at_ms,
                         &record,
-                        vault_id,
+                        context.vault_id,
                         *epoch,
                         key,
                     )?
                 {
-                    return Ok(());
+                    return Ok(HeadApplied::Merged);
                 }
-                return store_conflict(conn, draft_id, branch_id, &record);
+                store_conflict(conn, draft_id, branch_id, &record)?;
+                return Ok(HeadApplied::Conflict);
             }
         } else if is_dirty(conn, draft_id)? {
-            return store_conflict(conn, draft_id, branch_id, &record);
+            store_conflict(conn, draft_id, branch_id, &record)?;
+            return Ok(HeadApplied::Conflict);
         }
         conn.execute(
             "UPDATE compose_drafts SET text=?,recipients=?,attachment_ids=?,route=?,group_name=?,revision=revision+1 WHERE draft_id=?",
@@ -1304,7 +1693,8 @@ fn apply_head(
                 draft_id.to_string()
             ],
         )?;
-        return mark_synced(conn, &record, branch_id, expires_at_ms);
+        mark_synced(conn, &record, branch_id, expires_at_ms)?;
+        return Ok(HeadApplied::Adopted);
     }
     let conversation =
         matching_conversation(conn, &record.recipients)?.unwrap_or_else(ConversationId::new);
@@ -1312,11 +1702,13 @@ fn apply_head(
         crate::load_compose_draft(conn, "conversation_id", &conversation.to_string())?
     {
         if !is_blank(conn, &local)? {
-            return store_conflict(conn, local.draft_id, branch_id, &record);
+            store_conflict(conn, local.draft_id, branch_id, &record)?;
+            return Ok(HeadApplied::Conflict);
         }
         retire_blank_draft(conn, local.draft_id)?;
     }
-    insert_adopted(conn, conversation, &record, branch_id, expires_at_ms)
+    insert_adopted(conn, conversation, &record, branch_id, expires_at_ms)?;
+    Ok(HeadApplied::Adopted)
 }
 
 fn store_conflict(
@@ -1337,6 +1729,12 @@ fn store_conflict(
         &branch_id.to_string(),
         &record_attachment_ids(record),
     )?;
+    if local_draft_id == record.draft_id {
+        conn.execute(
+            "UPDATE draft_sync SET state=CASE WHEN (SELECT supported FROM draft_sync_meta WHERE id=1)=0 THEN 'paused' WHEN pending_revision_id IS NULL THEN 'synced' ELSE 'syncing' END WHERE draft_id=? AND state='review_pending' AND branch_id IS NOT NULL AND branch_id!=?",
+            params![local_draft_id.to_string(), branch_id.to_string()],
+        )?;
+    }
     Ok(())
 }
 
@@ -1415,7 +1813,7 @@ fn mark_synced(
     expires_at_ms: i64,
 ) -> Result<(), Error> {
     conn.execute(
-        "INSERT INTO draft_sync(draft_id,branch_id,accepted_revision_id,authored_dirty,expires_at_ms,state) VALUES(?,?,?,0,?,'synced') ON CONFLICT(draft_id) DO UPDATE SET branch_id=excluded.branch_id,branch_closed=0,accepted_revision_id=excluded.accepted_revision_id,pending_revision_id=NULL,pending_sealed_record=NULL,authored_dirty=0,expires_at_ms=excluded.expires_at_ms,state='synced'",
+        "INSERT INTO draft_sync(draft_id,branch_id,accepted_revision_id,authored_dirty,expires_at_ms,state) VALUES(?,?,?,0,?,'synced') ON CONFLICT(draft_id) DO UPDATE SET branch_id=excluded.branch_id,branch_closed=0,accepted_revision_id=excluded.accepted_revision_id,pending_revision_id=NULL,pending_sealed_record=NULL,authored_dirty=0,expires_at_ms=excluded.expires_at_ms,state=CASE WHEN draft_sync.state='review_pending' THEN draft_sync.state ELSE 'synced' END",
         params![
             record.draft_id.to_string(),
             branch_id.to_string(),
@@ -1423,6 +1821,7 @@ fn mark_synced(
             expires_at_ms
         ],
     )?;
+    fence_prior_local_revisions(conn, record.draft_id)?;
     store_merge_base(conn, record)?;
     Ok(())
 }
@@ -1435,10 +1834,130 @@ fn acknowledge_echo(
     expires_at_ms: i64,
 ) -> Result<(), Error> {
     conn.execute(
-        "UPDATE draft_sync SET branch_id=?,branch_closed=0,accepted_revision_id=?,expires_at_ms=?,state=CASE WHEN pending_revision_id IS NULL THEN 'synced' ELSE state END WHERE draft_id=?",
+        "UPDATE draft_sync SET branch_id=?,branch_closed=0,accepted_revision_id=?,expires_at_ms=?,state=CASE WHEN state='review_pending' THEN state WHEN pending_revision_id IS NULL THEN 'synced' ELSE state END WHERE draft_id=?",
         params![branch_id.to_string(), record.revision_id.to_string(), expires_at_ms, record.draft_id.to_string()],
     )?;
     store_merge_base(conn, record)?;
+    Ok(())
+}
+
+enum OwnHead {
+    Accepted(i64),
+    Stale,
+    Ignore,
+    Deferred,
+    Ambiguous,
+    Other,
+}
+
+fn own_head(
+    conn: &Connection,
+    draft_id: DraftId,
+    branch_id: Uuid,
+    revision_id: Uuid,
+    parent: Option<Uuid>,
+    sealed: &[u8],
+) -> Result<OwnHead, Error> {
+    let row: Option<OwnHeadRow> =
+        conn.query_row(
+            "SELECT r.local_revision,d.accepted_local_revision,d.accepted_revision_id,d.branch_id,d.branch_closed,d.pending_revision_id,d.pending_sealed_record,EXISTS(SELECT 1 FROM draft_push_attempts a WHERE a.draft_id=d.draft_id AND a.revision_id=r.revision_id),EXISTS(SELECT 1 FROM draft_sync_terminals t WHERE t.draft_id=d.draft_id) OR d.discard_pending!=0 OR d.state='retired' FROM draft_sync d JOIN draft_sync_revisions r ON r.draft_id=d.draft_id WHERE d.draft_id=? AND r.revision_id=?",
+            params![draft_id.to_string(), revision_id.to_string()],
+            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?)),
+        ).optional()?;
+    let Some((
+        local,
+        accepted_local,
+        accepted,
+        branch,
+        closed,
+        pending,
+        pending_sealed,
+        attempted,
+        fenced,
+    )) = row
+    else {
+        return Ok(OwnHead::Other);
+    };
+    if fenced {
+        return Ok(OwnHead::Ignore);
+    }
+    if accepted.as_deref() == Some(&revision_id.to_string()) {
+        return Ok(if branch.as_deref() == Some(&branch_id.to_string()) {
+            OwnHead::Ignore
+        } else {
+            OwnHead::Other
+        });
+    }
+    let current = pending.as_deref() == Some(&revision_id.to_string());
+    if attempted && branch.is_none() {
+        return Ok(
+            if parent.is_none() && (!current || pending_sealed.as_deref() == Some(sealed)) {
+                OwnHead::Deferred
+            } else {
+                OwnHead::Ignore
+            },
+        );
+    }
+    if accepted_local.is_some_and(|revision| local < revision || (local == revision && !current)) {
+        return Ok(
+            if attempted && branch.as_deref() != Some(&branch_id.to_string()) {
+                OwnHead::Ambiguous
+            } else {
+                OwnHead::Stale
+            },
+        );
+    }
+    if !attempted {
+        return Ok(if current {
+            OwnHead::Ignore
+        } else {
+            OwnHead::Other
+        });
+    }
+    if current && pending_sealed.as_deref() != Some(sealed) {
+        return Ok(OwnHead::Ignore);
+    }
+    let tracked = closed == 0
+        && branch.as_deref() == Some(&branch_id.to_string())
+        && parse_optional_uuid(accepted.clone())? == parent;
+    if tracked {
+        Ok(OwnHead::Accepted(local))
+    } else if current {
+        Ok(OwnHead::Ignore)
+    } else {
+        Ok(OwnHead::Ambiguous)
+    }
+}
+
+fn acknowledge_revision(
+    conn: &Connection,
+    draft_id: DraftId,
+    revision_id: Uuid,
+    local_revision: i64,
+    branch_id: Uuid,
+    expires_at_ms: i64,
+) -> Result<(), Error> {
+    conn.execute(
+        "UPDATE draft_sync SET branch_id=?,branch_closed=0,accepted_revision_id=?,accepted_local_revision=?,pending_revision_id=CASE WHEN pending_revision_id=? THEN NULL ELSE pending_revision_id END,pending_sealed_record=CASE WHEN pending_revision_id=? THEN NULL ELSE pending_sealed_record END,pending_local_revision=CASE WHEN pending_revision_id=? THEN NULL ELSE pending_local_revision END,authored_dirty=CASE WHEN pending_revision_id=? THEN 0 ELSE authored_dirty END,expires_at_ms=?,resolves_json=CASE WHEN pending_revision_id=? THEN NULL ELSE resolves_json END,state=CASE WHEN state='review_pending' THEN state WHEN pending_revision_id=? THEN 'synced' ELSE state END WHERE draft_id=? AND state!='retired' AND (accepted_local_revision IS NULL OR accepted_local_revision<=?)",
+        params![branch_id.to_string(), revision_id.to_string(), local_revision, revision_id.to_string(), revision_id.to_string(), revision_id.to_string(), revision_id.to_string(), expires_at_ms, revision_id.to_string(), revision_id.to_string(), draft_id.to_string(), local_revision],
+    )?;
+    if conn.changes() > 0 {
+        let removed = conn.execute(
+            "DELETE FROM draft_sync_merge_fallbacks WHERE draft_id=? AND NOT EXISTS(SELECT 1 FROM draft_sync WHERE draft_id=? AND pending_revision_id IS NOT NULL)",
+            params![draft_id.to_string(), draft_id.to_string()],
+        )?;
+        if removed != 0 {
+            remove_media_references(conn, "fallback", &draft_id.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn fence_prior_local_revisions(conn: &Connection, draft_id: DraftId) -> Result<(), Error> {
+    conn.execute(
+        "UPDATE draft_sync SET accepted_local_revision=COALESCE((SELECT MAX(local_revision) FROM draft_sync_revisions WHERE draft_id=?),accepted_local_revision) WHERE draft_id=?",
+        params![draft_id.to_string(), draft_id.to_string()],
+    )?;
     Ok(())
 }
 
@@ -1764,6 +2283,7 @@ fn try_merge_head(
             draft_id.to_string()
         ],
     )?;
+    fence_prior_local_revisions(conn, draft_id)?;
     store_merge_base(conn, remote)?;
     seal_pending(conn, &next, true, vault_id, epoch, key)?;
     conn.execute(
@@ -1771,11 +2291,87 @@ fn try_merge_head(
         params![json_string(&resolves)?, draft_id.to_string()],
     )?;
     let encoded_remote = serde_json::to_vec(remote).map_err(|_| Error::Database)?;
+    remove_media_references(conn, "fallback", &draft_id.to_string())?;
     conn.execute(
         "INSERT INTO draft_sync_merge_fallbacks(draft_id,branch_id,record) VALUES(?,?,?) ON CONFLICT(draft_id) DO UPDATE SET branch_id=excluded.branch_id,record=excluded.record",
         params![draft_id.to_string(), remote_branch_id.to_string(), encoded_remote],
     )?;
+    add_media_references(
+        conn,
+        "fallback",
+        &draft_id.to_string(),
+        &record_attachment_ids(remote),
+    )?;
     Ok(true)
+}
+
+fn store_deferred_head(
+    conn: &Connection,
+    branch_id: Uuid,
+    record: &DraftRecordV1,
+) -> Result<(), Error> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM draft_sync_merge_fallbacks WHERE draft_id=?)",
+        [record.draft_id.to_string()],
+        |row| row.get(0),
+    )?;
+    if exists {
+        return Ok(());
+    }
+    install_remote_attachments(conn, record)?;
+    let encoded = serde_json::to_vec(record).map_err(|_| Error::Database)?;
+    conn.execute(
+        "INSERT INTO draft_sync_merge_fallbacks(draft_id,branch_id,record) VALUES(?,?,?)",
+        params![record.draft_id.to_string(), branch_id.to_string(), encoded],
+    )?;
+    add_media_references(
+        conn,
+        "fallback",
+        &record.draft_id.to_string(),
+        &record_attachment_ids(record),
+    )
+}
+
+fn fallback_is_tracked_base(conn: &Connection, draft_id: DraftId) -> Result<bool, Error> {
+    let row: Option<(String, Vec<u8>)> = conn
+        .query_row(
+            "SELECT branch_id,record FROM draft_sync_merge_fallbacks WHERE draft_id=?",
+            [draft_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((branch, encoded)) = row else {
+        return Ok(false);
+    };
+    let record: DraftRecordV1 = serde_json::from_slice(&encoded).map_err(|_| Error::Database)?;
+    let branch = parse_uuid(&branch)?;
+    let sync = sync_row(conn, draft_id)?;
+    Ok(sync.is_some_and(|sync| {
+        sync.branch_id == Some(branch) && sync.accepted_revision == Some(record.revision_id)
+    }))
+}
+
+fn promote_distinct_fallback(
+    conn: &Connection,
+    draft_id: DraftId,
+    accepted_branch: Uuid,
+) -> Result<(), Error> {
+    let branch: Option<String> = conn
+        .query_row(
+            "SELECT branch_id FROM draft_sync_merge_fallbacks WHERE draft_id=?",
+            [draft_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if branch
+        .as_deref()
+        .map(parse_uuid)
+        .transpose()?
+        .is_some_and(|branch| branch != accepted_branch)
+    {
+        promote_merge_fallback(conn, draft_id)?;
+    }
+    Ok(())
 }
 
 fn promote_merge_fallback(conn: &Connection, draft_id: DraftId) -> Result<(), Error> {
@@ -1791,11 +2387,19 @@ fn promote_merge_fallback(conn: &Connection, draft_id: DraftId) -> Result<(), Er
     };
     let branch_id = parse_uuid(&branch_id)?;
     let record: DraftRecordV1 = serde_json::from_slice(&record).map_err(|_| Error::Database)?;
-    store_conflict(conn, draft_id, branch_id, &record)?;
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM draft_sync_conflicts WHERE draft_id=? AND branch_id=?)",
+        params![draft_id.to_string(), branch_id.to_string()],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        store_conflict(conn, draft_id, branch_id, &record)?;
+    }
     conn.execute(
         "DELETE FROM draft_sync_merge_fallbacks WHERE draft_id=?",
         [draft_id.to_string()],
     )?;
+    remove_media_references(conn, "fallback", &draft_id.to_string())?;
     Ok(())
 }
 
@@ -1868,6 +2472,7 @@ fn clear_merge_state(conn: &Connection, draft_id: DraftId) -> Result<(), Error> 
         "DELETE FROM draft_sync_merge_fallbacks WHERE draft_id=?",
         [draft_id.to_string()],
     )?;
+    remove_media_references(conn, "fallback", &draft_id.to_string())?;
     Ok(())
 }
 
@@ -1890,12 +2495,12 @@ fn quarantine_draft_head(
     conn: &Connection,
     draft_id: DraftId,
     revision_id: Uuid,
-) -> Result<(), Error> {
-    conn.execute(
+) -> Result<bool, Error> {
+    let inserted = conn.execute(
         "INSERT OR IGNORE INTO draft_sync_quarantines(draft_id,revision_id,reason) VALUES(?,?,'invalid_record')",
         params![draft_id.to_string(), revision_id.to_string()],
     )?;
-    Ok(())
+    Ok(inserted != 0)
 }
 
 fn remove_terminal_draft(conn: &Connection, draft_id: DraftId) -> Result<(), Error> {
@@ -2245,6 +2850,7 @@ fn state_from_code(code: &str) -> DraftSyncState {
     match code {
         "saved_local" => DraftSyncState::SavedLocal,
         "syncing" => DraftSyncState::Syncing,
+        "review_pending" => DraftSyncState::Syncing,
         "synced" => DraftSyncState::Synced,
         "paused" => DraftSyncState::Paused,
         "failed" => DraftSyncState::Failed,
@@ -2298,7 +2904,7 @@ pub(crate) fn record_local_save(
         .any(Option::is_none)
     {
         conn.execute(
-            "INSERT INTO draft_sync(draft_id,authored_dirty,state) VALUES(?,?,?) ON CONFLICT(draft_id) DO UPDATE SET pending_revision_id=NULL,pending_sealed_record=NULL,pending_local_revision=NULL,resolves_json=NULL,authored_dirty=CASE WHEN excluded.authored_dirty=1 THEN 1 ELSE draft_sync.authored_dirty END,state=CASE WHEN excluded.authored_dirty=1 THEN 'saved_local' ELSE draft_sync.state END",
+            "INSERT INTO draft_sync(draft_id,authored_dirty,state) VALUES(?,?,?) ON CONFLICT(draft_id) DO UPDATE SET pending_revision_id=NULL,pending_sealed_record=NULL,pending_local_revision=NULL,resolves_json=NULL,authored_dirty=CASE WHEN excluded.authored_dirty=1 THEN 1 ELSE draft_sync.authored_dirty END,state=CASE WHEN draft_sync.state='review_pending' THEN draft_sync.state WHEN excluded.authored_dirty=1 THEN 'saved_local' ELSE draft_sync.state END",
             params![next.draft_id.to_string(), i64::from(authored), "saved_local"],
         )?;
         return Ok(next);
@@ -2365,7 +2971,7 @@ fn seal_pending(
     sealed_record.extend_from_slice(&epoch.to_be_bytes());
     sealed_record.extend_from_slice(&crate::seal_frame(&sealed));
     conn.execute(
-        "INSERT INTO draft_sync(draft_id,pending_revision_id,pending_sealed_record,authored_dirty,pending_local_revision,state) VALUES(?,?,?,?,?,?) ON CONFLICT(draft_id) DO UPDATE SET pending_revision_id=excluded.pending_revision_id,pending_sealed_record=excluded.pending_sealed_record,authored_dirty=CASE WHEN excluded.authored_dirty=1 THEN 1 ELSE draft_sync.authored_dirty END,pending_local_revision=excluded.pending_local_revision,state=excluded.state",
+        "INSERT INTO draft_sync(draft_id,pending_revision_id,pending_sealed_record,authored_dirty,pending_local_revision,state) VALUES(?,?,?,?,?,?) ON CONFLICT(draft_id) DO UPDATE SET pending_revision_id=excluded.pending_revision_id,pending_sealed_record=excluded.pending_sealed_record,authored_dirty=CASE WHEN excluded.authored_dirty=1 THEN 1 ELSE draft_sync.authored_dirty END,pending_local_revision=excluded.pending_local_revision,state=CASE WHEN draft_sync.state='review_pending' THEN draft_sync.state ELSE excluded.state END",
         params![
             draft.draft_id.to_string(),
             revision_id.to_string(),
