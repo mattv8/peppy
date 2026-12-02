@@ -7,7 +7,7 @@ import type {
   ContactNameCandidates, RecipientSuggestion, RestorableContact, SearchIndexProgress, SendDraftInput, SendResultView, StartHistorySearchInput,
   BillingSummaryView, HostedSignInProvider, PurchaseOptions, StartupStatus, StoreProduct,
   AccountAccessResult, AttachmentRetentionStateDto, AttachmentRetentionStatusResult, ConversationFolder, NotificationPersistence, NotificationPersistenceSettings, PastedImage, ReactionSubmitView,
-  TypingSignal,
+  TypingSignal, BrowserUnlockResult, BrowserRememberAvailability,
 } from "@peppy/desktop-ui/bridge-contracts";
 import { DEFAULT_NOTIFICATION_PERSISTENCE, notificationPersistence } from "@peppy/desktop-ui/bridge-contracts";
 import { MCP_ENABLE_TIMEOUT_MS } from "@peppy/browser-runtime/enrollment-deadlines";
@@ -49,6 +49,8 @@ const MAX_ADMIN_PASSWORD_BYTES = 1024;
 const IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
 const CONVERSATION_FOLDERS: readonly ConversationFolder[] = ["inbox", "archived", "spam"];
 const NOTIFICATION_PERSISTENCE_KEY = "peppy.notification-persistence";
+const REMEMBER_AVAILABILITY_TIMEOUT_MS = 5_000;
+const ACCOUNT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 let activeSecretDialog: (() => void) | undefined;
 let capturedInviteLink = captureInviteLink();
 
@@ -350,6 +352,7 @@ async function readContactPhoto(): Promise<{ dataUrl: string; naturalWidth: numb
 
 export class BrowserBridge implements DesktopBridge {
   private nextId = 1;
+  private hostedSignIn?: Promise<void>;
   private stopped = false;
   private readonly pending = new Map<number, PendingRequest>();
   private readonly listeners = new Set<() => void>();
@@ -648,6 +651,49 @@ export class BrowserBridge implements DesktopBridge {
   public lock_sync(): Promise<void> { return this.call("lock_sync"); }
 
   public async unlock_sync(): Promise<void> { const secret = await secretDialog({ id: "browser-unlock", title: "Unlock Peppy", description: "Enter your Vault key phrase to access your messages. This is not your account or admin password.", confirm: "Unlock", fields: [{ name: "passphrase", label: "Vault key phrase", autocomplete: "current-password" }], checkbox: { name: "remember", label: "Remember on this browser", description: "Anyone with access to this browser profile can unlock your vault without your Vault key phrase." } }); if (secret) await this.call("unlock", { passphrase: secret.passphrase, remember: secret.remember === "true" }); }
+  public async unlock_with_passphrase(passphrase: string, remember: boolean): Promise<BrowserUnlockResult> {
+    const value: unknown = await this.call("unlock", { passphrase, remember });
+    if (value === undefined) return { remember: "skipped" };
+    if (isRecord(value)) {
+      if ((value.remember === "saved" || value.remember === "skipped") && Object.keys(value).length === 1) return { remember: value.remember };
+      if (value.remember === "failed" && (value.reason === "no-account-session" || value.reason === "unavailable") && Object.keys(value).length === 2) return { remember: "failed", reason: value.reason };
+    }
+    return { remember: "failed", reason: "unavailable" };
+  }
+  public async remember_availability(): Promise<BrowserRememberAvailability> {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        (async (): Promise<BrowserRememberAvailability> => {
+          if (!await fetchHostedWebConfig(controller.signal)) return "unsupported";
+          const response = await fetch("/hosted/v1/web/app-session", { credentials: "include", cache: "no-store", signal: controller.signal });
+          if (response.status === 401) return "no-account-session";
+          if (!response.ok) return "unsupported";
+          const body: unknown = await response.json();
+          if (!isRecord(body)) return "unsupported";
+          if (body.signed_in === false) return "no-account-session";
+          return body.signed_in === true && typeof body.account_id === "string" && ACCOUNT_ID.test(body.account_id) ? "available" : "unsupported";
+        })(),
+        new Promise<BrowserRememberAvailability>(resolve => { timer = setTimeout(() => { controller.abort(); resolve("unsupported"); }, REMEMBER_AVAILABILITY_TIMEOUT_MS); }),
+      ]);
+    } catch { return "unsupported"; }
+    finally { clearTimeout(timer); }
+  }
+  public hosted_app_sign_in(): Promise<void> {
+    if (this.hostedSignIn) return this.hostedSignIn;
+    const attempt = (async () => {
+      const config = await fetchHostedWebConfig();
+      if (!config) throw new BrowserBridgeError("unsupported", "Peppy couldn't open sign-in. Try again.");
+      try {
+        await appSessionRenewal.duringAuthTransition(() => beginHostedAuthorization(config), { persistsUntilUnload: true });
+      } catch {
+        throw new BrowserBridgeError("unavailable", "Peppy couldn't open sign-in. Try again.");
+      }
+    })();
+    this.hostedSignIn = attempt.finally(() => { this.hostedSignIn = undefined; });
+    return this.hostedSignIn;
+  }
   public configure_server(origin: string): Promise<void> { return origin === location.origin ? Promise.resolve() : Promise.reject(new BrowserBridgeError("invalid-origin", "The browser uses its own secure origin.")); }
   public hosted_origin_url(): Promise<string> { return Promise.resolve(location.origin); }
   public get_app_lock_status(): Promise<AppLockStatus> { return unsupported("App lock"); }

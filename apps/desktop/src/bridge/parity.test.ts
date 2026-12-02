@@ -26,7 +26,8 @@ const WEB_ENROLLMENT_METHODS = [
   "enrollment_deny_vault_request", "enrollment_list_invites", "enrollment_list_vault_requests",
   "enrollment_list_vaults", "enrollment_management", "enrollment_pending_invite",
   "enrollment_revoke_device", "enrollment_revoke_invite", "enrollment_set_hosted_csrf",
-  "lock_sync", "onReady", "onStopped", "setAccountUrl",
+  "hosted_app_sign_in", "lock_sync", "onReady", "onStopped", "remember_availability", "setAccountUrl",
+  "unlock_with_passphrase",
 ];
 
 // BrowserBridge internals change during refactors; a failure here means update this list, not a parity break.
