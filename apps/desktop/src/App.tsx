@@ -2944,7 +2944,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   const messageListScrollTopRef = useRef(0);
   const historyFocusPendingRef = useRef(false);
   const mountedRef = useRef(true);
-  const focusRestorePendingRef = useRef(false);
+  const focusRestoreRowRef = useRef<HTMLElement | null>(null);
   const pinFocusRestoreRef = useRef<PinFocusRestoreIntent | undefined>(undefined);
   const folderChangeInFlightRef = useRef(false);
   const folderSettlingRef = useRef(false);
@@ -3447,19 +3447,24 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     setNotice(`${prefix}${errorText(error)}`, paused ? "warning" : "error");
     if (paused) void refresh().catch(reportRefresh(""));
   };
-  const prepareFocusRestore = (owner: HTMLElement | null = document.activeElement instanceof HTMLElement ? document.activeElement : null) => {
-    focusRestorePendingRef.current = Boolean(owner?.closest("#app-notice-banner"));
+  /* Captures the focused row of this notice source, so focus can follow it once React removes it. */
+  const prepareFocusRestore = (source: AppNotice["source"]) => {
+    const active = document.activeElement;
+    focusRestoreRowRef.current = active instanceof HTMLElement ? active.closest<HTMLElement>(`#app-notice-banner [data-app-notice-source="${source}"]`) : null;
   };
-  const restoreFocusIfPending = () => {
-    if (!focusRestorePendingRef.current) return;
-    focusRestorePendingRef.current = false;
-    const focus = () => {
-      if (document.activeElement !== document.body) return;
-      (document.getElementById("composer-textarea") ?? document.getElementById("new-conversation-cta"))?.focus();
-    };
-    if (typeof requestAnimationFrame === "undefined") focus();
-    else requestAnimationFrame(focus);
-  };
+  /* Runs after each commit: a pending row waits until it detaches, unless another live control takes focus. */
+  useLayoutEffect(() => {
+    const row = focusRestoreRowRef.current;
+    if (!row) return;
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && active !== document.body && active.isConnected && !row.contains(active)) {
+      focusRestoreRowRef.current = null;
+      return;
+    }
+    if (row.isConnected) return;
+    focusRestoreRowRef.current = null;
+    (document.getElementById("composer-textarea") ?? document.getElementById("new-conversation-cta"))?.focus();
+  });
   const retryPendingSaves = async () => {
     if (retryPendingSavesInFlightRef.current) {
       retryPendingSavesQueuedRef.current = true;
@@ -6910,13 +6915,12 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     notices={appNotices}
     onDismiss={(source) => {
       if (source !== "action") return;
-      prepareFocusRestore();
+      prepareFocusRestore(source);
       setNotice("");
-      restoreFocusIfPending();
     }}
     onRetry={() => {
-      prepareFocusRestore();
-      void refresh().then(restoreFocusIfPending).catch(reportRefresh(""));
+      prepareFocusRestore("refresh");
+      void refresh().catch(reportRefresh(""));
     }}
     retrying={refreshing}
   />;
