@@ -263,7 +263,7 @@ type ActionNotice = Omit<AppNotice, "source">;
 type CloseOutcome = SaveOutcome | { ok: false; reason: CloseWaitReason };
 type CloseNotices = Record<Exclude<CloseWaitReason, "send-unsent">, string> & { "send-unsent"?: string };
 const CLOSE_SEND_NOTICES: CloseNotices = { "still-sending": "Your message is still sending. You can close this window again once it finishes.", "reaction-still-sending": "Your reaction is still sending. You can close this window again once it finishes.", "reaction-unsent": "Your reaction wasn't sent, so the window stayed open. You can close it again now." };
-type ComposerFeedback = { key: string; message: string; severity: AppNotice["severity"]; kind?: "attachment-feedback" };
+type ComposerFeedback = { key: string; message: string; severity: AppNotice["severity"]; kind?: "attachment-feedback" | "send-unconfirmed" | "send-review" };
 type LocalCancellationState = "requested" | "too-late" | "unknown" | "failed";
 type CancellationState = NonNullable<MessageView["sendCancellation"]>["state"];
 export type PendingSend = {
@@ -5290,7 +5290,8 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
         if (detachedHistoryRef.current?.conversationId === current.conversationId) clearDetached();
       } catch (error) {
         if (!mountedRef.current || session !== currentSearchSessionKey() || !store.get(current.key)) return;
-        const staleSend = errorCode(error) === "draft-moved" || errorCode(error) === "stale-draft";
+        const code = errorCode(error);
+        const staleSend = code === "draft-moved" || code === "stale-draft";
         if (staleSend) {
           const details = typeof error === "object" && error !== null && "details" in error
             ? (error as { details?: { conversationId?: unknown; draftId?: unknown } }).details
@@ -5350,12 +5351,28 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
           }
         }
         await restoreUnsent();
+        if (code === "draft-send-unconfirmed") {
+          void refresh(current.conversationId).catch(reportRefresh(""));
+          return setComposerNotice(current.key, "This message may have been submitted. Check the conversation for its status.", "warning", "send-unconfirmed");
+        }
+        if (code === "draft-review-required" || code === "draft-revision-not-head") {
+          void refresh(current.conversationId).catch(reportRefresh(""));
+          return setComposerNotice(current.key, "Not sent: Check the latest draft before sending.", "warning", "send-review");
+        }
+        if (code === "draft-syncing" || code === "draft-not-synced")
+          return setComposerNotice(current.key, "Not sent: the draft is still syncing. Try again when syncing finishes.");
+        if (code === "draft-sync-media-pending")
+          return setComposerNotice(current.key, "Not sent: the attachments are still syncing. Wait for them to finish.");
+        if (code === "draft-sync-offline")
+          return setComposerNotice(current.key, "Not sent: Reconnect to check this draft before sending.");
+        if (code === "draft-sync-rejected")
+          return setComposerNotice(current.key, "Not sent: the server rejected this draft.");
         // The target is gone: drop the chip so the user is not stuck, keep the draft text, and show the core's message.
-        if (errorCode(error) === "reply-unavailable") {
+        if (code === "reply-unavailable") {
           if (reply) clearReplyTarget(reply.selection);
           return setComposerNotice(current.key, `Not sent. ${errorText(error)}`);
         }
-        if (errorCode(error) === "update-in-progress") {
+        if (code === "update-in-progress") {
           void refresh().catch(reportRefresh(""));
           return setComposerNotice(current.key, UPDATE_SEND_FAILURE, "warning");
         }
@@ -6445,8 +6462,10 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       if (!mountedRef.current || resolutionRef.current !== operation || sessionGeneration !== draftSessionGenerationRef.current || session !== currentSearchSessionKey())
         return { ok: false, message: "The draft changed. Review the latest versions before choosing." };
       applyAuthoritativeDraft(resolved);
-      if (store.resolve(selectedRef.current ?? "") === resolvedKey)
+      if (store.resolve(selectedRef.current ?? "") === resolvedKey) {
+        setComposerFeedback((feedback) => feedback?.kind === "send-review" && store.resolve(feedback.key) === resolvedKey ? undefined : feedback);
         document.getElementById("composer-textarea")?.focus();
+      }
       return { ok: true };
     } catch (error) {
       if (mountedRef.current && resolutionRef.current === operation && sessionGeneration === draftSessionGenerationRef.current && session === currentSearchSessionKey())

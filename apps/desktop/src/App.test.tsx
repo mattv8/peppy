@@ -4913,6 +4913,109 @@ describe("draft durability", () => {
     expect(bridge.send_draft).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps an unconfirmed send without claiming it was not sent or prompting resend", async () => {
+    render(<App />);
+    await screen.findByText("Hello from Aurora");
+    await chooseGateway(SMS_ONLY);
+    type("uncertain message");
+    await waitFor(() => expect(host.drafts.get("aurora")?.text).toBe("uncertain message"));
+    const loadsBefore = vi.mocked(bridge.load_state).mock.calls.length;
+    const routeState = document.getElementById("gateway-selector")?.getAttribute("data-route-state");
+    expect(routeState).toBeTruthy();
+    vi.mocked(bridge.send_draft).mockRejectedValueOnce({ code: "draft-send-unconfirmed", message: "unknown" });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(message()).toHaveValue("uncertain message"));
+    const notice = await screen.findByText(/may have been submitted/i);
+    expect(notice.closest("[data-draft-notice]")).toHaveAttribute("data-draft-notice", "send-unconfirmed");
+    expect(notice.closest("[data-draft-notice]")).toHaveAttribute("role", "alert");
+    expect(notice.closest("[data-draft-notice]")).not.toHaveTextContent(/not sent|send again|retry/i);
+    expect(bridge.send_draft).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(vi.mocked(bridge.load_state).mock.calls.length).toBeGreaterThan(loadsBefore));
+    await waitFor(() => expect(host.drafts.get("aurora")?.text).toBe("uncertain message"));
+    expect(document.getElementById("gateway-selector")?.getAttribute("data-route-state")).toBe(routeState);
+    host.conversations[0].messages.push({ id: "unrelated-send", revision: "1", sender: "self", body: "unrelated outgoing", timestamp: "now", attachments: [] });
+    await act(async () => hint?.());
+    await screen.findByText("unrelated outgoing");
+    expect(screen.getByText(/may have been submitted/i)).toBeInTheDocument();
+  });
+
+  it.each([
+    ["draft-syncing", /still syncing/i],
+    ["draft-not-synced", /still syncing/i],
+    ["draft-sync-media-pending", /attachments are still syncing/i],
+    ["draft-sync-offline", /reconnect to check/i],
+    ["draft-review-required", /check the latest draft/i],
+    ["draft-revision-not-head", /check the latest draft/i],
+    ["draft-sync-rejected", /server rejected/i],
+  ])("preserves the draft on %s", async (code, expected) => {
+    render(<App />);
+    await screen.findByText("Hello from Aurora");
+    await chooseGateway(SMS_ONLY);
+    type("keep this draft");
+    await waitFor(() => expect(host.drafts.get("aurora")?.text).toBe("keep this draft"));
+    const loadsBefore = vi.mocked(bridge.load_state).mock.calls.length;
+    const routeState = document.getElementById("gateway-selector")?.getAttribute("data-route-state");
+    expect(routeState).toBeTruthy();
+    vi.mocked(bridge.send_draft).mockRejectedValueOnce({ code, message: "host detail" });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    const notice = await screen.findByText(expected);
+    expect(notice.closest("[data-draft-notice]")).toHaveTextContent(/not sent/i);
+    expect(message()).toHaveValue("keep this draft");
+    expect(bridge.send_draft).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(host.drafts.get("aurora")?.text).toBe("keep this draft"));
+    if (code === "draft-review-required" || code === "draft-revision-not-head")
+      await waitFor(() => expect(vi.mocked(bridge.load_state).mock.calls.length).toBeGreaterThan(loadsBefore));
+    expect(document.getElementById("gateway-selector")?.getAttribute("data-route-state")).toBe(routeState);
+  });
+
+  it("offers the existing conflict review when a conflict arrives after a review-required send", async () => {
+    render(<App />);
+    await screen.findByText("Hello from Aurora");
+    await chooseGateway(SMS_ONLY);
+    type("local draft");
+    await waitFor(() => expect(host.drafts.get("aurora")?.text).toBe("local draft"));
+    const loadsBefore = vi.mocked(bridge.load_state).mock.calls.length;
+    const refreshResult = deferred<DesktopSnapshot>();
+    vi.mocked(bridge.load_state).mockReturnValueOnce(refreshResult.promise);
+    vi.mocked(bridge.send_draft).mockRejectedValueOnce({ code: "draft-review-required" });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await screen.findByText(/check the latest draft/i);
+    await waitFor(() => expect(vi.mocked(bridge.load_state).mock.calls.length).toBeGreaterThan(loadsBefore));
+    expect(screen.queryByRole("button", { name: "Review" })).not.toBeInTheDocument();
+    const draft = host.drafts.get("aurora")!;
+    const conflicted = { ...draft, sync: { state: "synced" as const, expiresAt: null, conflicts: [{ branchId: "other", text: "remote draft", recipientIds: [], attachmentIds: [] }], notice: null, sendRequiresConnection: false } };
+    host.drafts.set("aurora", conflicted);
+    await act(async () => refreshResult.resolve(host.load("aurora")));
+    fireEvent.click(await screen.findByRole("button", { name: "Review" }));
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+    vi.spyOn(bridge, "resolve_draft_conflict").mockResolvedValueOnce({ ...conflicted, sync: { ...conflicted.sync, conflicts: [] } });
+    fireEvent.click(screen.getByRole("radio", { name: /This device/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Use selected version" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(screen.queryByText(/check the latest draft/i)).not.toBeInTheDocument();
+    expect(bridge.send_draft).toHaveBeenCalledTimes(1);
+  });
+
+  it("retains the selected attachment after an unconfirmed send", async () => {
+    host.gateways = [MMS_SIM];
+    host.drafts.set("aurora", {
+      id: "draft-aurora", conversationId: "aurora", text: "with attachment", recipientIds: [],
+      attachmentIds: ["image-one"], gatewayId: MMS_SIM.id, simId: MMS_SIM.simId, revision: "1",
+      attachments: [{ id: "image-one", name: "one.png", mediaType: "image/png", byteSize: 10, state: "ready" }],
+    });
+    render(<App />);
+    await screen.findByText("Hello from Aurora");
+    await waitFor(() => expect(message()).toHaveValue("with attachment"));
+    expect(document.querySelector('[data-attachment-id="image-one"]')).toBeInTheDocument();
+    vi.mocked(bridge.send_draft).mockRejectedValueOnce({ code: "draft-send-unconfirmed" });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await screen.findByText(/may have been submitted/i);
+    expect(message()).toHaveValue("with attachment");
+    expect(document.querySelector('[data-attachment-id="image-one"]')).toBeInTheDocument();
+    await waitFor(() => expect(host.drafts.get("aurora")?.attachmentIds).toContain("image-one"));
+    expect(bridge.send_draft).toHaveBeenCalledTimes(1);
+  });
+
   it("restores a send superseded by a refresh so typing persists and close is not held", async () => {
     render(<App />);
     await screen.findByText("Hello from Aurora");

@@ -41,7 +41,7 @@ function feedbackReason(feedback: ComposerStatusInput["composerFeedback"]): stri
 
 function dedupe(item: InlineStatusItem, rawReason: string | undefined, feedback: ComposerStatusInput["composerFeedback"]): InlineStatusItem {
   const reason = feedbackReason(feedback);
-  return reason && rawReason?.trim().toLocaleLowerCase().replace(/ in the main window$/, "") === reason
+  return reason && rawReason?.trim().toLocaleLowerCase().replace(/\.$/, "").replace(/ in the main window$/, "") === reason
     ? { ...item, srOnly: true }
     : item;
 }
