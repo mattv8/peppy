@@ -67,9 +67,14 @@ type rcsPageProjection struct {
 	HasMore    bool               `json:"has_more"`
 	NewestMS   int64              `json:"newest_ms"`
 	// Skipped counts history records withheld because they are not supported one-to-one text.
-	Skipped                 int `json:"skipped"`
-	ReactionDiagnostics     int `json:"-"`
-	InvalidReplyDiagnostics int `json:"-"`
+	Skipped int `json:"skipped"`
+	// Refusal names why a non-ok gap page was refused, from a closed vocabulary. It is empty on an ok page.
+	Refusal string `json:"refusal,omitempty"`
+	// RPCEntered is true on a non-ok page once libgm FetchMessages was called for this attempt. It is omitted
+	// otherwise, so an ok page is byte-identical to the page before it carried these fields.
+	RPCEntered              bool `json:"rpc_entered,omitempty"`
+	ReactionDiagnostics     int  `json:"-"`
+	InvalidReplyDiagnostics int  `json:"-"`
 }
 
 type rcsPageSignal struct {
@@ -263,7 +268,7 @@ func groupMessageSender(message *gmproto.Message, conversation *gmproto.Conversa
 
 func projectRcsPage(page *gmproto.ListMessagesResponse, conversation *gmproto.Conversation) rcsPageProjection {
 	if page == nil {
-		return rcsPageFailure("page_missing")
+		return rcsPageFailure("page_missing", "rpc_failed")
 	}
 	messages := page.GetMessages()
 	if len(messages) == 0 {
@@ -278,7 +283,7 @@ func projectRcsPage(page *gmproto.ListMessagesResponse, conversation *gmproto.Co
 			LastItemTimestamp: time.UnixMicro(lastMessage.GetTimestamp()).UnixMilli(),
 		})
 		if cursor == "" {
-			return rcsPageFailure("cursor_missing")
+			return rcsPageFailure("cursor_missing", "other")
 		}
 	}
 	result := rcsPageProjection{
@@ -566,7 +571,7 @@ func decodeOpaquePageToken(token string) (*gmproto.Cursor, bool) {
 func (link *Link) FetchRcsGap(googleConversationID, pageToken string) string {
 	cursor, ok := decodeOpaquePageToken(pageToken)
 	if googleConversationID == "" || !ok {
-		return encodeRcsPage(rcsPageFailure("invalid_page_token"))
+		return encodeRcsGapPage(rcsPageFailure("invalid_page_token", "other"), false)
 	}
 
 	link.mu.Lock()
@@ -574,15 +579,15 @@ func (link *Link) FetchRcsGap(googleConversationID, pageToken string) string {
 	ok = !link.closed && link.state == stateLinked && link.running && client != nil && runCtx != nil && generation == link.generation
 	link.mu.Unlock()
 	if !ok {
-		return encodeRcsPage(rcsPageFailure("gap_unavailable"))
+		return encodeRcsGapPage(rcsPageFailure("gap_unavailable", "runtime_unavailable"), false)
 	}
 	ctx, cancel := context.WithTimeout(runCtx, rcsGapPageTimeout)
 	defer cancel()
 	if !link.lockRPC(ctx) {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return encodeRcsPage(rcsPageFailure("gap_deadline"))
+			return encodeRcsGapPage(rcsPageFailure("gap_deadline", "rpc_busy"), false)
 		}
-		return encodeRcsPage(rcsPageFailure("gap_cancelled"))
+		return encodeRcsGapPage(rcsPageFailure("gap_cancelled", "runtime_unavailable"), false)
 	}
 	defer link.rpcMu.Unlock()
 
@@ -590,13 +595,21 @@ func (link *Link) FetchRcsGap(googleConversationID, pageToken string) string {
 	ok = !link.closed && link.state == stateLinked && link.running && link.client == client && link.runGeneration == generation && link.generation == generation && link.streamEpoch == streamEpoch
 	owned := ok && link.hasReceiveVerificationLocked()
 	conversation := link.currentSupportedRcsConversationLocked(googleConversationID, generation, streamEpoch)
+	conversationRefusal := ""
+	if conversation == nil {
+		conversationRefusal = link.gapConversationRefusalLocked(googleConversationID, generation, streamEpoch)
+	}
 	fetch := link.fetchMessages
 	link.mu.Unlock()
 	if !owned {
-		return encodeRcsPage(rcsPageFailure("conversation_unproven"))
+		refusal := "verification_unavailable"
+		if !ok {
+			refusal = "runtime_unavailable"
+		}
+		return encodeRcsGapPage(rcsPageFailure("conversation_unproven", refusal), false)
 	}
 	if conversation == nil {
-		return encodeRcsPage(rcsPageFailure("conversation_unsupported"))
+		return encodeRcsGapPage(rcsPageFailure("conversation_unsupported", conversationRefusal), false)
 	}
 	if fetch == nil {
 		fetch = func(ctx context.Context, conversationID string, count int64, cursor *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
@@ -608,22 +621,31 @@ func (link *Link) FetchRcsGap(googleConversationID, pageToken string) string {
 	if err != nil {
 		switch {
 		case errors.Is(err, context.DeadlineExceeded):
-			return encodeRcsPage(rcsPageFailure("gap_deadline"))
+			return encodeRcsGapPage(rcsPageFailure("gap_deadline", "rpc_failed"), true)
 		case errors.Is(err, context.Canceled):
-			return encodeRcsPage(rcsPageFailure("gap_cancelled"))
+			return encodeRcsGapPage(rcsPageFailure("gap_cancelled", "runtime_unavailable"), true)
 		default:
-			return encodeRcsPage(rcsPageFailure("gap_failed"))
+			return encodeRcsGapPage(rcsPageFailure("gap_failed", "rpc_failed"), true)
 		}
 	}
 	link.mu.Lock()
-	owned = !link.closed && link.generation == generation && link.runGeneration == generation && link.streamEpoch == streamEpoch && link.hasReceiveVerificationLocked()
+	fenced := !link.closed && link.generation == generation && link.runGeneration == generation && link.streamEpoch == streamEpoch
+	owned = fenced && link.hasReceiveVerificationLocked()
 	conversation = link.currentSupportedRcsConversationLocked(googleConversationID, generation, streamEpoch)
+	conversationRefusal = ""
+	if conversation == nil {
+		conversationRefusal = link.gapConversationRefusalLocked(googleConversationID, generation, streamEpoch)
+	}
 	link.mu.Unlock()
 	if !owned {
-		return encodeRcsPage(rcsPageFailure("stale_generation"))
+		refusal := "verification_unavailable"
+		if !fenced {
+			refusal = "runtime_unavailable"
+		}
+		return encodeRcsGapPage(rcsPageFailure("stale_generation", refusal), true)
 	}
 	if conversation == nil {
-		return encodeRcsPage(rcsPageFailure("conversation_unsupported"))
+		return encodeRcsGapPage(rcsPageFailure("conversation_unsupported", conversationRefusal), true)
 	}
 	projected := projectRcsPage(page, conversation)
 	if projected.ReactionDiagnostics != 0 {
@@ -632,14 +654,40 @@ func (link *Link) FetchRcsGap(googleConversationID, pageToken string) string {
 	if projected.InvalidReplyDiagnostics != 0 {
 		link.emit("receive", "reply_id_invalid", 0)
 	}
-	return encodeRcsPage(projected)
+	return encodeRcsGapPage(projected, true)
 }
 
-func rcsPageFailure(code string) rcsPageProjection {
-	return rcsPageProjection{Code: code, Records: []rcsReceiveRecord{}, Signals: []rcsPageSignal{}}
+// gapConversationRefusalLocked names why currentSupportedRcsConversationLocked returned no conversation: a shared
+// index or runtime fence first, then a per-conversation cause. The caller holds link.mu.
+func (link *Link) gapConversationRefusalLocked(id string, generation, streamEpoch uint64) string {
+	switch {
+	case !link.conversationIndexComplete || link.conversationIndexGeneration != generation || link.conversationIndexStreamEpoch != streamEpoch:
+		return "index_incomplete"
+	case link.pendingConversationEvents != 0:
+		return "pending_events"
+	}
+	conversation := link.conversationRecords[id]
+	if conversation == nil {
+		return "conversation_missing"
+	}
+	if conversation.GetIsGroupChat() && conversation.GetType() == gmproto.ConversationType_RCS && conversation.GetStatus() == gmproto.ConversationStatus_ACTIVE && !link.hasGroupsVerificationLocked() {
+		return "verification_unavailable"
+	}
+	return "conversation_unsupported_type"
+}
+
+func rcsPageFailure(code, refusal string) rcsPageProjection {
+	return rcsPageProjection{Code: code, Refusal: refusal, Records: []rcsReceiveRecord{}, Signals: []rcsPageSignal{}}
 }
 
 func encodeRcsPage(result rcsPageProjection) string {
 	encoded, _ := json.Marshal(result)
 	return string(encoded)
+}
+
+// encodeRcsGapPage encodes one gap page. rpcEntered is true once libgm FetchMessages was called for the attempt.
+// The flag is written only on a non-ok page: the consumer treats every ok page as having entered the RPC.
+func encodeRcsGapPage(result rcsPageProjection, rpcEntered bool) string {
+	result.RPCEntered = rpcEntered && result.Code != "ok"
+	return encodeRcsPage(result)
 }

@@ -43,6 +43,12 @@ var eventCodes = []eventCode{
 	{"conversation_refresh", "cursor_repeated"}, {"conversation_refresh", "page_limit"}, {"conversation_refresh", "item_limit"},
 	{"conversation_refresh", "publication_stale"}, {"conversation_refresh", "refreshed"}, {"conversation_refresh", "cancelled"},
 	{"conversation_refresh", "probe_adopted"}, {"conversation_refresh", "probe_missed"},
+	{"conversation_refresh", "probe_miss_load_failed"}, {"conversation_refresh", "probe_miss_empty_page"},
+	{"conversation_refresh", "probe_miss_identified_missing"}, {"conversation_refresh", "probe_miss_identified_last_message"},
+	{"conversation_refresh", "probe_miss_identified_participants"}, {"conversation_refresh", "probe_miss_identified_other"},
+	{"conversation_refresh", "probe_miss_unidentified_missing"}, {"conversation_refresh", "probe_miss_unidentified_multiplicity"},
+	{"conversation_refresh", "probe_miss_ceiling_expired"}, {"conversation_refresh", "probe_dedup_would_match"},
+	{"conversation_refresh", "superseded_retry"},
 	{"receive", "reaction_projection_unverified"},
 	{"receive", "reply_id_invalid"},
 }

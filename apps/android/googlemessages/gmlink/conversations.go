@@ -355,22 +355,13 @@ func scanConversationPagesWithShapeDiagnostics(ctx context.Context, load convers
 						cloned = &gmproto.Conversation{}
 					}
 					shapes[missingIDShapeDiagnostic(cloned)] = true
-					key := conversationProtoBucketKey(cloned)
-					duplicate := false
-					for _, existing := range unidentifiedByEncoding[key] {
-						if proto.Equal(existing, cloned) {
-							duplicate = true
-							break
-						}
-					}
-					if duplicate {
+					if addUnidentifiedConversation(unidentifiedByEncoding, cloned) {
 						continue
 					}
 					if len(byID)+len(unidentified) >= conversationItemLimit {
 						return nil, "conversation_lookup_incomplete", "item_limit", nil
 					}
 					unidentified = append(unidentified, cloned)
-					unidentifiedByEncoding[key] = append(unidentifiedByEncoding[key], cloned)
 					continue
 				}
 				id := cloned.GetConversationID()
@@ -456,6 +447,40 @@ func conversationRefreshRPCDiagnostic(folder gmproto.ListConversationsRequest_Fo
 	default:
 		return "rpc_inbox"
 	}
+}
+
+// addUnidentifiedConversation reports whether cloned is an exact protobuf copy of a blank-ID record already in
+// buckets. Otherwise it adds cloned to buckets. Copies are compared only within their protobuf bucket.
+func addUnidentifiedConversation(buckets map[string][]*gmproto.Conversation, cloned *gmproto.Conversation) bool {
+	key := conversationProtoBucketKey(cloned)
+	for _, existing := range buckets[key] {
+		if proto.Equal(existing, cloned) {
+			return true
+		}
+	}
+	buckets[key] = append(buckets[key], cloned)
+	return false
+}
+
+// dedupeExactUnidentifiedConversations keeps the first exact copy of each blank-ID record, with the scan's own
+// comparison, and every identified record in page order.
+func dedupeExactUnidentifiedConversations(conversations []*gmproto.Conversation) []*gmproto.Conversation {
+	buckets := make(map[string][]*gmproto.Conversation)
+	kept := make([]*gmproto.Conversation, 0, len(conversations))
+	for _, conversation := range conversations {
+		if conversation.GetConversationID() != "" {
+			kept = append(kept, conversation)
+			continue
+		}
+		cloned := cloneConversation(conversation)
+		if cloned == nil {
+			cloned = &gmproto.Conversation{}
+		}
+		if !addUnidentifiedConversation(buckets, cloned) {
+			kept = append(kept, conversation)
+		}
+	}
+	return kept
 }
 
 func cloneConversation(conversation *gmproto.Conversation) *gmproto.Conversation {
@@ -781,6 +806,83 @@ func (link *Link) conversationProbeMatches(basis *conversationProbeBasis, respon
 		}
 	}
 	return true
+}
+
+// Probe miss sub-reasons. Each is emitted as a conversation_refresh code (381-389) before probe_missed.
+const (
+	probeMissLoadFailed               = "probe_miss_load_failed"
+	probeMissEmptyPage                = "probe_miss_empty_page"
+	probeMissIdentifiedMissing        = "probe_miss_identified_missing"
+	probeMissIdentifiedLastMessage    = "probe_miss_identified_last_message"
+	probeMissIdentifiedParticipants   = "probe_miss_identified_participants"
+	probeMissIdentifiedOther          = "probe_miss_identified_other"
+	probeMissUnidentifiedMissing      = "probe_miss_unidentified_missing"
+	probeMissUnidentifiedMultiplicity = "probe_miss_unidentified_multiplicity"
+	probeMissCeilingExpired           = "probe_miss_ceiling_expired"
+)
+
+// classifyConversationProbeMiss names the first row of response, in page order, that conversationProbeMatches
+// rejects. It returns "" exactly when conversationProbeMatches accepts the response. It mirrors that function's
+// row walk and reads only its arguments.
+func classifyConversationProbeMiss(basis *conversationProbeBasis, response *gmproto.ListConversationsResponse) string {
+	conversations := response.GetConversations()
+	if len(conversations) == 0 {
+		if len(basis.records) == 0 && len(basis.unidentified) == 0 {
+			return ""
+		}
+		return probeMissEmptyPage
+	}
+	used := make([]bool, len(basis.unidentified))
+	basisUnidentified := make([]conversationCandidateRecord, len(basis.unidentified))
+	for i, conversation := range basis.unidentified {
+		basisUnidentified[i] = conversationCandidateRecordFor("", conversation)
+	}
+	for _, conversation := range conversations {
+		id := conversation.GetConversationID()
+		if id == "" {
+			projection := conversationCandidateRecordFor("", conversation)
+			matched, seen := false, false
+			for i, existing := range basisUnidentified {
+				if !reflect.DeepEqual(projection, existing) {
+					continue
+				}
+				seen = true
+				if !used[i] {
+					used[i], matched = true, true
+					break
+				}
+			}
+			if matched {
+				continue
+			}
+			if seen {
+				return probeMissUnidentifiedMultiplicity
+			}
+			return probeMissUnidentifiedMissing
+		}
+		baseline := basis.records[id]
+		if baseline == nil {
+			return probeMissIdentifiedMissing
+		}
+		projection := conversationCandidateRecordFor(id, conversation)
+		baselineProjection := conversationCandidateRecordFor(id, baseline)
+		if !reflect.DeepEqual(projection, baselineProjection) {
+			return identifiedProbeDifference(projection, baselineProjection)
+		}
+	}
+	return ""
+}
+
+// identifiedProbeDifference names how a served identified projection differs from its basis projection.
+func identifiedProbeDifference(page, basis conversationCandidateRecord) string {
+	if !reflect.DeepEqual(page.Participants, basis.Participants) || page.MemberDigest != basis.MemberDigest {
+		return probeMissIdentifiedParticipants
+	}
+	page.LastMessageMS, basis.LastMessageMS = 0, 0
+	if reflect.DeepEqual(page, basis) {
+		return probeMissIdentifiedLastMessage
+	}
+	return probeMissIdentifiedOther
 }
 
 func (link *Link) probeConversations(basis *conversationProbeBasis, response *gmproto.ListConversationsResponse) []*gmproto.Conversation {
