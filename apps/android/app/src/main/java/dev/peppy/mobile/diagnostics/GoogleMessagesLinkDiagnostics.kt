@@ -390,6 +390,30 @@ internal object GoogleMessagesLinkDiagnosticReason {
         ("conversation_refresh" to "missing_id_active_rcs") to 378L,
         ("target" to "unidentified_record") to 379L,
         ("target" to "unidentified_match") to 380L,
+        // 381-391 are Go-emitted probe and retry sub-reasons under the existing conversation_refresh kind, so GoogleMessagesLinkService ignores them.
+        ("conversation_refresh" to "probe_miss_load_failed") to 381L,
+        ("conversation_refresh" to "probe_miss_empty_page") to 382L,
+        ("conversation_refresh" to "probe_miss_identified_missing") to 383L,
+        ("conversation_refresh" to "probe_miss_identified_last_message") to 384L,
+        ("conversation_refresh" to "probe_miss_identified_participants") to 385L,
+        ("conversation_refresh" to "probe_miss_identified_other") to 386L,
+        ("conversation_refresh" to "probe_miss_unidentified_missing") to 387L,
+        ("conversation_refresh" to "probe_miss_unidentified_multiplicity") to 388L,
+        ("conversation_refresh" to "probe_miss_ceiling_expired") to 389L,
+        ("conversation_refresh" to "probe_dedup_would_match") to 390L,
+        ("conversation_refresh" to "superseded_retry") to 391L,
+        // 392-402 are recorded by Kotlin once per sweep per distinct refusal, with the occurrence count.
+        ("sweep_refusal" to "runtime_unavailable") to 392L,
+        ("sweep_refusal" to "rpc_busy") to 393L,
+        ("sweep_refusal" to "verification_unavailable") to 394L,
+        ("sweep_refusal" to "index_incomplete") to 395L,
+        ("sweep_refusal" to "pending_events") to 396L,
+        ("sweep_refusal" to "conversation_missing") to 397L,
+        ("sweep_refusal" to "conversation_unsupported_type") to 398L,
+        ("sweep_refusal" to "token_invalid") to 399L,
+        ("sweep_refusal" to "rpc_failed") to 400L,
+        ("sweep_refusal" to "bridge_failed") to 401L,
+        ("sweep_refusal" to "other") to 402L,
     )
 }
 
@@ -403,6 +427,19 @@ internal fun recordGoogleMessagesLinkEvent(kind: String, code: String, value: Lo
     // The same runtime opt-in gates ADB visibility; mirror no content or identifiers.
     try {
         Log.i("PeppyRcsDiagnostics", "reason=$reason")
+    } catch (_: Exception) {
+        // A diagnostic output failure must never change link behavior.
+    }
+}
+
+/** Records a per-sweep occurrence count for a reason pair; unknown pairs fall back to UNKNOWN like [recordGoogleMessagesLinkEvent]. */
+internal fun recordGoogleMessagesLinkCount(kind: String, code: String, count: Long) {
+    if (!SyncDiagnostics.enabled) return
+    val reason = GoogleMessagesLinkDiagnosticReason.codes[kind to code] ?: GoogleMessagesLinkDiagnosticReason.UNKNOWN
+    SyncDiagnostics.record(SyncTraceEvent.GM_LINK, SyncTraceField.REASON to reason, SyncTraceField.COUNT to count)
+    // Mirror only the fixed numeric reason and count, never the pair text.
+    try {
+        Log.i("PeppyRcsDiagnostics", "reason=$reason count=$count")
     } catch (_: Exception) {
         // A diagnostic output failure must never change link behavior.
     }

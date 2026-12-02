@@ -17,9 +17,9 @@ internal object BackgroundDiagnostics {
         )
     }
 
-    fun rcsSweep(considered: Int, skipped: Int, complete: Int, incomplete: Int, aborted: Int, pages: Int, durationMs: Long) {
-        SyncDiagnostics.record(
-            SyncTraceEvent.RCS_SWEEP,
+    fun rcsSweep(considered: Int, skipped: Int, complete: Int, incomplete: Int, aborted: Int, pages: Int, durationMs: Long, rpcEntered: Int = 0) {
+        if (!SyncDiagnostics.enabled) return
+        val fields = mutableListOf(
             SyncTraceField.ROWS to considered.toLong(),
             SyncTraceField.COUNT to skipped.toLong(),
             SyncTraceField.PROCESSED to complete.toLong(),
@@ -27,6 +27,20 @@ internal object BackgroundDiagnostics {
             SyncTraceField.UNAVAILABLE to aborted.toLong(),
             SyncTraceField.PAGE_QUERIES to pages.toLong(),
             SyncTraceField.DURATION_MS to durationMs,
+        )
+        // Appended only when non-zero so records from builds without the field stay byte-identical.
+        if (rpcEntered != 0) fields += SyncTraceField.RPC_ENTERED to rpcEntered.toLong()
+        SyncDiagnostics.record(SyncTraceEvent.RCS_SWEEP, *fields.toTypedArray())
+    }
+
+    fun linkReadiness(trigger: Long, indexOutcome: Long, durationMs: Long, success: Boolean) {
+        if (!SyncDiagnostics.enabled) return
+        SyncDiagnostics.record(
+            SyncTraceEvent.LINK_READINESS,
+            SyncTraceField.TRIGGER to trigger,
+            SyncTraceField.INDEX_OUTCOME to indexOutcome,
+            SyncTraceField.DURATION_MS to durationMs,
+            SyncTraceField.SUCCESS to if (success) 1L else 0L,
         )
     }
 
@@ -61,17 +75,20 @@ internal object BackgroundDiagnostics {
         SyncDiagnostics.record(SyncTraceEvent.GATEWAY_PROGRESS, *fields.toTypedArray())
     }
 
-    fun contact(full: Boolean, report: ContactPassReport) {
+    fun contact(full: Boolean, report: ContactPassReport, providerReads: Int = 0, providerDurationMs: Long = 0) {
         if (!SyncDiagnostics.enabled) return
-        SyncDiagnostics.record(
-            SyncTraceEvent.CONTACT_PROGRESS,
+        val fields = mutableListOf(
             SyncTraceField.STAGE to if (full) SyncDiagnosticStage.CONTACT_FULL else SyncDiagnosticStage.CONTACT_INCREMENTAL,
             SyncTraceField.ROWS to report.observed.toLong(),
             SyncTraceField.CAPTURED to report.captured.toLong(),
             SyncTraceField.PROCESSED to (report.applied + report.deleted + report.failed + report.outcomeUnknown).toLong(),
-            SyncTraceField.MORE to if (report.more) 1 else 0,
-            SyncTraceField.SUCCESS to if (report.outcome == ContactPassReport.Outcome.COMPLETED) 1 else 0,
+            SyncTraceField.MORE to if (report.more) 1L else 0L,
+            SyncTraceField.SUCCESS to if (report.outcome == ContactPassReport.Outcome.COMPLETED) 1L else 0L,
         )
+        // Appended only when non-zero so records from builds without the provider split stay byte-identical.
+        if (providerReads != 0) fields += SyncTraceField.PROVIDER_READS to providerReads.toLong()
+        if (providerDurationMs != 0L) fields += SyncTraceField.PROVIDER_DURATION_MS to providerDurationMs
+        SyncDiagnostics.record(SyncTraceEvent.CONTACT_PROGRESS, *fields.toTypedArray())
     }
 
     internal data class SocketFrameCounts(val ready: Int = 0, val event: Int = 0, val resync: Int = 0, val other: Int = 0)

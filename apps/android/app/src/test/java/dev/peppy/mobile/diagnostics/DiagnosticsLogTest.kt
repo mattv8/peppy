@@ -93,9 +93,10 @@ class DiagnosticsLogTest {
 
         log.export()
 
-        val files = retainedDirectory.listFiles().orEmpty()
-        assertTrue(files.size <= 2)
-        assertTrue(files.all { it.length() <= 2L * 1024 * 1024 })
+        val retained = retainedDirectory.listFiles().orEmpty().map(File::getName).toSet()
+        assertEquals(setOf("current.log", "previous.log", "summary-current.log"), retained)
+        assertTrue(File(retainedDirectory, "current.log").length() <= 1792L * 1024)
+        assertTrue(File(retainedDirectory, "previous.log").length() <= 1792L * 1024)
         assertTrue(File(retainedDirectory, "previous.log").readText().contains(old))
     }
 
@@ -166,7 +167,7 @@ class DiagnosticsLogTest {
         assertNotNull(log.export())
 
         val header = requireNotNull(snapshot).readLines().first()
-        assertTrue(header.startsWith("schema=2 "))
+        assertTrue(header.startsWith("schema=3 "))
         assertTrue(header.contains(" 29:live_typing(reason=cause,count=delta)"))
         assertFalse(header.contains("live_typing_causes="))
     }
@@ -180,7 +181,7 @@ class DiagnosticsLogTest {
 
         val lines = requireNotNull(snapshot).readLines()
         val header = lines.first()
-        assertTrue(header.startsWith("schema=2 "))
+        assertTrue(header.startsWith("schema=3 "))
         assertTrue(header.contains("25:mms_capture_pass"))
         assertTrue(header.contains("26:phone_read_pass"))
         assertTrue(header.contains("27:gm_link"))
@@ -205,6 +206,29 @@ class DiagnosticsLogTest {
         assertFalse(lines.any { it.isBlank() })
     }
 
+    @Test fun exportHeaderDocumentsTheSummaryAndRollupVocabulary() = runBlocking {
+        var snapshot: File? = null
+        val log = DiagnosticsLog(context, { file -> snapshot = file; android.net.Uri.fromFile(file) }) { _, _, _ -> }
+        log.setEnabled(true)
+
+        assertNotNull(log.export())
+
+        val header = requireNotNull(snapshot).readLines().first()
+        assertTrue(header.startsWith("schema=3 "))
+        assertTrue(header.contains(" 31:session_start("))
+        assertTrue(header.contains(" 32:rollup_sample("))
+        assertTrue(header.contains(" 33:rollup_count("))
+        assertTrue(header.contains(" 34:link_readiness("))
+        assertTrue(header.contains("67:mark_read_failed,68:version_code,69:source_commit_prefix,70:source_dirty,71:distribution,72:native_profile,73:link_included,74:wall_clock_ms,75:uptime_ms,78:window_ms,79:awake_ms,80:process_cpu_ms,81:uid_rx_bytes,82:uid_tx_bytes,89:records_accepted,90:kind,91:key,92:rpc_entered,93:trigger,94:index_outcome,95:progress stages="))
+        assertTrue(header.contains(" rollup_kinds=1:enqueue_cause,2:http_route,3:gm_link_reason,4:gateway_phase,5:thread_group"))
+        assertTrue(header.contains(" thread_groups=1:main,2:kotlin_default_dispatcher,3:notification_listener,4:okhttp,5:executor_pool,6:unnamed_native,7:runtime,8:binder,9:work_manager,10:other"))
+        assertTrue(header.contains(" link_readiness_triggers=1:link_event,2:retry_timer,3:other"))
+        assertTrue(header.contains(" index_outcomes=0:unknown,1:reused,2:adopted,3:scanned,4:failed"))
+        assertTrue(header.contains("391:superseded_retry) sweep_refusal(392:runtime_unavailable"))
+        assertTrue(header.contains("402:other)"))
+        assertTrue(header.contains(" note=summary_records_31-33_precede_detail_records"))
+    }
+
     @Test fun exportHeaderDocumentsTheMmsPausePassField() = runBlocking {
         var snapshot: File? = null
         val log = DiagnosticsLog(context, { file -> snapshot = file; android.net.Uri.fromFile(file) }) { _, _, _ -> }
@@ -214,7 +238,8 @@ class DiagnosticsLogTest {
 
         val header = requireNotNull(snapshot).readLines().first()
         assertTrue(header.contains("recheck_identity_mismatch,pause)"))
-        assertTrue(header.contains("62:recheck_identity_mismatch,63:pause,64:mark_read_attempted,65:mark_read_sent,66:mark_read_canceled,67:mark_read_failed stages="))
+        assertTrue(header.contains("62:recheck_identity_mismatch,63:pause,64:mark_read_attempted,65:mark_read_sent,66:mark_read_canceled,67:mark_read_failed,68:version_code,"))
+        assertTrue(header.contains("95:progress stages="))
         assertTrue(header.contains("mms_pause=0:none,1:absolute_recovery_capacity,2:recovery_capacity,3:local_capacity,4:remote_storage"))
     }
 
@@ -348,7 +373,8 @@ class DiagnosticsLogTest {
 
         log.clear()
 
-        assertTrue(retainedDirectory.listFiles().orEmpty().isEmpty())
+        assertEquals(listOf("summary-current.log"), retainedDirectory.listFiles().orEmpty().map(File::getName))
+        assertEquals(1, File(retainedDirectory, "summary-current.log").readLines().size)
         assertTrue(shareDirectory.listFiles().orEmpty().isEmpty())
     }
 
