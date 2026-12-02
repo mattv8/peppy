@@ -4995,7 +4995,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   };
 
   const send = async (options: GroupSendOptions = {}) => {
-    if (sendingRef.current || !slotKey || groupLeft) return;
+    if (sendingRef.current || !slotKey || groupLeft || (!active && !isNewConversation)) return;
     if (isWritesPaused(snapshotRef.current)) {
       setComposerNotice(slotKey, UPDATE_SEND_FAILURE, "warning");
       return;
@@ -6393,7 +6393,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       <Composer
         draft={content.text}
         attachments={attachments}
-        sendSupported={Boolean(slotKey) && draftHydrated && !draftSubscriptionError && !unavailableReason && !sending && !resolvingDraftConflict && !isWritesPaused(snapshot)}
+        sendSupported={Boolean(slotKey) && (Boolean(active) || isNewConversation) && draftHydrated && !draftSubscriptionError && !unavailableReason && !sending && !resolvingDraftConflict && !isWritesPaused(snapshot)}
         hideSmsCounter={rcsRoute.current || rcsBlock.kind !== "none"}
         replySlot={replySlot}
         counterPrefix={replyTarget?.quote ? replyCounterPrefix(replyTarget.quote) : undefined}

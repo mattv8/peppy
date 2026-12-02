@@ -3458,6 +3458,25 @@ describe("floating conversation actions", () => {
     fireEvent.click(document.getElementById("header-popout-conversation")!);
     await waitFor(() => expect(bridge.popout_conversation).toHaveBeenCalledWith("conv-new-1"));
   });
+
+  it("keeps Send available while a rekeyed new conversation refreshes", async () => {
+    render(<App />);
+    fireEvent.click(await findNewConversationAction());
+    const picker = await screen.findByLabelText("Recipients");
+    await chooseGateway(SMS_ONLY);
+    const refresh = deferred<DesktopSnapshot>();
+    vi.mocked(bridge.load_state).mockImplementation(async (id) => {
+      if (id === "conv-new-1") return refresh.promise;
+      const state = host.load(id);
+      return { ...state, conversations: state.conversations.filter((row) => row.id !== "conv-new-1") };
+    });
+    fireEvent.change(picker, { target: { value: "+1 202 555 0100" } });
+    fireEvent.keyDown(picker, { key: "Enter" });
+    await waitFor(() => expect(bridge.load_state).toHaveBeenLastCalledWith("conv-new-1"));
+    type("first message");
+    await waitFor(() => expect(screen.getByRole("button", { name: "Send" })).toBeEnabled());
+    await act(async () => refresh.resolve(host.load("conv-new-1")));
+  });
 });
 
 describe("conversation selection", () => {
