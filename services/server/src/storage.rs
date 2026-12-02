@@ -212,6 +212,7 @@ pub struct Storage {
     credentials: Credentials,
     signing_region: String,
     client: Client,
+    upload_client: Client,
     // Toggling backend versioning requires a restart so this probe-derived value can refresh.
     versioned: Arc<AtomicBool>,
 }
@@ -245,12 +246,19 @@ impl Storage {
             .read_timeout(READ_TIMEOUT)
             .build()
             .expect("static S3 HTTP client configuration is valid");
+        let upload_client = Client::builder()
+            .redirect(Policy::none())
+            .no_proxy()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .build()
+            .expect("static S3 upload HTTP client configuration is valid");
         Self {
             endpoint: config.endpoint.clone(),
             bucket: config.bucket.clone(),
             credentials,
             signing_region: config.signing_region.clone(),
             client,
+            upload_client,
             versioned: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -296,7 +304,8 @@ impl Storage {
         let url = self.object_url(key)?;
         let length_header = length.to_string();
         let body_hash = hex::encode(digest.finalize());
-        let request = self.signed_request(
+        let request = self.signed_request_with_client(
+            &self.upload_client,
             Method::PUT,
             &url,
             &[
@@ -336,7 +345,8 @@ impl Storage {
         version: Option<&Mutex<Option<ObjectVersion>>>,
     ) -> Result<(), StorageError> {
         let url = self.object_url(key)?;
-        let request = self.signed_request(
+        let request = self.signed_request_with_client(
+            &self.upload_client,
             Method::PUT,
             &url,
             &[(SSE_HEADER, SSE_VALUE)],
@@ -743,6 +753,17 @@ impl Storage {
         headers: &[(&str, &str)],
         body: SignableBody<'_>,
     ) -> Result<RequestBuilder, StorageError> {
+        self.signed_request_with_client(&self.client, method, url, headers, body)
+    }
+
+    fn signed_request_with_client(
+        &self,
+        client: &Client,
+        method: Method,
+        url: &Url,
+        headers: &[(&str, &str)],
+        body: SignableBody<'_>,
+    ) -> Result<RequestBuilder, StorageError> {
         let identity = self.credentials.clone().into();
         let mut settings = SigningSettings::default();
         // S3 canonicalizes the already encoded object path without path normalization.
@@ -765,7 +786,7 @@ impl Storage {
             .map_err(|_| StorageError::Invalid("unable to sign S3 request"))?
             .into_parts();
 
-        let mut request = self.client.request(method, url.clone());
+        let mut request = client.request(method, url.clone());
         for (name, value) in headers {
             let name = HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| StorageError::Invalid("invalid S3 request header"))?;
@@ -1393,6 +1414,81 @@ mod tests {
                 |line| line.starts_with("authorization:") || line.starts_with("Authorization:")
             )
         );
+    }
+
+    #[tokio::test]
+    async fn uploads_wait_for_delayed_response_headers() {
+        for file_upload in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind local listener");
+            let port = listener.local_addr().expect("local address").port();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let mut request = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                loop {
+                    let read = socket.read(&mut chunk).await.expect("read request");
+                    assert_ne!(read, 0, "client closed before sending the request");
+                    request.extend_from_slice(&chunk[..read]);
+                    if let Some(head_end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head =
+                            String::from_utf8_lossy(&request[..head_end]).to_ascii_lowercase();
+                        let length = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .expect("content length");
+                        if request.len() >= head_end + 4 + length {
+                            assert!(head.starts_with("put /bucket/private/v/o "));
+                            assert!(head.contains("authorization:"));
+                            break;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                tokio::io::AsyncWriteExt::write_all(
+                    &mut socket,
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nx-amz-server-side-encryption: AES256\r\nconnection: close\r\n\r\n",
+                ).await.expect("write response");
+            });
+            let mut storage = Storage::new(&S3Config {
+                endpoint: Url::parse(&format!("http://127.0.0.1:{port}")).expect("endpoint"),
+                bucket: "bucket".into(),
+                access_key: "access".into(),
+                secret_key: "secret".into(),
+                signing_region: "us-west-000".into(),
+                precreated_bucket: true,
+                readiness_timeout: Duration::from_secs(5),
+            });
+            storage.client = Client::builder()
+                .no_proxy()
+                .read_timeout(Duration::from_millis(50))
+                .build()
+                .expect("test client");
+            let result = tokio::time::timeout(Duration::from_secs(5), async {
+                if file_upload {
+                    let mut file = tempfile::NamedTempFile::new().expect("temporary file");
+                    file.write_all(b"object").expect("write body");
+                    storage
+                        .put_file("private/v/o", file.path().to_path_buf(), 6)
+                        .await
+                } else {
+                    storage.put_bytes("private/v/o", b"object".to_vec()).await
+                }
+            })
+            .await
+            .expect("upload completed in time");
+            result.expect(if file_upload {
+                "file upload"
+            } else {
+                "bytes upload"
+            });
+            tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .expect("stub finished in time")
+                .expect("stub finished");
+        }
     }
 
     /// Backblaze B2 rejects a PUT carrying two `content-length` headers as malformed
