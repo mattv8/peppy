@@ -36,16 +36,29 @@ class AndroidMmsCarrier(private val context: Context) : MmsCarrier {
 }
 
 /** Explicit-MMS carrier dispatch; all preflight work occurs before a durable permit. */
-class MmsDispatcher(
+class MmsDispatcher internal constructor(
     private val context: Context, private val client: NativeClientInterface, private val carrier: MmsCarrier,
     private val routes: List<SimRoute>, private val sendPermissionGranted: Boolean, private val enabled: Boolean,
-    private val limits: (Int) -> MmsLimits = { MmsLimits.forSubscription(context, it) },
+    private val limits: (Int) -> MmsLimits,
     private val callbacks: MmsCallbackStore = MmsCallbackStore(context),
     private val currentRoutes: () -> List<SimRoute> = { routes },
     private val mayIssueEffect: () -> Boolean = { true },
+    /** Test seam: replaces the platform image encoder used by [MmsImageFitter]. Required, so the public constructor never competes with it. */
+    private val fitEncoder: ((File, Int, Int, File) -> File)?,
 ) {
+    constructor(
+        context: Context, client: NativeClientInterface, carrier: MmsCarrier,
+        routes: List<SimRoute>, sendPermissionGranted: Boolean, enabled: Boolean,
+        limits: (Int) -> MmsLimits = { MmsLimits.forSubscription(context, it) },
+        callbacks: MmsCallbackStore = MmsCallbackStore(context),
+        currentRoutes: () -> List<SimRoute> = { routes },
+        mayIssueEffect: () -> Boolean = { true },
+    ) : this(context, client, carrier, routes, sendPermissionGranted, enabled, limits, callbacks, currentRoutes, mayIssueEffect, null)
+
     fun dispatch(limit: Int = SmsDispatcher.MAX_COMMANDS_PER_RUN): DispatchSummary = synchronized(DISPATCH_LOCK) {
         var submitted = 0; var refused = 0; var waiting = 0; var permits = 0; var fitPreparations = 0; var more = false
+        // A fit-budget exhaustion continues only when this dispatch changed something durable; see the return.
+        var fitBudgetExhausted = false; var fitPrepared = false
         var carrierOnlyProofBlocked = 0
         val blockedThreads = mutableSetOf<String>()
         fun waitForEarlier(thread: String?) { waiting++; thread?.let(blockedThreads::add) }
@@ -79,7 +92,7 @@ class MmsDispatcher(
             var fittingThisCommand = false
             var fitPreparationBudgetExhausted = false
             val prepared = try {
-                compose(pending.commandId, pending.message, body, cap, output) {
+                compose(pending.commandId, pending.message, body, cap, output, onFitSaved = { if (fittingThisCommand) fitPrepared = true }) {
                     if (fittingThisCommand) true
                     else if (fitPreparations >= limit) {
                         fitPreparationBudgetExhausted = true
@@ -101,7 +114,7 @@ class MmsDispatcher(
                 continue
             } catch (_: MmsPduException) { null } catch (_: MobileBindingsException) { null }
             if (prepared == null) {
-                more = more || fitPreparationBudgetExhausted
+                fitBudgetExhausted = fitBudgetExhausted || fitPreparationBudgetExhausted
                 waitForEarlier(thread)
                 continue
             } // transient media/IO failure: no permit
@@ -138,9 +151,16 @@ class MmsDispatcher(
             catch (_: RuntimeException) { continue }
             record(command.commandId, NativeSendResult.SUBMITTED); submitted++
         }
-        return DispatchSummary(submitted, refused, waiting, more, carrierOnlyProofBlocked)
+        // A fit-budget exhaustion asks for another pass only when this dispatch made durable progress:
+        // a submission or refusal, or a newly saved fit. A cached fit is reused by the next pass without
+        // spending budget; a Transient or Impossible fit deletes its work and is not progress.
+        val fitContinues = fitBudgetExhausted && (submitted + refused > 0 || fitPrepared)
+        return DispatchSummary(submitted, refused, waiting, more || fitContinues, carrierOnlyProofBlocked)
     }
-    private fun compose(commandId: String, message: uniffi.peppy_mobile_bindings.NativeMessage, body: String, cap: MmsLimits, output: File, beforePreparation: () -> Boolean): File {
+    private fun compose(
+        commandId: String, message: uniffi.peppy_mobile_bindings.NativeMessage, body: String, cap: MmsLimits, output: File,
+        onFitSaved: () -> Unit, beforePreparation: () -> Boolean,
+    ): File {
         val handles = mutableListOf<uniffi.peppy_mobile_bindings.NativePlaintextHandle>()
         try {
             message.attachmentIds.forEach { handles += client.openNativePlaintextFile(it) }
@@ -156,13 +176,14 @@ class MmsDispatcher(
                 write(parts, output)
             } catch (error: MmsPduValidationException) {
                 if (error.message != "encoded PDU exceeds maximum size") throw error
-                val fitter = MmsImageFitter(File(context.noBackupFilesDir, "mms-fit"), beforePreparation = beforePreparation)
+                val fitter = MmsImageFitter(File(context.noBackupFilesDir, "mms-fit"), beforePreparation = beforePreparation, encoder = fitEncoder)
                 val fingerprint = MmsImageFitter.fingerprint(parts, cap, "${message.recipients}|${message.subject}|$body")
                 when (val fitted = fitter.fit(commandId, fingerprint, cap.maximumPduBytes, parts) { candidate ->
                     val trial = File(output.parentFile, ".mms-fit-$commandId.pdu")
                     try { write(candidate, trial, MmsPduComposer.MAX_PDU_BYTES) } finally { trial.delete() }
                 }) {
-                    is MmsFitResult.Fitted -> write(fitted.parts, output)
+                    // The fit is saved for the next pass before the final write, which can still fail on I/O.
+                    is MmsFitResult.Fitted -> { onFitSaved(); write(fitted.parts, output) }
                     MmsFitResult.Impossible -> throw error
                     MmsFitResult.Transient -> throw MmsPduException("image fitting unavailable")
                 }

@@ -218,16 +218,20 @@ impl Client {
         Ok(NotificationCaptureOutcome::Captured)
     }
 
-    pub fn remove_notification(&self, notification_key: &str, instance: &str) -> Result<(), Error> {
+    pub fn remove_notification(
+        &self,
+        notification_key: &str,
+        instance: &str,
+    ) -> Result<bool, Error> {
         let mut guard = self.lock()?;
         let (conn, ctx) = guard.parts();
         if !valid(notification_key) || !valid(instance) {
             return Err(Error::InvalidRequest("notification"));
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Self::remove_notification_tail(&tx, &ctx, notification_key, instance, None)?;
+        let removed = Self::remove_notification_tail(&tx, &ctx, notification_key, instance, None)?;
         tx.commit()?;
-        Ok(())
+        Ok(removed)
     }
 
     /// Removes this lifetime only if the core's current OS instance still matches `instance`.
@@ -235,16 +239,17 @@ impl Client {
         &self,
         notification_key: &str,
         instance: &str,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let mut guard = self.lock()?;
         let (conn, ctx) = guard.parts();
         if !valid(notification_key) || !valid(instance) {
             return Err(Error::InvalidRequest("notification"));
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Self::remove_notification_tail(&tx, &ctx, notification_key, instance, Some(instance))?;
+        let removed =
+            Self::remove_notification_tail(&tx, &ctx, notification_key, instance, Some(instance))?;
         tx.commit()?;
-        Ok(())
+        Ok(removed)
     }
 
     fn remove_notification_tail(
@@ -253,13 +258,13 @@ impl Client {
         notification_key: &str,
         instance: &str,
         required_current_instance: Option<&str>,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let row: Option<(String, String)> = tx.query_row("SELECT lifetime,instance FROM notifications WHERE source_device_id=? AND notification_key=? AND removed=0", params![ctx.device_id.to_string(),notification_key], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
         let Some((lifetime, current_instance)) = row else {
-            return Ok(());
+            return Ok(false);
         };
         if required_current_instance.is_some_and(|expected| expected != current_instance) {
-            return Ok(());
+            return Ok(false);
         }
         // Unconditional callers no longer mirror this key; they may name an update coalesced
         // (or dropped while locked) before capture. Conditional callers preserve newer instances.
@@ -280,7 +285,7 @@ impl Client {
             },
         )?;
         remove_applied(tx, &target, seq)?;
-        Ok(())
+        Ok(true)
     }
 
     pub fn notification_snapshot(&self) -> Result<NotificationSnapshot, Error> {

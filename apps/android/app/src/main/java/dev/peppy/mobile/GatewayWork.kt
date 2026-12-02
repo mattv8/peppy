@@ -372,6 +372,8 @@ class GatewaySync(
         val accountPaused: Boolean = false,
         val commandsProgressed: Boolean = false,
         val carrierOnlyProofBlocked: Int = 0,
+        /** Received, applied, drained or uploaded something. Counted only while diagnostics are enabled. */
+        val progress: Boolean = false,
     )
 
     private var more = false
@@ -382,6 +384,8 @@ class GatewaySync(
     private var snapshotReceived = 0L
     private var progressed = 0L
     private var uploaded = 0L
+    /** Media uploads and downloads of this pass; diagnostics-only, like the counters above. */
+    private var mediaTransferred = 0L
     /** Set by a soft rejection so the second upload phase of the same pass does not POST again. */
     private var uploadSoftRejected = false
     private var snapshotRemaining = 0L
@@ -502,7 +506,8 @@ class GatewaySync(
         if (mayEmit()) phase(GatewayPhase.FINAL_UPLOAD) { upload() }
         if (mayEmit()) phase(GatewayPhase.MMS_CLEANUP) { cleanupMmsCiphertext(); false }
         if (diagnosticsEnabled) BackgroundDiagnostics.gateway(received, snapshotReceived, progressed, uploaded, snapshotRemaining, contactReadiness)
-        return PassResult(more, failure, retentionAllowsProducers, accountPaused, commandsProgressed, carrierOnlyProofBlocked)
+        val progress = diagnosticsEnabled && (received > 0L || snapshotReceived > 0L || progressed > 0L || uploaded > 0L || mediaTransferred > 0L)
+        return PassResult(more, failure, retentionAllowsProducers, accountPaused, commandsProgressed, carrierOnlyProofBlocked, progress)
     }
 
     private fun mayEmit() = state.phase == SyncPhase.LIVE && state.outboxRejection == null
@@ -1001,6 +1006,7 @@ class GatewaySync(
 
     private fun transferMedia(): Boolean {
         val result = media()
+        if (diagnosticsEnabled) mediaTransferred += (result.uploaded + result.downloaded).toLong()
         when {
             result.failures.any { it.reason == MMS_ACCOUNT_PAUSED_REASON } -> {
                 accountPaused = true
@@ -1070,6 +1076,9 @@ class GatewaySync(
 }
 
 class GatewaySyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
+    /** Set only when this attempt ran [GatewaySync.run]; a pass that returned earlier has no value. */
+    private var passProgress: Boolean? = null
+
     /** One-time and periodic passes share the core; never run two passes concurrently. */
     override suspend fun doWork(): Result = PASS.withLock {
         withContext(Dispatchers.IO) {
@@ -1086,7 +1095,8 @@ class GatewaySyncWorker(context: Context, params: WorkerParameters) : CoroutineW
                             Result.retry() -> GATEWAY_OUTCOME_RETRY
                             else -> GATEWAY_OUTCOME_FAILURE
                         }
-                        SyncDiagnostics.record(SyncTraceEvent.GATEWAY_END, SyncTraceField.SUCCESS to if (outcome == GATEWAY_OUTCOME_SUCCESS) 1 else 0, SyncTraceField.OUTCOME to outcome)
+                        val progress = passProgress?.let { arrayOf(SyncTraceField.PROGRESS to if (it) 1L else 0L) }.orEmpty()
+                        SyncDiagnostics.record(SyncTraceEvent.GATEWAY_END, SyncTraceField.SUCCESS to if (outcome == GATEWAY_OUTCOME_SUCCESS) 1 else 0, SyncTraceField.OUTCOME to outcome, *progress)
                     }
                 } catch (error: Throwable) {
                     SyncDiagnostics.record(SyncTraceEvent.GATEWAY_END, SyncTraceField.SUCCESS to 0, SyncTraceField.OUTCOME to GATEWAY_OUTCOME_THROW)
@@ -1209,6 +1219,7 @@ class GatewaySyncWorker(context: Context, params: WorkerParameters) : CoroutineW
         } catch (_: StaleGatewaySessionException) {
             return Result.success()
         }
+        passProgress = result.progress
         if (result.commandsProgressed || result.carrierOnlyProofBlocked > 0) RcsSendWake.notifyCommandsJournaled(result.commandsProgressed)
         if (result.accountPaused) AccountAccessState.onPolicyDenial(applicationContext)
         runCatching { AccountAccessState.refreshIfDue(applicationContext) }

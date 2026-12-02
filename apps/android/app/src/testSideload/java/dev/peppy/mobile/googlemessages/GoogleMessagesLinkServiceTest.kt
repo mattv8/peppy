@@ -8,6 +8,8 @@ import androidx.test.core.app.ApplicationProvider
 import java.util.UUID
 import dev.peppy.mobile.R
 import dev.peppy.mobile.diagnostics.SyncDiagnostics
+import dev.peppy.mobile.diagnostics.SyncTraceEvent
+import dev.peppy.mobile.diagnostics.SyncTraceField
 import dev.peppy.mobile.gateway.GatewayTestBase
 import dev.peppy.mobile.gateway.NativeGateway
 import java.util.concurrent.CountDownLatch
@@ -1031,6 +1033,79 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
             handle.allowRunReturn.countDown()
         }
     }
+
+    @Test fun `readiness record carries the link trigger and the index outcome`() {
+        val cases = listOf(
+            """{"code":"ok","index":"reused"}""" to 1L,
+            """{"code":"ok","index":"adopted"}""" to 2L,
+            """{"code":"ok","index":"scanned"}""" to 3L,
+            """{"code":"ok"}""" to 3L,
+            """{"code":"unavailable"}""" to 4L,
+        )
+        for ((response, outcome) in cases) {
+            val records = readinessRecords(response) { GoogleMessagesLinkService.onLinkEvent("conn", "ready") }
+            val success = if (outcome == 4L) 0L else 1L
+            assertEquals(listOf(Triple(1L, outcome, success)), records.map { Triple(it.field(SyncTraceField.TRIGGER), it.field(SyncTraceField.INDEX_OUTCOME), it.field(SyncTraceField.SUCCESS)) })
+        }
+    }
+
+    @Test fun `retry timer and targeted requests record their own readiness triggers`() {
+        val retry = readinessRecords("""{"code":"ok","index":"reused"}""") { controller -> retryCallback(controller)() }
+        val targeted = readinessRecords("""{"code":"ok","index":"reused"}""") { GoogleMessagesLinkService.requestTargetedRcsBootstrap("google-a") }
+
+        assertEquals(listOf(2L), retry.map { it.field(SyncTraceField.TRIGGER) })
+        assertEquals(listOf(3L), targeted.map { it.field(SyncTraceField.TRIGGER) })
+    }
+
+    @Test fun `a coalesced rerun takes the trigger of the first request that queued it`() {
+        val records = readinessRecords("""{"code":"ok","index":"reused"}""") { controller ->
+            GoogleMessagesLinkService.requestTargetedRcsBootstrap("google-a") // starts the pass: trigger 3
+            GoogleMessagesLinkService.onLinkEvent("conn", "ready") // queues the rerun: trigger 1
+            retryCallback(controller)() // joins the queued rerun: trigger 2 is not used
+        }
+
+        assertEquals(listOf(3L, 1L), records.map { it.field(SyncTraceField.TRIGGER) })
+    }
+
+    /** Runs one readiness pass whose ensure answers [ensureResponse]; returns the pass records of this run. */
+    private fun readinessRecords(ensureResponse: String, trigger: (ServiceController<GoogleMessagesLinkService>) -> Unit): List<Map<String, Long>> {
+        val handle = object : MutableStatusRunHandle() {
+            override fun ensureConversationIndex(): String = ensureResponse
+        }
+        val executor = QueueExecutor()
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            bootstrapExecutor = executor,
+            bootstrapFactory = { _, _, _ -> emptyBootstrap() },
+            receiveSweepExecutor = Executor(Runnable::run),
+            receiveSweep = { _, _ -> },
+        )
+        installEngine(handle)
+        val controller = startService()
+        assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+        val lines = mutableListOf<String>()
+        try {
+            SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, lines::add) {
+                trigger(controller)
+                executor.runAll()
+            }
+        } finally {
+            controller.destroy()
+            handle.allowRunReturn.countDown()
+        }
+        return lines.map(::readinessFields).filter { it["event"] == SyncTraceEvent.LINK_READINESS.code }
+    }
+
+    private fun retryCallback(controller: ServiceController<GoogleMessagesLinkService>): () -> Unit {
+        val retry = GoogleMessagesLinkService::class.java.getDeclaredField("blockedSendRetry").apply { isAccessible = true }.get(controller.get())
+        @Suppress("UNCHECKED_CAST")
+        return BlockedSendRetry::class.java.getDeclaredField("retry").apply { isAccessible = true }.get(retry) as () -> Unit
+    }
+
+    /** Parses `key=value` diagnostic tokens; every key and value is numeric. */
+    private fun readinessFields(line: String): Map<String, Long> = line.split(' ').associate { it.substringBefore('=') to it.substringAfter('=').toLong() }
+
+    private fun Map<String, Long>.field(field: SyncTraceField): Long = getValue(field.code.toString())
 
     @Test fun `full index scan invalidates the sweep memo before requesting a sweep`() {
         val events = mutableListOf<String>()

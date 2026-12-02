@@ -10,9 +10,17 @@ import androidx.work.WorkManager
 import androidx.work.testing.SynchronousExecutor
 import androidx.work.testing.TestListenableWorkerBuilder
 import androidx.work.testing.WorkManagerTestInitHelper
+import dev.peppy.mobile.diagnostics.SyncDiagnostics
+import dev.peppy.mobile.diagnostics.SyncTraceEvent
+import dev.peppy.mobile.diagnostics.SyncTraceField
 import dev.peppy.mobile.gateway.GatewayTestBase
 import dev.peppy.mobile.gateway.ImportResult
 import dev.peppy.mobile.gateway.NativeGateway
+import dev.peppy.mobile.gateway.TEST_PASSPHRASE
+import dev.peppy.mobile.gateway.TEST_TOKEN
+import dev.peppy.mobile.gateway.UnlockResult
+import dev.peppy.mobile.gateway.credentialJson
+import dev.peppy.mobile.security.CredentialParser
 import java.util.concurrent.TimeUnit
 import org.junit.After
 import org.junit.Assert.*
@@ -95,6 +103,39 @@ class GatewaySyncWorkerTest : GatewayTestBase() {
         assertEquals(schedulingState, 1, periodicSms.size)
         assertEquals(schedulingState, 1, periodicMms.size)
     }
+
+    @Test fun gatewayEndOmitsProgressWhenThePassReturnsBeforeSync() {
+        WorkManagerTestInitHelper.initializeTestWorkManager(
+            context,
+            Configuration.Builder().setExecutor(SynchronousExecutor()).build(),
+        )
+        val lines = mutableListOf<String>()
+        SyncDiagnostics.withTestConfiguration(true, { 1L }, { 1L }, lines::add, recordingThread = null) {
+            TestListenableWorkerBuilder<GatewaySyncWorker>(context).build().startWork().get(5, TimeUnit.SECONDS)
+        }
+        assertNull(gatewayEnd(lines).get(SyncTraceField.PROGRESS.code.toString()))
+    }
+
+    @Test fun gatewayEndRecordsNoProgressWhenTheSyncRunFindsNothing() {
+        WorkManagerTestInitHelper.initializeTestWorkManager(
+            context,
+            Configuration.Builder().setExecutor(SynchronousExecutor()).build(),
+        )
+        val lines = mutableListOf<String>()
+        LoopbackHttpServer { LoopbackHttpServer.Response(404) }.use { server ->
+            val credential = checkNotNull(CredentialParser.parse(credentialJson(server.origin, vaultId, deviceId, TEST_TOKEN).toByteArray(), allowDebugLoopback = true))
+            assertEquals(ImportResult.IMPORTED, NativeGateway.persistVerified(context, credential, vaultMaterial()))
+            assertEquals(UnlockResult.UNLOCKED, NativeGateway.unlock(context, TEST_PASSPHRASE))
+            SyncDiagnostics.withTestConfiguration(true, { 1L }, { 1L }, lines::add, recordingThread = null) {
+                TestListenableWorkerBuilder<GatewaySyncWorker>(context).build().startWork().get(5, TimeUnit.SECONDS)
+            }
+        }
+        assertEquals(0L, gatewayEnd(lines).getValue(SyncTraceField.PROGRESS.code.toString()))
+    }
+
+    private fun gatewayEnd(lines: List<String>): Map<String, Long> = lines.map { line ->
+        line.split(' ').associate { token -> token.split('=', limit = 2).let { it[0] to it[1].toLong() } }
+    }.single { it["event"] == SyncTraceEvent.GATEWAY_END.code }
 
     @After fun resetCaptureScheduling() {
         SmsCaptureWork.takeHintCount()

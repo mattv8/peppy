@@ -74,6 +74,43 @@ fn now_ms() -> i64 {
 }
 
 #[test]
+fn removal_reports_only_enqueued_removals() {
+    let dir = TempDir::new().unwrap();
+    let vault = Vault::new();
+    let cfg = config(&dir, "removal-result", &vault);
+    let client = unlocked(&cfg, &vault);
+    assert!(!client.remove_notification("absent", "one").unwrap());
+    client
+        .capture_notification(capture("present", "one", "body"))
+        .unwrap();
+    assert!(
+        !client
+            .remove_notification_if_current_instance("present", "other")
+            .unwrap()
+    );
+    assert!(
+        client
+            .remove_notification_if_current_instance("present", "one")
+            .unwrap()
+    );
+    assert!(!client.remove_notification("present", "one").unwrap());
+    client
+        .capture_notification(capture("muted", "one", "body"))
+        .unwrap();
+    client
+        .set_app_muted(&cfg.device_id.to_string(), "com.example.mail", "Mail", true)
+        .unwrap();
+    assert!(
+        client
+            .notification_snapshot()
+            .unwrap()
+            .notifications
+            .is_empty()
+    );
+    assert!(client.remove_notification("muted", "one").unwrap());
+}
+
+#[test]
 fn old_message_stays_unread_without_a_banner_while_fresh_unknown_and_future_messages_banner() {
     let dir = TempDir::new().unwrap();
     let vault = Vault::new();

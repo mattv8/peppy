@@ -103,6 +103,66 @@ class RcsMediaSendCoordinatorTest {
         assertFalse(h.events.contains("native_send"))
     }
 
+    @Test fun `duplicate active submission restarts discovery without a gateway enqueue`() {
+        val executor = QueueExecutor()
+        val attachment = RcsMediaAttachment("command", "conversation", "recipient", 0u, "attachment", "image/jpeg", "a.jpg", 1u, false)
+        var duplicateAccepted = true
+        var statusChanges = 0
+        var rediscoveries = 0
+        lateinit var coordinator: RcsMediaSendCoordinator
+        coordinator = RcsMediaSendCoordinator(
+            RcsMediaPrivateFiles(ApplicationProvider.getApplicationContext<Context>()), RcsMediaTransferQueue(executor),
+            UnusedMediaCore, UnusedMediaGo,
+            { _, _, _ ->
+                // Submitted while the identity is still active, so the queue keeps only the duplicate's callback.
+                duplicateAccepted = coordinator.submit(attachment)
+                RcsNativeSendOutcome.SUBMITTED
+            },
+            { 1L },
+            statusChanged = { statusChanges++ },
+            rediscover = { rediscoveries++ },
+        )
+
+        coordinator.submit(attachment)
+        executor.runAll()
+
+        assertFalse(duplicateAccepted)
+        assertEquals(1, rediscoveries)
+        // The only gateway enqueue is the real settlement's full callback.
+        assertEquals(1, statusChanges)
+    }
+
+    @Test fun `a real settlement runs the full status callback and no discovery alone`() {
+        val executor = QueueExecutor()
+        val attachment = RcsMediaAttachment("command", "conversation", "recipient", 0u, "attachment", "image/jpeg", "a.jpg", 1u, false)
+        var statusChanges = 0
+        var rediscoveries = 0
+        val coordinator = RcsMediaSendCoordinator(
+            RcsMediaPrivateFiles(ApplicationProvider.getApplicationContext<Context>()), RcsMediaTransferQueue(executor),
+            UnusedMediaCore, UnusedMediaGo,
+            { _, _, _ -> RcsNativeSendOutcome.SUBMITTED }, { 1L },
+            statusChanged = { statusChanges++ },
+            rediscover = { rediscoveries++ },
+        )
+
+        coordinator.submit(attachment)
+        executor.runAll()
+
+        assertEquals(1, statusChanges)
+        assertEquals(0, rediscoveries)
+    }
+
+    private object UnusedMediaCore : RcsMediaSendCore {
+        override fun decrypt(attachmentId: String, destinationDir: String) = error("unused")
+        override fun markUploading(attachment: RcsMediaAttachment) = error("unused")
+        override fun markReferenceReady(attachment: RcsMediaAttachment, mediaRef: String, uploadedAtMs: Long) = error("unused")
+        override fun recordOutcome(attachment: RcsMediaAttachment, outcome: String, atMs: Long) = Unit
+    }
+
+    private object UnusedMediaGo : RcsMediaSendGo {
+        override fun upload(path: File, attachment: RcsMediaAttachment) = error("unused")
+    }
+
     private class Harness(var uploadCode: String = "ok", var nativeOutcome: RcsNativeSendOutcome = RcsNativeSendOutcome.SUBMITTED) {
         val executor = QueueExecutor()
         val files = RcsMediaPrivateFiles(ApplicationProvider.getApplicationContext<Context>()).also { it.sweep() }

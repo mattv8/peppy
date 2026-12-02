@@ -338,4 +338,56 @@ class GoogleMessagesLinkDiagnosticsTest {
             recordGoogleMessagesLinkEvent("link", "pair_ok", 1L)
         }
     }
+
+    @Test fun `probe and sweep refusal reasons append stable codes`() {
+        val probeMisses = listOf(
+            "probe_miss_load_failed", "probe_miss_empty_page", "probe_miss_identified_missing",
+            "probe_miss_identified_last_message", "probe_miss_identified_participants", "probe_miss_identified_other",
+            "probe_miss_unidentified_missing", "probe_miss_unidentified_multiplicity", "probe_miss_ceiling_expired",
+            "probe_dedup_would_match", "superseded_retry",
+        )
+        probeMisses.forEachIndexed { index, code ->
+            assertEquals(381L + index, GoogleMessagesLinkDiagnosticReason.codes["conversation_refresh" to code])
+        }
+        val refusals = listOf(
+            "runtime_unavailable", "rpc_busy", "verification_unavailable", "index_incomplete", "pending_events",
+            "conversation_missing", "conversation_unsupported_type", "token_invalid", "rpc_failed", "bridge_failed", "other",
+        )
+        refusals.forEachIndexed { index, code ->
+            assertEquals(392L + index, GoogleMessagesLinkDiagnosticReason.codes["sweep_refusal" to code])
+        }
+        assertEquals(GoogleMessagesLinkDiagnosticReason.codes.size, GoogleMessagesLinkDiagnosticReason.codes.values.toSet().size)
+    }
+
+    @Test fun countRecordsReasonAndCountOnly() {
+        val records = mutableListOf<String>()
+        SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, records::add) {
+            recordGoogleMessagesLinkCount("sweep_refusal", "rpc_busy", 3L)
+            recordGoogleMessagesLinkCount("private-kind", "private-code", 2L)
+        }
+        assertEquals(
+            listOf(
+                "event=27 session=1 timestamp_ms=10 trace=0 29=393 19=3",
+                "event=27 session=1 timestamp_ms=10 trace=0 29=0 19=2",
+            ),
+            records,
+        )
+    }
+
+    @Test fun countMirrorsOnlyTheNumericReasonAndCountToLogcat() {
+        ShadowLog.clear()
+        SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, {}) {
+            recordGoogleMessagesLinkCount("sweep_refusal", "token_invalid", 4L)
+            recordGoogleMessagesLinkCount("private-kind", "private-code", 5L)
+        }
+        assertEquals(listOf("reason=399 count=4", "reason=0 count=5"), ShadowLog.getLogsForTag("PeppyRcsDiagnostics").map { it.msg })
+    }
+
+    @Test fun disabledCountDoesNotReadClockSinkOrLogcat() {
+        ShadowLog.clear()
+        SyncDiagnostics.withTestConfiguration(false, { error("clock unused") }, { error("CPU unused") }, { error("sink unused") }) {
+            recordGoogleMessagesLinkCount("sweep_refusal", "rpc_busy", 1L)
+        }
+        assertTrue(ShadowLog.getLogsForTag("PeppyRcsDiagnostics").isEmpty())
+    }
 }

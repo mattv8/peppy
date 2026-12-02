@@ -1318,7 +1318,7 @@ pub(crate) fn mark_receive_state(
     message_id: MessageId,
     attachment_index: u32,
     state: RcsMediaSyncState,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     if !matches!(
         state,
         RcsMediaSyncState::Downloading
@@ -1346,7 +1346,7 @@ pub(crate) fn mark_receive_state(
         params![message_id.to_string(), i64::from(attachment_index)],
     )?;
     if current == "stored" || current == state.code() {
-        return Ok(());
+        return Ok(false);
     }
     tx.execute(
         "UPDATE rcs_media_receive SET state=? WHERE message_id=? AND attachment_index=?",
@@ -1356,7 +1356,8 @@ pub(crate) fn mark_receive_state(
             i64::from(attachment_index)
         ],
     )?;
-    enqueue_state_checkpoint(tx, ctx, message_id, attachment_index)
+    enqueue_state_checkpoint(tx, ctx, message_id, attachment_index)?;
+    Ok(true)
 }
 
 /// Every compactable event repeats the canonical projection, including any hosted descriptor.

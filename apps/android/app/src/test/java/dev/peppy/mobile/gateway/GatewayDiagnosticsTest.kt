@@ -16,6 +16,7 @@ import dev.peppy.mobile.diagnostics.SyncDiagnostics
 import dev.peppy.mobile.diagnostics.SyncTraceEvent
 import dev.peppy.mobile.diagnostics.SyncTraceField
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicLong
 import org.junit.Assert.*
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -62,6 +63,54 @@ class GatewayDiagnosticsTest {
         assertEquals(1L, fields.getValue(SyncTraceField.UNAVAILABLE.code.toString()))
         assertEquals(12L, fields.getValue(SyncTraceField.PAGE_QUERIES.code.toString()))
         assertEquals(77L, fields.getValue(SyncTraceField.DURATION_MS.code.toString()))
+    }
+
+    @Test fun rcsSweepKeepsTodaysRecordShapeUntilRpcEntryIsNonZero() {
+        val events = mutableListOf<String>()
+        SyncDiagnostics.withTestConfiguration(true, { 10L }, { 1L }, events::add, recordingThread = Thread.currentThread()) {
+            BackgroundDiagnostics.rcsSweep(considered = 9, skipped = 4, complete = 3, incomplete = 1, aborted = 1, pages = 12, durationMs = 77)
+            BackgroundDiagnostics.rcsSweep(considered = 9, skipped = 4, complete = 3, incomplete = 1, aborted = 1, pages = 12, durationMs = 77, rpcEntered = 5)
+        }
+
+        assertEquals("event=28 session=1 timestamp_ms=10 trace=0 18=9 19=4 30=3 11=1 12=1 42=12 6=77", events[0])
+        assertEquals("event=28 session=1 timestamp_ms=10 trace=0 18=9 19=4 30=3 11=1 12=1 42=12 6=77 92=5", events[1])
+    }
+
+    @Test fun contactKeepsTodaysRecordShapeUntilProviderSplitIsNonZero() {
+        val events = mutableListOf<String>()
+        SyncDiagnostics.withTestConfiguration(true, { 10L }, { 1L }, events::add, recordingThread = Thread.currentThread()) {
+            BackgroundDiagnostics.contact(false, ContactPassReport(ContactPassReport.Outcome.PARTIAL, more = true))
+            BackgroundDiagnostics.contact(full = true, report = ContactPassReport(ContactPassReport.Outcome.COMPLETED), providerReads = 7, providerDurationMs = 11L)
+        }
+
+        assertEquals("event=21 session=1 timestamp_ms=10 trace=0 36=8 18=0 10=0 30=0 14=1 8=0", events[0])
+        assertEquals("event=21 session=1 timestamp_ms=10 trace=0 36=7 18=0 10=0 30=0 14=0 8=1 40=7 43=11", events[1])
+    }
+
+    @Test fun linkReadinessRecordsTriggerIndexOutcomeDurationAndSuccess() {
+        val events = mutableListOf<String>()
+        SyncDiagnostics.withTestConfiguration(true, { 10L }, { 1L }, events::add, recordingThread = Thread.currentThread()) {
+            BackgroundDiagnostics.linkReadiness(trigger = 1L, indexOutcome = 3L, durationMs = 25L, success = true)
+            BackgroundDiagnostics.linkReadiness(trigger = 2L, indexOutcome = 0L, durationMs = 5L, success = false)
+        }
+
+        assertEquals("event=34 session=1 timestamp_ms=10 trace=0 93=1 94=3 6=25 8=1", events[0])
+        assertEquals("event=34 session=1 timestamp_ms=10 trace=0 93=2 94=0 6=5 8=0", events[1])
+    }
+
+    @Test fun disabledLinkReadinessAndSweepDoNotReadSuppliers() {
+        // SyncDiagnostics swallows exceptions from its suppliers and sink, so a throwing fake would prove nothing; count calls instead.
+        val clockReads = AtomicLong()
+        val cpuReads = AtomicLong()
+        val sinkCalls = AtomicLong()
+        SyncDiagnostics.withTestConfiguration(false, { clockReads.incrementAndGet() }, { cpuReads.incrementAndGet() }, { sinkCalls.incrementAndGet() }) {
+            BackgroundDiagnostics.rcsSweep(considered = 1, skipped = 0, complete = 0, incomplete = 0, aborted = 0, pages = 1, durationMs = 1L, rpcEntered = 1)
+            BackgroundDiagnostics.linkReadiness(trigger = 1L, indexOutcome = 1L, durationMs = 1L, success = true)
+            BackgroundDiagnostics.contact(false, ContactPassReport(ContactPassReport.Outcome.PARTIAL), providerReads = 1, providerDurationMs = 1L)
+        }
+        assertEquals(0L, clockReads.get())
+        assertEquals(0L, cpuReads.get())
+        assertEquals(0L, sinkCalls.get())
     }
     @Test fun diagnosticsRequestCarriesParentOnlyWhenEnabled() {
         SyncDiagnostics.withTestConfiguration(true, { 1L }, { 1L }, {}) {

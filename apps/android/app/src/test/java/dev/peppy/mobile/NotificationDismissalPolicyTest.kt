@@ -10,6 +10,9 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.work.Configuration
 import androidx.work.testing.SynchronousExecutor
 import androidx.work.testing.WorkManagerTestInitHelper
+import dev.peppy.mobile.diagnostics.SyncDiagnostics
+import dev.peppy.mobile.diagnostics.SyncTraceEvent
+import dev.peppy.mobile.diagnostics.SyncTraceField
 import dev.peppy.mobile.gateway.GatewayPolicyHost
 import dev.peppy.mobile.gateway.GatewayTestBase
 import dev.peppy.mobile.gateway.NativeGateway
@@ -29,6 +32,8 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.shadows.ShadowNotificationListenerService
+import org.robolectric.shadows.ShadowTelephony
+import java.util.Collections
 import java.util.concurrent.TimeUnit
 import uniffi.peppy_mobile_bindings.NativeNotificationCapture
 import uniffi.peppy_mobile_bindings.NativeNotificationCaptureOutcome
@@ -272,6 +277,91 @@ class NotificationDismissalPolicyTest : GatewayTestBase() {
         assertEquals(1, NotificationDismissalEffects.cancelledKeys.size)
     }
 
+    @Test
+    fun removalEnqueuesAGatewayPassOnlyForAPresentCoreRow() {
+        val client = enrollAndUnlock()
+        grantListenerAccess()
+        setMirroringEnabled(true)
+        val service = startConnectedService()
+        val present = activeNotification(postTime = 401, addToActiveNotifications = false)
+        val absent = activeNotification(postTime = 402, addToActiveNotifications = false)
+        capture(client, present)
+        // The listener runs on its own thread, so the sink must accept any thread.
+        val events = Collections.synchronizedList(mutableListOf<String>())
+        SyncDiagnostics.withTestConfiguration(true, { 1L }, { 1L }, events::add, recordingThread = null) {
+            service.onNotificationRemoved(present)
+            idleListener(service)
+            service.onNotificationRemoved(absent)
+            idleListener(service)
+            // Control: an ordinary enqueue must reach this sink, so the absent removal's silence is meaningful.
+            GatewayWork.enqueue(context, GatewayEnqueueCause.SETTINGS)
+        }
+        assertEquals(
+            listOf(GatewayEnqueueCause.NOTIFICATION_REMOVED.code, GatewayEnqueueCause.SETTINGS.code),
+            enqueuedCauses(events),
+        )
+        assertTrue(client.notificationSnapshot().notifications.isEmpty())
+    }
+
+    @Test
+    fun syntheticKeyIsNeverRetiredFromTheListenerPath() {
+        assertFalse(NotificationReconciliation.shouldRemoveAbsentSnapshot(NotificationTestCapture.SYNTHETIC_KEY))
+    }
+
+    @Test
+    fun defaultSmsRemovalSchedulesPhoneReadsOnlyWhenHintedAndNotEnqueued() {
+        val defaultSms = "sms.app"
+        ShadowTelephony.ShadowSms.setDefaultSmsPackage(defaultSms)
+        enrollAndUnlock()
+        grantListenerAccess()
+        setMirroringEnabled(true)
+        val service = startConnectedService()
+        fun removalSchedulesPhoneReads(packageName: String, hint: Boolean, capturedFirst: Boolean = false): Boolean {
+            setPhoneReadPendingHint(hint)
+            phoneReadCallbackField().set(service, null)
+            val notification = activeNotification(postTime = 403, packageName = packageName, addToActiveNotifications = false)
+            if (capturedFirst) capture(checkNotNull(NativeGateway.session(context)).client, notification)
+            service.onNotificationRemoved(notification)
+            idleListener(service)
+            return phoneReadCallbackField().get(service) != null
+        }
+        try {
+            assertFalse("no hint, no phone-read wake", removalSchedulesPhoneReads(defaultSms, hint = false))
+            assertTrue("hinted default-SMS removal with no core row", removalSchedulesPhoneReads(defaultSms, hint = true))
+            assertFalse("another package is not the default SMS app", removalSchedulesPhoneReads("example.chat", hint = true))
+            assertFalse("an enqueued removal runs its own pass", removalSchedulesPhoneReads("example.chat", hint = true, capturedFirst = true))
+        } finally {
+            setPhoneReadPendingHint(false)
+            ShadowTelephony.ShadowSms.setDefaultSmsPackage(null)
+        }
+    }
+
+    private fun phoneReadCallbackField() = NotificationMirrorService::class.java.getDeclaredField("phoneReadCallback").apply { isAccessible = true }
+
+    private fun setPhoneReadPendingHint(value: Boolean) {
+        NotificationMirrorService::class.java.getDeclaredField("phoneReadPendingHint").apply { isAccessible = true }.setBoolean(null, value)
+    }
+
+    @Test
+    fun removalExecutorReportsWhetherCoreEnqueuedARemoval() {
+        val client = enrollAndUnlock()
+        val key = "0|example.chat|enqueue"
+        val instance = "$key:1"
+        assertFalse(NotificationRemovalExecutor.remove(client, key, instance, emptyMap()))
+        client.captureNotification(NativeNotificationCapture(key, instance, "example.chat", "Chat", "Ada", "body", null, 1, true, null, false))
+
+        assertFalse("a stale instance is fenced and leaves the row", NotificationRemovalExecutor.remove(client, key, "$key:2", mapOf(key to "$key:2")))
+        assertEquals(1, client.notificationSnapshot().notifications.size)
+        assertTrue(NotificationRemovalExecutor.remove(client, key, instance, emptyMap()))
+        assertTrue(client.notificationSnapshot().notifications.isEmpty())
+        assertFalse(NotificationRemovalExecutor.remove(client, key, instance, emptyMap()))
+    }
+
+    private fun enqueuedCauses(events: List<String>): List<Long> = events.map { line ->
+        line.split(' ').associate { token -> token.split('=', limit = 2).let { it[0] to it[1].toLong() } }
+    }.filter { it["event"] == SyncTraceEvent.GATEWAY_ENQUEUE.code }
+        .map { it.getValue(SyncTraceField.REASON.code.toString()) }
+
     private fun startService(): NotificationMirrorService = service ?: Robolectric
         .buildService(NotificationMirrorService::class.java)
         .create()
@@ -317,6 +407,7 @@ class NotificationDismissalPolicyTest : GatewayTestBase() {
         clearable: Boolean = true,
         id: Int = ++notificationId,
         addToActiveNotifications: Boolean = true,
+        packageName: String = "example.chat",
     ): StatusBarNotification {
         val notification = Notification.Builder(ApplicationProvider.getApplicationContext(), "test")
             .setContentTitle("Title")
@@ -324,7 +415,7 @@ class NotificationDismissalPolicyTest : GatewayTestBase() {
             .setOngoing(!clearable)
             .build()
         return StatusBarNotification(
-            "example.chat", "example.chat", id, "tag", 1000, 0, 0, notification,
+            packageName, packageName, id, "tag", 1000, 0, 0, notification,
             android.os.Process.myUserHandle(), postTime,
         ).also {
             if (addToActiveNotifications) Shadows.shadowOf(startService() as NotificationListenerService).addActiveNotification(it)

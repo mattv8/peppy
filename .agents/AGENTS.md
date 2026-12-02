@@ -426,6 +426,17 @@ This reference records non-obvious Peppy domain constraints.
   [gateway scheduling](../apps/android/app/src/main/java/dev/peppy/mobile/GatewayWork.kt),
   [MMS capture](../apps/android/app/src/main/java/dev/peppy/mobile/MmsCaptureWork.kt),
   and [MMS previews](../apps/android/app/src/main/java/dev/peppy/mobile/mms/MmsMediaPreview.kt).
+- A step that makes no durable progress must not schedule its own successor.
+  The 0.56.1 loop ran a gateway pass every 2 to 3 seconds for about 5 hours,
+  about 110 MB of Wi-Fi per hour, measured on one Pixel 7 on 2026-12-01. A
+  proof-blocked text send woke media receive on every pass; media receive
+  re-marked unchanged `failed` and `quota_full` attachments; core wrote a
+  checkpoint for each mark; and each mark enqueued the next pass. Commits
+  `0ef9d336` (core: gate unprepared media receive retries and skip duplicate
+  checkpoints) and `2a5bd8af` (Android: keep proof-only send wakes and unchanged
+  media marks off the receive loop) removed it. The 0.56.2 trace recorded zero
+  `rcs_media` enqueues in 5.4 hours. See
+  [send wakeups](ops/google-messages-link-triage.md#sending-while-linked).
 - Idle loops removed from a linked gateway phone; do not reintroduce them.
   The server replays every committed event to its producer's socket, so an
   own-producer `event` frame does not schedule a pass
@@ -457,6 +468,33 @@ This reference records non-obvious Peppy domain constraints.
   [eligibility constants](../crates/client-core/src/rcs_capability.rs),
   [conversation index](../apps/android/googlemessages/gmlink/conversations.go),
   and [receive coordinator](../apps/android/app/src/gmlink/java/dev/peppy/mobile/googlemessages/RcsReceiveCoordinator.kt).
+- Work gates accepted by the owner on 2026-12-01. Each one is limited to its
+  stated condition and removes only work that makes no durable progress. Notification removal: the
+  notification-removed gateway pass is scheduled only when core enqueued a
+  removal for the key. The one exception is a default-SMS notification with a
+  pending phone-read hint, which still schedules the phone-read pass when core
+  enqueued nothing. A removal for a key core does not hold no longer retries an
+  upload left by an earlier failed pass; that upload waits for the next pass
+  from another cause.
+- Contact photos: the contact-photo run continues only after durable progress
+  in that run: a registration acknowledged, a reclaim acknowledged, or a
+  storage-policy removal reported.
+- MMS fit: fit-budget exhaustion continues the dispatch only when the dispatch
+  submitted or refused a command, or when it prepared and saved a new fit for
+  the next pass. The save happens before the final PDU write, so a fit counts
+  as progress even if that write then fails.
+- Duplicate-active outbound media restarts media send discovery only and
+  enqueues no gateway pass. A real settlement still runs the full status change.
+- Media-receive wake: the receive worker is woken only when core reports that
+  it wrote the download state and enqueued a checkpoint.
+- The superseded index refresh that re-requests readiness at once is
+  deliberately not gated; diagnostics code 391 counts it. The proof-only send
+  wake on every pass is deliberately not gated either: a dropped wake can delay
+  a refused text until the 15 to 120 second `BlockedSendRetry` timer, and a
+  refusal for one command would suppress the wake for another. It is visible
+  as `send_work/wake` (reason 200) in the trace and in the rollup's gm_link
+  counts.
+- The effect of these changes on a device is not established.
 - Socket keepalive on `/v1/ws` is negotiated. A client that sends
   `"keepalive":"adaptive"` in its hello (only Android does) gets
   `keepalive: {interval_ms, peers}` in the ready frame and a `keepalive`

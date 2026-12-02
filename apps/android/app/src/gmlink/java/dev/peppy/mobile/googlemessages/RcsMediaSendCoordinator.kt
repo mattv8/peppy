@@ -12,9 +12,11 @@ internal class RcsMediaSendCoordinator(
     private val send: (RcsNativeCommand, UInt, () -> Unit) -> RcsNativeSendOutcome,
     private val nowMs: () -> Long,
     private val statusChanged: () -> Unit = {},
+    /** Restarts candidate discovery when the identity is already active. It does not enqueue a gateway pass. */
+    private val rediscover: () -> Unit = {},
 ) {
     fun submit(attachment: RcsMediaAttachment): Boolean {
-        return queue.submit(attachment.identity, statusChanged) { lease ->
+        return queue.submit(attachment.identity, rediscover) { lease ->
             if (!lease.isCurrent()) return@submit
             if (!attachment.uploadRequired) {
                 runNative(lease, attachment)

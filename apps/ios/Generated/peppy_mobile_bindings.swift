@@ -1135,9 +1135,15 @@ public protocol NativeClientProtocol: AnyObject, Sendable {
      */
     func registerNoDeviceHint() throws 
     
-    func removeNotification(notificationKey: String, instance: String) throws 
+    /**
+     * Returns true when a removal envelope was enqueued.
+     */
+    func removeNotification(notificationKey: String, instance: String) throws  -> Bool
     
-    func removeNotificationIfCurrentInstance(notificationKey: String, instance: String) throws 
+    /**
+     * Returns true when a removal envelope was enqueued.
+     */
+    func removeNotificationIfCurrentInstance(notificationKey: String, instance: String) throws  -> Bool
     
     func reportAttachmentRemovedByStoragePolicy(attachmentId: String) throws 
     
@@ -1315,8 +1321,9 @@ public protocol NativeClientProtocol: AnyObject, Sendable {
     /**
      * Marks a trusted host download as retryable/terminal without allowing a caller to fabricate
      * `Stored`; stored requires a real hosted descriptor through `gateway_finalize_rcs_media_download`.
+     * Returns true when a state checkpoint was enqueued.
      */
-    func gatewayMarkRcsMediaDownloadState(messageId: String, attachmentIndex: UInt32, state: String) throws 
+    func gatewayMarkRcsMediaDownloadState(messageId: String, attachmentIndex: UInt32, state: String) throws  -> Bool
     
     /**
      * Trusted Android gateway work only. The returned opaque reference must be supplied solely to
@@ -3257,24 +3264,32 @@ open func registerNoDeviceHint()throws   {try rustCallWithError(FfiConverterType
 }
 }
     
-open func removeNotification(notificationKey: String, instance: String)throws   {try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+    /**
+     * Returns true when a removal envelope was enqueued.
+     */
+open func removeNotification(notificationKey: String, instance: String)throws  -> Bool  {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
         uniffiCallStatus in
     uniffi_peppy_mobile_bindings_fn_method_nativeclient_remove_notification(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(notificationKey),
         FfiConverterString.lower(instance),uniffiCallStatus
     )
-}
+})
 }
     
-open func removeNotificationIfCurrentInstance(notificationKey: String, instance: String)throws   {try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+    /**
+     * Returns true when a removal envelope was enqueued.
+     */
+open func removeNotificationIfCurrentInstance(notificationKey: String, instance: String)throws  -> Bool  {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
         uniffiCallStatus in
     uniffi_peppy_mobile_bindings_fn_method_nativeclient_remove_notification_if_current_instance(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(notificationKey),
         FfiConverterString.lower(instance),uniffiCallStatus
     )
-}
+})
 }
     
 open func reportAttachmentRemovedByStoragePolicy(attachmentId: String)throws   {try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
@@ -3986,8 +4001,10 @@ open func gatewayInvalidateRcsContextForGoogleEvent(conversationId: String, goog
     /**
      * Marks a trusted host download as retryable/terminal without allowing a caller to fabricate
      * `Stored`; stored requires a real hosted descriptor through `gateway_finalize_rcs_media_download`.
+     * Returns true when a state checkpoint was enqueued.
      */
-open func gatewayMarkRcsMediaDownloadState(messageId: String, attachmentIndex: UInt32, state: String)throws   {try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+open func gatewayMarkRcsMediaDownloadState(messageId: String, attachmentIndex: UInt32, state: String)throws  -> Bool  {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
         uniffiCallStatus in
     uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_mark_rcs_media_download_state(
             self.uniffiCloneHandle(),
@@ -3995,7 +4012,7 @@ open func gatewayMarkRcsMediaDownloadState(messageId: String, attachmentIndex: U
         FfiConverterUInt32.lower(attachmentIndex),
         FfiConverterString.lower(state),uniffiCallStatus
     )
-}
+})
 }
     
     /**
@@ -21966,10 +21983,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_register_no_device_hint() != 50092) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_remove_notification() != 35619) {
+    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_remove_notification() != 45339) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_remove_notification_if_current_instance() != 13196) {
+    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_remove_notification_if_current_instance() != 56122) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_report_attachment_removed_by_storage_policy() != 55290) {
@@ -22155,7 +22172,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_invalidate_rcs_context_for_google_event() != 57246) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_mark_rcs_media_download_state() != 37355) {
+    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_mark_rcs_media_download_state() != 35545) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_pending_rcs_media_receive_tasks() != 38493) {

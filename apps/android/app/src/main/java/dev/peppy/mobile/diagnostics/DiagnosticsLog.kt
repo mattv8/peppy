@@ -2,9 +2,11 @@ package dev.peppy.mobile.diagnostics
 
 import android.content.Context
 import android.net.Uri
+import androidx.annotation.VisibleForTesting
 import androidx.core.content.FileProvider
 import dev.peppy.mobile.BuildConfig
 import dev.peppy.mobile.R
+import dev.peppy.mobile.googlemessages.GoogleMessagesLink
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.File
@@ -30,16 +32,29 @@ internal class DiagnosticsLog(
         FileProvider.getUriForFile(context, "${BuildConfig.APPLICATION_ID}.mms-files", file)
     },
     private val causeNames: () -> List<NativeLiveTypingCauseName> = ::liveTypingCauseNames,
+    private val sessionStart: SessionStartRecord = SessionStartRecord(linkIncluded = { GoogleMessagesLink.available(context) }),
     private val onState: (Long, Long, DiagnosticsError?) -> Unit,
 ) {
     private data class Record(val generation: Long, val sequence: Long, val text: String)
 
+    /** One recording generation: the rollup its counts belong to, and whether its session record and window start are written. */
+    private class Lifecycle(val rollup: DiagnosticsRollup?) {
+        var started = false
+    }
+
     private val records = ArrayBlockingQueue<Record>(QUEUE_CAPACITY)
     private val dropped = AtomicLong()
-    private val accepted = AtomicLong()
+    /** Issues the drain barrier: every record that takes a sequence before an export is drained by it. */
+    private val sequences = AtomicLong()
+    /** Records that entered the queue; RECORDS_ACCEPTED counts the window's delta of this. */
+    private val admitted = AtomicLong()
     private val enabled = AtomicBoolean(false)
     private val clearing = AtomicBoolean(false)
     private val generation = AtomicLong()
+    /** Orders the generation flip, the lifecycle swap and every owner write that depends on them. Never held by record(). */
+    private val lifecycleLock = Any()
+    /** Guarded by [lifecycleLock]: the current generation's lifecycle, or null while recording is off. */
+    private var lifecycle: Lifecycle? = null
     private val drainScheduled = AtomicBoolean(false)
     private val startupScheduled = AtomicBoolean(false)
     private val owner = ThreadPoolExecutor(
@@ -52,10 +67,37 @@ internal class DiagnosticsLog(
     private val shareDirectory = File(context.cacheDir, "diagnostics-share")
 
     // Owner-thread state. File.length() is never used while a buffered stream is open.
-    private var retainedSize = 0L
-    private var currentSize = 0L
-    private var previousSize = 0L
+    private val detail = Retention(CURRENT_FILE, PREVIOUS_FILE, DETAIL_FILE_BYTES)
+    private val summary = Retention(SUMMARY_CURRENT_FILE, SUMMARY_PREVIOUS_FILE, SUMMARY_FILE_BYTES)
+    private val retentions = listOf(detail, summary)
+    private val retainedBytes: Long get() = retentions.sumOf { it.bytes }
     private var repaired = false
+
+    /** One retained class: a current and a previous file, each rotated at [maxFileBytes]. */
+    private inner class Retention(private val currentName: String, private val previousName: String, val maxFileBytes: Long) {
+        var currentSize = 0L
+        var previousSize = 0L
+        val bytes: Long get() = currentSize + previousSize
+        val current: File get() = File(directory, currentName)
+        val previous: File get() = File(directory, previousName)
+
+        fun files(): List<File> = listOf(previous, current).filter(File::isFile)
+
+        fun measure() {
+            previousSize = previous.takeIf(File::isFile)?.length() ?: 0
+            currentSize = current.takeIf(File::isFile)?.length() ?: 0
+        }
+
+        fun reset() {
+            currentSize = 0
+            previousSize = 0
+        }
+
+        fun repair() {
+            previousSize = repairFile(previous, maxFileBytes)
+            currentSize = repairFile(current, maxFileBytes)
+        }
+    }
 
     fun initialize() {
         if (startupScheduled.compareAndSet(false, true)) {
@@ -71,10 +113,19 @@ internal class DiagnosticsLog(
     }
 
     fun setEnabled(value: Boolean) {
-        val nextGeneration = generation.incrementAndGet()
-        enabled.set(value)
-        if (!value) records.removeIf { it.generation < nextGeneration }
-        if (value && records.isNotEmpty()) scheduleDrain()
+        val nextGeneration = synchronized(lifecycleLock) {
+            val next = generation.incrementAndGet()
+            enabled.set(value)
+            lifecycle = if (value) Lifecycle(SyncDiagnostics.currentRollup()) else null
+            next
+        }
+        if (!value) {
+            records.removeIf { it.generation < nextGeneration }
+        } else {
+            // A rejected hand-off is serviced by the end-of-task check in submitOwner.
+            submitOwner { beginRecordingOnOwner() }
+            if (records.isNotEmpty()) scheduleDrain()
+        }
     }
 
     fun record(line: String) {
@@ -85,19 +136,21 @@ internal class DiagnosticsLog(
             dropped.incrementAndGet()
             return
         }
-        val record = Record(recordGeneration, accepted.incrementAndGet(), line)
+        val record = Record(recordGeneration, sequences.incrementAndGet(), line)
         if (!enabled.get() || generation.get() != recordGeneration || clearing.get() || !records.offer(record)) {
             dropped.incrementAndGet()
             return
         }
+        admitted.incrementAndGet()
         scheduleDrain(record)
     }
 
     suspend fun export(): Uri? = onOwner {
         try {
+            beginRecordingOnOwner()
             repairRetainedFiles()
-            val barrier = accepted.get()
-            drainThrough(generation.get(), barrier)
+            drainThrough(generation.get(), sequences.get())
+            sampleRollupOnOwner(forced = true)
             createSnapshot()
         } catch (_: Exception) {
             publish(DiagnosticsError.EXPORT)
@@ -107,21 +160,43 @@ internal class DiagnosticsLog(
 
     suspend fun clear() {
         clearing.set(true)
-        generation.incrementAndGet()
+        // No lifecycle while the reset is in flight: owner tasks still queued from before must not start recording
+        // into files that are about to be deleted. The fresh lifecycle is published on the owner, after the deletes.
+        val reset = synchronized(lifecycleLock) {
+            val next = ClearReset(generation.incrementAndGet(), if (enabled.get()) Lifecycle(SyncDiagnostics.newRollup()) else null)
+            lifecycle = null
+            next
+        }
         records.clear()
         try {
             onOwner {
                 var failed = false
                 failed = deleteContents(directory) || failed
                 failed = deleteContents(shareDirectory) || failed
-                previousSize = File(directory, PREVIOUS_FILE).takeIf(File::isFile)?.length() ?: 0
-                currentSize = currentFile().takeIf(File::isFile)?.length() ?: 0
-                retainedSize = previousSize + currentSize
+                retentions.forEach(Retention::measure)
                 repaired = true
+                publishReset(reset)
+                beginRecordingOnOwner()
                 publish(if (failed) DiagnosticsError.CLEAR else null)
             }
         } finally {
             clearing.set(false)
+            synchronized(lifecycleLock) {
+                // A hand-off that was rejected or whose body failed never published the reset; publish it here, unless a
+                // newer generation has replaced it. Then install the fresh counter object, but only while it is current.
+                if (lifecycle == null && generation.get() == reset.generation) lifecycle = reset.fresh
+                if (lifecycle === reset.fresh) reset.fresh?.rollup?.let(SyncDiagnostics::installRollup)
+            }
+        }
+    }
+
+    /** The generation a clear created, and the lifecycle it will publish once its files are deleted. */
+    private class ClearReset(val generation: Long, val fresh: Lifecycle?)
+
+    /** Owner thread, inside clear: publishes the reset's lifecycle only while its generation is still current. */
+    private fun publishReset(reset: ClearReset) {
+        synchronized(lifecycleLock) {
+            if (generation.get() == reset.generation && enabled.get()) lifecycle = reset.fresh
         }
     }
 
@@ -129,8 +204,10 @@ internal class DiagnosticsLog(
         if (!drainScheduled.compareAndSet(false, true)) return
         if (!submitOwner {
                 try {
+                    beginRecordingOnOwner()
                     repairRetainedFiles()
                     drainThrough(generation.get(), Long.MAX_VALUE, BATCH_SIZE)
+                    sampleRollupOnOwner(forced = false)
                 } catch (_: Exception) {
                     handleStorageFailure()
                 } finally {
@@ -139,6 +216,7 @@ internal class DiagnosticsLog(
                 }
             }) {
             drainScheduled.set(false)
+            // Admitted stays admitted (RECORDS_ACCEPTED never decreases); the removal is a drop.
             if (record != null && records.remove(record)) dropped.incrementAndGet()
         }
     }
@@ -163,45 +241,124 @@ internal class DiagnosticsLog(
     }
 
     private fun appendBatch(batch: List<String>) {
+        val (summaryLines, detailLines) = batch.partition { isSummaryRecord(it) }
+        appendLines(detail, detailLines)
+        appendLines(summary, summaryLines)
+    }
+
+    private fun appendLines(retention: Retention, lines: List<String>) {
+        if (lines.isEmpty()) return
         if (!directory.exists() && !directory.mkdirs()) throw IllegalStateException("diagnostics directory unavailable")
-        var output: BufferedOutputStream? = null
+        val appender = Appender(retention)
         try {
-            batch.forEach { line ->
-                val bytes = line.toByteArray(StandardCharsets.UTF_8)
-                if (currentSize + bytes.size + NEWLINE_BYTES > MAX_FILE_BYTES) {
-                    output?.close()
-                    output = null
-                    rotate()
-                }
-                if (output == null) output = BufferedOutputStream(FileOutputStream(currentFile(), true))
-                output.write(bytes)
-                output.write(NEWLINE)
-                currentSize += bytes.size + NEWLINE_BYTES
-                retainedSize += bytes.size + NEWLINE_BYTES
-            }
+            lines.forEach(appender::add)
         } finally {
-            output?.close()
+            appender.close()
         }
     }
+
+    /** Owns the open stream for one retained class during a single append; a summary file always opens with a session record. */
+    private inner class Appender(private val retention: Retention) {
+        private var output: BufferedOutputStream? = null
+
+        fun add(line: String) {
+            val bytes = line.toByteArray(StandardCharsets.UTF_8)
+            if (retention.currentSize + bytes.size + NEWLINE_BYTES > retention.maxFileBytes) {
+                close()
+                rotate(retention)
+            }
+            // A summary file always opens with a session record. Rows whose session token has no session record in the
+            // file (after a repair dropped a damaged one) stay in place and are simply unattributed.
+            if (retention === summary && retention.currentSize == 0L && !isSessionStart(line)) {
+                writeBytes(sessionStart.line().toByteArray(StandardCharsets.UTF_8))
+            }
+            writeBytes(bytes)
+        }
+
+        fun close() {
+            output?.close()
+            output = null
+        }
+
+        private fun writeBytes(bytes: ByteArray) {
+            val stream = output ?: BufferedOutputStream(FileOutputStream(retention.current, true)).also { output = it }
+            stream.write(bytes)
+            stream.write(NEWLINE)
+            retention.currentSize += bytes.size + NEWLINE_BYTES
+        }
+    }
+
+    /**
+     * Owner thread: writes the build-identity record and starts the rollup window of the current lifecycle, once.
+     * The value source is read outside [lifecycleLock] (it may be slow), then the lifecycle is checked again under
+     * the lock, immediately before anything is appended, so a disable that lands meanwhile writes nothing.
+     * A failed write leaves the lifecycle unstarted; the next owner task retries it.
+     */
+    private fun beginRecordingOnOwner() {
+        val owed = synchronized(lifecycleLock) { lifecycle?.takeUnless { it.started } } ?: return
+        try {
+            val line = sessionStart.line()
+            synchronized(lifecycleLock) {
+                if (lifecycle !== owed || owed.started || !enabled.get()) return
+                repairRetainedFiles()
+                appendLines(summary, listOf(line))
+                owed.started = true
+                owed.rollup?.startOnOwner(admitted.get(), dropped.get())
+            }
+            publish(null)
+        } catch (_: Exception) {
+            handleStorageFailure()
+        }
+    }
+
+    /**
+     * Owner thread, from a drain or an export: samples the started lifecycle's rollup (when due, or forced) and
+     * appends the lines under [lifecycleLock], so recording turned off meanwhile writes nothing.
+     */
+    private fun sampleRollupOnOwner(forced: Boolean) {
+        synchronized(lifecycleLock) {
+            val current = lifecycle?.takeIf { it.started && enabled.get() } ?: return
+            val rollup = current.rollup ?: return
+            val lines = if (forced) {
+                rollup.flushOnOwner(admitted.get(), dropped.get())
+            } else {
+                rollup.sampleIfDueOnOwner(admitted.get(), dropped.get())
+            }
+            if (lines.isEmpty()) return
+            try {
+                repairRetainedFiles()
+                appendLines(summary, lines)
+                publish(null)
+            } catch (_: Exception) {
+                handleStorageFailure()
+            }
+        }
+    }
+
+    /** Test seam: hands [task] to the owner thread without blocking. Returns false when the owner's control queue rejects it. */
+    @VisibleForTesting
+    internal fun submitOwnerTask(task: () -> Unit): Boolean = submitOwner(task)
+
+    private fun isSummaryRecord(line: String): Boolean = SUMMARY_PREFIXES.any { line.startsWith(it) }
+
+    private fun isSessionStart(line: String): Boolean = line.startsWith(SESSION_START_PREFIX)
 
     /** Repairs retained files once on the owner, without creating a directory when logging is off. */
     private fun repairRetainedFiles() {
         if (repaired) return
         repaired = true
         if (!directory.isDirectory) {
-            retainedSize = 0
+            retentions.forEach(Retention::reset)
             return
         }
-        previousSize = repairFile(File(directory, PREVIOUS_FILE))
-        currentSize = repairFile(currentFile())
-        retainedSize = previousSize + currentSize
+        retentions.forEach(Retention::repair)
     }
 
-    private fun repairFile(file: File): Long {
+    private fun repairFile(file: File, maxFileBytes: Long): Long {
         if (!file.isFile) return 0
         val records = ArrayDeque<ByteArray>()
         var total = 0L
-        var repairNeeded = file.length() > MAX_FILE_BYTES
+        var repairNeeded = file.length() > maxFileBytes
         BufferedInputStream(file.inputStream()).use { input ->
             val line = ArrayList<Byte>(MAX_RECORD_BYTES)
             var oversized = false
@@ -213,11 +370,11 @@ internal class DiagnosticsLog(
                             val bytes = line.toByteArray()
                             val text = String(bytes, StandardCharsets.UTF_8)
                             if (bytes.size + NEWLINE_BYTES <= MAX_RECORD_BYTES && RECORD_PATTERN.matches(text)) {
-                                while (total + bytes.size + NEWLINE_BYTES > MAX_FILE_BYTES && records.isNotEmpty()) {
+                                while (total + bytes.size + NEWLINE_BYTES > maxFileBytes && records.isNotEmpty()) {
                                     total -= records.removeFirst().size + NEWLINE_BYTES
                                     repairNeeded = true
                                 }
-                                if (bytes.size + NEWLINE_BYTES <= MAX_FILE_BYTES) {
+                                if (bytes.size + NEWLINE_BYTES <= maxFileBytes) {
                                     records.addLast(bytes)
                                     total += bytes.size + NEWLINE_BYTES
                                 }
@@ -241,21 +398,20 @@ internal class DiagnosticsLog(
         return total
     }
 
-    private fun rotate() {
-        val previous = File(directory, PREVIOUS_FILE)
+    private fun rotate(retention: Retention) {
+        val previous = retention.previous
         if (previous.exists() && !previous.delete()) {
             refreshRetainedSizes()
             throw IllegalStateException("unable to rotate diagnostics")
         }
-        previousSize = 0
-        val current = currentFile()
+        retention.previousSize = 0
+        val current = retention.current
         if (current.exists() && !current.renameTo(previous)) {
             refreshRetainedSizes()
             throw IllegalStateException("unable to rotate diagnostics")
         }
-        previousSize = currentSize
-        currentSize = 0
-        retainedSize = previousSize
+        retention.previousSize = retention.currentSize
+        retention.currentSize = 0
     }
 
     private fun createSnapshot(): Uri? {
@@ -271,7 +427,7 @@ internal class DiagnosticsLog(
                 remaining -= write(output, NEWLINE, remaining)
                 remaining -= write(output, stateRecord().toByteArray(StandardCharsets.UTF_8), remaining)
                 remaining -= write(output, NEWLINE, remaining)
-                copyNewestRecords(output, remaining)
+                copyRetainedRecords(output, remaining)
             }
             uriFactory(outputFile)
         } catch (_: Exception) {
@@ -281,17 +437,23 @@ internal class DiagnosticsLog(
         }
     }
 
-    private fun copyNewestRecords(output: BufferedOutputStream, initialRemaining: Long) {
-        val all = ArrayDeque<ByteArray>()
-        retainedFiles().forEach { file ->
+    /** Summary records (oldest first) are reserved before the newest detail records that fit in what remains. */
+    private fun copyRetainedRecords(output: BufferedOutputStream, remaining: Long) {
+        selectExportRecords(readRecords(summary), readRecords(detail), remaining).forEach { bytes ->
+            output.write(bytes)
+            output.write(NEWLINE)
+        }
+    }
+
+    private fun readRecords(retention: Retention): List<ByteArray> {
+        val records = ArrayList<ByteArray>()
+        retention.files().forEach { file ->
             file.forEachLine { line ->
                 val bytes = line.toByteArray(StandardCharsets.UTF_8)
-                if (RECORD_PATTERN.matches(line) && bytes.size + NEWLINE_BYTES <= MAX_RECORD_BYTES) all.addLast(bytes)
+                if (RECORD_PATTERN.matches(line) && bytes.size + NEWLINE_BYTES <= MAX_RECORD_BYTES) records += bytes
             }
         }
-        var total = all.sumOf { it.size + NEWLINE_BYTES }.toLong()
-        while (total > initialRemaining && all.isNotEmpty()) total -= all.removeFirst().size + NEWLINE_BYTES
-        all.forEach { bytes -> output.write(bytes); output.write(NEWLINE) }
+        return records
     }
 
     private fun deleteContents(folder: File): Boolean {
@@ -300,9 +462,7 @@ internal class DiagnosticsLog(
         return files.any { !it.delete() }
     }
 
-    private fun retainedFiles(): List<File> = listOf(File(directory, PREVIOUS_FILE), currentFile()).filter(File::isFile)
-    private fun currentFile(): File = File(directory, CURRENT_FILE)
-    private fun publish(error: DiagnosticsError?) = onState(retainedSize, dropped.get(), error)
+    private fun publish(error: DiagnosticsError?) = onState(retainedBytes, dropped.get(), error)
     /** The static header plus the live typing cause table; the table is omitted if the binding is unavailable. */
     private fun headerLine(): String = HEADER + liveTypingCauseTable()
 
@@ -320,19 +480,25 @@ internal class DiagnosticsLog(
         refreshRetainedSizes()
         publish(DiagnosticsError.STORAGE)
     }
-    private fun refreshRetainedSizes() {
-        previousSize = File(directory, PREVIOUS_FILE).takeIf(File::isFile)?.length() ?: 0
-        currentSize = currentFile().takeIf(File::isFile)?.length() ?: 0
-        retainedSize = previousSize + currentSize
-    }
+    private fun refreshRetainedSizes() = retentions.forEach(Retention::measure)
     private fun write(output: BufferedOutputStream, bytes: ByteArray, remaining: Long): Int {
         val count = minOf(bytes.size.toLong(), remaining).toInt()
         output.write(bytes, 0, count)
         return count
     }
 
+    /**
+     * Every owner task ends by servicing an unstarted lifecycle. A lifecycle whose hand-off was rejected is then
+     * started by the work already queued, so no further record is needed. The check is a no-op when nothing is owed.
+     */
     private fun submitOwner(task: () -> Unit): Boolean = try {
-        owner.execute(task)
+        owner.execute {
+            try {
+                task()
+            } finally {
+                beginRecordingOnOwner()
+            }
+        }
         true
     } catch (_: RejectedExecutionException) {
         false
@@ -344,20 +510,46 @@ internal class DiagnosticsLog(
         }
     }
 
-    private companion object {
-        const val QUEUE_CAPACITY = 256
-        const val CONTROL_QUEUE_CAPACITY = 8
-        const val BATCH_SIZE = 64
-        const val MAX_RECORD_BYTES = 512
-        const val MAX_FILE_BYTES = 2 * 1024 * 1024L
-        const val MAX_TOTAL_BYTES = 4 * 1024 * 1024L
-        const val IDLE_TIMEOUT_SECONDS = 1L
-        const val CURRENT_FILE = "current.log"
-        const val PREVIOUS_FILE = "previous.log"
-        const val NEWLINE_BYTES = 1
-        val NEWLINE = byteArrayOf('\n'.code.toByte())
-        val RECORD_PATTERN = Regex("event=\\d+ session=\\d+ timestamp_ms=\\d+ trace=\\d+(?: \\d+=-?\\d+)*")
-        val HEADER = "schema=2 version=${BuildConfig.VERSION_NAME}/${BuildConfig.VERSION_CODE} source=${BuildConfig.PEPPY_SOURCE_COMMIT} dirty=${BuildConfig.PEPPY_SOURCE_DIRTY_STATE} diff_sha256=${BuildConfig.PEPPY_SOURCE_DIFF_SHA256} nativeProfile=${BuildConfig.PEPPY_NATIVE_PROFILE} events=1:observer_hint,2:observer_dispatch,3:capture_enqueue,4:capture_start,5:capture_end,6:capture_retry,7:capture_continuation,8:capture_plan,9:capture_summary,10:provider_query,11:native_open,12:gateway_enqueue,13:gateway_start,14:gateway_end,15:gateway_phase,16:http_request,17:outbox_ack,18:capture_progress,19:native_call,20:gateway_progress(rows=live_received,pending=snapshot_received,processed=applied_quarantine_drained_superseded,count=uploaded,remaining=snapshot_remaining,ready=contacts_ready,backfill_pending=local_backfill_pending),21:contact_progress(more=more_contact_work),22:socket_state(rows=ready_frames,captured=event_frames,processed=resync_frames,pending=other_frames),23:notification_progress(rows=active,processed=reconciled,count=dismissed),24:diagnostic_state,25:mms_capture_pass(fields=rows,processed,captured,pending,unavailable,provider_reads,provider_failures,page_queries,provider_duration_ms,provider_cpu_ms,budget_exhausted,more,reason,provider_failure_high_water_page,provider_failure_row_read,provider_failure_part_text_read,provider_failure_part_copy,provider_failure_security,provider_failure_io,provider_failure_state_argument,provider_failure_other,provider_failure_provider,recheck_verified,recheck_progress,recheck_awaiting_provider,recheck_unchanged_unavailable,recheck_unchanged_part_unavailable,recheck_transient_failure,recheck_provider_changed,recheck_feedback_failed,recheck_identity_mismatch,pause),26:phone_read_pass(fields=outcome,provider_reads,rows,provider_duration_ms) fields=1:trace_id,2:parent_id,3:enqueued_ms,4:delay_ms,5:attempt,6:duration_ms,7:cpu_ms,8:success,9:source,10:captured,11:pending,12:unavailable,13:paused,14:more,15:provider_error,16:core_error,17:imported,18:rows,19:count,20:phase,21:method,22:route,23:status,24:request_bytes,25:response_bytes,26:cold,28:outcome,29:reason,30:processed,31:advanced,32:wrapped,33:budget_exhausted,34:dropped,35:enabled,36:stage,37:remaining,38:backfill_pending,39:ready,40:provider_reads,41:provider_failures,42:page_queries,43:provider_duration_ms,44:provider_cpu_ms,45:provider_failure_high_water_page,46:provider_failure_row_read,47:provider_failure_part_text_read,48:provider_failure_part_copy,49:provider_failure_security,50:provider_failure_io,51:provider_failure_state_argument,52:provider_failure_other,53:recheck_verified,54:recheck_progress,55:recheck_awaiting_provider,56:recheck_unchanged_unavailable,57:recheck_unchanged_part_unavailable,58:recheck_transient_failure,59:recheck_provider_changed,60:provider_failure_provider,61:recheck_feedback_failed,62:recheck_identity_mismatch,63:pause,64:mark_read_attempted,65:mark_read_sent,66:mark_read_canceled,67:mark_read_failed stages=1:sms_live,2:sms_history,3:sms_recheck,4:sms_reconciliation,5:mms,6:gateway,7:contact_full,8:contact_incremental,9:socket,10:notification,11:mms_high_water,12:mms_migrate,13:mms_plans,14:mms_scan_page,15:mms_recheck_selection_unclassified,16:mms_recheck_attempts reasons=0:unknown,1:more,2:hint,3:budget,4:provider_error,5:core_error,6:complete,7:connected,8:reconnecting,9:locked"
+    companion object {
+        private const val QUEUE_CAPACITY = 256
+        private const val CONTROL_QUEUE_CAPACITY = 8
+        private const val BATCH_SIZE = 64
+        /** Two detail files plus two summary files: 2 x 1792 KiB + 2 x 256 KiB = [MAX_TOTAL_BYTES]. */
+        private const val DETAIL_FILE_BYTES = 1792 * 1024L
+        private const val SUMMARY_FILE_BYTES = 256 * 1024L
+        private const val MAX_TOTAL_BYTES = 4 * 1024 * 1024L
+        private const val IDLE_TIMEOUT_SECONDS = 1L
+        private const val CURRENT_FILE = "current.log"
+        private const val PREVIOUS_FILE = "previous.log"
+        private const val SUMMARY_CURRENT_FILE = "summary-current.log"
+        private const val SUMMARY_PREVIOUS_FILE = "summary-previous.log"
+        private const val NEWLINE_BYTES = 1
+        private const val SESSION_START_PREFIX = "event=31 "
+        private val SUMMARY_PREFIXES = listOf("event=31 ", "event=32 ", "event=33 ")
+        private val NEWLINE = byteArrayOf('\n'.code.toByte())
+        @VisibleForTesting const val MAX_RECORD_BYTES = 512
+
+        /**
+         * Export selection within [budget] bytes: summary records are reserved first and lose their oldest entries
+         * only if they alone exceed the budget; detail records then fill what remains, newest kept.
+         */
+        @VisibleForTesting
+        internal fun selectExportRecords(summary: List<ByteArray>, detail: List<ByteArray>, budget: Long): List<ByteArray> {
+            val summaryKept = newestWithin(summary, budget)
+            return summaryKept + newestWithin(detail, budget - summaryKept.sumOf { it.size + NEWLINE_BYTES })
+        }
+
+        private fun newestWithin(records: List<ByteArray>, budget: Long): List<ByteArray> {
+            var total = records.sumOf { it.size + NEWLINE_BYTES }.toLong()
+            var first = 0
+            while (total > budget && first < records.size) {
+                total -= records[first].size + NEWLINE_BYTES
+                first += 1
+            }
+            return records.subList(first, records.size)
+        }
+        @VisibleForTesting val RECORD_PATTERN = Regex("event=\\d+ session=\\d+ timestamp_ms=\\d+ trace=\\d+(?: \\d+=-?\\d+)*")
+        private val HEADER = "schema=3 version=${BuildConfig.VERSION_NAME}/${BuildConfig.VERSION_CODE} source=${BuildConfig.PEPPY_SOURCE_COMMIT} dirty=${BuildConfig.PEPPY_SOURCE_DIRTY_STATE} diff_sha256=${BuildConfig.PEPPY_SOURCE_DIFF_SHA256} nativeProfile=${BuildConfig.PEPPY_NATIVE_PROFILE} events=1:observer_hint,2:observer_dispatch,3:capture_enqueue,4:capture_start,5:capture_end,6:capture_retry,7:capture_continuation,8:capture_plan,9:capture_summary,10:provider_query,11:native_open,12:gateway_enqueue,13:gateway_start,14:gateway_end,15:gateway_phase,16:http_request,17:outbox_ack,18:capture_progress,19:native_call,20:gateway_progress(rows=live_received,pending=snapshot_received,processed=applied_quarantine_drained_superseded,count=uploaded,remaining=snapshot_remaining,ready=contacts_ready,backfill_pending=local_backfill_pending),21:contact_progress(more=more_contact_work),22:socket_state(rows=ready_frames,captured=event_frames,processed=resync_frames,pending=other_frames),23:notification_progress(rows=active,processed=reconciled,count=dismissed),24:diagnostic_state,25:mms_capture_pass(fields=rows,processed,captured,pending,unavailable,provider_reads,provider_failures,page_queries,provider_duration_ms,provider_cpu_ms,budget_exhausted,more,reason,provider_failure_high_water_page,provider_failure_row_read,provider_failure_part_text_read,provider_failure_part_copy,provider_failure_security,provider_failure_io,provider_failure_state_argument,provider_failure_other,provider_failure_provider,recheck_verified,recheck_progress,recheck_awaiting_provider,recheck_unchanged_unavailable,recheck_unchanged_part_unavailable,recheck_transient_failure,recheck_provider_changed,recheck_feedback_failed,recheck_identity_mismatch,pause),26:phone_read_pass(fields=outcome,provider_reads,rows,provider_duration_ms) fields=1:trace_id,2:parent_id,3:enqueued_ms,4:delay_ms,5:attempt,6:duration_ms,7:cpu_ms,8:success,9:source,10:captured,11:pending,12:unavailable,13:paused,14:more,15:provider_error,16:core_error,17:imported,18:rows,19:count,20:phase,21:method,22:route,23:status,24:request_bytes,25:response_bytes,26:cold,28:outcome,29:reason,30:processed,31:advanced,32:wrapped,33:budget_exhausted,34:dropped,35:enabled,36:stage,37:remaining,38:backfill_pending,39:ready,40:provider_reads,41:provider_failures,42:page_queries,43:provider_duration_ms,44:provider_cpu_ms,45:provider_failure_high_water_page,46:provider_failure_row_read,47:provider_failure_part_text_read,48:provider_failure_part_copy,49:provider_failure_security,50:provider_failure_io,51:provider_failure_state_argument,52:provider_failure_other,53:recheck_verified,54:recheck_progress,55:recheck_awaiting_provider,56:recheck_unchanged_unavailable,57:recheck_unchanged_part_unavailable,58:recheck_transient_failure,59:recheck_provider_changed,60:provider_failure_provider,61:recheck_feedback_failed,62:recheck_identity_mismatch,63:pause,64:mark_read_attempted,65:mark_read_sent,66:mark_read_canceled,67:mark_read_failed,68:version_code,69:source_commit_prefix,70:source_dirty,71:distribution,72:native_profile,73:link_included,74:wall_clock_ms,75:uptime_ms,78:window_ms,79:awake_ms,80:process_cpu_ms,81:uid_rx_bytes,82:uid_tx_bytes,89:records_accepted,90:kind,91:key,92:rpc_entered,93:trigger,94:index_outcome,95:progress stages=1:sms_live,2:sms_history,3:sms_recheck,4:sms_reconciliation,5:mms,6:gateway,7:contact_full,8:contact_incremental,9:socket,10:notification,11:mms_high_water,12:mms_migrate,13:mms_plans,14:mms_scan_page,15:mms_recheck_selection_unclassified,16:mms_recheck_attempts reasons=0:unknown,1:more,2:hint,3:budget,4:provider_error,5:core_error,6:complete,7:connected,8:reconnecting,9:locked"
             .plus(" gateway_progress phase=20:mms_cleanup(count=marked,processed=unlinked,pending=pending_unlink) gateway_phase_core_error=1:transport_io,2:json,3:invalid_request,4:conflict,5:snapshot_too_large,9:other_mobile_bindings,10:other phone_read_outcomes=1:skipped_no_candidate,2:skipped_unchanged,3:no_match,4:blocked,5:acted,6:error,7:completed_only")
             .plus(" mms_hint_failure(event=18,stage=5,reason=5) count=1:enqueue,2:recovery,3:postprocess,4:capture")
             .plus(" mms_pause=0:none,1:absolute_recovery_capacity,2:recovery_capacity,3:local_capacity,4:remote_storage")
@@ -365,5 +557,15 @@ internal class DiagnosticsLog(
             .plus(" 30:notification_mark_read_pass(attempted=64,sent=65,canceled=66,failed=67)")
             .plus(" gateway_enqueue(reason=cause) gateway_enqueue_causes=1:socket_ready,2:socket_event,3:socket_resync,4:relay_wake,5:notification_listener,6:notification_reconcile,7:sms_receiver,8:sms_capture,9:mms_capture,10:history_control,11:worker_continuation,12:reachability,13:unlock,14:settings,15:enrollment,16:rcs_link,17:rcs_receive,18:rcs_media,19:rcs_send,20:rcs_refusal,21:contact_sync,22:mms_callback,23:boot,24:foreground,25:notification_removed,26:rcs_reaction_capability,27:rcs_reaction_receive")
             .plus(" http_routes=1:capabilities,2:compaction_capability,3:events,4:snapshot,5:snapshot_records,6:vault,7:attachments,8:other,9:snapshot_manifest")
+            .plus(" 31:session_start(version_code,source_commit_prefix,source_dirty,distribution,native_profile,link_included,wall_clock_ms,uptime_ms)")
+            .plus(" 32:rollup_sample(window_ms=elapsed_since_previous_sample,awake_ms=uptime_delta,process_cpu_ms=cpu_delta,uid_rx_bytes=rx_delta_or_-1_unsupported,uid_tx_bytes=tx_delta_or_-1_unsupported,records_accepted,dropped)")
+            .plus(" 33:rollup_count(kind=rollup_kinds,key=per_kind_key,count,duration_ms,cpu_ms,request_bytes,response_bytes)")
+            .plus(" 34:link_readiness(trigger=link_readiness_triggers,index_outcome=index_outcomes,duration_ms,success)")
+            .plus(" note=summary_records_31-33_precede_detail_records_in_an_export_so_timestamp_ms_is_not_monotonic_across_that_boundary")
+            .plus(" rollup_kinds=1:enqueue_cause,2:http_route,3:gm_link_reason,4:gateway_phase,5:thread_group")
+            .plus(" thread_groups=1:main,2:kotlin_default_dispatcher,3:notification_listener,4:okhttp,5:executor_pool,6:unnamed_native,7:runtime,8:binder,9:work_manager,10:other")
+            .plus(" link_readiness_triggers=1:link_event,2:retry_timer,3:other")
+            .plus(" index_outcomes=0:unknown,1:reused,2:adopted,3:scanned,4:failed")
+            .plus(" gm_link_reasons=conversation_refresh(381:probe_miss_load_failed,382:probe_miss_empty_page,383:probe_miss_identified_missing,384:probe_miss_identified_last_message,385:probe_miss_identified_participants,386:probe_miss_identified_other,387:probe_miss_unidentified_missing,388:probe_miss_unidentified_multiplicity,389:probe_miss_ceiling_expired,390:probe_dedup_would_match,391:superseded_retry) sweep_refusal(392:runtime_unavailable,393:rpc_busy,394:verification_unavailable,395:index_incomplete,396:pending_events,397:conversation_missing,398:conversation_unsupported_type,399:token_invalid,400:rpc_failed,401:bridge_failed,402:other)")
     }
 }

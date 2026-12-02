@@ -5,6 +5,8 @@ import android.os.SystemClock
 import dev.peppy.mobile.GatewayWork
 import dev.peppy.mobile.GatewayEnqueueCause
 import dev.peppy.mobile.diagnostics.BackgroundDiagnostics
+import dev.peppy.mobile.diagnostics.SyncDiagnostics
+import dev.peppy.mobile.diagnostics.recordGoogleMessagesLinkCount
 import dev.peppy.mobile.diagnostics.recordGoogleMessagesLinkEvent
 import dev.peppy.mobile.gateway.NativeGateway
 import org.json.JSONArray
@@ -128,6 +130,8 @@ internal class RcsReceiveCoordinator(
         val generation = synchronized(sweepLock) { memoGeneration }
         val ordered = orderForSweep(contexts, activity)
         val start = sweepStart(ordered)
+        // Captured once: a sweep that is not recording creates no tally and reads no refusal fields.
+        val tally = if (SyncDiagnostics.enabled) SweepTally() else null
         var recovered = 0
         var considered = 0
         var skipped = 0
@@ -147,7 +151,7 @@ internal class RcsReceiveCoordinator(
                 continue
             }
             val hinted = context.resumeHint != null
-            val recovery = recover(handle, context, cancelled, current)
+            val recovery = recover(handle, context, cancelled, current, tally)
             pages += recovery.pages
             when (recovery.result) {
                 RcsRecoveryResult.COMPLETE -> {
@@ -163,7 +167,8 @@ internal class RcsReceiveCoordinator(
         }
         synchronized(sweepLock) { sweepContinuation = last }
         if (skippedIdle > 0) recordGoogleMessagesLinkEvent("link", "rcs_sweep_skipped_idle", 0)
-        BackgroundDiagnostics.rcsSweep(considered, skipped, complete, incomplete, aborted, pages, elapsedMs() - startedAt)
+        tally?.report()
+        BackgroundDiagnostics.rcsSweep(considered, skipped, complete, incomplete, aborted, pages, elapsedMs() - startedAt, tally?.rpcEntered ?: 0)
     }
 
     fun invalidateSweepMemo() = synchronized(sweepLock) {
@@ -191,11 +196,12 @@ internal class RcsReceiveCoordinator(
         initial: NativeRcsReceiveContext,
         cancelled: AtomicBoolean,
         current: () -> Boolean,
+        tally: SweepTally? = null,
     ): Recovery {
         val invalidated = AtomicBoolean()
         val reactionsIngested = AtomicBoolean()
         val pages = AtomicInteger()
-        val result = synchronized(lock(initial.conversationId)) { traverse(handle, initial, cancelled, current, invalidated, reactionsIngested, pages) }
+        val result = synchronized(lock(initial.conversationId)) { traverse(handle, initial, cancelled, current, invalidated, reactionsIngested, pages, tally) }
         when (result) {
             RcsRecoveryResult.ABORTED -> recordGoogleMessagesLinkEvent("link", "rcs_recovery_aborted", 0)
             RcsRecoveryResult.INCOMPLETE -> recordGoogleMessagesLinkEvent("link", "rcs_recovery_incomplete", 0)
@@ -221,6 +227,7 @@ internal class RcsReceiveCoordinator(
         invalidated: AtomicBoolean,
         reactionsIngested: AtomicBoolean,
         pages: AtomicInteger,
+        tally: SweepTally?,
     ): RcsRecoveryResult {
         var context = initial
         val floorMs = initial.watermarkMs - SLACK_MS
@@ -235,7 +242,7 @@ internal class RcsReceiveCoordinator(
             val requested = cursor.orEmpty()
             usedCursors += requested
             pages.incrementAndGet()
-            val page = fetchPage(handle, context.googleConversationId, requested) ?: return incomplete(context, "page_failed")
+            val page = fetchPage(handle, context.googleConversationId, requested, tally) ?: return incomplete(context, "page_failed")
             val pageTarget = targetMs ?: page.records.maxOfOrNull { it.sentAtMs }
             targetMs = pageTarget
             for (record in page.records) {
@@ -306,9 +313,15 @@ internal class RcsReceiveCoordinator(
         }
     }
 
-    private fun fetchPage(handle: LinkHandle, googleId: String, cursor: String): Page? {
-        val response = runCatching { handle.fetchRcsGap(googleId, cursor) }.getOrNull() ?: return null
-        return parsePage(response)?.takeIf { it.code == "ok" }
+    private fun fetchPage(handle: LinkHandle, googleId: String, cursor: String, tally: SweepTally?): Page? {
+        val response = runCatching { handle.fetchRcsGap(googleId, cursor) }.getOrNull()
+        val page = response?.let { parsePage(it, tally != null) }
+        if (page == null) {
+            tally?.bridgeFailed()
+            return null
+        }
+        tally?.add(page)
+        return page.takeIf { it.code == "ok" }
     }
 
     /** True when the ingest must abort the run. A duplicate or a provider-floor refusal is a skip. */
@@ -381,7 +394,7 @@ internal class RcsReceiveCoordinator(
         }
     }.getOrNull()
 
-    private fun parsePage(json: String): Page? = runCatching {
+    private fun parsePage(json: String, diagnostics: Boolean): Page? = runCatching {
         val value = JSONObject(json)
         val records = value.optJSONArray("records") ?: JSONArray()
         val signals = value.optJSONArray("signals") ?: JSONArray()
@@ -398,6 +411,8 @@ internal class RcsReceiveCoordinator(
             nextCursor = value.optString("next_cursor").takeIf(String::isNotEmpty),
             hasMore = value.optBoolean("has_more"),
             newestMs = value.optLong("newest_ms"),
+            refusal = if (diagnostics) value.optString("refusal") else "",
+            rpcEntered = diagnostics && value.optBoolean("rpc_entered"),
         )
     }.getOrNull()
 
@@ -408,7 +423,36 @@ internal class RcsReceiveCoordinator(
         val nextCursor: String?,
         val hasMore: Boolean,
         val newestMs: Long,
+        /** Go's refusal word on a non-ok page; empty when absent. */
+        val refusal: String,
+        val rpcEntered: Boolean,
     )
+
+    /** Per-sweep counts of gap-page outcomes, reported once when the sweep ends. Targeted recoveries do not tally. */
+    private class SweepTally {
+        var rpcEntered = 0
+            private set
+        private val refusals = IntArray(SWEEP_REFUSALS.size)
+
+        fun add(page: Page) {
+            if (page.code == "ok") {
+                rpcEntered += 1
+                return
+            }
+            if (page.rpcEntered) rpcEntered += 1
+            refusals[GO_SWEEP_REFUSALS.indexOf(page.refusal).takeIf { it >= 0 } ?: OTHER_REFUSAL] += 1
+        }
+
+        fun bridgeFailed() {
+            refusals[BRIDGE_FAILED_REFUSAL] += 1
+        }
+
+        fun report() {
+            SWEEP_REFUSALS.forEachIndexed { index, word ->
+                if (refusals[index] != 0) recordGoogleMessagesLinkCount("sweep_refusal", word, refusals[index].toLong())
+            }
+        }
+    }
 
     private data class Swept(val activityMs: Long, val atElapsedMs: Long)
 
@@ -433,6 +477,16 @@ internal class RcsReceiveCoordinator(
         const val REJECTED_PREFIX = "rejected:"
         const val PROVIDER_FLOOR_REFUSAL = "rejected:provider_floor"
         const val UNPROVEN_REFUSAL = "rejected:conversation_unproven"
+
+        /** Refusal words Go puts in a non-ok gap page. Diagnostic codes 392-400 follow this order. */
+        val GO_SWEEP_REFUSALS = listOf(
+            "runtime_unavailable", "rpc_busy", "verification_unavailable", "index_incomplete", "pending_events",
+            "conversation_missing", "conversation_unsupported_type", "token_invalid", "rpc_failed",
+        )
+        /** Every sweep refusal word, in diagnostic code order: 392-400 from Go, then 401 bridge_failed and 402 other. */
+        val SWEEP_REFUSALS = GO_SWEEP_REFUSALS + listOf("bridge_failed", "other")
+        val BRIDGE_FAILED_REFUSAL = GO_SWEEP_REFUSALS.size
+        val OTHER_REFUSAL = GO_SWEEP_REFUSALS.size + 1
     }
 }
 

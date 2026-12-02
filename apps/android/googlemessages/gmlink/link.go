@@ -670,6 +670,7 @@ func (link *Link) refreshConversationIndexWith(runCtx context.Context, generatio
 			return code
 		}
 		if attempt == conversationRefreshAttempts || !link.awaitConversationEventsApplied(runCtx) {
+			link.emitFor(generation, "conversation_refresh", "superseded_retry", 0)
 			link.emitFor(generation, "index", "stale", 0)
 			return code
 		}
@@ -714,8 +715,11 @@ func (link *Link) ensureConversationIndexWithResult(runCtx context.Context, gene
 				link.emit("conversation_refresh", "publication_stale", 0)
 				return conversationIndexEnsureResult{code: "conversation_lookup_stale"}
 			}
+			// probeExpired: the page matched, but the ceiling passed before publication.
+			link.emitProbeMissReason(probeMissCeilingExpired)
 		} else {
 			cancel()
+			link.emitProbeMiss(basis, response, err)
 		}
 		link.emit("conversation_refresh", "probe_missed", 0)
 	}
@@ -785,6 +789,44 @@ func (link *Link) scanConversationIndexOnce(runCtx context.Context, generation, 
 	}
 	link.emit("conversation_refresh", "refreshed", 0)
 	return "ok", false
+}
+
+// emitProbeMiss reports why a one-page probe missed. A response that failed to load is a load failure. The
+// caller holds no lock: emit takes link.mu.
+func (link *Link) emitProbeMiss(basis *conversationProbeBasis, response *gmproto.ListConversationsResponse, err error) {
+	if err != nil || response == nil {
+		link.emitProbeMissReason(probeMissLoadFailed)
+		return
+	}
+	link.emitProbeMissReason(classifyConversationProbeMiss(basis, response))
+	deduped := &gmproto.ListConversationsResponse{Conversations: dedupeExactUnidentifiedConversations(response.GetConversations())}
+	if link.conversationProbeMatches(basis, deduped) {
+		link.emit("conversation_refresh", "probe_dedup_would_match", 0)
+	}
+}
+
+// emitProbeMissReason emits one probe sub-reason with a literal code per reason.
+func (link *Link) emitProbeMissReason(reason string) {
+	switch reason {
+	case probeMissLoadFailed:
+		link.emit("conversation_refresh", "probe_miss_load_failed", 0)
+	case probeMissEmptyPage:
+		link.emit("conversation_refresh", "probe_miss_empty_page", 0)
+	case probeMissIdentifiedMissing:
+		link.emit("conversation_refresh", "probe_miss_identified_missing", 0)
+	case probeMissIdentifiedLastMessage:
+		link.emit("conversation_refresh", "probe_miss_identified_last_message", 0)
+	case probeMissIdentifiedParticipants:
+		link.emit("conversation_refresh", "probe_miss_identified_participants", 0)
+	case probeMissIdentifiedOther:
+		link.emit("conversation_refresh", "probe_miss_identified_other", 0)
+	case probeMissUnidentifiedMissing:
+		link.emit("conversation_refresh", "probe_miss_unidentified_missing", 0)
+	case probeMissUnidentifiedMultiplicity:
+		link.emit("conversation_refresh", "probe_miss_unidentified_multiplicity", 0)
+	case probeMissCeilingExpired:
+		link.emit("conversation_refresh", "probe_miss_ceiling_expired", 0)
+	}
 }
 
 func (link *Link) emitMissingIDDiagnostic(code string) {

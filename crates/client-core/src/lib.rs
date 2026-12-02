@@ -6983,14 +6983,21 @@ impl Client {
         message_id: MessageId,
         attachment_index: u32,
         state: RcsMediaSyncState,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let mut store = self.lock()?;
         let device_id = store.config.device_id;
         let (conn, ctx) = store.parts();
         let tx = conn.transaction()?;
-        rcs_media::mark_receive_state(&tx, &ctx, device_id, message_id, attachment_index, state)?;
+        let changed = rcs_media::mark_receive_state(
+            &tx,
+            &ctx,
+            device_id,
+            message_id,
+            attachment_index,
+            state,
+        )?;
         tx.commit()?;
-        Ok(())
+        Ok(changed)
     }
 
     /// Durably records a linked-transport attempt and returns its local-only permit.
