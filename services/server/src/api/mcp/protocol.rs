@@ -13,7 +13,7 @@ use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler,
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListToolsResult,
-        PaginatedRequestParams, ServerCapabilities, ServerConfig,
+        PaginatedRequestParams, ResultType, ServerCapabilities, ServerConfig,
     },
     service::RequestContext,
     transport::{
@@ -154,6 +154,7 @@ impl ServerHandler for McpServer {
             .await?;
         let mut result =
             serde_json::from_value::<ListToolsResult>(result).map_err(invalid_worker_result)?;
+        result.result_type = Some(ResultType::COMPLETE);
         let mut permitted = Vec::with_capacity(result.tools.len());
         for tool in result.tools {
             if tool_allowed(tool.name.as_ref(), &self.principal.scopes)
@@ -192,9 +193,10 @@ impl ServerHandler for McpServer {
                 serde_json::to_value(request).map_err(invalid_worker_result)?,
             )
             .await?;
-        serde_json::from_value(result)
-            .map(CallToolResponse::Complete)
-            .map_err(invalid_worker_result)
+        let mut result =
+            serde_json::from_value::<CallToolResult>(result).map_err(invalid_worker_result)?;
+        result.result_type.get_or_insert(ResultType::COMPLETE);
+        Ok(CallToolResponse::Complete(result))
     }
 }
 

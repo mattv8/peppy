@@ -30,6 +30,7 @@ const MAX_BODY: usize = 4 * 1024 * 1024;
 #[derive(Clone, Default)]
 struct WorkerState {
     calls: Arc<Mutex<Vec<McpWorkerCallRequest>>>,
+    tool_error: Arc<std::sync::atomic::AtomicBool>,
     oversized_result: Arc<std::sync::atomic::AtomicBool>,
     block: Arc<std::sync::atomic::AtomicBool>,
     entered: Arc<tokio::sync::Notify>,
@@ -84,7 +85,7 @@ async fn worker_call(
             {"name":"send_image","description":"media","inputSchema":{"type":"object"}}
         ]})),
         Some("tools/call") => Json(
-            serde_json::json!({"content":[{"type":"text","text":request.vault_id.to_string()}],"isError":false}),
+            serde_json::json!({"content":[{"type":"text","text":request.vault_id.to_string()}],"isError":state.tool_error.load(std::sync::atomic::Ordering::Relaxed)}),
         ),
         _ => Json(serde_json::json!({"content":[],"isError":true})),
     }
@@ -253,11 +254,32 @@ impl Fixture {
         token: Option<&str>,
         body: serde_json::Value,
     ) -> (StatusCode, Vec<u8>, axum::http::HeaderMap) {
+        self.request_version(token, body, "2025-03-26").await
+    }
+
+    async fn request_version(
+        &self,
+        token: Option<&str>,
+        mut body: serde_json::Value,
+        version: &str,
+    ) -> (StatusCode, Vec<u8>, axum::http::HeaderMap) {
+        if version == "2026-07-28" && body["method"] != "initialize" {
+            body["params"]["_meta"] = serde_json::json!({
+                "io.modelcontextprotocol/protocolVersion": version,
+                "io.modelcontextprotocol/clientCapabilities": {}
+            });
+        }
         let mut builder = Request::post("/mcp")
             .header("host", "peppy.test")
             .header("accept", "application/json, text/event-stream")
-            .header("mcp-protocol-version", "2025-03-26")
+            .header("mcp-protocol-version", version)
             .header("content-type", "application/json");
+        if version == "2026-07-28" && body["method"] != "initialize" {
+            builder = builder.header("mcp-method", body["method"].as_str().unwrap());
+            if body["method"] == "tools/call" {
+                builder = builder.header("mcp-name", body["params"]["name"].as_str().unwrap());
+            }
+        }
         if let Some(token) = token {
             builder = builder.header("authorization", format!("Bearer {token}"));
         }
@@ -402,6 +424,69 @@ fn list() -> serde_json::Value {
 }
 fn call(name: &str) -> serde_json::Value {
     serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":name,"arguments":{}}})
+}
+
+#[tokio::test]
+async fn current_protocol_results_include_complete_type_and_cache_hints() {
+    let fixture = Fixture::with_policy(Arc::new(DenyingPolicy {
+        denied: vec![Operation::Send],
+    }))
+    .await;
+    let (_, _, _, token) = seed(
+        &fixture.pool,
+        "current",
+        &["conversations:read", "messages:send"],
+    )
+    .await;
+    let version = "2026-07-28";
+    let mut init = initialize();
+    init["params"]["protocolVersion"] = version.into();
+    let (status, _, _) = fixture.request_version(Some(&token), init, version).await;
+    assert_eq!(status, StatusCode::OK);
+
+    for (request, is_error) in [
+        (list(), None),
+        (call("list_conversations"), Some(false)),
+        (call("send_message"), Some(true)),
+    ] {
+        let (status, body, _) = fixture
+            .request_version(Some(&token), request, version)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let response: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let result = &response["result"];
+        assert_eq!(result["resultType"], "complete", "{response}");
+        if let Some(is_error) = is_error {
+            assert_eq!(result["isError"], is_error);
+        } else {
+            assert!(result.get("ttlMs").is_some(), "{response}");
+            assert!(result.get("cacheScope").is_some(), "{response}");
+        }
+    }
+    fixture
+        .worker
+        .tool_error
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let (status, body, _) = fixture
+        .request_version(Some(&token), call("list_conversations"), version)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let response: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(response["result"]["isError"], true);
+    assert_eq!(response["result"]["resultType"], "complete", "{response}");
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn legacy_protocol_results_omit_result_type() {
+    let fixture = Fixture::new().await;
+    for request in [list(), call("list_conversations")] {
+        let (status, body, _) = fixture.request(Some(&fixture.token), request).await;
+        assert_eq!(status, StatusCode::OK);
+        let response: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(response["result"].get("resultType").is_none(), "{response}");
+    }
+    fixture.cleanup().await;
 }
 
 #[tokio::test]
