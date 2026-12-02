@@ -962,6 +962,14 @@ describe("setup landing routing", () => {
     render(<App hostKind="browser" fixedOrigin="https://community.example" />);
     await waitFor(() => expect(bridge.load_state).toHaveBeenCalledTimes(2));
     expect(unlock).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog", { name: "Unlock Peppy" })).not.toBeInTheDocument();
+  });
+
+  it("leaves browser unlock to setup when setup is active", async () => {
+    await landingSnapshot({ mode: "browser", connection: { state: "offline", errorCode: "server-required" }, encryption: { state: "locked" } });
+    render(<App hostKind="browser" fixedOrigin="https://community.example" />);
+    await waitFor(() => expect(document.getElementById("setup-landing")).toBeInTheDocument());
+    expect(screen.queryByRole("dialog", { name: "Unlock Peppy" })).not.toBeInTheDocument();
   });
 
   it("starts native phone pairing without invoking the sync unlock for an unlocked owner", async () => {
@@ -1136,6 +1144,127 @@ beforeEach(() => {
 afterEach(() => cleanupAppTest());
 
 describe("MCP authorization routing", () => {
+  it("lets a locked browser defer and reopen unlock while suppressing the MCP banner", async () => {
+    window.history.replaceState({}, "", "/?mcp_authorize=request-1");
+    const snapshot = await fixtureBridge.load_state();
+    vi.spyOn(bridge, "load_state").mockResolvedValue({ ...snapshot, mode: "browser", encryption: { ...snapshot.encryption, state: "locked" } });
+    render(<App hostKind="browser" fixedOrigin="https://community.example" />);
+    const dialog = await screen.findByRole("dialog", { name: "Unlock Peppy" });
+    expect(dialog.closest("#conversation-pane")).toBeNull();
+    expect(document.getElementById("mcp-authorization-waiting")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Not now" }));
+    const notice = document.getElementById("browser-locked-notice")!;
+    expect(notice.closest("#conversation-pane")).toBeNull();
+    expect(notice).toHaveTextContent("An AI client is waiting for your approval. Unlock Peppy to review it.");
+    fireEvent.click(within(notice).getByRole("button", { name: "Unlock" }));
+    expect(screen.getByRole("dialog", { name: "Unlock Peppy" })).toBeInTheDocument();
+  });
+
+  it("recovers from another tab's failed unlock when the next snapshot remains locked", async () => {
+    const snapshot = await fixtureBridge.load_state();
+    vi.spyOn(bridge, "load_state").mockResolvedValue({ ...snapshot, mode: "browser", encryption: { ...snapshot.encryption, state: "locked" } });
+    bridge.unlock_with_passphrase = vi.fn().mockRejectedValue({ code: "busy" });
+    try {
+      render(<App hostKind="browser" fixedOrigin="https://community.example" />);
+      await screen.findByRole("dialog", { name: "Unlock Peppy" });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      fireEvent.change(screen.getByLabelText("Vault key phrase"), { target: { value: "phrase" } });
+      await act(async () => { fireEvent.submit(document.getElementById("browser-unlock-modal-form")!); });
+      expect(screen.getByText("Another unlock is in progress…")).toBeVisible();
+      await act(async () => hint?.());
+      act(() => vi.advanceTimersByTime(10_000));
+      expect(screen.getByLabelText("Vault key phrase")).toBeEnabled();
+      expect(screen.getByText("Not now")).toBeEnabled();
+    } finally {
+      vi.useRealTimers();
+      delete bridge.unlock_with_passphrase;
+    }
+  });
+
+  it("offers unlock on the browser mismatch banner", async () => {
+    window.history.replaceState({}, "", "/?mcp_authorize=request-1");
+    const snapshot = await fixtureBridge.load_state();
+    vi.spyOn(bridge, "load_state").mockResolvedValue({ ...snapshot, mode: "browser", encryption: { ...snapshot.encryption, state: "mismatch" } });
+    const unlock = vi.spyOn(bridge, "unlock_sync").mockRejectedValue(new Error("offline"));
+    render(<App hostKind="browser" fixedOrigin="https://community.example" />);
+    await waitFor(() => expect(document.getElementById("mcp-authorization-waiting")).not.toBeNull());
+    fireEvent.click(within(document.getElementById("mcp-authorization-waiting")!).getByRole("button", { name: "Unlock" }));
+    expect(unlock).toHaveBeenCalledOnce();
+    await screen.findByText("Peppy couldn't unlock. Try again.");
+    expect(document.getElementById("mcp-authorization-waiting")?.closest("#conversation-pane")).toBeNull();
+  });
+
+  it("opens owner consent after browser unlock and reports a failed remember", async () => {
+    window.history.replaceState({}, "", "/?mcp_authorize=request-1");
+    const snapshot = await fixtureBridge.load_state();
+    const locked = { ...snapshot, mode: "browser" as const, deviceRole: "owner" as const, sessionScopeId: "session-a", encryption: { ...snapshot.encryption, state: "locked" as const } };
+    const load = vi.spyOn(bridge, "load_state").mockResolvedValue(locked);
+    bridge.unlock_with_passphrase = vi.fn().mockResolvedValue({ remember: "failed", reason: "no-account-session" });
+    vi.spyOn(bridge, "mcp_authorization").mockResolvedValue({ id: "request-1", clientName: "Claude", requestedScopes: ["conversations:read"], serverOrigin: "https://push.example.com", resource: "https://push.example.com/mcp", clientId: "client-1", redirectOrigin: "https://client.example", redirectIsLoopback: false });
+    vi.spyOn(bridge, "mcp_status").mockResolvedValue({ vaultId: "11111111-1111-4111-8111-111111111111", available: true, serverOrigin: "https://push.example.com", hosted: true, device: null });
+    try {
+      render(<App hostKind="browser" fixedOrigin="https://community.example" />);
+      await screen.findByRole("dialog", { name: "Unlock Peppy" });
+      fireEvent.change(screen.getByLabelText("Vault key phrase"), { target: { value: "phrase" } });
+      fireEvent.submit(document.getElementById("browser-unlock-modal-form")!);
+      await waitFor(() => expect(bridge.unlock_with_passphrase).toHaveBeenCalled());
+      load.mockResolvedValue({ ...locked, encryption: { ...locked.encryption, state: "unlocked" } });
+      await act(async () => hint?.());
+      const consent = await screen.findByRole("dialog", { name: "Authorize MCP client" });
+      expect(consent.closest("#conversation-pane")).toBeNull();
+      expect(document.getElementById("browser-unlock-remember-failed")?.closest("#conversation-pane")).toBeNull();
+      expect(document.getElementById("browser-unlock-remember-failed")).toHaveTextContent("Peppy couldn't remember your key phrase on this browser");
+      expect(document.getElementById("browser-unlock-remember-failed")).not.toHaveTextContent("Sign in to Peppy with this vault's account");
+    } finally {
+      delete bridge.unlock_with_passphrase;
+    }
+  });
+
+  it("shows a single-flight sign-in failure in the remember notice", async () => {
+    const snapshot = await fixtureBridge.load_state();
+    const locked = { ...snapshot, mode: "browser" as const, encryption: { ...snapshot.encryption, state: "locked" as const } };
+    const load = vi.spyOn(bridge, "load_state").mockResolvedValue(locked);
+    bridge.unlock_with_passphrase = vi.fn().mockResolvedValue({ remember: "failed", reason: "no-account-session" });
+    const attempt = deferred<void>();
+    bridge.hosted_app_sign_in = vi.fn().mockReturnValue(attempt.promise);
+    try {
+      render(<App hostKind="browser" fixedOrigin="https://community.example" />);
+      await screen.findByRole("dialog", { name: "Unlock Peppy" });
+      fireEvent.change(screen.getByLabelText("Vault key phrase"), { target: { value: "phrase" } });
+      fireEvent.submit(document.getElementById("browser-unlock-modal-form")!);
+      await waitFor(() => expect(bridge.unlock_with_passphrase).toHaveBeenCalled());
+      load.mockResolvedValue({ ...locked, encryption: { ...locked.encryption, state: "unlocked" } });
+      await act(async () => hint?.());
+      const button = await screen.findByRole("button", { name: "Sign in to Peppy" });
+      fireEvent.click(button);
+      fireEvent.click(button);
+      expect(bridge.hosted_app_sign_in).toHaveBeenCalledOnce();
+      expect(button).toBeDisabled();
+      await act(async () => attempt.reject(new Error("offline")));
+      expect(document.getElementById("browser-unlock-remember-failed")).toHaveTextContent("Peppy couldn't open sign-in. Try again.");
+      expect(button).toBeEnabled();
+    } finally {
+      delete bridge.unlock_with_passphrase;
+      delete bridge.hosted_app_sign_in;
+    }
+  });
+
+  it("times out the approval scope loading notice", async () => {
+    window.history.replaceState({}, "", "/?mcp_authorize=request-1");
+    const snapshot = await fixtureBridge.load_state();
+    vi.spyOn(bridge, "load_state").mockResolvedValue({ ...snapshot, deviceRole: "owner", sessionScopeId: undefined, encryption: { ...snapshot.encryption, state: "unlocked" } });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      await act(async () => { render(<App />); });
+      expect(screen.getByText("Loading the approval request…")).toBeInTheDocument();
+      act(() => { vi.advanceTimersByTime(10_000); });
+      expect(screen.getByText("Couldn't load the approval request. Reload the page to try again.")).toBeInTheDocument();
+      expect(document.getElementById("mcp-authorization-waiting")).toHaveAttribute("data-mcp-authorization-waiting", "timed-out");
+      expect(document.getElementById("mcp-authorization-waiting")).toHaveAttribute("data-app-notice-severity", "warning");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it("does not load a URL authorization request for a locked or nonowner session", async () => {
     window.history.replaceState({}, "", "/?mcp_authorize=request-1");
     const snapshot = await fixtureBridge.load_state();
@@ -1190,7 +1319,7 @@ describe("MCP authorization routing", () => {
       return element as HTMLElement;
     });
     expect(notice).toHaveAttribute("data-mcp-authorization-waiting", "non-owner");
-    expect(within(notice).getByText("An AI client is waiting for owner approval. Approve it from the vault owner device.")).toBeInTheDocument();
+    expect(within(notice).getByText("Only the vault owner can approve AI clients. Start this connection from the vault owner's browser.")).toBeInTheDocument();
     expect(authorization).not.toHaveBeenCalled();
   });
 

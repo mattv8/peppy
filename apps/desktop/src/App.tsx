@@ -19,6 +19,8 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 import { StartupScreen } from "./shell/StartupScreen";
+import { BrowserUnlockModal } from "./shell/BrowserUnlockModal";
+import type { BrowserUnlockResult } from "@peppy/desktop-ui/bridge-contracts";
 import { useLaunchProgress } from "./shell/useLaunchProgress";
 import { MAX_DRAFT_ATTACHMENTS, type BillingManageableIn, type BillingProvider, type ConversationFolder, type LocalSearchHit, type LocalSearchRequest, type NotificationQuickReplySettings, type OneTimeCodeTarget } from "@peppy/desktop-ui/bridge-contracts";
 import {
@@ -2374,6 +2376,19 @@ function AccountDeletionResultDialog({ result, onDone }: { result: { outcome: "d
 }
 
 /* ------------------------------------------------------------------ app */
+
+function browserVaultLocked(browserHost: boolean, loading: boolean, showSetup: boolean, snapshot: DesktopSnapshot | null) {
+  return browserHost && !loading && !showSetup && snapshot?.mode === "browser" && snapshot.encryption.state === "locked";
+}
+
+function mcpWaitingNotice(snapshot: DesktopSnapshot, timedOut: boolean) {
+  if (snapshot.encryption.state !== "unlocked") return { state: "locked", message: "An AI client is waiting for owner approval. Unlock Peppy to continue." };
+  if (snapshot.deviceRole !== "owner") return { state: "non-owner", message: "Only the vault owner can approve AI clients. Start this connection from the vault owner's browser." };
+  if (snapshot.sessionScopeId) return null;
+  return timedOut
+    ? { state: "timed-out", message: "Couldn't load the approval request. Reload the page to try again." }
+    : { state: "loading", message: "Loading the approval request…" };
+}
 
 export function hasInFlightAttachmentPreparation(
   preparations: ReadonlyMap<string, ReadonlySet<unknown>>,
@@ -5770,6 +5785,33 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   const [ribbonOpenFailed, setRibbonOpenFailed] = useState(false);
   const [ribbonBilling, setRibbonBilling] = useState<(RibbonBillingFacts & { identityKey: string }) | null>(null);
   const accountNoticeKind = accountNotice.notice?.kind ?? null;
+  const [unlockDeferred, setUnlockDeferred] = useState(false);
+  const [rememberFailure, setRememberFailure] = useState<Extract<BrowserUnlockResult, { remember: "failed" }> | null>(null);
+  const [approvalTimedOut, setApprovalTimedOut] = useState(false);
+  const [rememberSignInPending, setRememberSignInPending] = useState(false);
+  const [rememberSignInError, setRememberSignInError] = useState(false);
+  const rememberSignInRef = useRef(false);
+  const needsServerSetup = snapshot?.connection.errorCode === "server-required" || snapshot?.connection.errorCode === "credentials-required";
+  const showSetup = Boolean(snapshot && (revoked || addingPhone || initialEnrollmentActive || (!selected && (needsServerSetup || (ownerWithoutPhone(snapshot) && phoneDeferredOrigin !== snapshot.connection.origin && !phoneSetupDeferred(snapshot.connection.origin)) || (browserHost && snapshot.mode === "browser" && snapshot.encryption.state === "preview")))));
+  const browserLocked = browserVaultLocked(browserHost, loading, showSetup, snapshot);
+  const mcpNotice = mcpAuthorizationId && snapshot && !browserLocked ? mcpWaitingNotice(snapshot, approvalTimedOut) : null;
+  const showRememberSignIn = rememberFailure?.reason === "no-account-session" && !mcpAuthorizationId && Boolean(bridge.hosted_app_sign_in);
+  const signInForRemember = async () => {
+    if (rememberSignInRef.current || !bridge.hosted_app_sign_in) return;
+    rememberSignInRef.current = true;
+    setRememberSignInPending(true);
+    setRememberSignInError(false);
+    try { await bridge.hosted_app_sign_in(); }
+    catch { setRememberSignInError(true); }
+    finally { rememberSignInRef.current = false; setRememberSignInPending(false); }
+  };
+  const waitingForApprovalScope = Boolean(mcpAuthorizationId && snapshot?.encryption.state === "unlocked" && snapshot.deviceRole === "owner" && !snapshot.sessionScopeId);
+  useEffect(() => {
+    setApprovalTimedOut(false);
+    if (!waitingForApprovalScope) return;
+    const timer = window.setTimeout(() => setApprovalTimedOut(true), 10_000);
+    return () => window.clearTimeout(timer);
+  }, [waitingForApprovalScope, mcpAuthorizationId]);
 
   /* A failed open belongs to the account that showed it. */
   useEffect(() => {
@@ -5823,8 +5865,6 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     ? snapshot.encryption.state !== "unlocked" && nativeCredentialed
     : browserHost && snapshot?.mode === "browser" && (snapshot.encryption.state === "locked" || snapshot.encryption.state === "mismatch");
   const canRecoverNativeSync = canUnlock || nativeCredentialed;
-  const needsServerSetup = snapshot?.connection.errorCode === "server-required" || snapshot?.connection.errorCode === "credentials-required";
-  const showSetup = Boolean(snapshot && (revoked || addingPhone || initialEnrollmentActive || (!selected && (needsServerSetup || (ownerWithoutPhone(snapshot) && phoneDeferredOrigin !== snapshot.connection.origin && !phoneSetupDeferred(snapshot.connection.origin)) || (browserHost && snapshot.mode === "browser" && snapshot.encryption.state === "preview")))));
   const narrowConversationListMode = narrowBrowserViewport && !showSetup && activeView === "conversations";
   const showingMobileConversationList = narrowConversationListMode && (!selected || mobileConversationListOpen);
   const hideThreadList = settingsOpen || notificationsOpen || contactsOpen || (narrowConversationListMode ? !showingMobileConversationList : listCollapsed);
@@ -6821,6 +6861,11 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       <SystemRibbonAnnouncement model={systemRibbon} />
       {appNoticeBanner}
       {syncProgressBanner}
+      {browserLocked && !unlockDeferred && <BrowserUnlockModal bridge={bridge} mcpPending={Boolean(mcpAuthorizationId)} focusFallback={mainRef} onNotNow={() => setUnlockDeferred(true)} onResult={result => { if (result.remember === "failed") { setRememberSignInError(false); setRememberFailure(result); } }} />}
+      {browserLocked && unlockDeferred && <div id="browser-locked-notice" className="app-notice-row" data-app-notice-severity="warning" role="status"><p>{mcpAuthorizationId ? "An AI client is waiting for your approval. Unlock Peppy to review it." : "Peppy is locked. Unlock to read and send messages."}</p><button id="browser-locked-notice-unlock" type="button" className="secondary-button" onClick={() => setUnlockDeferred(false)}>Unlock</button></div>}
+      {rememberFailure && !browserLocked && <div id="browser-unlock-remember-failed" className="app-notice-row" data-app-notice-severity="warning" data-remember-failed-reason={rememberFailure.reason} role="status"><p>Peppy couldn't remember your key phrase on this browser, so you'll be asked again next time.{showRememberSignIn && " Sign in to Peppy with this vault's account, then unlock again."}{rememberSignInError && " Peppy couldn't open sign-in. Try again."}</p>{showRememberSignIn && <button id="browser-unlock-remember-failed-sign-in" type="button" className="secondary-button" disabled={rememberSignInPending} onClick={() => void signInForRemember()}>Sign in to Peppy</button>}<button id="browser-unlock-remember-failed-dismiss" className="app-notice-dismiss" type="button" onClick={() => setRememberFailure(null)}>Dismiss</button></div>}
+      {mcpNotice && snapshot && <div id="mcp-authorization-waiting" className="app-notice-row" role="status" data-mcp-authorization-waiting={mcpNotice.state} data-app-notice-severity={mcpNotice.state === "timed-out" ? "warning" : undefined}><p>{mcpNotice.message}</p>{browserHost && snapshot.mode === "browser" && snapshot.encryption.state === "mismatch" && <button id="mcp-authorization-mismatch-unlock" type="button" className="secondary-button" onClick={() => void bridge.unlock_sync().catch(() => setNotice("Peppy couldn't unlock. Try again."))}>Unlock</button>}<button className="app-notice-dismiss" type="button" onClick={dismissMcpAuthorization}>Dismiss</button></div>}
+      {mcpAuthorizationId && snapshot?.encryption.state === "unlocked" && snapshot.deviceRole === "owner" && snapshot.sessionScopeId && <McpAuthorizationConsent key={`${snapshot.sessionScopeId}:${mcpAuthorizationId}`} authorizationId={mcpAuthorizationId} browserHost={browserHost} sessionKey={snapshot.sessionScopeId} focusFallback={mainRef} onClose={dismissMcpAuthorization} />}
       <div ref={desktopBodyRef} id="desktop-body" className="desktop-layout">
         {navigationPosition === "side-rail" && <Panel
           activeView={activeView}
@@ -7052,8 +7097,6 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
             }}
             onDismiss={() => setNotificationMuteNotice(undefined)}
           />
-          {mcpAuthorizationId && snapshot && !(snapshot.encryption.state === "unlocked" && snapshot.deviceRole === "owner" && snapshot.sessionScopeId) && <div id="mcp-authorization-waiting" className="app-notice-row" role="status" data-mcp-authorization-waiting={snapshot.encryption.state === "unlocked" ? "non-owner" : "locked"}><p>{snapshot.encryption.state === "unlocked" ? "An AI client is waiting for owner approval. Approve it from the vault owner device." : "An AI client is waiting for owner approval. Unlock Peppy to continue."}</p><button className="app-notice-dismiss" type="button" onClick={dismissMcpAuthorization}>Dismiss</button></div>}
-          {mcpAuthorizationId && snapshot?.encryption.state === "unlocked" && snapshot.deviceRole === "owner" && snapshot.sessionScopeId && <McpAuthorizationConsent key={`${snapshot.sessionScopeId}:${mcpAuthorizationId}`} authorizationId={mcpAuthorizationId} browserHost={browserHost} sessionKey={snapshot.sessionScopeId} focusFallback={mainRef} onClose={dismissMcpAuthorization} />}
           {settingsOpen ? (
             <SettingsView
               storageRequest={storageSettingsRequest}

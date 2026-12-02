@@ -1,0 +1,42 @@
+.browser-unlock-panel #browser-unlock-modal-form {
+  display: grid;
+  gap: 8px;
+}
+
+.browser-unlock-panel input[type="password"] {
+  min-height: var(--peppy-control-height);
+  padding: 4px 8px;
+  color: var(--peppy-text-primary);
+  background: var(--peppy-surface-input);
+  border: 1px solid var(--peppy-border-strong);
+  border-radius: var(--peppy-control-radius);
+}
+
+#browser-unlock-modal-remember-group { display: grid; gap: 4px; }
+#browser-unlock-modal-remember-loading { min-height: 64px; }
+#browser-unlock-modal-error:empty { display: contents; }
+
+.browser-unlock-panel .peppy-modal-actions {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+
+.browser-unlock-mcp-context {
+  color: var(--peppy-warning-text);
+  background: var(--peppy-warning-surface);
+  border: 1px solid var(--peppy-warning-border);
+  border-radius: var(--peppy-radius-sm);
+  padding: 6px 8px;
+  font-size: 12px;
+}
+
+@media (pointer: coarse) {
+  .browser-unlock-panel input[type="password"], .browser-unlock-panel button {
+    min-height: 44px;
+  }
+  .browser-unlock-panel input[type="password"] { font-size: 16px; }
+}
+
+@media (forced-colors: active) {
+  .browser-unlock-mcp-context { color: CanvasText; background: Canvas; border-color: CanvasText; }
+}
