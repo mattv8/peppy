@@ -1144,6 +1144,122 @@ beforeEach(() => {
 afterEach(() => cleanupAppTest());
 
 describe("MCP authorization routing", () => {
+  it("does not offer or queue mismatch unlock while setup is shown", async () => {
+    window.history.replaceState({}, "", "/?mcp_authorize=request-1");
+    const snapshot = await fixtureBridge.load_state();
+    const mismatch = { ...snapshot, mode: "browser" as const, encryption: { state: "mismatch" as const } };
+    const load = vi.spyOn(bridge, "load_state").mockResolvedValue({ ...mismatch, conversations: [], activeConversationId: undefined, connection: { state: "offline", errorCode: "server-required" } });
+    const legacy = vi.spyOn(bridge, "unlock_sync");
+    bridge.unlock_with_passphrase = vi.fn();
+    try {
+      render(<App hostKind="browser" fixedOrigin="https://community.example" />);
+      await waitFor(() => expect(document.getElementById("setup-landing")).toBeInTheDocument());
+      expect(document.getElementById("mcp-authorization-waiting")).toBeInTheDocument();
+      expect(document.getElementById("mcp-authorization-mismatch-unlock")).toBeNull();
+      expect(screen.queryByRole("dialog", { name: "Unlock new messages" })).not.toBeInTheDocument();
+      load.mockResolvedValue(mismatch);
+      await act(async () => hint?.());
+      await waitFor(() => expect(document.getElementById("mcp-authorization-mismatch-unlock")).toBeInTheDocument());
+      expect(screen.queryByRole("dialog", { name: "Unlock new messages" })).not.toBeInTheDocument();
+      expect(legacy).not.toHaveBeenCalled();
+    } finally { delete bridge.unlock_with_passphrase; }
+  });
+
+  it.each(["locked", "mismatch"] as const)("opens the browser %s modal from Settings", async state => {
+    const snapshot = await fixtureBridge.load_state();
+    vi.spyOn(bridge, "load_state").mockResolvedValue({ ...snapshot, mode: "browser", encryption: { state } });
+    const legacy = vi.spyOn(bridge, "unlock_sync");
+    bridge.unlock_with_passphrase = vi.fn();
+    try {
+      render(<App hostKind="browser" fixedOrigin="https://community.example" />);
+      if (state === "locked") {
+        await screen.findByRole("dialog", { name: "Unlock Peppy" });
+        fireEvent.click(screen.getByText("Not now"));
+      } else await screen.findByText("Hello from Aurora");
+      fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+      const button = await screen.findByRole("button", { name: "Unlock sync" });
+      expect(Boolean(document.getElementById("settings-sync-key-changed-note"))).toBe(state === "mismatch");
+      fireEvent.click(button);
+      expect(await screen.findByRole("dialog", { name: state === "locked" ? "Unlock Peppy" : "Unlock new messages" })).toBeInTheDocument();
+      expect(legacy).not.toHaveBeenCalled();
+      if (state === "mismatch") {
+        fireEvent.click(screen.getByText("Cancel"));
+        expect(button).toHaveFocus();
+      }
+    } finally { delete bridge.unlock_with_passphrase; }
+  });
+
+  it("uses the legacy Settings unlock when passphrase unlock is unavailable", async () => {
+    const snapshot = await fixtureBridge.load_state();
+    vi.spyOn(bridge, "load_state").mockResolvedValue({ ...snapshot, mode: "browser", encryption: { state: "mismatch" } });
+    const legacy = vi.spyOn(bridge, "unlock_sync").mockResolvedValue(undefined);
+    render(<App hostKind="browser" fixedOrigin="https://community.example" />);
+    await screen.findByText("Hello from Aurora");
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    fireEvent.click(screen.getByRole("button", { name: "Unlock sync" }));
+    await waitFor(() => expect(legacy).toHaveBeenCalledOnce());
+  });
+
+  it.each(["unlocked-browser", "native-snapshot"] as const)("hides ineligible Settings unlock for a modern browser: %s", async state => {
+    const snapshot = await fixtureBridge.load_state();
+    vi.spyOn(bridge, "load_state").mockResolvedValue({ ...snapshot, mode: state === "native-snapshot" ? "native" : "browser", encryption: { state: "unlocked" } });
+    const legacy = vi.spyOn(bridge, "unlock_sync");
+    bridge.unlock_with_passphrase = vi.fn();
+    try {
+      render(<App hostKind="browser" fixedOrigin="https://community.example" />);
+      await screen.findByText("Hello from Aurora");
+      fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+      expect(screen.queryByRole("button", { name: "Unlock sync" })).not.toBeInTheDocument();
+      expect(legacy).not.toHaveBeenCalled();
+    } finally { delete bridge.unlock_with_passphrase; }
+  });
+
+  it("opens the key-changed modal from the MCP banner and closes it on unlock", async () => {
+    window.history.replaceState({}, "", "/?mcp_authorize=request-1");
+    const snapshot = await fixtureBridge.load_state();
+    const mismatch = { ...snapshot, mode: "browser" as const, deviceRole: "owner" as const, sessionScopeId: "session-a", encryption: { state: "mismatch" as const } };
+    const load = vi.spyOn(bridge, "load_state").mockResolvedValue(mismatch);
+    const legacy = vi.spyOn(bridge, "unlock_sync");
+    bridge.unlock_with_passphrase = vi.fn().mockResolvedValue({ remember: "skipped" });
+    vi.spyOn(bridge, "mcp_authorization").mockResolvedValue({ id: "request-1", clientName: "Claude", requestedScopes: ["conversations:read"], serverOrigin: "https://push.example.com", resource: "https://push.example.com/mcp", clientId: "client-1", redirectOrigin: "https://client.example", redirectIsLoopback: false });
+    try {
+      render(<App hostKind="browser" fixedOrigin="https://community.example" />);
+      await waitFor(() => expect(document.getElementById("mcp-authorization-mismatch-unlock")).toBeInTheDocument());
+      fireEvent.click(document.getElementById("mcp-authorization-mismatch-unlock")!);
+      expect(await screen.findByRole("dialog", { name: "Unlock new messages" })).toBeVisible();
+      expect(legacy).not.toHaveBeenCalled();
+      load.mockResolvedValue({ ...mismatch, encryption: { state: "unlocked" } });
+      await act(async () => hint?.());
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "Unlock new messages" })).not.toBeInTheDocument());
+      expect(await screen.findByRole("dialog", { name: "Authorize MCP client" })).toBeInTheDocument();
+      expect(document.getElementById("browser-unlock-remember-failed")).toBeNull();
+      await waitFor(() => expect(document.getElementById("mcp-authorization-waiting")).not.toBeInTheDocument());
+    } finally { delete bridge.unlock_with_passphrase; }
+  });
+
+  it("waits for an unlocked snapshot after submitting a key-changed phrase", async () => {
+    window.history.replaceState({}, "", "/?mcp_authorize=request-1");
+    const snapshot = await fixtureBridge.load_state();
+    const mismatch = { ...snapshot, mode: "browser" as const, deviceRole: "owner" as const, sessionScopeId: "session-a", encryption: { state: "mismatch" as const } };
+    const load = vi.spyOn(bridge, "load_state").mockResolvedValue(mismatch);
+    const unlock = vi.fn().mockResolvedValue({ remember: "skipped" });
+    bridge.unlock_with_passphrase = unlock;
+    try {
+      render(<App hostKind="browser" fixedOrigin="https://community.example" />);
+      await waitFor(() => expect(document.getElementById("mcp-authorization-mismatch-unlock")).toBeInTheDocument());
+      fireEvent.click(document.getElementById("mcp-authorization-mismatch-unlock")!);
+      fireEvent.change(screen.getByLabelText("Vault key phrase"), { target: { value: "current phrase" } });
+      fireEvent.submit(document.getElementById("browser-unlock-modal-form")!);
+      await waitFor(() => expect(unlock).toHaveBeenCalledWith("current phrase", false));
+      expect(screen.queryByRole("dialog", { name: "Authorize MCP client" })).not.toBeInTheDocument();
+      expect(screen.getByRole("dialog", { name: "Unlock new messages" })).toBeInTheDocument();
+      load.mockResolvedValue({ ...mismatch, encryption: { state: "unlocked" } });
+      await act(async () => hint?.());
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "Unlock new messages" })).not.toBeInTheDocument());
+      expect(await screen.findByRole("dialog", { name: "Authorize MCP client" })).toBeInTheDocument();
+    } finally { delete bridge.unlock_with_passphrase; }
+  });
+
   it("lets a locked browser defer and reopen unlock while suppressing the MCP banner", async () => {
     window.history.replaceState({}, "", "/?mcp_authorize=request-1");
     const snapshot = await fixtureBridge.load_state();
