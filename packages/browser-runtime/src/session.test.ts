@@ -171,7 +171,7 @@ function sessionOptions(core: TrustedCore, fs: MemoryFs, store: IndexedDbCheckpo
 
 function rememberedUnlock() {
   return {
-    remember: vi.fn(async () => undefined),
+    remember: vi.fn(async () => ({ remember: "saved" as const })),
     recover: vi.fn(async () => undefined as string | undefined),
     clear: vi.fn(async () => undefined),
     validate: vi.fn(async () => undefined),
@@ -470,6 +470,7 @@ describe("BrowserSession", () => {
     await session.unlock("correct-passphrase");
 
     expect(recovery.remember).not.toHaveBeenCalled();
+    await expect(session.getRememberOutcome()).resolves.toEqual({ remember: "skipped" });
   });
 
   it("remembers an opted-in manually unlocked phrase only after its checkpoint commits", async () => {
@@ -488,7 +489,7 @@ describe("BrowserSession", () => {
     gate.release();
     await unlock;
 
-    expect(recovery.remember).toHaveBeenCalledWith("envelope-1", "correct-passphrase");
+    expect(recovery.remember).toHaveBeenCalledWith("envelope-1", "correct-passphrase", expect.any(AbortSignal));
   });
 
   it("completes explicit unlock after checkpointing without waiting for remembered recovery", async () => {
@@ -496,15 +497,16 @@ describe("BrowserSession", () => {
     await store.commit(checkpoint(0));
     const recovery = rememberedUnlock();
     const gate = deferred();
-    recovery.remember.mockImplementation(async () => { await gate.promise; return undefined; });
+    recovery.remember.mockImplementation(async () => { await gate.promise; return { remember: "saved" }; });
     const session = await BrowserSession.boot({ ...sessionOptions(new TrustedCore(), new MemoryFs(), store), rememberedUnlock: recovery });
 
     await expect(session.unlock("correct-passphrase", undefined, { remember: true })).resolves.toBeUndefined();
 
     expect(session.phase).toBe("ready");
-    expect(recovery.remember).toHaveBeenCalledWith("envelope-1", "correct-passphrase");
+    expect(recovery.remember).toHaveBeenCalledWith("envelope-1", "correct-passphrase", expect.any(AbortSignal));
     await expect(store.load(session.generation)).resolves.toMatchObject({ kind: "present" });
     gate.release();
+    await expect(session.getRememberOutcome()).resolves.toEqual({ remember: "saved" });
   });
 
   it("never remembers a rejected manual unlock", async () => {
@@ -537,6 +539,7 @@ describe("BrowserSession", () => {
 
     expect(recovery.clear).toHaveBeenCalledTimes(1);
     expect(recovery.remember).not.toHaveBeenCalled();
+    await expect(session.getRememberOutcome()).resolves.toEqual({ remember: "failed", reason: "unavailable" });
   });
 
   it("reports a remembered recovery clear failure without changing the checkpoint", async () => {
@@ -565,7 +568,7 @@ describe("BrowserSession", () => {
     await session.rotate({}, {}, "rotated-passphrase");
 
     await vi.waitFor(() => expect(recovery.recover).toHaveBeenCalledWith("envelope-1"));
-    expect(recovery.remember).toHaveBeenCalledWith("rotated-envelope", "rotated-passphrase");
+    expect(recovery.remember).toHaveBeenCalledWith("rotated-envelope", "rotated-passphrase", undefined);
   });
 
   it("does not create remembered recovery while rotating without an existing record", async () => {

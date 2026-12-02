@@ -1,6 +1,7 @@
 import { type CheckpointInput, CheckpointError, IndexedDbCheckpointStore, SerializedRuntime } from "./checkpoint.js";
 import { BrowserCoreError, CoreRejectedError, type CoreResult } from "./core.js";
 import { captureFilesystemCheckpoint, hasHydratedCipher, hydrateCipher, restoreFilesystemCheckpoint, type EmscriptenFilesystem } from "./filesystem.js";
+import { type BrowserUnlockResult, type RememberOutcome } from "./remembered-unlock.js";
 
 const ROOT = "/peppy";
 const MAX_PLAINTEXT_MEDIA_BYTES = 32 * 1024 * 1024;
@@ -23,7 +24,7 @@ export interface BrowserCoreFacade {
 }
 
 export interface RememberedUnlockLifecycle {
-  remember(wrappedIdentity: string, passphrase: string): Promise<void>;
+  remember(wrappedIdentity: string, passphrase: string, signal?: AbortSignal): Promise<RememberOutcome>;
   recover(wrappedIdentity: string): Promise<string | undefined>;
   clear(): Promise<void>;
   validate(): Promise<void>;
@@ -74,6 +75,8 @@ export class BrowserSession {
   private publicIdentityValue?: BrowserPublicIdentity;
   private lifecycleBusy = false;
   private rememberedUnlockGeneration = 0;
+  private rememberOutcome: Promise<BrowserUnlockResult> = Promise.resolve({ remember: "skipped" });
+  private rememberController?: AbortController;
   private fatalReported = false;
   private readonly previews = new Map<string, string>();
   private readonly previewedIds = new Set<string>();
@@ -159,6 +162,12 @@ export class BrowserSession {
     return this.unlockWithPassphrase(passphrase, signal, options?.remember === true, this.rememberedUnlockGeneration);
   }
 
+  public getRememberOutcome(): Promise<BrowserUnlockResult> {
+    return this.rememberOutcome;
+  }
+
+  public cancelRememberOutcome(): void { this.rememberController?.abort(); }
+
   public async clearRememberedUnlock(): Promise<void> {
     this.rememberedUnlockGeneration += 1;
     await this.options.rememberedUnlock?.clear();
@@ -179,7 +188,10 @@ export class BrowserSession {
       await this.loadTransportToken();
       this.throwIfAborted(signal);
       this.phaseValue = "ready";
-      if (remember) this.rememberUnlock(passphrase, rememberedUnlockGeneration);
+      this.rememberController = remember ? new AbortController() : undefined;
+      this.rememberOutcome = remember
+        ? this.rememberUnlock(passphrase, rememberedUnlockGeneration, this.rememberController?.signal)
+        : Promise.resolve({ remember: "skipped" });
     });
   }
 
@@ -503,10 +515,10 @@ export class BrowserSession {
     }
   }
 
-  private rememberUnlock(passphrase: string, generation: number): void {
+  private rememberUnlock(passphrase: string, generation: number, signal?: AbortSignal): Promise<RememberOutcome> {
     const wrappedIdentity = this.wrappedIdentity;
-    if (!wrappedIdentity || generation !== this.rememberedUnlockGeneration) return;
-    void this.options.rememberedUnlock?.remember(wrappedIdentity, passphrase).catch(() => undefined);
+    if (!wrappedIdentity || generation !== this.rememberedUnlockGeneration || !this.options.rememberedUnlock) return Promise.resolve({ remember: "failed", reason: "unavailable" });
+    return this.options.rememberedUnlock.remember(wrappedIdentity, passphrase, signal).catch(() => ({ remember: "failed", reason: "unavailable" }));
   }
 
   private rekeyRememberedUnlock(previousWrappedIdentity: string, passphrase: string, generation: number): void {
@@ -514,7 +526,7 @@ export class BrowserSession {
     if (!rememberedUnlock) return;
     void rememberedUnlock.recover(previousWrappedIdentity)
       .then(recoveredPassphrase => {
-        if (recoveredPassphrase) this.rememberUnlock(passphrase, generation);
+        if (recoveredPassphrase) void this.rememberUnlock(passphrase, generation);
       })
       .catch(() => undefined);
   }

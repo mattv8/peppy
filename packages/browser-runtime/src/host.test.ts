@@ -1,3 +1,4 @@
+import "fake-indexeddb/auto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BrowserCoreError, CoreRejectedError } from "./core.js";
 import { BrowserEnrollment, type EnrollmentSession } from "./enrollment.js";
@@ -980,9 +981,140 @@ describe("browser host RPC", () => {
 
     expect(attached.messages).toContainEqual({ id: 2, ok: false, error: expect.objectContaining({ code: "unavailable" }) });
     expect(attached.messages).toContainEqual({ id: 3, ok: false, error: expect.objectContaining({ code: "unavailable" }) });
-    expect(session.calls).toEqual([]);
+    expect(session.calls.filter(call => !["pending_banner_candidates", "notification_preferences"].includes(call.command))).toEqual([]);
     gate.release();
     await eventually(() => attached.messages.some(message => typeof message === "object" && message !== null && "id" in message && message.id === 1));
+  });
+
+  it("broadcasts unlock before waiting for remember and caps the reply wait", async () => {
+    const session = new FakeSession();
+    session.phase = "locked";
+    const never = new Promise<import("./remembered-unlock.js").BrowserUnlockResult>(() => {});
+    const rememberSession = Object.assign(session, { getRememberOutcome: () => never });
+    const start = vi.fn(async () => undefined);
+    const host = new BrowserWorkerHost({ locks: locks(), boot: async () => rememberSession, network: { start, stop: async () => undefined } as unknown as import("./host.js").BrowserNetwork });
+    const attached = port();
+    await host.attach(attached);
+    let expire!: () => void;
+    const realTimeout = globalThis.setTimeout;
+    vi.spyOn(globalThis, "setTimeout").mockImplementation(((callback: TimerHandler, delay?: number, ...args: unknown[]) => {
+      if (delay === 5_000) { expire = callback as () => void; return 0 as unknown as ReturnType<typeof setTimeout>; }
+      return realTimeout(callback, delay, ...args);
+    }) as typeof setTimeout);
+    attached.emit({ id: 1, command: "unlock", args: { passphrase: "secret", remember: true } });
+    await eventually(() => !!expire && start.mock.calls.length === 1);
+    expect(attached.messages).toContainEqual({ event: "changed" });
+    expect(response(attached, 1)).toBeUndefined();
+    expire();
+    await eventually(() => response(attached, 1) !== undefined);
+    expect(response(attached, 1)).toEqual({ id: 1, ok: true, value: { remember: "failed", reason: "unavailable" } });
+    await host.stop();
+  });
+
+  it("accepts a second tab unlock when no epoch is pending", async () => {
+    const host = new BrowserWorkerHost({ locks: locks(), boot: async () => new FakeSession() });
+    const attached = port();
+    await host.attach(attached);
+    attached.emit({ id: 1, command: "unlock", args: { passphrase: "secret", remember: true } });
+    await eventually(() => response(attached, 1) !== undefined);
+    expect(response(attached, 1)).toEqual({ id: 1, ok: true, value: { remember: "skipped" } });
+    await host.stop();
+  });
+
+  it("starts the remember deadline before slow network startup settles", async () => {
+    const session = new FakeSession();
+    session.phase = "locked";
+    const networkGate = deferred();
+    const result = createDeferred<import("./remembered-unlock.js").BrowserUnlockResult>();
+    const cancel = vi.fn(() => result.resolve({ remember: "failed", reason: "unavailable" }));
+    Object.assign(session, { getRememberOutcome: () => result.promise, cancelRememberOutcome: cancel });
+    const host = new BrowserWorkerHost({ locks: locks(), boot: async () => session, network: { start: () => networkGate.promise, stop: async () => undefined } as unknown as import("./host.js").BrowserNetwork });
+    const attached = port();
+    await host.attach(attached);
+    let expire!: () => void;
+    const realTimeout = globalThis.setTimeout;
+    vi.spyOn(globalThis, "setTimeout").mockImplementation(((callback: TimerHandler, delay?: number, ...args: unknown[]) => {
+      if (delay === 5_000) { expire = callback as () => void; return 0 as unknown as ReturnType<typeof setTimeout>; }
+      return realTimeout(callback, delay, ...args);
+    }) as typeof setTimeout);
+    attached.emit({ id: 1, command: "unlock", args: { passphrase: "secret", remember: true } });
+    await eventually(() => !!expire);
+    expire();
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(response(attached, 1)).toBeUndefined();
+    networkGate.release();
+    await eventually(() => response(attached, 1) !== undefined);
+    expect(response(attached, 1)).toEqual({ id: 1, ok: true, value: { remember: "failed", reason: "unavailable" } });
+    await host.stop();
+  });
+
+  it("cancels a real pending remember write at the host deadline", async () => {
+    const session = new FakeSession();
+    session.phase = "locked";
+    const gate = deferred();
+    const account = "11111111-1111-7111-8111-111111111111";
+    const vault = "33333333-3333-7333-8333-333333333333";
+    const identity = JSON.stringify({ metadata: { vaultId: vault } });
+    let requests = 0;
+    const fetcher = vi.fn(async input => {
+      requests++;
+      await gate.promise;
+      return new Response(JSON.stringify(new URL(String(input)).pathname.endsWith("app-session")
+        ? { signed_in: true, account_id: account }
+        : { account_id: account, vault_id: vault }));
+    }) as unknown as typeof fetch;
+    const cache = new RememberedUnlock(`host-${crypto.randomUUID()}`, { origin: "https://peppy.test", fetch: fetcher, crypto });
+    const controller = new AbortController();
+    let pending!: ReturnType<typeof cache.remember>;
+    session.unlock = async phrase => { session.phase = "ready"; pending = cache.remember(identity, phrase, controller.signal); };
+    Object.assign(session, { getRememberOutcome: () => pending, cancelRememberOutcome: () => controller.abort() });
+    const host = new BrowserWorkerHost({ locks: locks(), boot: async () => session });
+    const attached = port();
+    await host.attach(attached);
+    let expire!: () => void;
+    const realTimeout = globalThis.setTimeout;
+    vi.spyOn(globalThis, "setTimeout").mockImplementation(((callback: TimerHandler, delay?: number, ...args: unknown[]) => {
+      if (delay === 5_000 && requests > 0) { expire = callback as () => void; return 0 as unknown as ReturnType<typeof setTimeout>; }
+      return realTimeout(callback, delay, ...args);
+    }) as typeof setTimeout);
+    attached.emit({ id: 1, command: "unlock", args: { passphrase: "secret", remember: true } });
+    await eventually(() => !!expire);
+    expire();
+    await eventually(() => response(attached, 1) !== undefined);
+    expect(response(attached, 1)).toEqual({ id: 1, ok: true, value: { remember: "failed", reason: "unavailable" } });
+    gate.release();
+    await expect(cache.recover(identity)).resolves.toBeUndefined();
+    await host.stop();
+  });
+
+  it("broadcasts after a rejected manual unlock releases the guard", async () => {
+    const session = new FakeSession();
+    session.phase = "locked";
+    session.unlock = async () => { throw new CoreRejectedError("unlock-failed"); };
+    const host = new BrowserWorkerHost({ locks: locks(), boot: async () => session });
+    const first = port();
+    const second = port();
+    await host.attach(first);
+    await host.attach(second);
+    first.emit({ id: 1, command: "unlock", args: { passphrase: "wrong" } });
+    await eventually(() => response(first, 1) !== undefined);
+    expect(response(first, 1)).toMatchObject({ ok: false, error: { code: "unlock-failed" } });
+    expect(second.messages).toContainEqual({ event: "changed" });
+    expect(session.phase).toBe("locked");
+    await host.stop();
+  });
+
+  it("returns skipped after unlocking a pending epoch", async () => {
+    const unlockNewEpoch = vi.fn(async () => undefined);
+    const network = { start: async () => undefined, stop: async () => undefined, epochStatus: () => "needs-unlock", unlockNewEpoch } as unknown as import("./host.js").BrowserNetwork;
+    const host = new BrowserWorkerHost({ locks: locks(), boot: async () => new FakeSession(), network });
+    const attached = port();
+    await host.attach(attached);
+    attached.emit({ id: 1, command: "unlock", args: { passphrase: "secret" } });
+    await eventually(() => response(attached, 1) !== undefined);
+    expect(unlockNewEpoch).toHaveBeenCalledWith("secret");
+    expect(response(attached, 1)).toEqual({ id: 1, ok: true, value: { remember: "skipped" } });
+    await host.stop();
   });
 
   it("keeps offline-safe mutations available while retention negotiation is unresolved", async () => {

@@ -3,6 +3,7 @@ import { BrowserCore, CoreRejectedError, type CoreResult, type EmscriptenCoreMod
 import { type EmscriptenFilesystem } from "./filesystem.js";
 import { acquireWorkerOwner, type OwnerLockManager, type WorkerOwner } from "./owner.js";
 import { BrowserSession, BrowserSessionError, type BrowserSessionPhase } from "./session.js";
+import { type BrowserUnlockResult } from "./remembered-unlock.js";
 import { BrowserEnrollment, MCP_ENABLE_UNCONFIRMED_MESSAGE, type EnrollmentView, type InstanceManagement, type VaultInviteView, type VaultRequestView, type VaultSummary } from "./enrollment.js";
 import { BrowserScheduler, type SchedulerSyncProgress } from "./scheduler.js";
 import { OriginTransport, TransportError } from "./transport.js";
@@ -75,6 +76,8 @@ export interface HostSession {
   query(command: string, args: Record<string, unknown>): Promise<CoreResult>;
   mutate(command: string, args: Record<string, unknown>): Promise<CoreResult>;
   unlock(passphrase: string, signal?: AbortSignal, options?: { remember?: boolean }): Promise<void>;
+  getRememberOutcome?(): Promise<BrowserUnlockResult>;
+  cancelRememberOutcome?(): void;
   enroll(metadata: unknown, deviceToken: string, passphrase: string): Promise<void>;
   clearRememberedUnlock?(): Promise<void>;
   validateRememberedUnlock?(): Promise<void>;
@@ -90,6 +93,32 @@ export interface HostSession {
   previewAttachment?(id: string): Promise<string | undefined>;
   cleanupStagedDownload?(source: string): Promise<void>;
   readonly generation?: number;
+}
+
+const REMEMBER_OUTCOME_TIMEOUT_MS = 5_000;
+
+async function rememberOutcome(session: HostSession, requested: boolean): Promise<BrowserUnlockResult> {
+  if (!requested) return { remember: "skipped" };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const unavailable: BrowserUnlockResult = { remember: "failed", reason: "unavailable" };
+  try {
+    const result = session.getRememberOutcome?.() ?? Promise.resolve(unavailable);
+    const value = await Promise.race([
+      result,
+      new Promise<BrowserUnlockResult>(resolve => { timer = setTimeout(() => {
+        session.cancelRememberOutcome?.();
+        if (session.cancelRememberOutcome) void result.then(resolve, () => resolve(unavailable));
+        else resolve(unavailable);
+      }, REMEMBER_OUTCOME_TIMEOUT_MS); }),
+    ]);
+    if (value?.remember === "saved") return { remember: "saved" };
+    if (value?.remember === "failed" && (value.reason === "no-account-session" || value.reason === "unavailable")) return { remember: "failed", reason: value.reason };
+    return unavailable;
+  } catch {
+    return unavailable;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 export interface BrowserNetwork {
@@ -1206,8 +1235,12 @@ export class BrowserWorkerHost {
     }
     if (request.command === "unlock" && this.owner.owner.phase === "ready") {
       const passphrase = secretString(request.args, "passphrase");
-      if (!passphrase || !this.dependencies.network?.unlockNewEpoch) { port.postMessage({ id: request.id, ok: false, error: { code: "invalid-request", message: "The request is invalid." } }); return; }
-      try { await this.dependencies.network.unlockNewEpoch(passphrase); void this.startSearchIndexWhenReady(); port.postMessage({ id: request.id, ok: true, value: undefined }); this.changed(); this.dependencies.network.wake?.(); } catch (error) { port.postMessage({ id: request.id, ok: false, error: errorFor(error) }); }
+      if (!passphrase) { port.postMessage({ id: request.id, ok: false, error: { code: "invalid-request", message: "The request is invalid." } }); return; }
+      if (!this.dependencies.network?.epochStatus?.() || !this.dependencies.network.unlockNewEpoch) {
+        port.postMessage({ id: request.id, ok: true, value: { remember: "skipped" } });
+        return;
+      }
+      try { await this.dependencies.network.unlockNewEpoch(passphrase); void this.startSearchIndexWhenReady(); port.postMessage({ id: request.id, ok: true, value: { remember: "skipped" } }); this.changed(); this.dependencies.network.wake?.(); } catch (error) { port.postMessage({ id: request.id, ok: false, error: errorFor(error) }); }
       return;
     }
     if (request.command.startsWith("enrollment_")) {
@@ -1284,6 +1317,9 @@ export class BrowserWorkerHost {
       }
     }
     if (response.ok && command === "unlock") {
+      const outcome = rememberOutcome(this.owner.owner, request.args.remember === true);
+      this.changed();
+      // The remember deadline runs concurrently, but network startup must settle before any reply.
       try {
         await this.startNetwork();
       } catch (error) {
@@ -1292,7 +1328,9 @@ export class BrowserWorkerHost {
         await this.stop(error instanceof TransportError && error.kind === "revoked" ? "revoked" : "unavailable");
         return;
       }
+      response = { id: request.id, ok: true, value: await outcome };
     }
+    if (!response.ok && command === "unlock" && response.error.code !== "busy") this.changed();
     if (!this.ports.has(port)) return;
     port.postMessage(response);
     if (this.owner.owner.phase === "closed") {
@@ -1301,7 +1339,7 @@ export class BrowserWorkerHost {
     }
     const mediaSyncNoop = command === "media_sync_request" && response.ok && !mediaSyncRequestAccepted(response.value);
     const mutationChanged = command !== "advance_search_index" && command !== undefined && INVOCATIONS[command]?.mutation && !mediaSyncNoop && (response.ok || (!response.ok && response.error.code === "draft-moved"));
-    const successfulSideEffect = response.ok && (command === "unlock" || command === "publish_attachment" || command === "retry_attachment" || command === "retry_snapshot_import");
+    const successfulSideEffect = response.ok && (command === "publish_attachment" || command === "retry_attachment" || command === "retry_snapshot_import");
     const generationChanged = generation !== this.visibleGeneration();
     if (mutationChanged || successfulSideEffect || generationChanged) {
       this.changed();
