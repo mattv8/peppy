@@ -160,10 +160,11 @@ internal class DiagnosticsLog(
 
     suspend fun clear() {
         clearing.set(true)
-        val fresh = synchronized(lifecycleLock) {
-            generation.incrementAndGet()
-            val next = if (enabled.get()) Lifecycle(SyncDiagnostics.newRollup()) else null
-            lifecycle = next
+        // No lifecycle while the reset is in flight: owner tasks still queued from before must not start recording
+        // into files that are about to be deleted. The fresh lifecycle is published on the owner, after the deletes.
+        val reset = synchronized(lifecycleLock) {
+            val next = ClearReset(generation.incrementAndGet(), if (enabled.get()) Lifecycle(SyncDiagnostics.newRollup()) else null)
+            lifecycle = null
             next
         }
         records.clear()
@@ -174,16 +175,28 @@ internal class DiagnosticsLog(
                 failed = deleteContents(shareDirectory) || failed
                 retentions.forEach(Retention::measure)
                 repaired = true
+                publishReset(reset)
                 beginRecordingOnOwner()
                 publish(if (failed) DiagnosticsError.CLEAR else null)
             }
         } finally {
-            // Counts taken during the reset went to the previous object, so they are never exported. The fresh object
-            // is installed only after the reset, and only while it still belongs to the current lifecycle.
             clearing.set(false)
             synchronized(lifecycleLock) {
-                if (lifecycle === fresh) fresh?.rollup?.let(SyncDiagnostics::installRollup)
+                // A hand-off that was rejected or whose body failed never published the reset; publish it here, unless a
+                // newer generation has replaced it. Then install the fresh counter object, but only while it is current.
+                if (lifecycle == null && generation.get() == reset.generation) lifecycle = reset.fresh
+                if (lifecycle === reset.fresh) reset.fresh?.rollup?.let(SyncDiagnostics::installRollup)
             }
+        }
+    }
+
+    /** The generation a clear created, and the lifecycle it will publish once its files are deleted. */
+    private class ClearReset(val generation: Long, val fresh: Lifecycle?)
+
+    /** Owner thread, inside clear: publishes the reset's lifecycle only while its generation is still current. */
+    private fun publishReset(reset: ClearReset) {
+        synchronized(lifecycleLock) {
+            if (generation.get() == reset.generation && enabled.get()) lifecycle = reset.fresh
         }
     }
 

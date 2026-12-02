@@ -8,6 +8,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -289,6 +291,46 @@ class DiagnosticsRollupSummaryTest {
         val lines = summaryCurrent.readLines()
         assertEquals(listOf(POST_CLEAR_MS), samplesIn(lines).map { fieldsOf(it).getValue(WINDOW) })
         assertTrue(countRows(lines, KIND_ENQUEUE).isEmpty())
+    }
+
+    @Test fun clearQueuedBehindAParkedOwnerTaskLeavesOnlyTheReEmittedSessionStart() {
+        val log = log()
+        withRecording(log) {
+            log.setEnabled(true)
+            SyncDiagnostics.record(SyncTraceEvent.GATEWAY_ENQUEUE, SyncTraceField.REASON to PRODUCER_REASON)
+            runBlocking { log.export() }
+            val release = blockOwner(log)
+            runBlocking {
+                // UNDISPATCHED: clear runs here up to its suspension in onOwner, so its task is queued behind the parked one.
+                val clearing = async(start = CoroutineStart.UNDISPATCHED) { log.clear() }
+                release.countDown()
+                clearing.await()
+            }
+        }
+
+        assertEquals(listOf("summary-current.log"), retainedDirectory.listFiles().orEmpty().map(File::getName))
+        val lines = summaryCurrent.readLines()
+        assertEquals(1, lines.size)
+        assertTrue(lines.single().startsWith("event=31 "))
+        assertTrue(shareDirectory.listFiles().orEmpty().isEmpty())
+    }
+
+    @Test fun disablingWhileAClearIsParkedWritesNothingAndLeavesNoRetainedFile() {
+        val log = log()
+        withRecording(log) {
+            log.setEnabled(true)
+            SyncDiagnostics.record(SyncTraceEvent.GATEWAY_ENQUEUE, SyncTraceField.REASON to PRODUCER_REASON)
+            runBlocking { log.export() }
+            val release = blockOwner(log)
+            runBlocking {
+                val clearing = async(start = CoroutineStart.UNDISPATCHED) { log.clear() }
+                log.setEnabled(false)
+                release.countDown()
+                clearing.await()
+            }
+        }
+
+        assertTrue(retainedDirectory.listFiles().orEmpty().none(File::isFile))
     }
 
     @Test fun delayedSessionTaskAfterDisableWritesNothing() {
