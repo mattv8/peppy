@@ -2,7 +2,8 @@ const STORAGE_KEY = "peppy.hosted-app-auth.v1";
 const RANDOM_BYTES = 32;
 
 export type HostedWebConfig = { apiOrigin: string; accountUrl: string };
-type PendingAuthorization = { verifier: string; state: string; retriedAfterSignIn: boolean };
+type PendingAuthorization = { verifier: string; state: string; retriedAfterSignIn: boolean; mcpAuthorize?: string };
+const MCP_AUTHORIZE_ID = /^[A-Za-z0-9_-]{16,64}$/;
 
 function base64Url(bytes: Uint8Array): string {
   let binary = "";
@@ -25,7 +26,7 @@ function readPending(): PendingAuthorization | undefined {
     const parsed: unknown = JSON.parse(sessionStorage.getItem(STORAGE_KEY) ?? "");
     if (!parsed || typeof parsed !== "object") return undefined;
     const value = parsed as Partial<PendingAuthorization>;
-    return typeof value.verifier === "string" && value.verifier.length === 43 && typeof value.state === "string" && value.state.length === 43 && typeof value.retriedAfterSignIn === "boolean" ? value as PendingAuthorization : undefined;
+    return typeof value.verifier === "string" && value.verifier.length === 43 && typeof value.state === "string" && value.state.length === 43 && typeof value.retriedAfterSignIn === "boolean" && (value.mcpAuthorize === undefined || (typeof value.mcpAuthorize === "string" && MCP_AUTHORIZE_ID.test(value.mcpAuthorize))) ? value as PendingAuthorization : undefined;
   } catch { return undefined; }
 }
 
@@ -54,11 +55,20 @@ export async function fetchHostedWebConfig(signal?: AbortSignal): Promise<Hosted
 export async function beginHostedAuthorization(config: HostedWebConfig, retryAfterSignIn = false): Promise<void> {
   const verifier = randomValue();
   const state = randomValue();
-  writePending({ verifier, state, retriedAfterSignIn: retryAfterSignIn });
+  const requested = new URL(location.href).searchParams.get("mcp_authorize");
+  const mcpAuthorize = requested && MCP_AUTHORIZE_ID.test(requested) ? requested : retryAfterSignIn ? readPending()?.mcpAuthorize : undefined;
   const authorize = new URL("/hosted/v1/web/app-authorize", config.accountUrl);
-  authorize.searchParams.set("challenge", await challengeFor(verifier));
+  const challenge = await challengeFor(verifier);
+  authorize.searchParams.set("challenge", challenge);
   authorize.searchParams.set("state", state);
-  location.assign(authorize.toString());
+  const pending = { verifier, state, retriedAfterSignIn: retryAfterSignIn, ...(mcpAuthorize ? { mcpAuthorize } : {}) };
+  writePending(pending);
+  try {
+    location.assign(authorize.toString());
+  } catch (error) {
+    if (sessionStorage.getItem(STORAGE_KEY) === JSON.stringify(pending)) clearHostedAuthorization();
+    throw error;
+  }
 }
 
 export async function exchangeHostedCallback(onSession: (csrf: string) => Promise<void>): Promise<"none" | "complete" | "retry"> {
@@ -68,6 +78,7 @@ export async function exchangeHostedCallback(onSession: (csrf: string) => Promis
   const state = url.searchParams.get("state");
   const pending = readPending();
   history.replaceState(null, "", `${url.pathname}${url.hash}`);
+  if (pending?.mcpAuthorize) history.replaceState(null, "", `${url.pathname}?mcp_authorize=${pending.mcpAuthorize}${url.hash}`);
   if (!pending || state !== pending.state) {
     clearHostedAuthorization();
     return "retry";
