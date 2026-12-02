@@ -1359,12 +1359,18 @@ select:focus-visible {
   margin: 0;
   padding: 16px;
   border: 0;
-  background: transparent;
+  background: var(--peppy-backdrop-veil, rgba(0, 0, 0, 0.5));
+  -webkit-backdrop-filter: var(--peppy-backdrop-filter, none);
+  backdrop-filter: var(--peppy-backdrop-filter, none);
   color: var(--peppy-text-primary);
   overflow: hidden;
 }
 .peppy-modal[open] { display: grid; place-items: center; }
-.peppy-modal::backdrop { background: var(--peppy-backdrop, rgba(0, 0, 0, 0.4)); }
+.peppy-modal::backdrop { background: transparent; }
+:root:has([data-bridge-mode="native"][data-platform="linux"]) .peppy-modal {
+  --peppy-backdrop-veil: var(--peppy-backdrop-opaque, rgba(12, 12, 14, 0.92));
+  --peppy-backdrop-filter: none;
+}
 .peppy-modal-panel {
   display: grid;
   gap: 12px;
