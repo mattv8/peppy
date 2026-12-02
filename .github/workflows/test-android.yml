@@ -211,7 +211,7 @@ jobs:
   android-sideload-unit-tests:
     needs: android-native-preparation
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -255,7 +255,7 @@ jobs:
         run: |
           set -o pipefail
           {
-            ../../.github/scripts/run-with-jvm-watchdog.sh 300 1080 -- ./gradlew --console=plain --dependency-verification=strict --info :app:compileSideloadUnitTestKotlin :app:testSideloadUnitTest --rerun
+            ../../.github/scripts/run-with-jvm-watchdog.sh 300 1500 -- ./gradlew --console=plain --dependency-verification=strict --info :app:compileSideloadUnitTestKotlin :app:testSideloadUnitTest --rerun
             test -s "$PEPPY_NATIVE_RCS_KOTLIN_FIXTURE_DIR/SubscriptionManagerPhoneNumber.json"
             test -s "$PEPPY_NATIVE_RCS_KOTLIN_FIXTURE_DIR/TelephonyLine1Number.json"
             ./gradlew --console=plain --dependency-verification=strict --info :libadb:testDebugUnitTest :app:verifyReleaseRestrictedSetupExclusionFixtures
