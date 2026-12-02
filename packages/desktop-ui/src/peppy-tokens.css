@@ -68,7 +68,11 @@
   --peppy-duration-slow: 250ms;
   --peppy-ease-out: cubic-bezier(0, 0, 0.2, 1);
   --peppy-ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
-  --peppy-backdrop: rgba(0, 0, 0, 0.4);
+  --peppy-backdrop-blur: 18px;
+  --peppy-backdrop-tint: rgba(10, 10, 12, 0.28);
+  --peppy-backdrop-opaque: rgba(12, 12, 14, 0.92);
+  --peppy-backdrop-veil: var(--peppy-backdrop-opaque, rgba(12, 12, 14, 0.92));
+  --peppy-backdrop-filter: none;
   --peppy-danger-hover: #c42b1c;
   --peppy-danger-text: #fff;
   --peppy-titlebar-height: 40px;
@@ -128,7 +132,10 @@
   --peppy-shadow-2: 0 1px 4px rgba(0, 0, 0, 0.06);
   --peppy-shadow-3: 0 4px 20px rgba(0, 0, 0, 0.12), 0 1px 4px rgba(0, 0, 0, 0.08);
   --peppy-shadow-floating: var(--peppy-shadow-3);
-  --peppy-backdrop: rgba(0, 0, 0, 0.35);
+  --peppy-backdrop-tint: rgba(250, 250, 252, 0.22);
+  --peppy-backdrop-opaque: rgba(240, 240, 242, 0.94);
+  --peppy-backdrop-veil: var(--peppy-backdrop-opaque, rgba(240, 240, 242, 0.94));
+  --peppy-backdrop-filter: none;
 }
 .theme-dark {
   color-scheme: dark;
@@ -180,7 +187,10 @@
     --peppy-shadow-2: 0 1px 4px rgba(0, 0, 0, 0.06);
     --peppy-shadow-3: 0 4px 20px rgba(0, 0, 0, 0.12), 0 1px 4px rgba(0, 0, 0, 0.08);
     --peppy-shadow-floating: var(--peppy-shadow-3);
-    --peppy-backdrop: rgba(0, 0, 0, 0.35);
+    --peppy-backdrop-tint: rgba(250, 250, 252, 0.22);
+    --peppy-backdrop-opaque: rgba(240, 240, 242, 0.94);
+    --peppy-backdrop-veil: var(--peppy-backdrop-opaque, rgba(240, 240, 242, 0.94));
+    --peppy-backdrop-filter: none;
   }
 }
 @supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
@@ -190,6 +200,8 @@
   .theme-dark {
     --peppy-glass-surface: var(--peppy-glass-tint);
     --peppy-glass-backdrop-filter: blur(var(--peppy-glass-blur));
+    --peppy-backdrop-veil: var(--peppy-backdrop-tint, rgba(10, 10, 12, 0.28));
+    --peppy-backdrop-filter: blur(var(--peppy-backdrop-blur, 18px)) saturate(1.1);
   }
 }
 @media (prefers-reduced-transparency: reduce) {
@@ -199,6 +211,8 @@
   .theme-dark {
     --peppy-glass-surface: var(--peppy-glass-fallback);
     --peppy-glass-backdrop-filter: none;
+    --peppy-backdrop-veil: var(--peppy-backdrop-opaque, rgba(12, 12, 14, 0.92));
+    --peppy-backdrop-filter: none;
   }
 }
 @media (forced-colors: active) {
@@ -249,7 +263,9 @@
     --peppy-shadow-2: 0 0 transparent;
     --peppy-shadow-3: 0 0 transparent, 0 0 transparent;
     --peppy-shadow-floating: var(--peppy-shadow-3);
-    --peppy-backdrop: Canvas;
+    --peppy-backdrop-opaque: Canvas;
+    --peppy-backdrop-veil: Canvas;
+    --peppy-backdrop-filter: none;
     --peppy-danger-hover: Highlight;
     --peppy-danger-text: HighlightText;
   }
