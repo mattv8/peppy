@@ -151,6 +151,10 @@ Event and field numbers are defined in [SyncDiagnostics.kt](../../apps/android/a
 | `event=22` | Socket state. `29=7` is connected, `29=8` is reconnecting. |
 | `event=14` | Gateway pass end. `28` is 1 success, 2 retry, 3 failure, 4 throw. |
 | `event=27` | Google Messages link event. `29` is a reason from [GoogleMessagesLinkDiagnostics.kt](../../apps/android/app/src/main/java/dev/peppy/mobile/diagnostics/GoogleMessagesLinkDiagnostics.kt). |
+| `event=35` with `96` | One dispatch per transport, written after each dispatch. `96` is 1 SMS or 2 MMS. `97` is submitted, `98` refused. `99` is waiting, the legend's `deferred_or_without_usable_permit`: commands deferred in that dispatch or without a usable permit. It includes `already_attempted` (11), which can mean core failed a late command at permit time. It is not a count of commands still pending. |
+| `event=36` with `96` | One record per transport and wait reason whose count is above zero. `29` is the reason and `19` the count. |
+
+Wait reasons (`29` on event 36): 1 `permission_missing`, 2 `route_unresolved`, 3 `mms_disabled`, 4 `earlier_in_thread`, 5 `pdu_unavailable`, 6 `body_unreadable`, 7 `preparation_failed`, 8 `route_changed`, 9 `effect_not_permitted`, 10 `permit_invalid`. Codes 11 to 28 mirror the native permit states other than `PERMIT`: 11 `already_attempted`, 12 `not_received`, 13 `stale_epoch`, 14 `epoch_not_active`, 15 `media_unavailable`, 16 `historical`, 17 `cancellation_requested`, 18 `restore_guarded`, 19 `route_unavailable`, 20 `unknown_route`, 21 `mapping_unproven`, 22 `carrier_only_proof_unavailable`, 23 `group_members_changed`, 24 `group_update_required`, 25 `group_withdrawn`, 26 `group_create_unconfirmed`, 27 `group_create_not_rcs`, 28 `group_create_pending`.
 
 Timestamps are elapsed time since boot, not wall time. Anchor them to the export file's modification time: the last record is close to the export.
 
@@ -170,7 +174,7 @@ Interpret it with these limits in mind:
 
 - A run of buckets with only `http_fail` means Peppy could not reach its server. A send requested from another device cannot reach the phone during that time. It also shows the phone's connectivity was poor, which is useful corroboration when a carrier send failed in the same period.
 - A dispatch phase with long wall time and a few milliseconds of CPU was waiting on the core client lock, usually behind SMS capture. It was not composing or sending.
-- The export does not record how many commands were submitted, refused, or left waiting. `GatewayWork` discards those counts. Never report them as zero.
+- Events 35 and 36 record how many commands each dispatch phase submitted and refused, how many were waiting (see `99` in the table, which is not a pending count), and why each waiting command waited. Each waiting command counts under one reason. A command that an earlier budget or effect gate stopped before examination is not counted. Both records are written only while Diagnostics is on, carry no IDs or message content, and are covered by unit tests only; their output on a phone is not established. Do not report a missing count as zero.
 - A successful dispatch phase means the phase returned. It is not evidence that anything was sent.
 
 Limits of inspection on a release build:

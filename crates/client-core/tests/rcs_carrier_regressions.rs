@@ -1582,6 +1582,240 @@ fn exceptions_require_current_native_route_on_the_original_sim() {
     }
 }
 
+#[test]
+fn live_gateway_receipt_never_overwrites_an_existing_receipt_time() {
+    let mut lab = Lab::new(PEER);
+    let queued = lab
+        .sender
+        .queue_send(
+            OutgoingSms {
+                conversation_id: lab.conversation,
+                recipients: vec![PEER.into()],
+                body: "carrier".into(),
+            },
+            GatewayRoute::Carrier {
+                gateway_device_id: lab.gateway_config.device_id,
+                subscription_id: SIM.into(),
+            },
+        )
+        .unwrap();
+    let key = format!("carrier_gateway_receipt_at_ms_v1/{}", queued.command_id);
+    encrypted_connection(&lab.gateway_config)
+        .execute("INSERT INTO metadata(k,v) VALUES(?,'1000')", [&key])
+        .unwrap();
+    lab.server.upload(&lab.sender);
+    lab.server.sync(&lab.gateway);
+    assert_eq!(lab.metadata(&key).as_deref(), Some("1000"));
+}
+
+#[test]
+fn old_gateway_receipts_fail_before_carrier_submission() {
+    for automatic in [false, true] {
+        for group in [false, true] {
+            let mut lab = Lab::new(PEER);
+            lab.book("home", "US");
+            lab.link();
+            let command = if group {
+                lab.group(&[PEER, OTHER])
+            } else {
+                lab.command("22345", SIM)
+            };
+            let receipt_at = 1_000_i64;
+            let now = receipt_at + 6 * 60 * 60 * 1000 + 1;
+            encrypted_connection(&lab.gateway_config).execute(
+                "UPDATE send_status SET status_at_ms=? WHERE command_id=? AND producer_device_id=? AND state='persisted_gateway'",
+                rusqlite::params![receipt_at, command.to_string(), lab.gateway_config.device_id.to_string()],
+            ).unwrap();
+            assert_eq!(
+                encrypted_connection(&lab.gateway_config)
+                    .execute(
+                        "UPDATE metadata SET v=? WHERE k=?",
+                        rusqlite::params![
+                            receipt_at.to_string(),
+                            format!("carrier_gateway_receipt_at_ms_v1/{command}")
+                        ],
+                    )
+                    .unwrap(),
+                1
+            );
+            lab.gateway
+                .verify_rcs_group_route(&observation(PEER, 0, 2, now), now)
+                .unwrap();
+            if automatic {
+                assert_eq!(
+                    lab.automatic(command, now),
+                    AutomaticPermitDecision::AlreadyAttempted(SendState::FailedBeforeSubmission)
+                );
+            } else {
+                assert_eq!(
+                    lab.permit(command, now),
+                    PermitDecision::AlreadyAttempted(SendState::FailedBeforeSubmission)
+                );
+            }
+            let state: String = encrypted_connection(&lab.gateway_config)
+                .query_row(
+                    "SELECT state FROM send_status WHERE command_id=? AND producer_device_id=?",
+                    rusqlite::params![
+                        command.to_string(),
+                        lab.gateway_config.device_id.to_string()
+                    ],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(state, "failed_before_submission");
+            let attempt: (String, String, i64) = encrypted_connection(&lab.gateway_config)
+                .query_row(
+                    "SELECT state,finalized_transport,COUNT(*) FROM attempts WHERE command_id=?",
+                    [command.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                attempt,
+                ("failed_before_submission".into(), "carrier".into(), 1)
+            );
+            assert_eq!(
+                lab.permit(command, now),
+                PermitDecision::AlreadyAttempted(SendState::FailedBeforeSubmission)
+            );
+            assert_eq!(
+                lab.automatic(command, now),
+                AutomaticPermitDecision::AlreadyAttempted(SendState::FailedBeforeSubmission)
+            );
+            lab.server.upload(&lab.gateway);
+            lab.server.sync(&lab.sender);
+            assert!(
+                lab.sender
+                    .messages(lab.conversation)
+                    .unwrap()
+                    .iter()
+                    .any(|message| message.send_state == Some(SendState::FailedBeforeSubmission))
+            );
+            assert!(
+                !lab.gateway
+                    .pending_commands()
+                    .unwrap()
+                    .iter()
+                    .any(|pending| pending.command_id == command)
+            );
+        }
+    }
+}
+
+#[test]
+fn carrier_receipt_age_boundary_and_missing_or_future_time_still_permit() {
+    for automatic in [false, true] {
+        for group in [false, true] {
+            for receipt in [Some(1_000), None, Some(30_000_000)] {
+                let mut lab = Lab::new(PEER);
+                lab.book("home", "US");
+                lab.link();
+                let command = if group {
+                    lab.group(&[PEER, OTHER])
+                } else {
+                    lab.command("22345", SIM)
+                };
+                let now = 1_000 + 6 * 60 * 60 * 1000;
+                assert_eq!(encrypted_connection(&lab.gateway_config).execute(
+                    "UPDATE send_status SET status_at_ms=? WHERE command_id=? AND producer_device_id=? AND state='persisted_gateway'",
+                    rusqlite::params![receipt, command.to_string(), lab.gateway_config.device_id.to_string()],
+                ).unwrap(), 1);
+                let db = encrypted_connection(&lab.gateway_config);
+                let key = format!("carrier_gateway_receipt_at_ms_v1/{command}");
+                if let Some(receipt) = receipt {
+                    db.execute(
+                        "UPDATE metadata SET v=? WHERE k=?",
+                        rusqlite::params![receipt.to_string(), key],
+                    )
+                    .unwrap();
+                } else {
+                    db.execute("DELETE FROM metadata WHERE k=?", [key]).unwrap();
+                }
+                lab.gateway
+                    .verify_rcs_group_route(&observation(PEER, 0, 2, now), now)
+                    .unwrap();
+                if automatic {
+                    assert!(matches!(
+                        lab.automatic(command, now),
+                        AutomaticPermitDecision::Carrier(_)
+                    ));
+                } else {
+                    assert!(matches!(
+                        lab.permit(command, now),
+                        PermitDecision::Permit(_)
+                    ));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn legacy_receipt_fallback_is_scoped_to_the_local_gateway() {
+    for automatic in [false, true] {
+        for group in [false, true] {
+            for receipt_case in ["own", "absent", "foreign"] {
+                let mut lab = Lab::new(PEER);
+                lab.book("home", "US");
+                lab.link();
+                let command = if group {
+                    lab.group(&[PEER, OTHER])
+                } else {
+                    lab.command("22345", SIM)
+                };
+                let db = encrypted_connection(&lab.gateway_config);
+                db.execute(
+                    "DELETE FROM metadata WHERE k=?",
+                    [format!("carrier_gateway_receipt_at_ms_v1/{command}")],
+                )
+                .unwrap();
+                if receipt_case == "own" {
+                    db.execute("UPDATE send_status SET status_at_ms=1000 WHERE command_id=? AND producer_device_id=?", rusqlite::params![command.to_string(), lab.gateway_config.device_id.to_string()]).unwrap();
+                } else {
+                    db.execute(
+                        "DELETE FROM send_status WHERE command_id=? AND producer_device_id=?",
+                        rusqlite::params![
+                            command.to_string(),
+                            lab.gateway_config.device_id.to_string()
+                        ],
+                    )
+                    .unwrap();
+                    if receipt_case == "foreign" {
+                        db.execute("INSERT INTO send_status(command_id,producer_device_id,producer_sequence,state,status_at_ms) VALUES(?, ?, 1, 'persisted_gateway', 1000)", rusqlite::params![command.to_string(), DeviceId::new().to_string()]).unwrap();
+                    }
+                }
+                let now = 1000 + CARRIER_LATE_SEND_LIMIT_MS + 1;
+                lab.gateway
+                    .verify_rcs_group_route(&observation(PEER, 0, 2, now), now)
+                    .unwrap();
+                if automatic {
+                    let decision = lab.automatic(command, now);
+                    if receipt_case == "own" {
+                        assert_eq!(
+                            decision,
+                            AutomaticPermitDecision::AlreadyAttempted(
+                                SendState::FailedBeforeSubmission
+                            )
+                        );
+                    } else {
+                        assert!(matches!(decision, AutomaticPermitDecision::Carrier(_)));
+                    }
+                } else {
+                    let decision = lab.permit(command, now);
+                    if receipt_case == "own" {
+                        assert_eq!(
+                            decision,
+                            PermitDecision::AlreadyAttempted(SendState::FailedBeforeSubmission)
+                        );
+                    } else {
+                        assert!(matches!(decision, PermitDecision::Permit(_)));
+                    }
+                }
+            }
+        }
+    }
+}
+
 // Guards c6708d78 / F4: one regular number is not a short code; multiple SMS recipients are
 // refused by the public queue API before any command can reach admission.
 #[test]

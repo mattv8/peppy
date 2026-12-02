@@ -398,6 +398,87 @@ fn group_create_rejects_mismatched_members_even_at_current_revision() {
 }
 
 #[test]
+fn refused_then_unlinked_group_uses_original_receipt_for_late_guard() {
+    for automatic in [false, true] {
+        for late in [false, true] {
+            let mut group = Group::new(true);
+            group.send(&[ALEX, SAM]);
+            let now = now_ms();
+            group.ingest(&snapshot(vec![group_at(GOOGLE, &[ALEX, SAM], now)]), now);
+            let (_, command) = group.send_with(&[ALEX, SAM], false, Some(1));
+            let receipt: i64 = gateway_connection(&group.gateway_database)
+                .query_row(
+                    "SELECT status_at_ms FROM send_status WHERE command_id=? AND producer_device_id=? AND state='persisted_gateway'",
+                    rusqlite::params![command.to_string(), group.gateway_device.to_string()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let durable_receipt: String = gateway_connection(&group.gateway_database)
+                .query_row(
+                    "SELECT v FROM metadata WHERE k=?",
+                    [format!("carrier_gateway_receipt_at_ms_v1/{command}")],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(durable_receipt, receipt.to_string());
+            assert_eq!(
+                group
+                    .gateway
+                    .verify_rcs_group_observation(&observation(&[ALEX, SAM, LEE], now), now)
+                    .unwrap(),
+                GroupProofOutcome::MembersChanged
+            );
+            assert!(matches!(
+                group.gateway.begin_send_attempt_at(command, now).unwrap(),
+                PermitDecision::Blocked(PermitBlock::GroupRefused(_))
+            ));
+            group
+                .gateway
+                .record_rcs_link_lifecycle(
+                    RcsCapabilityState::Unlinked,
+                    false,
+                    false,
+                    false,
+                    now + 1,
+                    now + 1,
+                )
+                .unwrap();
+            group
+                .gateway
+                .record_rcs_explicit_unlink_completed(now + 2, now + 2)
+                .unwrap();
+            let at = receipt + CARRIER_LATE_SEND_LIMIT_MS + if late { 1 } else { -1 };
+            if automatic {
+                let decision = group
+                    .gateway
+                    .begin_automatic_send_attempt(command, None, at)
+                    .unwrap();
+                if late {
+                    assert_eq!(
+                        decision,
+                        AutomaticPermitDecision::AlreadyAttempted(
+                            SendState::FailedBeforeSubmission
+                        )
+                    );
+                } else {
+                    assert!(matches!(decision, AutomaticPermitDecision::Carrier(_)));
+                }
+            } else {
+                let decision = group.gateway.begin_send_attempt_at(command, at).unwrap();
+                if late {
+                    assert_eq!(
+                        decision,
+                        PermitDecision::AlreadyAttempted(SendState::FailedBeforeSubmission)
+                    );
+                } else {
+                    assert!(matches!(decision, PermitDecision::Permit(_)));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn mapped_group_carrier_requires_explicit_unlink_completion() {
     let mut group = Group::new(true);
     let (_, command) = group.send(&[ALEX, SAM]);
@@ -829,6 +910,484 @@ fn a_create_pending_group_text_sends_over_rcs_once_the_created_group_goes_live()
     assert_eq!(committed.target.class, NativeRcsTargetClass::Group);
     assert!(!group.pending(command));
     assert!(carrier_never_permits(&group.carrier(command)));
+}
+
+#[test]
+fn pending_group_probes_are_filtered_by_subscription() {
+    let mut group = Group::new(true);
+    let (first_conversation, first) = group.send(&[ALEX, SAM]);
+    let (second_conversation, second) = group.send(&[ALEX, LEE]);
+    create_with(&group, first_conversation, first, r#"{"code":"not_rcs"}"#);
+    create_with(&group, second_conversation, second, r#"{"code":"not_rcs"}"#);
+    let (unproven_conversation, _) = group.send(&[SAM, LEE]);
+    let unproven = group
+        .sender
+        .queue_mms(
+            OutgoingMms {
+                conversation_id: unproven_conversation,
+                recipients: vec![SAM.into(), LEE.into()],
+                body: "quick reply".into(),
+                attachment_ids: Vec::new(),
+                subject: None,
+            },
+            GatewayRoute::Carrier {
+                gateway_device_id: group.gateway_device,
+                subscription_id: SUBSCRIPTION.into(),
+            },
+        )
+        .unwrap();
+    group.server.upload(&group.sender);
+    group.server.sync(&group.gateway);
+    gateway_connection(&group.gateway_database).execute(
+        "UPDATE command_ledger SET subscription_id='android-subscription-8' WHERE command_id IN (?,?)",
+        rusqlite::params![first.to_string(), unproven.command_id.to_string()],
+    ).unwrap();
+    let pending = group
+        .gateway
+        .pending_group_carrier_route_at(SUBSCRIPTION, now_ms() + 31_000)
+        .unwrap();
+    assert_eq!(
+        pending
+            .probes
+            .iter()
+            .map(|probe| probe.command_id)
+            .collect::<Vec<_>>(),
+        vec![second]
+    );
+    assert_eq!(pending.unproven, 0);
+    assert!(
+        group
+            .gateway
+            .pending_group_carrier_route_at("", now_ms())
+            .unwrap()
+            .probes
+            .is_empty()
+    );
+}
+
+#[test]
+fn all_pending_group_probes_are_listed_in_order_without_a_cap() {
+    let mut group = Group::new(true);
+    let mut commands = Vec::new();
+    for index in 0..17 {
+        let member = format!("+1415555{:04}", 3000 + index);
+        let (conversation, command) = group.send(&[ALEX, &member]);
+        create_with(&group, conversation, command, r#"{"code":"not_rcs"}"#);
+        commands.push(command);
+    }
+    let pending = group
+        .gateway
+        .pending_group_carrier_route_at(SUBSCRIPTION, now_ms() + 31_000)
+        .unwrap();
+    assert_eq!(
+        pending
+            .probes
+            .iter()
+            .map(|probe| probe.command_id)
+            .collect::<Vec<_>>(),
+        commands
+    );
+}
+
+#[test]
+fn not_rcs_group_with_stale_route_requests_a_route_probe() {
+    for automatic in [false, true] {
+        let mut group = Group::new(true);
+        let (conversation, command) = group.send(&[ALEX, SAM]);
+        let now = now_ms();
+        group
+            .gateway
+            .begin_rcs_group_create(conversation, command, now)
+            .unwrap();
+        group
+            .gateway
+            .commit_rcs_group_create(command, r#"{"code":"not_rcs"}"#)
+            .unwrap();
+        let stale = now + 31_000;
+        let counts = || {
+            let conn = gateway_connection(&group.gateway_database);
+            (
+                conn.query_row("SELECT COUNT(*) FROM metadata", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap(),
+                conn.query_row("SELECT COUNT(*) FROM outbox", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap(),
+            )
+        };
+        let before = counts();
+        let pending = group
+            .gateway
+            .pending_group_carrier_route_at(SUBSCRIPTION, stale)
+            .unwrap();
+        assert_eq!(counts(), before);
+        assert_eq!(pending.probes.len(), 1);
+        assert_eq!(pending.probes[0].command_id, command);
+        assert!(!group.pending(command));
+        assert!(matches!(
+            group.gateway.begin_send_attempt_at(command, stale).unwrap(),
+            PermitDecision::Blocked(PermitBlock::CarrierOnlyProofUnavailable)
+        ));
+        let before_refusal = counts();
+        let context = || {
+            gateway_connection(&group.gateway_database)
+                .query_row(
+                    "SELECT v FROM metadata WHERE k='rcs_mapping_context_v1'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap()
+        };
+        let previous_context = context();
+        let mut wrong_sim = observation(&[ALEX, SAM], stale);
+        wrong_sim.selected_sim_id = "android-subscription-8".into();
+        wrong_sim.carrier_binding.carrier_route_id = "android-subscription-8".into();
+        wrong_sim.carrier_binding.android_subscription_id = 8;
+        wrong_sim.outgoing.sim_payload.sim_number = 8;
+        wrong_sim.native_evidence.current_settings_sims[0]
+            .sim_payload
+            .sim_number = 8;
+        wrong_sim.context_revision = 2;
+        wrong_sim.carrier_binding.route_context_revision = 2;
+        wrong_sim.native_evidence.lifetime.context_revision = 2;
+        assert!(
+            !group
+                .gateway
+                .verify_group_carrier_route(command, &wrong_sim, stale)
+                .unwrap()
+        );
+        assert_eq!(counts(), before_refusal);
+        assert_eq!(context(), previous_context);
+        let mut incomplete = observation(&[ALEX, SAM], stale);
+        incomplete.native_evidence.current_settings_sims.clear();
+        incomplete.context_revision = 2;
+        incomplete.carrier_binding.route_context_revision = 2;
+        incomplete.native_evidence.lifetime.context_revision = 2;
+        assert!(
+            !group
+                .gateway
+                .verify_group_carrier_route(command, &incomplete, stale)
+                .unwrap()
+        );
+        assert_ne!(context(), previous_context);
+        assert!(matches!(
+            group.gateway.begin_send_attempt_at(command, stale).unwrap(),
+            PermitDecision::Blocked(PermitBlock::CarrierOnlyProofUnavailable)
+        ));
+        let mut fresh = observation(&[ALEX, SAM], stale);
+        fresh.context_revision = 2;
+        fresh.carrier_binding.route_context_revision = 2;
+        fresh.native_evidence.lifetime.context_revision = 2;
+        assert!(
+            group
+                .gateway
+                .verify_group_carrier_route(command, &fresh, stale)
+                .unwrap()
+        );
+        if automatic {
+            assert!(matches!(
+                group
+                    .gateway
+                    .begin_automatic_send_attempt(command, None, stale)
+                    .unwrap(),
+                AutomaticPermitDecision::Carrier(_)
+            ));
+            assert_eq!(
+                group
+                    .gateway
+                    .begin_automatic_send_attempt(command, None, stale)
+                    .unwrap(),
+                AutomaticPermitDecision::AlreadyAttempted(SendState::AttemptRecorded)
+            );
+        } else {
+            assert!(matches!(
+                group.gateway.begin_send_attempt_at(command, stale).unwrap(),
+                PermitDecision::Permit(_)
+            ));
+            assert_eq!(
+                group.gateway.begin_send_attempt_at(command, stale).unwrap(),
+                PermitDecision::AlreadyAttempted(SendState::AttemptRecorded)
+            );
+        }
+    }
+}
+
+#[test]
+fn one_route_proof_releases_two_not_rcs_groups_on_the_same_sim() {
+    for automatic in [false, true] {
+        let mut group = Group::new(true);
+        let now = now_ms();
+        let (first_conversation, first) = group.send(&[ALEX, SAM]);
+        let (second_conversation, second) = group.send(&[ALEX, LEE]);
+        for (conversation, command) in [(first_conversation, first), (second_conversation, second)]
+        {
+            group
+                .gateway
+                .begin_rcs_group_create(conversation, command, now)
+                .unwrap();
+            group
+                .gateway
+                .commit_rcs_group_create(command, r#"{"code":"not_rcs"}"#)
+                .unwrap();
+        }
+        let stale = now + 31_000;
+        let probes = group
+            .gateway
+            .pending_group_carrier_route_at(SUBSCRIPTION, stale)
+            .unwrap()
+            .probes;
+        assert_eq!(
+            probes
+                .iter()
+                .map(|probe| probe.command_id)
+                .collect::<Vec<_>>(),
+            vec![first, second]
+        );
+        assert!(
+            group
+                .gateway
+                .verify_group_carrier_route(first, &observation(&[ALEX, SAM], stale), stale)
+                .unwrap()
+        );
+        for command in [first, second] {
+            if automatic {
+                assert!(matches!(
+                    group
+                        .gateway
+                        .begin_automatic_send_attempt(command, None, stale)
+                        .unwrap(),
+                    AutomaticPermitDecision::Carrier(_)
+                ));
+                assert_eq!(
+                    group
+                        .gateway
+                        .begin_automatic_send_attempt(command, None, stale)
+                        .unwrap(),
+                    AutomaticPermitDecision::AlreadyAttempted(SendState::AttemptRecorded)
+                );
+            } else {
+                assert!(matches!(
+                    group.gateway.begin_send_attempt_at(command, stale).unwrap(),
+                    PermitDecision::Permit(_)
+                ));
+                assert_eq!(
+                    group.gateway.begin_send_attempt_at(command, stale).unwrap(),
+                    PermitDecision::AlreadyAttempted(SendState::AttemptRecorded)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_verified_group_route_expires_and_is_listed_again() {
+    let mut group = Group::new(true);
+    let (conversation, command) = group.send(&[ALEX, SAM]);
+    let now = now_ms();
+    group
+        .gateway
+        .begin_rcs_group_create(conversation, command, now)
+        .unwrap();
+    group
+        .gateway
+        .commit_rcs_group_create(command, r#"{"code":"not_rcs"}"#)
+        .unwrap();
+    let stale = now + 31_000;
+    assert!(
+        group
+            .gateway
+            .verify_group_carrier_route(command, &observation(&[ALEX, SAM], stale), stale)
+            .unwrap()
+    );
+    let expired = stale + 31_000;
+    assert_eq!(
+        group
+            .gateway
+            .pending_group_carrier_route_at(SUBSCRIPTION, expired)
+            .unwrap()
+            .probes[0]
+            .command_id,
+        command
+    );
+    assert!(matches!(
+        group
+            .gateway
+            .begin_automatic_send_attempt(command, None, expired)
+            .unwrap(),
+        AutomaticPermitDecision::Blocked(PermitBlock::CarrierOnlyProofUnavailable)
+    ));
+}
+
+#[test]
+fn a_group_without_a_create_answer_is_counted_as_unproven() {
+    let mut group = Group::new(true);
+    let (conversation, _) = group.send(&[ALEX, SAM]);
+    let queued = group
+        .sender
+        .queue_mms(
+            OutgoingMms {
+                conversation_id: conversation,
+                recipients: vec![ALEX.into(), SAM.into()],
+                body: "quick reply".into(),
+                attachment_ids: Vec::new(),
+                subject: None,
+            },
+            GatewayRoute::Carrier {
+                gateway_device_id: group.gateway_device,
+                subscription_id: SUBSCRIPTION.into(),
+            },
+        )
+        .unwrap();
+    group.server.upload(&group.sender);
+    group.server.sync(&group.gateway);
+    let pending = group
+        .gateway
+        .pending_group_carrier_route_at(SUBSCRIPTION, now_ms() + 31_000)
+        .unwrap();
+    assert!(pending.probes.is_empty());
+    assert_eq!(pending.unproven, 1);
+    assert!(!group.pending(queued.command_id));
+}
+
+#[test]
+fn group_attachment_route_probe_does_not_materialize_rcs_media() {
+    let mut group = Group::new(true);
+    let now = now_ms();
+    let picture = group._directory.path().join("route.png");
+    fs::write(
+        &picture,
+        [b"\x89PNG\r\n\x1a\n".as_slice(), &[1; 256]].concat(),
+    )
+    .unwrap();
+    let attachment = group
+        .sender
+        .prepare_attachment(&picture, "image/png", "route.png")
+        .unwrap()
+        .attachment_id;
+    let draft = group
+        .sender
+        .save_new_compose_draft(ComposeDraftUpdate {
+            group_name: None,
+            text: "picture".into(),
+            recipients: vec![ALEX.into(), SAM.into()],
+            attachment_ids: vec![attachment],
+            route: Some(GatewayRoute::Carrier {
+                gateway_device_id: group.gateway_device,
+                subscription_id: SUBSCRIPTION.into(),
+            }),
+        })
+        .unwrap();
+    let queued = group
+        .sender
+        .send_compose_draft_for_group(
+            draft.draft_id,
+            draft.revision,
+            GroupDraftSend {
+                group_name: Some("Weekend".into()),
+                expected_member_revision: None,
+                group_create_confirm_duplicate: false,
+            },
+        )
+        .unwrap();
+    let mut objects = Objects::default();
+    assert_eq!(objects.upload_all(&group.sender), 1);
+    group.server.upload(&group.sender);
+    group.server.sync(&group.gateway);
+    for download in group.gateway.pending_downloads().unwrap() {
+        let path = group._directory.path().join("route-download.bin");
+        objects.download_to(&download, &path);
+        group
+            .gateway
+            .install_downloaded_attachment(download.attachment_id, &path)
+            .unwrap();
+    }
+    create_with(
+        &group,
+        draft.conversation_id,
+        queued.command_id,
+        r#"{"code":"not_rcs"}"#,
+    );
+    let stale = now + 31_000;
+    let count = || {
+        gateway_connection(&group.gateway_database)
+            .query_row("SELECT COUNT(*) FROM rcs_media_send_ledger", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(count(), 0);
+    assert_eq!(
+        group
+            .gateway
+            .pending_group_carrier_route_at(SUBSCRIPTION, stale)
+            .unwrap()
+            .probes[0]
+            .command_id,
+        queued.command_id
+    );
+    assert_eq!(count(), 0);
+    assert!(
+        group
+            .gateway
+            .verify_group_carrier_route(queued.command_id, &observation(&[ALEX, SAM], stale), stale)
+            .unwrap()
+    );
+    assert_eq!(count(), 0);
+}
+
+#[test]
+fn unresolved_and_refused_create_states_never_offer_carrier_route_probes() {
+    for state in ["pending", "unknown", "refused"] {
+        let mut group = Group::new(true);
+        let (conversation, command) = group.send(&[ALEX, SAM]);
+        let answer = if state == "unknown" {
+            r#"{"code":"unknown"}"#
+        } else {
+            r#"{"code":"created_rcs_group","google_conversation_id":"g-weekend"}"#
+        };
+        create_with(&group, conversation, command, answer);
+        if state == "refused" {
+            group.ingest(
+                &snapshot(vec![group_at(GOOGLE, &[ALEX, LEE], now_ms())]),
+                now_ms(),
+            );
+        }
+        assert!(matches!(
+            (
+                state,
+                group.gateway.group_create_state(conversation).unwrap()
+            ),
+            ("pending", GroupCreateState::Pending)
+                | ("unknown", GroupCreateState::Unknown)
+                | ("refused", GroupCreateState::Refused(_))
+        ));
+        group
+            .sender
+            .queue_mms(
+                OutgoingMms {
+                    conversation_id: conversation,
+                    recipients: vec![ALEX.into(), SAM.into()],
+                    body: "quick reply".into(),
+                    attachment_ids: Vec::new(),
+                    subject: None,
+                },
+                GatewayRoute::Carrier {
+                    gateway_device_id: group.gateway_device,
+                    subscription_id: SUBSCRIPTION.into(),
+                },
+            )
+            .unwrap();
+        group.server.upload(&group.sender);
+        group.server.sync(&group.gateway);
+        let pending = group
+            .gateway
+            .pending_group_carrier_route_at(SUBSCRIPTION, now_ms() + 31_000)
+            .unwrap();
+        assert!(pending.probes.is_empty(), "{state}");
+        assert_eq!(pending.unproven, 0, "{state}");
+    }
 }
 
 #[test]

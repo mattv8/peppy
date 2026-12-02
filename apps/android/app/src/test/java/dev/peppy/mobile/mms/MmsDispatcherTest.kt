@@ -5,6 +5,9 @@ import android.graphics.Bitmap
 import android.net.Uri
 import androidx.core.content.FileProvider
 import dev.peppy.mobile.MmsCallbackStore
+import dev.peppy.mobile.CarrierDispatchPass
+import dev.peppy.mobile.RcsSendWake
+import dev.peppy.mobile.diagnostics.SyncDiagnostics
 import dev.peppy.mobile.gateway.GatewayTestBase
 import dev.peppy.mobile.gateway.SharedVault
 import dev.peppy.mobile.granted
@@ -44,6 +47,97 @@ private class FakeMmsCarrier(var failure: RuntimeException? = null) : MmsCarrier
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class MmsDispatcherTest : GatewayTestBase() {
+
+    @Test
+    fun interruptedDispatchRecordsCompletedSubmissions() {
+        val client = enrollAndUnlock()
+        queueMms(client, "first", listOf("+15551234567", "+15557654321"))
+        queueMms(client, "second", listOf("+15550000001", "+15550000002"))
+        var calls = 0
+        val records = mutableListOf<String>()
+        try {
+            SyncDiagnostics.withTestConfiguration(true, { 1L }, { 1L }, records::add) {
+                MmsDispatcher(context, client, FakeMmsCarrier(), routes, true, true, {
+                    if (++calls == 2) throw IllegalStateException("limits")
+                    generous
+                }).dispatch()
+            }
+            fail("expected limits error")
+        } catch (_: IllegalStateException) {
+            assertTrue(records.single().contains(" 97=1"))
+        }
+    }
+
+    @Test
+    fun proofBlockedIdsIncludeNormalAndRefusalPermitRequests() {
+        val client = enrollAndUnlock()
+        val normal = queueMms(client, "normal", listOf("+15551234567", "+15557654321")).first
+        val invalid = queueMms(client, "invalid", listOf("+15550000001", "+15550000002")).first
+        val blocked = object : NativeClientInterface by client {
+            override fun pendingCommands() = client.pendingCommands().map {
+                if (it.commandId == invalid) it.copy(message = it.message.copy(recipients = emptyList())) else it
+            }
+            override fun beginSendAttempt(commandId: String) =
+                uniffi.peppy_mobile_bindings.NativePermit(NativePermitState.CARRIER_ONLY_PROOF_UNAVAILABLE, null, null)
+        }
+
+        val summary = MmsDispatcher(context, blocked, FakeMmsCarrier(), routes, true, true, { generous }).dispatch()
+
+        assertEquals(setOf(normal, invalid), summary.proofBlockedCommandIds)
+        assertEquals(2, summary.carrierOnlyProofBlocked)
+        assertEquals(2, summary.waiting)
+
+        val other = object : NativeClientInterface by blocked {
+            override fun beginSendAttempt(commandId: String) =
+                uniffi.peppy_mobile_bindings.NativePermit(NativePermitState.MAPPING_UNPROVEN, null, null)
+        }
+        val otherSummary = MmsDispatcher(context, other, FakeMmsCarrier(), routes, true, true, { generous }).dispatch()
+        assertTrue(otherSummary.proofBlockedCommandIds.isEmpty())
+        assertEquals(0, otherSummary.carrierOnlyProofBlocked)
+
+        val sink = object : LinkedHashSet<String>() {
+            var additions = 0
+            override fun add(element: String): Boolean { additions++; return super.add(element) }
+        }
+        val normalSummary = MmsDispatcher(context, blocked, FakeMmsCarrier(), routes, true, true, { generous }).dispatch(proofBlockedSink = sink)
+        assertEquals(setOf(normal, invalid), sink)
+        assertEquals(sink, normalSummary.proofBlockedCommandIds)
+        assertEquals(2, sink.additions)
+        sink.clear()
+        MmsDispatcher(context, other, FakeMmsCarrier(), routes, true, true, { generous }).dispatch(proofBlockedSink = sink)
+        assertTrue(sink.isEmpty())
+        assertEquals(2, sink.additions)
+    }
+
+    @Test
+    fun proofObservedBeforeSameDispatchErrorReachesWake() {
+        val client = enrollAndUnlock()
+        val first = queueMms(client, "first", listOf("+15551234567", "+15557654321")).first
+        queueMms(client, "second", listOf("+15550000001", "+15550000002"))
+        val failure = MobileBindingsException.Database()
+        var attempts = 0
+        val blocked = object : NativeClientInterface by client {
+            override fun beginSendAttempt(commandId: String): uniffi.peppy_mobile_bindings.NativePermit {
+                if (++attempts == 2) throw failure
+                return uniffi.peppy_mobile_bindings.NativePermit(NativePermitState.CARRIER_ONLY_PROOF_UNAVAILABLE, null, null)
+            }
+        }
+        val pass = CarrierDispatchPass()
+        val wakes = mutableListOf<Set<String>>()
+        RcsSendWake.proofBlockedListener = { wakes += it.toSet() }
+        try {
+            try {
+                pass.dispatch({
+                    MmsDispatcher(context, blocked, FakeMmsCarrier(), routes, true, true, { generous }).dispatch(proofBlockedSink = pass.proofBlocked)
+                }, { error("sms should not run") })
+                fail("expected database error")
+            } catch (error: MobileBindingsException.Database) {
+                assertSame(failure, error)
+            }
+            pass.notifyWakes(false)
+            assertEquals(listOf(setOf(first)), wakes)
+        } finally { RcsSendWake.proofBlockedListener = null }
+    }
 
     @Before
     fun clearMmsCallbackAndPduState() {

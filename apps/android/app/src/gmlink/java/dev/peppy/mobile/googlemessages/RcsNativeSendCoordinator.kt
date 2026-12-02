@@ -17,7 +17,7 @@ internal class RcsNativeSendCoordinator(
 
     fun execute(command: RcsNativeCommand): RcsNativeSendOutcome {
         if (!executing.compareAndSet(false, true)) return RcsNativeSendOutcome.REFUSED
-        val trace = GroupSendTrace()
+        val trace = GroupSendTrace().apply { group = command.carrierRouteSubscriptionId != null }
         try {
             val outcome = attempt(command, trace)
             if (trace.group) recordGroupSend(outcome, trace.reason) else recordDirectSend(outcome, trace.reason)
@@ -36,17 +36,19 @@ internal class RcsNativeSendCoordinator(
         var ticketOutstanding = false
         var routeChangeRegistration: AutoCloseable? = null
         try {
-            trace.reason = "route_unavailable"
+            trace.reason = if (trace.group) "refused" else "route_unavailable"
             val route = routeReader.currentRoute() ?: return RcsNativeSendOutcome.REFUSED
-            trace.reason = "owner_not_current"
+            trace.reason = if (trace.group) "refused" else "owner_not_current"
             if (go.ownerGeneration() <= 0 || !go.isCurrent()) return RcsNativeSendOutcome.REFUSED
-            trace.reason = "group_context_failed"
+            val routeOnly = command.carrierRouteSubscriptionId != null
+            if (routeOnly && route.routeId != command.carrierRouteSubscriptionId) return trace.refused("route_not_current")
+            trace.reason = if (routeOnly) "refused" else "group_context_failed"
             val observedAtMs = clock.wallTimeMs()
             // A Live group passes its stored member digest to Go as advisory input; a 1:1 target passes null.
-            val groupDigest = coreLeaseFactory.groupMemberDigest(command.conversationId)
+            val groupDigest = if (routeOnly) null else coreLeaseFactory.groupMemberDigest(command.conversationId)
             // Group identity is known before prepare, so prepare-time and lease refusals carry group codes.
             val group = groupDigest != null
-            trace.group = group
+            trace.group = routeOnly || group
             trace.reason = "prepare_failed"
             val prepared = go.prepare(command, canonicalizerRevision, route, groupDigest).also {
                 ticketId = it.ticketId
@@ -65,6 +67,12 @@ internal class RcsNativeSendCoordinator(
                 else lease.nextMappingRevision(command.conversationId)
             trace.reason = "route_binding_failed"
             val routeObservation = go.bindRoute(prepared.ticketId, tuple, revision, observedAtMs)
+            if (routeOnly) {
+                trace.reason = "mapping_failed"
+                if (!lease.verifyGroupCarrierRoute(command.commandId, routeObservation)) return trace.refused("route_not_current")
+                trace.reason = "carrier_route"
+                return RcsNativeSendOutcome.CARRIER_ONLY
+            }
             // Both targets advance the same link context; only the 1:1 route is verified as a mapping.
             trace.reason = "mapping_failed"
             val routeCurrent = if (group) lease.verifyGroupRoute(routeObservation)
@@ -131,7 +139,7 @@ internal class RcsNativeSendCoordinator(
             }
         } catch (_: RcsNativeMembersChanged) {
             // Prepare refused a group before any ticket was bound or any Google call was made.
-            return RcsNativeSendOutcome.MEMBERS_CHANGED
+            return if (command.carrierRouteSubscriptionId != null) RcsNativeSendOutcome.REFUSED else RcsNativeSendOutcome.MEMBERS_CHANGED
         } catch (interrupted: InterruptedException) {
             Thread.currentThread().interrupt()
             return if (admitted) recordOutcomeUnknown(lease) else RcsNativeSendOutcome.REFUSED
@@ -150,7 +158,7 @@ internal class RcsNativeSendCoordinator(
     private fun recordGroupSend(outcome: RcsNativeSendOutcome, reason: String?) {
         val code = when (outcome) {
             RcsNativeSendOutcome.SUBMITTED -> "submitted"
-            RcsNativeSendOutcome.CARRIER_ONLY -> "refused"
+            RcsNativeSendOutcome.CARRIER_ONLY -> if (reason == "carrier_route") reason else "refused"
             RcsNativeSendOutcome.MEMBERS_CHANGED -> "members_changed"
             RcsNativeSendOutcome.OUTCOME_UNKNOWN -> "outcome_unknown"
             RcsNativeSendOutcome.REFUSED -> reason ?: "refused"

@@ -1,6 +1,6 @@
 package dev.peppy.mobile.googlemessages
 
-internal data class RcsNativeCommand(val commandId: String, val conversationId: String, val recipient: String)
+internal data class RcsNativeCommand(val commandId: String, val conversationId: String, val recipient: String, val carrierRouteSubscriptionId: String? = null)
 
 internal enum class RcsNativeOwnNumberSource { SubscriptionManagerPhoneNumber, TelephonyLine1Number }
 
@@ -124,6 +124,7 @@ internal interface RcsNativeCoreLease : AutoCloseable {
     fun provedGroupMemberRevision(conversationId: String): ULong? = null
     /** Group route step: advances the link context from the route observation. False when not current. */
     fun verifyGroupRoute(exactObservationJson: String): Boolean = false
+    fun verifyGroupCarrierRoute(commandId: String, exactObservationJson: String): Boolean = false
     /** Target for a Live group: the owned Google lane and the candidate snapshot token. */
     fun classifyGroupTarget(conversationId: String, exactSnapshotJson: String): RcsNativeTarget = RcsNativeTarget.Unknown
     fun verifyGroupObservation(exactObservationJson: String): RcsNativeGroupVerification = RcsNativeGroupVerification.Refused

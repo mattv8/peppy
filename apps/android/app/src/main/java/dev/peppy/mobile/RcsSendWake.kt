@@ -4,6 +4,9 @@ package dev.peppy.mobile
 object RcsSendWake {
     @Volatile
     var listener: ((Boolean) -> Unit)? = null
+    @Volatile var proofBlockedListener: ((Set<String>) -> Unit)? = null
+
+    fun notifyProofBlocked(commandIds: Set<String>) { proofBlockedListener?.invoke(commandIds) }
 
     fun notifyCommandsJournaled(commandsProgressed: Boolean) {
         listener?.invoke(commandsProgressed)

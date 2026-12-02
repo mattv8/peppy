@@ -11,6 +11,143 @@ import org.junit.Test
 @org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
 @org.robolectric.annotation.Config(sdk = [35])
 class RcsNativeSendCoordinatorTest {
+    @Test fun `carrier route probe does not perform a send and records its result`() {
+        val records = mutableListOf<String>()
+        val harness = Harness()
+        harness.lease.carrierRouteCurrent = true
+        SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, records::add) {
+            assertEquals(RcsNativeSendOutcome.CARRIER_ONLY, harness.coordinator.execute(COMMAND.copy(carrierRouteSubscriptionId = "route")))
+        }
+        assertEquals(listOf("command" to ROUTE_OBSERVATION), harness.lease.carrierRouteVerified)
+        assertEquals(0, harness.go.bindTargetCalls)
+        assertEquals(0, harness.lease.beginCalls)
+        assertEquals(0, harness.go.commitCalls)
+        assertEquals(1, harness.go.revokes)
+        assertEquals(1, harness.lease.closes)
+        assertEquals(listOf(403L), records.map { it.substringAfterLast("29=").toLong() })
+    }
+
+    @Test fun `carrier route probe refuses a mismatched sim before preparing`() {
+        val harness = Harness()
+        assertEquals(RcsNativeSendOutcome.REFUSED, harness.coordinator.execute(COMMAND.copy(carrierRouteSubscriptionId = "other")))
+        assertEquals(0, harness.go.prepares)
+    }
+
+    @Test fun `invalid carrier route preparation revokes its ticket`() {
+        val harness = Harness(invalidPrepared = true)
+        assertEquals(RcsNativeSendOutcome.REFUSED, harness.coordinator.execute(COMMAND.copy(carrierRouteSubscriptionId = "route")))
+        assertEquals(1, harness.go.revokes)
+        assertEquals(0, harness.lease.closes)
+    }
+
+    @Test fun `carrier route verification refusal revokes the ticket without recording an outcome`() {
+        val harness = Harness()
+        val records = mutableListOf<String>()
+        SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, records::add) {
+            assertEquals(RcsNativeSendOutcome.REFUSED, harness.coordinator.execute(COMMAND.copy(carrierRouteSubscriptionId = "route")))
+        }
+        assertEquals(1, harness.go.revokes)
+        assertEquals(1, harness.lease.closes)
+        assertEquals(0, harness.lease.refusalRecords)
+        assertEquals(0, harness.lease.outcomeUnknownRecords)
+        assertEquals(listOf(72L), records.map { it.substringAfterLast("29=").toLong() })
+    }
+
+    @Test fun `carrier route steps are ordered and failures release acquired resources`() {
+        val steps = listOf("route", "owner", "current", "clock", "prepare", "register", "acquire", "tuple", "revision", "bind", "verify")
+        (listOf<String?>(null) + steps).forEach { failAt ->
+            val calls = mutableListOf<String>()
+            fun step(name: String) {
+                calls += name
+                if (name == failAt) throw IllegalStateException(name)
+            }
+            val harness = Harness()
+            val go = object : RcsNativeGoOperation by harness.go {
+                override fun ownerGeneration(): Long { step("owner"); return 1 }
+                override fun isCurrent(): Boolean { step("current"); return true }
+                override fun prepare(command: RcsNativeCommand, canonicalizerRevision: Int, route: RcsNativeRouteEvidence, expectedMemberDigest: String?): RcsNativePrepared {
+                    step("prepare")
+                    assertEquals(null, expectedMemberDigest)
+                    return harness.go.prepare(command, canonicalizerRevision, route, expectedMemberDigest)
+                }
+                override fun bindRoute(ticketId: String, tuple: RcsNativeContextTuple, mappingRevision: ULong, observedAtMs: Long): String {
+                    step("bind")
+                    return harness.go.bindRoute(ticketId, tuple, mappingRevision, observedAtMs)
+                }
+                override fun classifyTarget(ticketId: String, classify: (String) -> RcsNativeTarget): RcsNativeTarget? = throw AssertionError("classification forbidden")
+                override fun bindTarget(ticketId: String, googleConversationId: String, snapshotToken: String): String = throw AssertionError("target binding forbidden")
+                override fun bindFacts(ticketId: String, factsJson: String): Boolean = throw AssertionError("facts forbidden")
+                override fun commit(ticketId: String, exactCommitJson: String): RcsNativeCommitResult = throw AssertionError("commit forbidden")
+            }
+            val lease = object : RcsNativeCoreLease by harness.lease {
+                override fun nextContextTuple(runIncarnation: String, runGeneration: ULong, streamEpoch: ULong, pairingEvidenceId: String): RcsNativeContextTuple {
+                    step("tuple")
+                    return harness.lease.nextContextTuple(runIncarnation, runGeneration, streamEpoch, pairingEvidenceId)
+                }
+                override fun nextMappingRevision(conversationId: String): ULong { step("revision"); return 1uL }
+                override fun verifyGroupCarrierRoute(commandId: String, exactObservationJson: String): Boolean { step("verify"); return true }
+                override fun verifyMapping(exactObservationJson: String): RcsNativeMappingVerification = throw AssertionError("mapping forbidden")
+                override fun verifySendMapping(commandId: String, exactObservationJson: String): RcsNativeMappingVerification = throw AssertionError("send mapping forbidden")
+                override fun verifyGroupRoute(exactObservationJson: String): Boolean = throw AssertionError("group route forbidden")
+                override fun provedGroupMemberRevision(conversationId: String): ULong? = throw AssertionError("group revision forbidden")
+                override fun classifyTarget(conversationId: String, recipient: String, exactSnapshotJson: String): RcsNativeTarget = throw AssertionError("classification forbidden")
+                override fun classifyGroupTarget(conversationId: String, exactSnapshotJson: String): RcsNativeTarget = throw AssertionError("group classification forbidden")
+                override fun verifyGroupObservation(exactObservationJson: String): RcsNativeGroupVerification = throw AssertionError("group observation forbidden")
+                override fun prepare(commandId: String, nowMs: Long): RcsNativePreparation = throw AssertionError("core preparation forbidden")
+                override fun beforeEffect(): Boolean = throw AssertionError("effect forbidden")
+                override fun recordPreEffectRefusal(membersChanged: Boolean): Boolean = throw AssertionError("refusal forbidden")
+                override fun recordOutcomeUnknown(): Boolean = throw AssertionError("unknown outcome forbidden")
+                override fun recordTransportAcknowledged(tmpId: String, googleConversationId: String): Boolean = throw AssertionError("ack forbidden")
+                override fun recordSubmitted(tmpId: String, googleConversationId: String): Boolean = throw AssertionError("submission forbidden")
+            }
+            val factory = object : RcsNativeCoreLeaseFactory {
+                override fun acquire(ticketId: String, revoker: () -> Unit): RcsNativeCoreLease { step("acquire"); return lease }
+                override fun groupMemberDigest(conversationId: String): String? = error("digest must not be read")
+            }
+            var registrationClosed = 0
+            val coordinator = RcsNativeSendCoordinator(
+                go, factory, RcsNativeRouteReader { step("route"); ROUTE },
+                RcsNativeClock { step("clock"); 100L }, 1,
+                RcsNativeRouteChangeRevoker { _, _ -> step("register"); AutoCloseable { registrationClosed++ } },
+            )
+            val outcome = coordinator.execute(COMMAND.copy(carrierRouteSubscriptionId = "route"))
+            assertEquals(if (failAt == null) RcsNativeSendOutcome.CARRIER_ONLY else RcsNativeSendOutcome.REFUSED, outcome)
+            assertEquals(if (failAt == null) steps else steps.take(steps.indexOf(failAt) + 1), calls)
+            val failedAt = if (failAt == null) steps.size else steps.indexOf(failAt)
+            assertEquals(if (failedAt > steps.indexOf("prepare")) 1 else 0, harness.go.revokes)
+            assertEquals(if (failedAt > steps.indexOf("register")) 1 else 0, registrationClosed)
+            assertEquals(if (failedAt > steps.indexOf("acquire")) 1 else 0, harness.lease.closes)
+            assertEquals(0, harness.go.bindTargetCalls)
+            assertEquals(0, harness.lease.beginCalls)
+            assertEquals(0, harness.go.commitCalls)
+        }
+    }
+
+    @Test fun `interrupted carrier route probe restores interruption and releases resources`() {
+        val harness = Harness()
+        var registrationCloses = 0
+        val lease = object : RcsNativeCoreLease by harness.lease {
+            override fun nextContextTuple(runIncarnation: String, runGeneration: ULong, streamEpoch: ULong, pairingEvidenceId: String): RcsNativeContextTuple =
+                throw InterruptedException()
+        }
+        val coordinator = RcsNativeSendCoordinator(
+            harness.go, RcsNativeCoreLeaseFactory { _, _ -> lease }, RcsNativeRouteReader { ROUTE },
+            RcsNativeClock { 100L }, 1,
+            RcsNativeRouteChangeRevoker { _, _ -> AutoCloseable { registrationCloses++ } },
+        )
+        try {
+            assertEquals(RcsNativeSendOutcome.REFUSED, coordinator.execute(COMMAND.copy(carrierRouteSubscriptionId = "route")))
+            assertTrue(Thread.currentThread().isInterrupted)
+            assertEquals(1, harness.go.revokes)
+            assertEquals(1, registrationCloses)
+            assertEquals(1, harness.lease.closes)
+            assertEquals(0, harness.lease.refusalRecords)
+            assertEquals(0, harness.lease.outcomeUnknownRecords)
+        } finally {
+            Thread.interrupted()
+        }
+    }
+
     @Test fun `durable refusal schedules its status once while early refusals remain quiet`() {
         var uploads = 0
         val rejected = Harness(commitResult = RcsNativeCommitResult.Rejected, onRefusalRecorded = { uploads++ })
@@ -506,6 +643,12 @@ class RcsNativeSendCoordinatorTest {
         private val beforeEffectRecorded: Boolean = true,
         private val targetVerification: RcsNativeMappingVerification = RcsNativeMappingVerification.Mapped,
     ) : RcsNativeCoreLease {
+        var carrierRouteCurrent = false
+        val carrierRouteVerified = mutableListOf<Pair<String, String>>()
+        override fun verifyGroupCarrierRoute(commandId: String, exactObservationJson: String): Boolean {
+            carrierRouteVerified += commandId to exactObservationJson
+            return carrierRouteCurrent
+        }
         var classifiedSnapshot = ""; val verified = mutableListOf<String>(); val groupRouteVerified = mutableListOf<String>(); val groupVerified = mutableListOf<String>(); var begun = ""; var coreCalls = 0; var closes = 0; var preparationCloses = 0; var committedCloses = 0; var refusalRecords = 0; var outcomeUnknownRecords = 0; var beginCalls = 0; var acknowledgements = 0; var beforeEffectCalls = 0
         val refusalMembersChangedLog = mutableListOf<Boolean>()
         override fun provedGroupMemberRevision(conversationId: String): ULong? = if (proved) PROVED_REVISION else null

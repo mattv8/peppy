@@ -414,6 +414,9 @@ internal object GoogleMessagesLinkDiagnosticReason {
         ("sweep_refusal" to "rpc_failed") to 400L,
         ("sweep_refusal" to "bridge_failed") to 401L,
         ("sweep_refusal" to "other") to 402L,
+        ("group_send" to "carrier_route") to 403L,
+        ("send_pending" to "group_unproven") to 404L,
+        ("group_send" to "carrier_route_budget") to 405L,
     )
 }
 

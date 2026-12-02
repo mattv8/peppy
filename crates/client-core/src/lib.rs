@@ -76,7 +76,11 @@ mod notification_preferences;
 pub mod one_time_code;
 mod quick_reply;
 mod rcs_group;
+mod rcs_group_carrier_route;
 mod rcs_group_create;
+pub use rcs_group_carrier_route::{
+    CARRIER_LATE_SEND_LIMIT_MS, GroupCarrierRouteProbe, PendingGroupCarrierRoute,
+};
 mod reaction_validation;
 mod reactions;
 #[cfg(test)]
@@ -6494,6 +6498,12 @@ impl Client {
         if retired {
             return Ok(PermitDecision::Blocked(PermitBlock::NotReceived));
         }
+        if fail_late_carrier(&tx, &ctx, command_id, now_ms)? {
+            tx.commit()?;
+            return Ok(PermitDecision::AlreadyAttempted(
+                SendState::FailedBeforeSubmission,
+            ));
+        }
         // The attempt time is the gateway's best evidence for the provider row the platform
         // writes when it submits this text; queue time on another device is not.
         record_finalized_attempt(&tx, command_id, "carrier", now_ms)?;
@@ -7273,6 +7283,12 @@ impl Client {
         }
         if retired {
             return Ok(AutomaticPermitDecision::Blocked(PermitBlock::NotReceived));
+        }
+        if fail_late_carrier(&tx, &ctx, command_id, now_ms)? {
+            tx.commit()?;
+            return Ok(AutomaticPermitDecision::AlreadyAttempted(
+                SendState::FailedBeforeSubmission,
+            ));
         }
         record_finalized_attempt(&tx, command_id, "carrier", now_ms)?;
         tx.commit()?;
@@ -13969,7 +13985,18 @@ fn apply_record(
                     } else {
                         SendState::PersistedGateway
                     };
-                    emit_status(conn, ctx, command_id, receipt)?;
+                    if receipt == SendState::PersistedGateway {
+                        let at = valid_status_timestamp(Some(notifications::now_ms()));
+                        if let Some(at) = at {
+                            conn.execute(
+                                "INSERT OR IGNORE INTO metadata(k,v) VALUES(?,?)",
+                                params![gateway_receipt_key(command_id), at.to_string()],
+                            )?;
+                        }
+                        emit_status_at(conn, ctx, command_id, receipt, at)?;
+                    } else {
+                        emit_status(conn, ctx, command_id, receipt)?;
+                    }
                 }
             }
         }
@@ -14632,6 +14659,16 @@ fn emit_status(
     state: SendState,
 ) -> Result<(), Error> {
     let status_at_ms = valid_status_timestamp(Some(notifications::now_ms()));
+    emit_status_at(conn, ctx, command_id, state, status_at_ms)
+}
+
+fn emit_status_at(
+    conn: &Connection,
+    ctx: &Ctx,
+    command_id: CommandId,
+    state: SendState,
+    status_at_ms: Option<i64>,
+) -> Result<(), Error> {
     let reason = rcs_group::send_reason(conn, command_id)?;
     let (_, sequence) = enqueue(
         conn,
@@ -17059,6 +17096,47 @@ fn exact_rcs_mapping(
 fn commit_mapping_refusal(tx: rusqlite::Transaction<'_>) -> Result<(), Error> {
     tx.commit()?;
     Ok(())
+}
+
+const CARRIER_GATEWAY_RECEIPT_PREFIX: &str = "carrier_gateway_receipt_at_ms_v1/";
+
+fn gateway_receipt_key(command_id: CommandId) -> String {
+    format!("{CARRIER_GATEWAY_RECEIPT_PREFIX}{command_id}")
+}
+
+fn fail_late_carrier(
+    conn: &Connection,
+    ctx: &Ctx<'_>,
+    command_id: CommandId,
+    now_ms: i64,
+) -> Result<bool, Error> {
+    let stored = get_meta(conn, &gateway_receipt_key(command_id))?;
+    let receipt: Option<i64> = if let Some(stored) = stored {
+        Some(stored.parse().map_err(|_| Error::Database)?)
+    } else {
+        conn.query_row(
+        "SELECT status_at_ms FROM send_status WHERE command_id=? AND producer_device_id=? AND state='persisted_gateway'",
+        params![command_id.to_string(), ctx.device_id.to_string()],
+        |row| row.get(0),
+    ).optional()?.flatten()
+    };
+    if !receipt
+        .and_then(|at| now_ms.checked_sub(at))
+        .is_some_and(|age| age > CARRIER_LATE_SEND_LIMIT_MS)
+    {
+        return Ok(false);
+    }
+    record_finalized_attempt(conn, command_id, "carrier", now_ms)?;
+    conn.execute(
+        "UPDATE attempts SET state=? WHERE command_id=?",
+        params![
+            state_code(SendState::FailedBeforeSubmission),
+            command_id.to_string()
+        ],
+    )?;
+    sms_reconciliation::forget_carrier_wire_body(conn, command_id)?;
+    emit_status(conn, ctx, command_id, SendState::FailedBeforeSubmission)?;
+    Ok(true)
 }
 
 fn record_finalized_attempt(

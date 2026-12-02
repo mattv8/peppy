@@ -2,6 +2,9 @@ package dev.peppy.mobile.sms
 
 import android.app.PendingIntent
 import dev.peppy.mobile.SmsStatusReceiver
+import dev.peppy.mobile.CarrierDispatchPass
+import dev.peppy.mobile.RcsSendWake
+import dev.peppy.mobile.diagnostics.SyncDiagnostics
 import dev.peppy.mobile.gateway.GatewayTestBase
 import dev.peppy.mobile.gateway.SharedVault
 import dev.peppy.mobile.gateway.nextTestRecipient
@@ -66,10 +69,115 @@ class SmsDispatcherTest : GatewayTestBase() {
         assertEquals(NativePermitState.PERMIT, permitState(client, command).state)
     }
 
+    @Test
+    fun missingPermissionIsReportedAsOneContentFreeWait() {
+        val client = enrollAndUnlock()
+        queueCommand(client, route, "private body")
+        val records = mutableListOf<String>()
+        SyncDiagnostics.withTestConfiguration(true, { 1L }, { 1L }, records::add) {
+            dispatcher(client, FakeCarrier(), granted = false).dispatch()
+        }
+        assertEquals(2, records.size)
+        assertTrue(records[0].contains("event=35"))
+        assertTrue(records[1].contains("event=36"))
+        assertTrue(records[1].contains(" 29=1"))
+        assertTrue(records.none { it.contains("private") })
+    }
+
+    @Test
+    fun interruptedDispatchRecordsCompletedSubmissions() {
+        val client = enrollAndUnlock()
+        queueCommand(client, route, "first")
+        val second = queueCommand(client, route, "second")
+        val failing = object : NativeClientInterface by client {
+            override fun pendingCommandAttachmentCount(commandId: String): ULong {
+                if (commandId == second) throw MobileBindingsException.Database()
+                return client.pendingCommandAttachmentCount(commandId)
+            }
+        }
+        val records = mutableListOf<String>()
+        try {
+            SyncDiagnostics.withTestConfiguration(true, { 1L }, { 1L }, records::add) {
+                SmsDispatcher(context, failing, FakeCarrier(), routes, true).dispatch()
+            }
+            fail("expected database error")
+        } catch (_: MobileBindingsException.Database) {
+            assertTrue(records.single().contains(" 97=1"))
+        }
+    }
+
     @Test fun `only carrier proof unavailable is counted as a proof blocked wait`() {
         assertTrue(isCarrierOnlyProofBlocked(NativePermitState.CARRIER_ONLY_PROOF_UNAVAILABLE))
         assertFalse(isCarrierOnlyProofBlocked(NativePermitState.MAPPING_UNPROVEN))
         assertFalse(isCarrierOnlyProofBlocked(NativePermitState.ROUTE_UNAVAILABLE))
+    }
+
+    @Test
+    fun proofBlockedIdsIncludeNormalAndRefusalPermitRequests() {
+        val client = enrollAndUnlock()
+        val normal = queueCommand(client, route, "normal")
+        val invalid = queueCommand(client, route, "x".repeat(256))
+        val blocked = object : NativeClientInterface by client {
+            override fun beginSendAttempt(commandId: String) =
+                NativePermit(NativePermitState.CARRIER_ONLY_PROOF_UNAVAILABLE, null, null)
+        }
+
+        val summary = SmsDispatcher(context, blocked, FakeCarrier(partSize = 1), routes, true).dispatch()
+
+        assertEquals(setOf(normal, invalid), summary.proofBlockedCommandIds)
+        assertEquals(2, summary.carrierOnlyProofBlocked)
+        assertEquals(2, summary.waiting)
+
+        val other = object : NativeClientInterface by client {
+            override fun beginSendAttempt(commandId: String) =
+                NativePermit(NativePermitState.MAPPING_UNPROVEN, null, null)
+        }
+        val otherSummary = SmsDispatcher(context, other, FakeCarrier(partSize = 1), routes, true).dispatch()
+        assertTrue(otherSummary.proofBlockedCommandIds.isEmpty())
+        assertEquals(0, otherSummary.carrierOnlyProofBlocked)
+
+        val sink = object : LinkedHashSet<String>() {
+            var additions = 0
+            override fun add(element: String): Boolean { additions++; return super.add(element) }
+        }
+        val normalSummary = SmsDispatcher(context, blocked, FakeCarrier(partSize = 1), routes, true).dispatch(proofBlockedSink = sink)
+        assertEquals(setOf(normal, invalid), sink)
+        assertEquals(sink, normalSummary.proofBlockedCommandIds)
+        assertEquals(2, sink.additions)
+        sink.clear()
+        SmsDispatcher(context, other, FakeCarrier(partSize = 1), routes, true).dispatch(proofBlockedSink = sink)
+        assertTrue(sink.isEmpty())
+        assertEquals(2, sink.additions)
+    }
+
+    @Test
+    fun proofObservedBeforeSameDispatchErrorReachesWake() {
+        val client = enrollAndUnlock()
+        val first = queueCommand(client, route, "first")
+        queueCommand(client, route, "second")
+        val failure = MobileBindingsException.Database()
+        var attempts = 0
+        val blocked = object : NativeClientInterface by client {
+            override fun beginSendAttempt(commandId: String): NativePermit {
+                if (++attempts == 2) throw failure
+                return NativePermit(NativePermitState.CARRIER_ONLY_PROOF_UNAVAILABLE, null, null)
+            }
+        }
+        val pass = CarrierDispatchPass()
+        val wakes = mutableListOf<Set<String>>()
+        RcsSendWake.proofBlockedListener = { wakes += it.toSet() }
+        try {
+            try {
+                pass.dispatch({ DispatchSummary(0, 0, 0, false) }, {
+                    SmsDispatcher(context, blocked, FakeCarrier(), routes, true).dispatch(proofBlockedSink = pass.proofBlocked)
+                })
+                fail("expected database error")
+            } catch (error: MobileBindingsException.Database) {
+                assertSame(failure, error)
+            }
+            pass.notifyWakes(false)
+            assertEquals(listOf(setOf(first)), wakes)
+        } finally { RcsSendWake.proofBlockedListener = null }
     }
 
     @Test

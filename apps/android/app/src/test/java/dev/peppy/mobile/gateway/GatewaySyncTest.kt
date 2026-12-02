@@ -2,6 +2,8 @@ package dev.peppy.mobile.gateway
 
 import dev.peppy.mobile.GatewayAuthException
 import dev.peppy.mobile.GatewaySync
+import dev.peppy.mobile.CarrierDispatchPass
+import dev.peppy.mobile.RcsSendWake
 import dev.peppy.mobile.StaleGatewaySessionException
 import dev.peppy.mobile.LoopbackHttpServer
 import dev.peppy.mobile.NotificationMirrorService
@@ -198,6 +200,77 @@ class GatewaySyncTest : GatewayTestBase() {
     )
 
     private fun uploads() = requests.count { it.first == "POST /v1/events" }
+
+    @Test
+    fun dispatchProofBlockedIdsReachPassResult() {
+        val client = live()
+        val ids = setOf("first", "second")
+        val result = sync(client, dispatch = { DispatchSummary(0, 0, 2, false, 2, ids) }).run()
+        assertNull(result.failure)
+        assertEquals(ids, result.proofBlockedCommandIds)
+    }
+
+    @Test
+    fun carrierDispatchPreservesMmsOnSmsErrorAndNotifiesInOrder() {
+        val calls = mutableListOf<String>()
+        val pass = CarrierDispatchPass()
+        RcsSendWake.proofBlockedListener = { calls += "proof:${it.sorted().joinToString()}" }
+        RcsSendWake.listener = { calls += "journaled:$it" }
+        try {
+            val failure = IllegalStateException("sms")
+            try {
+                pass.dispatch({ DispatchSummary(0, 0, 1, false, 1, setOf("mms")) }, { throw failure })
+                fail("expected sms failure")
+            } catch (error: IllegalStateException) {
+                assertSame(failure, error)
+            }
+            pass.notifyWakes(true)
+            assertEquals(listOf("proof:mms", "journaled:true"), calls)
+        } finally {
+            RcsSendWake.proofBlockedListener = null
+            RcsSendWake.listener = null
+        }
+    }
+
+    @Test
+    fun gatewayPassKeepsMmsProofWakeWhenSmsDispatchFails() {
+        val client = live()
+        val pass = CarrierDispatchPass()
+        val received = mutableListOf<Set<String>>()
+        RcsSendWake.proofBlockedListener = { received += it }
+        try {
+            val result = sync(client, dispatch = {
+                pass.dispatch({ DispatchSummary(0, 0, 1, false, 1, setOf("mms")) }, {
+                    throw MobileBindingsException.Database()
+                })
+            }).run()
+            assertTrue(result.failure is MobileBindingsException.Database)
+            pass.notifyWakes(result.commandsProgressed)
+            assertEquals(listOf(setOf("mms")), received)
+        } finally {
+            RcsSendWake.proofBlockedListener = null
+        }
+    }
+
+    @Test
+    fun carrierDispatchUnionsBothTransportsBeforeJournaledWake() {
+        val calls = mutableListOf<String>()
+        val pass = CarrierDispatchPass()
+        RcsSendWake.proofBlockedListener = { calls += "proof:${it.sorted().joinToString()}" }
+        RcsSendWake.listener = { calls += "journaled:$it" }
+        try {
+            val summary = pass.dispatch(
+                { DispatchSummary(0, 0, 1, false, 1, setOf("mms")) },
+                { DispatchSummary(0, 0, 1, false, 1, setOf("sms")) },
+            )
+            pass.notifyWakes(false)
+            assertEquals(setOf("mms", "sms"), summary.proofBlockedCommandIds)
+            assertEquals(listOf("proof:mms, sms", "journaled:false"), calls)
+        } finally {
+            RcsSendWake.proofBlockedListener = null
+            RcsSendWake.listener = null
+        }
+    }
 
     private fun envelopeIds(envelopes: List<String>) =
         envelopes.mapTo(linkedSetOf()) { JSONObject(it).getString("envelope_id") }

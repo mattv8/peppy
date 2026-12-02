@@ -783,6 +783,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_next_rcs_media_attachment(
     ): Int
+    external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_pending_group_carrier_route(
+    ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_pending_native_rcs_commands(
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_pending_rcs_media_commands(
@@ -812,6 +814,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_resolve_rcs_bootstrap_conversations(
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_settle_rcs_group_create(
+    ): Int
+    external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_verify_rcs_group_carrier_route(
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_verify_rcs_group_observation(
     ): Int
@@ -2223,6 +2227,8 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_peppy_mobile_bindings_fn_func_gateway_next_rcs_media_attachment(`client`: Long,`commandId`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_pending_group_carrier_route(`client`: Long,`subscriptionId`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_func_gateway_pending_native_rcs_commands(`client`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_func_gateway_pending_rcs_media_commands(`client`: Long,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
@@ -2253,6 +2259,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_func_gateway_settle_rcs_group_create(`client`: Long,`commandId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_verify_rcs_group_carrier_route(`client`: Long,`commandId`: RustBuffer.ByValue,`observationJson`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
     external fun uniffi_peppy_mobile_bindings_fn_func_gateway_verify_rcs_group_observation(`client`: Long,`observationJson`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_func_gateway_verify_rcs_group_route(`client`: Long,`observationJson`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
@@ -2548,6 +2556,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_next_rcs_media_attachment() and 0xFFFF) != 39010) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_pending_group_carrier_route() and 0xFFFF) != 32315) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_pending_native_rcs_commands() and 0xFFFF) != 31102) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -2591,6 +2602,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_settle_rcs_group_create() and 0xFFFF) != 28103) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_verify_rcs_group_carrier_route() and 0xFFFF) != 49858) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_verify_rcs_group_observation() and 0xFFFF) != 3893) {
@@ -13210,6 +13224,49 @@ public object FfiConverterTypeNativeGatewaySettings: FfiConverterRustBuffer<Nati
 
 
 
+data class NativeGroupCarrierRouteProbe (
+    var `commandId`: kotlin.String
+    , 
+    var `conversationId`: kotlin.String
+    , 
+    var `subscriptionId`: kotlin.String
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativeGroupCarrierRouteProbe: FfiConverterRustBuffer<NativeGroupCarrierRouteProbe> {
+    override fun read(buf: ByteBuffer): NativeGroupCarrierRouteProbe {
+        return NativeGroupCarrierRouteProbe(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: NativeGroupCarrierRouteProbe) = (
+            FfiConverterString.allocationSize(value.`commandId`) +
+            FfiConverterString.allocationSize(value.`conversationId`) +
+            FfiConverterString.allocationSize(value.`subscriptionId`)
+    )
+
+    override fun write(value: NativeGroupCarrierRouteProbe, buf: ByteBuffer) {
+            FfiConverterString.write(value.`commandId`, buf)
+            FfiConverterString.write(value.`conversationId`, buf)
+            FfiConverterString.write(value.`subscriptionId`, buf)
+    }
+}
+
+
+
 /**
  * Counts from one group candidate snapshot. Google identifiers never cross this boundary.
  */
@@ -15290,6 +15347,44 @@ public object FfiConverterTypeNativePendingAttachmentRetentionOperation: FfiConv
             FfiConverterString.write(value.`attachmentId`, buf)
             FfiConverterString.write(value.`deviceId`, buf)
             FfiConverterTypeNativeAttachmentUseKind.write(value.`kind`, buf)
+    }
+}
+
+
+
+data class NativePendingGroupCarrierRoute (
+    var `probes`: List<NativeGroupCarrierRouteProbe>
+    , 
+    var `unproven`: kotlin.UInt
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativePendingGroupCarrierRoute: FfiConverterRustBuffer<NativePendingGroupCarrierRoute> {
+    override fun read(buf: ByteBuffer): NativePendingGroupCarrierRoute {
+        return NativePendingGroupCarrierRoute(
+            FfiConverterSequenceTypeNativeGroupCarrierRouteProbe.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: NativePendingGroupCarrierRoute) = (
+            FfiConverterSequenceTypeNativeGroupCarrierRouteProbe.allocationSize(value.`probes`) +
+            FfiConverterUInt.allocationSize(value.`unproven`)
+    )
+
+    override fun write(value: NativePendingGroupCarrierRoute, buf: ByteBuffer) {
+            FfiConverterSequenceTypeNativeGroupCarrierRouteProbe.write(value.`probes`, buf)
+            FfiConverterUInt.write(value.`unproven`, buf)
     }
 }
 
@@ -22582,6 +22677,34 @@ public object FfiConverterSequenceTypeNativeConversation: FfiConverterRustBuffer
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypeNativeGroupCarrierRouteProbe: FfiConverterRustBuffer<List<NativeGroupCarrierRouteProbe>> {
+    override fun read(buf: ByteBuffer): List<NativeGroupCarrierRouteProbe> {
+        val len = buf.getInt()
+        return List<NativeGroupCarrierRouteProbe>(len) {
+            FfiConverterTypeNativeGroupCarrierRouteProbe.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<NativeGroupCarrierRouteProbe>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeNativeGroupCarrierRouteProbe.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<NativeGroupCarrierRouteProbe>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeNativeGroupCarrierRouteProbe.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceTypeNativeLiveTypingCauseName: FfiConverterRustBuffer<List<NativeLiveTypingCauseName>> {
     override fun read(buf: ByteBuffer): List<NativeLiveTypingCauseName> {
         val len = buf.getInt()
@@ -24103,6 +24226,20 @@ public object FfiConverterSequenceTypeNativeRcsBootstrapResolution: FfiConverter
     }
     
 
+    @Throws(MobileBindingsException::class) fun `gatewayPendingGroupCarrierRoute`(`client`: NativeClient, `subscriptionId`: kotlin.String, `nowMs`: kotlin.Long): NativePendingGroupCarrierRoute {
+            return FfiConverterTypeNativePendingGroupCarrierRoute.lift(
+    uniffiRustCallWithError(MobileBindingsException) { _status ->
+    UniffiLib.uniffi_peppy_mobile_bindings_fn_func_gateway_pending_group_carrier_route(
+    
+        
+        FfiConverterTypeNativeClient.lower(`client`),
+        FfiConverterString.lower(`subscriptionId`),
+        FfiConverterLong.lower(`nowMs`),_status)
+}
+    )
+    }
+    
+
     @Throws(MobileBindingsException::class) fun `gatewayPendingNativeRcsCommands`(`client`: NativeClient): List<NativePendingRcsCommand> {
             return FfiConverterSequenceTypeNativePendingRcsCommand.lift(
     uniffiRustCallWithError(MobileBindingsException) { _status ->
@@ -24330,6 +24467,21 @@ public object FfiConverterSequenceTypeNativeRcsBootstrapResolution: FfiConverter
         FfiConverterString.lower(`commandId`),_status)
 }
     
+    
+
+    @Throws(MobileBindingsException::class) fun `gatewayVerifyRcsGroupCarrierRoute`(`client`: NativeClient, `commandId`: kotlin.String, `observationJson`: kotlin.String, `nowMs`: kotlin.Long): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    uniffiRustCallWithError(MobileBindingsException) { _status ->
+    UniffiLib.uniffi_peppy_mobile_bindings_fn_func_gateway_verify_rcs_group_carrier_route(
+    
+        
+        FfiConverterTypeNativeClient.lower(`client`),
+        FfiConverterString.lower(`commandId`),
+        FfiConverterString.lower(`observationJson`),
+        FfiConverterLong.lower(`nowMs`),_status)
+}
+    )
+    }
     
 
         /**

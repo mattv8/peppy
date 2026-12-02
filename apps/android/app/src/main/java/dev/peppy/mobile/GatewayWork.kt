@@ -296,6 +296,28 @@ internal object GatewayDispatchPolicy {
         if (policyAllowsCapture) dispatch() else DispatchSummary(0, 0, 0, false)
 }
 
+internal class CarrierDispatchPass {
+    val proofBlocked = mutableSetOf<String>()
+    private var proofBlockedCount = 0
+
+    fun dispatch(mmsDispatch: () -> DispatchSummary, smsDispatch: (Int) -> DispatchSummary): DispatchSummary {
+        val mms = mmsDispatch()
+        mms.proofBlockedCommandIds.forEach { if (it !in proofBlocked) proofBlocked.add(it) }
+        proofBlockedCount += mms.carrierOnlyProofBlocked
+        val sms = smsDispatch((SmsDispatcher.MAX_COMMANDS_PER_RUN - mms.submitted - mms.refusedBeforeCarrier).coerceAtLeast(0))
+        sms.proofBlockedCommandIds.forEach { if (it !in proofBlocked) proofBlocked.add(it) }
+        proofBlockedCount += sms.carrierOnlyProofBlocked
+        return DispatchSummary(mms.submitted + sms.submitted, mms.refusedBeforeCarrier + sms.refusedBeforeCarrier,
+            mms.waiting + sms.waiting, mms.moreRemaining || sms.moreRemaining,
+            mms.carrierOnlyProofBlocked + sms.carrierOnlyProofBlocked, mms.proofBlockedCommandIds + sms.proofBlockedCommandIds)
+    }
+
+    fun notifyWakes(commandsProgressed: Boolean) {
+        if (proofBlocked.isNotEmpty()) RcsSendWake.notifyProofBlocked(proofBlocked)
+        if (commandsProgressed || proofBlockedCount > 0 || proofBlocked.isNotEmpty()) RcsSendWake.notifyCommandsJournaled(commandsProgressed)
+    }
+}
+
 /** Server rejected the credential; retrying cannot help until the user re-imports. */
 class GatewayAuthException : IOException("credential rejected")
 
@@ -374,6 +396,7 @@ class GatewaySync(
         val carrierOnlyProofBlocked: Int = 0,
         /** Received, applied, drained or uploaded something. Counted only while diagnostics are enabled. */
         val progress: Boolean = false,
+        val proofBlockedCommandIds: Set<String> = emptySet(),
     )
 
     private var more = false
@@ -394,6 +417,7 @@ class GatewaySync(
     private var accountPaused = false
     private var commandsProgressed = false
     private var carrierOnlyProofBlocked = 0
+    private val proofBlockedCommandIds = mutableSetOf<String>()
 
     /** Setup progress commits at most once per [SETUP_PROGRESS_WRITE_MS]; [SetupProgressWriter.flush] keeps the last value. */
     private val setupWriter = SetupProgressWriter()
@@ -499,7 +523,7 @@ class GatewaySync(
         if (mayEmit()) phase(GatewayPhase.MESSAGING_APP) { messagingApp(); false }
         if (mayEmit()) phase(GatewayPhase.UPLOAD) { upload() }
         if (mayEmit()) phase(GatewayPhase.DISPATCH) {
-            dispatch().also { carrierOnlyProofBlocked += it.carrierOnlyProofBlocked }.moreRemaining
+            dispatch().also { carrierOnlyProofBlocked += it.carrierOnlyProofBlocked; proofBlockedCommandIds.addAll(it.proofBlockedCommandIds) }.moreRemaining
         }
         // Envelopes sealed during the first upload may have produced new photo registrations.
         if (mayPrepare() && retentionAllowsProducers && state.phase == SyncPhase.LIVE) phase(GatewayPhase.FINAL_CONTACT_PHOTOS) { contactPhotos() }
@@ -507,7 +531,7 @@ class GatewaySync(
         if (mayEmit()) phase(GatewayPhase.MMS_CLEANUP) { cleanupMmsCiphertext(); false }
         if (diagnosticsEnabled) BackgroundDiagnostics.gateway(received, snapshotReceived, progressed, uploaded, snapshotRemaining, contactReadiness)
         val progress = diagnosticsEnabled && (received > 0L || snapshotReceived > 0L || progressed > 0L || uploaded > 0L || mediaTransferred > 0L)
-        return PassResult(more, failure, retentionAllowsProducers, accountPaused, commandsProgressed, carrierOnlyProofBlocked, progress)
+        return PassResult(more, failure, retentionAllowsProducers, accountPaused, commandsProgressed, carrierOnlyProofBlocked, progress, proofBlockedCommandIds)
     }
 
     private fun mayEmit() = state.phase == SyncPhase.LIVE && state.outboxRejection == null
@@ -1147,6 +1171,7 @@ class GatewaySyncWorker(context: Context, params: WorkerParameters) : CoroutineW
         val gatewayHttp = GatewayHttp(session.origin, session.bearerToken) { response ->
             binding?.let { ServerReachabilityState.recordResponse(it, response) }
         }
+        val carrierDispatch = CarrierDispatchPass()
         val sync = GatewaySync(
             client = session.client,
             http = gatewayHttp,
@@ -1156,20 +1181,13 @@ class GatewaySyncWorker(context: Context, params: WorkerParameters) : CoroutineW
                 if (session.client.pendingCommands().isNotEmpty()) {
                     retireRevokedProducers(applicationContext, session.client)
                 }
-                val mms = MmsDispatcher(applicationContext, session.client, AndroidMmsCarrier(applicationContext), routes, sendGranted, mmsEnabled,
-                    currentRoutes = SimRoutes::current, mayIssueEffect = { job?.isActive != false }).dispatch()
-                val used = mms.submitted + mms.refusedBeforeCarrier
-                val sms = GatewayDispatchPolicy.sms(policy?.captureSms == true) {
-                    SmsDispatcher(applicationContext, session.client, AndroidSmsCarrier(applicationContext), routes, sendGranted, callbacks,
-                        currentRoutes = SimRoutes::current, mayIssueEffect = { job?.isActive != false })
-                        .dispatch((SmsDispatcher.MAX_COMMANDS_PER_RUN - used).coerceAtLeast(0))
-                }
-                DispatchSummary(
-                    mms.submitted + sms.submitted,
-                    mms.refusedBeforeCarrier + sms.refusedBeforeCarrier,
-                    mms.waiting + sms.waiting,
-                    mms.moreRemaining || sms.moreRemaining,
-                    mms.carrierOnlyProofBlocked + sms.carrierOnlyProofBlocked,
+                carrierDispatch.dispatch(
+                    { MmsDispatcher(applicationContext, session.client, AndroidMmsCarrier(applicationContext), routes, sendGranted, mmsEnabled,
+                        currentRoutes = SimRoutes::current, mayIssueEffect = { job?.isActive != false }).dispatch(proofBlockedSink = carrierDispatch.proofBlocked) },
+                    { limit -> GatewayDispatchPolicy.sms(policy?.captureSms == true) {
+                        SmsDispatcher(applicationContext, session.client, AndroidSmsCarrier(applicationContext), routes, sendGranted, callbacks,
+                            currentRoutes = SimRoutes::current, mayIssueEffect = { job?.isActive != false }).dispatch(limit, carrierDispatch.proofBlocked)
+                    } },
                 )
             },
             capabilities = SimRoutes.capabilityReport(routes, sendGranted, mmsEnabled, mmsReceiveGranted, session.client.mmsContentVersion()) { MmsLimits.forSubscription(applicationContext, it) },
@@ -1220,7 +1238,7 @@ class GatewaySyncWorker(context: Context, params: WorkerParameters) : CoroutineW
             return Result.success()
         }
         passProgress = result.progress
-        if (result.commandsProgressed || result.carrierOnlyProofBlocked > 0) RcsSendWake.notifyCommandsJournaled(result.commandsProgressed)
+        carrierDispatch.notifyWakes(result.commandsProgressed)
         if (result.accountPaused) AccountAccessState.onPolicyDenial(applicationContext)
         runCatching { AccountAccessState.refreshIfDue(applicationContext) }
         if (result.producersReady && NativeGateway.markProducerReady(applicationContext, session)) {

@@ -28,13 +28,16 @@ import dev.peppy.mobile.GatewayEnqueueCause
 import dev.peppy.mobile.diagnostics.BackgroundDiagnostics
 import dev.peppy.mobile.diagnostics.SyncDiagnostics
 import dev.peppy.mobile.diagnostics.recordGoogleMessagesLinkEvent
+import dev.peppy.mobile.diagnostics.recordGoogleMessagesLinkCount
 import dev.peppy.mobile.gateway.NativeGateway
+import dev.peppy.mobile.telephony.SimRoutes
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import uniffi.peppy_mobile_bindings.NativeCarrierCommand
 import uniffi.peppy_mobile_bindings.gatewayPendingNativeRcsCommands
+import uniffi.peppy_mobile_bindings.gatewayPendingGroupCarrierRoute
 import uniffi.peppy_mobile_bindings.gatewayPendingRcsMediaCommands
 import uniffi.peppy_mobile_bindings.NativeClient
 import dev.peppy.mobile.gateway.cachedProducerRetirement
@@ -74,6 +77,7 @@ class GoogleMessagesLinkService : Service() {
     private var lastNotification: String? = null
     private lateinit var nativeRcsSendWork: RcsNativeSendWork
     private val carrierProofWakes = CarrierProofWakeTracker()
+    private val groupCarrierRouteBudget = GroupCarrierRouteBudget({ deps.elapsedRealtime() })
     private val carrierHandoffRequested = AtomicBoolean(false)
     private lateinit var mediaRcsSendWork: RcsNativeSendWork
     private lateinit var mediaRcsReceiveWork: RcsNativeSendWork
@@ -101,6 +105,16 @@ class GoogleMessagesLinkService : Service() {
     /** Trigger of the first request that queued the rerun in [readinessPending]. */
     private var readinessQueuedTrigger = READINESS_TRIGGER_OTHER
     private val blockedSendRetry = BlockedSendRetry(
+        schedule = { delayMs, task -> BLOCKED_SEND_RETRY_SCHEDULER.schedule(task, delayMs, TimeUnit.MILLISECONDS) },
+        sendWaiting = ::nativeSendWaiting,
+        retry = {
+            if (isCurrent(lifecycleGeneration)) {
+                recordGoogleMessagesLinkEvent("readiness", "retry_timer", 0L)
+                requestRcsBootstrap(READINESS_TRIGGER_RETRY_TIMER)
+            }
+        },
+    )
+    private val groupBlockedSendRetry = BlockedSendRetry(
         schedule = { delayMs, task -> BLOCKED_SEND_RETRY_SCHEDULER.schedule(task, delayMs, TimeUnit.MILLISECONDS) },
         sendWaiting = ::nativeSendWaiting,
         retry = {
@@ -146,11 +160,34 @@ class GoogleMessagesLinkService : Service() {
                         runPendingGroupCreates(client, retire)
                         if (checked) retire()
                         val pending = client.pendingCommands()
-                        carrierProofWakes.retainPendingCommands(pending.map { it.commandId }.toSet())
-                        revocationCheckedCandidates(
+                        val pendingIds = pending.map { it.commandId }.toSet()
+                        carrierProofWakes.retainPendingCommands(pendingIds)
+                        val candidates = revocationCheckedCandidates(
                             read = { gatewayPendingNativeRcsCommands(client) },
                             retire = retire,
-                        ).also { candidates ->
+                        ).map { RcsNativeCommand(it.commandId, it.conversationId, it.recipient) }
+                        groupCarrierRouteBudget.retainPending(pendingIds)
+                        val allCandidates = try {
+                            val probes = deps.groupRouteListing { pendingGroupCarrierRouteForBatch(
+                                client,
+                                { pending.any { it.message.transport == "mms" && it.message.recipients.size >= 2 } },
+                                { SimRoutes.current().singleOrNull()?.routeId },
+                                deps.currentTimeMillis(),
+                                ::gatewayPendingGroupCarrierRoute,
+                            ) }
+                            if (probes == null) candidates else appendGroupCarrierRouteProbe(
+                                candidates, groupCarrierRouteBudget, probes,
+                            ) { reason, count ->
+                                if (reason == "group_unproven") recordGoogleMessagesLinkCount("send_pending", reason, count)
+                                else recordGoogleMessagesLinkEvent("group_send", reason, 0L)
+                            }
+                        } catch (interrupted: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            throw interrupted
+                        } catch (_: Exception) {
+                            candidates
+                        }
+                        allCandidates.also { candidates ->
                             val code = when {
                                 candidates.isNotEmpty() -> "candidates"
                                 pending.isNotEmpty() -> "pending_without_candidates"
@@ -161,7 +198,6 @@ class GoogleMessagesLinkService : Service() {
                         }
                     }
                     .orEmpty()
-                    .map { RcsNativeCommand(it.commandId, it.conversationId, it.recipient) }
             },
             execute = { command -> retireText(); runNativeRcsSend(command) },
             current = { isCurrent(lifecycleGeneration) },
@@ -250,6 +286,7 @@ class GoogleMessagesLinkService : Service() {
         if (TypingReceiveSinkRegistry.sink === typingBridge) TypingReceiveSinkRegistry.sink = null
         if (RemoteMessagingRuntime.peersListener === runtimePeersListener) RemoteMessagingRuntime.peersListener = null
         blockedSendRetry.stop()
+        groupBlockedSendRetry.stop()
         nativeRcsSendWork.stop()
         reactionWork.stop()
         mediaRcsSendWork.stop()
@@ -285,9 +322,45 @@ class GoogleMessagesLinkService : Service() {
     }
 
     private fun runNativeRcsSend(command: RcsNativeCommand) {
+        if (command.carrierRouteSubscriptionId != null) {
+            runGroupCarrierRoute(
+                command, groupCarrierRouteBudget,
+                { executeNativeRcsSend(command) ?: RcsNativeSendOutcome.REFUSED },
+                {
+                    groupBlockedSendRetry.progressed()
+                    carrierHandoffRequested.set(true)
+                    GatewayWork.enqueueUrgent(applicationContext, GatewayEnqueueCause.RCS_SEND)
+                },
+                { groupBlockedSendRetry.refused() },
+            )
+            return
+        }
+        val outcome = executeNativeRcsSend(command) ?: return
+        when (carrierProofWakes.record(command.commandId, outcome)) {
+            CarrierProofWakeAction.WAKE -> {
+                carrierHandoffRequested.set(true)
+                GatewayWork.enqueueUrgent(applicationContext, GatewayEnqueueCause.RCS_SEND)
+            }
+            CarrierProofWakeAction.PROOF_WINDOW_MISSED ->
+                recordGoogleMessagesLinkEvent("direct_send", "proof_window_missed", 0L)
+            CarrierProofWakeAction.NONE -> Unit
+        }
+        if (outcome == RcsNativeSendOutcome.SUBMITTED || outcome == RcsNativeSendOutcome.OUTCOME_UNKNOWN) {
+            GatewayWork.enqueueAfterCapture(applicationContext, GatewayEnqueueCause.RCS_SEND)
+        }
+        // A carrier handoff has not sent anything yet and ends the batch, so later commands
+        // still wait: keep one retry armed, as for a refusal.
+        when (outcome) {
+            RcsNativeSendOutcome.REFUSED, RcsNativeSendOutcome.CARRIER_ONLY -> blockedSendRetry.refused()
+            else -> blockedSendRetry.progressed()
+        }
+        publishNativeRcsEligibility(command.conversationId)
+    }
+
+    private fun executeNativeRcsSend(command: RcsNativeCommand): RcsNativeSendOutcome? = deps.nativeSendExecution(command) {
         val lease = LinkRuntime.handleLease(this) ?: run {
             recordGoogleMessagesLinkEvent("send_work", "lease_unavailable", 0L)
-            return
+            return@nativeSendExecution null
         }
         val clock = RcsNativeClock(System::currentTimeMillis)
         RcsNativeSendCoordinator(
@@ -298,27 +371,7 @@ class GoogleMessagesLinkService : Service() {
             rcsCanonicalizerRevision().toInt(),
             RcsNativeAndroidRouteChangeRevoker(applicationContext),
             onRefusalRecorded = { GatewayWork.enqueueAfterCapture(applicationContext, GatewayEnqueueCause.RCS_REFUSAL) },
-        ).execute(command).also { outcome ->
-            when (carrierProofWakes.record(command.commandId, outcome)) {
-                CarrierProofWakeAction.WAKE -> {
-                    carrierHandoffRequested.set(true)
-                    GatewayWork.enqueueUrgent(applicationContext, GatewayEnqueueCause.RCS_SEND)
-                }
-                CarrierProofWakeAction.PROOF_WINDOW_MISSED ->
-                    recordGoogleMessagesLinkEvent("direct_send", "proof_window_missed", 0L)
-                CarrierProofWakeAction.NONE -> Unit
-            }
-            if (outcome == RcsNativeSendOutcome.SUBMITTED || outcome == RcsNativeSendOutcome.OUTCOME_UNKNOWN) {
-                GatewayWork.enqueueAfterCapture(applicationContext, GatewayEnqueueCause.RCS_SEND)
-            }
-            // A carrier handoff has not sent anything yet and ends the batch, so later commands
-            // still wait: keep one retry armed, as for a refusal.
-            when (outcome) {
-                RcsNativeSendOutcome.REFUSED, RcsNativeSendOutcome.CARRIER_ONLY -> blockedSendRetry.refused()
-                else -> blockedSendRetry.progressed()
-            }
-        }
-        publishNativeRcsEligibility(command.conversationId)
+        ).execute(command)
     }
 
     private fun runMediaRcsSend(command: RcsNativeCommand) {
@@ -1083,6 +1136,10 @@ class GoogleMessagesLinkService : Service() {
             }
         }
         internal fun registerSendWake() {
+            RcsSendWake.proofBlockedListener = { ids ->
+                runCatching { active?.groupCarrierRouteBudget?.proofBlocked(ids) }
+                    .onFailure { recordGoogleMessagesLinkEvent("link", "rcs_callback_failed", 0) }
+            }
             RcsSendWake.listener = { commandsProgressed ->
                 runCatching {
                     recordGoogleMessagesLinkEvent("send_work", "wake", 0L)
