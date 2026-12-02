@@ -3129,7 +3129,10 @@ mod draft_push_outcome_tests {
         })
         .await;
         let fixture = fixture_at(&origin);
-        let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+        let mut ordered_session = open(&fixture, &fixture.binding, &[]);
+        let send_wait = Arc::new(tokio::sync::Notify::new());
+        ordered_session.draft_send_wait = Some(send_wait.clone());
+        let session = Arc::new(ordered_session);
         session
             .client
             .unlock(&fixture.profile, &fixture.header, crate::tests::PHRASE)
@@ -3150,12 +3153,20 @@ mod draft_push_outcome_tests {
         let send = tokio::spawn(async move {
             crate::send_draft_for_window(&send_state, &send_label, send_session, send_input).await
         });
-        tokio::time::timeout(Duration::from_secs(5), session.draft_send_wait.notified())
+        tokio::time::timeout(Duration::from_secs(5), send_wait.notified())
             .await
             .unwrap();
         release.send(()).unwrap();
-        worker.await.unwrap().unwrap();
-        let error = send.await.unwrap().unwrap_err();
+        tokio::time::timeout(Duration::from_secs(10), worker)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(10), send)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
         assert_eq!(error.code, "draft-discarded");
         assert_eq!(
             seen.lock()

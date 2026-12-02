@@ -3029,10 +3029,19 @@ async fn send_draft_for_window_traced(
     let draft_lock = session.draft_push_lock(draft_id);
     let started = std::time::Instant::now();
     #[cfg(test)]
-    session.draft_send_wait.notify_one();
+    if let Some(wait) = &session.draft_send_wait {
+        wait.notify_one();
+    }
+    let lock_wait = async {
+        #[cfg(test)]
+        if session.draft_send_wait.is_some() {
+            return Ok::<_, tokio::time::error::Elapsed>(draft_lock.lock().await);
+        }
+        tokio::time::timeout(sync::DRAFT_SEND_PUSH_LOCK_WAIT, draft_lock.lock()).await
+    };
     let _draft_guard = match tokio::select! {
         _ = session.cancel.cancelled() => return Err(BridgeError::new("session-changed", "The session changed before sending.")),
-        result = tokio::time::timeout(sync::DRAFT_SEND_PUSH_LOCK_WAIT, draft_lock.lock()) => result,
+        result = lock_wait => result,
     } {
         Ok(guard) => {
             record(
