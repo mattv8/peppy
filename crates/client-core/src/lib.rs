@@ -122,10 +122,10 @@ pub use ephemeral_v2::{
 };
 mod mcp_commands;
 pub use draft_sync::{
-    DraftAttachmentState, DraftConflictVersion, DraftNotice, DraftPush, DraftPushOutcome,
-    DraftRecordAttachmentV1, DraftRecordV1, DraftSendGate, DraftSyncState, DraftSyncStatus,
-    DraftTerminalReasonCore, DraftTransferDirection, DraftUpload, RemoteDraftChange,
-    RemoteDraftSend,
+    DraftApplySummary, DraftAttachmentState, DraftConflictVersion, DraftNotice, DraftPush,
+    DraftPushOutcome, DraftRecordAttachmentV1, DraftRecordV1, DraftSendGate, DraftSendPush,
+    DraftSyncState, DraftSyncStatus, DraftTerminalReasonCore, DraftTransferDirection, DraftUpload,
+    RemoteDraftChange, RemoteDraftSend,
 };
 mod media_paging;
 mod mms;
