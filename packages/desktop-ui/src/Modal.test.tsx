@@ -31,6 +31,32 @@ function renderModal(props: Partial<ComponentProps<typeof Modal>> = {}) {
 }
 
 describe("Modal", () => {
+  it("keeps a non-dismissible native dialog open after cancel and forced close", () => {
+    const { showModal } = mockNativeDialog();
+    const { onDismiss } = renderModal({ dismissible: false });
+    const dialog = screen.getByRole("dialog") as HTMLDialogElement;
+    fireEvent(dialog, new Event("cancel", { cancelable: true }));
+    dialog.open = false;
+    fireEvent(dialog, new Event("close"));
+    expect(showModal).toHaveBeenCalledTimes(2);
+    expect(onDismiss).not.toHaveBeenCalled();
+  });
+
+  it("does not dismiss on Escape without native dialog support", () => {
+    const { onDismiss } = renderModal({ dismissible: false });
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onDismiss).not.toHaveBeenCalled();
+  });
+
+  it("focuses the supplied element and forwards the description", () => {
+    const input = { current: document.createElement("input") };
+    document.body.append(input.current);
+    renderModal({ initialFocus: input, describedBy: "description" });
+    expect(input.current).toHaveFocus();
+    expect(screen.getByRole("dialog")).toHaveAttribute("aria-describedby", "description");
+    input.current.remove();
+  });
+
   it("calls showModal once and focuses the title when native dialogs are available", () => {
     const { showModal } = mockNativeDialog();
     renderModal();
@@ -79,8 +105,19 @@ describe("Modal", () => {
     expect(last).toHaveFocus();
     first.focus();
     fireEvent.keyDown(document, { key: "Tab", shiftKey: true });
+    expect(last).toHaveFocus();
+  });
+
+  it("wraps from the initially focused input in both directions", () => {
+    const input = { current: null as HTMLInputElement | null };
+    render(<Modal id="input-modal" title="Input" initialFocus={input}><input ref={input} aria-label="Phrase" /><button type="button">Last</button><button type="button" tabIndex={-1}>Programmatic only</button><button type="button" hidden>Hidden</button></Modal>);
+    const first = screen.getByLabelText("Phrase");
+    const last = screen.getByRole("button", { name: "Last" });
     expect(first).toHaveFocus();
-    expect(title).not.toHaveFocus();
+    fireEvent.keyDown(document, { key: "Tab", shiftKey: true });
+    expect(last).toHaveFocus();
+    fireEvent.keyDown(document, { key: "Tab" });
+    expect(screen.getByRole("heading", { name: "Input" })).toHaveFocus();
   });
 
   it("opens exactly once under StrictMode and closes natively on unmount", () => {

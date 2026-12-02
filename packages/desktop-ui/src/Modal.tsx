@@ -6,8 +6,11 @@ export type ModalProps = {
   title: ReactNode;
   children?: ReactNode;
   actions?: ReactNode;
-  onDismiss(): void;
+  onDismiss?(): void;
   busy?: boolean;
+  dismissible?: boolean;
+  initialFocus?: RefObject<HTMLElement | null>;
+  describedBy?: string;
   /** Element to refocus on close. Defaults to the focused element at open; WebKit does not focus buttons on click, so pass the trigger. */
   opener?: RefObject<HTMLElement | null>;
   focusFallback?: RefObject<HTMLElement | null>;
@@ -26,6 +29,9 @@ export function Modal({
   actions,
   onDismiss,
   busy = false,
+  dismissible = true,
+  initialFocus,
+  describedBy,
   opener,
   focusFallback,
   className,
@@ -38,8 +44,10 @@ export function Modal({
   const isMountedRef = useRef(false);
   const busyRef = useRef(busy);
   const dismissRef = useRef(onDismiss);
+  const dismissibleRef = useRef(dismissible);
   busyRef.current = busy;
   dismissRef.current = onDismiss;
+  dismissibleRef.current = dismissible;
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -50,26 +58,24 @@ export function Modal({
     if (isNativeModalRef.current) {
       if (!dialog.open) dialog.showModal();
     } else dialog.open = true;
-    titleRef.current?.focus();
+    (initialFocus?.current ?? titleRef.current)?.focus();
 
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !isNativeModalRef.current && !busyRef.current) {
-        dismissRef.current();
+      if (event.key === "Escape" && !isNativeModalRef.current && !busyRef.current && dismissibleRef.current) {
+        dismissRef.current?.();
         return;
       }
       if (event.key !== "Tab") return;
-      const focusable = [
-        titleRef.current,
-        ...Array.from(dialog.querySelectorAll<HTMLElement>("button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex=\"-1\"])")),
-      ].filter((element): element is HTMLElement => element !== null);
+      const focusable = Array.from(dialog.querySelectorAll<HTMLElement>("button, [href], input, select, textarea, [tabindex]"))
+        .filter(element => element.tabIndex >= 0 && !element.matches(":disabled, input[type=\"hidden\"]") && !element.closest("[hidden], [inert]"));
       const first = focusable[0];
       const last = focusable.at(-1);
-      if (event.shiftKey && document.activeElement === first) {
+      if (event.shiftKey && (document.activeElement === first || document.activeElement === titleRef.current)) {
         event.preventDefault();
-        last?.focus();
+        (last ?? titleRef.current)?.focus();
       } else if (!event.shiftKey && document.activeElement === last) {
         event.preventDefault();
-        first?.focus();
+        titleRef.current?.focus();
       }
     };
     document.addEventListener("keydown", onKeyDown);
@@ -96,18 +102,21 @@ export function Modal({
     ref={dialogRef}
     className="peppy-modal"
     aria-labelledby={`${id}-title`}
+    aria-describedby={describedBy}
     aria-busy={busy || undefined}
     data-tauri-drag-region={windowDragOutside || undefined}
     onCancel={(event) => {
       event.preventDefault();
-      if (!busyRef.current) dismissRef.current();
+      if (!busyRef.current && dismissibleRef.current) dismissRef.current?.();
     }}
     onClose={() => {
       // Chromium force-closes on a repeated Escape without firing cancel; keep React state and the dialog in sync.
       const dialog = dialogRef.current;
       if (!isMountedRef.current || !dialog || dialog.open) return;
-      if (busyRef.current) dialog.showModal();
-      else dismissRef.current();
+      if (busyRef.current || !dismissibleRef.current) {
+        if (isNativeModalRef.current) dialog.showModal();
+        else dialog.open = true;
+      } else dismissRef.current?.();
     }}
   >
     <div className={className ? `peppy-modal-panel ${className}` : "peppy-modal-panel"} data-modal-panel>
