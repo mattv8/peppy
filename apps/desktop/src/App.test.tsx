@@ -3020,6 +3020,11 @@ describe("new-recipient drafts", () => {
     render(<App />);
     await screen.findByRole("alert");
 
+    // An early frame can run before React removes the focused notice button.
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+      queueMicrotask(() => callback(performance.now()));
+      return 0;
+    });
     vi.mocked(bridge.load_state).mockImplementation(async id => host.load(id));
     const retryRefresh = screen.getByRole("button", { name: "Retry refresh" });
     retryRefresh.focus();
