@@ -88,6 +88,13 @@ describe("composerStatusItems", () => {
     expect(deduped).toMatchObject({ srOnly: true, id: "unavailable-hint" });
   });
 
+  it("deduplicates offline feedback whether either reason has a trailing period", () => {
+    for (const reason of ["Reconnect to check this draft before sending", "Reconnect to check this draft before sending."]) {
+      const [item] = composerStatusItems({ ...input(), draftSendBlock: reason, draftBlockKind: "offline", composerFeedback: { key: "draft", message: "Not sent: Reconnect to check this draft before sending." } });
+      expect(item).toMatchObject({ srOnly: true });
+    }
+  });
+
   it("uses the RCS status copy and data hook", () => {
     const [item] = composerStatusItems({ ...input(), rcsBlock: { kind: "link", help: "relink" } });
 

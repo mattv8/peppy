@@ -2,6 +2,8 @@ export type DraftNoticeKind =
   | "save-failed"
   | "stale-send"
   | "send-failed"
+  | "send-unconfirmed"
+  | "send-review"
   | "attachment-feedback"
   | "moved"
   | "remote-update"
@@ -35,7 +37,7 @@ type DraftNoticeBase = {
   retainedTextAvailable?: boolean;
 };
 
-type DetailedDraftNoticeKind = "send-failed" | "moved" | "attachment-feedback";
+type DetailedDraftNoticeKind = "send-failed" | "send-unconfirmed" | "send-review" | "moved" | "attachment-feedback";
 export type DraftNoticeCandidate =
   | (Omit<DraftNoticeBase, "detail"> & { kind: DetailedDraftNoticeKind; detail: string })
   | (DraftNoticeBase & { kind: Exclude<DraftNoticeKind, DetailedDraftNoticeKind> });
@@ -50,6 +52,8 @@ const PRIORITY_RANK: Record<DraftNoticeKind, number> = {
   "save-failed": 0,
   "stale-send": 1,
   "send-failed": 2,
+  "send-unconfirmed": 2,
+  "send-review": 5,
   "attachment-feedback": 2,
   moved: 3,
   "remote-update": 4,
@@ -97,6 +101,9 @@ export function draftNoticeView(candidate: DraftNoticeCandidate): DraftNoticeVie
       };
     case "send-failed":
       return { kind: candidate.kind, message: candidate.detail.startsWith("Not sent: ") ? candidate.detail : `Not sent: ${candidate.detail}`, tone: "error", role: "alert" };
+    case "send-unconfirmed":
+    case "send-review":
+      return { kind: candidate.kind, message: candidate.detail, tone: "warning", role: "alert" };
     case "attachment-feedback":
       return { kind: candidate.kind, message: candidate.detail ?? "Couldn’t add pasted image.", tone: "warning", role: "alert" };
     case "moved":

@@ -14,7 +14,7 @@ const PRIORITY_ORDER: readonly DraftNoticeKind[] = [
   "saving",
   "loading",
 ];
-const NON_RETRY_KINDS = PRIORITY_ORDER.filter(kind => kind !== "save-failed");
+const NON_RETRY_KINDS: readonly DraftNoticeKind[] = [...PRIORITY_ORDER.filter(kind => kind !== "save-failed"), "send-unconfirmed", "send-review"];
 const RECOVERY_KINDS = ["remote-update", "replaced", "moved"] as const;
 
 type RecoveryOptions = { undoAvailable?: boolean; retainedTextAvailable?: boolean };
@@ -22,6 +22,8 @@ type RecoveryOptions = { undoAvailable?: boolean; retainedTextAvailable?: boolea
 function candidateOf(kind: DraftNoticeKind, sequence: number, options: RecoveryOptions = {}): DraftNoticeCandidate {
   switch (kind) {
     case "send-failed":
+    case "send-unconfirmed":
+    case "send-review":
     case "moved":
     case "attachment-feedback":
       return { kind, sequence, detail: "Recipient", ...options };
@@ -52,6 +54,14 @@ describe("selectDraftNotice", () => {
   it("ranks remote updates and replacements equally, so the newest wins", () => {
     expect(selectDraftNotice([candidateOf("remote-update", 1), candidateOf("replaced", 2)])?.kind).toBe("replaced");
     expect(selectDraftNotice([candidateOf("replaced", 1), candidateOf("remote-update", 2)])?.kind).toBe("remote-update");
+  });
+
+  it.each(["remote-update", "replaced"] as const)("keeps %s recovery available ahead of send review feedback", (kind) => {
+    const winner = selectDraftNotice([
+      candidateOf(kind, 1, { undoAvailable: true }),
+      candidateOf("send-review", 2),
+    ]);
+    expect(winner).toMatchObject({ kind, action: "undo" });
   });
 
   it("keeps the newest of equal-priority candidates", () => {
