@@ -394,6 +394,9 @@ function errorFor(error: unknown): RpcError {
   if (typeof error === "object" && error !== null && (error as { code?: unknown }).code === "draft-not-synced") {
     return { code: "draft-not-synced", message: "This draft could not be synced. Try sending again.", ...errorDetails(error) };
   }
+  if (typeof error === "object" && error !== null && (error as { code?: unknown }).code === "draft-send-unconfirmed") {
+    return { code: "draft-send-unconfirmed", message: "The earlier send has not been confirmed.", ...errorDetails(error) };
+  }
   if (typeof error === "object" && error !== null && typeof (error as { code?: unknown }).code === "string") {
     const code = (error as { code: string }).code;
     const terminalMessages: Record<string, string> = {
