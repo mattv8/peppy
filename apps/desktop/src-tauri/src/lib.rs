@@ -17,6 +17,7 @@ use tauri::LogicalPosition;
 #[cfg(target_os = "windows")]
 use tauri::PhysicalPosition;
 use tauri::{Emitter, Listener, Manager, RunEvent, State, WindowEvent};
+#[cfg(not(target_os = "linux"))]
 use tauri_plugin_autostart::ManagerExt as AutostartExt;
 use tauri_plugin_opener::OpenerExt;
 use unicode_general_category::{get_general_category, GeneralCategory};
@@ -1347,8 +1348,15 @@ async fn load_state(
         snapshot.head.panel = Some(panel);
         snapshot.desktop = Some(dto::Desktop {
             tray_available: TRAY_ACTIVE.load(Ordering::Relaxed),
+            #[cfg(target_os = "linux")]
+            start_at_login: login_item::registration_status(&app) == login_item::StartupState::On,
+            #[cfg(not(target_os = "linux"))]
             start_at_login: app.autolaunch().is_enabled().unwrap_or(false),
-            startup_supported: cfg!(any(target_os = "macos", target_os = "windows")),
+            startup_supported: cfg!(any(
+                target_os = "macos",
+                target_os = "windows",
+                target_os = "linux"
+            )),
             background: startup::background_requested(std::env::args()),
         });
         if session.schedule_deferred_follow_up(deferred) {
@@ -7438,12 +7446,13 @@ pub fn run() {
                 activate_main(app);
             }
         }))
-        .plugin(tauri_plugin_autostart::init(
-            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            Some(vec![startup::LOGIN_ARGUMENT]),
-        ))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init());
+    #[cfg(not(target_os = "linux"))]
+    let builder = builder.plugin(tauri_plugin_autostart::init(
+        tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+        Some(vec![startup::LOGIN_ARGUMENT]),
+    ));
     #[cfg(feature = "self-update")]
     let builder = if distribution::Distribution::detect() == distribution::Distribution::Direct {
         builder.plugin(tauri_plugin_updater::Builder::new().build())
@@ -7746,10 +7755,12 @@ pub fn run() {
             let config = state.config().map_err(|error| error.message)?;
             let arguments = std::env::args().collect::<Vec<_>>();
             let background_requested = startup::background_requested(arguments.clone());
-            let legacy_background_login = startup::legacy_background_is_login(
-                app.autolaunch().is_enabled().unwrap_or(false),
-                background_requested,
-            );
+            #[cfg(target_os = "linux")]
+            let legacy_registration = false;
+            #[cfg(not(target_os = "linux"))]
+            let legacy_registration = app.autolaunch().is_enabled().unwrap_or(false);
+            let legacy_background_login =
+                startup::legacy_background_is_login(legacy_registration, background_requested);
             let login_launch = startup::login_requested(arguments.clone())
                 || startup::login_launch().unwrap_or(false);
             let login_launch = login_launch || legacy_background_login;
