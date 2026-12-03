@@ -1485,6 +1485,8 @@ export const peppyCopy = {
   startup_background_label: "Open in the background",
   startup_background_hint_menu_bar: "At login, Peppy starts in the menu bar without opening a window.",
   startup_background_hint_notification_area: "At login, Peppy starts in the notification area without opening a window.",
+  startup_background_hint_system_tray: "Peppy starts in the system tray. If the icon is missing, open Peppy again from your app launcher or reopen its AppImage.",
+  startup_background_tray_unavailable: "Without a system tray, Peppy opens a window when it starts at login.",
   startup_background_needs_login: "Turn on Start at login to use this.",
   startup_approval_macos: "macOS needs your approval before Peppy can start at login. Turn on Peppy in Login Items settings.",
   startup_approval_windows: "Windows has turned off Peppy in Startup apps. Turn it on in Task Manager, under Startup apps.",
