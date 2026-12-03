@@ -21,6 +21,8 @@ Observed with `content query` on the evidence device. Query IDs, dates, boxes, a
 | Genuine carrier MMS | 0 | 0 | Also `proto:<base64>` with the same package string, but the ID sits at path 1 → 2 → 3 → 1 | As sent by the carrier |
 | Peppy carrier MMS | not observed | not observed | `peppy-<command UUID>` according to `mms.rs`; no such row was seen in the provider | not observed |
 
+The mirrored RCS **group** text row differs from the one-to-one row above. Observed on 2026-12-03 (see [the dated entry](#observed-on-2026-12-03-on-one-pixel-7-running-0590-play)): `restricted` is 0, `text_only` is 1, and `tr_id` is `proto:<base64>` of 382 bytes. The ID sits at the same path as in one-to-one rows (1 → 2 → 2 → 5), but it is 36 characters long, not 24. A sibling message sits at 1 → 2 → 2 → 2 with three fields: 36 characters, 8 bytes, and 110 characters. The addresses are one type-130 row per other member (eleven on that thread), the sender again as type 137, and the phone's own number as type 151. Across the whole provider there are 8,412 MMS rows; 957 have a `tr_id` over 256 bytes, and the longest is 482 bytes. Group rows were unrestricted on that Play build, where `READ_RESTRICTED_MESSAGES` is `ignore`, so the capture can read them. One-to-one mirrored rows (`restricted` 1) stay invisible to it there.
+
 - A `proto:` prefix and the Google package string do not identify a mirrored RCS row. Only the inner path does. `rcs_mirror::mirrored_message_id` reads the RCS path and returns `None` for the carrier shape; keep it that way.
 - A thread on the phone holds SMS rows, real MMS rows, and mirrored RCS rows for the same contact. One provider thread maps to one Peppy conversation (`mms_thread_conversations`), so no stored-data merge is needed to put them together.
 - Reading restricted rows needs `READ_RESTRICTED_MESSAGES`. `SmsCaptureWork` never passes `restricted=true`, so SMS rows are always provider-owned.
@@ -35,6 +37,9 @@ Observed with `content query` on the evidence device. Query IDs, dates, boxes, a
 - **Stamp link-received one-to-one messages with the proven participant.** A reply takes its recipients from the newest message in the conversation, so an RCS message stored without the counterpart's address breaks the next reply.
 - **Compare the phone's own number exactly when a match withholds a row.** `conversation_match::confirmed_own_address` also accepts a number that only ends like the own number. That is acceptable for reply recipients and wrong for proof matching: it let a group row pass as a one-to-one mirror.
 - **Composed text is `Sms` for one recipient whatever the thread last carried** (`compose_transport`). The gateway picks RCS or carrier at send time. Before this rule, a text reply in a thread whose newest message was a mirrored row was queued as MMS and then fit neither the text nor the media send path.
+- **Place a mirrored group row by roster, not by provider thread.** When a row has a mirror id, and its addresses minus the vault's own numbers name two or more participants that equal exactly one receivable group's roster, the capture stores the row in that group's conversation (`mms.rs`, new-acquisition path of `begin`). The roster match places the row only. A thread that is already mapped keeps its mapping, and an unmapped thread is linked to the row's conversation as before. Zero or several matches use the previous resolution: the thread's mapping if it has one, then participants, then a new conversation. For a one-to-one carrier row, the existing counterpart override (the number index) still takes precedence over the thread mapping. Otherwise a non-mirrored row resolves through its thread first.
+- **A row rejected by input normalization must not bind its thread.** A row reduced to `provider metadata unavailable` names no participants. If its unmapped thread were bound to the fresh conversation the capture gives that row, every later row in the thread would land in an empty conversation. The capture now leaves such a thread unmapped. Before this change, the evidence phone's group thread was bound this way, because every row in it exceeded the old 256-byte bound (`MAX_PROVIDER_ID_BYTES`).
+- **The MMS transaction id has its own bound.** `MAX_MMS_TRANSACTION_ID_BYTES` is 1024 bytes, and `normalize_pending_input` checks the transaction id against it. The id is local-only. The synced `provider_message_id` is a SHA-256 over a source identity that includes the transaction id; the transaction id is not hashed on its own.
 
 ## Sending while linked
 
@@ -112,6 +117,8 @@ When a probe misses, the link records why. One sub-reason is emitted before the 
 
 The order on a miss is fixed: one of 381 to 389, then 390 when it applies, then 283.
 
+Full scans record `conversation_scan/identified` (411) and `unidentified` (412) as levels. The unidentified count follows exact duplicate collapse. The rollup sums these levels over its window. Divided by `conversation_refresh/refreshed` (162, the number of scans), each sum gives the average row count per scan, not a count of scans.
+
 Observed on 2026-12-01 on one Pixel 7 running 0.56.2: 21 of 22 probes missed. After the basis had been cleared, the fallback full scan was refused for a stale epoch, so every reopen listed every conversation: about 100 list requests per hour, against 16 per hour in the 2026-11-16 measurement. The cause of the mismatch is not established. The strongest candidate from the code alone is exact duplicate rows without a conversation ID: the full scan collapses them, while the probe compares each row, so 390 is the code to read first.
 
 What the probe cannot see: a change to a conversation outside the first inbox page that happened during a reopen and that Google did not redeliver. Such a record can be stale for up to two hours. While it is, a message to a chat that only just became RCS-capable can go out as SMS, outbound typing can use the chat's previous SIM (`typing.go` reads the cached `DefaultOutgoingID`), and group reconcile and eligibility for that chat can be late. The owner accepted this on 2026-11-15. A fresh fetch before a carrier-only decision would remove the SMS case and is not built.
@@ -149,6 +156,8 @@ Refused pages are explained in the diagnostics. A non-`ok` gap page carries `ref
 | 397 | `conversation_missing` | | |
 
 Go never emits `token_invalid`: the pinned libgm exposes no typed error for an invalid token, so a fetch error stays `rpc_failed`. `bridge_failed` is Kotlin's reason for a thrown call or an unparseable response, and an absent or unknown `refusal` counts as `other`. The page result is still `page_failed`; what the sweep attempts is unchanged. Kotlin counts every `ok` page as having reached the RPC, so `RPC_ENTERED` (92) on `RCS_SWEEP` includes those pages.
+
+For complete activity lookups, `sweep/owned_indexed` (413) and `owned_unindexed` (414) record levels once per sweep, including zero. The rollup sums the levels over its window. Event 28 counts sweep attempts, including those with an incomplete lookup, so a sum divided by event 28 is a per-attempt figure. Incomplete lookups lower that figure and add no levels.
 
 The same 2026-12-01 observation recorded 47 sweeps in 5.36 hours, each over 25 chats. None completed, and every page was refused locally in about 41 ms. The cause is not established. Once the refusal is fixed, each reopen may issue real history requests, which the sweep does not issue today.
 
@@ -269,6 +278,17 @@ On the phone, diagnostics are off unless enabled in **Settings → Advanced → 
 | 381 to 390 | Why a probe missed, one sub-reason per miss, and 390 when a duplicate collapse would have matched. See [conversation index revalidation](#conversation-index-revalidation). |
 | 391 | A refresh was superseded; the `index/stale` event that Go emits right after it follows. |
 | 392 to 402 | Receive-sweep refusals, counted once per sweep and reason. See [receive sweep](#receive-sweep). |
+| 406 | `receive/live_dropped_conversation_missing`: live message event not projected because the conversation was missing. |
+| 407 | `receive/live_dropped_unsupported_type`: live message event not projected for an unsupported type. This includes every carrier chat, so it says little about RCS. |
+| 408 | `receive/live_dropped_verification_unavailable`: live message event not projected because verification was unavailable. |
+| 409 | `receive/live_dropped_index_incomplete`: live message event not projected because the index was incomplete. |
+| 410 | `receive/live_dropped_pending_events`: live message event not projected because events were pending. |
+| 411, 412 | `conversation_scan/identified` and `unidentified`: scan levels. See [conversation index revalidation](#conversation-index-revalidation). |
+| 413, 414 | `sweep/owned_indexed` and `owned_unindexed`: sweep levels. See [receive sweep](#receive-sweep). |
+| 415 | `bootstrap/no_candidates`: untargeted run found no eligible candidates. |
+| 416 | `bootstrap/stopped`: untargeted run stopped. |
+| 417 | `bootstrap/all_owned`: untargeted run found candidates, all already owned. |
+| 418 | `receive/live_dropped_conversation_id_empty`: live message event not projected because its conversation ID was empty. |
 | 45 with 284 on every sweep | A recovery reached the 32-page cap (`recovery_incomplete/page_cap`). The chat has more unprojectable history above its watermark than one walk covers. See [Receive sweep](#receive-sweep). |
 | 45 with 285 or 286 | A history page failed to load (285), or its cursor was missing or repeated (286). The hint is cleared and the next sweep starts at the newest page. |
 | Event 28 with `PAGE_QUERIES` near zero after a 282 | The expected idle sweep: the probe adopted the index and unchanged chats were skipped. A sweep that fetches after a 283 is expected too, because the full scan cleared the memo. |
@@ -314,6 +334,13 @@ On the phone, diagnostics are off unless enabled in **Settings → Advanced → 
 - Over Wireless debugging, run `adb -P <port> connect <ip>:<port>` and use `<ip>:<port>` as the serial. When USB debugging was turned off, the phone disappeared from all three `adb` servers and Wireless debugging still worked.
 - Each MMS capture pass, except a manual recheck, starts 15 seconds after it is requested, so the link's live event normally arrives before the capture reads the mirrored row. The duplicate rules still have to hold in both orders.
 - `adb install -r` over an installed release needs an APK signed with the same certificate and a version code no lower than the installed one. `assembleSideload` produces an unsigned APK.
+- Do not run a manual MMS recheck to recover rows rejected before the bound change. A reopened row keeps the orphan conversation it was first given. The recheck reopens every other terminal row of the generation as non-imported, and it can raise old notifications. A provider rescan or checkpoint rewind quarantines those rows instead of capturing them.
+- An outgoing mirrored group row captured before the link's echo arrives is stored as a second copy, because unrestricted rows get no echo grace. The capture pass normally starts 15 seconds after the provider change, so the echo usually wins.
+- Groups with more than 20 recipients, counting the own number and the sender, are still rejected.
+- Several `adb` servers can run at once, and the phone may be attached to one that is not the default. List the devices on a given server with `adb -P <port> devices`.
+- Two Google chats with the same members cannot be told apart by the capture. If only one of them is linked, a mirrored row from the other is stored in the linked group's conversation. A candidate follow-up is to carry a group identity from the row's transaction id, at path 1 → 2 → 2 → 2, in the mapping. That identity is not verified.
+- A second provider row reaches mirror recording as a different message in the same conversation under the same mirror ID. That marks the ID conflicted in the mirror table. A different provider row ID alone does not do that. From then on, a copy from the other source cannot be matched to it, so both copies can be kept. The conflict does not bring back a copy that was already skipped.
+- A row whose acquisition began before its group was linked keeps the conversation it was first given.
 
 ## Build and test traps
 
@@ -329,17 +356,41 @@ On the phone, diagnostics are off unless enabled in **Settings → Advanced → 
 - A gateway test fixture holds an attachment only after `install_downloaded_attachment`; until then the media send path does not materialize the command.
 - A local table that needs no data migration can be created by an initializer called at open, without a schema version bump (`rcs_mirror::initialize`, like `mms_backfill::initialize`).
 
+## Observed on 2026-12-03 on one Pixel 7 running 0.59.0 (Play)
+
+An incoming RCS group message reached Google Messages and no other device. The same thing happened on 2026-12-02 in the same thread. The desktop was connected and healthy. The counts below come from 21 hours of the phone's log.
+
+- Link path: at the moment of the message the link logged one typing record, 308 (`typing/conversation_unknown`), for a conversation the index did not hold. That record is not the reason the message was dropped, and no ingest followed. The log holds 186 receive sweeps and 4,629 chat walks. Every walk was refused locally as 397 (`conversation_missing`), and none completed.
+- Index probes: 89 of 89 missed. 73 missed with 388 and 390, and 16 missed with 387.
+- Full scans: 92 of 92 reported 155 with 377 (`missing_id_group_id_present`) and no other shape.
+- Bootstrap: no bootstrap event (codes 186 to 198 or 234 to 254) appears anywhere in the log.
+- Capture path: the MMS capture processed the one new provider row about 30 seconds later, as `rows=1 captured=0 unavailable=1`. It advanced its checkpoint and made no gateway upload. The row was unavailable because its transaction ID was over the old 256-byte bound.
+
+What that log already implies, with a caveat: the untargeted bootstrap ran before the sweep in each readiness pass, and no bootstrap attempt was logged. Every lookup the sweeps attempted missed, at most 25 chats per sweep. That supports blank conversation IDs over changed IDs for one-to-one chats. It assumes each pass reached candidate enumeration with a complete snapshot and stayed current through its attempts. It does not establish that no unowned eligible chat existed. It says nothing about groups, which are never bootstrap candidates.
+
+What is not established: why the index lacks the IDs; whether the group row's 36-character ID equals any ID the link reports for the same message (if it does not, a group text delivered by both paths is stored twice); and how the capture fallback behaves on a phone.
+
+What to read in the next log:
+
+- 411 against 412 per full scan.
+- 413 against 414 per sweep.
+- 406 or 418 at the time of a group message.
+- 415 to 417 per bootstrap run.
+- For the ID question, a controlled observation, not the capture record: send one incoming group message while both paths complete, then count the copies of that message on another device. A `captured=0` or `captured=1` line does not show whether the IDs matched. Kotlin reports `captured=1` on any successful completion, including one that core resolves to the link's existing message, and `captured=0` has several other causes.
+
 ## Evidence boundary
 
 Observed on 2026-11-11 on one Pixel 7 on Verizon with Google Messages as the default app, on builds `0.30.1-rcs-debug.13` through `.16`.
 
-Established on that device: the provider row shapes above, RCS text sends submitted through the link (79), the carrier handoff after a carrier-only proof (80), and index reuse.
+Established on that device: the one-to-one provider row shapes in the table above (the group row shape is in the 2026-12-03 entry), RCS text sends submitted through the link (79), the carrier handoff after a carrier-only proof (80), and index reuse.
 
 Not established:
 
 - Which libgm field equals the ID in a mirrored row: `messageID`, `anotherMessageID.messageID`, or `anotherMessageID.anotherID`. Go reports all three and the core matches any. If none matches, texts in a link-owned chat are still captured twice (231, never 226). Once a device shows which field matches, report only that one.
 - The route probe and the media verification fix on a device. Both are covered by tests only.
 - Group RCS on a device.
+- Whether the group row's 36-character ID equals any ID the link reports for the same message. If it does not, a group text delivered by both paths is stored twice, permanently.
+- How the capture fallback for group rows behaves on a device.
 - The group carrier route step, its per-command budget, and the six-hour late-send guard. Unit and integration tests cover the logic only; none is verified on a phone.
 - How often the one-page probe adopts on a device (282 against 283). It depends on Google Messages returning the same served fields for an unchanged conversation in two list calls. Tests cover the logic only.
 - Whether Google redelivers a conversation event sent during a reopen of a few seconds.
