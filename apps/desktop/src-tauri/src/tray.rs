@@ -397,19 +397,18 @@ fn build_menu_with(
         .collect::<tauri::Result<Vec<_>>>()?;
 
     let mut head_items = Vec::with_capacity(heads.len() * 2);
-    for (conversation_id, name) in heads {
-        let name = menu_name(name);
+    for (conversation_id, open_label, dismiss_label) in floating_menu_rows(heads) {
         head_items.push(MenuItem::with_id(
             app,
             format!("{HEAD_OPEN_PREFIX}{conversation_id}"),
-            format!("Open {name}"),
+            open_label,
             verified,
             None::<&str>,
         )?);
         head_items.push(MenuItem::with_id(
             app,
             format!("{HEAD_DISMISS_PREFIX}{conversation_id}"),
-            format!("Dismiss {name}"),
+            dismiss_label,
             verified,
             None::<&str>,
         )?);
@@ -462,22 +461,26 @@ fn recent_menu_rows(recents: &[(String, String)]) -> Vec<(String, String)> {
         .collect()
 }
 
-fn menu_name(name: &str) -> String {
-    let cleaned = name
-        .chars()
-        .map(|character| {
-            if character.is_control() {
-                ' '
-            } else {
-                character
-            }
+fn floating_menu_rows(heads: &[(String, String)]) -> Vec<(String, String, String)> {
+    heads
+        .iter()
+        .map(|(id, name)| {
+            let name = menu_name(name);
+            (
+                id.clone(),
+                format!("Open {name}"),
+                format!("Dismiss {name}"),
+            )
         })
-        .collect::<String>();
-    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+        .collect()
+}
+
+fn menu_name(name: &str) -> String {
+    let cleaned = crate::tray_label::clean(name);
     if cleaned.is_empty() {
         "conversation".into()
     } else {
-        cleaned.chars().take(60).collect()
+        cleaned.replace('&', "&&")
     }
 }
 
@@ -1354,10 +1357,12 @@ mod tests {
     }
 
     #[test]
-    fn tray_names_strip_controls_and_are_bounded() {
+    fn tray_names_normalize_controls_and_escape_ampersands_without_truncation() {
         assert_eq!(menu_name(" Alice\n  Example "), "Alice Example");
         assert_eq!(menu_name("\n\t"), "conversation");
-        assert_eq!(menu_name(&"x".repeat(80)).chars().count(), 60);
+        let label = format!("{} (and 4 others) 2", "x".repeat(48));
+        assert_eq!(menu_name(&label), label);
+        assert_eq!(menu_name("A & B"), "A && B");
     }
 
     #[test]
@@ -1625,6 +1630,27 @@ mod tests {
         assert_eq!(rows[0], ("id-0".into(), "Name 0".into()));
         assert_eq!(rows[4], ("id-4".into(), "Name 4".into()));
         assert!(recent_menu_rows(&[]).is_empty());
+    }
+
+    #[test]
+    fn conversation_rows_preserve_counts_and_duplicate_suffixes() {
+        let base = format!("{} (and 4 others)", "A&B".repeat(19));
+        assert_eq!(base.chars().count(), 72);
+        let label = format!("{base} 2");
+        let entries = vec![("id".into(), label.clone())];
+        let escaped = label.replace('&', "&&");
+        assert_eq!(
+            recent_menu_rows(&entries),
+            vec![("id".into(), escaped.clone())]
+        );
+        assert_eq!(
+            floating_menu_rows(&entries),
+            vec![(
+                "id".into(),
+                format!("Open {escaped}"),
+                format!("Dismiss {escaped}")
+            )]
+        );
     }
 
     #[test]
