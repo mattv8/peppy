@@ -242,7 +242,13 @@ pub(crate) mod tests {
     use super::*;
 
     fn length_delimited(number: u8, value: &[u8]) -> Vec<u8> {
-        let mut encoded = vec![number << 3 | 2, u8::try_from(value.len()).unwrap()];
+        let mut encoded = vec![number << 3 | 2];
+        let mut length = value.len();
+        while length >= 128 {
+            encoded.push((length as u8 & 0x7f) | 0x80);
+            length >>= 7;
+        }
+        encoded.push(length as u8);
         encoded.extend_from_slice(value);
         encoded
     }
@@ -268,6 +274,30 @@ pub(crate) mod tests {
         assert_eq!(
             mirrored_message_id(&transaction_id).as_deref(),
             Some("MxAbCdEfGhIjKlMnOpQr=StU")
+        );
+    }
+
+    #[test]
+    fn group_mirrored_row_with_multibyte_lengths_names_its_message() {
+        let id = "a".repeat(36);
+        let mut sibling = length_delimited(1, &[b'b'; 36]);
+        sibling.extend(length_delimited(2, &[7; 8]));
+        sibling.extend(length_delimited(4, &[b'c'; 110]));
+        let mut inner = length_delimited(2, &sibling);
+        inner.extend(length_delimited(5, id.as_bytes()));
+        let mut identity = length_delimited(2, &inner);
+        identity.extend(length_delimited(5, &[7; 16]));
+        identity.extend(length_delimited(6, &[9; 16]));
+        let mut envelope = length_delimited(1, GOOGLE_MESSAGES_PACKAGE.as_bytes());
+        envelope.extend(length_delimited(2, &identity));
+        let transaction_id = format!(
+            "proto:{}",
+            base64::engine::general_purpose::STANDARD.encode(length_delimited(1, &envelope))
+        );
+        assert_eq!(transaction_id.len(), 382);
+        assert_eq!(
+            mirrored_message_id(&transaction_id).as_deref(),
+            Some(id.as_str())
         );
     }
 

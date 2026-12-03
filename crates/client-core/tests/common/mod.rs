@@ -323,3 +323,32 @@ pub fn mirrored_transaction_id(google_message_id: &str) -> String {
         base64::engine::general_purpose::STANDARD.encode(length_delimited(1, &envelope))
     )
 }
+
+pub fn mirrored_group_transaction_id(google_message_id: &str) -> String {
+    use base64::Engine;
+    fn field(number: u8, value: &[u8]) -> Vec<u8> {
+        let mut result = vec![number << 3 | 2];
+        let mut length = value.len();
+        while length >= 128 {
+            result.push((length as u8 & 0x7f) | 0x80);
+            length >>= 7;
+        }
+        result.push(length as u8);
+        result.extend_from_slice(value);
+        result
+    }
+    let mut sibling = field(1, &[b'b'; 36]);
+    sibling.extend(field(2, &[7; 8]));
+    sibling.extend(field(4, &[b'c'; 110]));
+    let mut inner = field(2, &sibling);
+    inner.extend(field(5, google_message_id.as_bytes()));
+    let mut identity = field(2, &inner);
+    identity.extend(field(5, &[7; 16]));
+    identity.extend(field(6, &[9; 16]));
+    let mut envelope = field(1, b"com.google.android.apps.messaging.");
+    envelope.extend(field(2, &identity));
+    format!(
+        "proto:{}",
+        base64::engine::general_purpose::STANDARD.encode(field(1, &envelope))
+    )
+}

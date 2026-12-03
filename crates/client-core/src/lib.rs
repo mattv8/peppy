@@ -346,6 +346,7 @@ pub struct SyncWorkStatus {
 const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_ADDRESS_BYTES: usize = 256;
 const MAX_PROVIDER_ID_BYTES: usize = 256;
+const MAX_MMS_TRANSACTION_ID_BYTES: usize = 1024;
 const MAX_SUBSCRIPTION_BYTES: usize = 512;
 const MAX_NOTIFICATION_TEXT_BYTES: usize = 4 * 1024;
 const MAX_NOTIFICATION_ID_BYTES: usize = 512;
