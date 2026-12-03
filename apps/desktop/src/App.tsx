@@ -1746,6 +1746,14 @@ export function notificationQuickReplySettings(bridge: Pick<DesktopBridge, "get_
   };
 }
 
+function startupBackgroundHint(platform: ReturnType<typeof detectPlatform>, noLinuxTray: boolean, state: string | undefined): string {
+  if (noLinuxTray) return peppyCopy.startup_background_tray_unavailable;
+  if (state === "off") return peppyCopy.startup_background_needs_login;
+  if (platform === "linux") return peppyCopy.startup_background_hint_system_tray;
+  if (platform === "macos") return peppyCopy.startup_background_hint_menu_bar;
+  return peppyCopy.startup_background_hint_notification_area;
+}
+
 function SettingsView({
   storageRequest = 0,
   mode,
@@ -1869,6 +1877,7 @@ function SettingsView({
 }) {
   const platform = detectPlatform();
   const [startupStatus, setStartupStatus] = useState<{ state: "on" | "off" | "approval_needed" | "unavailable"; background: boolean }>();
+  const noLinuxTray = platform === "linux" && !desktop?.trayAvailable;
   const [savingStartup, setSavingStartup] = useState(false);
   const [startupError, setStartupError] = useState("");
   const [openLoginItemsError, setOpenLoginItemsError] = useState(false);
@@ -2235,14 +2244,14 @@ function SettingsView({
           catch (error) { setStartupError(errorText(error)); }
           finally { setSavingStartup(false); }
         }} /><span aria-hidden /></span></div>
-        <div id="startup-open-background-row" className="settings-control-row"><label htmlFor="startup-open-background">{peppyCopy.startup_background_label}</label><span className="settings-switch"><input id="startup-open-background" type="checkbox" role="switch" checked={startupStatus?.background ?? desktop.background} aria-checked={startupStatus?.background ?? desktop.background} disabled={savingStartup || !startupStatus || startupStatus.state === "off" || startupStatus.state === "unavailable"} aria-describedby="startup-open-background-hint" onChange={async event => {
+        <div id="startup-open-background-row" className="settings-control-row"><label htmlFor="startup-open-background">{peppyCopy.startup_background_label}</label><span className="settings-switch"><input id="startup-open-background" type="checkbox" role="switch" checked={startupStatus?.background ?? desktop.background} aria-checked={startupStatus?.background ?? desktop.background} disabled={savingStartup || !startupStatus || startupStatus.state === "off" || startupStatus.state === "unavailable" || noLinuxTray} aria-describedby="startup-open-background-hint" onChange={async event => {
           const background = event.target.checked;
           setSavingStartup(true); setStartupError("");
           try { await bridge.set_open_in_background(background); await reloadStartupStatus(); }
           catch (error) { setStartupError(errorText(error)); await reloadStartupStatus().catch(() => undefined); }
           finally { setSavingStartup(false); }
         }} /><span aria-hidden /></span></div>
-        <p id="startup-open-background-hint" className="settings-field-hint">{startupStatus?.state === "off" ? peppyCopy.startup_background_needs_login : platform === "macos" ? peppyCopy.startup_background_hint_menu_bar : peppyCopy.startup_background_hint_notification_area}</p>
+        <p id="startup-open-background-hint" className="settings-field-hint">{startupBackgroundHint(platform, noLinuxTray, startupStatus?.state)}</p>
         <p id="startup-status" role="status">{startupStatus?.state === "approval_needed" ? platform === "macos" ? peppyCopy.startup_approval_macos : peppyCopy.startup_approval_windows : startupStatus?.state === "unavailable" ? peppyCopy.startup_unavailable : ""}</p>
         {startupStatus?.state === "approval_needed" && platform === "macos" && <button id="startup-open-login-items" className="secondary-button" type="button" disabled={savingStartup} onClick={() => { setOpenLoginItemsError(false); void bridge.open_login_items().catch(() => setOpenLoginItemsError(true)); }}>{peppyCopy.startup_open_login_items_cta}</button>}
         {openLoginItemsError && <p id="startup-open-login-items-error" className="settings-error" role="alert">{peppyCopy.startup_open_login_items_failed}</p>}

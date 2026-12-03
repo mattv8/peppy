@@ -7099,6 +7099,8 @@ describe("host state display", () => {
   });
 
   it("disables opening in the background until start at login is enabled", async () => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+    host.desktop = { ...host.desktop, trayAvailable: true };
     vi.spyOn(bridge, "startup_status").mockResolvedValue({ state: "off", background: false });
     render(<App />);
     await screen.findByText("Hello from Aurora");
@@ -7106,6 +7108,46 @@ describe("host state display", () => {
 
     expect(await screen.findByRole("switch", { name: "Open in the background" })).toBeDisabled();
     expect(document.getElementById("startup-open-background-hint")).toHaveTextContent("Turn on Start at login to use this.");
+  });
+
+  it.each(["on", "off"] as const)("keeps Linux startup independent of an unavailable tray when %s", async state => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+    host.desktop = { ...host.desktop, trayAvailable: false };
+    vi.spyOn(bridge, "startup_status").mockResolvedValue({ state, background: true });
+    const setBackground = vi.spyOn(bridge, "set_open_in_background");
+    const setLogin = vi.spyOn(bridge, "set_start_at_login");
+    render(<App />);
+    await screen.findByText("Hello from Aurora");
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    await waitFor(() => expect(document.getElementById("settings-startup")).toHaveAttribute("data-startup-state", state));
+
+    const background = screen.getByRole("switch", { name: "Open in the background" });
+    expect(background).toBeDisabled();
+    expect(background).toBeChecked();
+    expect(background).toHaveAccessibleDescription(peppyCopy.startup_background_tray_unavailable);
+    expect(setBackground).not.toHaveBeenCalled();
+    const login = screen.getByRole("switch", { name: "Start at login" });
+    expect(login).toBeEnabled();
+    fireEvent.click(login);
+    await waitFor(() => expect(setLogin).toHaveBeenCalledWith(state === "off"));
+  });
+
+  it.each([
+    ["Linux x86_64", true, peppyCopy.startup_background_hint_system_tray],
+    ["MacIntel", false, peppyCopy.startup_background_hint_menu_bar],
+    ["Win32", false, peppyCopy.startup_background_hint_notification_area],
+  ])("uses the platform startup hint on %s", async (platform, trayAvailable, hint) => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+    host.desktop = { ...host.desktop, trayAvailable };
+    vi.spyOn(bridge, "startup_status").mockResolvedValue({ state: "on", background: false });
+    render(<App />);
+    await screen.findByText("Hello from Aurora");
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    await waitFor(() => expect(document.getElementById("settings-startup")).toHaveAttribute("data-startup-state", "on"));
+
+    const background = screen.getByRole("switch", { name: "Open in the background" });
+    expect(background).toBeEnabled();
+    expect(background).toHaveAccessibleDescription(hint);
   });
 
   it("uses neutral feedback when changing the background startup option fails", async () => {
