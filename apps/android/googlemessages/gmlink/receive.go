@@ -515,11 +515,33 @@ func (link *Link) projectRcsEventFor(queued queuedEvent, wrapped *libgm.WrappedM
 		return
 	}
 	var conversation *gmproto.Conversation
+	refusal := ""
 	if !isControlSignal {
 		conversation = link.currentSupportedRcsConversationLocked(wrapped.Message.GetConversationID(), queued.generation, queued.streamEpoch)
+		if conversation == nil {
+			if wrapped.Message.GetConversationID() == "" {
+				refusal = "conversation_id_empty"
+			} else {
+				refusal = link.gapConversationRefusalLocked(wrapped.Message.GetConversationID(), queued.generation, queued.streamEpoch)
+			}
+		}
 	}
 	revision := link.stateRevision
 	link.mu.Unlock()
+	switch refusal {
+	case "conversation_missing":
+		link.emitFor(queued.generation, "receive", "live_dropped_conversation_missing", 0)
+	case "conversation_unsupported_type":
+		link.emitFor(queued.generation, "receive", "live_dropped_unsupported_type", 0)
+	case "verification_unavailable":
+		link.emitFor(queued.generation, "receive", "live_dropped_verification_unavailable", 0)
+	case "index_incomplete":
+		link.emitFor(queued.generation, "receive", "live_dropped_index_incomplete", 0)
+	case "pending_events":
+		link.emitFor(queued.generation, "receive", "live_dropped_pending_events", 0)
+	case "conversation_id_empty":
+		link.emitFor(queued.generation, "receive", "live_dropped_conversation_id_empty", 0)
+	}
 	projection := signal
 	if !isControlSignal {
 		projection = rcsProjection{Code: "conversation_unsupported"}

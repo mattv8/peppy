@@ -781,6 +781,17 @@ func (link *Link) scanConversationIndexOnce(runCtx context.Context, generation, 
 		link.emit("conversation_refresh", "publication_stale", 0)
 		return "conversation_lookup_stale", true
 	}
+	identified, unidentified := int64(0), int64(0)
+	// The scan collapses exact unidentified duplicates before returning its records.
+	for _, conversation := range conversations {
+		if conversation.GetConversationID() == "" {
+			unidentified++
+		} else {
+			identified++
+		}
+	}
+	link.emit("conversation_scan", "identified", identified)
+	link.emit("conversation_scan", "unidentified", unidentified)
 	if len(shapes) > 0 {
 		link.emitMissingIDDiagnostic("missing_id")
 		for _, shape := range shapes {
