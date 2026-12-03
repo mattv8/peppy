@@ -529,10 +529,37 @@ impl Client {
         } else {
             mapped
         };
-        let resolved = match participants.as_ref() {
-            Some(participants)
-                if participants.len() == 1 && mirrored_message_id(&input).is_none() =>
-            {
+        let mirror_id = unavailable_reason
+            .is_none()
+            .then(|| mirrored_message_id(&input))
+            .flatten();
+        // A proven roster places a mirrored chat row without rebinding an already mapped thread.
+        let group_match = if unavailable_reason.is_none() && mirror_id.is_some() {
+            let own = crate::rcs_group::own_addresses(&tx)?;
+            let group_participants = input
+                .sender_address
+                .iter()
+                .chain(input.recipients.iter())
+                .filter_map(|address| crate::rcs_mapping::canonical_recipient(address))
+                .filter(|address| !own.contains(address))
+                .collect::<std::collections::BTreeSet<_>>();
+            if group_participants.len() >= 2 {
+                let matches = crate::rcs_group::receivable_conversations_for_roster(
+                    &tx,
+                    &group_participants,
+                )?;
+                match matches.as_slice() {
+                    [conversation] => Some(*conversation),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let carrier_override = match participants.as_ref() {
+            Some(participants) if participants.len() == 1 && mirror_id.is_none() => {
                 crate::conversation_match::resolve_carrier_counterpart(
                     &tx,
                     participants.iter().next().expect("one participant"),
@@ -541,8 +568,11 @@ impl Client {
             }
             _ => None,
         };
-        let conversation_id = resolved.or(fallback).unwrap_or_else(ConversationId::new);
-        if resolved.is_some() || mapped.is_none() {
+        let conversation_id = group_match
+            .or(carrier_override)
+            .or(fallback)
+            .unwrap_or_else(ConversationId::new);
+        if unavailable_reason.is_none() && (carrier_override.is_some() || mapped.is_none()) {
             link_thread_conversation(
                 &tx,
                 &ctx.device_id.to_string(),
@@ -1182,7 +1212,7 @@ fn normalize_pending_input(
     }
     let malformed = input.body.len() > super::MAX_BODY_BYTES
         || input.transaction_id.as_ref().is_some_and(|transaction_id| {
-            transaction_id.is_empty() || transaction_id.len() > super::MAX_PROVIDER_ID_BYTES
+            transaction_id.is_empty() || transaction_id.len() > super::MAX_MMS_TRANSACTION_ID_BYTES
         })
         || input
             .subject

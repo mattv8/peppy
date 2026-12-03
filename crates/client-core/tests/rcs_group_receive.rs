@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use peppy_protocol::{TypingOriginV2, TypingStateV2};
+use peppy_protocol::{GatewayRoute, TypingOriginV2, TypingStateV2};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -167,6 +167,456 @@ fn restricted_text_row(row_id: i64, addresses: &[&str], observed_at_ms: i64) -> 
         addresses: addresses.iter().map(|a| a.to_string()).collect(),
         restricted: true,
         text_only: true,
+    }
+}
+
+fn mirrored_group_input(row: &str, mirror: &str) -> MmsAcquisitionInput {
+    MmsAcquisitionInput {
+        source: MmsSource {
+            source_generation: "generation".into(),
+            subscription_id: "sim".into(),
+            provider_message_id: row.into(),
+            provider_thread_id: Some("thread".into()),
+        },
+        direction: Direction::Incoming,
+        sender_address: Some(ALEX.into()),
+        recipients: vec![ALEX.into(), SAM.into(), SELF.into()],
+        subject: None,
+        body: char::from(b'x').to_string(),
+        imported: false,
+        observed_at_ms: now_ms(),
+        provider_read: None,
+        transaction_id: Some(mirrored_group_transaction_id(mirror)),
+    }
+}
+
+#[test]
+fn mirrored_group_capture_uses_linked_roster() {
+    let others = (0..11)
+        .map(|offset| format!("+141555526{:02}", 71 + offset))
+        .collect::<Vec<_>>();
+    let roster = others.iter().map(String::as_str).collect::<Vec<_>>();
+    let (_directory, client, _config, context) = linked_group(&roster);
+    client.set_mms_own_address("sim", SELF).unwrap();
+    let mut row = mirrored_group_input("row", &"a".repeat(36));
+    row.sender_address = Some(others[0].clone());
+    row.recipients = others.clone();
+    row.recipients.push(SELF.into());
+    let acquisition = client.begin_mms_acquisition(row).unwrap();
+    assert_eq!(acquisition.state, MmsAcquisitionState::Pending);
+    assert_eq!(acquisition.conversation_id, context.conversation_id);
+    let captured = client
+        .complete_mms_acquisition(&acquisition.acquisition_id)
+        .unwrap();
+    assert!(!captured.duplicate);
+    assert_eq!(client.messages(context.conversation_id).unwrap().len(), 1);
+}
+
+#[test]
+fn accepted_risk_same_roster_unlinked_chat_uses_linked_chat() {
+    use base64::Engine;
+    let (_directory, client, config, context) = linked_group(&[ALEX, SAM]);
+    client.set_mms_own_address("sim", SELF).unwrap();
+    let now = now_ms();
+    let mut other_chat = group(&[ALEX, SAM], now - 3_600_000);
+    other_chat["google_conversation_id"] = json!("other-chat");
+    client
+        .ingest_group_candidates(
+            &snapshot(2, vec![group(&[ALEX, SAM], now), other_chat]),
+            now,
+        )
+        .unwrap();
+    let db = sqlcipher(&config.database_path);
+    let mappings: i64 = db
+        .query_row("SELECT COUNT(*) FROM rcs_group_mapping", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(mappings, 1);
+    let mut row = mirrored_group_input("row", &"a".repeat(36));
+    let encoded = row
+        .transaction_id
+        .as_ref()
+        .unwrap()
+        .strip_prefix("proto:")
+        .unwrap();
+    let mut bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .unwrap();
+    let offset = bytes
+        .windows(36)
+        .position(|window| window == [b'b'; 36])
+        .unwrap();
+    bytes[offset] = b'd';
+    row.transaction_id = Some(format!(
+        "proto:{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    ));
+    let acquisition = client.begin_mms_acquisition(row).unwrap();
+    assert_eq!(acquisition.conversation_id, context.conversation_id);
+    client
+        .complete_mms_acquisition(&acquisition.acquisition_id)
+        .unwrap();
+    assert_eq!(client.messages(context.conversation_id).unwrap().len(), 1);
+}
+
+#[test]
+fn rejected_group_row_does_not_bind_thread() {
+    let (_directory, client, config, context) = linked_group(&[ALEX, SAM]);
+    client.set_mms_own_address("sim", SELF).unwrap();
+    let mut rejected = mirrored_group_input("rejected", &"a".repeat(36));
+    rejected.transaction_id = Some("x".repeat(1025));
+    let first = client.begin_mms_acquisition(rejected).unwrap();
+    assert_eq!(first.state, MmsAcquisitionState::Unavailable);
+    let conn = sqlcipher(&config.database_path);
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM mms_thread_conversations", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 0);
+    let valid = client
+        .begin_mms_acquisition(mirrored_group_input("valid", &"a".repeat(36)))
+        .unwrap();
+    assert_eq!(valid.conversation_id, context.conversation_id);
+    let mapped: String = conn
+        .query_row(
+            "SELECT conversation_id FROM mms_thread_conversations",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(mapped, context.conversation_id.to_string());
+}
+
+#[test]
+fn oversized_proto_transaction_is_unavailable_without_binding_thread() {
+    let (_directory, client, config, context) = linked_group(&[ALEX, SAM]);
+    client.set_mms_own_address("sim", SELF).unwrap();
+    let mut row = mirrored_group_input("rejected-proto", &"a".repeat(36));
+    row.transaction_id = Some(format!("proto:{}", "a".repeat(1024)));
+    let acquisition = client.begin_mms_acquisition(row).unwrap();
+    assert_eq!(acquisition.state, MmsAcquisitionState::Unavailable);
+    assert_eq!(
+        acquisition.reason.as_deref(),
+        Some("provider metadata unavailable")
+    );
+    assert_ne!(acquisition.conversation_id, context.conversation_id);
+    let db = sqlcipher(&config.database_path);
+    let count: i64 = db
+        .query_row("SELECT COUNT(*) FROM mms_thread_conversations", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn mirrored_group_overrides_existing_thread_mapping() {
+    let (_directory, client, config, context) = linked_group(&[ALEX, SAM]);
+    client.set_mms_own_address("sim", SELF).unwrap();
+    let mut carrier = mirrored_group_input("carrier", &"a".repeat(36));
+    carrier.transaction_id = None;
+    carrier.recipients = vec![LEE.into()];
+    let prior = client.begin_mms_acquisition(carrier).unwrap();
+    assert_ne!(prior.conversation_id, context.conversation_id);
+    client
+        .complete_mms_acquisition(&prior.acquisition_id)
+        .unwrap();
+    let mut row = mirrored_group_input("valid", &"a".repeat(36));
+    row.transaction_id = Some(mirrored_transaction_id(&"a".repeat(36)));
+    let valid = client.begin_mms_acquisition(row).unwrap();
+    assert_eq!(valid.conversation_id, context.conversation_id);
+    client
+        .complete_mms_acquisition(&valid.acquisition_id)
+        .unwrap();
+    let db = sqlcipher(&config.database_path);
+    let mapping: String = db
+        .query_row(
+            "SELECT conversation_id FROM mms_thread_conversations",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(mapping, prior.conversation_id.to_string());
+    let mut later = mirrored_group_input("later", &"a".repeat(36));
+    later.transaction_id = None;
+    let later = client.begin_mms_acquisition(later).unwrap();
+    assert_eq!(later.conversation_id, prior.conversation_id);
+    let captured = client
+        .complete_mms_acquisition(&later.acquisition_id)
+        .unwrap();
+    assert_eq!(captured.conversation_id, prior.conversation_id);
+    assert_eq!(client.messages(prior.conversation_id).unwrap().len(), 2);
+    assert_eq!(client.messages(context.conversation_id).unwrap().len(), 1);
+}
+
+#[test]
+fn mirrored_group_keeps_preexisting_empty_thread_mapping() {
+    let (_directory, client, config, context) = linked_group(&[ALEX, SAM]);
+    client.set_mms_own_address("sim", SELF).unwrap();
+    let db = sqlcipher(&config.database_path);
+    let orphan = ConversationId::new();
+    db.execute("INSERT INTO mms_thread_conversations(source_device_id,source_generation,subscription_id,provider_thread_id,conversation_id) VALUES(?,?,?,?,?)", rusqlite::params![config.device_id.to_string(), "generation", "sim", "thread", orphan.to_string()]).unwrap();
+    let acquisition = client
+        .begin_mms_acquisition(mirrored_group_input("row", &"a".repeat(36)))
+        .unwrap();
+    assert_eq!(acquisition.conversation_id, context.conversation_id);
+    client
+        .complete_mms_acquisition(&acquisition.acquisition_id)
+        .unwrap();
+    let mapping: String = db
+        .query_row(
+            "SELECT conversation_id FROM mms_thread_conversations",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(mapping, orphan.to_string());
+    assert!(client.messages(orphan).unwrap().is_empty());
+    assert_eq!(client.messages(context.conversation_id).unwrap().len(), 1);
+}
+
+#[test]
+fn mirrored_group_link_and_capture_order_deduplicates() {
+    for link_first in [true, false] {
+        let (_directory, client, config, context) = linked_group(&[ALEX, SAM]);
+        client.set_mms_own_address("sim", SELF).unwrap();
+        let db = sqlcipher(&config.database_path);
+        let other = ConversationId::new();
+        db.execute("INSERT INTO mms_thread_conversations(source_device_id,source_generation,subscription_id,provider_thread_id,conversation_id) VALUES(?,?,?,?,?)", rusqlite::params![config.device_id.to_string(), "generation", "sim", "thread", other.to_string()]).unwrap();
+        let id = "a".repeat(36);
+        let observe = || {
+            client
+                .ingest_rcs_receive_observation(
+                    context.conversation_id,
+                    context.ownership_generation,
+                    incoming(&id, &char::from(b'x').to_string()),
+                    Some(RcsGroupSender::Address(ALEX.into())),
+                    RcsObservationProvenance::Live,
+                )
+                .unwrap()
+        };
+        if link_first {
+            assert_eq!(observe(), RcsReceiveOutcome::Inserted);
+        }
+        let acquisition = client
+            .begin_mms_acquisition(mirrored_group_input("row", &id))
+            .unwrap();
+        assert_eq!(acquisition.conversation_id, context.conversation_id);
+        let captured = client
+            .complete_mms_acquisition(&acquisition.acquisition_id)
+            .unwrap();
+        assert_eq!(captured.duplicate, link_first);
+        if !link_first {
+            assert_eq!(observe(), RcsReceiveOutcome::Duplicate);
+        }
+        assert_eq!(client.messages(context.conversation_id).unwrap().len(), 1);
+        assert!(client.messages(other).unwrap().is_empty());
+        let total: i64 = db
+            .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(total, 1);
+        let mapped: String = db
+            .query_row(
+                "SELECT conversation_id FROM mms_thread_conversations",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(mapped, other.to_string());
+    }
+}
+
+#[test]
+fn mirrored_group_different_ids_keep_both_messages() {
+    let (_directory, client, _config, context) = linked_group(&[ALEX, SAM]);
+    client.set_mms_own_address("sim", SELF).unwrap();
+    client
+        .ingest_rcs_receive_observation(
+            context.conversation_id,
+            context.ownership_generation,
+            incoming(&"a".repeat(36), &char::from(b'x').to_string()),
+            Some(RcsGroupSender::Address(ALEX.into())),
+            RcsObservationProvenance::Live,
+        )
+        .unwrap();
+    let acquisition = client
+        .begin_mms_acquisition(mirrored_group_input("row", &"b".repeat(36)))
+        .unwrap();
+    client
+        .complete_mms_acquisition(&acquisition.acquisition_id)
+        .unwrap();
+    assert_eq!(client.messages(context.conversation_id).unwrap().len(), 2);
+}
+
+#[test]
+fn mirrored_group_without_own_address_keeps_thread_mapping() {
+    let (_directory, client, _config, context) = linked_group(&[ALEX, SAM]);
+    let mut carrier = mirrored_group_input("carrier", &"a".repeat(36));
+    carrier.transaction_id = None;
+    let prior = client.begin_mms_acquisition(carrier).unwrap();
+    let acquisition = client
+        .begin_mms_acquisition(mirrored_group_input("row", &"a".repeat(36)))
+        .unwrap();
+    assert_eq!(acquisition.conversation_id, prior.conversation_id);
+    assert_ne!(acquisition.conversation_id, context.conversation_id);
+}
+
+#[test]
+fn non_mirrored_group_keeps_thread_mapping() {
+    let (_directory, client, _config, context) = linked_group(&[ALEX, SAM]);
+    client.set_mms_own_address("sim", SELF).unwrap();
+    let mut carrier = mirrored_group_input("carrier", &"a".repeat(36));
+    carrier.transaction_id = None;
+    carrier.recipients = vec![LEE.into()];
+    let prior = client.begin_mms_acquisition(carrier).unwrap();
+    assert_ne!(prior.conversation_id, context.conversation_id);
+    let mut second = mirrored_group_input("second", &"a".repeat(36));
+    second.transaction_id = None;
+    let acquisition = client.begin_mms_acquisition(second).unwrap();
+    assert_eq!(acquisition.conversation_id, prior.conversation_id);
+}
+
+#[test]
+fn previously_unavailable_group_row_is_quarantined_on_reoffer() {
+    let (_directory, client, config, context) = linked_group(&[ALEX, SAM]);
+    client.set_mms_own_address("sim", SELF).unwrap();
+    let original = mirrored_group_input("row", &"a".repeat(36));
+    let mut rejected = original.clone();
+    rejected.transaction_id = Some("x".repeat(1025));
+    let acquisition = client.begin_mms_acquisition(rejected).unwrap();
+    assert_eq!(acquisition.state, MmsAcquisitionState::Unavailable);
+    let conn = sqlcipher(&config.database_path);
+    conn.execute(
+        "UPDATE mms_acquisitions SET input=json_set(input, '$.transaction_id', ?), source_instance_id=? WHERE acquisition_id=?",
+        rusqlite::params![original.transaction_id, original.transaction_id, acquisition.acquisition_id],
+    ).unwrap();
+    assert!(matches!(
+        client.begin_mms_acquisition_outcome(original).unwrap(),
+        MmsBeginOutcome::Quarantined(_)
+    ));
+    assert!(client.messages(context.conversation_id).unwrap().is_empty());
+}
+
+#[test]
+fn ambiguous_mirrored_group_rosters_keep_thread_mapping() {
+    let (_directory, client, config, context) = linked_group(&[ALEX, SAM]);
+    client.set_mms_own_address("sim", SELF).unwrap();
+    let mut carrier = mirrored_group_input("carrier", &"a".repeat(36));
+    carrier.transaction_id = None;
+    carrier.recipients = vec![LEE.into()];
+    let prior = client.begin_mms_acquisition(carrier).unwrap();
+    let db = sqlcipher(&config.database_path);
+    let other = ConversationId::new().to_string();
+    let original = context.conversation_id.to_string();
+    db.execute(
+        "INSERT INTO rcs_group_mapping SELECT ?, 'other-google', gateway_device_id, state, proved_member_revision, member_set_digest, proof_observed_at_ms, snapshot_token, created_at_ms, updated_at_ms FROM rcs_group_mapping WHERE conversation_id=?",
+        rusqlite::params![other, original],
+    ).unwrap();
+    db.execute(
+        "INSERT INTO conversation_group_members SELECT ?, canonical_address FROM conversation_group_members WHERE conversation_id=?",
+        rusqlite::params![other, original],
+    ).unwrap();
+    let acquisition = client
+        .begin_mms_acquisition(mirrored_group_input("row", &"a".repeat(36)))
+        .unwrap();
+    assert_eq!(acquisition.conversation_id, prior.conversation_id);
+}
+
+#[test]
+fn mirrored_group_capture_preserves_receivable_mapping_state() {
+    for state in ["live", "paused", "proving"] {
+        let (_directory, client, config, context) = linked_group(&[ALEX, SAM]);
+        client.set_mms_own_address("sim", SELF).unwrap();
+        let db = sqlcipher(&config.database_path);
+        db.execute("UPDATE rcs_group_mapping SET state=?", [state])
+            .unwrap();
+        let before: String = db.query_row(
+            "SELECT json_array(conversation_id, google_conversation_id, gateway_device_id, state, proved_member_revision, member_set_digest, proof_observed_at_ms, snapshot_token, created_at_ms, updated_at_ms) FROM rcs_group_mapping", [], |row| row.get(0)
+        ).unwrap();
+        let counts = || -> (i64, i64, i64) {
+            db.query_row(
+                "SELECT (SELECT COUNT(*) FROM conversation_group_members), (SELECT COUNT(*) FROM rcs_group_create_ledger), (SELECT COUNT(*) FROM addresses)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+        };
+        let counts_before = counts();
+        let acquisition = client
+            .begin_mms_acquisition(mirrored_group_input("row", &"a".repeat(36)))
+            .unwrap();
+        assert_eq!(acquisition.conversation_id, context.conversation_id);
+        client
+            .complete_mms_acquisition(&acquisition.acquisition_id)
+            .unwrap();
+        let after: String = db.query_row(
+            "SELECT json_array(conversation_id, google_conversation_id, gateway_device_id, state, proved_member_revision, member_set_digest, proof_observed_at_ms, snapshot_token, created_at_ms, updated_at_ms) FROM rcs_group_mapping", [], |row| row.get(0)
+        ).unwrap();
+        assert_eq!(before, after);
+        assert_eq!(counts_before, counts());
+    }
+}
+
+#[test]
+fn outgoing_mirrored_group_echo_order_preserves_existing_risk() {
+    for echo_first in [true, false] {
+        let (_directory, client, config, context) = linked_group(&[ALEX, SAM]);
+        client.set_mms_own_address("sim", SELF).unwrap();
+        let body = char::from(b'x').to_string();
+        let queued = client
+            .queue_mms(
+                OutgoingMms {
+                    conversation_id: context.conversation_id,
+                    recipients: vec![ALEX.into(), SAM.into()],
+                    body: body.clone(),
+                    attachment_ids: Vec::new(),
+                    subject: None,
+                },
+                GatewayRoute::Carrier {
+                    gateway_device_id: config.device_id,
+                    subscription_id: "sim".into(),
+                },
+            )
+            .unwrap();
+        let db = sqlcipher(&config.database_path);
+        db.execute(
+            "INSERT INTO rcs_send_ledger(command_id,tmp_id,mapping_revision,proof_digest,google_conversation_id,attempted_at_ms) VALUES(?,?,1,zeroblob(32),?,1)",
+            rusqlite::params![queued.command_id.to_string(), "temporary", GOOGLE],
+        ).unwrap();
+        let mirror = "a".repeat(36);
+        let echo = || {
+            let mut record = incoming(&mirror, &body);
+            record.direction = Direction::Outgoing;
+            record.tmp_id = Some("temporary".into());
+            client
+                .ingest_rcs_receive_observation(
+                    context.conversation_id,
+                    context.ownership_generation,
+                    record,
+                    Some(RcsGroupSender::SelfSent),
+                    RcsObservationProvenance::Live,
+                )
+                .unwrap()
+        };
+        if echo_first {
+            assert_eq!(echo(), RcsReceiveOutcome::OutgoingMatched);
+        }
+        let mut row = mirrored_group_input("row", &mirror);
+        row.direction = Direction::Outgoing;
+        row.sender_address = Some(SELF.into());
+        let acquisition = client.begin_mms_acquisition(row).unwrap();
+        client
+            .complete_mms_acquisition(&acquisition.acquisition_id)
+            .unwrap();
+        if !echo_first {
+            assert_eq!(echo(), RcsReceiveOutcome::OutgoingMatched);
+        }
+        assert_eq!(
+            client.messages(context.conversation_id).unwrap().len(),
+            if echo_first { 1 } else { 2 }
+        );
     }
 }
 

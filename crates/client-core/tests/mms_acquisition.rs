@@ -47,6 +47,46 @@ fn input(id: &str, direction: Direction) -> MmsAcquisitionInput {
     }
 }
 
+#[test]
+fn transaction_id_bound_accepts_group_and_limit_but_rejects_over_limit() {
+    let dir = TempDir::new().unwrap();
+    let vault = Vault::new();
+    let client = unlocked(&config(&dir, "gateway", &vault), &vault);
+    let group = mirrored_group_transaction_id(&"a".repeat(36));
+    assert_eq!(group.len(), 382);
+    for (index, transaction_id, expected) in [
+        (0, group, MmsAcquisitionState::Pending),
+        (1, "a".repeat(1024), MmsAcquisitionState::Pending),
+        (2, "a".repeat(1025), MmsAcquisitionState::Unavailable),
+    ] {
+        let mut row = input(&index.to_string(), Direction::Incoming);
+        row.transaction_id = Some(transaction_id);
+        let acquisition = client.begin_mms_acquisition(row).unwrap();
+        assert_eq!(acquisition.state, expected);
+        if expected == MmsAcquisitionState::Unavailable {
+            assert_eq!(
+                acquisition.reason.as_deref(),
+                Some("provider metadata unavailable")
+            );
+        }
+    }
+}
+
+#[test]
+fn excessive_group_recipient_count_remains_unavailable() {
+    let dir = TempDir::new().unwrap();
+    let vault = Vault::new();
+    let client = unlocked(&config(&dir, "gateway", &vault), &vault);
+    let mut row = input("row", Direction::Incoming);
+    row.recipients = vec![ADDRESS.into(); 21];
+    let acquisition = client.begin_mms_acquisition(row).unwrap();
+    assert_eq!(acquisition.state, MmsAcquisitionState::Unavailable);
+    assert_eq!(
+        acquisition.reason.as_deref(),
+        Some("provider metadata unavailable")
+    );
+}
+
 fn attachment(client: &Client, dir: &TempDir, name: &str) -> AttachmentId {
     let path = dir.path().join(name);
     fs::write(&path, b"MMS bytes").unwrap();
