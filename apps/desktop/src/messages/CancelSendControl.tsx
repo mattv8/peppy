@@ -1,5 +1,5 @@
 import type { ReactElement } from "react";
-import { X } from "@peppy/desktop-ui";
+import { CircleX, TriangleAlert, X } from "@peppy/desktop-ui";
 
 export type CancelSendControlProps = {
   messageId: string;
@@ -30,5 +30,22 @@ export function SendCancellationPending({ messageId, waitingForPhone }: {
       <span>Cancelling…</span>
       {waitingForPhone && <span>Waiting for phone</span>}
     </div>
+  );
+}
+
+type CancellationOutcome = "too-late" | "failed" | "unknown";
+
+export function SendCancellationNotice({ id, messageId, outcome }: {
+  id: string;
+  messageId: string;
+  outcome: CancellationOutcome;
+}): ReactElement {
+  const warning = outcome === "unknown";
+  const text = outcome === "too-late" ? "Cancellation was too late."
+    : warning ? "Cancellation status is unknown." : "Could not request cancellation.";
+  return (
+    <p id={id} className="message-cancellation-notice" data-message-cancellation-notice={messageId} data-cancellation-tone={warning ? "warning" : "error"} role="status">
+      {warning && <TriangleAlert size={10} aria-hidden />}{text}{!warning && <CircleX size={12} aria-hidden />}
+    </p>
   );
 }

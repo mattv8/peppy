@@ -77,15 +77,38 @@ describe("MediaGrid", () => {
     expect(bubble).not.toHaveAttribute("style");
   });
 
-  it.each(["Cancellation was too late.", "Cancellation status is unknown.", "Could not request cancellation."])("places notice %s after a single or carousel frame", (notice) => {
-    for (const messages of [[message("1")], [{ ...message("1"), attachments: [message("1").attachments[0], message("2").attachments[0]] }]]) {
-      const view = render(<MediaGrid messages={messages} onOpen={vi.fn()} renderMessageNotice={() => <span role="status">{notice}</span>} />);
-      const frame = view.container.querySelector("[data-media-frame]")!;
-      const wrapper = view.container.querySelector<HTMLElement>("[data-media-message-notice]")!;
-      expect(wrapper).toHaveTextContent(notice);
-      expect(frame.compareDocumentPosition(wrapper) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-      expect(frame).not.toContainElement(wrapper);
+  it("associates notices with single and carousel articles and places them before their metadata", () => {
+    for (const messages of [[message("1", "caption")], [{ ...message("1", "caption"), attachments: [message("1").attachments[0], message("2").attachments[0]] }]]) {
+      const view = render(<MediaGrid messages={messages} onOpen={vi.fn()} renderMessageNotice={(value) => ({ id: `notice-${value.id}`, content: <span id={`notice-${value.id}`} role="status">Notice</span> })} />);
+      const article = view.container.querySelector("article")!;
+      const notice = screen.getByRole("status");
+      const row = view.container.querySelector('[data-message-row="1"]')!;
+      const group = view.container.querySelector('[data-message-group="1"]')!;
+      expect(article).toHaveAttribute("aria-describedby", notice.id);
+      expect(article.querySelector("[data-message-caption]")).toHaveTextContent("caption");
+      expect(notice.parentElement).toBe(group);
+      expect(article.compareDocumentPosition(notice) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(notice.nextElementSibling).toBe(row);
       view.unmount();
+    }
+  });
+
+  it("omits descriptions when no notice is rendered, including pending groups", () => {
+    const view = render(<MediaGrid messages={[message("1")]} onOpen={vi.fn()} renderMessageNotice={() => undefined} />);
+    expect(view.container.querySelector("article")).not.toHaveAttribute("aria-describedby");
+    view.rerender(<MediaGrid messages={[message("1")]} onOpen={vi.fn()} isMessagePending={() => true} renderMessageNotice={() => ({ id: "notice-1", content: <span id="notice-1" role="status">Notice</span> })} />);
+    expect(view.container.querySelector("article")).not.toHaveAttribute("aria-describedby");
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
+  it("associates each grouped message notice with the article and its own metadata", () => {
+    const view = render(<MediaGrid messages={[message("1"), { ...message("2"), timestamp: message("1").timestamp }]} onOpen={vi.fn()} renderMessageNotice={(value) => ({ id: `notice-${value.id}`, content: <span id={`notice-${value.id}`} role="status">{value.id}</span> })} />);
+    const group = view.container.querySelector('[data-message-group="1"]')!;
+    expect(group.querySelector("article")).toHaveAttribute("aria-describedby", "notice-1 notice-2");
+    for (const id of ["1", "2"]) {
+      const notice = view.container.querySelector(`#notice-${id}`)!;
+      expect(notice.parentElement).toBe(group);
+      expect(notice.nextElementSibling).toBe(view.container.querySelector(`[data-message-row="${id}"]`));
     }
   });
 
