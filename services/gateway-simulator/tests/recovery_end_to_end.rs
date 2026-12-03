@@ -319,6 +319,7 @@ fn s3_config(fixture: &ComposeFixture) -> S3Config {
         ),
         signing_region: "us-east-1".into(),
         precreated_bucket: false,
+        startup_contract: Default::default(),
         readiness_timeout: Duration::from_secs(2),
     }
 }

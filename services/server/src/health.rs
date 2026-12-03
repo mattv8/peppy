@@ -13,7 +13,7 @@ use sqlx::{PgPool, postgres::PgPoolOptions};
 use time::OffsetDateTime;
 
 use crate::{
-    config::Config,
+    config::{Config, S3StartupContract},
     storage::{DisposableObject, Storage},
 };
 
@@ -189,7 +189,11 @@ pub async fn storage_contract_check(
     config: &Config,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let s3 = config.s3.as_ref().ok_or("S3 configuration is required")?;
-    let storage = Storage::initialize(s3).await?;
+    let storage = Storage::initialize(&crate::config::S3Config {
+        startup_contract: S3StartupContract::Full,
+        ..s3.clone()
+    })
+    .await?;
     let key = format!(
         "peppy-readiness-check-{}.txt",
         OffsetDateTime::now_utc().unix_timestamp_nanos()
@@ -288,6 +292,7 @@ mod tests {
             secret_key: "secret".into(),
             signing_region: "us-west-000".into(),
             precreated_bucket: true,
+            startup_contract: Default::default(),
             readiness_timeout: Duration::from_secs(1),
         })
     }

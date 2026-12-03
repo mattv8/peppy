@@ -2779,6 +2779,7 @@ impl VersionedTestBucket {
             config: S3Config {
                 bucket,
                 precreated_bucket: true,
+                startup_contract: Default::default(),
                 ..default
             },
             url,

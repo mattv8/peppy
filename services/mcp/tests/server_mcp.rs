@@ -149,6 +149,7 @@ async fn run_owner_enrollment_smoke() {
                 .expect("S3_SECRET_KEY required (source test-env.sh)"),
             signing_region: "us-east-1".into(),
             precreated_bucket: true,
+            startup_contract: Default::default(),
             readiness_timeout: Duration::from_secs(5),
         }),
         public_api_url: Some(CANONICAL_ORIGIN.parse().unwrap()),
