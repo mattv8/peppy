@@ -123,8 +123,44 @@ describe("send cancellation", () => {
 
     const notice = await screen.findByText("Cancellation was too late.");
     expect(notice).toHaveAttribute("data-message-cancellation-notice", "message-aurora-2");
-    expect(notice.closest('[data-message-id="message-aurora-2"]')).toHaveTextContent(/received by the phone/);
+    const article = document.querySelector('[data-message-id="message-aurora-2"]')!;
+    expect(article).toHaveTextContent(/received by the phone/);
+    expect(notice.parentElement).toBe(article.closest(".message-row"));
+    expect(article).not.toContainElement(notice);
+    expect(notice).toHaveAttribute("data-cancellation-tone", "error");
+    expect(article.getAttribute("aria-describedby")?.split(" ")).toContain(notice.id);
+    expect(notice.id).toBe("message-cancellation-notice-message-aurora-2");
+    expect(notice.nextElementSibling).toHaveClass("message-meta");
     cancelSend.mockRestore();
+  });
+
+  it("keeps the notice associated when compact timestamps suppress metadata", async () => {
+    localStorage.setItem("peppy.layout.v1", JSON.stringify({ compactTimestamps: true }));
+    vi.spyOn(bridge, "load_state").mockImplementation(async (...args) => {
+      const snapshot = await fixtureLoadState(...args);
+      return {
+        ...snapshot,
+        conversations: snapshot.conversations.map(conversation => {
+          if (conversation.id !== "conv-aurora") return conversation;
+          const original = conversation.messages.find(message => message.id === "message-aurora-2")!;
+          const first = { ...original, status: undefined, attachments: [], sendCancellation: { state: "none" as const, canCancel: true, requiresGatewayUpdate: false } };
+          const second = { ...first, id: "compact-followup", revision: "compact-followup", sendCancellation: undefined };
+          return { ...conversation, messages: [first, second] };
+        }),
+      };
+    });
+    vi.spyOn(bridge, "cancel_send").mockResolvedValueOnce({ state: "unknown", canCancel: false, requiresGatewayUpdate: false });
+    try {
+      render(<App />);
+      fireEvent.click(await screen.findByRole("button", { name: "Cancel send and remove message" }));
+      const notice = await screen.findByText("Cancellation status is unknown.");
+      const article = document.querySelector('[data-message-id="message-aurora-2"]')!;
+      expect(document.querySelector('[data-message-meta="message-aurora-2"]')).not.toBeInTheDocument();
+      expect(notice.parentElement).toBe(article.closest(".message-row"));
+      expect(article.getAttribute("aria-describedby")?.split(" ")).toContain(notice.id);
+    } finally {
+      localStorage.removeItem("peppy.layout.v1");
+    }
   });
 
   it("replaces an eligible fixture message with its durable pending state", async () => {
@@ -174,10 +210,10 @@ describe("send cancellation", () => {
   });
 
   it.each([
-    { name: "too late", result: { state: "too-late", canCancel: false, requiresGatewayUpdate: false } },
-    { name: "unknown", result: { state: "unknown", canCancel: false, requiresGatewayUpdate: false } },
-    { name: "rejected", result: new Error("offline") },
-  ] as const)("keeps the composer unchanged when cancellation is $name", async ({ result }) => {
+    { name: "too late", result: { state: "too-late", canCancel: false, requiresGatewayUpdate: false }, text: "Cancellation was too late.", tone: "error" },
+    { name: "unknown", result: { state: "unknown", canCancel: false, requiresGatewayUpdate: false }, text: "Cancellation status is unknown.", tone: "warning" },
+    { name: "rejected", result: new Error("offline"), text: "Could not request cancellation.", tone: "error" },
+  ] as const)("keeps the composer unchanged when cancellation is $name", async ({ result, text, tone }) => {
     const loadState = mockCancellableAurora();
     const saveDraft = vi.spyOn(bridge, "save_draft").mockImplementation(async input => ({ ...input, id: "draft-aurora", revision: "1" }));
     const cancelSend = result instanceof Error
@@ -192,6 +228,7 @@ describe("send cancellation", () => {
     await act(async () => { fireEvent.click(await screen.findByRole("button", { name: "Cancel send and remove message" })); });
 
     await waitFor(() => expect(composer).toHaveValue("Keep this draft"));
+    expect(await screen.findByText(text)).toHaveAttribute("data-cancellation-tone", tone);
     saveDraft.mockRestore();
     cancelSend.mockRestore();
     loadState.mockRestore();

@@ -224,7 +224,7 @@ import { useRovingMessages } from "./reactions/useRovingMessages";
 import { normalizeReactionText, quoteMatches } from "./reactions/parse";
 import { FALLBACK_ERROR, errorCode, errorDetail, errorText } from "./bridge/bridgeErrors";
 import { OneTimeCodeButton } from "./one-time-code/OneTimeCodeButton";
-import { CancelSendControl, SendCancellationPending } from "./messages/CancelSendControl";
+import { CancelSendControl, SendCancellationNotice, SendCancellationPending } from "./messages/CancelSendControl";
 import {
   DraftStore,
   blankContent,
@@ -294,13 +294,6 @@ export function visiblePendingSends(pendingSends: PendingSend[], conversation: C
       const sentAt = Date.parse(message.timestamp);
       return Number.isNaN(sentAt) || sentAt >= pending.createdAt - PENDING_SEND_ECHO_WINDOW_MS;
     }));
-}
-
-function cancellationNoticeText(state: CancellationState | LocalCancellationState | undefined): string | undefined {
-  if (state === "too-late") return "Cancellation was too late.";
-  if (state === "unknown") return "Cancellation status is unknown.";
-  if (state === "failed") return "Could not request cancellation.";
-  return undefined;
 }
 
 export function cancellationDisplayState(authoritative: CancellationState | undefined, local: LocalCancellationState | undefined): CancellationState | LocalCancellationState | undefined {
@@ -1536,16 +1529,19 @@ function MessageList({
             if (onEditRcsUnsent && candidate.attachments.some((attachment) => attachment.rcsSendStatus === "not_sent")) return () => onEditRcsUnsent(candidate);
             return undefined;
           };
-          if (imageRun) return <MediaGrid key={group.id} messages={group.messages} onOpen={onOpenMedia} reactable={reactionEligible} replyable={replyable} renderBadges={(candidate) => badgeElement(candidate, "overlay-bottom-start")} renderMessageMeta={(candidate) => <MessageMeta message={candidate} resend={chains.byLatest.get(candidate.id)} hideTime={burst.hiddenTimeIds.has(candidate.id)} hideStatus={burst.hiddenStatusIds.has(candidate.id)} onEditResend={resendFor(candidate)} />} renderCaption={(candidate) => <MessageText text={candidate.body} onOpenExternal={onOpenExternal} />} renderReplyContext={(candidate) => candidate.replyTo ? <ReplyContext reply={candidate.replyTo} sourceMessageId={candidate.id} resolution={resolution} excerpt={replyLineExcerpt(candidate.replyTo, messagesById)} onOpen={onOpenReply} /> : undefined} captionStyle={incomingMessageTone} hasMessageAction={hasCancellationAction} renderMessageAction={(candidate) => cancellationState(candidate) === "requested" ? <SendCancellationPending messageId={candidate.id} waitingForPhone /> : candidate.sender === "self" && candidate.sendCancellation?.canCancel && !candidate.sendRecovery && bridge.cancel_send ? <CancelSendControl messageId={candidate.id} disabled={cancellingMessageIds.has(candidate.id)} onCancel={() => void requestSendCancellation(candidate)} /> : undefined} renderMessageNotice={(candidate) => {
-            const notice = cancellationNoticeText(cancellationState(candidate));
-            return notice ? <span data-message-cancellation-notice={candidate.id} role="status">{notice}</span> : undefined;
-          }} isMessagePending={(candidate) => cancellationState(candidate) === "requested"} messageRef={(candidate) => (row) => registerMessageRow(candidate, row)} messageTitle={hiddenMetaTitle} senderRun={(candidate) => sender && candidate.id === group.id ? { label: sender.labelNode, avatar: sender.avatar, gutter: showSenderAvatars, ariaName: sender.label.text, start: sender.edge.start, end: sender.edge.end } : undefined} />;
+          const renderMessageNotice = (candidate: MessageView) => {
+            const outcome = cancellationState(candidate);
+            if (outcome !== "too-late" && outcome !== "failed" && outcome !== "unknown") return undefined;
+            const id = `message-cancellation-notice-${candidate.id}`;
+            return { id, content: <SendCancellationNotice id={id} messageId={candidate.id} outcome={outcome} /> };
+          };
+          if (imageRun) return <MediaGrid key={group.id} messages={group.messages} onOpen={onOpenMedia} reactable={reactionEligible} replyable={replyable} renderBadges={(candidate) => badgeElement(candidate, "overlay-bottom-start")} renderMessageMeta={(candidate) => <MessageMeta message={candidate} resend={chains.byLatest.get(candidate.id)} hideTime={burst.hiddenTimeIds.has(candidate.id)} hideStatus={burst.hiddenStatusIds.has(candidate.id)} onEditResend={resendFor(candidate)} />} renderCaption={(candidate) => <MessageText text={candidate.body} onOpenExternal={onOpenExternal} />} renderReplyContext={(candidate) => candidate.replyTo ? <ReplyContext reply={candidate.replyTo} sourceMessageId={candidate.id} resolution={resolution} excerpt={replyLineExcerpt(candidate.replyTo, messagesById)} onOpen={onOpenReply} /> : undefined} captionStyle={incomingMessageTone} hasMessageAction={hasCancellationAction} renderMessageAction={(candidate) => cancellationState(candidate) === "requested" ? <SendCancellationPending messageId={candidate.id} waitingForPhone /> : candidate.sender === "self" && candidate.sendCancellation?.canCancel && !candidate.sendRecovery && bridge.cancel_send ? <CancelSendControl messageId={candidate.id} disabled={cancellingMessageIds.has(candidate.id)} onCancel={() => void requestSendCancellation(candidate)} /> : undefined} renderMessageNotice={renderMessageNotice} isMessagePending={(candidate) => cancellationState(candidate) === "requested"} messageRef={(candidate) => (row) => registerMessageRow(candidate, row)} messageTitle={hiddenMetaTitle} senderRun={(candidate) => sender && candidate.id === group.id ? { label: sender.labelNode, avatar: sender.avatar, gutter: showSenderAvatars, ariaName: sender.label.text, start: sender.edge.start, end: sender.edge.end } : undefined} />;
           if (reactionNotice) return <ReactionNotice key={message.id} reaction={message} notice={reactionNotice} actorName={actorName} rowRef={(row) => registerRow(message.id, row)} onOpen={onOpenReactionTarget} busy={pendingReactionId === message.id} feedback={reactionFeedback?.reactionId === message.id ? reactionFeedback.message : undefined} meta={showsReactionNoticeMeta(message) ? <MessageMeta message={message} /> : undefined} />;
           const badges = badgesFor(message);
           const chromeless = message.attachments.length > 0 && message.attachments.every((attachment) => attachment.mediaType.startsWith("video/")) && !message.attachments.some((attachment) => rcsPlaceholderState(attachment));
           const messageCancellationState = cancellationState(message);
           const cancellationPending = messageCancellationState === "requested";
-          const cancellationNotice = cancellationNoticeText(messageCancellationState);
+          const cancellationNotice = renderMessageNotice(message);
           const video = chromeless && message.attachments.length === 1 ? message.attachments[0] : undefined;
           const aspectRatio = videoAspectRatio(video?.mediaMeta);
           const bubbleStyle: CSSProperties | undefined = chromeless
@@ -1555,6 +1551,7 @@ function MessageList({
           const describedBy = [
             searchTargetId === message.id ? "search-result-message-hint" : undefined,
             roving.stopId === message.id && reactionEligible(message) ? [replyable(message) ? REACTION_HINT_IDS.enter.reply : REACTION_HINT_IDS.enter.react, badges ? `reactions-${message.id}` : undefined].filter(Boolean).join(" ") : undefined,
+            cancellationNotice?.id,
           ].filter(Boolean).join(" ") || undefined;
           const bubble = (
             <article
@@ -1666,7 +1663,6 @@ function MessageList({
               })}
                 {chromeless && <MediaCaption messageId={message.id} sender={message.sender} body={message.body ? <MessageText text={message.body} onOpenExternal={onOpenExternal} /> : undefined} subject={message.subject} toneStyle={incomingMessageTone(message)} />}
               </>}
-              {cancellationNotice && <span data-message-cancellation-notice={message.id} role="status">{cancellationNotice}</span>}
               {message.sender === "other" && message.oneTimeCode && conversation?.folder !== "spam" && (
                 <OneTimeCodeButton key={`${message.id}:${message.oneTimeCode}`} variant="message" hookId={message.id} target={{ kind: "message", messageId: message.id }} code={message.oneTimeCode} onCopy={onCopyOneTimeCode} />
               )}
@@ -1687,6 +1683,7 @@ function MessageList({
               {replyTo && <ReplyContext reply={replyTo} sourceMessageId={message.id} resolution={resolution} excerpt={replyLineExcerpt(replyTo, messagesById)} onOpen={onOpenReply} />}
               {sender ? <div className="message-sender-line" data-sender-line>{sender.avatar ?? (showSenderAvatars && <span className="message-sender-gutter" aria-hidden="true" />)}{bubble}</div> : bubble}
               {badgeElement(message, "row")}
+              {cancellationNotice?.content}
               <MessageMeta message={message} resend={chains.byLatest.get(message.id)} hideTime={burst.hiddenTimeIds.has(message.id)} hideStatus={burst.hiddenStatusIds.has(message.id)} onEditResend={resendFor(message)} onCreateAgain={onCreateGroupAgain ? () => onCreateGroupAgain(message) : undefined} />
             </div>
           );

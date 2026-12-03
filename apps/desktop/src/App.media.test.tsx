@@ -121,10 +121,10 @@ afterEach(() => {
 
 describe("App media wiring", () => {
   it.each([
-    ["too-late", "Cancellation was too late."],
-    ["unknown", "Cancellation status is unknown."],
-    ["failed", "Could not request cancellation."],
-  ] as const)("places %s cancellation notices after image frames", async (state, text) => {
+    ["too-late", "Cancellation was too late.", "error"],
+    ["unknown", "Cancellation status is unknown.", "warning"],
+    ["failed", "Could not request cancellation.", "error"],
+  ] as const)("places %s cancellation notices after the image message", async (state, text, tone) => {
     const first = image("notice-image");
     currentSnapshot = snapshot([{ ...message("notice-message", first), sender: "self", attachments: [first, image("notice-image-2")], sendCancellation: { state: "none", canCancel: true, requiresGatewayUpdate: false } }]);
     const cancel = vi.spyOn(bridge, "cancel_send");
@@ -132,11 +132,18 @@ describe("App media wiring", () => {
     else cancel.mockResolvedValueOnce({ state, canCancel: false, requiresGatewayUpdate: false });
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "Cancel send and remove message" }));
-    const notice = await screen.findByText(text);
+    await screen.findByText(text);
+    const notice = document.querySelector<HTMLElement>('[data-message-cancellation-notice="notice-message"]')!;
     const frame = document.querySelector('[data-media-frame="notice-message"]')!;
+    const article = document.querySelector<HTMLElement>('article[data-media-message-content="notice-message"]')!;
+    const group = document.querySelector('[data-message-group="notice-message"]')!;
+    const row = document.querySelector('[data-message-row="notice-message"]')!;
     expect(frame.querySelector("[data-media-carousel]")).toBeInTheDocument();
-    expect(frame.compareDocumentPosition(notice) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(notice.closest("[data-media-message-notice]")).toBeInTheDocument();
+    expect(notice).toHaveAttribute("data-cancellation-tone", tone);
+    expect(article).toHaveAttribute("aria-describedby", notice.id);
+    expect(notice.parentElement).toBe(group);
+    expect(article.compareDocumentPosition(notice) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(notice.nextElementSibling).toBe(row);
   });
 
   it("renders video-only messages without bubble chrome and places the caption after the video", async () => {

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefCallback, type CSSProperties } from "react";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefCallback, type CSSProperties } from "react";
 import { ChevronLeft, ChevronRight, WifiOff } from "@peppy/desktop-ui";
 import { groupMessages, type GalleryAttachment, type GalleryMessage, type MessageGroup } from "./grouping";
 import { MediaSyncButton, MediaTile, useReturnedToHoldGeneration, type SyncState } from "./MediaTile";
@@ -19,7 +19,7 @@ export type MediaGridProps = {
   /** The reply line above the photos, placed where the sender label goes. */
   renderReplyContext?(message: GalleryMessage): ReactNode;
   captionStyle?(message: GalleryMessage): CSSProperties | undefined;
-  renderMessageNotice?(message: GalleryMessage): ReactNode;
+  renderMessageNotice?(message: GalleryMessage): { id: string; content: ReactNode } | undefined;
   renderMessageAction?(message: GalleryMessage): ReactNode;
   hasMessageAction?(message: GalleryMessage): boolean;
   isMessagePending?(message: GalleryMessage): boolean;
@@ -38,7 +38,7 @@ function reactionHintId(message: GalleryMessage, replyable: MediaGridProps["repl
   return replyable?.(message) ? REACTION_HINT_IDS.r.reply : REACTION_HINT_IDS.r.react;
 }
 
-function Carousel({ group, onOpen, messageTitle, reactable, replyable, renderBadges, frameActions, notices }: { group: MessageGroup; onOpen: MediaGridProps["onOpen"]; messageTitle?: MediaGridProps["messageTitle"]; reactable?: MediaGridProps["reactable"]; replyable?: MediaGridProps["replyable"]; renderBadges?: MediaGridProps["renderBadges"]; frameActions: ReactNode; notices: ReactNode }) {
+function Carousel({ group, onOpen, messageTitle, reactable, replyable, renderBadges, frameActions }: { group: MessageGroup; onOpen: MediaGridProps["onOpen"]; messageTitle?: MediaGridProps["messageTitle"]; reactable?: MediaGridProps["reactable"]; replyable?: MediaGridProps["replyable"]; renderBadges?: MediaGridProps["renderBadges"]; frameActions: ReactNode }) {
   const carouselRef = useRef<HTMLDivElement>(null);
   const trackRef = useRef<HTMLDivElement>(null);
   const bodyRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -145,7 +145,7 @@ function Carousel({ group, onOpen, messageTitle, reactable, replyable, renderBad
     {scrollState.previous && <button type="button" className="carousel-chevron carousel-chevron-previous" aria-label="Previous images" onClick={() => scrollByPage(-1)}><ChevronLeft size={18} aria-hidden="true" /></button>}
     {scrollState.next && <button type="button" className="carousel-chevron carousel-chevron-next" aria-label="Next images" onClick={() => scrollByPage(1)}><ChevronRight size={18} aria-hidden="true" /></button>}
     <span className="carousel-counter" aria-hidden="true">{activeIndex + 1} / {total}</span>
-  </div></div>{notices}{allHeld && <p id={holdNoteId} data-group-hold-note aria-live="off"><WifiOff size={12} aria-hidden="true" />{groupStatus}</p>}</>;
+  </div></div>{allHeld && <p id={holdNoteId} data-group-hold-note aria-live="off"><WifiOff size={12} aria-hidden="true" />{groupStatus}</p>}</>;
 }
 
 function Group({ group, onOpen, renderMessageMeta, messageRef, renderCaption, renderReplyContext, captionStyle, renderMessageAction, renderMessageNotice, isMessagePending, messageTitle, senderRun, reactable, replyable, renderBadges }: { group: MessageGroup; onOpen: MediaGridProps["onOpen"]; renderMessageMeta?: MediaGridProps["renderMessageMeta"]; messageRef?: MediaGridProps["messageRef"]; renderCaption?: MediaGridProps["renderCaption"]; renderReplyContext?: MediaGridProps["renderReplyContext"]; captionStyle?: MediaGridProps["captionStyle"]; renderMessageNotice?: MediaGridProps["renderMessageNotice"]; renderMessageAction?: MediaGridProps["renderMessageAction"]; isMessagePending?: MediaGridProps["isMessagePending"]; messageTitle?: MediaGridProps["messageTitle"]; senderRun?: MediaGridProps["senderRun"]; reactable?: MediaGridProps["reactable"]; replyable?: MediaGridProps["replyable"]; renderBadges?: MediaGridProps["renderBadges"] }) {
@@ -158,11 +158,11 @@ function Group({ group, onOpen, renderMessageMeta, messageRef, renderCaption, re
   const singleReactable = group.messages.length === 1 && group.attachments.length === 1 && Boolean(reactable?.(group.messages[0]));
   const pending = Boolean(isMessagePending?.(group.messages[0]));
   const actions = group.messages.map((message) => <span key={message.id} data-media-message-action={message.id}>{renderMessageAction?.(message)}</span>);
-  const notices = group.messages.map((message) => <span key={message.id} data-media-message-notice={message.id}>{renderMessageNotice?.(message)}</span>);
-  const article = <article className="message-bubble" data-media-bare={!pending || undefined} data-media-message-content={group.id} data-grouped={isGrouped || undefined} data-reaction-ok={singleReactable ? "" : undefined} data-reaction-message={singleReactable ? group.messages[0].id : undefined} aria-keyshortcuts={singleReactable ? "R" : undefined} data-sender={group.messages[0].sender} data-sender-address={group.messages[0].senderAddress} aria-label={sender?.ariaName ? `${imageLabel} from ${sender.ariaName}` : imageLabel} title={group.attachments.length === 1 && onlyAttachment ? messageTitle?.(onlyAttachment.message) : undefined}>
+  const notices = group.messages.map((message) => pending ? undefined : renderMessageNotice?.(message));
+  const describedBy = notices.flatMap((notice) => notice ? [notice.id] : []).join(" ") || undefined;
+  const article = <article className="message-bubble" data-media-bare={!pending || undefined} data-media-message-content={group.id} data-grouped={isGrouped || undefined} data-reaction-ok={singleReactable ? "" : undefined} data-reaction-message={singleReactable ? group.messages[0].id : undefined} aria-keyshortcuts={singleReactable ? "R" : undefined} data-sender={group.messages[0].sender} data-sender-address={group.messages[0].senderAddress} aria-label={sender?.ariaName ? `${imageLabel} from ${sender.ariaName}` : imageLabel} aria-describedby={describedBy} title={group.attachments.length === 1 && onlyAttachment ? messageTitle?.(onlyAttachment.message) : undefined}>
       {pending ? actions : <>
-        {group.attachments.length === 1 && onlyAttachment ? <div data-media-frame={group.id}>{actions}<MediaTile attachment={onlyAttachment.attachment} message={onlyAttachment.message} variant="single" describedBy={singleReactable ? reactionHintId(onlyAttachment.message, replyable) : undefined} onOpen={() => onOpen(onlyAttachment)} />{group.messages.length === 1 && renderBadges?.(group.messages[0])}</div> : <Carousel group={group} onOpen={onOpen} messageTitle={messageTitle} reactable={reactable} replyable={replyable} renderBadges={renderBadges} frameActions={actions} notices={notices} />}
-        {group.attachments.length === 1 && notices}
+        {group.attachments.length === 1 && onlyAttachment ? <div data-media-frame={group.id}>{actions}<MediaTile attachment={onlyAttachment.attachment} message={onlyAttachment.message} variant="single" describedBy={singleReactable ? reactionHintId(onlyAttachment.message, replyable) : undefined} onOpen={() => onOpen(onlyAttachment)} />{group.messages.length === 1 && renderBadges?.(group.messages[0])}</div> : <Carousel group={group} onOpen={onOpen} messageTitle={messageTitle} reactable={reactable} replyable={replyable} renderBadges={renderBadges} frameActions={actions} />}
         {finalMessage && <MediaCaption messageId={finalMessage.id} sender={finalMessage.sender} body={finalMessage.body ? renderCaption?.(finalMessage) ?? finalMessage.body : undefined} subject={finalMessage.subject} toneStyle={finalMessage.sender === "other" ? captionStyle?.(finalMessage) : undefined} />}
       </>}
     </article>;
@@ -170,7 +170,7 @@ function Group({ group, onOpen, renderMessageMeta, messageRef, renderCaption, re
     {sender?.label}
     {group.messages[0].replyTo && renderReplyContext?.(group.messages[0])}
     {sender ? <div className="message-sender-line" data-sender-line>{sender.avatar ?? (sender.gutter && <span className="message-sender-gutter" aria-hidden="true" />)}{article}</div> : article}
-    {group.messages.map((message) => <div key={message.id} ref={messageRef?.(message)} data-message-row={message.id}><div data-message-id={message.id} data-message-meta={message.id}>{renderMessageMeta?.(message)}</div></div>)}
+    {group.messages.map((message, index) => <Fragment key={message.id}>{notices[index]?.content}<div ref={messageRef?.(message)} data-message-row={message.id}><div data-message-id={message.id} data-message-meta={message.id}>{renderMessageMeta?.(message)}</div></div></Fragment>)}
   </div>;
 }
 

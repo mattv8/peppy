@@ -123,6 +123,7 @@ export {
   ExternalLink,
   FileText,
   Ellipsis,
+  CircleX,
   FlaskConical,
   History,
   Image,
