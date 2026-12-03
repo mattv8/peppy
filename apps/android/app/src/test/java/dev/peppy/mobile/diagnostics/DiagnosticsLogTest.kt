@@ -193,6 +193,13 @@ class DiagnosticsLogTest {
         assertTrue(header.contains("403:carrier_route"))
         assertTrue(header.contains("404:group_unproven"))
         assertTrue(header.contains("405:carrier_route_budget"))
+        listOf("406:live_dropped_conversation_missing", "407:live_dropped_unsupported_type",
+            "408:live_dropped_verification_unavailable", "409:live_dropped_index_incomplete",
+            "410:live_dropped_pending_events", "411:identified", "412:unidentified",
+            "413:owned_indexed", "414:owned_unindexed", "415:no_candidates",
+            "416:stopped", "417:all_owned", "418:live_dropped_conversation_id_empty").forEach {
+            assertTrue(header.contains(it))
+        }
         assertTrue(header.contains("gateway_enqueue(reason=cause)"))
         val routes = GatewayHttpRoute.entries.joinToString(",") { "${it.code}:${it.name.lowercase()}" }
         assertTrue(header.contains("http_routes=$routes"))

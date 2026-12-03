@@ -12,6 +12,20 @@ import org.robolectric.shadows.ShadowLog
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class GoogleMessagesLinkDiagnosticsTest {
+    @Test fun `receive and index diagnostic codes are appended`() {
+        val pairs = listOf(
+            "receive" to "live_dropped_conversation_missing", "receive" to "live_dropped_unsupported_type",
+            "receive" to "live_dropped_verification_unavailable", "receive" to "live_dropped_index_incomplete",
+            "receive" to "live_dropped_pending_events", "conversation_scan" to "identified",
+            "conversation_scan" to "unidentified", "sweep" to "owned_indexed", "sweep" to "owned_unindexed",
+            "bootstrap" to "no_candidates", "bootstrap" to "stopped", "bootstrap" to "all_owned",
+            "receive" to "live_dropped_conversation_id_empty",
+        )
+        assertEquals((406L..418L).toList(), pairs.map { GoogleMessagesLinkDiagnosticReason.codes[it] })
+        val values = GoogleMessagesLinkDiagnosticReason.codes.values
+        assertEquals(values.size, values.toSet().size)
+    }
+
     @Test fun `group carrier route diagnostic codes are appended`() {
         val pairs = listOf(
             "group_send" to "carrier_route",

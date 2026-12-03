@@ -3,6 +3,7 @@ package dev.peppy.mobile.googlemessages
 import android.content.Context
 import androidx.annotation.VisibleForTesting
 import dev.peppy.mobile.diagnostics.SyncDiagnostics
+import dev.peppy.mobile.diagnostics.recordGoogleMessagesLinkCount
 import dev.peppy.mobile.diagnostics.recordGoogleMessagesLinkEvent
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
@@ -421,17 +422,28 @@ internal fun filterReasonCode(code: String?): String =
     code?.takeIf { REASON_CODE.matches(it) } ?: "unknown"
 
 /**
- * Go events that only feed diagnostics: the conversation probe-miss sub-reasons, dedup-would-match and superseded retry.
+ * Go events that only feed diagnostics: probe sub-reasons, live projection drops and scan counts.
  * They never drive the link service, so they skip the change signal and the service callback.
  */
 internal fun isDiagnosticOnlyLinkEvent(kind: String, code: String): Boolean =
-    kind == "conversation_refresh" &&
-        (code.startsWith("probe_miss_") || code == "probe_dedup_would_match" || code == "superseded_retry")
+    (kind == "conversation_refresh" &&
+        (code.startsWith("probe_miss_") || code == "probe_dedup_would_match" || code == "superseded_retry")) ||
+        (kind == "receive" && (code == "live_dropped_conversation_missing" || code == "live_dropped_unsupported_type" ||
+            code == "live_dropped_verification_unavailable" || code == "live_dropped_index_incomplete" ||
+            code == "live_dropped_pending_events" || code == "live_dropped_conversation_id_empty")) ||
+        isConversationScanCount(kind, code)
+
+private fun isConversationScanCount(kind: String, code: String): Boolean =
+    kind == "conversation_scan" && (code == "identified" || code == "unidentified")
 
 private val REASON_CODE = Regex("[a-z][a-z0-9_]{0,39}")
 
 internal object LinkRuntimeEventSink {
     fun record(kind: String, code: String, value: Long) {
-        recordGoogleMessagesLinkEvent(kind, code, value)
+        if (isConversationScanCount(kind, code)) {
+            recordGoogleMessagesLinkCount(kind, code, value.coerceIn(0L, 100_000L))
+        } else {
+            recordGoogleMessagesLinkEvent(kind, code, value)
+        }
     }
 }

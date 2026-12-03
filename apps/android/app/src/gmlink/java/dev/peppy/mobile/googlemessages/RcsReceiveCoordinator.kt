@@ -126,12 +126,18 @@ internal class RcsReceiveCoordinator(
         if (!enabled() || !current()) return
         val contexts = runCatching { core.contexts() }.getOrDefault(emptyList())
         if (contexts.isEmpty()) return
-        val activity = lastActivity(handle, contexts)
+        // Captured once: a sweep that is not recording creates no tally and reads no refusal fields.
+        val tally = if (SyncDiagnostics.enabled) SweepTally() else null
+        val activity = lastActivity(handle, contexts, tally)
+        if (tally != null && tally.activityComplete) {
+            val owned = contexts.map { it.googleConversationId }.distinct()
+            val indexed = owned.count { activity.containsKey(it) }
+            recordGoogleMessagesLinkCount("sweep", "owned_indexed", indexed.toLong())
+            recordGoogleMessagesLinkCount("sweep", "owned_unindexed", (owned.size - indexed).toLong())
+        }
         val generation = synchronized(sweepLock) { memoGeneration }
         val ordered = orderForSweep(contexts, activity)
         val start = sweepStart(ordered)
-        // Captured once: a sweep that is not recording creates no tally and reads no refusal fields.
-        val tally = if (SyncDiagnostics.enabled) SweepTally() else null
         var recovered = 0
         var considered = 0
         var skipped = 0
@@ -340,12 +346,16 @@ internal class RcsReceiveCoordinator(
 
     private fun active(cancelled: AtomicBoolean, current: () -> Boolean) = !cancelled.get() && enabled() && current()
 
-    private fun lastActivity(handle: LinkHandle, contexts: List<NativeRcsReceiveContext>): Map<String, Long> {
+    private fun lastActivity(handle: LinkHandle, contexts: List<NativeRcsReceiveContext>, tally: SweepTally?): Map<String, Long> {
         val activity = HashMap<String, Long>()
         contexts.map { it.googleConversationId }.distinct().chunked(MAX_ACTIVITY_IDS).forEach { ids ->
             val map = runCatching { JSONObject(handle.conversationLastActivity(JSONArray(ids).toString())) }.getOrNull()
                 ?.takeIf { it.optString("code") == "ok" && it.optBoolean("complete") }
-                ?.optJSONObject("last_message_ms") ?: return@forEach
+                ?.optJSONObject("last_message_ms")
+            if (map == null) {
+                if (tally != null) tally.activityComplete = false
+                return@forEach
+            }
             for (id in ids) if (map.has(id)) activity[id] = map.optLong(id)
         }
         return activity
@@ -430,6 +440,7 @@ internal class RcsReceiveCoordinator(
 
     /** Per-sweep counts of gap-page outcomes, reported once when the sweep ends. Targeted recoveries do not tally. */
     private class SweepTally {
+        var activityComplete = true
         var rpcEntered = 0
             private set
         private val refusals = IntArray(SWEEP_REFUSALS.size)
