@@ -39,6 +39,30 @@ private const val MINUTE = 60_000L
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class RcsReceiveCoordinatorTest {
+    @Test fun `complete activity lookup records indexed and unindexed counts`() {
+        val core = FakeCore(listOf(conv("core-a", "google-a"), conv("core-b", "google-b")))
+        val google = FakeGoogle(emptyMap()).apply { activityJson = activity("google-a" to BASE) }
+        val (_, records) = recordedDiagnostics { coordinator(core).resume(google) }
+        val counts = records.filter { it["event"] == 27L && it["29"] in listOf(413L, 414L) }
+        assertEquals(listOf(413L, 414L), counts.map { it["29"] })
+        assertEquals(listOf(1L, 1L), counts.map { it["19"] })
+    }
+
+    @Test fun `incomplete activity lookup records no index counts`() {
+        val core = FakeCore(listOf(conv("core-a", "google-a")))
+        val google = FakeGoogle(emptyMap()).apply { activityJson = """{"code":"ok","complete":false,"last_message_ms":{}}""" }
+        val (_, records) = recordedDiagnostics { coordinator(core).resume(google) }
+        assertTrue(records.none { it["event"] == 27L && it["29"] in listOf(413L, 414L) })
+    }
+
+    @Test fun `complete activity lookup records zero levels`() {
+        val core = FakeCore(listOf(conv("core-a", "google-a")))
+        val google = FakeGoogle(emptyMap()).apply { activityJson = activity() }
+        val (_, records) = recordedDiagnostics { coordinator(core).resume(google) }
+        val counts = records.filter { it["event"] == 27L && it["29"] in listOf(413L, 414L) }
+        assertEquals(listOf(0L, 1L), counts.map { it["19"] })
+    }
+
     @Test fun `disabled gate performs no receive or gap effects`() {
         val core = FakeCore(listOf(conv("core-a", "google-a"))).apply { failOnUse = true }
         val coordinator = coordinator(core, enabled = false)
@@ -1109,7 +1133,7 @@ class RcsReceiveCoordinatorTest {
         assertEquals(1L, sweep.field(SyncTraceField.ROWS))
         assertEquals(1L, sweep.field(SyncTraceField.COUNT))
         assertEquals(0L, sweep.field(SyncTraceField.PAGE_QUERIES))
-        assertEquals(listOf(47L), records.linkReasons())
+        assertEquals(listOf(413L, 414L, 47L), records.linkReasons())
     }
 
     @Test fun `a sweep tallies all eleven refusal words, rpc entry, and keeps every failed page as page_failed`() {

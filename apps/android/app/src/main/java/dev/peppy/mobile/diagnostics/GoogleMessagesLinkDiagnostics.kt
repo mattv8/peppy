@@ -417,10 +417,24 @@ internal object GoogleMessagesLinkDiagnosticReason {
         ("group_send" to "carrier_route") to 403L,
         ("send_pending" to "group_unproven") to 404L,
         ("group_send" to "carrier_route_budget") to 405L,
+        // Live projection drops, scan and sweep levels, and untargeted bootstrap outcomes.
+        ("receive" to "live_dropped_conversation_missing") to 406L,
+        ("receive" to "live_dropped_unsupported_type") to 407L,
+        ("receive" to "live_dropped_verification_unavailable") to 408L,
+        ("receive" to "live_dropped_index_incomplete") to 409L,
+        ("receive" to "live_dropped_pending_events") to 410L,
+        ("conversation_scan" to "identified") to 411L,
+        ("conversation_scan" to "unidentified") to 412L,
+        ("sweep" to "owned_indexed") to 413L,
+        ("sweep" to "owned_unindexed") to 414L,
+        ("bootstrap" to "no_candidates") to 415L,
+        ("bootstrap" to "stopped") to 416L,
+        ("bootstrap" to "all_owned") to 417L,
+        ("receive" to "live_dropped_conversation_id_empty") to 418L,
     )
 }
 
-/** Raw callback values are deliberately discarded, including health timings. */
+/** Raw callback values are discarded, including health timings; the two scan counts are routed by LinkRuntimeEventSink. */
 @Suppress("UNUSED_PARAMETER")
 internal fun recordGoogleMessagesLinkEvent(kind: String, code: String, value: Long) {
     if (!SyncDiagnostics.enabled) return

@@ -68,7 +68,10 @@ internal class RcsLinkBootstrap(
     )
 
     fun run(targetGoogleId: String? = null): RcsBootstrapResult {
-        if (!current()) return RcsBootstrapResult.STOPPED
+        if (!current()) {
+            if (targetGoogleId == null) recordGoogleMessagesLinkEvent(STEP_KIND, "stopped", 0)
+            return RcsBootstrapResult.STOPPED
+        }
         val snapshot = parseSnapshot() ?: return transient("snapshot_unavailable")
         val lifecycleGeneration = quietly { core.lifecycleGeneration() } ?: return transient("lifecycle_failed")
         val owned = quietly { core.ownedGoogleIds() } ?: return transient("owned_failed")
@@ -80,10 +83,16 @@ internal class RcsLinkBootstrap(
         var attempted = 0
         var targetResult: RcsBootstrapResult? = null
         val attemptedCandidates = candidates.filter { it.googleId !in owned }.take(MAX_CANDIDATES)
+        if (targetGoogleId == null && attemptedCandidates.isEmpty()) {
+            recordGoogleMessagesLinkEvent(STEP_KIND, if (candidates.isEmpty()) "no_candidates" else "all_owned", 0)
+        }
         val resolutions = quietly { core.resolve(attemptedCandidates.map { it.number to it.googleId }) }
             ?: return transient("resolve_failed")
         for ((candidate, resolution) in attemptedCandidates.zip(resolutions)) {
-            if (!current()) return RcsBootstrapResult.STOPPED
+            if (!current()) {
+                if (targetGoogleId == null) recordGoogleMessagesLinkEvent(STEP_KIND, "stopped", 0)
+                return RcsBootstrapResult.STOPPED
+            }
             if (attempted == MAX_CANDIDATES) break
             attempted += 1
             continuationGoogleId = candidate.googleId
@@ -94,7 +103,10 @@ internal class RcsLinkBootstrap(
             if (outcome is Attempt.Claimed) claimed += outcome.conversationId
         }
         if (claimed.isNotEmpty()) publish(claimed)
-        if (!current()) return RcsBootstrapResult.STOPPED
+        if (!current()) {
+            if (targetGoogleId == null) recordGoogleMessagesLinkEvent(STEP_KIND, "stopped", 0)
+            return RcsBootstrapResult.STOPPED
+        }
         if (targetGoogleId == null) return if (transient) RcsBootstrapResult.TRANSIENT else RcsBootstrapResult.COMPLETE
         if (targetResult != RcsBootstrapResult.COMPLETE) recordGoogleMessagesLinkEvent("link", "rcs_bootstrap_failed", 0)
         return targetResult ?: RcsBootstrapResult.STOPPED

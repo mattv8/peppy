@@ -18,6 +18,37 @@ import uniffi.peppy_mobile_bindings.NativeRcsMappingVerdict
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class RcsLinkBootstrapTest {
+    @Test fun `untargeted empty owned and stopped runs record their reasons`() {
+        val records = mutableListOf<String>()
+        SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, records::add) {
+            assertEquals(RcsBootstrapResult.COMPLETE, Fixture(emptyList()).bootstrap().run())
+            val owned = Fixture(listOf(candidate("google-a", "+15550000001")), owned = setOf("google-a"))
+            assertEquals(RcsBootstrapResult.COMPLETE, owned.bootstrap().run())
+            assertEquals(RcsBootstrapResult.STOPPED, Fixture(emptyList()).bootstrap(current = { false }).run())
+            assertEquals(RcsBootstrapResult.STOPPED, Fixture(emptyList()).bootstrap(current = { false }).run("google-a"))
+            assertEquals(RcsBootstrapResult.TRANSIENT, Fixture(emptyList()).bootstrap().run("google-a"))
+            assertEquals(RcsBootstrapResult.COMPLETE, owned.bootstrap().run("google-a"))
+        }
+        assertEquals(listOf("event=27 session=1 timestamp_ms=10 trace=0 29=415",
+            "event=27 session=1 timestamp_ms=10 trace=0 29=417",
+            "event=27 session=1 timestamp_ms=10 trace=0 29=416"), records)
+    }
+
+    @Test fun `untargeted stops within and after the loop are recorded`() {
+        fun reasons(current: () -> Boolean): List<String> {
+            val records = mutableListOf<String>()
+            val fixture = Fixture(listOf(candidate("google-a", "+15550000001")))
+            SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, records::add) {
+                assertEquals(RcsBootstrapResult.STOPPED, fixture.bootstrap(current).run())
+            }
+            return records.filter { it.endsWith("29=416") }
+        }
+        var calls = 0
+        assertEquals(1, reasons { ++calls == 1 }.size)
+        calls = 0
+        assertEquals(1, reasons { ++calls <= 2 }.size)
+    }
+
     @Test fun `ready run resolves observes verifies claims publishes and sweeps in order`() {
         val fixture = Fixture(candidates = listOf(candidate("google-a", "+15550000001")))
 

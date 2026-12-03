@@ -24,6 +24,41 @@ import uniffi.peppy_mobile_bindings.NativeTypingState
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = LinkTestApplication::class)
 class LinkRuntimeTest : GatewayTestBase() {
+    @Test fun `scan counts are clamped and other callback values discarded`() {
+        val records = mutableListOf<String>()
+        SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, records::add) {
+            LinkRuntimeEventSink.record("conversation_scan", "identified", -1)
+            LinkRuntimeEventSink.record("conversation_scan", "unidentified", 100_001)
+            LinkRuntimeEventSink.record("link", "pair_ok", 50)
+        }
+        assertEquals(listOf("event=27 session=1 timestamp_ms=10 trace=0 29=411 19=0",
+            "event=27 session=1 timestamp_ms=10 trace=0 29=412 19=100000",
+            "event=27 session=1 timestamp_ms=10 trace=0 29=1"), records)
+    }
+
+    @Test fun `receive drop is not posted while diagnostics are disabled`() {
+        val (host, queued) = handleWithQueuedCallbacks()
+        val before = LinkRuntime.changes.value
+        SyncDiagnostics.withTestConfiguration(false, { 10L }, { 0L }, {}) {
+            host.eventOwned("receive", "live_dropped_conversation_missing", 0, 0, 0)
+        }
+        assertEquals(0, queued.size)
+        assertEquals(before, LinkRuntime.changes.value)
+    }
+
+    @Test
+    fun `receive drop and scan counts are diagnostic only`() {
+        val drops = listOf(
+            "live_dropped_conversation_missing", "live_dropped_unsupported_type",
+            "live_dropped_verification_unavailable", "live_dropped_index_incomplete",
+            "live_dropped_pending_events", "live_dropped_conversation_id_empty",
+        )
+        drops.forEach { assertTrue(isDiagnosticOnlyLinkEvent("receive", it)) }
+        listOf("identified", "unidentified").forEach { assertTrue(isDiagnosticOnlyLinkEvent("conversation_scan", it)) }
+        assertFalse(isDiagnosticOnlyLinkEvent("receive", "live_dropped_other"))
+        assertFalse(isDiagnosticOnlyLinkEvent("conversation_scan", "other"))
+    }
+
     @After
     fun cleanUp() {
         LinkRuntime.resetForTest()
@@ -920,7 +955,7 @@ class LinkRuntimeTest : GatewayTestBase() {
     }
 
     @Test
-    fun `diagnostic-only predicate names the probe-miss, dedup and superseded events only`() {
+    fun `diagnostic-only predicate retains probe-miss dedup and superseded events`() {
         assertTrue(isDiagnosticOnlyLinkEvent("conversation_refresh", "probe_miss_load_failed"))
         assertTrue(isDiagnosticOnlyLinkEvent("conversation_refresh", "probe_miss_ceiling_expired"))
         assertTrue(isDiagnosticOnlyLinkEvent("conversation_refresh", "probe_dedup_would_match"))
