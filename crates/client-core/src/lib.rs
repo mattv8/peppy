@@ -148,6 +148,8 @@ mod rcs_send;
 #[cfg(test)]
 mod rcs_status_decoder_recovery_tests;
 mod rcs_target;
+mod recent_senders;
+pub use recent_senders::GroupMemberActivity;
 mod sms_acquisition;
 mod sms_reconciliation;
 mod snapshot_projection;
