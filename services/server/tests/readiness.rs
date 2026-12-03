@@ -1,7 +1,7 @@
 use std::{net::SocketAddr, time::Duration};
 
 use peppy_server::{
-    config::{Config, S3Config},
+    config::{Config, S3Config, S3StartupContract},
     health::storage_contract_check,
     storage::{Storage, StorageError, StorageUnavailableReason as Reason},
 };
@@ -95,6 +95,45 @@ async fn initialization_probes_precreated_buckets_and_removes_its_probe_object()
 
     let storage = Storage::initialize(&config).await.unwrap();
     assert!(!storage.is_versioned());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn quick_initialization_runs_the_complete_small_probe() {
+    let (mut config, server) =
+        mock_server(profile_probe_requests(false, ProbeResponse::Valid, QUICK)).await;
+    config.startup_contract = S3StartupContract::Quick;
+    assert!(!Storage::initialize(&config).await.unwrap().is_versioned());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn quick_initialization_detects_and_cleans_up_versions() {
+    let (mut config, server) = mock_server(profile_versioned_probe_requests(
+        versioned_put_response(),
+        Response::new("204 No Content"),
+        empty_list_response(),
+        QUICK,
+    ))
+    .await;
+    config.startup_contract = S3StartupContract::Quick;
+    assert!(Storage::initialize(&config).await.unwrap().is_versioned());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn quick_initialization_rejects_missing_range_encryption_acknowledgement() {
+    let (mut config, server) = mock_server(profile_probe_requests(
+        false,
+        ProbeResponse::MissingRangeGetAck,
+        QUICK,
+    ))
+    .await;
+    config.startup_contract = S3StartupContract::Quick;
+    assert_eq!(
+        initialization_error(Storage::initialize(&config).await),
+        StorageError::Unavailable(Reason::GetEncryptionAcknowledgementMissing)
+    );
     server.await.unwrap();
 }
 
@@ -456,7 +495,8 @@ async fn storage_contract_check_cleans_up_a_versioned_object_after_a_bad_signed_
         )
         .with_required_query(LIST_QUERY),
     );
-    let (s3, server) = mock_server(requests).await;
+    let (mut s3, server) = mock_server(requests).await;
+    s3.startup_contract = S3StartupContract::Quick;
     let config = test_config(s3);
 
     let error = storage_contract_check(&config).await.unwrap_err();
@@ -579,6 +619,30 @@ enum ProbeResponse {
     CleanupFailure,
 }
 
+#[derive(Clone, Copy)]
+struct ProbeProfile {
+    bytes: usize,
+    range_start: usize,
+    content_length: &'static str,
+    range: &'static str,
+    content_range: &'static str,
+}
+
+const FULL: ProbeProfile = ProbeProfile {
+    bytes: 20_971_520,
+    range_start: 8_388_621,
+    content_length: "20971520",
+    range: "bytes=8388621-8388684",
+    content_range: "bytes 8388621-8388684/20971520",
+};
+const QUICK: ProbeProfile = ProbeProfile {
+    bytes: 262_144,
+    range_start: 131_085,
+    content_length: "262144",
+    range: "bytes=131085-131148",
+    content_range: "bytes 131085-131148/262144",
+};
+
 fn initialization_error(
     result: Result<Storage, peppy_server::storage::StorageError>,
 ) -> peppy_server::storage::StorageError {
@@ -589,19 +653,30 @@ fn initialization_error(
 }
 
 fn probe_requests(provision_bucket: bool, response: ProbeResponse) -> Vec<ExpectedRequest> {
+    profile_probe_requests(provision_bucket, response, FULL)
+}
+
+fn profile_probe_requests(
+    provision_bucket: bool,
+    response: ProbeResponse,
+    profile: ProbeProfile,
+) -> Vec<ExpectedRequest> {
     let mut requests = Vec::new();
     if provision_bucket {
         requests.push(ExpectedRequest::new("PUT", "/private", Response::ok()));
     }
-    requests.push(ExpectedRequest::put_prefix(
-        "/private/peppy-storage-probe-",
-        Response::ok().with_header(SSE_HEADER, SSE_VALUE),
-    ));
+    requests.push(
+        ExpectedRequest::put_prefix(
+            "/private/peppy-storage-probe-",
+            Response::ok().with_header(SSE_HEADER, SSE_VALUE),
+        )
+        .with_required_header("content-length", profile.content_length),
+    );
     let head_ack = match response {
         ProbeResponse::WrongHeadAck => "aws:kms",
         _ => SSE_VALUE,
     };
-    let mut head_response = Response::ok().with_header("content-length", "20971520");
+    let mut head_response = Response::ok().with_header("content-length", profile.content_length);
     if !matches!(response, ProbeResponse::MissingHeadAck) {
         head_response = head_response.with_header(SSE_HEADER, head_ack);
     }
@@ -622,8 +697,8 @@ fn probe_requests(provision_bucket: bool, response: ProbeResponse) -> Vec<Expect
         return requests;
     }
     let full_body = match response {
-        ProbeResponse::CorruptFull => probe_bytes_with_change(0),
-        _ => probe_bytes(),
+        ProbeResponse::CorruptFull => probe_bytes_with_change(profile, 0),
+        _ => probe_bytes(profile),
     };
     let mut full_response = Response::ok().with_body(full_body);
     if !matches!(response, ProbeResponse::MissingFullGetAck) {
@@ -652,15 +727,15 @@ fn probe_requests(provision_bucket: bool, response: ProbeResponse) -> Vec<Expect
     }
     let range_body = match response {
         ProbeResponse::CorruptRange => vec![0; 64],
-        _ => probe_range_bytes(),
+        _ => probe_range_bytes(profile),
     };
-    let mut range_response = Response::partial(range_body);
+    let mut range_response = Response::partial(range_body, profile);
     if !matches!(response, ProbeResponse::MissingRangeGetAck) {
         range_response = range_response.with_header(SSE_HEADER, SSE_VALUE);
     }
     requests.push(
         ExpectedRequest::new_prefix("GET", "/private/peppy-storage-probe-", range_response)
-            .with_required_header("range", "bytes=8388621-8388684"),
+            .with_required_header("range", profile.range),
     );
     let cleanup = if matches!(response, ProbeResponse::CleanupFailure) {
         Response::new("500 Internal Server Error")
@@ -686,10 +761,19 @@ fn versioned_probe_requests(
     delete_response: Response,
     list_response: Response,
 ) -> Vec<ExpectedRequest> {
-    let mut requests = vec![ExpectedRequest::put_prefix(
-        "/private/peppy-storage-probe-",
-        put_response,
-    )];
+    profile_versioned_probe_requests(put_response, delete_response, list_response, FULL)
+}
+
+fn profile_versioned_probe_requests(
+    put_response: Response,
+    delete_response: Response,
+    list_response: Response,
+    profile: ProbeProfile,
+) -> Vec<ExpectedRequest> {
+    let mut requests = vec![
+        ExpectedRequest::put_prefix("/private/peppy-storage-probe-", put_response)
+            .with_required_header("content-length", profile.content_length),
+    ];
     if !requests[0]
         .response
         .headers
@@ -713,7 +797,7 @@ fn versioned_probe_requests(
         "HEAD",
         "/private/peppy-storage-probe-",
         Response::ok()
-            .with_header("content-length", "20971520")
+            .with_header("content-length", profile.content_length)
             .with_header(SSE_HEADER, SSE_VALUE),
     ));
     requests.push(ExpectedRequest::new_prefix(
@@ -721,15 +805,16 @@ fn versioned_probe_requests(
         "/private/peppy-storage-probe-",
         Response::ok()
             .with_header(SSE_HEADER, SSE_VALUE)
-            .with_body(probe_bytes()),
+            .with_body(probe_bytes(profile)),
     ));
     requests.push(
         ExpectedRequest::new_prefix(
             "GET",
             "/private/peppy-storage-probe-",
-            Response::partial(probe_range_bytes()).with_header(SSE_HEADER, SSE_VALUE),
+            Response::partial(probe_range_bytes(profile), profile)
+                .with_header(SSE_HEADER, SSE_VALUE),
         )
-        .with_required_header("range", "bytes=8388621-8388684"),
+        .with_required_header("range", profile.range),
     );
     requests.push(
         ExpectedRequest::new_prefix("DELETE", "/private/peppy-storage-probe-", delete_response)
@@ -799,20 +884,20 @@ fn test_config(s3: S3Config) -> Config {
     }
 }
 
-fn probe_bytes() -> Vec<u8> {
-    (0..20 * 1024 * 1024)
+fn probe_bytes(profile: ProbeProfile) -> Vec<u8> {
+    (0..profile.bytes)
         .map(|position| (position % 251) as u8)
         .collect()
 }
 
-fn probe_bytes_with_change(position: usize) -> Vec<u8> {
-    let mut bytes = probe_bytes();
+fn probe_bytes_with_change(profile: ProbeProfile, position: usize) -> Vec<u8> {
+    let mut bytes = probe_bytes(profile);
     bytes[position] ^= 0xff;
     bytes
 }
 
-fn probe_range_bytes() -> Vec<u8> {
-    (8_388_621..=8_388_684)
+fn probe_range_bytes(profile: ProbeProfile) -> Vec<u8> {
+    (profile.range_start..profile.range_start + 64)
         .map(|position| (position % 251) as u8)
         .collect()
 }
@@ -886,12 +971,12 @@ impl Response {
             body: vec![],
         }
     }
-    fn partial(body: Vec<u8>) -> Self {
+    fn partial(body: Vec<u8>, profile: ProbeProfile) -> Self {
         Self {
             status: "206 Partial Content",
             headers: vec![
                 ("content-length", "64"),
-                ("content-range", "bytes 8388621-8388684/20971520"),
+                ("content-range", profile.content_range),
             ],
             body,
         }
@@ -911,7 +996,15 @@ async fn mock_server(expected: Vec<ExpectedRequest>) -> (S3Config, tokio::task::
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         for expected in expected {
-            let (mut stream, _) = listener.accept().await.unwrap();
+            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "missing expected request: {} {} query {:?}",
+                        expected.method, expected.path_prefix, expected.required_query
+                    )
+                })
+                .unwrap();
             let request = read_request(&mut stream).await;
             let headers_end = request
                 .windows(4)
@@ -970,6 +1063,7 @@ async fn mock_server(expected: Vec<ExpectedRequest>) -> (S3Config, tokio::task::
             secret_key: "testsecret".into(),
             signing_region: "us-east-1".into(),
             precreated_bucket: true,
+            startup_contract: Default::default(),
             readiness_timeout: Duration::from_secs(2),
         },
         server,

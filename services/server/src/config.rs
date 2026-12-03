@@ -52,6 +52,18 @@ impl fmt::Debug for Config {
     }
 }
 
+/// Size of the storage contract proved before the server serves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum S3StartupContract {
+    /// 20 MiB object with a ranged read from a non-first chunk; required for stores that encrypt
+    /// per chunk, such as SeaweedFS filer chunk encryption.
+    #[default]
+    Full,
+    /// 256 KiB object; only for stores whose encryption is not chunk-scoped. Never use it with
+    /// SeaweedFS filer chunk encryption. `storage-check` still proves the full contract.
+    Quick,
+}
+
 #[derive(Clone)]
 pub struct S3Config {
     pub endpoint: Url,
@@ -63,6 +75,7 @@ pub struct S3Config {
     /// The deployment operator has already created the bucket.
     pub precreated_bucket: bool,
     pub readiness_timeout: Duration,
+    pub startup_contract: S3StartupContract,
 }
 
 #[derive(Debug, Error)]
@@ -219,6 +232,16 @@ impl Config {
                         .unwrap_or_else(|| "us-east-1".into()),
                     precreated_bucket: bool_env(&get, "S3_PRECREATED_BUCKET")?,
                     readiness_timeout: Duration::from_secs(2),
+                    startup_contract: match get("S3_STARTUP_CONTRACT").as_deref() {
+                        None | Some("") | Some("full") => S3StartupContract::Full,
+                        Some("quick") => S3StartupContract::Quick,
+                        Some(_) => {
+                            return Err(ConfigError::Invalid {
+                                name: "S3_STARTUP_CONTRACT",
+                                message: "must be full or quick".into(),
+                            });
+                        }
+                    },
                 })
             }
             _ => return Err(ConfigError::IncompleteS3),
@@ -636,6 +659,49 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn rejects_invalid_s3_startup_contract() {
+        for value in ["invalid", "Quick", " quick", "quick ", "FULL"] {
+            let result = Config::from_get(|name| match name {
+                "S3_INTERNAL_ENDPOINT" => Some("http://localhost:8333".into()),
+                "S3_ACCESS_KEY" | "S3_SECRET_KEY" => Some("safe_key-1".into()),
+                "S3_BUCKET" => Some("peppy-private".into()),
+                "S3_STARTUP_CONTRACT" => Some(value.into()),
+                _ => base(name),
+            });
+            assert!(
+                matches!(
+                    result,
+                    Err(ConfigError::Invalid {
+                        name: "S3_STARTUP_CONTRACT",
+                        ..
+                    })
+                ),
+                "accepted invalid startup contract {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_s3_startup_contract() {
+        for (value, expected) in [
+            (None, S3StartupContract::Full),
+            (Some(""), S3StartupContract::Full),
+            (Some("full"), S3StartupContract::Full),
+            (Some("quick"), S3StartupContract::Quick),
+        ] {
+            let config = Config::from_get(|name| match name {
+                "S3_INTERNAL_ENDPOINT" => Some("http://localhost:8333".into()),
+                "S3_ACCESS_KEY" | "S3_SECRET_KEY" => Some("safe_key-1".into()),
+                "S3_BUCKET" => Some("peppy-private".into()),
+                "S3_STARTUP_CONTRACT" => value.map(str::to_owned),
+                _ => base(name),
+            })
+            .unwrap();
+            assert_eq!(config.s3.unwrap().startup_contract, expected);
+        }
     }
 
     #[test]

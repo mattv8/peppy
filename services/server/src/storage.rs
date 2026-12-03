@@ -30,7 +30,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 use url::Url;
 
-use crate::config::S3Config;
+use crate::config::{S3Config, S3StartupContract};
 
 pub type DataStream = Pin<Box<dyn Stream<Item = Result<Vec<u8>, IoError>> + Send + Sync + 'static>>;
 
@@ -52,11 +52,30 @@ const PUT_TIMEOUT: Duration = Duration::from_secs(300);
 const STARTUP_PROBE_TIMEOUT: Duration = Duration::from_secs(360);
 const SSE_HEADER: &str = "x-amz-server-side-encryption";
 const SSE_VALUE: &str = "AES256";
-const PROBE_BYTES: usize = 20 * 1024 * 1024;
-const PROBE_RANGE_START: usize = 8 * 1024 * 1024 + 13;
 const PROBE_RANGE_BYTES: usize = 64;
 const VERSION_LIST_BODY_LIMIT: usize = 1024 * 1024;
 const VERSION_LIST_PAGE_LIMIT: usize = 10;
+
+#[derive(Clone, Copy)]
+struct ProbeProfile {
+    bytes: usize,
+    range_start: usize,
+}
+
+impl From<S3StartupContract> for ProbeProfile {
+    fn from(contract: S3StartupContract) -> Self {
+        match contract {
+            S3StartupContract::Full => Self {
+                bytes: 20 * 1024 * 1024,
+                range_start: 8 * 1024 * 1024 + 13,
+            },
+            S3StartupContract::Quick => Self {
+                bytes: 256 * 1024,
+                range_start: 128 * 1024 + 13,
+            },
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ObjectVersion(String);
@@ -225,7 +244,14 @@ impl Storage {
         if !config.precreated_bucket {
             storage.ensure_bucket().await?;
         }
-        storage.verify_encryption_contract().await?;
+        if config.startup_contract == S3StartupContract::Quick {
+            tracing::warn!(
+                "using quick storage startup probe; storage-check runs the full contract"
+            );
+        }
+        storage
+            .verify_encryption_contract(config.startup_contract.into())
+            .await?;
         Ok(storage)
     }
 
@@ -616,14 +642,14 @@ impl Storage {
         Ok(())
     }
 
-    async fn verify_encryption_contract(&self) -> Result<(), StorageError> {
+    async fn verify_encryption_contract(&self, profile: ProbeProfile) -> Result<(), StorageError> {
         let object = DisposableObject::new(
             self.clone(),
             format!("peppy-storage-probe-{}", uuid::Uuid::new_v4()),
         );
         let result = match tokio::time::timeout(
             STARTUP_PROBE_TIMEOUT,
-            self.run_encryption_contract(&object),
+            self.run_encryption_contract(&object, profile),
         )
         .await
         {
@@ -644,9 +670,13 @@ impl Storage {
         }
     }
 
-    async fn run_encryption_contract(&self, object: &DisposableObject) -> Result<(), StorageError> {
+    async fn run_encryption_contract(
+        &self,
+        object: &DisposableObject,
+        profile: ProbeProfile,
+    ) -> Result<(), StorageError> {
         let key = object.key();
-        let payload = probe_bytes();
+        let payload = probe_bytes(profile.bytes);
         object.put_bytes(payload.clone()).await?;
         if self.head_bytes(key).await? != payload.len() as i64 {
             return Err(StorageError::Unavailable(
@@ -659,12 +689,12 @@ impl Storage {
             ));
         }
         let range = ObjectRange {
-            start: PROBE_RANGE_START as u64,
-            end: (PROBE_RANGE_START + PROBE_RANGE_BYTES - 1) as u64,
+            start: profile.range_start as u64,
+            end: (profile.range_start + PROBE_RANGE_BYTES - 1) as u64,
             total: payload.len() as u64,
         };
         if self.read_range_exact(key, range).await?
-            != payload[PROBE_RANGE_START..=range.end as usize]
+            != payload[profile.range_start..=range.end as usize]
         {
             return Err(StorageError::Unavailable(
                 Reason::EncryptionProbeRangeReadMismatch,
@@ -1029,10 +1059,8 @@ async fn collect_exact(
     Ok(bytes)
 }
 
-fn probe_bytes() -> Vec<u8> {
-    (0..PROBE_BYTES)
-        .map(|position| (position % 251) as u8)
-        .collect()
+fn probe_bytes(bytes: usize) -> Vec<u8> {
+    (0..bytes).map(|position| (position % 251) as u8).collect()
 }
 
 fn content_range_matches(value: Option<&str>, expected: ObjectRange) -> bool {
@@ -1350,6 +1378,7 @@ mod tests {
             secret_key: "secret".into(),
             signing_region: "us-west-000".into(),
             precreated_bucket: true,
+            startup_contract: Default::default(),
             readiness_timeout: Duration::from_secs(5),
         });
         let object = DisposableObject::new(storage, "private/v/o".into());
@@ -1397,6 +1426,7 @@ mod tests {
             secret_key: "secret".into(),
             signing_region: "us-west-000".into(),
             precreated_bucket: true,
+            startup_contract: Default::default(),
             readiness_timeout: Duration::from_secs(5),
         });
         let version = ObjectVersion::parse("abc/def+ghi=jkl").unwrap();
@@ -1459,6 +1489,7 @@ mod tests {
                 secret_key: "secret".into(),
                 signing_region: "us-west-000".into(),
                 precreated_bucket: true,
+                startup_contract: Default::default(),
                 readiness_timeout: Duration::from_secs(5),
             });
             storage.client = Client::builder()
@@ -1536,6 +1567,7 @@ mod tests {
             secret_key: "secret".into(),
             signing_region: "us-west-000".into(),
             precreated_bucket: true,
+            startup_contract: Default::default(),
             readiness_timeout: Duration::from_secs(5),
         });
         let mut file = tempfile::NamedTempFile::new().expect("temporary file");

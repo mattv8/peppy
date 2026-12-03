@@ -9,7 +9,7 @@ use aws_sigv4::{
     sign::v4,
 };
 use peppy_server::{
-    config::{Config, S3Config},
+    config::{Config, S3Config, S3StartupContract},
     storage::{Storage, StorageError, StorageUnavailableReason},
 };
 use reqwest::{
@@ -18,6 +18,14 @@ use reqwest::{
 };
 use url::Url;
 use uuid::Uuid;
+
+#[tokio::test]
+async fn seaweedfs_fixture_accepts_quick_initialization() {
+    let config = Config::from_env().expect("complete S3 test configuration is required");
+    let mut s3 = config.s3.expect("S3 is required for storage version tests");
+    s3.startup_contract = S3StartupContract::Quick;
+    assert!(!Storage::initialize(&s3).await.unwrap().is_versioned());
+}
 
 #[tokio::test]
 async fn truncated_version_listing_root_is_an_empty_page() {
@@ -32,6 +40,7 @@ async fn truncated_version_listing_root_is_an_empty_page() {
         secret_key: "test-secret".into(),
         signing_region: "test-region".into(),
         precreated_bucket: true,
+        startup_contract: Default::default(),
         readiness_timeout: Duration::from_secs(1),
     };
     // Pins current behaviour of review finding D-18; flip this assertion when the fix is authorized.
