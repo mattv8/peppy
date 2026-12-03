@@ -593,6 +593,9 @@ struct RawHead {
     id: String,
     name: String,
     participants: Option<Vec<String>>,
+    stored: bool,
+    draft_recipients: Option<Vec<String>>,
+    draft_name: Option<String>,
     recipientless: bool,
     unread: u64,
     failed_message: Option<String>,
@@ -1790,6 +1793,11 @@ fn resolve_heads(
             id: id.clone(),
             name,
             participants,
+            stored: true,
+            draft_recipients: drafts_by_conversation
+                .get(&conversation.conversation_id)
+                .map(|draft| draft.recipients.clone()),
+            draft_name: None,
             recipientless: false,
             unread: conversation.unread_count,
             failed_message,
@@ -1806,6 +1814,9 @@ fn resolve_heads(
             id: id.clone(),
             name,
             participants: Some(draft.recipients.clone()),
+            stored: false,
+            draft_recipients: None,
+            draft_name: draft.group_name.clone(),
             recipientless: draft.recipients.is_empty(),
             unread: 0,
             failed_message: None,
@@ -1866,6 +1877,12 @@ fn resolve_one(
                     .mms_reply_context(conversation)
                     .ok()
                     .map(|context| context.recipients),
+                stored: true,
+                draft_recipients: drafts
+                    .iter()
+                    .find(|draft| draft.conversation_id == conversation)
+                    .map(|draft| draft.recipients.clone()),
+                draft_name: None,
                 recipientless: false,
                 unread: found.unread_count,
                 failed_message,
@@ -1885,6 +1902,9 @@ fn resolve_one(
                 id: conversation.to_string(),
                 name,
                 participants: Some(draft.recipients.clone()),
+                stored: false,
+                draft_recipients: None,
+                draft_name: draft.group_name.clone(),
                 recipientless: draft.recipients.is_empty(),
                 unread: 0,
                 failed_message: None,
@@ -1905,15 +1925,38 @@ fn resolve_raw_heads(
     photos: &PhotoCache,
     tone_overrides: &BTreeMap<String, u8>,
 ) -> Vec<HeadData> {
-    let addresses = heads
+    let tray_groups: Vec<_> = heads.iter().map(|head| tray_group(session, head)).collect();
+    let mut addresses = heads
         .iter()
         .flat_map(raw_addresses)
         .map(|address| (address, None))
         .collect::<Vec<_>>();
+    for group in tray_groups.iter().flatten() {
+        addresses.extend(
+            group
+                .recent_senders
+                .iter()
+                .cloned()
+                .map(|address| (address, None)),
+        );
+    }
+    for group in tray_groups.iter().flatten() {
+        addresses.extend(group.members.iter().cloned().map(|address| (address, None)));
+    }
     let resolved = crate::contacts::resolve_addresses(&session.client, &addresses);
     heads
         .into_iter()
-        .map(|head| resolve_raw_head(session, head, &resolved, photos, tone_overrides))
+        .zip(tray_groups)
+        .map(|(head, group)| {
+            resolve_raw_head(
+                session,
+                head,
+                group.as_ref(),
+                &resolved,
+                photos,
+                tone_overrides,
+            )
+        })
         .collect()
 }
 
@@ -1923,12 +1966,94 @@ fn resolve_one_raw_head(
     photos: &PhotoCache,
     tone_overrides: &BTreeMap<String, u8>,
 ) -> HeadData {
-    let addresses = raw_addresses(&head)
-        .into_iter()
-        .map(|address| (address, None))
-        .collect::<Vec<_>>();
-    let resolved = crate::contacts::resolve_addresses(&session.client, &addresses);
-    resolve_raw_head(session, head, &resolved, photos, tone_overrides)
+    resolve_raw_heads(session, vec![head], photos, tone_overrides)
+        .pop()
+        .expect("one head")
+}
+
+struct TrayGroup {
+    name: Option<String>,
+    members: Vec<String>,
+    recent_senders: Vec<String>,
+    authoritative: bool,
+}
+
+fn tray_roster(roster: Option<&[String]>, fallback: &[String]) -> Vec<String> {
+    roster
+        .filter(|members| !members.is_empty())
+        .unwrap_or(fallback)
+        .to_vec()
+}
+
+fn tray_group(session: &crate::session::Session, head: &RawHead) -> Option<TrayGroup> {
+    let id = head
+        .stored
+        .then(|| ConversationId::from_str(&head.id).ok())
+        .flatten();
+    let view = id.and_then(|id| session.client.group_view(id).ok().flatten());
+    let mut group = tray_group_source(view, head)?;
+    if group.authoritative && crate::tray_label::has_group_name(group.name.as_deref()) {
+        return Some(group);
+    }
+    let activity = id
+        .filter(|_| {
+            group.members.len() >= 2 && !crate::tray_label::has_group_name(group.name.as_deref())
+        })
+        .and_then(|id| {
+            session
+                .client
+                .group_member_activity(id, &group.members)
+                .ok()
+        });
+    if let Some(activity) = activity {
+        group.members = activity.members;
+        group.recent_senders = activity.recent_senders;
+    } else if let Ok(members) = session.client.distinct_group_members(&group.members) {
+        group.members = members;
+    }
+    if !group.authoritative && group.members.len() < 2 {
+        group.name = None;
+    }
+    Some(group)
+}
+
+fn tray_group_source(
+    view: Option<peppy_client_core::GroupView>,
+    head: &RawHead,
+) -> Option<TrayGroup> {
+    let name = match &view {
+        Some(view) => view.name.clone(),
+        None => head.draft_name.clone(),
+    };
+    let authoritative = view.is_some();
+    if authoritative && crate::tray_label::has_group_name(name.as_deref()) {
+        return Some(TrayGroup {
+            name,
+            members: Vec::new(),
+            recent_senders: Vec::new(),
+            authoritative,
+        });
+    }
+    let fallback = head
+        .participants
+        .as_ref()
+        .filter(|members| !members.is_empty())
+        .or(head
+            .draft_recipients
+            .as_ref()
+            .filter(|members| !members.is_empty()))
+        .cloned()
+        .unwrap_or_else(|| raw_addresses(head));
+    let members = tray_roster(view.as_ref().map(|view| view.members.as_slice()), &fallback);
+    if !authoritative && members.len() < 2 {
+        return None;
+    }
+    Some(TrayGroup {
+        name,
+        members,
+        recent_senders: Vec::new(),
+        authoritative,
+    })
 }
 
 fn raw_addresses(head: &RawHead) -> Vec<String> {
@@ -1951,6 +2076,7 @@ fn raw_addresses(head: &RawHead) -> Vec<String> {
 fn resolve_raw_head(
     session: &crate::session::Session,
     head: RawHead,
+    group: Option<&TrayGroup>,
     resolved: &HashMap<String, crate::contacts::Resolved>,
     photos: &PhotoCache,
     tone_overrides: &BTreeMap<String, u8>,
@@ -1997,9 +2123,39 @@ fn resolve_raw_head(
         &group_addresses,
         head.recipientless,
     );
+    let tray_name = group
+        .filter(|group| {
+            crate::tray_label::has_group_name(group.name.as_deref())
+                || group
+                    .members
+                    .iter()
+                    .any(|address| !address.trim().is_empty())
+        })
+        .map(|group| {
+            if !group.authoritative && group.members.len() == 1 {
+                let address = &group.members[0];
+                return resolved
+                    .get(address)
+                    .map(|contact| contact.display_name.clone())
+                    .unwrap_or_else(|| address.clone());
+            }
+            let members = group
+                .members
+                .iter()
+                .map(|address| crate::tray_label::GroupMember {
+                    address: address.clone(),
+                    display_name: resolved
+                        .get(address)
+                        .map(|contact| contact.display_name.clone())
+                        .unwrap_or_else(|| address.clone()),
+                })
+                .collect::<Vec<_>>();
+            crate::tray_label::group_label(group.name.as_deref(), &members, &group.recent_senders)
+        })
+        .unwrap_or_else(|| label.clone());
     HeadData {
         id: head.id,
-        name: label.clone(),
+        name: tray_name,
         color: crate::head_palette::head_color(
             tone_overrides
                 .get(&avatar.seed)
@@ -3566,34 +3722,43 @@ fn recent_menu_changed(applied: Option<&[(String, String)]>, desired: &[(String,
 }
 
 fn recent_tray_entries(ids: &[String], names: &HashMap<String, String>) -> Vec<(String, String)> {
-    let mut labels = HashMap::new();
-    ids.iter()
+    let mut entries = ids
+        .iter()
         .filter_map(|id| {
-            names.get(id).map(|name| {
-                let count = labels.entry(name.clone()).or_insert(0usize);
-                *count += 1;
-                let label = if *count > 1 {
-                    format!("{name} {count}")
-                } else {
-                    name.clone()
-                };
-                (id.clone(), label)
-            })
+            names
+                .get(id)
+                .map(|name| (id.clone(), crate::tray_label::base_label(name)))
         })
-        .collect()
+        .collect::<Vec<_>>();
+    disambiguate_tray_entries(&mut entries);
+    entries
 }
 
 fn tray_entries(mut entries: Vec<(String, String)>) -> Vec<(String, String)> {
-    entries.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-    let mut labels = HashMap::new();
     for (_, label) in &mut entries {
-        let count = labels.entry(label.clone()).or_insert(0usize);
-        *count += 1;
-        if *count > 1 {
-            *label = format!("{label} {count}");
+        *label = crate::tray_label::base_label(label);
+    }
+    entries.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    disambiguate_tray_entries(&mut entries);
+    entries
+}
+
+fn disambiguate_tray_entries(entries: &mut [(String, String)]) {
+    let reserved: HashSet<String> = entries.iter().map(|(_, label)| label.clone()).collect();
+    let mut used = HashSet::new();
+    for (_, label) in entries.iter_mut() {
+        if !used.insert(label.clone()) {
+            let mut count = 2;
+            loop {
+                let candidate = format!("{label} {count}");
+                if !reserved.contains(&candidate) && used.insert(candidate.clone()) {
+                    *label = candidate;
+                    break;
+                }
+                count += 1;
+            }
         }
     }
-    entries
 }
 
 #[cfg(test)]
@@ -3778,6 +3943,260 @@ mod tests {
                 ("older".into(), "Ada 2".into()),
             ]
         );
+    }
+
+    #[test]
+    fn recent_labels_reserve_real_names_before_disambiguation() {
+        let ids = vec!["a".into(), "b".into(), "c".into()];
+        let names = HashMap::from([
+            ("a".into(), "Alice".into()),
+            ("b".into(), "Alice".into()),
+            ("c".into(), "Alice 2".into()),
+        ]);
+        assert_eq!(
+            recent_tray_entries(&ids, &names),
+            vec![
+                ("a".into(), "Alice".into()),
+                ("b".into(), "Alice 3".into()),
+                ("c".into(), "Alice 2".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn recent_labels_are_normalized_and_budgeted_before_disambiguation() {
+        let ids = vec!["a".into(), "b".into()];
+        let names = HashMap::from([
+            ("a".into(), format!("{} first", "X".repeat(72))),
+            ("b".into(), format!("{} second", "X".repeat(72))),
+        ]);
+        let entries = recent_tray_entries(&ids, &names);
+        assert_eq!(entries[0].1, format!("{}…", "X".repeat(71)));
+        assert_eq!(entries[1].1, format!("{}… 2", "X".repeat(71)));
+    }
+
+    #[test]
+    fn tray_roster_prefers_even_one_core_member_and_falls_back_for_empty_roster() {
+        let fallback = vec!["old-a".into(), "old-b".into()];
+        assert_eq!(
+            tray_roster(Some(&["current".into()]), &fallback),
+            vec!["current"]
+        );
+        assert_eq!(tray_roster(Some(&[]), &fallback), fallback);
+    }
+
+    #[test]
+    fn core_group_source_overrides_unrelated_fallback_roster_and_name() {
+        let head = RawHead {
+            id: "id".into(),
+            name: "legacy".into(),
+            participants: Some(vec!["old-a".into(), "old-b".into()]),
+            stored: true,
+            draft_recipients: None,
+            draft_name: None,
+            recipientless: false,
+            unread: 0,
+            failed_message: None,
+        };
+        let view = peppy_client_core::GroupView {
+            name: None,
+            members: vec!["current".into()],
+            state: peppy_client_core::GroupLinkState::Live,
+            member_revision: 1,
+            can_create: false,
+            create_needs_confirmation: false,
+        };
+        let group = tray_group_source(Some(view.clone()), &head).unwrap();
+        assert_eq!(group.members, vec!["current"]);
+        let group = tray_group_source(
+            Some(peppy_client_core::GroupView {
+                name: Some("Named group".into()),
+                ..view
+            }),
+            &head,
+        )
+        .unwrap();
+        assert_eq!(group.name.as_deref(), Some("Named group"));
+        assert!(group.members.is_empty());
+    }
+
+    #[test]
+    fn fallback_with_one_distinct_address_keeps_direct_label() {
+        let head = RawHead {
+            id: "id".into(),
+            name: "+12025550100".into(),
+            participants: Some(vec!["+12025550100".into(), "(202) 555-0100".into()]),
+            stored: false,
+            draft_recipients: None,
+            draft_name: None,
+            recipientless: false,
+            unread: 0,
+            failed_message: None,
+        };
+        let fixture = fixture_at("http://127.0.0.1:9");
+        let session = open(&fixture, &fixture.binding, &[]);
+        let group = tray_group(&session, &head).unwrap();
+        assert_eq!(group.members, vec!["+12025550100"]);
+        assert!(group.name.is_none());
+    }
+
+    #[test]
+    fn draft_group_keeps_window_label_and_uses_tray_format_in_both_paths() {
+        let fixture = fixture_at("http://127.0.0.1:9");
+        let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+        let draft = session
+            .save_draft(&input(
+                "tray-group-draft",
+                "",
+                "draft",
+                &["+15555550103", "+15555550102", "+15555550101"],
+                "0",
+            ))
+            .unwrap();
+        let conversation = ConversationId::from_str(&draft.conversation_id).unwrap();
+        let single = resolve_one(&session, conversation, &photo_cache()).unwrap();
+        let batch = resolve_heads(
+            &session,
+            &HashSet::from([conversation.to_string()]),
+            &photo_cache(),
+        )
+        .unwrap()
+        .unwrap()
+        .pop()
+        .unwrap();
+        assert_eq!(single.label, "+15555550103, +15555550102, +15555550101");
+        assert_eq!(single.name, "+15555550101, +15555550102 (and 1 other)");
+        assert_eq!(batch.name, single.name);
+        assert_eq!(batch.label, single.label);
+    }
+
+    #[test]
+    fn gb_draft_aliases_resolve_as_one_person_without_changing_window() {
+        let display_name = "Alexandria Catherine Rose";
+        let fixture = fixture_at("http://127.0.0.1:9");
+        let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+        session
+            .client
+            .unlock(&fixture.profile, &fixture.header, crate::tests::PHRASE)
+            .unwrap();
+        session
+            .client
+            .set_server_compaction_state(true, true)
+            .unwrap();
+        session
+            .client
+            .capture_contact_book(
+                &serde_json::json!({
+                    "schema_version": 1,
+                    "book": {"id":"gb-book", "owner_device_id": fixture.binding.device_id,
+                        "generation":"1", "state":"active", "region":"GB",
+                        "capabilities":{"read":true}},
+                    "contacts":[{"id":"gb-contact", "book_id":"gb-book", "display_name":display_name,
+                        "phones":[{"id":"p1","value":"+442079460018"}]}]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let draft = session
+            .save_draft(&input(
+                "gb-alias",
+                "",
+                "draft",
+                &["02079460018", "+442079460018"],
+                "0",
+            ))
+            .unwrap();
+        let conversation = ConversationId::from_str(&draft.conversation_id).unwrap();
+        let head = resolve_one(&session, conversation, &photo_cache()).unwrap();
+        assert_eq!(head.name, display_name);
+        assert_eq!(head.label, format!("{display_name}, {display_name}"));
+        assert_eq!(
+            tray_entries(vec![("id".into(), head.name.clone())])[0].1,
+            display_name
+        );
+        let batch = resolve_heads(
+            &session,
+            &HashSet::from([conversation.to_string()]),
+            &photo_cache(),
+        )
+        .unwrap()
+        .unwrap()
+        .pop()
+        .unwrap();
+        assert_eq!(batch.name, display_name);
+        assert_eq!(batch.label, head.label);
+        let draft = session
+            .save_draft(&input(
+                "gb-two",
+                "",
+                "draft",
+                &["02079460018", "+442079460018", "+442079460019"],
+                "0",
+            ))
+            .unwrap();
+        let conversation = ConversationId::from_str(&draft.conversation_id).unwrap();
+        let head = resolve_one(&session, conversation, &photo_cache()).unwrap();
+        assert_eq!(head.name, "+442079460019, Alexandria Catherine Ro…");
+    }
+
+    #[test]
+    fn stored_group_refreshes_recent_senders_without_changing_window_face() {
+        let fixture = fixture_at("http://127.0.0.1:9");
+        let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+        session
+            .client
+            .unlock(&fixture.profile, &fixture.header, crate::tests::PHRASE)
+            .unwrap();
+        let draft = session
+            .save_draft(&input(
+                "tray-activity",
+                "",
+                "draft",
+                &["+15555550101", "+15555550102", "+15555550103"],
+                "0",
+            ))
+            .unwrap();
+        let conversation = ConversationId::from_str(&draft.conversation_id).unwrap();
+        for (index, (sender, provider_id)) in [
+            ("+15555550103", "tray-activity-1"),
+            ("+15555550102", "tray-activity-2"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            session
+                .client
+                .capture_incoming(IncomingSms {
+                    conversation_id: Some(conversation),
+                    sender_address: sender.into(),
+                    body: "hello".into(),
+                    provider_message_id: Some(provider_id.into()),
+                    imported: false,
+                })
+                .unwrap();
+            if index == 0 {
+                assert_eq!(
+                    resolve_one(&session, conversation, &photo_cache())
+                        .unwrap()
+                        .name,
+                    "+15555550103, +15555550101 (and 1 other)"
+                );
+            }
+        }
+        let single = resolve_one(&session, conversation, &photo_cache()).unwrap();
+        let batch = resolve_heads(
+            &session,
+            &HashSet::from([conversation.to_string()]),
+            &photo_cache(),
+        )
+        .unwrap()
+        .unwrap()
+        .pop()
+        .unwrap();
+        assert_eq!(single.name, "+15555550102, +15555550103 (and 1 other)");
+        assert_eq!(batch.name, single.name);
+        assert_eq!(batch.label, single.label);
+        assert_eq!(single.label, "+15555550102");
     }
 
     #[test]

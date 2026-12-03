@@ -90,6 +90,7 @@ mod tests;
 mod tls;
 mod tray;
 mod tray_badge;
+mod tray_label;
 mod tray_mark_all_read;
 #[cfg(all(feature = "self-update", any(target_os = "linux", test)))]
 mod update_linux;
