@@ -1,0 +1,3 @@
+# Guest linear memory is capped at 64 MiB (1024 pages). Set here rather than in RUSTFLAGS.
+[target.wasm32-wasip1]
+rustflags = ["-C", "link-arg=--max-memory=67108864"]

@@ -19,6 +19,8 @@ peppy-domain.workspace = true
 peppy-gateway-simulator = { path = "../gateway-simulator", version = "0.1.0" }
 peppy-hosted-api.workspace = true
 peppy-hosted-client = { path = "../../crates/hosted-client", version = "0.1.0" }
+peppy-egress-policy.workspace = true
+peppy-worker-custody.workspace = true
 reqwest = { workspace = true, features = ["json", "rustls-tls"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -32,6 +34,7 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+peppy-egress-policy = { workspace = true, features = ["test-support"] }
 peppy-server = { path = "../server", version = "0.1.0" }
 peppy-crypto.workspace = true
 reqwest = { workspace = true, features = ["json", "rustls-tls"] }

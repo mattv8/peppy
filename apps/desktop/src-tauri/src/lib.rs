@@ -66,6 +66,7 @@ mod notification_persistence;
 mod notifications;
 mod one_time_code;
 mod origin;
+mod plugins;
 mod purchases;
 #[cfg(test)]
 mod rcs_snapshot_tests;
