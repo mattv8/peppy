@@ -71,6 +71,7 @@ mod message_history_capture;
 mod message_history_protocol;
 mod message_history_requests;
 mod message_origin;
+pub mod networks;
 mod notification_dismissal_status;
 mod notification_preferences;
 pub mod one_time_code;
@@ -606,6 +607,16 @@ pub struct GroupCreateRequest {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PrivatePayload {
+    NetworkRecordsCapability(networks::payload::NetworkRecordsCapability),
+    NetworkConnectorRegistered(networks::payload::NetworkConnectorRegistered),
+    NetworkAccountState(networks::payload::NetworkAccountState),
+    NetworkConversation(networks::payload::NetworkConversation),
+    NetworkMessage(networks::payload::NetworkMessage),
+    NetworkMessageUpdate(networks::payload::NetworkMessageUpdate),
+    NetworkReactions(networks::payload::NetworkReactions),
+    NetworkReadWatermark(networks::payload::NetworkReadWatermark),
+    NetworkSendRequest(networks::payload::NetworkSendRequest),
+    NetworkSendResult(networks::payload::NetworkSendResult),
     ConversationGroupMetadata(group_metadata::ConversationGroupMetadata),
     RcsConversationMetadata(RcsConversationMetadata),
     RcsMessageReported {
@@ -13337,7 +13348,17 @@ fn open_payload(ctx: &Ctx, envelope: &Envelope) -> Result<Opened, QuarantineReas
 fn is_known_private_payload_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "conversation_group_metadata"
+        "network_records_capability"
+            | "network_connector_registered"
+            | "network_account_state"
+            | "network_conversation"
+            | "network_message"
+            | "network_message_update"
+            | "network_reactions"
+            | "network_read_watermark"
+            | "network_send_request"
+            | "network_send_result"
+            | "conversation_group_metadata"
             | "rcs_conversation_metadata"
             | "rcs_message_reported"
             | "rcs_message_status"

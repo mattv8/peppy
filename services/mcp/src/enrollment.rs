@@ -215,7 +215,8 @@ impl EnrollmentManager {
         request: McpWorkerCompleteRequest,
     ) -> Result<Runtime, EnrollmentError> {
         self.sweep_expired(Instant::now());
-        let admission = admission_fingerprint(&request.admission)?;
+        let admission = peppy_worker_custody::admission_fingerprint(&request.admission)
+            .map_err(|_| EnrollmentError::Invalid)?;
         let Some(pending) = self.pending.remove(&request.operation_id) else {
             return self.restore_completed(&request, admission);
         };
@@ -388,14 +389,6 @@ impl EnrollmentManager {
         )
         .map_err(Into::into)
     }
-}
-
-fn admission_fingerprint(
-    admission: &peppy_hosted_api::enrollment::AdmissionComplete,
-) -> Result<[u8; 32], EnrollmentError> {
-    use sha2::{Digest, Sha256};
-
-    Ok(Sha256::digest(serde_json::to_vec(admission).map_err(|_| EnrollmentError::Invalid)?).into())
 }
 
 #[cfg(test)]

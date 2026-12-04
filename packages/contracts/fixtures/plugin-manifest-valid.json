@@ -1,0 +1,20 @@
+{
+  "id": "com.example.notes",
+  "name": "Conversation notes",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "description": "Keep private notes per conversation.",
+  "author": "Example",
+  "homepage": "https://example.com/notes",
+  "main": "main.js",
+  "icon": "assets/icon.png",
+  "permissions": ["messages:read:open", "storage"],
+  "origins": ["https://api.example.com"],
+  "contributes": {
+    "views": [{ "id": "inbox", "title": "Inbox", "icon": "inbox" }],
+    "conversationTabs": [{ "id": "notes", "title": "Notes" }],
+    "messageActions": [{ "id": "translate", "title": "Translate" }],
+    "composerActions": [{ "id": "templates", "title": "Templates", "icon": "file-text" }],
+    "settings": { "title": "Conversation notes" }
+  }
+}

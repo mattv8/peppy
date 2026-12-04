@@ -903,6 +903,14 @@ export const fixtureBridge: DesktopBridge = {
   enrollment_computer_status: async () => ({ stage: "computer_waiting", qrPayload: "fixture-computer-qr", awaitingOwner: true, computerClaimant: true }),
   enrollment_confirm_computer: async () => ({ stage: "computer_finishing", awaitingOwner: false, computerClaimant: true }),
   enrollment_cancel_computer: async () => undefined,
+  plugins_list: async () => [],
+  plugin_pick_package: async () => { throw fixtureError("unsupported", "Plugins need the desktop app."); },
+  plugin_install: async () => { throw fixtureError("unsupported", "Plugins need the desktop app."); },
+  plugin_set_enabled: async () => { throw fixtureError("unsupported", "Plugins need the desktop app."); },
+  plugin_reload: async () => { throw fixtureError("unsupported", "Plugins need the desktop app."); },
+  plugin_remove: async () => { throw fixtureError("unsupported", "Plugins need the desktop app."); },
+  plugin_render: async () => { throw fixtureError("unsupported", "Plugins need the desktop app."); },
+  plugin_action: async () => { throw fixtureError("unsupported", "Plugins need the desktop app."); },
 
 
 };

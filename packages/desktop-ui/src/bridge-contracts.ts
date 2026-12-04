@@ -24,6 +24,8 @@ import type { AccountAccessResult } from "@peppy/generated/account-access";
 import type { NotificationDismissalBlock } from "@peppy/generated/notification-dismissal";
 export type { NotificationDismissalBlock, NotificationDismissalBlockReason } from "@peppy/generated/notification-dismissal";
 import type { RcsStatusSnapshot } from "@peppy/generated/rcs-status";
+import type { InstallPreview, PluginActionRequest, PluginActionResult, PluginRenderResult, PluginSummary, PluginSurfaceRequest } from "@peppy/generated/plugins";
+export type { ActionResult, InstallPreview, InstallWarning, PermissionDelta, PluginActionRequest, PluginActionResult, PluginConversation, PluginMedia, PluginMessage, PluginRenderResult, PluginState, PluginSummary, PluginSurfaceRequest, RenderContext, UiEvent, UiNode, UiTree } from "@peppy/generated/plugins";
 import type { GatewayPresence, GatewayView } from "@peppy/generated/gateway";
 export type { GatewayAvailability, GatewayPresence, GatewayView } from "@peppy/generated/gateway";
 import type { AttachmentView, AttachmentState, DraftAttachmentState, MediaMetadataView, MessageStatus, MessageView, RcsAttachmentState, RcsSendStatus, ReactionActorView, ReactionRoute, MessageReactionView, OwnReactionRequestView, SendCancellationView, SendRecoveryKind, SendRecoveryView } from "@peppy/generated/message";
@@ -441,5 +443,15 @@ export interface DesktopBridge {
   enrollment_confirm_computer(): Promise<ComputerClaimantView>;
   enrollment_cancel_computer(): Promise<ComputerClaimantView | void>;
   retryRcsMediaDownload(messageId: string, attachmentIndex: number): Promise<void>;
+  /** Desktop plugins: native only. Browser and Mac App Store builds omit these methods. */
+  plugins_list?(): Promise<PluginSummary[]>;
+  /** Resolves `null` when the person cancels the native picker. */
+  plugin_pick_package?(source: "folder" | "zip"): Promise<InstallPreview | null>;
+  plugin_install?(previewId: string): Promise<PluginSummary>;
+  plugin_set_enabled?(id: string, enabled: boolean): Promise<PluginSummary>;
+  plugin_reload?(id: string): Promise<PluginSummary>;
+  plugin_remove?(id: string): Promise<void>;
+  plugin_render?(request: PluginSurfaceRequest): Promise<PluginRenderResult>;
+  plugin_action?(request: PluginActionRequest): Promise<PluginActionResult>;
 
 }

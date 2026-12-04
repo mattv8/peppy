@@ -160,6 +160,14 @@ export const renewHostedSession = () => "__TAURI_INTERNALS__" in window
   : Promise.resolve();
 export const tauriBridge: DesktopBridge = {
   launch_progress: () => invoke("launch_progress"),
+  plugins_list: () => invoke("plugins_list"),
+  plugin_pick_package: source => invoke("plugin_pick_package", { source }),
+  plugin_install: previewId => invoke("plugin_install", { previewId }),
+  plugin_set_enabled: (id, enabled) => invoke("plugin_set_enabled", { id, enabled }),
+  plugin_reload: id => invoke("plugin_reload", { id }),
+  plugin_remove: id => invoke("plugin_remove", { id }),
+  plugin_render: request => invoke("plugin_render", { request }),
+  plugin_action: request => invoke("plugin_action", { request }),
   subscribe_launch_progress: listener => subscribeWindowEvent("peppy://launch-progress", payload => listener(payload as LaunchProgress)),
   prepare_pasted_attachments: async files => {
     const views: AttachmentView[] = [];
@@ -470,6 +478,14 @@ export const MISSING_HOST_METHOD_NAMES = [
   "enrollment_computer_status",
   "enrollment_confirm_computer",
   "enrollment_cancel_computer",
+  "plugins_list",
+  "plugin_pick_package",
+  "plugin_install",
+  "plugin_set_enabled",
+  "plugin_reload",
+  "plugin_remove",
+  "plugin_render",
+  "plugin_action",
 ] as const satisfies readonly (keyof DesktopBridge)[];
 export const missingHostBridge: DesktopBridge = Object.fromEntries(MISSING_HOST_METHOD_NAMES.map(key => [key, key === "subscribe" || key === "subscribe_maximize_button_hover" || key === "subscribe_drafts" || key === "subscribe_typing" || key === "subscribe_lifecycle" || key === "subscribe_lifecycle_finished" ? (() => () => undefined) : missingHost(key)])) as unknown as DesktopBridge;
 /** Fixtures are development/test-only and are never chosen after a native error. */
