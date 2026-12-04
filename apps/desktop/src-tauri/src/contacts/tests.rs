@@ -5,7 +5,7 @@ use super::*;
 // Contract tests intentionally bind to the shared pure implementation, not native leftovers.
 use crate::{
     media::tests::sample_png,
-    tests::{fixture_at, open, Fixture, PHRASE},
+    tests::{fixture_at, open, queued_since, Fixture, PHRASE},
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use peppy_client_core::{ClientConfig, Cursor, DatabaseKey, DeviceId, Envelope, VaultId};
@@ -53,6 +53,7 @@ fn deleting_refuses_offline_before_core_runs() {
     h.session.set_status(|status| {
         status.revoked_device_ids.insert(h.owner_id.clone());
     });
+    let before = h.session.client.pending_outbox().unwrap();
     let error = delete_book(&h.session, BOOK).unwrap_err();
     assert_eq!(error.code, "offline");
     assert_eq!(
@@ -61,7 +62,7 @@ fn deleting_refuses_offline_before_core_runs() {
     );
     // Core was never called: the book is still listed and nothing was queued.
     assert_eq!(list_books(&h.session).unwrap().len(), 1);
-    assert!(h.session.client.pending_outbox().unwrap().is_empty());
+    assert!(queued_since(&h.session.client, &before).is_empty());
 }
 
 #[test]
@@ -551,6 +552,7 @@ fn create_and_delete_use_the_core_request_shape_and_report_owner_states() {
 #[test]
 fn photo_set_is_prepared_by_core_and_held_until_its_upload_is_registered() {
     let mut h = Harness::new(json!({"read": true, "write": true, "photo": true}), "auto");
+    let before = h.session.client.pending_outbox().unwrap();
     let png = format!(
         "data:image/png;base64,{}",
         STANDARD.encode(sample_png(600, 400))
@@ -568,7 +570,7 @@ fn photo_set_is_prepared_by_core_and_held_until_its_upload_is_registered() {
     );
 
     // Held: nothing is published before the photo is uploaded and its reference registered.
-    assert!(h.session.client.pending_outbox().unwrap().is_empty());
+    assert!(queued_since(&h.session.client, &before).is_empty());
     let state: Value = serde_json::from_str(
         &h.session
             .client
@@ -587,7 +589,7 @@ fn photo_set_is_prepared_by_core_and_held_until_its_upload_is_registered() {
         .mark_attachment_uploaded(local, &remote)
         .unwrap();
     assert!(
-        h.session.client.pending_outbox().unwrap().is_empty(),
+        queued_since(&h.session.client, &before).is_empty(),
         "still held until the reference is registered"
     );
     h.sync_to_owner();
@@ -680,6 +682,7 @@ fn unsupported_inputs_fail_before_anything_is_queued() {
         "auto",
     );
     let current = h.contact();
+    let before = h.session.client.pending_outbox().unwrap();
     let update = |patches: Value, photo: Value| json!({"targetBookId": BOOK, "kind": "update", "contactId": "c1", "baseRevision": "1", "patches": patches, "photo": photo});
     let keep = json!({"kind": "keep"});
     let code = |input: Value| submit(&h.session, &input).unwrap_err().code;
@@ -739,7 +742,7 @@ fn unsupported_inputs_fail_before_anything_is_queued() {
     let mut bad_revision = update(json!([{"field": "givenName", "value": "A"}]), keep.clone());
     bad_revision["baseRevision"] = json!("01");
     assert_eq!(code(bad_revision), "invalid-contact-edit");
-    assert!(h.session.client.pending_outbox().unwrap().is_empty());
+    assert!(queued_since(&h.session.client, &before).is_empty());
     assert!(list_edits(&h.session, None).unwrap().is_empty());
 }
 

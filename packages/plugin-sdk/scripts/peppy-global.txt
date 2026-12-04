@@ -1,0 +1,82 @@
+
+// ---------------------------------------------------------------------------
+// The peppy global (spec §5.1). Hand-written; the runtime provides it to main.js.
+
+/** Handlers for views, conversation tabs, composer actions and settings. */
+export interface PeppySurfaceHandlers {
+  render(ctx: RenderContext): UiTree;
+  action(ctx: RenderContext, event: UiEvent): ActionResult;
+}
+
+/** Handlers for message actions. A render result opens a popover whose events call `action` on the same message action. */
+export interface PeppyMessageActionHandlers {
+  run(ctx: RenderContext): ActionResult;
+}
+
+/** The argument to `peppy.register`. Ids must equal the manifest's contributions. */
+export interface PeppyRegistration {
+  views?: Record<string, PeppySurfaceHandlers>;
+  conversationTabs?: Record<string, PeppySurfaceHandlers>;
+  messageActions?: Record<string, PeppyMessageActionHandlers>;
+  composerActions?: Record<string, PeppySurfaceHandlers>;
+  settings?: PeppySurfaceHandlers;
+}
+
+/** Node builders. Each returns plain JSON; `ui.tree` wraps a root node. */
+export interface PeppyUi {
+  tree(root: UiNode): UiTree;
+  stack(children: UiNode[], gap?: Gap): UiNode;
+  row(children: UiNode[], options?: { gap?: Gap; align?: RowAlign; wrap?: boolean }): UiNode;
+  heading(level: 2 | 3, text: string): UiNode;
+  text(text: string, options?: { tone?: Tone; muted?: boolean; monospace?: boolean }): UiNode;
+  list(items: ListItem[]): UiNode;
+  table(columns: TableColumn[], rows: TableRow[]): UiNode;
+  keyValue(items: KeyValueItem[]): UiNode;
+  badge(text: string, tone?: Tone): UiNode;
+  button(id: string, label: string, options?: { variant?: ButtonVariant; disabled?: boolean }): UiNode;
+  link(url: string, label: string): UiNode;
+  textInput(id: string, label: string, options?: { value?: string; placeholder?: string; multiline?: boolean; maxLength?: number }): UiNode;
+  select(id: string, label: string, options: SelectOption[], value?: string): UiNode;
+  switch(id: string, label: string, checked: boolean, description?: string): UiNode;
+  form(id: string, submitLabel: string, children: UiNode[]): UiNode;
+  divider(): UiNode;
+  empty(title: string, text?: string): UiNode;
+  image(src: string, alt: string, size?: { width?: number; height?: number }): UiNode;
+}
+
+export interface PeppyStorage {
+  get(key: string): Json | null;
+  set(key: string, value: Json): void;
+  remove(key: string): void;
+  keys(): string[];
+}
+
+export interface PeppyFetchInit {
+  method?: FetchMethod;
+  headers?: Record<string, string>;
+  body?: string;
+}
+
+/** `peppy.host.call` is synchronous. Failures throw `PeppyHostError`. */
+export interface PeppyHost {
+  call(method: string, args?: Json): Json;
+}
+
+export interface PeppyGlobal {
+  register(handlers: PeppyRegistration): void;
+  host: PeppyHost;
+  fetch(url: string, init?: PeppyFetchInit): FetchResponse;
+  storage: PeppyStorage;
+  ui: PeppyUi;
+}
+
+declare global {
+  /** The plugin API object available to main.js. */
+  const peppy: PeppyGlobal;
+
+  /** Thrown by host calls, storage and fetch when the host refuses or fails. */
+  class PeppyHostError extends Error {
+    readonly code: HostErrorCode;
+    constructor(code: HostErrorCode, message: string);
+  }
+}

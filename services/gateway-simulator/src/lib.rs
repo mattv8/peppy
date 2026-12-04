@@ -1352,7 +1352,7 @@ mod fake_http_tests {
         drain_media(&gateway, &origin, "token", &gateway_dir)
             .await
             .unwrap();
-        assert_eq!(upload_pending(&gateway, &origin, "token").await.unwrap(), 1);
+        assert_eq!(upload_pending(&gateway, &origin, "token").await.unwrap(), 2);
         deliver(&desktop, &state, 1);
         let pending = desktop.pending_downloads().unwrap();
         assert_eq!(pending.len(), 1);
@@ -1562,7 +1562,7 @@ mod fake_http_tests {
             upload_pending(&client, &origin, "token").await,
             Err(SimulatorError::Http)
         ));
-        assert_eq!(client.pending_outbox_batch(OUTBOX_BATCH).unwrap().len(), 1);
+        assert_eq!(client.pending_outbox_batch(OUTBOX_BATCH).unwrap().len(), 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1598,7 +1598,7 @@ mod fake_http_tests {
         upload_media_with_transport(&gateway, &private_http_transport(&origin).unwrap(), "token")
             .await
             .unwrap();
-        assert_eq!(upload_pending(&gateway, &origin, "token").await.unwrap(), 1);
+        assert_eq!(upload_pending(&gateway, &origin, "token").await.unwrap(), 2);
         deliver(&desktop, &state, 1);
         assert_eq!(desktop.pending_downloads().unwrap().len(), 1);
 
@@ -1736,7 +1736,7 @@ mod fake_http_tests {
                 },
             )
             .unwrap();
-        assert_eq!(upload_pending(&desktop, &origin, "token").await.unwrap(), 1);
+        assert_eq!(upload_pending(&desktop, &origin, "token").await.unwrap(), 2);
         deliver(&gateway, &state, 1);
         let effects = effects_path(temp.path());
 
@@ -1797,7 +1797,7 @@ mod fake_http_tests {
                     )
                     .unwrap();
             }
-            assert_eq!(upload_pending(&desktop, &origin, "token").await.unwrap(), 3);
+            assert_eq!(upload_pending(&desktop, &origin, "token").await.unwrap(), 4);
             deliver(&gateway, &state, 1);
             let pending = gateway.pending_commands().unwrap();
             let ids: Vec<_> = pending.iter().map(|command| command.command_id).collect();

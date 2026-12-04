@@ -771,6 +771,8 @@ fn test_config(database_url: &str) -> crate::config::Config {
         ),
         mcp_worker_url: None,
         mcp_worker_token_file: None,
+        connector_worker_url: None,
+        connector_worker_token_file: None,
     }
 }
 

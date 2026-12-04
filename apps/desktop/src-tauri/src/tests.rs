@@ -12,7 +12,7 @@ use crate::{
     session::{open_session, DraftInput, Notifier, Session},
 };
 use peppy_client_core::{
-    Client, ClientConfig, ComposeDraftUpdate, Cursor, DatabaseKey, DeviceId, Direction,
+    Client, ClientConfig, ComposeDraftUpdate, Cursor, DatabaseKey, DeviceId, Direction, Envelope,
     GatewayRoute, IncomingSms, KeyProfile, MmsAcquisitionInput, MmsSource, OutgoingSms,
     RcsCapabilityState, RcsEligibility, RcsEligibilityProjection, RcsLinkStatusEvent, Transport,
     VaultCheckHeader,
@@ -860,6 +860,22 @@ pub(crate) fn unlock(session: &Session, fixture: &Fixture) {
         .unwrap();
 }
 
+/// Envelopes `client` queued after `before` was read. Each device publishes its
+/// `network_records_capability` record once per epoch when keys are installed (ADR A4), so a test
+/// that asserts what an action queued takes `before` after setup and does not count that record.
+pub(crate) fn queued_since(client: &Client, before: &[Envelope]) -> Vec<Envelope> {
+    client
+        .pending_outbox()
+        .unwrap()
+        .into_iter()
+        .filter(|envelope| {
+            before
+                .iter()
+                .all(|queued| queued.envelope_id != envelope.envelope_id)
+        })
+        .collect()
+}
+
 pub(crate) fn finish_decoder_recovery(session: &Session) {
     while session.client.recover_decoder_page(256).unwrap().is_some() {}
 }
@@ -1643,6 +1659,7 @@ fn drafts_send_atomically_through_checked_routes_and_map_to_sanitized_dtos() {
         .unlock(&f.profile, &f.header, PHRASE)
         .unwrap();
     let gateway_id = uuid::Uuid::new_v4().to_string();
+    let before = session.client.pending_outbox().unwrap();
 
     // New-conversation draft from the UI placeholder; recipients normalized; extra fields ignored.
     let draft = session
@@ -1710,16 +1727,16 @@ fn drafts_send_atomically_through_checked_routes_and_map_to_sanitized_dtos() {
             .code,
         "stale-draft"
     );
-    assert!(session.client.pending_outbox_batch(10).unwrap().is_empty());
+    assert!(queued_since(&session.client, &before).is_empty());
 
     // Accepted == durably queued locally; the route was persisted with CAS before the send.
     let result = session.send_draft(&send).unwrap();
     assert!(result.accepted);
     assert_eq!(result.status, "queued-local");
-    assert_eq!(session.client.pending_outbox_batch(10).unwrap().len(), 1);
+    assert_eq!(queued_since(&session.client, &before).len(), 1);
     // Double submit of the same revision cannot queue a second command.
     assert_eq!(session.send_draft(&send).unwrap_err().code, "stale-draft");
-    assert_eq!(session.client.pending_outbox_batch(10).unwrap().len(), 1);
+    assert_eq!(queued_since(&session.client, &before).len(), 1);
 
     let (snapshot, _) = session
         .snapshot(
@@ -1754,7 +1771,8 @@ fn drafts_send_atomically_through_checked_routes_and_map_to_sanitized_dtos() {
     assert_eq!(stored.gateway_id.as_deref(), Some(gateway_id.as_str()));
     assert_eq!(stored.sim_id.as_deref(), Some("sim-1"));
     assert_eq!(snapshot.encryption.state, "unlocked");
-    assert_eq!(snapshot.pending_count, 1);
+    // The send plus this device's capability record, which is queued at unlock (ADR A4).
+    assert_eq!(snapshot.pending_count, 2);
     assert_sanitized(&serde_json::to_string(&snapshot).unwrap(), f.dir.path());
 
     // MMS: attachments need an MMS-capable route; previews are native re-encoded data URLs.
@@ -1839,6 +1857,7 @@ fn clearing_saved_draft_recipients_persists_and_new_draft_cannot_send() {
     let f = fixture();
     let session = open(&f, &f.binding, &[]);
     unlock(&session, &f);
+    let before = session.client.pending_outbox().unwrap();
     let draft = session
         .save_draft(&input("draft-new", "", "attempt", &["+15555550100"], "0"))
         .unwrap();
@@ -1883,7 +1902,7 @@ fn clearing_saved_draft_recipients_persists_and_new_draft_cannot_send() {
             .code,
         "invalid-recipient"
     );
-    assert!(session.client.pending_outbox_batch(10).unwrap().is_empty());
+    assert!(queued_since(&session.client, &before).is_empty());
 }
 
 #[test]

@@ -1,0 +1,153 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+
+	"github.com/mattv8/peppy/services/connector/bridge/protocol"
+)
+
+// hostSchemaVersion is the current host schema. Version 1 had no network or
+// account columns and no schema_version row.
+const hostSchemaVersion = 2
+
+// hostMetaSchema holds the counters every version shares.
+const hostMetaSchema = `
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+INSERT OR IGNORE INTO meta (key, value) VALUES ('next_seq', 1), ('acked_through', 0);
+`
+
+// hostSchemaV2 creates the current tables on an empty host database.
+const hostSchemaV2 = `
+CREATE TABLE events (
+	seq INTEGER PRIMARY KEY,
+	network TEXT NOT NULL,
+	account_id TEXT NOT NULL,
+	body BLOB NOT NULL
+);
+CREATE INDEX events_by_account ON events (network, account_id);
+CREATE TABLE sends (
+	request_id TEXT PRIMARY KEY,
+	network TEXT NOT NULL,
+	account_id TEXT NOT NULL,
+	state TEXT NOT NULL CHECK (state IN ('in_flight', 'finished')),
+	result BLOB
+);
+CREATE INDEX sends_by_account ON sends (network, account_id);
+`
+
+// hostUpgradeV1 adds the account columns to a version 1 host database. Existing
+// send rows have no recorded account and stay unmatched by any purge.
+const hostUpgradeV1 = `
+ALTER TABLE events ADD COLUMN network TEXT NOT NULL DEFAULT '';
+ALTER TABLE events ADD COLUMN account_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE sends ADD COLUMN network TEXT NOT NULL DEFAULT '';
+ALTER TABLE sends ADD COLUMN account_id TEXT NOT NULL DEFAULT '';
+CREATE INDEX events_by_account ON events (network, account_id);
+CREATE INDEX sends_by_account ON sends (network, account_id);
+`
+
+// migrateHost brings the host database to hostSchemaVersion in one transaction.
+func migrateHost(ctx context.Context, db *sql.DB) error {
+	if _, err := db.ExecContext(ctx, hostMetaSchema); err != nil {
+		return fmt.Errorf("store: host meta: %w", err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	version, err := readHostSchemaVersion(ctx, tx)
+	if err != nil {
+		return err
+	}
+	switch {
+	case version > hostSchemaVersion:
+		return fmt.Errorf("store: host schema version %d is newer than %d", version, hostSchemaVersion)
+	case version == 0:
+		if _, err := tx.ExecContext(ctx, hostSchemaV2); err != nil {
+			return fmt.Errorf("store: host schema: %w", err)
+		}
+	case version == 1:
+		if err := upgradeHostV1(ctx, tx); err != nil {
+			return fmt.Errorf("store: host schema upgrade: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)`, hostSchemaVersion); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// readHostSchemaVersion returns 0 for an empty database and 1 for a database
+// with an events table but no schema_version row.
+func readHostSchemaVersion(ctx context.Context, tx *sql.Tx) (int64, error) {
+	var version int64
+	err := tx.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&version)
+	if err == nil {
+		return version, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	var tables int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'events'`).Scan(&tables); err != nil {
+		return 0, err
+	}
+	if tables == 1 {
+		return 1, nil
+	}
+	return 0, nil
+}
+
+// upgradeHostV1 adds the columns and backfills each event's network and account
+// from its stored body.
+func upgradeHostV1(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, hostUpgradeV1); err != nil {
+		return err
+	}
+	type legacyEvent struct {
+		seq int64
+		ev  protocol.Event
+	}
+	var events []legacyEvent
+	rows, err := tx.QueryContext(ctx, `SELECT seq, body FROM events`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var seq int64
+		var body []byte
+		if err := rows.Scan(&seq, &body); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		var ev protocol.Event
+		if err := json.Unmarshal(body, &ev); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("event %d: %w", seq, err)
+		}
+		events = append(events, legacyEvent{seq: seq, ev: ev})
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, e := range events {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE events SET network = ?, account_id = ? WHERE seq = ?`,
+			e.ev.Network, e.ev.AccountID, e.seq); err != nil {
+			return err
+		}
+	}
+	return nil
+}

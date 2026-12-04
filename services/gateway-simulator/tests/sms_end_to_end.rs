@@ -312,7 +312,8 @@ async fn simulated_sms_checkpoint_over_real_postgres_http_and_ws() {
         )
         .await
         .unwrap(),
-        1
+        // The SMS plus this device's network_records_capability record (ADR A4, one per key epoch).
+        2
     );
     let ready = network("E03-ws-ready", next_json_frame(&mut socket)).await;
     assert_eq!(ready["type"], "ready");
@@ -331,7 +332,8 @@ async fn simulated_sms_checkpoint_over_real_postgres_http_and_ws() {
         )
         .await
         .unwrap(),
-        1
+        // The SMS plus the gateway's network_records_capability record (ADR A4).
+        2
     );
     assert_eq!(desktop.unread_count(captured.conversation_id).unwrap(), 1);
     assert_eq!(
@@ -504,8 +506,10 @@ async fn simulated_mms_storage_and_public_copy_over_real_postgres_and_seaweed() 
             attachment_ids: vec![inbound_attachment.attachment_id],
         })
         .unwrap();
-    assert!(
-        gateway.pending_outbox().unwrap().is_empty(),
+    // Only this device's network_records_capability record is pending (ADR A4); the MMS is held.
+    assert_eq!(
+        gateway.pending_outbox().unwrap().len(),
+        1,
         "MMS is held until upload"
     );
     network(
@@ -603,7 +607,8 @@ async fn simulated_mms_storage_and_public_copy_over_real_postgres_and_seaweed() 
         )
         .unwrap();
     let queued = desktop.send_compose_draft(draft.draft_id, 1).unwrap();
-    assert!(desktop.pending_outbox().unwrap().is_empty());
+    // Only the desktop's network_records_capability record is pending; the image draft is held.
+    assert_eq!(desktop.pending_outbox().unwrap().len(), 1);
     network(
         "EM02-upload",
         drain_media(&desktop, &server.url, &desktop_p.token, temp.path()),
@@ -828,7 +833,8 @@ async fn simulator_resyncs_pruned_replay_without_executing_snapshot_commands() {
         peppy_server::api::prune_replay_log(&server.pool, Duration::ZERO)
             .await
             .unwrap(),
-        2
+        // Both transport-log entries plus the network_records_capability records (ADR A4).
+        4
     );
     network(
         "ES01-desktop-resync",
@@ -842,8 +848,9 @@ async fn simulator_resyncs_pruned_replay_without_executing_snapshot_commands() {
     )
     .await
     .unwrap();
-    assert_eq!(desktop.receive_cursor().unwrap(), Cursor(2));
-    assert_eq!(gateway.receive_cursor().unwrap(), Cursor(2));
+    // Cursors include the network_records_capability records published in this flow (ADR A4).
+    assert_eq!(desktop.receive_cursor().unwrap(), Cursor(4));
+    assert_eq!(gateway.receive_cursor().unwrap(), Cursor(4));
     assert_eq!(
         desktop.messages(pruned.conversation_id).unwrap()[0]
             .payload

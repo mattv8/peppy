@@ -93,9 +93,10 @@ func (b HelloOk) Validate() error {
 
 // NetworkDescriptor is one network in hello_ok.
 type NetworkDescriptor struct {
-	ID         string      `json:"id"`
-	Name       string      `json:"name"`
-	LoginFlows []LoginFlow `json:"loginFlows"`
+	ID            string      `json:"id"`
+	Name          string      `json:"name"`
+	LoginFlows    []LoginFlow `json:"loginFlows"`
+	SendSupported bool        `json:"sendSupported"`
 }
 
 // MarshalJSON writes an empty login flow list as [], never null.

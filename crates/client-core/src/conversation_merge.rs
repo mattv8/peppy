@@ -841,6 +841,11 @@ mod tests {
             "rcs_group_participants",
             "rcs_group_create_ledger",
             "conversation_group_notices",
+            // Network records are keyed by their connector identity and are never merged.
+            "network_conversations",
+            "network_messages",
+            "network_read_watermarks",
+            "network_send_requests",
         ];
         let mut unknown = Vec::new();
         for table in tables {

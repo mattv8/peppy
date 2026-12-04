@@ -4283,9 +4283,14 @@ dependencies = [
 name = "peppy-plugin-package"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "cap-std",
  "hex",
+ "hmac 0.12.1",
+ "libc",
  "peppy-plugin-api",
  "rand 0.8.8",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4335,6 +4340,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "ipnet",
+ "libc",
  "libsodium-rs",
  "peppy-crypto",
  "peppy-domain",
