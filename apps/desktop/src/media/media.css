@@ -9,6 +9,8 @@
 #thread-pane-header #conversation-tabs [role="tab"][aria-selected="true"] { background: var(--peppy-surface-active); }
 #thread-pane-header #conversation-tabs [role="tab"] { width: 28px; height: 28px; color: var(--peppy-text-secondary); }
 #thread-pane-header #conversation-tabs [role="tab"][aria-selected="true"] { color: var(--peppy-text-primary); }
+#conversation-tabs [role="tab"][data-conversation-tab] { display: block; width: auto; max-width: 160px; height: 26px; padding: 0 8px; overflow: hidden; line-height: 26px; text-align: start; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+#thread-pane-header #conversation-tabs [role="tab"][data-conversation-tab] { height: 28px; line-height: 28px; }
 #thread-pane-header #conversation-tabs svg { width: 16px; height: 16px; }
 #thread-pane-header #conversation-tabs:not(:last-child)::after { content: ""; align-self: center; width: 1px; height: 16px; margin: 0 4px; background: var(--peppy-border); }
 @media (forced-colors: active) { #conversation-tabs [role="tab"][aria-selected="true"] { outline: 2px solid Highlight; outline-offset: -2px; } }
