@@ -21,7 +21,7 @@ import { flushSync } from "react-dom";
 import { StartupScreen } from "./shell/StartupScreen";
 import { BrowserUnlockModal } from "./shell/BrowserUnlockModal";
 import { useLaunchProgress } from "./shell/useLaunchProgress";
-import { MAX_DRAFT_ATTACHMENTS, type BillingManageableIn, type BillingProvider, type ConversationFolder, type LocalSearchHit, type LocalSearchRequest, type NotificationQuickReplySettings, type OneTimeCodeTarget } from "@peppy/desktop-ui/bridge-contracts";
+import { MAX_DRAFT_ATTACHMENTS, type BillingProvider, type ConversationFolder, type LocalSearchHit, type LocalSearchRequest, type OneTimeCodeTarget } from "@peppy/desktop-ui/bridge-contracts";
 import {
   AppTitlebar,
   attachmentStorageRemovalText,
@@ -49,6 +49,7 @@ import {
   Minus,
   NavButtons,
   type NavigationPosition,
+  type NavigationTarget,
   type PopoutMode,
   Panel,
   RecipientPanel,
@@ -87,28 +88,9 @@ import {
   type InlineStatusItem,
 } from "@peppy/desktop-ui";
 import "./settings/settings.css";
-import {
-  bridge,
-  renewHostedSession,
-  type AttachmentView,
-  type ConversationView,
-  type DesktopSnapshot,
-  type GatewayView,
-  type MessageStatus,
-  type MessageView,
-  type HistoryPage,
-  type AppFilter,
-  type MirroredNotification,
-  type NotificationCheck,
-  type NotificationPreferences,
-  type NotificationPersistence,
-  type NotificationPersistenceSettings,
-  type DesktopBridge,
-  type PublicCopy,
-  type ContactResolutionMap,
-  type AppLockStatus,
-  type Draft,
-} from "./bridge/bridge";
+import { SettingsView } from "./settings/SettingsView";
+export { notificationPersistenceSettings, notificationQuickReplySettings } from "./settings/SettingsView";
+import { bridge, renewHostedSession, type AttachmentView, type ConversationView, type DesktopSnapshot, type GatewayView, type MessageStatus, type MessageView, type HistoryPage, type AppFilter, type MirroredNotification, type PublicCopy, type ContactResolutionMap, type AppLockStatus, type Draft } from "./bridge/bridge";
 import { useMaximizeButtonRegion } from "./shell/useMaximizeButtonRegion";
 import { dismissibleNotifications, notificationAppName, notificationMuteKey, notificationSourceName, NotificationsView, notificationTuple, phoneNameOf, shownDismissalBlocks, visibleNotifications, type NotificationAnnouncement } from "./notifications/Notifications";
 import { useNotificationDismissals } from "./notifications/useNotificationDismissals";
@@ -121,27 +103,24 @@ import { useScopedSearch } from "./search/useScopedSearch";
 import { NotificationMuteNotice, type NotificationMuteNotice as NotificationMuteNoticeState } from "./notifications/NotificationMuteNotice";
 import { createNotificationActivationDrain, nativeNotificationActivation, type ActivationContext } from "./notifications/notificationActivation";
 import type { NotificationActivation, NotificationActivationTarget } from "@peppy/generated/notification-activation";
-import { NotificationSettings } from "./notifications/NotificationSettings";
+
 import { DefinitivePreEditRefusal, NotificationReplyRecovery } from "./notifications/NotificationReplyRecovery";
 import { ContactsView, type ContactNavigationGuard, type ContactTarget } from "./contacts/Contacts";
 import { COMPACT_BOOK_LIST_QUERY, useMediaMatch } from "./contacts/useMediaMatch";
 import { findContactTarget } from "./contacts/contact-target";
 import { useHistorySearch } from "./search/useHistorySearch";
-import { DevicesSettings } from "./settings/DevicesSettings";
-import { McpConnectHelp } from "./settings/McpConnectHelp";
+
+import { notificationContext } from "./shell/navigationItems";
+
 import { McpAuthorizationConsent } from "./settings/McpAuthorizationConsent";
-import { AttachmentStorageSettingsHost, HostedAccountSettings } from "./settings/HostedAccountSettings";
-import { FeedbackSettings } from "./settings/FeedbackSettings";
-import { PrivacySettings } from "./settings/PrivacySettings";
-import { RcsFeaturesSettings } from "./settings/RcsFeaturesSettings";
-import { AdvancedSettings } from "./settings/AdvancedSettings";
-import { DiagnosticsSettings, hasDiagnosticsBridge, type DiagnosticsBridge } from "./settings/DiagnosticsSettings";
+
+import { hasDiagnosticsBridge } from "./settings/DiagnosticsSettings";
 import { searchRecipientSuggestions } from "./contacts/recipientSearch";
 export { searchRecipientSuggestions } from "./contacts/recipientSearch";
 import { SetupLanding, savedSetupMode } from "./setup/SetupLanding";
-import { AppLockScreen, AppLockSettings } from "./shell/AppLock";
-import { UpdatesSettings } from "./updates/UpdatesSettings";
-import { isTauriUpdateHost, useUpdateActivity, useUpdateDistribution } from "./updates/updates";
+import { AppLockScreen } from "./shell/AppLock";
+
+import { useUpdateActivity } from "./updates/updates";
 import { connectionText, historyStatus, isServerUnreachable, statusSummary, statusTone, syncStatusText } from "./shell/status";
 import { SyncTooLargeNotice } from "./shell/SyncTooLargeNotice";
 import { isSettingUp, liveSettingUpGatewayFor, resolveStoredRoute, settingUpGatewayFor } from "./setup/settingUpRoute";
@@ -205,7 +184,7 @@ import { normalizeGroupName } from "./group/groupName";
 import { groupTypingLabel } from "./group/groupCopy";
 import { groupSubtitle, groupTitle } from "./group/groupTitle";
 import { type GroupComposerNotice, groupAllowsTypingSend, groupComposerNotice, groupIsReadOnly, groupMembers, groupNoticeState } from "./group/groupState";
-import { CORAL_ACCENT_INDEX, accentAttribute, accentSwatchColor } from "./shell/accent-color";
+import { accentAttribute } from "./shell/accent-color";
 import { useAccentColor } from "./shell/useAccentColor";
 import { senderLabel, senderRunEdges } from "./sender/attribution";
 import { conversationContactAddress } from "./contacts/conversation-contact";
@@ -214,7 +193,7 @@ import { consolidateBurstMeta, type BurstTimelineEntry, type ConsolidatableStatu
 import { ReplyContext } from "./replies/ReplyContext";
 import { replyCounterPrefix } from "./replies/excerpt";
 import { NO_REPLY_SCOPE, replyBelongsTo, replyLineExcerpt, replySubject, replyTargetFrom, replyTargetsIn, type ReplyScope } from "./replies/replyTarget";
-import { createSeenReactionLedger, linkReactions, locateReactionTarget, mergeReactions, NO_REACTIONS, ReactionAnnouncer, ReactionBadges, ReactionNotice, ReactionSettings, useSeenBadges, useShowReactions, type ActorName, type MergedReactionBadge, type OwnChipState, type ReactionNoticeInfo, type ReactionTargetResult, type SeenReactionLedger } from "./reactions";
+import { createSeenReactionLedger, linkReactions, locateReactionTarget, mergeReactions, NO_REACTIONS, ReactionAnnouncer, ReactionBadges, ReactionNotice, useSeenBadges, useShowReactions, type ActorName, type MergedReactionBadge, type OwnChipState, type ReactionNoticeInfo, type ReactionTargetResult, type SeenReactionLedger } from "./reactions";
 import { type Announcement, isReactionEligible, MessageReactionLayer, NO_ANNOUNCEMENT, nativeSelection, REACTION_HINT_IDS, replyAvailable } from "./reactions/ReactionLayer";
 import { pickAnnouncement, REFUSAL_COPY, requestAnnouncement, type RequestSnapshot, UNREACHABLE_COPY } from "./reactions/announcements";
 import type { ReactionSubmitView } from "@peppy/desktop-ui/bridge-contracts";
@@ -222,7 +201,7 @@ import { PendingReactionStore, usePendingReactions } from "./reactions/usePendin
 import { useReactionTarget } from "./reactions/useReactionTarget";
 import { useRovingMessages } from "./reactions/useRovingMessages";
 import { normalizeReactionText, quoteMatches } from "./reactions/parse";
-import { FALLBACK_ERROR, errorCode, errorDetail, errorText } from "./bridge/bridgeErrors";
+import { errorCode, errorDetail, errorText } from "./bridge/bridgeErrors";
 import { OneTimeCodeButton } from "./one-time-code/OneTimeCodeButton";
 import { CancelSendControl, SendCancellationNotice, SendCancellationPending } from "./messages/CancelSendControl";
 import {
@@ -1726,560 +1705,6 @@ const phoneSetupDeferred = (origin: string | undefined) => {
   return Boolean(key && localStorage.getItem(key));
 };
 
-type SettingsAction = "origin" | "unlock" | "account";
-
-export function notificationPersistenceSettings(bridge: Pick<DesktopBridge, "get_notification_persistence" | "set_notification_persistence">):
-  { load(): Promise<NotificationPersistenceSettings>; save(value: NotificationPersistence): Promise<void> } | undefined {
-  if (!bridge.get_notification_persistence || !bridge.set_notification_persistence) return undefined;
-  return {
-    load: () => bridge.get_notification_persistence!(),
-    save: value => bridge.set_notification_persistence!(value),
-  };
-}
-
-export function notificationQuickReplySettings(bridge: Pick<DesktopBridge, "get_notification_quick_reply" | "set_notification_quick_reply">):
-  { load(): Promise<NotificationQuickReplySettings>; save(enabled: boolean): Promise<void> } | undefined {
-  if (!bridge.get_notification_quick_reply || !bridge.set_notification_quick_reply) return undefined;
-  return {
-    load: () => bridge.get_notification_quick_reply!(),
-    save: enabled => bridge.set_notification_quick_reply!(enabled),
-  };
-}
-
-function startupBackgroundHint(platform: ReturnType<typeof detectPlatform>, noLinuxTray: boolean, state: string | undefined): string {
-  if (noLinuxTray) return peppyCopy.startup_background_tray_unavailable;
-  if (state === "off") return peppyCopy.startup_background_needs_login;
-  if (platform === "linux") return peppyCopy.startup_background_hint_system_tray;
-  if (platform === "macos") return peppyCopy.startup_background_hint_menu_bar;
-  return peppyCopy.startup_background_hint_notification_area;
-}
-
-function SettingsView({
-  storageRequest = 0,
-  mode,
-  configuredOrigin,
-  origin,
-  onOrigin,
-  onAction,
-  onOpenAccount,
-  encryption,
-  canUnlock,
-  theme,
-  onTheme,
-  accentColor,
-  onAccentColor,
-  accentError,
-  navigationPosition,
-  onNavigationPosition,
-  popoutMode,
-  onPopoutMode,
-  compactTimestamps,
-  onCompactTimestamps,
-  attachmentLayout,
-  onAttachmentLayout,
-  groupSenderAvatars,
-  onGroupSenderAvatars,
-  showReactions,
-  onShowReactions,
-  desktop,
-  onStartAtLogin,
-  notifications,
-  filters,
-  sources,
-  preferences,
-  onPreferences,
-  onMute,
-  onPermission,
-  onOpenSettings,
-  headsSupported,
-  writesPaused,
-  pauseNoticeVisible,
-  onLock,
-  appLock,
-  onAppLock,
-  browserHost = false,
-  accountUrl,
-  hostedDeployment = false,
-  sessionScopeId,
-  canRevealVaultSecret = false,
-  serverOffline = false,
-  accountReadOnly = false,
-  typingShare,
-  typingShareError = false,
-  onTypingShare,
-  diagnostics,
-  requestedSection,
-  onRequestedSectionConsumed,
-  onAddDevice,
-  onAccountDeleted,
-  onDeletionCanceled,
-}: {
-  /** Changes each time "Free up space" asks for the storage card; 0 when nothing was requested. */
-  storageRequest?: number;
-  mode: "hosted" | "self-hosted";
-  configuredOrigin?: string;
-  origin: string;
-  onOrigin(value: string): void;
-  onAction(action: Exclude<SettingsAction, "account">): Promise<void>;
-  onOpenAccount(): Promise<void>;
-  encryption: DesktopSnapshot["encryption"]["state"];
-  canUnlock: boolean;
-  theme: Theme;
-  onTheme(theme: Theme): void;
-  accentColor: number | null;
-  onAccentColor(accentColor: number | null): void;
-  accentError?: string;
-  navigationPosition: NavigationPosition;
-  onNavigationPosition(position: NavigationPosition): void;
-  popoutMode: PopoutMode;
-  onPopoutMode(mode: PopoutMode): void;
-  compactTimestamps: boolean;
-  onCompactTimestamps(enabled: boolean): void;
-  attachmentLayout: AttachmentLayout;
-  onAttachmentLayout(layout: AttachmentLayout): void;
-  groupSenderAvatars: boolean;
-  onGroupSenderAvatars(enabled: boolean): void;
-  showReactions: boolean;
-  onShowReactions(show: boolean): void;
-  desktop?: DesktopSnapshot["desktop"];
-  onStartAtLogin(enabled: boolean): Promise<void>;
-  notifications: DesktopSnapshot["notifications"];
-  filters: AppFilter[];
-  sources: { id: string; name: string }[];
-  preferences: NotificationPreferences;
-  onPreferences(preferences: NotificationPreferences): Promise<void>;
-  onMute(filter: AppFilter): Promise<void>;
-  onPermission(): Promise<NotificationCheck | void>;
-  onOpenSettings(): Promise<void>;
-  headsSupported: boolean;
-  writesPaused: boolean;
-  pauseNoticeVisible: boolean;
-  onLock?: () => Promise<void>;
-  appLock: AppLockStatus | null;
-  onAppLock(enabled: boolean): Promise<boolean>;
-  browserHost?: boolean;
-  accountUrl?: string;
-  hostedDeployment?: boolean;
-  sessionScopeId?: string;
-  canRevealVaultSecret?: boolean;
-  serverOffline?: boolean;
-  accountReadOnly?: boolean;
-  typingShare?: boolean;
-  typingShareError?: boolean;
-  onTypingShare(enabled: boolean): void;
-  /** Undefined when the host lacks any diagnostics method; the section is then absent. */
-  diagnostics?: DiagnosticsBridge;
-  requestedSection?: "notifications" | "notification-apps" | "devices" | "updates";
-  onRequestedSectionConsumed?(): void;
-  onAddDevice?(): void;
-  onAccountDeleted(result: { outcome: "deleted" | "pending"; provider: BillingProvider; executeAfter?: string | null; cancellable?: boolean }): void;
-  onDeletionCanceled(): void;
-}) {
-  const platform = detectPlatform();
-  const [startupStatus, setStartupStatus] = useState<{ state: "on" | "off" | "approval_needed" | "unavailable"; background: boolean }>();
-  const noLinuxTray = platform === "linux" && !desktop?.trayAvailable;
-  const [savingStartup, setSavingStartup] = useState(false);
-  const [startupError, setStartupError] = useState("");
-  const [openLoginItemsError, setOpenLoginItemsError] = useState(false);
-  const [billingSummary, setBillingSummary] = useState<{ provider: BillingProvider; manageableIn: BillingManageableIn }>();
-  const [purchaseOptions, setPurchaseOptions] = useState<{ appStore: boolean; website: boolean }>();
-  const [pendingAction, setPendingAction] = useState<SettingsAction | null>(null);
-  const [actionError, setActionError] = useState<{ action: SettingsAction; message: string } | null>(null);
-  const [revealError, setRevealError] = useState<string | null>(null);
-  const nativeUpdateHost = !browserHost && isTauriUpdateHost();
-  const updateDistribution = useUpdateDistribution(nativeUpdateHost);
-  const showUpdates = nativeUpdateHost && updateDistribution !== "app_store";
-  const settingsContentRef = useRef<HTMLDivElement>(null);
-  const pendingSectionRef = useRef<string | null>(null);
-  const scrollEndTimer = useRef<number | undefined>(undefined);
-  const [activeSection, setActiveSection] = useState("server");
-  const persistenceSettings = useMemo(() => notificationPersistenceSettings(bridge), [bridge]);
-  const quickReplySettings = useMemo(() => notificationQuickReplySettings(bridge), [bridge]);
-  const syncText = syncStatusText(encryption);
-  const reloadStartupStatus = useCallback(async () => {
-    if (!desktop?.startupSupported) return;
-    setStartupStatus(await bridge.startup_status());
-  }, [desktop?.startupSupported]);
-
-  useEffect(() => {
-    void reloadStartupStatus().catch(() => undefined);
-    const refreshStartupStatus = () => void reloadStartupStatus().catch(() => undefined);
-    window.addEventListener("focus", refreshStartupStatus);
-    return () => window.removeEventListener("focus", refreshStartupStatus);
-  }, [reloadStartupStatus]);
-
-  useEffect(() => {
-    if (browserHost) return;
-    let active = true;
-    void Promise.all([bridge.billing_summary(), bridge.purchase_options()]).then(([summary, options]) => {
-      if (!active) return;
-      setBillingSummary(summary);
-      setPurchaseOptions(options);
-    }).catch(() => undefined);
-    return () => { active = false; };
-  }, [browserHost]);
-
-  const runAction = async (action: SettingsAction) => {
-    if (pendingAction) return;
-    setPendingAction(action);
-    setActionError(null);
-    try {
-      if (action === "account") await onOpenAccount();
-      else await onAction(action);
-    } catch (error) {
-      setActionError({ action, message: errorText(error) });
-    } finally {
-      setPendingAction(null);
-    }
-  };
-  const actionPending = (action: SettingsAction) => pendingAction === action;
-  const actionAlert = (action: SettingsAction) =>
-    actionError?.action === action && <p className="settings-error" role="alert">{actionError.message}</p>;
-  const connectionLabel = browserHost ? "Fixed server" : mode === "hosted" ? "Peppy Hosted" : "Self-hosted";
-  const hasAccount = (!browserHost && mode === "hosted") || Boolean(browserHost && accountUrl);
-  // Account and billing hold hosted storage; community vaults only show the server quota.
-  useEffect(() => {
-    if (storageRequest > 0) document.getElementById(hasAccount ? "settings-account-billing" : "settings-server")?.scrollIntoView?.({ block: "start" });
-  }, [storageRequest, hasAccount]);
-  const sections = [
-    { id: "server", label: "Server" },
-    { id: "sync", label: "Sync encryption" },
-    { id: "devices", label: "Devices" },
-    { id: "notifications", label: "Notifications" },
-    { id: "messages", label: "Messages" },
-    { id: "theme", label: "Appearance" },
-    ...(desktop?.startupSupported ? [{ id: "startup", label: "Startup" }] : []),
-    ...(showUpdates ? [{ id: "updates", label: "Updates" }] : []),
-    ...(browserHost ? [] : [{ id: "app-lock", label: "App lock" }]),
-    ...(hasAccount ? [{ id: "account-billing", label: "Account" }] : []),
-    ...(typingShare !== undefined ? [{ id: "rcs-features", label: "RCS Features" }] : []),
-    { id: "advanced", label: "Advanced" },
-    ...(diagnostics ? [{ id: "diagnostics", label: "Diagnostics" }] : []),
-  ];
-  const sectionElementId = (id: string) => {
-    if (id === "notifications") return "notification-settings";
-    return `settings-${id}`;
-  };
-  const sectionIds = sections.map((section) => section.id).join(",");
-  useEffect(() => {
-    if (!sections.some((section) => section.id === activeSection)) {
-      setActiveSection(sections[0]?.id ?? "server");
-    }
-  }, [activeSection, sectionIds]);
-  const selectSection = useCallback((id: string) => {
-    const notificationApps = id === "notification-apps";
-    const activeId = notificationApps ? "notifications" : id;
-    const section = document.getElementById(notificationApps ? "notification-apps-group" : sectionElementId(activeId)) ??
-      document.getElementById(sectionElementId(activeId));
-    setActiveSection(activeId);
-    pendingSectionRef.current = activeId;
-    if (scrollEndTimer.current) window.clearTimeout(scrollEndTimer.current);
-    scrollEndTimer.current = window.setTimeout(() => {
-      pendingSectionRef.current = null;
-    }, 100);
-    const content = settingsContentRef.current;
-    if (content && section) {
-      const margin = Number.parseFloat(getComputedStyle(section).scrollMarginTop) || 0;
-      content.scrollTo?.({
-        top: content.scrollTop + section.getBoundingClientRect().top - content.getBoundingClientRect().top - content.clientTop - margin,
-        behavior: window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
-      });
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!requestedSection) return;
-    selectSection(requestedSection);
-    if (requestedSection === "devices") {
-      window.setTimeout(() => {
-        const addDevice = document.getElementById("devices-add-device") as HTMLButtonElement | null;
-        (addDevice && !addDevice.disabled ? addDevice : document.getElementById("settings-devices-title"))?.focus({ preventScroll: true });
-      }, 0);
-    }
-    onRequestedSectionConsumed?.();
-  }, [onRequestedSectionConsumed, requestedSection, selectSection]);
-
-  useEffect(() => {
-    const root = settingsContentRef.current;
-    if (!root) return;
-    const updateActiveSection = () => {
-      if (pendingSectionRef.current) return;
-      if (root.scrollHeight <= root.clientHeight) return;
-      const atBottom = root.scrollHeight > root.clientHeight &&
-        root.scrollTop + root.clientHeight >= root.scrollHeight - 1;
-      if (atBottom) return setActiveSection(sections.at(-1)?.id ?? "server");
-      const rootTop = root.getBoundingClientRect().top;
-      const visible = sections.reduce<string>((current, section) => {
-        const element = document.getElementById(sectionElementId(section.id));
-        return element && element.getBoundingClientRect().top <= rootTop + 24
-          ? section.id
-          : current;
-      }, sections[0]?.id ?? "server");
-      setActiveSection(visible);
-    };
-    const onScroll = () => {
-      if (scrollEndTimer.current) window.clearTimeout(scrollEndTimer.current);
-      scrollEndTimer.current = window.setTimeout(() => {
-        pendingSectionRef.current = null;
-      }, 100);
-      updateActiveSection();
-    };
-    root.addEventListener("scroll", onScroll, { passive: true });
-    updateActiveSection();
-    return () => {
-      root.removeEventListener("scroll", onScroll);
-      if (scrollEndTimer.current) window.clearTimeout(scrollEndTimer.current);
-    };
-  }, [sectionIds]);
-
-  return (
-    <section id="settings-view" aria-label="Settings" role="region">
-      <h1 className="visually-hidden">Settings</h1>
-      <div id="settings-layout">
-      <nav id="settings-navigation" aria-label="Settings categories">
-        <label className="settings-category-selector">
-          <span className="visually-hidden">Settings category</span>
-          <select value={activeSection} onChange={(event) => selectSection(event.target.value)}>
-            {sections.map((section) => <option key={section.id} value={section.id}>{section.label}</option>)}
-          </select>
-        </label>
-        <div id="settings-category-links" className="settings-category-links">
-          {sections.map((section) => (
-            <a key={section.id} href={`#${sectionElementId(section.id)}`} aria-current={activeSection === section.id ? "location" : undefined} onClick={(event) => { event.preventDefault(); selectSection(section.id); }}>
-              {section.label}
-            </a>
-          ))}
-        </div>
-      </nav>
-      <div id="settings-content" ref={settingsContentRef}>
-      <section id="settings-server" className="settings-card" data-settings-section="server">
-        <h2>Server</h2>
-        <p id="settings-connection-summary" className="settings-connection-summary"><strong>{connectionLabel}</strong><span> · </span><span>{configuredOrigin || "No server configured"}</span></p>
-        <McpConnectHelp sessionKey={sessionScopeId ?? "unavailable"} browserHost={browserHost} />
-        {browserHost ? <p className="settings-note">This browser host uses its fixed server.</p> : mode === "self-hosted" ? <details className="settings-disclosure" id="settings-server-editor">
-          <summary>Change server</summary>
-          <div className="settings-control-row">
-            <label>Server URL<input aria-label="Server URL" value={origin} onChange={(event) => onOrigin(event.target.value)} placeholder="https://server.example" disabled={Boolean(pendingAction)} /></label>
-            <button className="primary-button" disabled={Boolean(pendingAction)} aria-busy={actionPending("origin") || undefined} onClick={() => void runAction("origin")}>Configure server</button>
-          </div>
-        </details> : null}
-        {actionAlert("origin")}
-      </section>
-      <section id="settings-sync" className="settings-card" data-settings-section="sync">
-        <h2>Sync encryption</h2>
-        <p className="settings-sync-state">
-          {encryption === "unlocked" ? (
-            <LockOpen size={14} aria-hidden />
-          ) : (
-            <Lock size={14} aria-hidden />
-          )}
-          {syncText}
-        </p>
-        {browserHost && encryption === "mismatch" && <p id="settings-sync-key-changed-note" className="settings-note">Your vault's key was changed on another device. Unlock to read new messages.</p>}
-        {canUnlock && (
-          <button
-            id={browserHost ? "settings-sync-unlock" : undefined}
-            className="secondary-button"
-            disabled={Boolean(pendingAction)} aria-busy={actionPending("unlock") || undefined}
-            onClick={() => void runAction("unlock")}
-          >
-            {browserHost ? "Unlock sync" : "Unlock sync natively"}
-          </button>
-        )}
-        {actionAlert("unlock")}
-        {canRevealVaultSecret && <>
-          <button id="settings-reveal-vault-secret" className="secondary-button" disabled={Boolean(pendingAction)} onClick={async () => {
-            setRevealError(null);
-            try { await bridge.reveal_vault_secret(); }
-            catch (error) { setRevealError(errorCode(error) === "vault-secret-unavailable" ? "This device doesn't have the vault key phrase stored." : FALLBACK_ERROR); }
-          }}>Show vault shared secret</button>
-          {revealError && <p id="settings-reveal-vault-secret-error" className="settings-error" role="alert">{revealError}</p>}
-        </>}
-        {encryption === "unlocked" && onLock && (
-          <button id="browser-lock-all-tabs" className="secondary-button" onClick={() => void onLock()}>
-            Lock now
-          </button>
-        )}
-      </section>
-      <DevicesSettings key={`${sessionScopeId ?? "none"}:${encryption}`} serverOffline={serverOffline} accountReadOnly={accountReadOnly} browserHost={browserHost} sessionKey={sessionScopeId ?? "unavailable"} unlocked={encryption === "unlocked"} onAddDevice={onAddDevice} />
-      <NotificationSettings
-        notifications={notifications}
-        filters={filters}
-        sources={sources}
-        preferences={preferences}
-        onPreferences={onPreferences}
-        onMute={onMute}
-        onPermission={onPermission}
-        onOpenSettings={onOpenSettings}
-        headsSupported={headsSupported}
-        locked={encryption !== "unlocked" || Boolean(appLock?.locked)}
-        writesPaused={writesPaused}
-        pauseNoticeVisible={pauseNoticeVisible}
-        soundSettings={!browserHost && bridge.get_notification_sound && bridge.set_notification_sound
-          ? { load: bridge.get_notification_sound, save: bridge.set_notification_sound } : undefined}
-        persistenceSettings={persistenceSettings}
-        quickReplySettings={!browserHost ? quickReplySettings : undefined}
-      />
-      <ReactionSettings show={showReactions} onShow={onShowReactions} />
-      <section id="settings-theme" className="settings-card" data-settings-section="theme">
-        <h2>Appearance</h2>
-        <p>Choose how Peppy follows your system appearance.</p>
-        <div className="settings-control-row settings-theme-row">
-          <label>
-            Theme
-            <select
-              value={theme}
-              onChange={(event) => onTheme(event.target.value as Theme)}
-            >
-              <option>system</option>
-              <option>light</option>
-              <option>dark</option>
-            </select>
-          </label>
-        </div>
-        <div id="settings-accent-color-row" className="settings-control-row settings-theme-row">
-          <div className="settings-field">
-            <label htmlFor="settings-accent-color-trigger">Accent color</label>
-            <TonePicker id="settings-accent-color" variant="field" seed="accent" value={accentColor ?? undefined} automaticIndex={CORAL_ACCENT_INDEX} label="Accent color" defaultLabel="Default (Coral)" swatchColor={accentSwatchColor} describedBy={accentError ? "settings-accent-color-error" : undefined} onSelect={onAccentColor} />
-          </div>
-          {accentError && <p id="settings-accent-color-error" className="settings-error" role="alert">{accentError}</p>}
-        </div>
-        <fieldset id="settings-navigation-position" className="settings-option-cards" aria-describedby="settings-navigation-position-hint">
-          <legend>Navigation position</legend>
-          <p id="settings-navigation-position-hint" className="settings-field-hint">Choose where the navigation buttons appear.</p>
-          <div id="settings-navigation-position-options" className="settings-option-card-list">
-            <label data-option="side-rail">
-              <input
-                type="radio"
-                name="navigation-position"
-                value="side-rail"
-                checked={navigationPosition === "side-rail"}
-                onChange={() => onNavigationPosition("side-rail")}
-              />
-              <span>Side rail</span>
-            </label>
-            <label data-option="title-bar">
-              <input
-                type="radio"
-                name="navigation-position"
-                value="title-bar"
-                checked={navigationPosition === "title-bar"}
-                onChange={() => onNavigationPosition("title-bar")}
-              />
-              <span>Title bar</span>
-            </label>
-          </div>
-        </fieldset>
-        {!browserHost && <fieldset id="settings-popout-mode" className="settings-option-cards" aria-describedby="settings-popout-mode-hint">
-          <legend>Pop-out button opens</legend>
-          <p id="settings-popout-mode-hint" className="settings-field-hint">Applies to the pop-out button in the conversation header and in the conversation list.</p>
-          <div id="settings-popout-mode-options" className="settings-option-card-list">
-            <label data-option="chat-bubble">
-              <input
-                type="radio"
-                name="popout-mode"
-                value="bubble"
-                checked={popoutMode === "bubble"}
-                aria-labelledby="settings-popout-mode-bubble-title"
-                aria-describedby="settings-popout-mode-bubble-description"
-                onChange={() => onPopoutMode("bubble")}
-              />
-              <span id="settings-popout-mode-bubble-title">Chat bubble</span>
-              <span id="settings-popout-mode-bubble-description">Floating bubble that stays on top and expands into the conversation.</span>
-            </label>
-            <label data-option="window">
-              <input
-                type="radio"
-                name="popout-mode"
-                value="window"
-                checked={popoutMode === "window"}
-                aria-labelledby="settings-popout-mode-window-title"
-                aria-describedby="settings-popout-mode-window-description"
-                onChange={() => onPopoutMode("window")}
-              />
-              <span id="settings-popout-mode-window-title">Window</span>
-              <span id="settings-popout-mode-window-description">A normal conversation window without a bubble.</span>
-            </label>
-          </div>
-        </fieldset>}
-        <div id="settings-compact-timestamps-group">
-          <div id="settings-compact-timestamps-row" className="settings-control-row">
-            <label htmlFor="settings-compact-timestamps">Group nearby messages</label>
-            <span className="settings-switch">
-              <input id="settings-compact-timestamps" type="checkbox" role="switch" checked={compactTimestamps} aria-checked={compactTimestamps} aria-describedby="settings-compact-timestamps-hint" onChange={(event) => onCompactTimestamps(event.target.checked)} />
-              <span aria-hidden />
-            </span>
-          </div>
-          <p id="settings-compact-timestamps-hint" className="settings-field-hint">Shows one time and one status for messages in a row from the same person, sent within an hour of each other.</p>
-        </div>
-        <fieldset id="settings-attachment-layout" className="settings-option-cards">
-          <legend>Attached image layout</legend>
-          <div id="settings-attachment-layout-options" className="settings-option-card-list">
-            <label data-option="preview-tiles">
-              <input type="radio" name="attachment-layout" value="tiles" checked={attachmentLayout === "tiles"} onChange={() => onAttachmentLayout("tiles")} />
-              <span>Preview tiles</span>
-            </label>
-            <label data-option="compact-rows">
-              <input type="radio" name="attachment-layout" value="rows" checked={attachmentLayout === "rows"} onChange={() => onAttachmentLayout("rows")} />
-              <span>Compact rows</span>
-            </label>
-          </div>
-        </fieldset>
-        <div id="settings-group-sender-avatars-group">
-          <div id="settings-group-sender-avatars-row" className="settings-control-row">
-            <label htmlFor="settings-group-sender-avatars">Show sender avatars in group conversations</label>
-            <span className="settings-switch">
-              <input id="settings-group-sender-avatars" type="checkbox" role="switch" checked={groupSenderAvatars} aria-checked={groupSenderAvatars} aria-describedby="settings-group-sender-avatars-hint" onChange={(event) => onGroupSenderAvatars(event.target.checked)} />
-              <span aria-hidden />
-            </span>
-          </div>
-          <p id="settings-group-sender-avatars-hint" className="settings-field-hint">Shows a photo or initials beside the last message in each stretch from one person. Names always show.</p>
-        </div>
-      </section>
-      {desktop?.startupSupported && <section id="settings-startup" className="settings-card" data-settings-section="startup" data-startup-state={startupStatus?.state ?? (desktop.startAtLogin ? "on" : "off")}>
-        <h2>Startup</h2>
-        <div id="start-at-login-row" className="settings-control-row"><label htmlFor="start-at-login">{peppyCopy.startup_login_label}</label><span className="settings-switch"><input id="start-at-login" type="checkbox" role="switch" checked={startupStatus ? startupStatus.state === "on" || startupStatus.state === "approval_needed" : desktop.startAtLogin} aria-checked={startupStatus ? startupStatus.state === "on" || startupStatus.state === "approval_needed" : desktop.startAtLogin} disabled={savingStartup || startupStatus?.state === "unavailable"} onChange={async event => {
-          setSavingStartup(true); setStartupError("");
-          try { await onStartAtLogin(event.target.checked); await reloadStartupStatus(); }
-          catch (error) { setStartupError(errorText(error)); }
-          finally { setSavingStartup(false); }
-        }} /><span aria-hidden /></span></div>
-        <div id="startup-open-background-row" className="settings-control-row"><label htmlFor="startup-open-background">{peppyCopy.startup_background_label}</label><span className="settings-switch"><input id="startup-open-background" type="checkbox" role="switch" checked={startupStatus?.background ?? desktop.background} aria-checked={startupStatus?.background ?? desktop.background} disabled={savingStartup || !startupStatus || startupStatus.state === "off" || startupStatus.state === "unavailable" || noLinuxTray} aria-describedby="startup-open-background-hint" onChange={async event => {
-          const background = event.target.checked;
-          setSavingStartup(true); setStartupError("");
-          try { await bridge.set_open_in_background(background); await reloadStartupStatus(); }
-          catch (error) { setStartupError(errorText(error)); await reloadStartupStatus().catch(() => undefined); }
-          finally { setSavingStartup(false); }
-        }} /><span aria-hidden /></span></div>
-        <p id="startup-open-background-hint" className="settings-field-hint">{startupBackgroundHint(platform, noLinuxTray, startupStatus?.state)}</p>
-        <p id="startup-status" role="status">{startupStatus?.state === "approval_needed" ? platform === "macos" ? peppyCopy.startup_approval_macos : peppyCopy.startup_approval_windows : startupStatus?.state === "unavailable" ? peppyCopy.startup_unavailable : ""}</p>
-        {startupStatus?.state === "approval_needed" && platform === "macos" && <button id="startup-open-login-items" className="secondary-button" type="button" disabled={savingStartup} onClick={() => { setOpenLoginItemsError(false); void bridge.open_login_items().catch(() => setOpenLoginItemsError(true)); }}>{peppyCopy.startup_open_login_items_cta}</button>}
-        {openLoginItemsError && <p id="startup-open-login-items-error" className="settings-error" role="alert">{peppyCopy.startup_open_login_items_failed}</p>}
-        {startupError && <p className="settings-error" role="alert">{startupError}</p>}
-      </section>}
-      {showUpdates && <UpdatesSettings />}
-      {!browserHost && <AppLockSettings status={appLock} onChange={onAppLock} />}
-      {hasAccount && <section id="settings-account-billing" className="settings-card" data-settings-section="account-billing">
-        <h2>Account &amp; billing</h2>
-        {(browserHost || (purchaseOptions?.website && billingSummary && billingSummary.provider !== "apple" && billingSummary.provider !== "google_play")) && <p>{peppyCopy.account_billing_intro_website}</p>}
-        {!browserHost && purchaseOptions?.appStore && billingSummary && (billingSummary.provider === "none" || billingSummary.provider === "apple") && <p>{peppyCopy.account_billing_intro_app_store}</p>}
-        {billingSummary?.provider === "google_play" && billingSummary.manageableIn === "google_play" && <p id="account-billing-intro-google-play">{peppyCopy.account_billing_intro_google_play}</p>}
-        {browserHost && accountUrl && <a id="settings-account-portal-link" className="secondary-button" href={accountUrl} target="_blank" rel="noopener noreferrer">{peppyCopy.account_portal_cta}<span className="visually-hidden"> (opens in a new tab)</span></a>}
-        {browserHost ? <>
-          <AttachmentStorageSettingsHost sessionScopeId={sessionScopeId} manageStorageUrl={accountUrl} />
-          {hostedDeployment && <FeedbackSettings browserHost accountUrl={accountUrl} bridge={bridge} />}
-        </> : <HostedAccountSettings sessionScopeId={sessionScopeId} onAccountDeleted={onAccountDeleted} onDeletionCanceled={onDeletionCanceled} />}
-      </section>}
-      {typingShare !== undefined && <RcsFeaturesSettings typingShare={{ enabled: typingShare, onChange: onTypingShare, error: typingShareError }} />}
-      <AdvancedSettings sessionKey={sessionScopeId ?? "unavailable"} unlocked={encryption === "unlocked"} serverOffline={serverOffline} browserHost={browserHost} onOpenDevices={() => { selectSection("devices"); window.setTimeout(() => document.getElementById("mcp-custody-review")?.focus(), 0); }} />
-      {diagnostics && <DiagnosticsSettings bridge={diagnostics} />}
-      <PrivacySettings browserHost={browserHost} bridge={bridge} />
-      </div>
-      </div>
-    </section>
-  );
-}
-
 function StatusDetails({
   connection,
   encryption,
@@ -2669,7 +2094,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     setPendingToneSeeds({});
     setToneErrors({});
   }, [snapshot?.encryption.profileFingerprint, snapshot?.encryption.state]);
-  const [activeView, setActiveViewNow] = useState<"conversations" | "notifications" | "settings" | "contacts">(
+  const [activeView, setActiveViewNow] = useState<NavigationTarget>(
     "conversations",
   );
   const [contactTarget, setContactTarget] = useState<(ContactTarget & { requestId: number })>();
@@ -3379,7 +2804,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   }, [headPanel]);
   useEffect(() => {
     if (composerConversation !== null) return;
-    void bridge.set_notification_context(activeView, activeView === "conversations" ? selectedRef.current : undefined).catch(() => {});
+    void bridge.set_notification_context(notificationContext(activeView), activeView === "conversations" ? selectedRef.current : undefined).catch(() => {});
   }, [activeView, selected, composerConversation]);
   useEffect(() => installOverlayScrollbars(document), []);
   useLayoutEffect(() => {
