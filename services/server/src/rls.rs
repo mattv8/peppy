@@ -47,6 +47,8 @@ pub const TENANT_TABLES: &[&str] = &[
     "mcp_operations",
     "mcp_oauth_codes",
     "mcp_oauth_tokens",
+    "connector_devices",
+    "connector_operations",
     "draft_incarnations",
     "draft_branches",
     "draft_revisions",
@@ -73,7 +75,7 @@ const LIVE_TICKET_TABLES: &[&str] = &[
     "live_ticket_admission_events",
 ];
 const LIVE_TICKET_RESOLVER: &str = "community_resolve_live_ticket_vault(bytea)";
-const MCP_MAINTENANCE_TABLES: &[&str] = &["mcp_cleanup_jobs"];
+const CLEANUP_MAINTENANCE_TABLES: &[&str] = &["mcp_cleanup_jobs", "connector_cleanup_jobs"];
 const TENANT_SCOPE_POLICY_EXPRESSION: &str =
     "((vault_id)::text = NULLIF(current_setting('peppy.vault_id'::text, true), ''::text))";
 const COMMUNITY_RESOLVERS: &[&str] = &[
@@ -255,7 +257,7 @@ pub async fn grant_maintenance_privileges(pool: &PgPool, role: &str) -> Result<(
     let control_plane_tables = qualified_tables(&schema, CONTROL_PLANE_TABLES);
     let membership_version_table = qualified_tables(&schema, &[MEMBERSHIP_VERSION_TABLE]);
     let vault_identity_table = qualified_tables(&schema, &[VAULT_IDENTITY_TABLE]);
-    let mcp_maintenance_tables = qualified_tables(&schema, MCP_MAINTENANCE_TABLES);
+    let cleanup_maintenance_tables = qualified_tables(&schema, CLEANUP_MAINTENANCE_TABLES);
     sqlx::raw_sql(&format!(
         "GRANT USAGE ON SCHEMA {schema_identifier} TO {role}"
     ))
@@ -292,7 +294,7 @@ pub async fn grant_maintenance_privileges(pool: &PgPool, role: &str) -> Result<(
     .execute(pool)
     .await?;
     sqlx::raw_sql(&format!(
-        "GRANT SELECT, UPDATE, DELETE ON TABLE {mcp_maintenance_tables} TO {role}"
+        "GRANT SELECT, UPDATE, DELETE ON TABLE {cleanup_maintenance_tables} TO {role}"
     ))
     .execute(pool)
     .await?;
@@ -638,13 +640,13 @@ pub async fn validate_maintenance_role(pool: &PgPool) -> Result<(), RlsError> {
     let mcp_cleanup_dml: bool = sqlx::query_scalar(
         "SELECT count(*) = $2 AND COALESCE(bool_and(has_table_privilege(current_user, oid, 'SELECT') AND has_table_privilege(current_user, oid, 'UPDATE') AND has_table_privilege(current_user, oid, 'DELETE')), false) FROM pg_class WHERE relnamespace = current_schema()::regnamespace AND relname = ANY($1)",
     )
-    .bind(MCP_MAINTENANCE_TABLES.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>())
-    .bind(MCP_MAINTENANCE_TABLES.len() as i64)
+    .bind(CLEANUP_MAINTENANCE_TABLES.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>())
+    .bind(CLEANUP_MAINTENANCE_TABLES.len() as i64)
     .fetch_one(pool)
     .await?;
     if !mcp_cleanup_dml {
         return Err(RlsError::UnsafeMaintenanceRole(
-            "requires MCP cleanup maintenance privileges",
+            "requires cleanup maintenance privileges",
         ));
     }
     let oauth_sweep_execute: bool = sqlx::query_scalar(

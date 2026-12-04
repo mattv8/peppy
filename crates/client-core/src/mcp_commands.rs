@@ -221,14 +221,14 @@ mod tests {
             .queue_mcp_command(command(grant, "key", "first", route.clone(), conversation))
             .unwrap();
         assert_eq!(first, replay);
-        assert_eq!(client.pending_outbox_count().unwrap(), 1);
+        assert_eq!(client.pending_outbox_without_capability().unwrap().len(), 1);
         assert_eq!(
             client
                 .queue_mcp_command(command(grant, "key", "different", route, conversation))
                 .unwrap_err(),
             Error::Conflict
         );
-        assert_eq!(client.pending_outbox_count().unwrap(), 1);
+        assert_eq!(client.pending_outbox_without_capability().unwrap().len(), 1);
     }
 
     #[test]
@@ -272,7 +272,10 @@ mod tests {
                 .unwrap(),
             first
         );
-        assert_eq!(reopened.pending_outbox_count().unwrap(), 2);
+        assert_eq!(
+            reopened.pending_outbox_without_capability().unwrap().len(),
+            2
+        );
     }
 
     #[test]
@@ -290,7 +293,7 @@ mod tests {
         );
         let first = client.queue_mcp_command(command.clone()).unwrap();
         assert_eq!(client.queue_mcp_command(command).unwrap(), first);
-        assert_eq!(client.pending_outbox_count().unwrap(), 1);
+        assert_eq!(client.pending_outbox_without_capability().unwrap().len(), 1);
     }
 
     #[test]
@@ -420,7 +423,7 @@ mod tests {
             client.queue_mcp_command(reuse),
             Err(Error::InvalidRequest(_))
         ));
-        assert_eq!(client.pending_outbox_count().unwrap(), 0);
+        assert_eq!(client.pending_outbox_without_capability().unwrap().len(), 0);
         {
             let store = client.lock().unwrap();
             store
@@ -681,10 +684,13 @@ mod tests {
             sms.conversation_id,
         );
         reaction.recipients = sms_recipients;
-        let pending_before = client.pending_outbox_count().unwrap();
+        let pending_before = client.pending_outbox_without_capability().unwrap().len();
         let first = client.queue_mcp_command(reaction.clone()).unwrap();
         assert_eq!(client.queue_mcp_command(reaction).unwrap(), first);
-        assert_eq!(client.pending_outbox_count().unwrap(), pending_before + 1);
+        assert_eq!(
+            client.pending_outbox_without_capability().unwrap().len(),
+            pending_before + 1
+        );
 
         let acquisition = client
             .begin_mms_acquisition(MmsAcquisitionInput {

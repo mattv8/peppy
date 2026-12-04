@@ -39,6 +39,7 @@ pub enum ConnectorStatusState {
 pub struct ConnectorNetwork {
     pub id: String,
     pub name: String,
+    pub send_supported: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -215,6 +216,187 @@ pub struct ConnectorCompletionRequest {
     pub admission: AdmissionComplete,
 }
 
+/// Trusted server-to-connector-worker control wire, mirroring `/internal/mcp/*`. It is
+/// snake_case and must never reach renderers or public clients.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorWorkerEmptyRequest {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConnectorWorkerLoginFlowKind {
+    Qr,
+    Code,
+    Input,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorWorkerLoginFlow {
+    pub id: String,
+    pub label: String,
+    pub kind: ConnectorWorkerLoginFlowKind,
+}
+
+/// The bridge `NetworkDescriptor`, as the worker reports it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorWorkerNetworkDescriptor {
+    pub id: String,
+    pub name: String,
+    pub login_flows: Vec<ConnectorWorkerLoginFlow>,
+    pub send_supported: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorWorkerNetworksResponse {
+    pub networks: Vec<ConnectorWorkerNetworkDescriptor>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorWorkerPrepareRequest {
+    pub vault_id: Uuid,
+    pub owner_device_id: Uuid,
+}
+
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorWorkerPrepareResponse {
+    pub operation_id: Uuid,
+    pub pairing: ComputerPairingQr,
+}
+
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorWorkerActivateRequest {
+    pub vault_id: Uuid,
+    pub operation_id: Uuid,
+    pub status: ComputerEnrollmentStatus,
+}
+
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorWorkerActivateResponse {
+    pub confirm: ComputerEnrollmentConfirmRequest,
+}
+
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorWorkerCompleteRequest {
+    pub vault_id: Uuid,
+    pub operation_id: Uuid,
+    pub admission: AdmissionComplete,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorWorkerCompleteResponse {
+    pub device_id: Uuid,
+    pub networks: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorWorkerCancelRequest {
+    pub vault_id: Uuid,
+    pub owner_device_id: Uuid,
+    pub invitation_id: Uuid,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorWorkerStatusRequest {
+    pub vault_id: Uuid,
+    pub device_id: Uuid,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorWorkerStatusResponse {
+    pub state: ConnectorStatusState,
+    pub networks: Vec<ConnectorWorkerNetworkDescriptor>,
+    pub waiting_devices: Vec<ConnectorWaitingDevice>,
+    pub accounts: Vec<ConnectorAccount>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorWorkerRevokeRequest {
+    pub vault_id: Uuid,
+    pub device_id: Uuid,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorWorkerLoginStartRequest {
+    pub vault_id: Uuid,
+    pub device_id: Uuid,
+    pub network: String,
+    pub flow: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorWorkerLoginStartResponse {
+    pub login_id: Uuid,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorWorkerLoginInputRequest {
+    pub vault_id: Uuid,
+    pub device_id: Uuid,
+    pub login_id: Uuid,
+    pub fields: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorWorkerLoginCancelRequest {
+    pub vault_id: Uuid,
+    pub device_id: Uuid,
+    pub login_id: Uuid,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorWorkerLoginStepsRequest {
+    pub vault_id: Uuid,
+    pub device_id: Uuid,
+    pub login_id: Uuid,
+    pub after: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorWorkerLoginStepsResponse {
+    pub steps: Vec<LoginStepEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorWorkerAccountsRequest {
+    pub vault_id: Uuid,
+    pub device_id: Uuid,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorWorkerAccountsResponse {
+    pub accounts: Vec<ConnectorAccount>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorWorkerLogoutRequest {
+    pub vault_id: Uuid,
+    pub device_id: Uuid,
+    pub network: String,
+    pub account_id: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,5 +544,118 @@ mod tests {
                 "state": "bad_credentials"
             }]})
         );
+    }
+}
+
+#[cfg(test)]
+mod worker_wire_tests {
+    use super::*;
+    use serde_json::json;
+
+    const VAULT: &str = "00000000-0000-0000-0000-000000000001";
+    const DEVICE: &str = "00000000-0000-0000-0000-000000000002";
+
+    fn round_trip<T>(value: &serde_json::Value) -> T
+    where
+        T: Serialize + serde::de::DeserializeOwned,
+    {
+        let parsed: T = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), *value);
+        parsed
+    }
+
+    #[test]
+    fn worker_requests_reject_unknown_and_camel_case_fields() {
+        let camel = json!({"vaultId": VAULT, "deviceId": DEVICE});
+        assert!(serde_json::from_value::<ConnectorWorkerRevokeRequest>(camel).is_err());
+        let extra = json!({"vault_id": VAULT, "device_id": DEVICE, "extra": true});
+        assert!(serde_json::from_value::<ConnectorWorkerRevokeRequest>(extra).is_err());
+        assert!(
+            serde_json::from_value::<ConnectorWorkerEmptyRequest>(json!({"x": 1})).is_err(),
+            "empty requests stay closed"
+        );
+    }
+
+    #[test]
+    fn networks_round_trip_with_snake_case_login_flows() {
+        let value = json!({"networks": [{
+            "id": "whatsapp",
+            "name": "WhatsApp",
+            "login_flows": [{"id": "qr", "label": "QR", "kind": "qr"}],
+            "send_supported": true
+        }]});
+        let parsed: ConnectorWorkerNetworksResponse = round_trip(&value);
+        assert_eq!(
+            parsed.networks[0].login_flows[0].kind,
+            ConnectorWorkerLoginFlowKind::Qr
+        );
+        assert!(serde_json::from_value::<ConnectorWorkerNetworksResponse>(json!({"networks": [{
+            "id": "whatsapp", "name": "WhatsApp", "login_flows": [{"id": "x", "label": "X", "kind": "sms"}], "send_supported": true
+        }]})).is_err());
+        assert!(
+            serde_json::from_value::<ConnectorWorkerNetworksResponse>(json!({"networks": [{
+                "id": "whatsapp", "name": "WhatsApp", "login_flows": []
+            }]}))
+            .is_err(),
+            "send_supported is required"
+        );
+    }
+
+    #[test]
+    fn enable_and_cancel_bodies_round_trip() {
+        let invitation = "00000000-0000-0000-0000-000000000004";
+        round_trip::<ConnectorWorkerPrepareRequest>(
+            &json!({"vault_id": VAULT, "owner_device_id": DEVICE}),
+        );
+        round_trip::<ConnectorWorkerCancelRequest>(&json!({
+            "vault_id": VAULT, "owner_device_id": DEVICE, "invitation_id": invitation
+        }));
+        round_trip::<ConnectorWorkerCompleteResponse>(&json!({
+            "device_id": DEVICE, "networks": ["whatsapp"]
+        }));
+    }
+
+    #[test]
+    fn status_accounts_and_logout_round_trip() {
+        round_trip::<ConnectorWorkerStatusRequest>(
+            &json!({"vault_id": VAULT, "device_id": DEVICE}),
+        );
+        round_trip::<ConnectorWorkerStatusResponse>(&json!({
+            "state": "waiting_for_devices",
+            "networks": [],
+            "waiting_devices": [{"id": DEVICE, "name": "Laptop"}],
+            "accounts": [{"network": "whatsapp", "accountId": "a1", "displayName": "Ana", "state": "connected"}]
+        }));
+        round_trip::<ConnectorWorkerAccountsRequest>(
+            &json!({"vault_id": VAULT, "device_id": DEVICE}),
+        );
+        round_trip::<ConnectorWorkerAccountsResponse>(&json!({"accounts": []}));
+        round_trip::<ConnectorWorkerLogoutRequest>(&json!({
+            "vault_id": VAULT, "device_id": DEVICE, "network": "whatsapp", "account_id": "a1"
+        }));
+        round_trip::<ConnectorWorkerRevokeRequest>(
+            &json!({"vault_id": VAULT, "device_id": DEVICE}),
+        );
+    }
+
+    #[test]
+    fn login_bodies_round_trip() {
+        let login = "00000000-0000-0000-0000-000000000005";
+        round_trip::<ConnectorWorkerLoginStartRequest>(&json!({
+            "vault_id": VAULT, "device_id": DEVICE, "network": "whatsapp", "flow": "qr"
+        }));
+        round_trip::<ConnectorWorkerLoginStartResponse>(&json!({"login_id": login}));
+        round_trip::<ConnectorWorkerLoginInputRequest>(&json!({
+            "vault_id": VAULT, "device_id": DEVICE, "login_id": login, "fields": {"phone": "+15550100"}
+        }));
+        round_trip::<ConnectorWorkerLoginCancelRequest>(&json!({
+            "vault_id": VAULT, "device_id": DEVICE, "login_id": login
+        }));
+        round_trip::<ConnectorWorkerLoginStepsRequest>(&json!({
+            "vault_id": VAULT, "device_id": DEVICE, "login_id": login, "after": 7
+        }));
+        round_trip::<ConnectorWorkerLoginStepsResponse>(&json!({"steps": [
+            {"seq": 1, "step": {"type": "wait"}}
+        ]}));
     }
 }

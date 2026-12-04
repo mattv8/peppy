@@ -20,6 +20,7 @@ http-body-util.workspace = true
 hyper = { version = "=1.11.1", features = ["server", "http1"] }
 hyper-util = { version = "=0.1.21", features = ["server", "tokio", "service"] }
 ipnet.workspace = true
+libc.workspace = true
 libsodium-rs.workspace = true
 reqwest = { workspace = true, features = ["json", "rustls-tls", "stream"] }
 rmcp = { version = "=3.9.0", features = ["server", "transport-streamable-http-server"] }

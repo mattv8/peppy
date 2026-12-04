@@ -449,8 +449,9 @@ mod tests {
         source.set_conversation_tone(seed, Some(42)).unwrap();
         source.activate_epoch(2).unwrap();
         source.set_conversation_tone(seed, None).unwrap();
-        let tones = source.pending_outbox().unwrap();
+        let tones = source.pending_outbox_without_capability().unwrap();
         assert_eq!(tones.len(), 2);
+        let winning_sequence = tones[1].producer_sequence.0;
         for (cursor, envelope) in tones.iter().enumerate() {
             target.ingest(envelope, Cursor(cursor as u64 + 1)).unwrap();
         }
@@ -505,9 +506,14 @@ mod tests {
             assert_eq!(learned, 1);
         }
         recovered.set_conversation_tone(seed, Some(43)).unwrap();
-        let next = recovered.pending_outbox().unwrap().pop().unwrap();
+        let next = recovered
+            .pending_outbox_without_capability()
+            .unwrap()
+            .pop()
+            .unwrap();
         assert!(next.compaction.unwrap().supersedes.iter().any(|reference| {
-            reference.producer_device_id == source_device_id && reference.producer_sequence.0 == 2
+            reference.producer_device_id == source_device_id
+                && reference.producer_sequence.0 == winning_sequence
         }));
     }
 

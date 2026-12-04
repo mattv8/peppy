@@ -9,5 +9,5 @@
     "skipLibCheck": true,
     "types": ["vitest/globals"]
   },
-  "include": ["src", "examples"]
+  "include": ["src", "test", "types"]
 }

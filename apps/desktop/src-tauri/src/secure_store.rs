@@ -37,6 +37,7 @@ enum SecureStoreOperation {
     PassthroughWrite,
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     PlatformUnsupported,
+    PluginStorageRoot,
     RecordEncode,
     RecordLimit,
 }
@@ -61,6 +62,7 @@ impl SecureStoreOperation {
         Self::PassthroughWrite,
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         Self::PlatformUnsupported,
+        Self::PluginStorageRoot,
         Self::RecordEncode,
         Self::RecordLimit,
     ];
@@ -83,6 +85,7 @@ impl SecureStoreOperation {
             Self::PassthroughWrite => "passthrough-write",
             #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
             Self::PlatformUnsupported => "platform-unsupported",
+            Self::PluginStorageRoot => "plugin-storage-root",
             Self::RecordEncode => "record-encode",
             Self::RecordLimit => "record-limit",
         }
@@ -607,6 +610,136 @@ mod keyring_store_tests {
             "OS secure storage is unavailable or denied access during keyring-read; Peppy cannot safely continue."
         );
         assert_ne!(entry.message, read.message);
+    }
+}
+
+/// The one secure-store record for the plugin storage root secret. Nothing else uses it.
+// Wired by the plugin lifecycle lane; unreferenced until then.
+#[allow(dead_code)]
+pub const PLUGIN_STORAGE_ROOT_ACCOUNT: &str = "plugins.storage-root.v1";
+
+/// Serializes creation of the root record. Held only around the create-if-absent sequence.
+static PLUGIN_STORAGE_ROOT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[allow(dead_code)] // wired by the plugin lifecycle lane
+/// Returns the 32-byte root that derives every plugin's storage key, creating it on first use.
+/// The first read is lock-free; a miss takes the account lock and reads again, so only one caller
+/// creates the record and every other caller reads back that same record. A present but malformed
+/// record fails closed and is never replaced.
+pub fn plugin_storage_root(store: &dyn SecretStore) -> BridgeResult<Zeroizing<[u8; 32]>> {
+    if let Some(existing) = store.get(PLUGIN_STORAGE_ROOT_ACCOUNT)? {
+        return plugin_storage_root_from_record(&existing);
+    }
+    let _creation = PLUGIN_STORAGE_ROOT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(existing) = store.get(PLUGIN_STORAGE_ROOT_ACCOUNT)? {
+        return plugin_storage_root_from_record(&existing);
+    }
+    let mut candidate = Zeroizing::new([0_u8; 32]);
+    getrandom::fill(candidate.as_mut_slice())
+        .map_err(|_| unavailable(SecureStoreOperation::PluginStorageRoot))?;
+    store.set(PLUGIN_STORAGE_ROOT_ACCOUNT, candidate.as_slice())?;
+    // Read back so the persisted record is the one every caller returns.
+    let stored = store
+        .get(PLUGIN_STORAGE_ROOT_ACCOUNT)?
+        .ok_or_else(|| unavailable(SecureStoreOperation::PluginStorageRoot))?;
+    plugin_storage_root_from_record(&stored)
+}
+
+#[allow(dead_code)] // wired by the plugin lifecycle lane
+fn plugin_storage_root_from_record(record: &[u8]) -> BridgeResult<Zeroizing<[u8; 32]>> {
+    let bytes: [u8; 32] = record
+        .try_into()
+        .map_err(|_| unavailable(SecureStoreOperation::PluginStorageRoot))?;
+    Ok(Zeroizing::new(bytes))
+}
+
+#[cfg(test)]
+mod plugin_storage_root_tests {
+    use super::{plugin_storage_root, MemoryStore, PLUGIN_STORAGE_ROOT_ACCOUNT};
+    use crate::error::BridgeResult;
+    use crate::secure_store::SecretStore;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+    use zeroize::Zeroizing;
+
+    /// Makes the first two reads wait for each other, so two callers both miss before either one
+    /// creates the record.
+    struct BarrierStore {
+        inner: MemoryStore,
+        reads: AtomicUsize,
+        misses: Barrier,
+    }
+
+    impl SecretStore for BarrierStore {
+        fn get(&self, account: &str) -> BridgeResult<Option<Zeroizing<Vec<u8>>>> {
+            let index = self.reads.fetch_add(1, Ordering::SeqCst);
+            let value = self.inner.get(account)?;
+            if index < 2 {
+                self.misses.wait();
+            }
+            Ok(value)
+        }
+
+        fn set(&self, account: &str, secret: &[u8]) -> BridgeResult<()> {
+            self.inner.set(account, secret)
+        }
+    }
+
+    #[test]
+    fn concurrent_first_use_returns_one_persisted_root() {
+        let store = Arc::new(BarrierStore {
+            inner: MemoryStore::default(),
+            reads: AtomicUsize::new(0),
+            misses: Barrier::new(2),
+        });
+        let callers: Vec<_> = (0..2)
+            .map(|_| {
+                let store = Arc::clone(&store);
+                std::thread::spawn(move || plugin_storage_root(store.as_ref()).unwrap())
+            })
+            .collect();
+        let roots: Vec<_> = callers
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        let persisted = store.get(PLUGIN_STORAGE_ROOT_ACCOUNT).unwrap().unwrap();
+        assert_eq!(*roots[0], *roots[1]);
+        assert_eq!(roots[0].as_slice(), persisted.as_slice());
+    }
+
+    #[test]
+    fn root_is_created_once_and_then_reused() {
+        let store = MemoryStore::default();
+        let first = plugin_storage_root(&store).unwrap();
+        let second = plugin_storage_root(&store).unwrap();
+        assert_eq!(*first, *second);
+        assert_ne!(*first, [0_u8; 32]);
+        assert_eq!(
+            store
+                .get(PLUGIN_STORAGE_ROOT_ACCOUNT)
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            first.as_slice()
+        );
+    }
+
+    #[test]
+    fn malformed_root_record_fails_closed_and_is_preserved() {
+        let store = MemoryStore::default();
+        store.set(PLUGIN_STORAGE_ROOT_ACCOUNT, b"short").unwrap();
+        let error = plugin_storage_root(&store).unwrap_err();
+        assert_eq!(error.code, "secure-store-unavailable");
+        assert_eq!(
+            store
+                .get(PLUGIN_STORAGE_ROOT_ACCOUNT)
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            b"short"
+        );
     }
 }
 

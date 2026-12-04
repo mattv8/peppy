@@ -1,0 +1,17 @@
+{
+  "id": "dev.peppy.hello",
+  "name": "Hello",
+  "version": "0.1.0",
+  "apiVersion": 1,
+  "description": "A sample plugin: a view, a conversation tab, a composer action and a settings section.",
+  "author": "Peppy",
+  "main": "main.js",
+  "permissions": ["conversations:list", "messages:read:open", "storage"],
+  "origins": [],
+  "contributes": {
+    "views": [{ "id": "hello", "title": "Hello", "icon": "sparkles" }],
+    "conversationTabs": [{ "id": "notes", "title": "Notes" }],
+    "composerActions": [{ "id": "greet", "title": "Greetings", "icon": "sparkles" }],
+    "settings": { "title": "Hello" }
+  }
+}

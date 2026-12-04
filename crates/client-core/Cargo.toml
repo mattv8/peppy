@@ -13,6 +13,10 @@ name = "integration"
 path = "tests/integration.rs"
 
 [[test]]
+name = "networks_records"
+path = "tests/networks_records.rs"
+
+[[test]]
 name = "epoch_anchor"
 path = "tests/epoch_anchor.rs"
 

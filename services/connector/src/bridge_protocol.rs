@@ -122,6 +122,7 @@ pub struct NetworkDescriptor {
     pub id: String,
     pub name: String,
     pub login_flows: Vec<LoginFlow>,
+    pub send_supported: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

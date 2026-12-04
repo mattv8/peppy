@@ -1402,7 +1402,7 @@ mod tests {
 
         runtime.sync_once().await.unwrap();
         assert_eq!(runtime.state().await, RuntimeState::Online);
-        assert_eq!(fixture.lock().unwrap().events.len(), 1);
+        assert_eq!(fixture.lock().unwrap().events.len(), 2);
         server.abort();
     }
 
@@ -1434,7 +1434,7 @@ mod tests {
                     .count(),
                 1
             );
-            assert_eq!(posted_envelope_ids(&fixture).len(), 2);
+            assert_eq!(posted_envelope_ids(&fixture).len(), 4);
             assert!(!runtime.client.pending_downloads().unwrap().is_empty());
             assert_eq!(runtime.client.pending_uploads().unwrap().len(), 1);
             assert!(runtime.client.pending_outbox_batch(100).unwrap().is_empty());
@@ -1448,7 +1448,7 @@ mod tests {
                 1,
                 "the independent text is posted exactly once"
             );
-            assert_eq!(posted_envelope_ids(&fixture).len(), 2);
+            assert_eq!(posted_envelope_ids(&fixture).len(), 4);
             assert!(!runtime.client.pending_downloads().unwrap().is_empty());
             server.abort();
         }
@@ -1465,7 +1465,7 @@ mod tests {
 
             assert!(matches!(runtime.sync_once().await, Err(RuntimeError::Sync)));
             assert_eq!(runtime.state().await, RuntimeState::Offline);
-            assert_eq!(posted_envelope_ids(&fixture).len(), 1);
+            assert_eq!(posted_envelope_ids(&fixture).len(), 2);
             assert!(!posted_envelope_ids(&fixture).contains(&text_id));
             assert_eq!(
                 runtime.client.pending_outbox_batch(1).unwrap()[0]
@@ -1488,7 +1488,7 @@ mod tests {
 
         assert!(matches!(runtime.sync_once().await, Err(RuntimeError::Sync)));
         assert_eq!(runtime.state().await, RuntimeState::Offline);
-        assert_eq!(posted_envelope_ids(&fixture).len(), 1);
+        assert_eq!(posted_envelope_ids(&fixture).len(), 2);
         assert!(!posted_envelope_ids(&fixture).contains(&text_id));
         assert_eq!(
             runtime.client.pending_outbox_batch(1).unwrap()[0]
@@ -1511,7 +1511,7 @@ mod tests {
 
         assert!(matches!(runtime.sync_once().await, Err(RuntimeError::Sync)));
         assert_eq!(runtime.state().await, RuntimeState::Offline);
-        assert_eq!(posted_envelope_ids(&fixture).len(), 1);
+        assert_eq!(posted_envelope_ids(&fixture).len(), 2);
         assert!(!posted_envelope_ids(&fixture).contains(&text_id));
         assert_eq!(
             runtime.client.pending_outbox_batch(1).unwrap()[0]
@@ -1557,7 +1557,7 @@ mod tests {
         runtime.sync_once().await.unwrap();
 
         assert_eq!(runtime.state().await, RuntimeState::Online);
-        assert_eq!(fixture.lock().unwrap().events.len(), 1);
+        assert_eq!(fixture.lock().unwrap().events.len(), 2);
         assert!(runtime.client.pending_uploads().unwrap().is_empty());
         assert!(runtime.client.pending_outbox_batch(100).unwrap().is_empty());
         server.abort();
@@ -1627,7 +1627,7 @@ mod tests {
         .await
         .expect("an eligible sealed envelope schedules a later pass");
         runtime.sync_once().await.unwrap();
-        assert_eq!(fixture.lock().unwrap().events.len(), 101);
+        assert_eq!(fixture.lock().unwrap().events.len(), 102);
         server.abort();
     }
 
@@ -1666,7 +1666,7 @@ mod tests {
 
         release_read.notify_one();
         reader.await.unwrap();
-        wait_for_events(&fixture, 101).await;
+        wait_for_events(&fixture, 102).await;
         let published = fixture
             .lock()
             .unwrap()
@@ -1676,7 +1676,7 @@ mod tests {
             .collect::<HashSet<_>>();
         assert_eq!(
             published.len(),
-            101,
+            102,
             "an envelope was published more than once"
         );
         registry.shutdown().await;
@@ -1772,7 +1772,7 @@ mod tests {
         .expect("held-only publication pass did not settle");
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(fixture.lock().unwrap().sync_passes, 1);
-        assert_eq!(fixture.lock().unwrap().events.len(), 0);
+        assert_eq!(fixture.lock().unwrap().events.len(), 1);
         assert_eq!(runtime.client.pending_outbox_batch(1).unwrap().len(), 0);
         assert_eq!(runtime.client.pending_uploads().unwrap().len(), 1);
         registry.shutdown().await;

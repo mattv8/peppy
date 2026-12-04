@@ -1244,6 +1244,9 @@ mod tests {
                  DROP TRIGGER addresses_search_update;
                  DROP TRIGGER addresses_search_delete;
                   DROP INDEX messages_search_metadata;
+                  DROP TRIGGER network_messages_search_insert;
+                  DROP TRIGGER network_messages_search_update;
+                  DROP TRIGGER network_messages_search_delete;
                   DROP TABLE local_search_fts;
                    DROP TABLE rcs_mapping_proofs;
                    DROP TABLE rcs_conversation_mappings;

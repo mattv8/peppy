@@ -120,6 +120,8 @@ fn config() -> Config {
         relay_url: None,
         mcp_worker_url: None,
         mcp_worker_token_file: None,
+        connector_worker_url: None,
+        connector_worker_token_file: None,
         web_client: None,
         web_live_trusted_origin: None,
     }
@@ -349,6 +351,7 @@ async fn route_authority_inventory_is_complete_and_device_routes_reject_bad_bear
         (Method::GET, "/v1/vault".to_owned()),
         (Method::GET, "/v1/devices".to_owned()),
         (Method::GET, "/v1/mcp/device".to_owned()),
+        (Method::GET, "/v1/connectors".to_owned()),
         (Method::GET, "/v1/devices/self/push-config".to_owned()),
         (Method::GET, "/v1/attachments/storage/status".to_owned()),
         (Method::GET, "/v1/account/access".to_owned()),
@@ -682,6 +685,80 @@ async fn route_authority_inventory_is_complete_and_device_routes_reject_bad_bear
         ),
     ];
     for (method, path, body) in owner_mcp_routes {
+        covered.insert(route_key(method.as_str(), &path));
+        for credential in [None, Some("Bearer malformed")] {
+            let (status, _) = authority_request_body(
+                app.clone(),
+                method.clone(),
+                &path,
+                credential,
+                body.to_string(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+        }
+    }
+    // Owner connector routes authenticate the same way as the owner MCP routes above.
+    let owner_connector_routes = [
+        (Method::GET, "/v1/connectors/accounts".to_owned(), json!({})),
+        (
+            Method::POST,
+            format!("/v1/connectors/accounts/{attachment}/{device}/logout"),
+            json!({}),
+        ),
+        (
+            Method::GET,
+            format!("/v1/connectors/login/{attachment}/steps?after=0"),
+            json!({}),
+        ),
+        (
+            Method::POST,
+            "/v1/connectors/device/prepare".to_owned(),
+            json!({}),
+        ),
+        (
+            Method::POST,
+            "/v1/connectors/device/activate".to_owned(),
+            json!({
+                "operation_id": attachment,
+                "status": {
+                    "state": "approved", "expires_in_seconds": 60,
+                    "transcript": null, "encrypted_key_package": null,
+                    "transfer_nonce": null, "owner_proof": null,
+                },
+            }),
+        ),
+        (
+            Method::POST,
+            "/v1/connectors/device/complete".to_owned(),
+            json!({
+                "operation_id": attachment,
+                "admission": {
+                    "vault_id": attachment, "device_id": device, "role": "device",
+                    "material": {
+                        "profile": {}, "check_header": "check", "fingerprint": "11".repeat(32),
+                        "key_epoch": 1, "admission_public_key": "key",
+                    },
+                },
+            }),
+        ),
+        (
+            Method::POST,
+            "/v1/connectors/login/start".to_owned(),
+            json!({"network": "telegram", "flow": "qr"}),
+        ),
+        (
+            Method::POST,
+            format!("/v1/connectors/login/{attachment}/cancel"),
+            json!({}),
+        ),
+        (
+            Method::POST,
+            format!("/v1/connectors/login/{attachment}/input"),
+            json!({"fields": {"code": "12345"}}),
+        ),
+    ];
+    for (method, path, body) in owner_connector_routes {
         covered.insert(route_key(method.as_str(), &path));
         for credential in [None, Some("Bearer malformed")] {
             let (status, _) = authority_request_body(

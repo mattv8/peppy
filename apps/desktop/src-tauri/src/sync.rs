@@ -4536,6 +4536,7 @@ mod first_snapshot_tests {
         let (origin, seen) =
             crate::contacts::tests::mock_server(|method, path, _| match (method, path) {
                 ("POST", "/v1/commands") => (200, "{}".into()),
+                ("POST", "/v1/events") => (200, "{}".into()),
                 _ => (404, r#"{"code":"unsupported"}"#.into()),
             })
             .await;
@@ -4592,6 +4593,7 @@ mod first_snapshot_tests {
         let session = Arc::new(crate::tests::open_deferred(&fixture, &fixture.binding, &[]));
         crate::tests::unlock(&session, &fixture);
         while session.client.recover_decoder_page(1).unwrap().is_some() {}
+        let baseline = session.client.pending_outbox().unwrap();
         session
             .client
             .queue_send(
@@ -4606,7 +4608,7 @@ mod first_snapshot_tests {
                 },
             )
             .unwrap();
-        let before = session.client.pending_outbox().unwrap();
+        let before = crate::tests::queued_since(&session.client, &baseline);
         assert_eq!(before.len(), 1);
         crate::attachment_retention::negotiate(&session)
             .await
@@ -4615,9 +4617,12 @@ mod first_snapshot_tests {
         work_round(&session).await.unwrap();
 
         // Pins current behaviour of review finding D-29; flip this assertion when the fix is authorized.
+        // The rejected send stops the round, so the capability record queued before it stays too.
         let after = session.client.pending_outbox().unwrap();
-        assert_eq!(after.len(), 1);
-        assert_eq!(after[0].envelope_id, before[0].envelope_id);
+        assert_eq!(after.len(), baseline.len() + before.len());
+        assert!(after
+            .iter()
+            .any(|envelope| envelope.envelope_id == before[0].envelope_id));
         assert_eq!(
             seen.lock()
                 .unwrap()

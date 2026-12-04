@@ -197,6 +197,8 @@ fn config(_pool: PgPool) -> Config {
         relay_url: None,
         mcp_worker_url: None,
         mcp_worker_token_file: None,
+        connector_worker_url: None,
+        connector_worker_token_file: None,
         web_client: None,
         web_live_trusted_origin: None,
     }

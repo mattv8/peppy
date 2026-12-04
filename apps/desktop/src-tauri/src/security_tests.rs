@@ -4,7 +4,7 @@ use crate::{
     secure_store::{MemoryStore, SecretStore},
     session::Session,
     sync::{self, classify, next_backoff, Failure, MediaOutcome, STABLE_CONNECTION},
-    tests::{fixture_at, gateway, input, noop, open, routed, Fixture, PHRASE},
+    tests::{fixture_at, gateway, input, noop, open, queued_since, routed, Fixture, PHRASE},
     AppState, PreparedPublicCopy,
 };
 use axum::{
@@ -2257,19 +2257,23 @@ async fn transient_media_errors_are_retried_and_not_cached() {
     let reply = Arc::new(AtomicU16::new(503));
     let reserves = Arc::new(AtomicUsize::new(0));
     let (r, n) = (reply.clone(), reserves.clone());
-    let router = Router::new().route(
-        "/v1/attachments/reserve",
-        post(move || {
-            let (r, n) = (r.clone(), n.clone());
-            async move {
-                n.fetch_add(1, Ordering::SeqCst);
-                (
-                    StatusCode::from_u16(r.load(Ordering::SeqCst)).unwrap(),
-                    Json(json!({"code":"busy"})),
-                )
-            }
-        }),
-    );
+    let router = Router::new()
+        .route(
+            "/v1/attachments/reserve",
+            post(move || {
+                let (r, n) = (r.clone(), n.clone());
+                async move {
+                    n.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::from_u16(r.load(Ordering::SeqCst)).unwrap(),
+                        Json(json!({"code":"busy"})),
+                    )
+                }
+            }),
+        )
+        // The device's capability record is the first queued event (ADR A4); accept it so the outbox
+        // reaches the attachment upload.
+        .route("/v1/events", post(|| async { StatusCode::OK }));
     let origin = serve(router).await;
     let f = fixture_at(&origin);
     let session = Arc::new(open(&f, &f.binding, &[]));
@@ -2649,6 +2653,7 @@ fn send_rejects_a_draft_from_another_conversation_without_mutation() {
         s.gateways = vec![gateway(&gateway_id, true, false)];
         s.gateways_known = true;
     });
+    let before = session.client.pending_outbox().unwrap();
     let victim = session
         .save_draft(&input("draft-new", "", "secret", &["+15555550100"], "0"))
         .unwrap();
@@ -2679,7 +2684,7 @@ fn send_rejects_a_draft_from_another_conversation_without_mutation() {
     assert_eq!(stored.text, "secret");
     assert!(stored.route.is_none(), "route not persisted");
     assert!(
-        session.client.pending_outbox_batch(10).unwrap().is_empty(),
+        queued_since(&session.client, &before).is_empty(),
         "nothing queued"
     );
     // The legitimate send for the matching conversation still works.

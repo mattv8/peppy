@@ -1,6 +1,7 @@
 mod account_access;
 pub(crate) mod admission;
 mod attachments;
+mod connectors;
 mod drafts;
 mod instance;
 mod key_profiles;
@@ -486,6 +487,7 @@ pub(super) struct ApiState {
     pub(super) mcp_worker: Option<McpWorkerClient>,
     pub(super) enrollment_authorization: Arc<dyn EnrollmentAuthorization>,
     pub(super) mcp_consent_origin: Option<String>,
+    pub(super) connector_worker: Option<connectors::ConnectorWorkerClient>,
 }
 
 #[derive(Clone)]
@@ -664,6 +666,7 @@ pub(crate) struct Maintenance {
     options: TransportOptions,
     relay_url: Option<url::Url>,
     mcp_worker: Option<McpWorkerClient>,
+    connector_worker: Option<connectors::ConnectorWorkerClient>,
 }
 
 impl Maintenance {
@@ -672,6 +675,7 @@ impl Maintenance {
         spawn_instance_maintenance(self.db.clone());
         mcp::spawn_oauth_maintenance(self.db.clone());
         mcp::spawn_cleanup_maintenance(self.db.clone(), self.mcp_worker.clone());
+        connectors::spawn_cleanup_maintenance(self.db.clone(), self.connector_worker.clone());
         if let Some(relay_url) = self.relay_url {
             spawn_wake_maintenance(self.db, &self.committed, relay_url);
         }
@@ -833,6 +837,11 @@ fn build_router_with_live_backend(
                 .build()
                 .expect("fixed worker client configuration is valid"),
         });
+    let connector_worker = match config.as_ref() {
+        Some(config) => connectors::ConnectorWorkerClient::from_config(config)
+            .map_err(|_| "connector worker configuration is invalid")?,
+        None => None,
+    };
     let mcp_consent_origin = config.as_ref().and_then(|config| {
         let api = config.public_api_url.as_ref()?;
         let web = config.web_client.as_ref()?;
@@ -900,6 +909,7 @@ fn build_router_with_live_backend(
         )
         .route("/v1/devices", get(devices))
         .merge(mcp::routes())
+        .merge(connectors::routes())
         .route(
             "/v1/capabilities",
             get(capabilities).post(update_capabilities),
@@ -1047,6 +1057,7 @@ fn build_router_with_live_backend(
         mcp_worker: mcp_worker.clone(),
         enrollment_authorization: enrollment_authorization.clone(),
         mcp_consent_origin,
+        connector_worker: connector_worker.clone(),
     };
     #[cfg(test)]
     if let Some(observer) = live_state_observer {
@@ -1117,6 +1128,7 @@ fn build_router_with_live_backend(
             options,
             relay_url,
             mcp_worker: mcp_worker.clone(),
+            connector_worker,
         },
     ))
 }
@@ -1924,6 +1936,9 @@ async fn revoke_device_transaction(
     revoke_mcp_device(tx, vault_id, device_id, has_worker)
         .await
         .map_err(|error| database_unavailable(&error, mcp_device))?;
+    revoke_connector_device(tx, vault_id, device_id)
+        .await
+        .map_err(|error| database_unavailable(&error, "revoke_connector_device"))?;
     sqlx::query(
         "UPDATE device_credentials SET revoked_at=now() WHERE vault_id=$1 AND device_id=$2",
     )
@@ -2529,6 +2544,22 @@ async fn revoke_device(
     crate::presence::revoke_best_effort(&s.db, p.vault, device_id).await;
     let _ = s.presence_changed.send(p.vault);
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Marks the connector device for worker cleanup. The cleanup loop calls the worker's revoke.
+async fn revoke_connector_device(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    vault_id: Uuid,
+    device_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE connector_devices SET cleanup_pending=TRUE WHERE vault_id=$1 AND device_id=$2",
+    )
+    .bind(vault_id)
+    .bind(device_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 async fn revoke_mcp_device(

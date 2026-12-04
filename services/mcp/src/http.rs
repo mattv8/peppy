@@ -918,7 +918,7 @@ mod tests {
         let refused = call.await.unwrap();
         assert!(matches!(refused, Err(ToolError::Revoked)), "{refused:?}");
         assert_eq!(revoke.await.unwrap(), StatusCode::NO_CONTENT);
-        assert_eq!(stack.runtime.client().pending_outbox_count().unwrap(), 0);
+        assert_eq!(stack.runtime.client().pending_outbox_count().unwrap(), 1);
     }
 
     #[tokio::test]
@@ -944,7 +944,7 @@ mod tests {
         .await
         .unwrap();
         let message_id = queued_message_id(&queued);
-        assert_eq!(stack.runtime.client().pending_outbox_count().unwrap(), 1);
+        assert_eq!(stack.runtime.client().pending_outbox_count().unwrap(), 2);
 
         assert_eq!(
             post_revoke_grant(stack.control.clone(), stack.token.clone(), grant).await,
@@ -975,7 +975,7 @@ mod tests {
         )
         .await;
         assert!(matches!(fresh, Err(ToolError::Revoked)), "{fresh:?}");
-        assert_eq!(stack.runtime.client().pending_outbox_count().unwrap(), 1);
+        assert_eq!(stack.runtime.client().pending_outbox_count().unwrap(), 2);
     }
 
     #[tokio::test]

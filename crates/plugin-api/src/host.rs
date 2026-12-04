@@ -51,6 +51,18 @@ pub struct HostError {
 
 pub trait HostDispatcher: Send + Sync {
     fn call(&self, ctx: &CallContext, method: &str, args: Value) -> Result<Value, HostError>;
+
+    /// Runs one host method under the invocation's deadline. The default ignores the deadline; a
+    /// dispatcher that can overrun it must check `deadline` before any side effect.
+    fn call_with_deadline(
+        &self,
+        ctx: &CallContext,
+        method: &str,
+        args: Value,
+        _deadline: std::time::Instant,
+    ) -> Result<Value, HostError> {
+        self.call(ctx, method, args)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

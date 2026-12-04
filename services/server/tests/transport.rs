@@ -278,6 +278,8 @@ impl TestServer {
                     web_live_trusted_origin: None,
                     mcp_worker_url: None,
                     mcp_worker_token_file: None,
+                    connector_worker_url: None,
+                    connector_worker_token_file: None,
                 };
                 peppy_server::ServerBuilder::new(config, server_pool)
                     .build()
@@ -663,6 +665,8 @@ async fn both_device_revocation_routes_schedule_worker_grant_fences() {
             web_live_trusted_origin: None,
             mcp_worker_url: Some(Url::parse(&format!("http://{worker_addr}/")).unwrap()),
             mcp_worker_token_file: Some(control_token.path().into()),
+            connector_worker_url: None,
+            connector_worker_token_file: None,
         };
         let app = peppy_server::ServerBuilder::new(config, server.pool.clone())
             .build()
@@ -4567,6 +4571,21 @@ async fn publish(server: &TestServer, producer: &CoreClient) {
     }
 }
 
+/// Publishes the producer's setup records before a scenario's own records: its
+/// `network_records_capability`, queued at unlock (ADR A4). Returns the cursor they end at, the
+/// offset of every expectation the scenario makes.
+async fn publish_setup(server: &TestServer, producer: &CoreClient) -> u64 {
+    publish(server, producer).await;
+    let (status, start) = server.get(&server.owner_token, "/v1/snapshot").await;
+    assert_eq!(status, StatusCode::OK, "{start}");
+    let setup = cursor_of(&start["high_water_cursor"]);
+    assert_eq!(
+        setup, 1,
+        "the capability record is the producer's only setup record"
+    );
+    setup
+}
+
 /// Pulls `/v1/events` from `after` to the end, as a device does: `(cursor, envelope JSON)`.
 async fn fetch_events(server: &TestServer, after: u64) -> Vec<(u64, Vec<u8>)> {
     let mut events = Vec::new();
@@ -4832,6 +4851,7 @@ async fn verified_resync_downloads_only_the_records_the_journal_lacks() {
     let producer = real.open("producer.db", server.owner_device);
     let held_device = real.open("held.db", Uuid::new_v4());
     let fresh = real.open("fresh.db", Uuid::new_v4());
+    let setup = publish_setup(server, &producer).await;
 
     for i in 0..6 {
         producer
@@ -4840,9 +4860,11 @@ async fn verified_resync_downloads_only_the_records_the_journal_lacks() {
     }
     publish(server, &producer).await;
     let held = fetch_events(server, 0).await;
+    // The setup capability, then six held records.
+    let held_through = setup + 6;
     assert_eq!(
         held.iter().map(|event| event.0).collect::<Vec<_>>(),
-        (1..=6).collect::<Vec<_>>()
+        (1..=held_through).collect::<Vec<_>>()
     );
     journal(&held_device, &held, |_| true);
     held_device.apply_pending(100).unwrap();
@@ -4854,28 +4876,29 @@ async fn verified_resync_downloads_only_the_records_the_journal_lacks() {
             .unwrap();
     }
     publish(server, &producer).await;
-    expire_cursor(server, 6, 10).await;
+    expire_cursor(server, held_through as i64, (setup + 10) as i64).await;
 
     let (status, start) = server.get(&server.owner_token, "/v1/snapshot").await;
     assert_eq!(status, StatusCode::OK, "{start}");
     assert_eq!(start["manifest_supported"], true);
     assert_eq!(start["max_manifest_page_size"], 5_000);
-    assert_eq!(start["high_water_cursor"], "10");
-    assert_eq!(start["record_count"], "10");
+    assert_eq!(start["high_water_cursor"], (setup + 10).to_string());
+    assert_eq!(start["record_count"], (setup + 10).to_string());
 
     let trace = resync_through_manifest(server, &held_device, 4).await;
-    assert_eq!(trace.listed(), (1..=10).collect::<Vec<_>>());
+    assert_eq!(trace.listed(), (1..=setup + 10).collect::<Vec<_>>());
     assert!(trace.entries.iter().all(|entry| !entry.1 && !entry.2));
-    assert_eq!(trace.pages, vec![(0, 0), (4, 2), (8, 2)]);
+    // Pages start at 0, 4 and 8. The missing run is the last four records.
+    assert_eq!(trace.pages, vec![(0, 0), (4, 1), (8, 3)]);
     assert_eq!(
         trace.downloaded,
-        vec![7, 8, 9, 10],
+        (setup + 7..=setup + 10).collect::<Vec<_>>(),
         "exactly the M records the journal lacks"
     );
 
     full_import(server, &fresh, &start).await;
     assert_eq!(observed(&held_device), observed(&fresh));
-    assert_eq!(observed(&held_device)["receive_cursor"], 10);
+    assert_eq!(observed(&held_device)["receive_cursor"], setup + 10);
     assert_eq!(
         observed(&held_device)["notifications"]["notifications"]
             .as_array()
@@ -4894,6 +4917,7 @@ async fn verified_resync_downloads_flagged_held_records_and_matches_a_full_impor
     let held_device = real.open("held.db", Uuid::new_v4());
     let fresh = real.open("fresh.db", Uuid::new_v4());
     enable_compaction(server, &producer).await;
+    let setup = publish_setup(server, &producer).await;
 
     // Held: a superseding chain, its compaction removal (flag bit 0), and an origin-tagged
     // record (flag bit 1). This core never produces origin tags, so the server fixture supplies
@@ -4917,10 +4941,12 @@ async fn verified_resync_downloads_flagged_held_records_and_matches_a_full_impor
     );
     let (status, accepted) = server.post(&gateway.token, "/v1/events", &tagged).await;
     assert_eq!(status, StatusCode::OK, "{accepted}");
-    assert_eq!(accepted["cursor"], "5");
+    // The removal is the record after the three captures; the tagged record follows it.
+    assert_eq!(accepted["cursor"], (setup + 5).to_string());
 
     let held = fetch_events(server, 0).await;
-    assert_eq!(held.len(), 5);
+    let held_through = setup + 5;
+    assert_eq!(held.len() as u64, held_through);
     journal(&held_device, &held, |_| true);
     held_device.apply_pending(100).unwrap();
 
@@ -4930,25 +4956,30 @@ async fn verified_resync_downloads_flagged_held_records_and_matches_a_full_impor
             .unwrap();
     }
     publish(server, &producer).await;
-    expire_cursor(server, 5, 7).await;
+    expire_cursor(server, held_through as i64, (setup + 7) as i64).await;
 
     let (_, start) = server.get(&server.owner_token, "/v1/snapshot").await;
-    let served = served_cut(server, 7, cursor_of(&start["compaction_generation"])).await;
+    let served = served_cut(
+        server,
+        setup + 7,
+        cursor_of(&start["compaction_generation"]),
+    )
+    .await;
     let flagged: Vec<u64> = served
         .iter()
         .filter(|(_, envelope)| is_flagged(envelope))
         .map(|(cursor, _)| *cursor)
         .collect();
     assert!(
-        flagged.contains(&4),
+        flagged.contains(&(setup + 4)),
         "removal must carry compaction: {flagged:?}"
     );
     assert!(
-        flagged.contains(&5),
+        flagged.contains(&(setup + 5)),
         "tagged record must carry origin_tag: {flagged:?}"
     );
     let held_cursors: Vec<u64> = held.iter().map(|event| event.0).collect();
-    let expected_downloads: Vec<u64> = (1..=7)
+    let expected_downloads: Vec<u64> = (1..=setup + 7)
         .filter(|cursor| !held_cursors.contains(cursor) || flagged.contains(cursor))
         .collect();
 
@@ -4970,7 +5001,7 @@ async fn verified_resync_downloads_flagged_held_records_and_matches_a_full_impor
 
     full_import(server, &fresh, &start).await;
     assert_eq!(observed(&held_device), observed(&fresh));
-    assert_eq!(observed(&held_device)["receive_cursor"], 7);
+    assert_eq!(observed(&held_device)["receive_cursor"], setup + 7);
     real.server.shutdown().await;
 }
 
@@ -4982,6 +5013,7 @@ async fn verified_resync_after_compaction_omits_compacted_cursors_and_fences_the
     let held_device = real.open("held.db", Uuid::new_v4());
     let fresh = real.open("fresh.db", Uuid::new_v4());
     enable_compaction(server, &producer).await;
+    let setup = publish_setup(server, &producer).await;
 
     for text in ["10%", "50%", "90%"] {
         producer
@@ -4991,8 +5023,10 @@ async fn verified_resync_after_compaction_omits_compacted_cursors_and_fences_the
     publish(server, &producer).await;
     producer.remove_notification("progress", "i").unwrap();
     publish(server, &producer).await;
+    // The setup capability, three captures and the removal.
     let held = fetch_events(server, 0).await;
-    assert_eq!(held.len(), 4);
+    let held_through = setup + 4;
+    assert_eq!(held.len() as u64, held_through);
     journal(&held_device, &held, |_| true);
     held_device.apply_pending(100).unwrap();
 
@@ -5002,9 +5036,9 @@ async fn verified_resync_after_compaction_omits_compacted_cursors_and_fences_the
             .unwrap();
     }
     publish(server, &producer).await;
-    expire_cursor(server, 4, 6).await;
+    expire_cursor(server, held_through as i64, (setup + 6) as i64).await;
 
-    // Cursors 1..=3 are superseded by the removal and sit below the floor: compaction deletes them.
+    // The three captures sit below the floor, superseded by the removal: compaction deletes them.
     assert!(compact_records(&server.pool).await.unwrap() > 0);
     let remaining: Vec<i64> = sqlx::query_scalar(
         "SELECT cursor FROM encrypted_records WHERE vault_id=$1 ORDER BY cursor",
@@ -5013,22 +5047,28 @@ async fn verified_resync_after_compaction_omits_compacted_cursors_and_fences_the
     .fetch_all(&server.pool)
     .await
     .unwrap();
-    assert_eq!(remaining, vec![4, 5, 6]);
+    let setup_i = setup as i64;
+    assert_eq!(
+        remaining,
+        vec![setup_i, setup_i + 4, setup_i + 5, setup_i + 6],
+        "the capability, the removal and the two later records remain"
+    );
 
     let (_, start) = server.get(&server.owner_token, "/v1/snapshot").await;
     assert_eq!(start["compaction_generation"], "1");
-    assert_eq!(start["record_count"], "3");
+    assert_eq!(start["record_count"], "4");
     // A request carrying the old generation is refused with the same resync body as records.
+    let high = setup + 6;
     let (records_status, records_resync) = server
         .get(
             &server.owner_token,
-            "/v1/snapshot/records?high_water=6&compaction_generation=0&after=0",
+            &format!("/v1/snapshot/records?high_water={high}&compaction_generation=0&after=0"),
         )
         .await;
     let (manifest_status, manifest_resync) = server
         .get(
             &server.owner_token,
-            "/v1/snapshot/manifest?high_water=6&compaction_generation=0&after=0",
+            &format!("/v1/snapshot/manifest?high_water={high}&compaction_generation=0&after=0"),
         )
         .await;
     assert_eq!(records_status, StatusCode::CONFLICT);
@@ -5039,15 +5079,19 @@ async fn verified_resync_after_compaction_omits_compacted_cursors_and_fences_the
     let trace = resync_through_manifest(server, &held_device, 2).await;
     assert_eq!(
         trace.listed(),
-        vec![4, 5, 6],
-        "compacted cursors 1..=3 must be absent"
+        vec![setup, setup + 4, setup + 5, setup + 6],
+        "compacted cursors must be absent"
     );
-    assert_eq!(trace.pages, vec![(0, 2), (5, 1)]);
-    assert_eq!(trace.downloaded, vec![4, 5, 6]);
+    assert_eq!(trace.pages, vec![(0, 1), (setup + 4, 2)]);
+    assert_eq!(
+        trace.downloaded,
+        vec![setup + 4, setup + 5, setup + 6],
+        "the removal is flagged, so it is downloaded even though the journal holds it"
+    );
 
     full_import(server, &fresh, &start).await;
     assert_eq!(observed(&held_device), observed(&fresh));
-    assert_eq!(observed(&held_device)["receive_cursor"], 6);
+    assert_eq!(observed(&held_device)["receive_cursor"], setup + 6);
     real.server.shutdown().await;
 }
 
@@ -5058,6 +5102,7 @@ async fn verified_resync_pages_missing_runs_across_manifest_boundaries() {
     let producer = real.open("producer.db", server.owner_device);
     let held_device = real.open("held.db", Uuid::new_v4());
     let fresh = real.open("fresh.db", Uuid::new_v4());
+    let setup = publish_setup(server, &producer).await;
 
     for i in 0..12 {
         producer
@@ -5066,27 +5111,51 @@ async fn verified_resync_pages_missing_runs_across_manifest_boundaries() {
     }
     publish(server, &producer).await;
     let events = fetch_events(server, 0).await;
-    assert_eq!(events.len(), 12);
-    // Held cursors leave gaps: missing 2..=4, 7 and 12.
-    let held = [1, 5, 6, 8, 9, 10, 11];
+    assert_eq!(events.len() as u64, setup + 12);
+    // Held cursors leave gaps. Missing: setup+2..=setup+4, setup+7 and setup+12. Setup is held.
+    let held = [
+        setup,
+        setup + 1,
+        setup + 5,
+        setup + 6,
+        setup + 8,
+        setup + 9,
+        setup + 10,
+        setup + 11,
+    ];
     journal(&held_device, &events, |cursor| held.contains(&cursor));
-    expire_cursor(server, 1, 12).await;
+    expire_cursor(server, (setup + 1) as i64, (setup + 12) as i64).await;
 
-    // With limit 3, the page after 0 is [1 held, 2 and 3 missing]: its missing run 2..=3 ends at
-    // the page boundary. The page after 3 is [4 missing, 5 and 6 held]: the run 2..=4 spans two
-    // manifest pages. Held 5 and 6 are ignored until the host asks again from cursor 4.
+    // With limit 3, the page after 0 is [setup held, setup+1 held, setup+2 missing]: its missing
+    // run ends at the page boundary. The page after setup+2 is [setup+3 and setup+4 missing,
+    // setup+5 held]: the run spans two manifest pages. Held records after a missing run are
+    // ignored until the host asks again from the run's end.
     let trace = resync_through_manifest(server, &held_device, 3).await;
-    assert_eq!(trace.pages, vec![(0, 2), (3, 1), (4, 1), (7, 0), (10, 1)]);
+    assert_eq!(
+        trace.pages,
+        vec![
+            (0, 1),
+            (setup + 2, 2),
+            (setup + 4, 1),
+            (setup + 7, 0),
+            (setup + 10, 1)
+        ]
+    );
     assert_eq!(
         trace.listed(),
-        vec![1, 2, 3, 4, 5, 6, 5, 6, 7, 8, 9, 10, 11, 12]
+        (setup..=setup + 5)
+            .chain(setup + 5..=setup + 12)
+            .collect::<Vec<_>>()
     );
-    assert_eq!(trace.downloaded, vec![2, 3, 4, 7, 12]);
+    assert_eq!(
+        trace.downloaded,
+        vec![setup + 2, setup + 3, setup + 4, setup + 7, setup + 12]
+    );
 
     let (_, start) = server.get(&server.owner_token, "/v1/snapshot").await;
     full_import(server, &fresh, &start).await;
     assert_eq!(observed(&held_device), observed(&fresh));
-    assert_eq!(observed(&held_device)["receive_cursor"], 12);
+    assert_eq!(observed(&held_device)["receive_cursor"], setup + 12);
     real.server.shutdown().await;
 }
 
@@ -6785,7 +6854,8 @@ async fn real_client_history_purges_on_the_real_server_and_fresh_snapshot_does_n
         phone.capture_notification(capture(text)).unwrap();
     }
     let legacy = upload(&phone).await;
-    assert_eq!(legacy.len(), 3);
+    // Three legacy posts plus the phone's network_records_capability record (ADR A4).
+    assert_eq!(legacy.len(), 4);
     assert!(legacy.iter().all(|e| e.compaction.is_none()));
     for e in &legacy {
         phone.ack_outbox(e.envelope_id).unwrap();
@@ -6828,7 +6898,16 @@ async fn real_client_history_purges_on_the_real_server_and_fresh_snapshot_does_n
             .fetch_one(&server.pool)
             .await
             .unwrap();
-    assert_eq!(retained, 0);
+    // The phone's network_records_capability record is not compactable (ADR A4). It is the first
+    // record queued at unlock, so it is the first upload, and it is the only survivor.
+    assert_eq!(retained, 1);
+    let survivor: Uuid =
+        sqlx::query_scalar("SELECT envelope_id FROM encrypted_records WHERE vault_id=$1")
+            .bind(vault)
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+    assert_eq!(survivor, legacy[0].envelope_id.0);
 
     // A fresh client imports the fenced snapshot.
     let fresh = open("fresh.db", Uuid::new_v4());
@@ -6845,7 +6924,7 @@ async fn real_client_history_purges_on_the_real_server_and_fresh_snapshot_does_n
         .parse()
         .unwrap();
     let count: u64 = start["record_count"].as_str().unwrap().parse().unwrap();
-    assert_eq!(count, 0);
+    assert_eq!(count, 1);
     let mut progress = fresh
         .begin_snapshot_with_compaction(
             core::Cursor(high_water),
@@ -6879,6 +6958,14 @@ async fn real_client_history_purges_on_the_real_server_and_fresh_snapshot_does_n
             .unwrap()
             .notifications
             .is_empty()
+    );
+    // The surviving record is the capability: the fresh device reads the phone's capability as
+    // published for the active epoch, and no purged message was resurrected.
+    assert!(
+        fresh
+            .network_capability_status(&[core::DeviceId(server.owner_device)])
+            .unwrap()
+            .is_ready()
     );
     // A stale pre-purge fence is refused rather than silently partial.
     let (status, restart) = server
