@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "modules": [
+    {
+      "path": "github.com/google/uuid",
+      "version": "v1.6.0",
+      "licenseFile": "LICENSE",
+      "licenseFamily": "BSD-3-Clause",
+      "licenseSha256": "0a8d61ed3cbfd5312326e8126c31ce9c627a283adc99131b56896d29ada04b2d",
+      "distributed": true
+    },
+    {
+      "path": "github.com/mutecomm/go-sqlcipher/v4",
+      "version": "v4.4.2",
+      "licenseFile": "LICENSE",
+      "licenseFamily": "MIT AND BSD-3-Clause AND Unlicense",
+      "licenseSha256": "d5ed9ef6581dd34d2663ecbba5140c1ac562447761cd80267c474fcd284af639",
+      "distributed": true
+    },
+    {
+      "path": "golang.org/x/crypto",
+      "version": "v0.59.0",
+      "licenseFile": "LICENSE",
+      "licenseFamily": "BSD-3-Clause",
+      "licenseSha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad",
+      "distributed": true
+    },
+    {
+      "path": "golang.org/x/sys",
+      "version": "v0.50.0",
+      "licenseFile": "LICENSE",
+      "licenseFamily": "BSD-3-Clause",
+      "licenseSha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad",
+      "distributed": true
+    }
+  ]
+}

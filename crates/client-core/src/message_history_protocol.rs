@@ -1487,7 +1487,13 @@ mod client_tests {
             .unwrap()
         });
         assert_eq!(rows, 0);
-        assert!(drain(&desktop).is_empty());
+        assert!(
+            desktop
+                .client
+                .pending_outbox_without_capability()
+                .unwrap()
+                .is_empty()
+        );
         desktop
             .client
             .set_server_compaction_state(true, true)
@@ -1511,7 +1517,14 @@ mod client_tests {
             drop(tx);
         });
         assert_eq!(request_state(&desktop, &id), "queued");
-        assert!(drain(&desktop).len() == 1);
+        assert_eq!(
+            desktop
+                .client
+                .pending_outbox_without_capability()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

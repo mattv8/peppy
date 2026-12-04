@@ -10,7 +10,7 @@
     },
     {
       "name": "hello_ok_with_flows",
-      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"replyTo\":\"1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d\",\"type\":\"hello_ok\",\"body\":{\"bridgeVersion\":\"0.1.0\",\"networks\":[{\"id\":\"fake-net\",\"name\":\"Fake network\",\"loginFlows\":[{\"id\":\"qr\",\"label\":\"QR code\",\"kind\":\"qr\"},{\"id\":\"code\",\"label\":\"Pairing code\",\"kind\":\"code\"},{\"id\":\"phone_input\",\"label\":\"Phone\",\"kind\":\"input\"}]}]}}"
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"replyTo\":\"1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d\",\"type\":\"hello_ok\",\"body\":{\"bridgeVersion\":\"0.1.0\",\"networks\":[{\"id\":\"fake-net\",\"name\":\"Fake network\",\"loginFlows\":[{\"id\":\"qr\",\"label\":\"QR code\",\"kind\":\"qr\"},{\"id\":\"code\",\"label\":\"Pairing code\",\"kind\":\"code\"},{\"id\":\"phone_input\",\"label\":\"Phone\",\"kind\":\"input\"}],\"sendSupported\":true}]}}"
     },
     {
       "name": "login_start_qr",
@@ -150,7 +150,7 @@
     },
     {
       "name": "hello_ok_empty_login_flows",
-      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"hello_ok\",\"body\":{\"bridgeVersion\":\"0.1.0\",\"networks\":[{\"id\":\"fake-net\",\"name\":\"Fake\",\"loginFlows\":[]}]}}"
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"hello_ok\",\"body\":{\"bridgeVersion\":\"0.1.0\",\"networks\":[{\"id\":\"fake-net\",\"name\":\"Fake\",\"loginFlows\":[],\"sendSupported\":false}]}}"
     }
   ],
   "invalid": [
@@ -273,6 +273,11 @@
       "name": "login_step_missing_seq",
       "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"login_step\",\"body\":{\"loginId\":\"1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d\",\"step\":{\"type\":\"wait\"}}}",
       "reason": "stepSeq is required"
+    },
+    {
+      "name": "hello_ok_missing_send_supported",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"hello_ok\",\"body\":{\"bridgeVersion\":\"0.1.0\",\"networks\":[{\"id\":\"fake-net\",\"name\":\"Fake\",\"loginFlows\":[]}]}}",
+      "reason": "sendSupported is required on every network descriptor"
     },
     {
       "name": "hello_ok_flow_kind_sms",

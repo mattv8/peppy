@@ -159,6 +159,8 @@ async fn run_owner_enrollment_smoke() {
         relay_url: None,
         mcp_worker_url: Some(worker_origin.parse().unwrap()),
         mcp_worker_token_file: Some(token_file.clone()),
+        connector_worker_url: None,
+        connector_worker_token_file: None,
         web_client: None,
         web_live_trusted_origin: None,
     };

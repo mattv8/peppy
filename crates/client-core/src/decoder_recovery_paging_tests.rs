@@ -900,7 +900,7 @@ fn failed_post_recovery_seal_is_retried_by_the_next_call() {
     assert_eq!(client.recover_decoder_page(2).unwrap(), None);
     assert_eq!(client.decoder_recovery_pending().unwrap(), None);
     assert_eq!(unsealed_outbox(&client), 0);
-    let envelopes = client.pending_outbox_batch(10).unwrap();
+    let envelopes = client.pending_outbox_without_capability().unwrap();
     assert_eq!(envelopes.len(), 1);
     assert!(!envelopes[0].ciphertext.is_empty());
 }

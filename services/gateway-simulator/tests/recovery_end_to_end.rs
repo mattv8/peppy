@@ -340,6 +340,8 @@ async fn start_router(fixture: &ComposeFixture, migrate: bool) -> RouterRuntime 
         relay_url: None,
         mcp_worker_url: None,
         mcp_worker_token_file: None,
+        connector_worker_url: None,
+        connector_worker_token_file: None,
         web_client: None,
         web_live_trusted_origin: None,
     };
@@ -450,8 +452,8 @@ async fn import_restore_snapshot(client: &Client, origin: &str, token: &str) {
     );
     let count: u64 = snapshot["record_count"].as_str().unwrap().parse().unwrap();
     assert_eq!(
-        count, 1,
-        "fixture must contain one encrypted command envelope"
+        count, 2,
+        "fixture must contain one encrypted command envelope and the desktop capability"
     );
     let progress = client
         .begin_snapshot(high_water, count, SnapshotPurpose::Restore)
@@ -576,7 +578,8 @@ async fn encrypted_mms_survives_volume_restore_without_historical_carrier_effect
         )
         .await
         .unwrap(),
-        1
+        // The desktop's network_records_capability (ADR A4) plus its MMS command.
+        2
     );
 
     let source_command_count: i64 = sqlx::query_scalar(

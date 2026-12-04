@@ -267,7 +267,7 @@ pub use vault_identity::{
 };
 use zeroize::Zeroizing;
 
-const SCHEMA_VERSION: i64 = 66;
+const SCHEMA_VERSION: i64 = 67;
 const PENDING_COMMAND_ELIGIBILITY: &str = "a.command_id IS NULL AND l.historical=0 AND l.retired=0 AND l.subscription_id<>'' AND l.key_epoch=? AND NOT EXISTS(SELECT 1 FROM rcs_media_send_ledger m WHERE m.command_id=l.command_id) AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.command_id=l.command_id AND x.target_gateway_id=? AND x.state IN ('requested','confirmed'))";
 /// Shared encrypted MMS content format understood by upgraded gateways.
 pub const MMS_CONTENT_VERSION: u32 = 4;
@@ -3368,6 +3368,8 @@ impl Client {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         set_meta(&tx, "active_epoch", &epoch.to_string())?;
+        // Publishing this epoch's records capability is owed until the post-recovery seal runs (C6).
+        set_meta(&tx, POST_RECOVERY_SEAL_KEY, &epoch.to_string())?;
         phone_read::retire_all_phone_read_effects(&tx)?;
         let retired: Vec<String> = {
             let mut query = tx.prepare(
@@ -5934,7 +5936,14 @@ impl Client {
             }
             let savepoint = tx.savepoint()?;
             let mut unknown_kind = false;
-            match apply_record(&savepoint, &ctx, &wire, historical, &mut unknown_kind)? {
+            match apply_record(
+                &savepoint,
+                &ctx,
+                &wire,
+                cursor,
+                historical,
+                &mut unknown_kind,
+            )? {
                 None => {
                     savepoint.commit()?;
                     // Consumed without effect; the tag tells a skipped kind apart from an applied one.
@@ -8280,6 +8289,67 @@ impl Client {
         .transpose()
     }
 
+    /// Encrypts in-memory plaintext (<= 32 MiB) with a fresh file key into the core media store,
+    /// without a plaintext file (ADR B6). The caller owns and zeroizes `plaintext`.
+    pub fn prepare_attachment_from_bytes(
+        &self,
+        plaintext: &[u8],
+        media_type: &str,
+        display_name: &str,
+    ) -> Result<AttachmentInfo, Error> {
+        if !media::valid_media_type(media_type) {
+            return Err(Error::InvalidRequest("media type"));
+        }
+        let display_name = media::sanitize_display_name(display_name);
+        let (root, vault_id) = {
+            let s = self.lock()?;
+            (s.media_dir.clone(), s.config.vault_id)
+        };
+        let attachment_id = AttachmentId::new();
+        let key = FileKey::generate().map_err(|_| Error::Crypto)?;
+        let aad = media::media_aad(vault_id, attachment_id);
+        let encrypted =
+            media::encrypt_bytes_into_store(&root, attachment_id, plaintext, &key, &aad)?;
+        let key_bytes = Zeroizing::new(key.with_encrypted_reference_bytes(|bytes| *bytes));
+        let inserted = self.lock().and_then(|mut s| {
+            let tx = s.conn.transaction()?;
+            tx.execute(
+                "INSERT INTO attachments(attachment_id,state,media_type,display_name,plaintext_bytes,ciphertext_bytes,ciphertext_sha256,stream_version,file_key,remote_object_id) VALUES(?,?,?,?,?,?,?,?,?,NULL)",
+                params![
+                    attachment_id.to_string(),
+                    AttachmentState::PendingUpload.code(),
+                    media_type,
+                    display_name,
+                    to_i64(encrypted.plaintext_bytes)?,
+                    to_i64(encrypted.ciphertext_bytes)?,
+                    encrypted.ciphertext_sha256,
+                    STREAM_VERSION,
+                    key_bytes.as_slice()
+                ],
+            )?;
+            attachment_retention::record_upload_retention(
+                &tx,
+                attachment_id,
+                AttachmentRetentionClass::MessageMedia,
+                true,
+            )?;
+            tx.commit().map_err(Error::from)
+        });
+        if let Err(error) = inserted {
+            let _ = std::fs::remove_file(media::cipher_path(&root, attachment_id));
+            return Err(error);
+        }
+        Ok(AttachmentInfo {
+            attachment_id,
+            media_type: media_type.to_owned(),
+            display_name,
+            plaintext_bytes: encrypted.plaintext_bytes,
+            ciphertext_bytes: encrypted.ciphertext_bytes,
+            ciphertext_sha256: encrypted.ciphertext_sha256,
+            state: AttachmentState::PendingUpload,
+        })
+    }
+
     /// Encrypts an app-owned regular file (<= 32 MiB) with a fresh file key into the core media
     /// store. Runs outside the database lock. `display_name` is sanitized and never used in paths.
     pub fn prepare_attachment(
@@ -8489,7 +8559,7 @@ impl Client {
     /// (see `contact_photo_transfer_state_json`).
     pub fn pending_uploads(&self) -> Result<Vec<CipherObject>, Error> {
         let sql = format!(
-            "WITH candidate(attachment_id,payload) AS (SELECT ma.attachment_id,m.payload FROM message_attachments ma JOIN messages m ON m.id=ma.message_id UNION ALL SELECT mm.thumbnail_attachment_id,m.payload FROM message_media_meta mm JOIN messages m ON m.id=mm.message_id UNION ALL SELECT prepared_attachment_id,NULL FROM rcs_media_receive_local WHERE prepared_attachment_id IS NOT NULL UNION ALL SELECT attachment_id,NULL FROM ({}) contact_uploads) SELECT a.attachment_id FROM attachments a JOIN candidate c ON c.attachment_id=a.attachment_id WHERE a.state='pending_upload' AND NOT EXISTS(SELECT 1 FROM attachment_remote_state rs WHERE rs.attachment_id=a.attachment_id AND rs.removed_by_storage_policy=1) GROUP BY a.attachment_id ORDER BY MIN(CASE WHEN c.payload IS NULL THEN 1 WHEN COALESCE(json_extract(c.payload,'$.imported'),0)=0 THEN 0 ELSE 2 END),MIN(a.rowid)",
+            "WITH candidate(attachment_id,payload) AS (SELECT ma.attachment_id,m.payload FROM message_attachments ma JOIN messages m ON m.id=ma.message_id UNION ALL SELECT mm.thumbnail_attachment_id,m.payload FROM message_media_meta mm JOIN messages m ON m.id=mm.message_id UNION ALL SELECT prepared_attachment_id,NULL FROM rcs_media_receive_local WHERE prepared_attachment_id IS NOT NULL UNION ALL SELECT prepared_attachment_id,NULL FROM network_media_local UNION ALL SELECT attachment_id,NULL FROM ({}) contact_uploads) SELECT a.attachment_id FROM attachments a JOIN candidate c ON c.attachment_id=a.attachment_id WHERE a.state='pending_upload' AND NOT EXISTS(SELECT 1 FROM attachment_remote_state rs WHERE rs.attachment_id=a.attachment_id AND rs.removed_by_storage_policy=1) GROUP BY a.attachment_id ORDER BY MIN(CASE WHEN c.payload IS NULL THEN 1 WHEN COALESCE(json_extract(c.payload,'$.imported'),0)=0 THEN 0 ELSE 2 END),MIN(a.rowid)",
             contact_media::UPLOAD_IDS_SQL
         );
         self.cipher_objects(&sql)
@@ -11694,7 +11764,7 @@ fn repair_notification_reply_spike(conn: &mut Connection) -> Result<(), Error> {
 }
 /// Decoder revision seven replays applied LWW events after older clients consumed them as unknown.
 // Revision 8 reprojects retained control wires that older clients consumed as unknown.
-const DECODER_REVISION: &str = "15";
+const DECODER_REVISION: &str = "16";
 
 // Existing markers were written after a full scan, including applied-row hygiene.
 // Thus all applied-row arms through the stored marker have already run. Revision 14
@@ -11705,6 +11775,8 @@ fn decoder_revision_needs_applied(revision: u32) -> Option<bool> {
     match revision {
         13 => Some(true),
         14 | 15 => Some(false),
+        // Revision 16 requeues network records that an older decoder consumed as unknown kinds.
+        16 => Some(true),
         _ => None,
     }
 }
@@ -11845,6 +11917,7 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
             gateway_settings::seed(&tx, false)?;
             apply_notification_mark_read_migration(&tx)?;
             notification_dismissal_status::apply_notification_dismissal_status_migration_66(&tx)?;
+            networks::schema::migrate_67(&tx)?;
             tx.execute(
                 "INSERT INTO schema_meta(version) VALUES(?)",
                 params![SCHEMA_VERSION],
@@ -12005,6 +12078,7 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
             attachment_retention::initialize(&tx)?;
             apply_notification_mark_read_migration(&tx)?;
             notification_dismissal_status::apply_notification_dismissal_status_migration_66(&tx)?;
+            networks::schema::migrate_67(&tx)?;
             tx.execute("UPDATE schema_meta SET version=?", params![SCHEMA_VERSION])?;
             tx.commit()?;
         }
@@ -12014,6 +12088,7 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
             apply_conversation_merge_migration(&tx)?;
             apply_notification_mark_read_migration(&tx)?;
             notification_dismissal_status::apply_notification_dismissal_status_migration_66(&tx)?;
+            networks::schema::migrate_67(&tx)?;
             tx.execute("UPDATE schema_meta SET version=?", params![SCHEMA_VERSION])?;
             tx.commit()?;
         }
@@ -12024,6 +12099,7 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
             apply_conversation_merge_migration(&tx)?;
             apply_notification_mark_read_migration(&tx)?;
             notification_dismissal_status::apply_notification_dismissal_status_migration_66(&tx)?;
+            networks::schema::migrate_67(&tx)?;
             tx.execute("UPDATE schema_meta SET version=?", params![SCHEMA_VERSION])?;
             tx.commit()?;
         }
@@ -12032,6 +12108,7 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
             apply_conversation_merge_migration(&tx)?;
             apply_notification_mark_read_migration(&tx)?;
             notification_dismissal_status::apply_notification_dismissal_status_migration_66(&tx)?;
+            networks::schema::migrate_67(&tx)?;
             tx.execute("UPDATE schema_meta SET version=?", params![SCHEMA_VERSION])?;
             tx.commit()?;
         }
@@ -12039,12 +12116,20 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             apply_notification_mark_read_migration(&tx)?;
             notification_dismissal_status::apply_notification_dismissal_status_migration_66(&tx)?;
+            networks::schema::migrate_67(&tx)?;
             tx.execute("UPDATE schema_meta SET version=?", params![SCHEMA_VERSION])?;
             tx.commit()?;
         }
         Some(65) => {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             notification_dismissal_status::apply_notification_dismissal_status_migration_66(&tx)?;
+            networks::schema::migrate_67(&tx)?;
+            tx.execute("UPDATE schema_meta SET version=?", params![SCHEMA_VERSION])?;
+            tx.commit()?;
+        }
+        Some(66) => {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            networks::schema::migrate_67(&tx)?;
             tx.execute("UPDATE schema_meta SET version=?", params![SCHEMA_VERSION])?;
             tx.commit()?;
         }
@@ -12269,14 +12354,22 @@ fn recover_epoch_page(
     };
     record.completed = record.completed.min(record.total);
     let conn: &Connection = &tx;
-    let rows: Vec<(i64, String, Vec<u8>, bool)> = {
+    let rows: Vec<JournalRecoveryRow> = {
         let mut query = conn.prepare(&format!(
-            "SELECT cursor,status,wire,historical FROM journal WHERE key_epoch=? AND cursor>? AND {eligible} ORDER BY cursor LIMIT ?",
+            "SELECT cursor,status,wire,historical,reason FROM journal WHERE key_epoch=? AND cursor>? AND {eligible} ORDER BY cursor LIMIT ?",
         ))?;
         query
             .query_map(
                 params![epoch, record.last_cursor, i64::from(max_rows.max(1))],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
             )?
             .collect::<Result<_, _>>()?
     };
@@ -12300,7 +12393,7 @@ fn recover_epoch_page(
     }
     let page_last = rows.last().expect("nonempty recovery page").0;
     let page_len = rows.len() as u64;
-    for (cursor, status, wire, historical) in rows {
+    for (cursor, status, wire, historical, reason) in rows {
         let Some(envelope) = parse_wire(&wire) else {
             continue;
         };
@@ -12384,6 +12477,16 @@ fn recover_epoch_page(
                 | PrivatePayload::ReactionRequest { .. }
                 | PrivatePayload::ReactionResult { .. }
                 | PrivatePayload::MessageReactions { .. }
+                | PrivatePayload::NetworkRecordsCapability(_)
+                | PrivatePayload::NetworkConnectorRegistered(_)
+                | PrivatePayload::NetworkAccountState(_)
+                | PrivatePayload::NetworkConversation(_)
+                | PrivatePayload::NetworkMessage(_)
+                | PrivatePayload::NetworkMessageUpdate(_)
+                | PrivatePayload::NetworkReactions(_)
+                | PrivatePayload::NetworkReadWatermark(_)
+                | PrivatePayload::NetworkSendRequest(_)
+                | PrivatePayload::NetworkSendResult(_)
         ) && !storage_sequence_fits(envelope.producer_sequence.0)
         {
             conn.execute(
@@ -12871,6 +12974,26 @@ fn recover_epoch_page(
                     params![cursor],
                 )?;
             }
+            // Revision 16: network records an older decoder consumed as unknown kinds are requeued
+            // as history. A send request is never attempted after recovery (`from_snapshot`).
+            (
+                "applied",
+                PrivatePayload::NetworkRecordsCapability(_)
+                | PrivatePayload::NetworkConnectorRegistered(_)
+                | PrivatePayload::NetworkAccountState(_)
+                | PrivatePayload::NetworkConversation(_)
+                | PrivatePayload::NetworkMessage(_)
+                | PrivatePayload::NetworkMessageUpdate(_)
+                | PrivatePayload::NetworkReactions(_)
+                | PrivatePayload::NetworkReadWatermark(_)
+                | PrivatePayload::NetworkSendRequest(_)
+                | PrivatePayload::NetworkSendResult(_),
+            ) if reason.as_deref() == Some(UNKNOWN_KIND_REASON) => {
+                conn.execute(
+                    "UPDATE journal SET status='pending',reason=NULL,historical=1 WHERE cursor=?",
+                    params![cursor],
+                )?;
+            }
             // Commands, notification effects, unknown/malformed records, and foreign identities
             // are deliberately unchanged by decoder recovery.
             _ => {}
@@ -12914,6 +13037,9 @@ struct DecoderRecoveryCursor {
 }
 
 const DECODER_RECOVERY_PAGE_ROWS: u32 = 256;
+
+/// Cursor, status, wire, historical flag and reason of one journal row in a recovery page.
+type JournalRecoveryRow = (i64, String, Vec<u8>, bool, Option<String>);
 
 fn decoder_recovery_cursor_key(epoch: u32) -> String {
     format!("decoder_recovery_cursor:{epoch}")
@@ -13118,6 +13244,10 @@ fn complete_key_install(
 /// Seals work owed after decoder recovery. The obligation is cleared only after sealing succeeds,
 /// so a failed attempt is retried by the next call.
 fn run_post_recovery_seal(s: &mut Store) -> Result<(), Error> {
+    {
+        let (conn, ctx) = s.parts();
+        networks::capability::ensure_published(conn, &ctx)?;
+    }
     seal_with_store(s)?;
     s.conn.execute(
         "DELETE FROM metadata WHERE k=?",
@@ -13149,6 +13279,46 @@ pub(crate) fn requeue_successor_invalid_payload(
         .collect::<Result<_, _>>()?;
     for (cursor, wire) in rows {
         if parse_wire(&wire).is_some_and(|envelope| envelope.producer_device_id == *successor) {
+            conn.execute(
+                "UPDATE journal SET status='pending',reason=NULL,historical=1 WHERE cursor=?",
+                [cursor],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// A registration can apply after records it authorizes (C1). Quarantined records of that
+/// connector after the registration's cursor are requeued as history, so they are re-evaluated.
+fn requeue_connector_invalid_payload(
+    conn: &Connection,
+    ctx: &Ctx,
+    connector: DeviceId,
+    registration_cursor: i64,
+) -> Result<(), Error> {
+    let mut statement = conn.prepare(
+        "SELECT cursor,wire FROM journal WHERE status='quarantined' AND reason='invalid_payload' AND cursor>?",
+    )?;
+    let rows: Vec<(i64, Vec<u8>)> = statement
+        .query_map([registration_cursor], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (cursor, wire) in rows {
+        let Some(envelope) = parse_wire(&wire) else {
+            continue;
+        };
+        if envelope.producer_device_id != connector {
+            continue;
+        }
+        if matches!(
+            open_payload(ctx, &envelope),
+            Ok(Opened::Payload(
+                PrivatePayload::NetworkAccountState(_)
+                    | PrivatePayload::NetworkConversation(_)
+                    | PrivatePayload::NetworkMessage(_)
+                    | PrivatePayload::NetworkMessageUpdate(_)
+                    | PrivatePayload::NetworkReactions(_),
+            ))
+        ) {
             conn.execute(
                 "UPDATE journal SET status='pending',reason=NULL,historical=1 WHERE cursor=?",
                 [cursor],
@@ -13238,6 +13408,10 @@ fn classify(
         if !journaled && is_self_addressed_explicit_rcs_resend(conn, ctx, envelope)? {
             return Ok(IngestResult::Journaled);
         }
+        // C9: a registration is journaled at its echo's cursor, as every other device journals it.
+        if !journaled && is_own_network_registration(ctx, envelope) {
+            return Ok(IngestResult::Journaled);
+        }
         return Ok(IngestResult::Duplicate);
     }
     let (same, any): (bool, bool) = conn.query_row(
@@ -13252,6 +13426,17 @@ fn classify(
     } else {
         Ok(IngestResult::Quarantined(Q::EnvelopeConflict))
     }
+}
+
+/// True when this device's own echoed event is a network connector registration (C9).
+fn is_own_network_registration(ctx: &Ctx, envelope: &Envelope) -> bool {
+    envelope.purpose == EnvelopePurpose::Event
+        && matches!(
+            open_payload(ctx, envelope),
+            Ok(Opened::Payload(PrivatePayload::NetworkConnectorRegistered(
+                _
+            )))
+        )
 }
 
 fn is_self_addressed_explicit_rcs_resend(
@@ -13425,6 +13610,7 @@ fn apply_record(
     conn: &Connection,
     ctx: &Ctx,
     wire: &[u8],
+    cursor: i64,
     historical: bool,
     consumed_unknown: &mut bool,
 ) -> Result<Option<QuarantineReason>, Error> {
@@ -14415,6 +14601,42 @@ fn apply_record(
                 return Ok(Some(Q::InvalidPayload));
             }
         }
+        (
+            EnvelopePurpose::Event,
+            payload @ (PrivatePayload::NetworkRecordsCapability(_)
+            | PrivatePayload::NetworkConnectorRegistered(_)
+            | PrivatePayload::NetworkAccountState(_)
+            | PrivatePayload::NetworkConversation(_)
+            | PrivatePayload::NetworkMessage(_)
+            | PrivatePayload::NetworkMessageUpdate(_)
+            | PrivatePayload::NetworkReactions(_)
+            | PrivatePayload::NetworkReadWatermark(_)
+            | PrivatePayload::NetworkSendRequest(_)
+            | PrivatePayload::NetworkSendResult(_)),
+        ) => {
+            match networks::apply::record(
+                conn,
+                &payload,
+                producer,
+                to_i64(envelope.producer_sequence.0)?,
+                cursor,
+                envelope.key_epoch,
+                historical,
+            )? {
+                networks::apply::Outcome::Invalid => return Ok(Some(Q::InvalidPayload)),
+                networks::apply::Outcome::Applied => {
+                    if let PrivatePayload::NetworkConnectorRegistered(registration) = &payload {
+                        requeue_connector_invalid_payload(
+                            conn,
+                            ctx,
+                            registration.connector_device_id,
+                            cursor,
+                        )?;
+                    }
+                }
+                networks::apply::Outcome::Ignored => {}
+            }
+        }
         _ => return Ok(Some(Q::InvalidPayload)),
     }
     learn_compaction(
@@ -15145,7 +15367,9 @@ fn record_attachment_retention_effects(
     let media = payload_attachment_ids(payload);
     let media_kind = match payload {
         PrivatePayload::SendMmsCommand { .. } => Some(AttachmentUseKind::PendingSend),
-        PrivatePayload::MmsMessage { .. } => Some(AttachmentUseKind::MessageHistory),
+        PrivatePayload::MmsMessage { .. }
+        | PrivatePayload::NetworkMessage(_)
+        | PrivatePayload::NetworkMessageUpdate(_) => Some(AttachmentUseKind::MessageHistory),
         PrivatePayload::MmsDeferredPreview { .. }
         | PrivatePayload::MmsMediaBinding { .. }
         | PrivatePayload::RcsMediaState {
@@ -15186,6 +15410,23 @@ fn record_attachment_retention_effects(
 }
 
 fn payload_attachment_ids(payload: &PrivatePayload) -> Vec<AttachmentId> {
+    match payload {
+        PrivatePayload::NetworkMessage(message) => {
+            return message
+                .attachments
+                .iter()
+                .filter_map(|item| item.attachment.as_ref().map(|d| d.attachment_id))
+                .collect();
+        }
+        PrivatePayload::NetworkMessageUpdate(update) => {
+            return update
+                .attachments
+                .iter()
+                .filter_map(|item| item.attachment.as_ref().map(|d| d.attachment_id))
+                .collect();
+        }
+        _ => {}
+    }
     if let PrivatePayload::MmsDeferredPreview { media_meta, .. } = payload {
         return thumbnail_descriptors(media_meta)
             .iter()
@@ -15812,6 +16053,39 @@ fn compaction_group(
         PrivatePayload::ConversationTone { seed, .. } => {
             (b"conversation-tone", vec![seed.as_bytes().to_vec()], false)
         }
+        PrivatePayload::NetworkAccountState(state) => (
+            b"network-account",
+            vec![
+                state.network.as_bytes().to_vec(),
+                state.account_id.as_bytes().to_vec(),
+            ],
+            false,
+        ),
+        PrivatePayload::NetworkConversation(conversation) => (
+            b"network-conversation",
+            vec![conversation.conversation_id.to_string().into_bytes()],
+            false,
+        ),
+        PrivatePayload::NetworkReactions(reactions) => (
+            b"network-reactions",
+            vec![reactions.message_id.to_string().into_bytes()],
+            false,
+        ),
+        PrivatePayload::NetworkReadWatermark(watermark) => (
+            b"network-read-watermark",
+            vec![watermark.conversation_id.to_string().into_bytes()],
+            false,
+        ),
+        PrivatePayload::NetworkSendRequest(request) => (
+            b"network-send-request",
+            vec![request.request_id.to_string().into_bytes()],
+            true,
+        ),
+        PrivatePayload::NetworkSendResult(result) => (
+            b"network-send-result",
+            vec![result.request_id.to_string().into_bytes()],
+            true,
+        ),
         PrivatePayload::NotificationPreferences { .. } => {
             (b"notification-preferences", vec![b"vault".to_vec()], false)
         }
@@ -15989,6 +16263,21 @@ pub(crate) fn compaction_identity(payload: &PrivatePayload) -> Option<String> {
             Some(format!("sender-unblock:{request_id}"))
         }
         PrivatePayload::ConversationTone { seed, .. } => Some(format!("conversation-tone:{seed}")),
+        PrivatePayload::NetworkAccountState(state) => Some(format!(
+            "network-account:{}:{}",
+            state.network, state.account_id
+        )),
+        PrivatePayload::NetworkConversation(conversation) => Some(format!(
+            "network-conversation:{}",
+            conversation.conversation_id
+        )),
+        PrivatePayload::NetworkReactions(reactions) => {
+            Some(format!("network-reactions:{}", reactions.message_id))
+        }
+        PrivatePayload::NetworkReadWatermark(watermark) => Some(format!(
+            "network-read-watermark:{}",
+            watermark.conversation_id
+        )),
         PrivatePayload::RcsMediaState {
             message_id,
             attachment_index,
@@ -22888,7 +23177,7 @@ mod tests {
             .complete_mms_acquisition(&acquisition.acquisition_id)
             .unwrap();
         source.set_mms_own_address("sim-1", "+15555550100").unwrap();
-        let envelopes = source.pending_outbox().unwrap();
+        let envelopes = source.pending_outbox_without_capability().unwrap();
         assert_eq!(envelopes.len(), 2);
         let clients: Vec<_> = ["progress.db", "baseline.db"]
             .iter()
@@ -23066,7 +23355,7 @@ mod tests {
             .complete_mms_acquisition(&acquisition.acquisition_id)
             .unwrap();
         source.set_mms_own_address("sim-1", "+15555550100").unwrap();
-        let envelopes = source.pending_outbox().unwrap();
+        let envelopes = source.pending_outbox_without_capability().unwrap();
         assert_eq!(envelopes.len(), 2);
         for (index, envelope) in envelopes.iter().enumerate() {
             target.ingest(envelope, Cursor(index as u64 + 1)).unwrap();
@@ -23184,7 +23473,10 @@ mod tests {
         let captured = source
             .complete_mms_acquisition(&acquisition.acquisition_id)
             .unwrap();
-        let envelope = source.pending_outbox().unwrap().remove(0);
+        let envelope = source
+            .pending_outbox_without_capability()
+            .unwrap()
+            .remove(0);
         target.ingest(&envelope, Cursor(1)).unwrap();
         target.apply_pending(10).unwrap();
         {
@@ -23300,7 +23592,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let mut envelopes = source.pending_outbox().unwrap();
+        let mut envelopes = source.pending_outbox_without_capability().unwrap();
         assert_eq!(envelopes.len(), 2);
         let message_cursor = envelopes
             .iter()
@@ -23449,14 +23741,10 @@ mod tests {
                 mark_read_supported: false,
             })
             .unwrap();
-        let mut envelope: Envelope = {
-            let store = sender.lock().unwrap();
-            let wire: Vec<u8> = store
-                .conn
-                .query_row("SELECT wire FROM outbox", [], |r| r.get(0))
-                .unwrap();
-            serde_json::from_slice(&wire).unwrap()
-        };
+        let mut envelope: Envelope = sender
+            .pending_outbox_without_capability()
+            .unwrap()
+            .remove(0);
         assert!(envelope.compaction.is_some());
         envelope.compaction = None;
         let receiver = Client::open(
@@ -23589,32 +23877,35 @@ mod tests {
         reopened.apply_pending(100).unwrap();
         assert_eq!(owed_rows(&reopened), 0);
         assert_eq!(
-            reopened.pending_outbox().unwrap().len(),
+            reopened.pending_outbox_without_capability().unwrap().len(),
             1,
             "the owed member is queued after unlock"
         );
     }
 
+    /// Sealed outbox rows as (sequence, compaction header), excluding capability records.
     fn sealed_compaction(client: &Client) -> Vec<(u64, Option<CompactionMetadata>)> {
-        let store = client.lock().unwrap();
-        let mut q = store
-            .conn
-            .prepare("SELECT seq,wire FROM outbox WHERE wire IS NOT NULL ORDER BY seq")
-            .unwrap();
-        q.query_map([], |r| {
-            Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Vec<u8>>(1)?))
-        })
-        .unwrap()
-        .map(|row| {
-            let (seq, wire) = row.unwrap();
-            (
-                seq,
-                serde_json::from_slice::<Envelope>(&wire)
-                    .unwrap()
-                    .compaction,
-            )
-        })
-        .collect()
+        let mut guard = client.lock().unwrap();
+        let (conn, ctx) = guard.parts();
+        let rows: Vec<(i64, Vec<u8>)> = {
+            let mut q = conn
+                .prepare("SELECT seq,wire FROM outbox WHERE wire IS NOT NULL ORDER BY seq")
+                .unwrap();
+            q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        rows.into_iter()
+            .map(|(seq, wire)| {
+                (
+                    seq as u64,
+                    serde_json::from_slice::<Envelope>(&wire).unwrap(),
+                )
+            })
+            .filter(|(_, envelope)| !crate::test_support::is_capability_envelope(&ctx, envelope))
+            .map(|(seq, envelope)| (seq, envelope.compaction))
+            .collect()
     }
 
     #[test]
@@ -23662,12 +23953,12 @@ mod tests {
                 .collect()
         };
         // Unsupported: only the header-free SMS row may upload.
-        let pending = client.pending_outbox().unwrap();
+        let pending = client.pending_outbox_without_capability().unwrap();
         assert_eq!(pending.len(), 1);
         assert!(pending[0].compaction.is_none());
         // Support returns: the withheld rows upload byte-identical (never resealed).
         client.set_server_compaction_supported(true).unwrap();
-        let pending = client.pending_outbox().unwrap();
+        let pending = client.pending_outbox_without_capability().unwrap();
         assert_eq!(pending.len(), 3);
         let after: Vec<Vec<u8>> = {
             let store = client.lock().unwrap();
@@ -23681,9 +23972,10 @@ mod tests {
                 .collect()
         };
         assert_eq!(before, after);
+        // Every queued row, including the capability record, is uploaded byte-identical.
+        let all = client.pending_outbox().unwrap();
         assert_eq!(
-            pending
-                .iter()
+            all.iter()
                 .map(|e| serde_json::to_vec(e).unwrap())
                 .collect::<Vec<_>>(),
             after
@@ -23711,8 +24003,8 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let (client, profile, header) = compaction_test_client(&dir, "backlog.db", VaultId::new());
         client.set_server_compaction_state(true, true).unwrap();
-        // More than four seal batches of locked SMS (unlock and each enqueue seal one batch), so later captures are not sealed by enqueue.
-        for index in 0..(4 * MAX_SEAL_BATCH + 40) {
+        // More than five seal batches of locked SMS (unlock, the capability record and each enqueue seal one batch), so later captures are not sealed by enqueue.
+        for index in 0..(5 * MAX_SEAL_BATCH + 40) {
             client
                 .capture_incoming(IncomingSms {
                     conversation_id: None,
@@ -23902,7 +24194,7 @@ mod tests {
         reopened
             .capture_notification(notification("v1 legacy"))
             .unwrap();
-        let pending = reopened.pending_outbox().unwrap();
+        let pending = reopened.pending_outbox_without_capability().unwrap();
         assert_eq!(pending.len(), 2);
         assert!(pending.iter().all(|e| e.compaction.is_none()));
         // A passphrase unlock supplies the compaction key; contacts become ready.
@@ -23960,7 +24252,8 @@ mod tests {
             serde_json::from_str(&phone.set_server_compaction_state(true, true).unwrap()).unwrap();
         assert_eq!(ready["compaction_key_available"], true);
         assert_eq!(ready["backfill_complete"], true);
-        assert_eq!(ready["backfill_unreadable"], 1);
+        // The legacy epoch-1 post and this device's epoch-1 capability record are both unreadable.
+        assert_eq!(ready["backfill_unreadable"], 2);
         assert_eq!(ready["state"], "needs_unlock");
         assert_eq!(ready["contacts_ready"], false);
         let outbox_rows = |client: &Client| -> i64 {
@@ -23992,10 +24285,10 @@ mod tests {
                 .iter()
                 .all(|e| e.compaction.is_none())
         );
-        // Repeated steps never forget the skipped row, and readiness stays blocked.
+        // Repeated steps never forget the skipped rows, and readiness stays blocked.
         let step: serde_json::Value =
             serde_json::from_str(&phone.compaction_backfill_step_json(100).unwrap()).unwrap();
-        assert_eq!(step["backfill_unreadable"], 1);
+        assert_eq!(step["backfill_unreadable"], 2);
 
         // Manual unlock of epoch 1: the next step learns the skipped post; queue empties.
         phone.unlock(&p1, &h1, pass).unwrap();

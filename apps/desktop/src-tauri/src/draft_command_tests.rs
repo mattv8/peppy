@@ -4,7 +4,7 @@ use crate::{
     save_draft_for_window,
     secure_store::MemoryStore,
     send_draft_for_window, session_for_update_flush, session_is_current,
-    tests::{fixture_at, gateway, input, open, routed, Fixture, PHRASE},
+    tests::{fixture_at, gateway, input, open, queued_since, routed, Fixture, PHRASE},
     upload_public_copy, AppState, BridgeError, PreparedPublicCopy,
 };
 use axum::{
@@ -704,6 +704,7 @@ async fn deleted_draft_is_not_found_by_save_and_send_without_scope_change() {
         .client
         .discard_compose_draft(draft.draft_id, draft.revision)
         .unwrap();
+    let before = session.client.pending_outbox().unwrap();
     let window = label(&conversation_id);
     let state = state(&fixture);
 
@@ -736,7 +737,7 @@ async fn deleted_draft_is_not_found_by_save_and_send_without_scope_change() {
         "not-found"
     );
     assert!(!state.composer_scopes.lock().unwrap().contains_key(&window));
-    assert!(session.client.pending_outbox_batch(10).unwrap().is_empty());
+    assert!(queued_since(&session.client, &before).is_empty());
 }
 
 #[tokio::test]

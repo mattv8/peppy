@@ -185,6 +185,9 @@ impl NetworkAttachment {
 pub struct NetworkMessage {
     pub message_id: MessageId,
     pub conversation_id: ConversationId,
+    /// The conversation's `remote_ref`. It derives both ids, so a message never needs its
+    /// conversation row to be verified (C2).
+    pub conversation_ref: String,
     pub network: String,
     pub account_id: String,
     pub remote_id: String,
@@ -204,6 +207,20 @@ impl NetworkMessage {
         valid(
             network(&self.network)
                 && text(&self.account_id, 128)
+                && text(&self.conversation_ref, 256)
+                && self.conversation_id
+                    == network_conversation_id(
+                        &self.network,
+                        &self.account_id,
+                        &self.conversation_ref,
+                    )
+                && self.message_id
+                    == network_message_id(
+                        &self.network,
+                        &self.account_id,
+                        &self.conversation_ref,
+                        &self.remote_id,
+                    )
                 && text(&self.remote_id, 256)
                 && text(&self.sender_ref, 256)
                 && self.sender_name.as_ref().is_none_or(|s| text(s, 128))
@@ -293,10 +310,19 @@ pub struct NetworkReadWatermark {
     pub read_through_message_id: MessageId,
     pub writer_device_id: DeviceId,
 }
+impl NetworkReadWatermark {
+    /// `i64::MAX` cannot be a stored message time, so it can never be a watermark (C4).
+    pub fn validate(&self) -> Result<(), Error> {
+        valid(self.read_through_sort_ms != i64::MAX)
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkSendRequest {
     pub request_id: Uuid,
     pub conversation_id: ConversationId,
+    /// The conversation's `remote_ref`. It derives `conversation_id`, so apply verifies the id
+    /// without the conversation row (C9).
+    pub conversation_ref: String,
     pub network: String,
     pub account_id: String,
     pub connector_device_id: DeviceId,
@@ -309,6 +335,13 @@ impl NetworkSendRequest {
         valid(
             network(&self.network)
                 && text(&self.account_id, 128)
+                && text(&self.conversation_ref, 256)
+                && self.conversation_id
+                    == network_conversation_id(
+                        &self.network,
+                        &self.account_id,
+                        &self.conversation_ref,
+                    )
                 && !self.body.is_empty()
                 && text(&self.body, 4096),
         )
@@ -411,7 +444,7 @@ mod tests {
             ),
             (
                 "network_message",
-                serde_json::json!({"message_id":id,"conversation_id":id,"network":"n","account_id":"a","remote_id":"r","request_id":null,"direction":"incoming","sender_ref":"s","sender_name":null,"body":"b","reply_to_remote_id":null,"sent_at_ms":0,"attachments":[],"placeholder":"none","imported":false}),
+                serde_json::json!({"message_id":id,"conversation_id":id,"conversation_ref":"r","network":"n","account_id":"a","remote_id":"r","request_id":null,"direction":"incoming","sender_ref":"s","sender_name":null,"body":"b","reply_to_remote_id":null,"sent_at_ms":0,"attachments":[],"placeholder":"none","imported":false}),
             ),
             (
                 "network_message_update",
@@ -427,7 +460,7 @@ mod tests {
             ),
             (
                 "network_send_request",
-                serde_json::json!({"request_id":id,"conversation_id":id,"network":"n","account_id":"a","connector_device_id":id,"body":"b","reply_to_message_id":null,"requested_at_ms":0}),
+                serde_json::json!({"request_id":id,"conversation_id":id,"conversation_ref":"r","network":"n","account_id":"a","connector_device_id":id,"body":"b","reply_to_message_id":null,"requested_at_ms":0}),
             ),
             (
                 "network_send_result",
@@ -488,12 +521,16 @@ mod tests {
             byte_size: 0,
             state: NetworkAttachmentState::Pending,
         };
+        let account = "a".repeat(128);
+        let remote_id = "r".repeat(256);
+        let conversation_ref = "r".repeat(256);
         let mut message = NetworkMessage {
-            message_id: MessageId(id),
-            conversation_id,
+            message_id: network_message_id("net", &account, &conversation_ref, &remote_id),
+            conversation_id: network_conversation_id("net", &account, &conversation_ref),
+            conversation_ref,
             network: "net".into(),
-            account_id: "a".repeat(128),
-            remote_id: "r".repeat(256),
+            account_id: account,
+            remote_id,
             request_id: None,
             direction: NetworkDirection::Incoming,
             sender_ref: "s".repeat(256),
@@ -544,11 +581,13 @@ mod tests {
         reactions.reactions.push(reactions.reactions[0].clone());
         assert!(reactions.validate().is_err());
 
+        let request_account = "a".repeat(128);
         let mut request = NetworkSendRequest {
             request_id: id,
-            conversation_id,
+            conversation_id: network_conversation_id("net", &request_account, "r"),
+            conversation_ref: "r".into(),
             network: "net".into(),
-            account_id: "a".repeat(128),
+            account_id: request_account,
             connector_device_id: DeviceId(id),
             body: "b".repeat(4096),
             reply_to_message_id: None,

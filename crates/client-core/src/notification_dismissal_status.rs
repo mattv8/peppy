@@ -591,7 +591,11 @@ mod tests {
     }
 
     fn outbox(fixture: &Fixture) -> usize {
-        fixture.client.pending_outbox_count().unwrap()
+        fixture
+            .client
+            .pending_outbox_without_capability()
+            .unwrap()
+            .len()
     }
 
     #[test]
@@ -693,7 +697,11 @@ mod tests {
         dismiss_own(&fixture, "k1");
         assert!(publish(&fixture, android_facts()));
         let row = own_row(&fixture);
-        let envelope = fixture.client.pending_outbox().unwrap().remove(0);
+        let envelope = fixture
+            .client
+            .pending_outbox_without_capability()
+            .unwrap()
+            .remove(0);
 
         let report = fixture.apply(&envelope, 1);
 

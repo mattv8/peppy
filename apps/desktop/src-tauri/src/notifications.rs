@@ -1109,10 +1109,13 @@ mod tests {
                         })
                         .unwrap();
                 }
+                // The helper already journaled this phone's earlier envelopes (including its
+                // capability record) at cursors 1..=receive_cursor, so continue contiguously.
+                let base = session.client.receive_cursor().unwrap().0;
                 for (index, envelope) in phone.pending_outbox().unwrap().iter().enumerate() {
                     session
                         .client
-                        .ingest(envelope, peppy_client_core::Cursor(index as u64 + 2))
+                        .ingest(envelope, peppy_client_core::Cursor(base + index as u64 + 1))
                         .unwrap();
                 }
                 session.client.apply_pending(100).unwrap();
@@ -1324,10 +1327,12 @@ mod tests {
                 imported: false,
             })
             .unwrap();
+        // The helper already journaled this phone's capability record at cursor 1.
+        let base = session.client.receive_cursor().unwrap().0;
         for (index, envelope) in phone.pending_outbox().unwrap().iter().enumerate() {
             session
                 .client
-                .ingest(envelope, Cursor(index as u64 + 1))
+                .ingest(envelope, Cursor(base + index as u64 + 1))
                 .unwrap();
         }
         session.client.apply_pending(100).unwrap();

@@ -132,6 +132,8 @@ impl Fixture {
             relay_url: None,
             mcp_worker_url: None,
             mcp_worker_token_file: None,
+            connector_worker_url: None,
+            connector_worker_token_file: None,
             web_client: None,
             web_live_trusted_origin: None,
         }
@@ -986,6 +988,111 @@ async fn runtime_cleanup_triggers_ignore_a_temporary_queue_shadow() {
             .await
             .unwrap();
     assert_eq!(real_jobs, 3);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn connector_tables_are_tenant_scoped_for_runtime_and_maintenance() {
+    let fixture = Fixture::new().await;
+    let vault_a = Uuid::new_v4();
+    let vault_b = Uuid::new_v4();
+    let device_a = Uuid::new_v4();
+    for vault in [vault_a, vault_b] {
+        sqlx::query("INSERT INTO vaults(vault_id,public_key_profile,encrypted_vault_check_header,key_epoch,profile_fingerprint) VALUES($1,'{}',$2,1,$3)")
+            .bind(vault)
+            .bind([1_u8].as_slice())
+            .bind("f".repeat(64))
+            .execute(&fixture.migration)
+            .await
+            .unwrap();
+    }
+    sqlx::query("INSERT INTO devices(vault_id,device_id,role,public_key,profile_fingerprint,key_epoch,name,kind) VALUES($1,$2,'owner','{}',$3,1,'owner','desktop')")
+        .bind(vault_a)
+        .bind(device_a)
+        .bind("f".repeat(64))
+        .execute(&fixture.migration)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO connector_devices(vault_id,device_id,networks) VALUES($1,$2,ARRAY['whatsapp'])")
+        .bind(vault_a)
+        .bind(device_a)
+        .execute(&fixture.migration)
+        .await
+        .unwrap();
+
+    let mut other_scope = fixture.runtime.begin().await.unwrap();
+    sqlx::query("SELECT set_config('peppy.vault_id', $1, true)")
+        .bind(vault_b.to_string())
+        .execute(&mut *other_scope)
+        .await
+        .unwrap();
+    let visible: i64 = sqlx::query_scalar("SELECT count(*) FROM connector_devices")
+        .fetch_one(&mut *other_scope)
+        .await
+        .unwrap();
+    assert_eq!(visible, 0, "another vault's connector device is invisible");
+    assert!(
+        sqlx::query("INSERT INTO connector_operations(id,vault_id,owner_device_id,worker_device_id,state) VALUES($1,$2,$3,$3,'prepared')")
+            .bind(Uuid::new_v4())
+            .bind(vault_a)
+            .bind(device_a)
+            .execute(&mut *other_scope)
+            .await
+            .is_err(),
+        "runtime writes are checked against the selected vault"
+    );
+    other_scope.rollback().await.unwrap();
+
+    let runtime_privileges: (bool, bool) = sqlx::query_as(
+        "SELECT has_table_privilege(current_user, 'connector_devices', 'SELECT,INSERT,UPDATE,DELETE'), has_table_privilege(current_user, 'connector_operations', 'TRUNCATE')",
+    )
+    .fetch_one(&fixture.runtime)
+    .await
+    .unwrap();
+    assert_eq!(runtime_privileges, (true, false));
+
+    let maintenance_rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM connector_devices WHERE vault_id IN ($1,$2)")
+            .bind(vault_a)
+            .bind(vault_b)
+            .fetch_one(&fixture.maintenance)
+            .await
+            .unwrap();
+    assert_eq!(maintenance_rows, 1, "maintenance sweeps cross vault RLS");
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn connector_cleanup_queue_is_maintenance_only() {
+    let fixture = Fixture::new().await;
+    for statement in [
+        "SELECT 1 FROM connector_cleanup_jobs",
+        "INSERT INTO connector_cleanup_jobs(vault_id,worker_device_id,revoke_device) VALUES(gen_random_uuid(),gen_random_uuid(),true)",
+        "UPDATE connector_cleanup_jobs SET attempts=attempts",
+        "DELETE FROM connector_cleanup_jobs",
+    ] {
+        assert!(
+            sqlx::query(statement)
+                .execute(&fixture.runtime)
+                .await
+                .is_err(),
+            "runtime must not run: {statement}"
+        );
+    }
+    let runtime_privileges: (bool, bool, bool) = sqlx::query_as(
+        "SELECT has_table_privilege(current_user, 'connector_cleanup_jobs', 'SELECT'), has_table_privilege(current_user, 'connector_cleanup_jobs', 'INSERT'), has_table_privilege(current_user, 'connector_cleanup_jobs', 'DELETE')",
+    )
+    .fetch_one(&fixture.runtime)
+    .await
+    .unwrap();
+    assert_eq!(runtime_privileges, (false, false, false));
+    let maintenance_privileges: (bool, bool, bool, bool, bool) = sqlx::query_as(
+        "SELECT has_table_privilege(current_user, 'connector_cleanup_jobs', 'SELECT'), has_table_privilege(current_user, 'connector_cleanup_jobs', 'UPDATE'), has_table_privilege(current_user, 'connector_cleanup_jobs', 'DELETE'), has_table_privilege(current_user, 'connector_cleanup_jobs', 'INSERT'), has_table_privilege(current_user, 'connector_cleanup_jobs', 'TRUNCATE')",
+    )
+    .fetch_one(&fixture.maintenance)
+    .await
+    .unwrap();
+    assert_eq!(maintenance_privileges, (true, true, true, false, false));
     fixture.cleanup().await;
 }
 

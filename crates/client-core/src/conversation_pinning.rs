@@ -383,8 +383,9 @@ mod tests {
         source.set_conversation_pinned(conversation, true).unwrap();
         source.activate_epoch(2).unwrap();
         source.set_conversation_pinned(conversation, false).unwrap();
-        let pins = source.pending_outbox().unwrap();
+        let pins = source.pending_outbox_without_capability().unwrap();
         assert_eq!(pins.len(), 3);
+        let winning_sequence = pins[2].producer_sequence.0;
         for (cursor, envelope) in pins.iter().skip(1).enumerate() {
             target.ingest(envelope, Cursor(cursor as u64 + 1)).unwrap();
         }
@@ -452,9 +453,14 @@ mod tests {
         recovered
             .set_conversation_pinned(conversation, true)
             .unwrap();
-        let next = recovered.pending_outbox().unwrap().pop().unwrap();
+        let next = recovered
+            .pending_outbox_without_capability()
+            .unwrap()
+            .pop()
+            .unwrap();
         assert!(next.compaction.unwrap().supersedes.iter().any(|reference| {
-            reference.producer_device_id == source_device_id && reference.producer_sequence.0 == 3
+            reference.producer_device_id == source_device_id
+                && reference.producer_sequence.0 == winning_sequence
         }));
         let store = recovered.lock().unwrap();
         let revision: i64 = store
