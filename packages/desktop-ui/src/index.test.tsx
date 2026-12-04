@@ -11,6 +11,7 @@ import {
   installOverlayScrollbars,
   isRecipientPosition,
   NavButtons,
+  NavigationExtraItem,
   Panel,
   RecipientPanel,
   RecipientChipInput,
@@ -22,6 +23,23 @@ import {
 } from "./index";
 
 const people = [{ id: "conv-a", name: "Aurora", preview: "Hi", unread: 0 }];
+
+it("navigates to an extra rail item between notifications and settings", () => {
+  const onView = vi.fn();
+  render(<Panel activeView="conversations" onView={onView} extraItems={[{ id: "plugin:example/view", label: "Example", icon: "E" }]} />);
+  const buttons = within(screen.getByRole("navigation")).getAllByRole("button");
+  expect(buttons.map(button => button.getAttribute("data-rail-item"))).toEqual([
+    "conversations", "contacts", "notifications", "plugin:example/view", "settings",
+  ]);
+  fireEvent.click(screen.getByRole("button", { name: "Example" }));
+  expect(onView).toHaveBeenCalledWith("plugin:example/view");
+});
+
+it("requires extra rail item ids to be plugin targets", () => {
+  // @ts-expect-error extra rail items need a plugin: id
+  const item: NavigationExtraItem = { id: "example", label: "Example", icon: null };
+  expect(item.label).toBe("Example");
+});
 
 function TestComposer({ draft, onDraftChange }: { draft: string; onDraftChange(value: string): void }) {
   return <Composer attachments={[]} draft={draft} sendSupported onDraftChange={onDraftChange} onSend={() => {}} />;

@@ -1,29 +1,38 @@
 import type { KeyboardEvent } from "react";
 import { Image as MediaIcon, MessageSquare } from "@peppy/desktop-ui";
 
-export type ConversationView = "messages" | "media";
+export type ConversationView = string;
+
+type ConversationTab = { id: ConversationView; label: string };
+const defaultTabs: ConversationTab[] = [
+  { id: "messages", label: "Messages" },
+  { id: "media", label: "Media" },
+];
+const builtInTabIds = new Set(defaultTabs.map(tab => tab.id));
 
 type ConversationViewTabsProps = {
   value: ConversationView;
   onChange(next: ConversationView): void;
+  tabs?: ConversationTab[];
 };
 
 const tabIdForView = (view: ConversationView) => `tab-${view}`;
 
-export function ConversationViewTabs({ value, onChange }: ConversationViewTabsProps) {
+export function ConversationViewTabs({ value, onChange, tabs = defaultTabs }: ConversationViewTabsProps) {
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-    const next = value === "messages" ? "media" : "messages";
+    if (!tabs.length || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    const index = Math.max(0, tabs.findIndex(tab => tab.id === value));
+    const nextIndex = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 :
+      (index + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+    const next = tabs[nextIndex].id;
     onChange(next);
     document.getElementById(tabIdForView(next))?.focus();
   };
 
   return <div id="conversation-tabs" role="tablist" aria-label="Conversation views" onKeyDown={handleKeyDown}>
-    <button id="tab-messages" type="button" role="tab" tabIndex={value === "messages" ? 0 : -1} aria-selected={value === "messages"} aria-controls="tabpanel-messages" onClick={() => onChange("messages")} aria-label="Messages" title="Messages">
-      <MessageSquare size={14} strokeWidth={1.75} aria-hidden />
-    </button>
-    <button id="tab-media" type="button" role="tab" tabIndex={value === "media" ? 0 : -1} aria-selected={value === "media"} aria-controls="tabpanel-media" onClick={() => onChange("media")} aria-label="Media" title="Media">
-      <MediaIcon size={14} strokeWidth={1.75} aria-hidden />
-    </button>
+    {tabs.map(tab => <button key={tab.id} id={tabIdForView(tab.id)} data-conversation-tab={builtInTabIds.has(tab.id) ? undefined : tab.id} type="button" role="tab" tabIndex={value === tab.id ? 0 : -1} aria-selected={value === tab.id} aria-controls={`tabpanel-${tab.id}`} onClick={() => onChange(tab.id)} aria-label={tab.label} title={tab.label}>
+      {tab.id === "messages" ? <MessageSquare size={14} strokeWidth={1.75} aria-hidden /> : tab.id === "media" ? <MediaIcon size={14} strokeWidth={1.75} aria-hidden /> : tab.label}
+    </button>)}
   </div>;
 }

@@ -180,6 +180,9 @@ export type Conversation = {
 export type StatusTone = "neutral" | "ok" | "warning" | "error";
 export type PanelStatus = { tone: StatusTone; summary: string; details: ReactNode };
 export type NavigationView = "conversations" | "notifications" | "settings" | "contacts";
+export type NavigationTarget = NavigationView | `plugin:${string}`;
+export type NavigationItem = { id: string; label: string; icon: ReactNode; badge?: number };
+export type NavigationExtraItem = Omit<NavigationItem, "id"> & { id: `plugin:${string}` };
 export type NavigationPosition = "side-rail" | "title-bar";
 export type PopoutMode = "bubble" | "window";
 
@@ -1581,15 +1584,17 @@ export function NavButtons({
   threadListId,
   notificationUnread = 0,
   contactsPending = 0,
+  extraItems = [],
 }: {
   orientation: "rail" | "titlebar";
-  activeView: NavigationView;
-  onView(view: NavigationView): void;
+  activeView: NavigationTarget;
+  onView(view: NavigationTarget): void;
   onToggleList?(): void;
   listCollapsed?: boolean;
   threadListId?: string;
   notificationUnread?: number;
   contactsPending?: number;
+  extraItems?: NavigationExtraItem[];
 }): ReactElement {
   const iconSize = orientation === "rail" ? 20 : 16;
   return <nav id={orientation === "titlebar" ? "titlebar-navigation" : undefined} aria-label="Main navigation" data-orientation={orientation}>
@@ -1618,6 +1623,10 @@ export function NavButtons({
       <Bell size={iconSize} strokeWidth={1.75} aria-hidden />
       {notificationUnread > 0 && <span className="rail-notif-badge" aria-hidden>{notificationUnread > 99 ? "99+" : notificationUnread}</span>}
     </button>
+    {extraItems.map(item => <button key={item.id} data-rail-item={item.id} aria-label={item.label} title={item.label} aria-current={activeView === item.id ? "page" : undefined} onClick={() => onView(item.id)}>
+      {item.icon}
+      {item.badge !== undefined && item.badge > 0 && <span className="rail-notif-badge" aria-hidden>{item.badge > 99 ? "99+" : item.badge}</span>}
+    </button>)}
     <button
       data-rail-item="settings"
       aria-label="Settings"
@@ -1640,16 +1649,18 @@ export function Panel({
   threadListId,
   notificationUnread = 0,
   contactsPending = 0,
+  extraItems,
 }: {
   children?: ReactNode;
-  activeView: NavigationView;
-  onView(view: NavigationView): void;
+  activeView: NavigationTarget;
+  onView(view: NavigationTarget): void;
   status?: PanelStatus;
   onToggleList?(): void;
   listCollapsed?: boolean;
   threadListId?: string;
   notificationUnread?: number;
   contactsPending?: number;
+  extraItems?: NavigationExtraItem[];
 }) {
   return (
     <aside id="desktop-rail" aria-label="Navigation rail">
@@ -1662,6 +1673,7 @@ export function Panel({
         threadListId={threadListId}
         notificationUnread={notificationUnread}
         contactsPending={contactsPending}
+        extraItems={extraItems}
       />
       <div className="rail-spacer" />
       {status && <StatusPopover tone={status.tone} summary={status.summary}>{status.details}</StatusPopover>}
