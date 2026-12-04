@@ -25,6 +25,7 @@ vi.mock("@tauri-apps/api/webviewWindow", () => ({
 
 import { DIAGNOSTICS_METHOD_NAMES, MISSING_HOST_METHOD_NAMES, fixtureBridge, missingHostBridge, normalizeComputerClaimant, resetFixtureDiagnosticsForTests, tauriBridge } from "./bridge";
 import { hasDiagnosticsBridge } from "../settings/useDiagnostics";
+import type { PluginActionRequest, PluginSurfaceRequest } from "@peppy/generated/plugins";
 
 describe("missing native host bridge", () => {
   it("preserves fixture method order and excludes diagnostics", () => {
@@ -780,5 +781,39 @@ describe("diagnostics fixture and missing host", () => {
     expect(hasDiagnosticsBridge(missingHostBridge)).toBe(false);
     expect(missingHostBridge.get_diagnostics_state).toBeUndefined();
     expect(missingHostBridge.clear_diagnostics_log).toBeUndefined();
+  });
+});
+
+describe("plugin native bridge commands", () => {
+  beforeEach(() => invokeMock.mockReset());
+
+  it("invokes each plugin command with its exact argument object", async () => {
+    const surface = { kind: "view", id: "notes" } as const;
+    const renderRequest: PluginSurfaceRequest = { pluginId: "com.example.notes", surface };
+    const actionRequest: PluginActionRequest = {
+      pluginId: "com.example.notes",
+      surface,
+      event: { type: "click", id: "save" },
+    };
+    invokeMock.mockResolvedValue(undefined);
+
+    await tauriBridge.plugins_list!();
+    await tauriBridge.plugin_pick_package!("folder");
+    await tauriBridge.plugin_install!("preview-1");
+    await tauriBridge.plugin_set_enabled!("com.example.notes", false);
+    await tauriBridge.plugin_reload!("com.example.notes");
+    await tauriBridge.plugin_remove!("com.example.notes");
+    await tauriBridge.plugin_render!(renderRequest);
+    await tauriBridge.plugin_action!(actionRequest);
+
+    expect(invokeMock).toHaveBeenNthCalledWith(1, "plugins_list", undefined);
+    expect(invokeMock).toHaveBeenNthCalledWith(2, "plugin_pick_package", { source: "folder" });
+    expect(invokeMock).toHaveBeenNthCalledWith(3, "plugin_install", { previewId: "preview-1" });
+    expect(invokeMock).toHaveBeenNthCalledWith(4, "plugin_set_enabled", { id: "com.example.notes", enabled: false });
+    expect(invokeMock).toHaveBeenNthCalledWith(5, "plugin_reload", { id: "com.example.notes" });
+    expect(invokeMock).toHaveBeenNthCalledWith(6, "plugin_remove", { id: "com.example.notes" });
+    expect(invokeMock).toHaveBeenNthCalledWith(7, "plugin_render", { request: renderRequest });
+    expect(invokeMock).toHaveBeenNthCalledWith(8, "plugin_action", { request: actionRequest });
+    expect(invokeMock).toHaveBeenCalledTimes(8);
   });
 });

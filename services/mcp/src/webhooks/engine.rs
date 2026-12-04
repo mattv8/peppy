@@ -140,10 +140,6 @@ impl WebhookEngine {
             .as_ref()
             .map_or_else(now_ms, |now| now.load(std::sync::atomic::Ordering::SeqCst))
     }
-    #[cfg(not(test))]
-    fn permit_loopback(&self) -> bool {
-        false
-    }
     #[cfg(test)]
     fn permit_loopback(&self) -> bool {
         self.harness.loopback
@@ -853,13 +849,14 @@ impl WebhookEngine {
         if self.take_forced_unresolved() {
             return result(false, None, started, "dns_failed");
         }
-        let addresses = match egress::resolve_checked_with(
-            &parsed,
-            &deny.into_iter().collect::<Vec<_>>(),
-            self.permit_loopback(),
-        )
-        .await
-        {
+        let deny_hosts = deny.into_iter().collect::<Vec<_>>();
+        #[cfg(test)]
+        let resolved =
+            peppy_egress_policy::resolve_and_pin_with(&parsed, &deny_hosts, self.permit_loopback())
+                .await;
+        #[cfg(not(test))]
+        let resolved = egress::resolve_and_pin(&parsed, &deny_hosts).await;
+        let checked = match resolved {
             Ok(value) => value,
             Err(error) => {
                 let code = if matches!(error, egress::UrlError::Unresolved) {
@@ -875,23 +872,17 @@ impl WebhookEngine {
             Ok(value) => value,
             Err(_) => return result(false, None, started, "mcp_unavailable"),
         };
-        let Some(host) = parsed.host_str() else {
-            return result(false, None, started, "webhook_url_invalid");
-        };
-        let client = match reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(10))
-            .connect_timeout(Duration::from_secs(5))
-            .no_proxy()
-            .user_agent(format!("Peppy-Webhooks/1 (+{source_origin})"))
-            .resolve_to_addrs(host, &addresses)
-            .build()
-        {
-            Ok(client) => client,
+        let request = match egress::pinned_request(
+            &checked,
+            reqwest::Method::POST,
+            Duration::from_secs(10),
+            Duration::from_secs(5),
+            &format!("Peppy-Webhooks/1 (+{source_origin})"),
+        ) {
+            Ok(request) => request,
             Err(_) => return result(false, None, started, "mcp_unavailable"),
         };
-        match client
-            .post(parsed)
+        match request
             .header("content-type", "application/json")
             .header("webhook-id", id)
             .header("webhook-timestamp", timestamp)

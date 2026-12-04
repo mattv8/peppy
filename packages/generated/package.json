@@ -15,6 +15,8 @@
     "./attachment-retention": "./src/attachment-retention.ts",
     "./account-access": "./src/account-access.ts",
     "./rcs-status": "./src/rcs-status.ts",
-    "./mcp": "./src/mcp.ts"
+    "./mcp": "./src/mcp.ts",
+    "./plugins": "./src/plugins.ts",
+    "./connectors": "./src/connectors.ts"
   }
 }
