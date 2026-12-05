@@ -114,7 +114,9 @@ impl Config {
         Self::from_get(|name| env::var(name).ok())
     }
 
-    fn from_get(get: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+    /// Parses the configuration from `get`, which returns a variable's value by name.
+    /// Embedding servers use it to hide variables they don't support before parsing.
+    pub fn from_get(get: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
         let bind_addr = get("BIND_ADDR").unwrap_or_else(|| "127.0.0.1:8080".into());
         let bind_addr = bind_addr
             .parse::<SocketAddr>()
