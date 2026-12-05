@@ -24,8 +24,45 @@ const ENV_ALLOWLIST: &[&str] = &[
     "DYLD_FALLBACK_LIBRARY_PATH",
 ];
 /// Windows has no `HOME`; cargo, rustup and the linker need these to locate profiles and temp space.
+/// Host build scripts link with MSVC, which rustc finds through the Visual Studio installer
+/// (`vswhere` under `ProgramFiles(x86)`, instance data under `ProgramData`) or a developer prompt's
+/// variables. Without them it falls back to the first `link.exe` on `PATH`, which on CI runners is
+/// Git's coreutils `link`. These are system and toolchain locations only, never credentials.
 #[cfg(windows)]
-const WINDOWS_ENV_ALLOWLIST: &[&str] = &["USERPROFILE", "SystemRoot", "TEMP", "TMP"];
+const WINDOWS_ENV_ALLOWLIST: &[&str] = &[
+    "USERPROFILE",
+    "SystemRoot",
+    "SystemDrive",
+    "windir",
+    "ComSpec",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "ProgramData",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramW6432",
+    "CommonProgramFiles",
+    "CommonProgramFiles(x86)",
+    "CommonProgramW6432",
+    "PROCESSOR_ARCHITECTURE",
+    "PROCESSOR_ARCHITEW6432",
+    "NUMBER_OF_PROCESSORS",
+    "VSINSTALLDIR",
+    "VCINSTALLDIR",
+    "VCToolsInstallDir",
+    "VCToolsVersion",
+    "VisualStudioVersion",
+    "WindowsSdkDir",
+    "WindowsSDKVersion",
+    "UniversalCRTSdkDir",
+    "UCRTVersion",
+    "INCLUDE",
+    "LIB",
+    "LIBPATH",
+];
 #[cfg(not(windows))]
 const WINDOWS_ENV_ALLOWLIST: &[&str] = &[];
 const PEPPY_IMPORTS: &[&str] = &["host_call", "host_last_len"];
