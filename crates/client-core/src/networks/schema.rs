@@ -97,10 +97,49 @@ pub(crate) fn migrate_67(conn: &Connection) -> Result<(), Error> {
     Ok(())
 }
 
-/// The live network attachment references: one row per slot of a non-deleted message that names
-/// an attachment. Maintained by `apply` on every write that changes `attachments_json` or
-/// `deleted` (`sync_attachment_refs`), so retention can ask "is this attachment referenced?" with
-/// an index probe instead of scanning JSON.
+/// Quarantine the pre-authentication network projection without removing its custody roots.
+/// The caller owns the schema-version transaction.
+pub(crate) fn migrate_68(conn: &Connection) -> Result<(), Error> {
+    ensure_attachment_refs(conn)?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS legacy_network_connector_registrations AS SELECT * FROM network_connector_registrations WHERE 0;
+         CREATE TABLE IF NOT EXISTS legacy_network_accounts AS SELECT * FROM network_accounts WHERE 0;
+         CREATE TABLE IF NOT EXISTS legacy_network_conversations AS SELECT * FROM network_conversations WHERE 0;
+         CREATE TABLE IF NOT EXISTS legacy_network_messages AS SELECT * FROM network_messages WHERE 0;
+         CREATE TABLE IF NOT EXISTS legacy_network_reactions AS SELECT * FROM network_reactions WHERE 0;
+         CREATE TABLE IF NOT EXISTS legacy_network_read_watermarks AS SELECT * FROM network_read_watermarks WHERE 0;
+         INSERT INTO legacy_network_connector_registrations SELECT * FROM network_connector_registrations;
+         INSERT INTO legacy_network_accounts SELECT * FROM network_accounts;
+         INSERT INTO legacy_network_conversations SELECT * FROM network_conversations;
+         INSERT INTO legacy_network_messages SELECT * FROM network_messages;
+         INSERT INTO legacy_network_reactions SELECT * FROM network_reactions;
+         INSERT INTO legacy_network_read_watermarks SELECT * FROM network_read_watermarks;
+
+         -- Synthetic non-UUID message IDs keep legacy attachments rooted even when a newly
+         -- authenticated message with the same real ID replaces its live reference.
+         INSERT INTO network_attachment_refs(message_id,slot,attachment_id)
+         SELECT 'legacy-ref:' || rowid, 0, attachment_id FROM network_attachment_refs;
+         INSERT INTO network_attachment_refs(message_id,slot,attachment_id)
+         SELECT 'legacy-media:' || rowid, 0, prepared_attachment_id FROM network_media_local;
+         DELETE FROM network_media_local;
+
+         UPDATE network_send_requests SET from_snapshot=1
+         WHERE state='sending' AND from_snapshot=0
+           AND NOT EXISTS(SELECT 1 FROM network_send_attempts a WHERE a.request_id=network_send_requests.request_id);
+         DELETE FROM banner_candidates WHERE kind='network_message'
+           AND id IN (SELECT message_id FROM legacy_network_messages);
+         DELETE FROM network_reactions;
+         DELETE FROM network_read_watermarks;
+         DELETE FROM network_messages;
+         DELETE FROM network_conversations;
+         DELETE FROM network_accounts;
+         DELETE FROM network_connector_registrations;",
+    )?;
+    Ok(())
+}
+
+/// Live message attachment references and conservative legacy custody roots. Live slots are
+/// maintained by `sync_attachment_refs`; legacy roots use non-message IDs and remain protected.
 pub(crate) const NETWORK_ATTACHMENT_REFS_SQL: &str = "
 CREATE TABLE IF NOT EXISTS network_attachment_refs(
  message_id TEXT NOT NULL, slot INTEGER NOT NULL, attachment_id TEXT NOT NULL,
@@ -119,8 +158,7 @@ END;
 ";
 
 /// Creates the reference relation and its lifecycle trigger, and backfills it once from the live
-/// rows. It runs on every open after `attachment_retention::initialize`, so the candidate table it
-/// writes to exists. The backfill is guarded by a metadata flag, as the retention seeding is.
+/// rows. The trigger runs only after retention initialization; the backfill is metadata-guarded.
 pub(crate) fn ensure_attachment_refs(conn: &Connection) -> Result<(), Error> {
     conn.execute_batch(NETWORK_ATTACHMENT_REFS_SQL)?;
     let seeded: bool = conn.query_row(
@@ -138,4 +176,184 @@ pub(crate) fn ensure_attachment_refs(conn: &Connection) -> Result<(), Error> {
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use crate::{Client, ClientConfig, DatabaseKey, DeviceId, VaultId};
+
+    #[test]
+    fn media_authority_tracks_exact_parent_slot_and_current_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = DeviceId::new();
+        let client = Client::open(
+            ClientConfig {
+                database_path: dir.path().join("authority.db"),
+                vault_id: VaultId::new(),
+                device_id: device,
+            },
+            DatabaseKey::new(&[9; 32]).unwrap(),
+        )
+        .unwrap();
+        let message = crate::MessageId::new();
+        {
+            let store = client.lock().unwrap();
+            store
+                .conn
+                .execute(
+                    "INSERT INTO network_connector_registrations VALUES(?1,1,'[\"net\"]',0,?1)",
+                    [device.to_string()],
+                )
+                .unwrap();
+            store.conn.execute(
+                "INSERT INTO network_messages(message_id,conversation_id,network,account_id,producer_device_id,remote_id,direction,sender_ref,body,sent_at_ms,attachments_json,placeholder,imported,authorized_by_cursor) VALUES(?1,'conv','net','acct',?2,'remote','incoming','sender','body',1,?3,'none',0,1)",
+                rusqlite::params![message.to_string(), device.to_string(), r#"[{"slot":0,"attachment_id":null,"media_type":"image/png","name":"photo","byte_size":1,"state":"pending"}]"#],
+            ).unwrap();
+        }
+        let permitted = |slot, network, account| {
+            client
+                .network_media_authorized(message, slot, network, account)
+                .unwrap()
+        };
+        assert!(permitted(0, "net", "acct"));
+        assert!(!permitted(1, "net", "acct"));
+        assert!(!permitted(0, "net", "other"));
+        assert!(!permitted(0, "other", "acct"));
+        {
+            let store = client.lock().unwrap();
+            store
+                .conn
+                .execute(
+                    "INSERT INTO network_connector_registrations VALUES(?1,2,'[\"other\"]',0,?1)",
+                    [device.to_string()],
+                )
+                .unwrap();
+        }
+        assert!(!permitted(0, "net", "acct"));
+    }
+
+    #[test]
+    fn v67_network_authority_is_quarantined_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = ClientConfig {
+            database_path: dir.path().join("migration.db"),
+            vault_id: VaultId::new(),
+            device_id: DeviceId::new(),
+        };
+        let open = || Client::open(config.clone(), DatabaseKey::new(&[9; 32]).unwrap()).unwrap();
+        let client = open();
+        {
+            let store = client.lock().unwrap();
+            store.conn.execute_batch(
+                "UPDATE schema_meta SET version=67;
+                 INSERT INTO messages(id,conversation_id,source_device_id,source_sequence,payload,seen)
+                 VALUES('carrier','carrier-conv','carrier-device',1,'{}',0);
+                 INSERT INTO network_connector_registrations VALUES('device',1,'[]',0,'device');
+                 INSERT INTO network_accounts VALUES('net','acct','device','name','ready',1,1,1);
+                 INSERT INTO network_conversations VALUES('conv','net','acct','device','remote','direct','title','[]',NULL,1,1,1);
+                 INSERT INTO network_messages(message_id,conversation_id,network,account_id,producer_device_id,remote_id,direction,sender_ref,body,sent_at_ms,attachments_json,placeholder,imported,authorized_by_cursor)
+                 VALUES('msg','conv','net','acct','device','remote','incoming','sender','body',1,'[]','',0,1);
+                 INSERT INTO network_reactions VALUES('msg','device','[]',1,1,1);
+                 INSERT INTO network_read_watermarks VALUES('conv',1,'msg','device','device',1);
+                 INSERT INTO network_attachment_refs VALUES('msg',0,'attachment');
+                 INSERT INTO network_media_local VALUES('msg',0,'prepared');
+                 INSERT INTO network_send_requests(request_id,conversation_id,network,account_id,connector_device_id,body,requested_at_ms,requester_device_id,key_epoch,state,updated_at_ms)
+                 VALUES('unattempted','conv','net','acct','device','body',1,'device',1,'sending',1),
+                       ('attempted','conv','net','acct','device','body',1,'device',1,'sending',1);
+                 INSERT INTO network_send_attempts VALUES('attempted',1,NULL,NULL);
+                 INSERT INTO banner_candidates(id,kind,conversation_id,title,body,created_at) VALUES('msg','network_message','conv','title','body',1);",
+            ).unwrap();
+        }
+        drop(client);
+        let client = open();
+        {
+            let store = client.lock().unwrap();
+            for table in [
+                "network_connector_registrations",
+                "network_accounts",
+                "network_conversations",
+                "network_messages",
+                "network_reactions",
+                "network_read_watermarks",
+            ] {
+                let live: i64 = store
+                    .conn
+                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                    .unwrap();
+                let archived: i64 = store
+                    .conn
+                    .query_row(&format!("SELECT count(*) FROM legacy_{table}"), [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap();
+                assert_eq!((live, archived), (0, 1), "{table}");
+            }
+            let scalar =
+                |sql: &str| -> i64 { store.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+            assert_eq!(
+                super::super::store::authorizing_registration(&store.conn, "device", "net", 2)
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                scalar(
+                    "SELECT from_snapshot FROM network_send_requests WHERE request_id='unattempted'"
+                ),
+                1
+            );
+            assert_eq!(
+                scalar(
+                    "SELECT from_snapshot FROM network_send_requests WHERE request_id='attempted'"
+                ),
+                0
+            );
+            assert_eq!(scalar("SELECT count(*) FROM network_send_attempts"), 1);
+            assert_eq!(scalar("SELECT count(*) FROM network_media_local"), 0);
+            assert_eq!(
+                scalar("SELECT count(*) FROM messages WHERE id='carrier'"),
+                1
+            );
+            assert_eq!(
+                scalar("SELECT count(*) FROM local_search_fts WHERE local_search_fts MATCH 'body'"),
+                0
+            );
+            assert_eq!(
+                scalar("SELECT count(*) FROM banner_candidates WHERE id='msg'"),
+                0
+            );
+            store.conn.execute_batch(
+                "INSERT INTO network_messages(message_id,conversation_id,network,account_id,producer_device_id,remote_id,direction,sender_ref,body,sent_at_ms,attachments_json,placeholder,imported,authorized_by_cursor)
+                 VALUES('msg','conv','net','acct','device','remote','incoming','sender','new',2,'[]','',0,2);"
+            ).unwrap();
+            super::super::apply::sync_attachment_refs(&store.conn, "msg").unwrap();
+            store
+                .conn
+                .execute("DELETE FROM network_media_local WHERE message_id='msg'", [])
+                .unwrap();
+            assert_eq!(
+                scalar(
+                    "SELECT count(*) FROM network_attachment_refs WHERE attachment_id='attachment'"
+                ),
+                1
+            );
+            assert_eq!(
+                scalar(
+                    "SELECT count(*) FROM network_attachment_refs WHERE attachment_id='prepared'"
+                ),
+                1
+            );
+        }
+        drop(client);
+        let client = open();
+        assert_eq!(
+            client
+                .lock()
+                .unwrap()
+                .conn
+                .query_row("SELECT count(*) FROM legacy_network_messages", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
 }

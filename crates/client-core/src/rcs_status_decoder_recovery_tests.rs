@@ -52,6 +52,7 @@ fn assert_negative_only_recovery(cases: &[&str]) {
         for (index, case) in cases.iter().enumerate() {
             let cursor = index as i64 + 1;
             let mut envelope = Envelope {
+                owner_only: false,
                 protocol_version: PROTOCOL_VERSION,
                 envelope_id: EnvelopeId::new(),
                 command_id: None,
@@ -191,6 +192,7 @@ fn later_epoch_unlock_recovers_its_own_authenticated_legacy_status() {
         device_id: DeviceId::new(),
     };
     let mut envelope = Envelope {
+        owner_only: false,
         protocol_version: PROTOCOL_VERSION,
         envelope_id: EnvelopeId::new(),
         command_id: None,
@@ -502,6 +504,7 @@ fn recover_after_gc(retain: bool) {
     };
     let message_id = MessageId::new();
     let mut envelope = Envelope {
+        owner_only: false,
         protocol_version: PROTOCOL_VERSION,
         envelope_id: EnvelopeId::new(),
         command_id: None,

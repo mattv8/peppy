@@ -636,7 +636,7 @@ export function SettingsView({
         </> : <HostedAccountSettings sessionScopeId={sessionScopeId} onAccountDeleted={onAccountDeleted} onDeletionCanceled={onDeletionCanceled} />}
       </section>}
       {typingShare !== undefined && <RcsFeaturesSettings typingShare={{ enabled: typingShare, onChange: onTypingShare, error: typingShareError }} />}
-      {connectedAppsVisible && <ConnectedAppsSettings configuredOrigin={configuredOrigin} locked={pluginsLocked} serverOffline={serverOffline} accountReadOnly={accountReadOnly} onOpenDevices={() => selectSection("devices")} signinRequest={connectorSigninRequest} onSigninRequestHandled={onConnectorSigninRequestHandled} />}
+      {connectedAppsVisible && <ConnectedAppsSettings sessionScopeId={sessionScopeId} configuredOrigin={configuredOrigin} locked={pluginsLocked} serverOffline={serverOffline} accountReadOnly={accountReadOnly} onOpenDevices={() => selectSection("devices")} signinRequest={connectorSigninRequest} onSigninRequestHandled={onConnectorSigninRequestHandled} />}
       <PluginsSettings plugins={plugins} locked={pluginsLocked} pluginRequest={pluginRequestState} />
       {plugins.supported && !pluginsLocked && pluginsWithSettings(plugins.plugins).map((plugin) => (
         <PluginSettingsSection

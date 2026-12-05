@@ -21,6 +21,7 @@ fn envelope() -> Envelope {
             subscription_id: "sim:42:generation:7".into(),
         }),
         compaction: None,
+        owner_only: false,
         origin_tag: None,
         ciphertext: vec![1, 2, 3],
     }
@@ -43,6 +44,7 @@ fn legacy_carrier_envelope() -> Envelope {
             subscription_id: "sim:fixture".into(),
         }),
         compaction: None,
+        owner_only: false,
         origin_tag: None,
         ciphertext: vec![1, 2, 3],
     }
@@ -54,6 +56,58 @@ fn rcs_link_envelope() -> Envelope {
         gateway_device_id: "00000000-0000-0000-0000-000000000005".parse().unwrap(),
     });
     envelope
+}
+
+#[test]
+fn owner_only_is_authenticated_and_omitted_when_false() {
+    let mut event = envelope();
+    event.purpose = EnvelopePurpose::Event;
+    event.command_id = None;
+    event.route = None;
+    let legacy = serde_json::to_value(&event).unwrap();
+    assert!(legacy.get("owner_only").is_none());
+    let legacy_aad = event.aad_bytes().unwrap();
+    let legacy_digest = event.wire_digest().unwrap();
+    let mut marked = legacy.clone();
+    marked["owner_only"] = true.into();
+    let marked: Envelope = serde_json::from_value(marked).unwrap();
+    assert_eq!(serde_json::to_value(&marked).unwrap()["owner_only"], true);
+    assert_ne!(marked.aad_bytes().unwrap(), legacy_aad);
+    assert_ne!(marked.wire_digest().unwrap(), legacy_digest);
+    let mut stripped = serde_json::to_value(&marked).unwrap();
+    stripped.as_object_mut().unwrap().remove("owner_only");
+    let stripped: Envelope = serde_json::from_value(stripped).unwrap();
+    assert_eq!(stripped.aad_bytes().unwrap(), legacy_aad);
+}
+
+#[test]
+fn owner_only_rejects_commands_compaction_and_origin_tags() {
+    let mut event = envelope();
+    event.owner_only = true;
+    assert_eq!(
+        event.validate_header(),
+        Err(EnvelopeError::InvalidOwnerOnly)
+    );
+    event.purpose = EnvelopePurpose::Event;
+    event.command_id = None;
+    event.route = None;
+    assert_eq!(event.validate_header(), Ok(()));
+    event.origin_tag = Some([7; 32]);
+    assert_eq!(
+        event.validate_header(),
+        Err(EnvelopeError::InvalidOwnerOnly)
+    );
+    event.origin_tag = None;
+    event.compaction = Some(CompactionMetadata {
+        key: vec![7; 32],
+        terminal: false,
+        supersedes: Vec::new(),
+        checkpoint: false,
+    });
+    assert_eq!(
+        event.validate_header(),
+        Err(EnvelopeError::InvalidOwnerOnly)
+    );
 }
 
 #[test]
@@ -288,7 +342,7 @@ fn compaction_is_outside_legacy_aad_and_digest_but_validated() {
 /// covered by `wire_digest()` (AAD or ciphertext) or is `compaction` / `origin_tag`, which the
 /// snapshot manifest carries as presence flags because the digest does not cover them
 /// (`origin_tag_round_trips_...` and `compaction_is_outside_...` pin that).
-const ENVELOPE_FIELDS: [&str; 14] = [
+const ENVELOPE_FIELDS: [&str; 15] = [
     "ciphertext",
     "command_id",
     "compaction",
@@ -296,6 +350,7 @@ const ENVELOPE_FIELDS: [&str; 14] = [
     "envelope_id",
     "key_epoch",
     "origin_tag",
+    "owner_only",
     "producer_device_id",
     "producer_sequence",
     "profile_fingerprint",
@@ -326,6 +381,7 @@ fn envelope_top_level_fields_are_decided_against_the_digest() {
         checkpoint: false,
     });
     event.origin_tag = Some([7; 32]);
+    event.owner_only = true;
     let value = serde_json::to_value(&event).unwrap();
     let mut keys: Vec<&str> = value
         .as_object()
@@ -358,6 +414,7 @@ fn envelope_top_level_fields_are_decided_against_the_digest() {
     // Digest-covered fields varied through the public API change the digest. Events carry no
     // command id and no RCS-link route in a valid envelope, so the valid copy drops both (the
     // key checks above are serialization only).
+    event.owner_only = false;
     event.command_id = None;
     event.route = None;
     let digest = event.wire_digest().unwrap();

@@ -3078,6 +3078,7 @@ mod tests {
             writer_device_id: producer.to_string(),
         };
         let mut envelope = crate::Envelope {
+            owner_only: false,
             protocol_version: 1,
             envelope_id: crate::EnvelopeId::new(),
             command_id: None,
@@ -3142,6 +3143,7 @@ mod tests {
             writer_device_id: producer.to_string(),
         });
         let mut envelope = crate::Envelope {
+            owner_only: false,
             protocol_version: 1,
             envelope_id: crate::EnvelopeId::new(),
             command_id: None,

@@ -35,7 +35,8 @@ describe("connectorBadge", () => {
 
 describe("account presentation", () => {
   it("builds a DOM-safe key from the account id", () => {
-    expect(accountKey("wa-alex.1 x")).toBe("wa-alex_1_x");
+    expect(accountKey("wa-alex.1 x")).toBe("wa-alex_002e1_0020x");
+    expect(accountKey("a.b")).not.toBe(accountKey("a_b"));
   });
 
   it("gives each account state a badge, detail and actions", () => {

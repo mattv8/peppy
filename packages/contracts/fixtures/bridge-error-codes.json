@@ -22,6 +22,7 @@
   "clipboard-unavailable",
   "composer-context",
   "computer-discard-ownership-unproven",
+  "connector-server-update-required",
   "connector_device_conflict",
   "connector_enable_in_progress",
   "connector_in_use",

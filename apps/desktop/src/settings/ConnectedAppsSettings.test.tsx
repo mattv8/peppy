@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ConnectorsStatusView } from "@peppy/desktop-ui/bridge-contracts";
 import { bridge } from "../bridge/bridge";
@@ -28,6 +28,86 @@ const mockRoster = (roster: unknown) => vi.spyOn(bridge, "list_devices").mockRes
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 describe("ConnectedAppsSettings", () => {
+  it("offers explicit setup for an enabled connector without an applied registration", async () => {
+    mockRoster(ownerRoster);
+    vi.spyOn(bridge, "connectors_status").mockResolvedValue({ ...readyStatus, registered: false });
+    vi.spyOn(bridge, "connector_accounts").mockResolvedValue(accounts);
+    const enable = vi.spyOn(bridge, "connector_enable");
+    renderCard();
+    fireEvent.click(await screen.findByRole("button", { name: "Finish setup" }));
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(enable).not.toHaveBeenCalled();
+  });
+  it("confirms and reports sign-out only for the selected network and account", async () => {
+    mockRoster(ownerRoster);
+    vi.spyOn(bridge, "connectors_status").mockResolvedValue({ ...readyStatus, networks: [
+      ...readyStatus.networks, { id: "signal", name: "Signal", sendSupported: false, loginFlows: [] },
+    ] });
+    vi.spyOn(bridge, "connector_accounts").mockResolvedValue({ accounts: [
+      { network: "whatsapp", accountId: "same", displayName: "First", state: "connected" },
+      { network: "signal", accountId: "same", displayName: "Second", state: "connected" },
+    ] });
+    vi.spyOn(bridge, "connector_logout").mockRejectedValue(new Error("offline"));
+    const { container } = renderCard();
+    fireEvent.click(await screen.findByRole("button", { name: "Sign out First from WhatsApp" }));
+    expect(container.querySelectorAll("[data-account-confirm]")).toHaveLength(1);
+    expect(container.querySelector("[data-account-signout-cancel]")).toHaveFocus();
+    expect(screen.getByRole("button", { name: "Sign out Second from Signal" })).toBeInTheDocument();
+    fireEvent.click(container.querySelector("[data-account-signout-confirm]")!);
+    await screen.findByRole("alert");
+    expect(container.querySelectorAll("[data-account-confirm] [role=alert]")).toHaveLength(1);
+  });
+
+  it("keeps confirmation descriptions distinct from opaque account row IDs", async () => {
+    mockRoster(ownerRoster);
+    vi.spyOn(bridge, "connectors_status").mockResolvedValue(readyStatus);
+    vi.spyOn(bridge, "connector_accounts").mockResolvedValue({ accounts: [
+      { network: "whatsapp", accountId: "a", displayName: "First", state: "connected" },
+      { network: "whatsapp", accountId: "a-signout-text", displayName: "Second", state: "connected" },
+    ] });
+    const logout = vi.spyOn(bridge, "connector_logout").mockResolvedValue(undefined);
+    const { container } = renderCard();
+    fireEvent.click(await screen.findByRole("button", { name: "Sign out First from WhatsApp" }));
+    const ids = Array.from(container.querySelectorAll("[id]"), element => element.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    const confirm = container.querySelector<HTMLButtonElement>("[data-account-signout-confirm]")!;
+    expect(document.getElementById(confirm.getAttribute("aria-describedby")!)?.tagName).toBe("P");
+    fireEvent.click(confirm);
+    await waitFor(() => expect(logout).toHaveBeenCalledWith({ network: "whatsapp", accountId: "a" }));
+  });
+
+  it("drops a late account list after the session scope is replaced", async () => {
+    mockRoster(ownerRoster);
+    vi.spyOn(bridge, "connectors_status").mockResolvedValue(readyStatus);
+    let resolveOld!: (value: typeof accounts) => void;
+    vi.spyOn(bridge, "connector_accounts")
+      .mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve; }))
+      .mockResolvedValue({ accounts: [] });
+    const props = { configuredOrigin: "https://peppy.rivera.home", locked: false, serverOffline: false, accountReadOnly: false, onOpenDevices: vi.fn() };
+    const { rerender } = render(<ConnectedAppsSettings {...props} sessionScopeId="old" />);
+    await waitFor(() => expect(resolveOld).toBeDefined());
+    rerender(<ConnectedAppsSettings {...props} sessionScopeId="new" />);
+    await waitFor(() => expect(bridge.connector_accounts).toHaveBeenCalledTimes(2));
+    await act(async () => { resolveOld(accounts); });
+    expect(screen.queryByText("Alex Rivera")).not.toBeInTheDocument();
+  });
+
+  it("does not replay an unhandled sign-in request into a replacement scope", async () => {
+    mockRoster(ownerRoster);
+    vi.spyOn(bridge, "connectors_status").mockResolvedValue(readyStatus);
+    let resolveOld!: (value: typeof accounts) => void;
+    vi.spyOn(bridge, "connector_accounts")
+      .mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve; }))
+      .mockResolvedValue(accounts);
+    const props = { configuredOrigin: "https://peppy.rivera.home", locked: false, serverOffline: false, accountReadOnly: false, onOpenDevices: vi.fn(), signinRequest: { network: "whatsapp", accountId: "wa-rivera-bakery", nonce: 1 } };
+    const { rerender } = render(<ConnectedAppsSettings {...props} sessionScopeId="old" />);
+    await waitFor(() => expect(resolveOld).toBeDefined());
+    rerender(<ConnectedAppsSettings {...props} sessionScopeId="new" />);
+    await screen.findByText("Rivera Bakery");
+    await act(async () => { for (let turn = 0; turn < 5; turn += 1) await Promise.resolve(); });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    resolveOld(accounts);
+  });
   it("offers the production WhatsApp login flows before starting sign-in", async () => {
     mockRoster(ownerRoster);
     vi.spyOn(bridge, "connectors_status").mockResolvedValue({

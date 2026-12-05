@@ -19,6 +19,7 @@ export type ConnectorSigninRequest = { network: string; accountId: string; nonce
 
 type ConnectedAppsSettingsProps = {
   configuredOrigin?: string;
+  sessionScopeId?: string;
   /** Unlock is required before connected apps can be managed. */
   locked: boolean;
   serverOffline: boolean;
@@ -36,7 +37,22 @@ const serverHost = (origin: string | undefined): string => {
   try { return new URL(origin).host; } catch { return origin; }
 };
 
-export function ConnectedAppsSettings({ configuredOrigin, locked, serverOffline, accountReadOnly, onOpenDevices, signinRequest, onSigninRequestHandled }: ConnectedAppsSettingsProps) {
+export function ConnectedAppsSettings(props: ConnectedAppsSettingsProps) {
+  const scope = JSON.stringify([props.sessionScopeId, props.locked]);
+  const currentScope = useRef(scope);
+  const blockedRequest = useRef<number | undefined>(undefined);
+  if (currentScope.current !== scope) blockedRequest.current = props.signinRequest?.nonce;
+  currentScope.current = scope;
+  useEffect(() => {
+    currentScope.current = scope;
+    return () => { currentScope.current = ""; };
+  }, [scope]);
+  const isCurrent = useCallback(() => currentScope.current === scope, [scope]);
+  const signinRequest = props.signinRequest?.nonce === blockedRequest.current ? undefined : props.signinRequest;
+  return <ConnectedAppsSession key={scope} {...props} signinRequest={signinRequest} isCurrent={isCurrent} />;
+}
+
+function ConnectedAppsSession({ configuredOrigin, locked, serverOffline, accountReadOnly, onOpenDevices, signinRequest, onSigninRequestHandled, isCurrent }: ConnectedAppsSettingsProps & { isCurrent(): boolean }) {
   const [status, setStatus] = useState<ConnectorsStatusView>();
   const [accounts, setAccounts] = useState<ConnectorAccount[]>([]);
   const [accountsLoaded, setAccountsLoaded] = useState(false);
@@ -49,7 +65,7 @@ export function ConnectedAppsSettings({ configuredOrigin, locked, serverOffline,
   const [consentOpen, setConsentOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [signin, setSignin] = useState<SigninTarget | null>(null);
-  const [signOutTarget, setSignOutTarget] = useState<string | null>(null);
+  const [signOutTarget, setSignOutTarget] = useState<{ network: string; accountId: string } | null>(null);
   const signOutCancel = useRef<HTMLButtonElement>(null);
   /** The device roster already loaded for the owner check; waiting rows read their platform from it. */
   const [roster, setRoster] = useState<DeviceRosterView>();
@@ -58,7 +74,7 @@ export function ConnectedAppsSettings({ configuredOrigin, locked, serverOffline,
     if (signOutTarget) signOutCancel.current?.focus();
   }, [signOutTarget]);
   const [signOutPending, setSignOutPending] = useState(false);
-  const [rowError, setRowError] = useState<{ accountId: string; message: string } | null>(null);
+  const [rowError, setRowError] = useState<{ network: string; accountId: string; message: string } | null>(null);
   const [pollsExhausted, setPollsExhausted] = useState(false);
   const [disableOpen, setDisableOpen] = useState(false);
   const [disablePending, setDisablePending] = useState(false);
@@ -69,18 +85,27 @@ export function ConnectedAppsSettings({ configuredOrigin, locked, serverOffline,
   const refreshButton = useRef<HTMLButtonElement>(null);
   const setupButton = useRef<HTMLButtonElement>(null);
   const signinOpener = useRef<HTMLButtonElement | null>(null);
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
 
   const loadAccounts = useCallback(async () => {
+    if (!mounted.current || !isCurrent()) return;
     const list = await bridge.connector_accounts!();
+    if (!mounted.current || !isCurrent()) return;
     setAccounts(list.accounts);
     setAccountsLoaded(true);
-  }, []);
+  }, [isCurrent]);
 
   /** Reloads the status, and the accounts when the connector is on and the person owns the server. */
   const loadStatus = useCallback(async (isOwner: boolean) => {
+    if (!mounted.current || !isCurrent()) return;
     setRefreshing(true);
     try {
       const next = await bridge.connectors_status!();
+      if (!mounted.current || !isCurrent()) return;
       setStatus(next);
       setLoadError(false);
       if (isOwner && next.enabled) await loadAccounts();
@@ -89,7 +114,7 @@ export function ConnectedAppsSettings({ configuredOrigin, locked, serverOffline,
     } finally {
       setRefreshing(false);
     }
-  }, [loadAccounts]);
+  }, [loadAccounts, isCurrent]);
 
   useEffect(() => {
     if (locked) return;
@@ -151,11 +176,12 @@ export function ConnectedAppsSettings({ configuredOrigin, locked, serverOffline,
     setRowError(null);
     try {
       await bridge.connector_logout!({ network: account.network, accountId: account.accountId });
+      if (!mounted.current || !isCurrent()) return;
       setSignOutTarget(null);
       setNotice(`Signed out ${account.displayName} from ${networkName(account.network)}.`);
       await loadAccounts();
     } catch {
-      setRowError({ accountId: account.accountId, message: "Couldn't sign out. Try again." });
+      setRowError({ network: account.network, accountId: account.accountId, message: "Couldn't sign out. Try again." });
     } finally {
       setSignOutPending(false);
     }
@@ -167,6 +193,7 @@ export function ConnectedAppsSettings({ configuredOrigin, locked, serverOffline,
     setDisableError(false);
     try {
       const next = await bridge.connector_disable!();
+      if (!mounted.current || !isCurrent()) return;
       setStatus(next);
       setDisableOpen(false);
       setNotice("Turned off connected apps.");
@@ -186,6 +213,7 @@ export function ConnectedAppsSettings({ configuredOrigin, locked, serverOffline,
   };
 
   const onSignedIn = (displayName: string) => {
+    if (!mounted.current || !isCurrent()) return;
     setNotice(`Added ${displayName}.`);
     void loadAccounts().catch(reportRefreshError);
   };
@@ -258,8 +286,8 @@ export function ConnectedAppsSettings({ configuredOrigin, locked, serverOffline,
       {cardState === "waiting" && status && <div id="connected-apps-waiting" className="connected-apps-callout" data-tone="warning">
         <TriangleAlert size={16} aria-hidden />
         <div>
-          <strong>Waiting for your devices to update</strong>
-          <p>Connected apps start once every device on this vault can show them. Update Peppy on these devices, or remove the ones you no longer use:</p>
+          <strong>{status.waitingDevices.length ? "Waiting for your devices to update" : "Finish connected apps setup"}</strong>
+          <p>{status.waitingDevices.length ? "Connected apps start once every device on this vault can show them. Update Peppy on these devices, or remove the ones you no longer use:" : "Once your devices are ready, finish setup to connect these apps."}</p>
           <ul id="connected-apps-waiting-list" aria-label="Devices that need an update">
             {status.waitingDevices.map(device => (
               <li key={device.id} data-waiting-device={device.id}>
@@ -268,6 +296,7 @@ export function ConnectedAppsSettings({ configuredOrigin, locked, serverOffline,
             ))}
           </ul>
           <p className="settings-note">This list updates by itself. <button id="connected-apps-waiting-devices" type="button" className="link-button" onClick={onOpenDevices}>Open Devices</button></p>
+          {!status.registered && <button id="connected-apps-finish-setup" ref={setupButton} type="button" className="secondary-button" aria-haspopup="dialog" disabled={Boolean(offlineOrReadOnlyReason)} onClick={() => setConsentOpen(true)}>Finish setup</button>}
         </div>
       </div>}
       {cardState === "starting" && <p id="connected-apps-starting" role="status">Setting up connected apps… This can take a minute or two.</p>}
@@ -297,12 +326,17 @@ export function ConnectedAppsSettings({ configuredOrigin, locked, serverOffline,
               <ul className="connected-accounts" data-network-accounts={network.id} aria-label={`${network.name} accounts`}>
                 {list.map(account => {
                   const key = accountKey(account.accountId);
-                  const rowId = `connected-account-${network.id}-${key}`;
-                  if (signOutTarget === account.accountId) return <li key={account.accountId} id={rowId} className="connected-account" data-account={key} data-account-confirm>
-                    <p id={`connected-account-signout-text-${key}`}>Sign out <b>{account.displayName}</b> from {network.name}? Its conversations stay in Peppy but stop updating.</p>
+                  const networkKey = accountKey(network.id).replace(/-/g, "_002d");
+                  const rowId = `connected-account-${networkKey}-${key}`;
+                  const descriptionId = `connected-signout-description-${networkKey}-${key}`;
+                  const errorId = `connected-signout-error-${networkKey}-${key}`;
+                  const isTarget = signOutTarget?.network === account.network && signOutTarget.accountId === account.accountId;
+                  const hasError = rowError?.network === account.network && rowError.accountId === account.accountId;
+                  if (isTarget) return <li key={account.accountId} id={rowId} className="connected-account" data-account={key} data-account-confirm>
+                    <p id={descriptionId}>Sign out <b>{account.displayName}</b> from {network.name}? Its conversations stay in Peppy but stop updating.</p>
                     <button ref={signOutCancel} type="button" className="secondary-button" data-account-signout-cancel onClick={() => { setSignOutTarget(null); setRowError(null); }}>Cancel</button>
-                    <button type="button" className="destructive-button" data-account-signout-confirm aria-describedby={`connected-account-signout-text-${key}`} disabled={signOutPending} onClick={() => void signOut(account)}>Sign out</button>
-                    {rowError?.accountId === account.accountId && <p id={`connected-account-signout-error-${key}`} className="settings-error" role="alert">{rowError.message}</p>}
+                    <button type="button" className="destructive-button" data-account-signout-confirm aria-describedby={descriptionId} disabled={signOutPending} onClick={() => void signOut(account)}>Sign out</button>
+                    {hasError && <p id={errorId} className="settings-error" role="alert">{rowError.message}</p>}
                   </li>;
                   const badgeInfo = accountBadge(account.state);
                   const detail = accountDetail(account.state, network.name);
@@ -313,11 +347,11 @@ export function ConnectedAppsSettings({ configuredOrigin, locked, serverOffline,
                       <b>{account.displayName}</b>
                       <span data-account-badge={account.state} data-tone={badgeInfo.tone}>{badgeInfo.label}</span>
                       {detail && <small>{detail}</small>}
-                      {rowError?.accountId === account.accountId && <p className="settings-error" role="alert">{rowError.message}</p>}
+                      {hasError && <p className="settings-error" role="alert">{rowError.message}</p>}
                     </div>
                     <div className="connected-account-actions">
                       {owner && actions.signInAgain && <button type="button" className="secondary-button" data-account-signin-again aria-label={`Sign in to ${account.displayName} again`} aria-haspopup="dialog" disabled={readOnly} onClick={event => openSignin(network, account, event.currentTarget)}>Sign in again</button>}
-                      {owner && actions.signOut && <button type="button" className="secondary-button" data-account-signout aria-label={`Sign out ${account.displayName} from ${network.name}`} disabled={readOnly} onClick={() => { setRowError(null); setSignOutTarget(account.accountId); }}>Sign out</button>}
+                      {owner && actions.signOut && <button type="button" className="secondary-button" data-account-signout aria-label={`Sign out ${account.displayName} from ${network.name}`} disabled={readOnly} onClick={() => { setRowError(null); setSignOutTarget({ network: account.network, accountId: account.accountId }); }}>Sign out</button>}
                     </div>
                   </li>;
                 })}
@@ -336,16 +370,17 @@ export function ConnectedAppsSettings({ configuredOrigin, locked, serverOffline,
       {consentOpen && <ConnectorCustodyConsent
         serverOrigin={serverOriginText}
         opener={setupButton}
-        onPendingChange={setEnablePending}
-        onEnabled={next => { setStatus(next); setNotice(""); if (next.enabled && owner) void loadAccounts().catch(() => undefined); }}
-        onClose={() => setConsentOpen(false)}
+        onPendingChange={pending => { if (mounted.current && isCurrent()) setEnablePending(pending); }}
+        onEnabled={next => { if (mounted.current && isCurrent()) { setStatus(next); setNotice(""); if (next.enabled && owner) void loadAccounts().catch(() => undefined); } }}
+        onClose={() => { if (mounted.current && isCurrent()) setConsentOpen(false); }}
       />}
       {signin && <ConnectorSignin
+        isCurrent={isCurrent}
         network={signin.network}
         reauthAccount={signin.reauthAccount}
         opener={signinOpener}
         onSignedIn={onSignedIn}
-        onClose={() => { setSignin(null); void loadAccounts().catch(() => undefined); }}
+        onClose={() => { if (mounted.current && isCurrent()) { setSignin(null); void loadAccounts().catch(() => undefined); } }}
       />}
       {disableOpen && <Modal
         id="connected-apps-disable-confirm"

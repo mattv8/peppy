@@ -18,6 +18,7 @@ use rusqlite::{Connection, params};
 /// Metadata key of the capability envelope enqueued but not yet sealed. The post-recovery seal
 /// reserves its first slot (CORE-FIX-3).
 pub(crate) const OWED_KEY: &str = "network_capability_owed";
+pub(crate) const CURRENT_VERSION: u32 = 2;
 
 pub(crate) fn ensure_published(conn: &Connection, ctx: &Ctx) -> Result<(), Error> {
     let Some(epoch) = ctx
@@ -27,14 +28,16 @@ pub(crate) fn ensure_published(conn: &Connection, ctx: &Ctx) -> Result<(), Error
         return Ok(());
     };
     let published: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM network_capabilities WHERE device_id=? AND version=1 AND key_epoch=?)",
-        params![ctx.device_id.to_string(), epoch],
+        "SELECT EXISTS(SELECT 1 FROM network_capabilities WHERE device_id=? AND version>=? AND key_epoch=?)",
+        params![ctx.device_id.to_string(), CURRENT_VERSION, epoch],
         |row| row.get(0),
     )?;
     if published {
         return Ok(());
     }
-    let payload = PrivatePayload::NetworkRecordsCapability(NetworkRecordsCapability { version: 1 });
+    let payload = PrivatePayload::NetworkRecordsCapability(NetworkRecordsCapability {
+        version: CURRENT_VERSION,
+    });
     let tx = conn.unchecked_transaction()?;
     let (envelope_id, sequence) =
         enqueue_without_sealing(&tx, ctx, EnvelopePurpose::Event, None, None, &payload)?;
@@ -66,7 +69,7 @@ impl NetworkCapabilityStatus {
 
 impl Client {
     /// Checks which devices of `roster` (non-revoked device ids from the server) and this device
-    /// have published version 1 for the active key epoch. A caller whose roster read failed must
+    /// have published the current version for the active key epoch. A caller whose roster read failed must
     /// not call this as "ready" (B4: fail closed).
     pub fn network_capability_status(
         &self,
@@ -85,8 +88,8 @@ impl Client {
         let mut waiting_devices = Vec::new();
         for device in devices {
             let published: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM network_capabilities WHERE device_id=? AND version>=1 AND key_epoch=?)",
-                params![device.to_string(), epoch],
+                "SELECT EXISTS(SELECT 1 FROM network_capabilities WHERE device_id=? AND version>=? AND key_epoch=?)",
+                params![device.to_string(), CURRENT_VERSION, epoch],
                 |row| row.get(0),
             )?;
             if !published {

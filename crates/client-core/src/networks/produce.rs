@@ -11,8 +11,9 @@ use super::payload::{
 };
 use super::store::{self, LOCAL_CURSOR, PRODUCE_FUTURE_LIMIT_MS, is_future, local_wins};
 use crate::{
-    AttachmentId, AttachmentState, Client, Ctx, DeviceId, EnvelopePurpose, Error, PrivatePayload,
-    enqueue, ensure_recovery_complete, notifications, to_i64,
+    AttachmentId, AttachmentState, Client, Ctx, DeviceId, Envelope, EnvelopeId, EnvelopePurpose,
+    Error, Opened, PrivatePayload, enqueue, ensure_recovery_complete, notifications, open_payload,
+    to_i64,
 };
 use peppy_domain::{ConversationId, MessageId};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -151,6 +152,32 @@ fn update_message(
 }
 
 impl Client {
+    /// Whether this connector currently owns this exact live media slot.
+    pub fn network_media_authorized(
+        &self,
+        message_id: MessageId,
+        slot: u8,
+        network: &str,
+        account: &str,
+    ) -> Result<bool, Error> {
+        let guard = self.lock()?;
+        let own = guard.config.device_id.to_string();
+        let Some(base) = message_base(&guard.conn, message_id)? else {
+            return Ok(false);
+        };
+        if base.producer != own || base.network != network || base.deleted {
+            return Ok(false);
+        }
+        let matches_account: bool = guard.conn.query_row(
+            "SELECT account_id=?2 FROM network_messages WHERE message_id=?1",
+            params![message_id.to_string(), account],
+            |row| row.get(0),
+        )?;
+        Ok(matches_account
+            && base.attachments.iter().any(|item| item.slot == slot)
+            && store::authorizing_registration(&guard.conn, &own, network, LOCAL_CURSOR)?.is_some())
+    }
+
     /// Registers `connector_device_id` for `networks`. The registration replaces the connector's
     /// whole network set; omitted networks are revoked, and `revoked` revokes every listed one.
     /// It takes effect only once the journal applies it, in journal order (C1).
@@ -179,6 +206,42 @@ impl Client {
             &ctx,
             &PrivatePayload::NetworkConnectorRegistered(registration),
         )?;
+        Ok(tx.commit()?)
+    }
+
+    /// Removes a queued registration refused by the server, without acknowledging it.
+    pub fn discard_refused_connector_registration(&self, id: EnvelopeId) -> Result<(), Error> {
+        let mut guard = self.lock()?;
+        let (conn, ctx) = guard.parts();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let wire: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT wire FROM outbox WHERE envelope_id=? AND state='queued' AND purpose='event'",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(wire) = wire {
+            let envelope: Envelope =
+                serde_json::from_slice(&wire).map_err(|_| Error::InvalidRequest("registration"))?;
+            if envelope.envelope_id != id
+                || envelope.vault_id != ctx.vault_id
+                || envelope.producer_device_id != ctx.device_id
+                || !envelope.owner_only
+                || !matches!(
+                    open_payload(&ctx, &envelope),
+                    Ok(Opened::Payload(PrivatePayload::NetworkConnectorRegistered(
+                        _
+                    )))
+                )
+            {
+                return Err(Error::InvalidRequest("registration"));
+            }
+            tx.execute(
+                "DELETE FROM outbox WHERE envelope_id=? AND state='queued' AND purpose='event'",
+                [id.to_string()],
+            )?;
+        }
         Ok(tx.commit()?)
     }
 
@@ -288,6 +351,107 @@ impl Client {
         let changed = update_message(&tx, &ctx, &update)?;
         tx.commit()?;
         Ok(changed)
+    }
+
+    /// Settles an overflowed media slot without replacing an existing terminal or linked object.
+    /// A previously settled or deleted slot is a no-op.
+    pub fn capture_network_media_overflow(
+        &self,
+        message_id: MessageId,
+        slot: u8,
+    ) -> Result<(), Error> {
+        self.capture_network_media_overflow_checked(message_id, slot, None)
+    }
+
+    /// Settles overflow only while the registration used to evaluate queue capacity still holds.
+    pub fn capture_network_media_overflow_for_registration(
+        &self,
+        message_id: MessageId,
+        slot: u8,
+        registered_networks: &[String],
+    ) -> Result<(), Error> {
+        self.capture_network_media_overflow_checked(message_id, slot, Some(registered_networks))
+    }
+
+    fn capture_network_media_overflow_checked(
+        &self,
+        message_id: MessageId,
+        slot: u8,
+        registered_networks: Option<&[String]>,
+    ) -> Result<(), Error> {
+        let mut guard = self.lock()?;
+        ensure_recovery_complete(&guard)?;
+        let (conn, ctx) = guard.parts();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(registered_networks) = registered_networks
+            && store::registered_connector_networks(&tx, ctx.device_id)? != registered_networks
+        {
+            return Err(Error::InvalidRequest(
+                "network connector registration changed",
+            ));
+        }
+        let Some(base) = message_base(&tx, message_id)? else {
+            return Ok(());
+        };
+        if base.deleted || base.producer != ctx.device_id.to_string() {
+            return Ok(());
+        }
+        let Some(item) = base.attachments.iter().find(|item| item.slot == slot) else {
+            return Ok(());
+        };
+        if item.state != NetworkAttachmentState::Pending {
+            return Ok(());
+        }
+        require_connector(&tx, &base.producer, &base.network)?;
+        let linked: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM network_media_local WHERE message_id=? AND slot=?)",
+            params![message_id.to_string(), slot],
+            |row| row.get(0),
+        )?;
+        if linked || item.attachment_id.is_some() {
+            return Err(Error::InvalidRequest("network media linked"));
+        }
+        let update = NetworkMessageUpdate {
+            message_id,
+            body: None,
+            deleted: false,
+            attachments: vec![NetworkAttachmentUpdate {
+                slot,
+                state: NetworkAttachmentState::Failed,
+                attachment: None,
+            }],
+            updated_at_ms: base.update_at_ms,
+        };
+        if !update_message(&tx, &ctx, &update)?
+            || !message_base(&tx, message_id)?.is_some_and(|base| {
+                base.attachments
+                    .iter()
+                    .any(|item| item.slot == slot && item.state == NetworkAttachmentState::Failed)
+            })
+        {
+            return Err(Error::Database);
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Whether this connector owns a live message with this pending attachment slot.
+    pub fn network_media_slot_pending(
+        &self,
+        message_id: MessageId,
+        slot: u8,
+    ) -> Result<bool, Error> {
+        let guard = self.lock()?;
+        ensure_recovery_complete(&guard)?;
+        let Some(base) = message_base(&guard.conn, message_id)? else {
+            return Ok(false);
+        };
+        Ok(!base.deleted
+            && base.producer == guard.config.device_id.to_string()
+            && base
+                .attachments
+                .iter()
+                .any(|item| item.slot == slot && item.state == NetworkAttachmentState::Pending))
     }
 
     /// Publishes the full reaction set of a message this connector produced.

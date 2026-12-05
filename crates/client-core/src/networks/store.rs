@@ -72,6 +72,26 @@ pub(crate) fn authorizing_registration(
     Ok((!revoked && networks.iter().any(|listed| listed == network)).then_some(registered))
 }
 
+pub(crate) fn registered_connector_networks(
+    conn: &Connection,
+    connector: DeviceId,
+) -> Result<Vec<String>, Error> {
+    let latest: Option<(String, bool)> = conn
+        .query_row(
+            "SELECT networks_json,revoked FROM network_connector_registrations \
+             WHERE connector_device_id=? ORDER BY cursor DESC LIMIT 1",
+            params![connector.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    match latest {
+        Some((networks_json, false)) => {
+            serde_json::from_str(&networks_json).map_err(|_| Error::Database)
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
 /// Serializes a wire enum to its snake_case string form.
 pub(crate) fn wire_string<T: Serialize>(value: &T) -> Result<String, Error> {
     serde_json::to_value(value)
@@ -460,21 +480,7 @@ impl Client {
         connector_device_id: DeviceId,
     ) -> Result<Vec<String>, Error> {
         let guard = self.lock()?;
-        let latest: Option<(String, bool)> = guard
-            .conn
-            .query_row(
-                "SELECT networks_json,revoked FROM network_connector_registrations \
-                 WHERE connector_device_id=? ORDER BY cursor DESC LIMIT 1",
-                params![connector_device_id.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        match latest {
-            Some((networks_json, false)) => {
-                serde_json::from_str(&networks_json).map_err(|_| Error::Database)
-            }
-            _ => Ok(Vec::new()),
-        }
+        registered_connector_networks(&guard.conn, connector_device_id)
     }
 
     pub fn network_conversations(&self) -> Result<Vec<NetworkConversationView>, Error> {

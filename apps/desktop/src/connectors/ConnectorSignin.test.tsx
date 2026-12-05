@@ -43,6 +43,19 @@ afterEach(() => {
 });
 
 describe("ConnectorSignin", () => {
+  it("does not cancel a late start against a replacement session after unmount", async () => {
+    const started = deferred<{ loginId: string }>();
+    vi.spyOn(bridge, "connector_login_start").mockImplementation(() => started.promise);
+    const cancel = vi.spyOn(bridge, "connector_login_cancel").mockResolvedValue(undefined);
+    let current = true;
+    const view = render(<ConnectorSignin network={network} opener={createRef<HTMLElement>()} onSignedIn={vi.fn()} onClose={vi.fn()} isCurrent={() => current} />);
+    fireEvent.click(view.getByRole("button", { name: "Cancel" }));
+    current = false;
+    view.unmount();
+    started.resolve({ loginId: "login-late" });
+    await flush();
+    expect(cancel).not.toHaveBeenCalled();
+  });
   it("draws the QR step on a canvas and completes when the relay reports the account", async () => {
     const expiresAt = new Date(Date.now() + 60_000).toISOString();
     const completion = deferred<{ steps: { seq: number; step: { type: "complete"; accountId: string; displayName: string } }[] }>();

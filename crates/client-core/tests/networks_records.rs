@@ -6,9 +6,10 @@ mod common;
 
 use common::*;
 use peppy_client_core::networks::payload::{
-    NetworkAccountStatus, NetworkAttachment, NetworkAttachmentState, NetworkConversation,
-    NetworkConversationKind, NetworkDirection, NetworkMessage, NetworkMessageUpdate,
-    NetworkPlaceholder, NetworkReactions, network_conversation_id, network_message_id,
+    NetworkAccountStatus, NetworkAttachment, NetworkAttachmentState, NetworkAttachmentUpdate,
+    NetworkConversation, NetworkConversationKind, NetworkDirection, NetworkMessage,
+    NetworkMessageUpdate, NetworkPlaceholder, NetworkReactions, network_conversation_id,
+    network_message_id,
 };
 use peppy_client_core::networks::store::LinkState;
 use peppy_client_core::{
@@ -82,7 +83,7 @@ fn message(
 }
 
 #[test]
-fn version_66_database_opens_migrates_to_67_and_keeps_its_data() {
+fn version_66_database_opens_migrates_to_68_and_keeps_its_data() {
     let dir = TempDir::new().unwrap();
     let vault = Vault::new();
     let cfg = config(&dir, "v66", &vault);
@@ -107,7 +108,7 @@ fn version_66_database_opens_migrates_to_67_and_keeps_its_data() {
     let version: i64 = connection
         .query_row("SELECT version FROM schema_meta", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 67);
+    assert_eq!(version, 68);
     let marker: String = connection
         .query_row(
             "SELECT v FROM metadata WHERE k='fixture_marker'",
@@ -131,6 +132,133 @@ fn version_66_database_opens_migrates_to_67_and_keeps_its_data() {
             .unwrap();
         assert!(exists, "{table} missing after migration");
     }
+}
+
+#[test]
+fn refused_registration_discard_preserves_other_outbox_rows() {
+    let dir = TempDir::new().unwrap();
+    let vault = Vault::new();
+    let cfg = config(&dir, "discard-registration", &vault);
+    let client = open(&cfg);
+    client
+        .unlock(&vault.profile, &vault.header, PASSPHRASE)
+        .unwrap();
+    let ordinary = client.pending_outbox().unwrap()[0].envelope_id;
+    client
+        .register_network_connector(
+            config(&dir, "connector-discard", &vault).device_id,
+            vec!["whatsapp".into()],
+            false,
+        )
+        .unwrap();
+    let registration = client
+        .pending_outbox()
+        .unwrap()
+        .into_iter()
+        .find(|e| e.owner_only)
+        .unwrap()
+        .envelope_id;
+    assert!(
+        client
+            .discard_refused_connector_registration(ordinary)
+            .is_err()
+    );
+    client
+        .discard_refused_connector_registration(registration)
+        .unwrap();
+    client
+        .discard_refused_connector_registration(registration)
+        .unwrap();
+    assert_eq!(
+        client
+            .pending_outbox()
+            .unwrap()
+            .iter()
+            .map(|e| e.envelope_id)
+            .collect::<Vec<_>>(),
+        vec![ordinary]
+    );
+    client
+        .register_network_connector(
+            config(&dir, "connector-acknowledged", &vault).device_id,
+            vec!["whatsapp".into()],
+            false,
+        )
+        .unwrap();
+    let acknowledged = client
+        .pending_outbox()
+        .unwrap()
+        .into_iter()
+        .find(|e| e.owner_only)
+        .unwrap()
+        .envelope_id;
+    client.ack_outbox(acknowledged).unwrap();
+    client
+        .discard_refused_connector_registration(acknowledged)
+        .unwrap();
+    let state: String = raw(&cfg.database_path)
+        .query_row(
+            "SELECT state FROM outbox WHERE envelope_id=?",
+            [acknowledged.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "acknowledged");
+}
+
+#[test]
+fn registration_requires_authenticated_owner_marker() {
+    use peppy_crypto::{
+        EncryptedEnvelope, KeyPurpose, decrypt, derive_purpose_key, derive_root_key, encrypt,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let vault = Vault::new();
+    let owner_cfg = config(&dir, "owner-marker", &vault);
+    let peer_cfg = config(&dir, "owner-marker-peer", &vault);
+    let connector_cfg = config(&dir, "owner-marker-connector", &vault);
+    let owner = unlocked(&owner_cfg, &vault);
+    let peer = unlocked(&peer_cfg, &vault);
+    owner
+        .register_network_connector(connector_cfg.device_id, vec!["whatsapp".into()], false)
+        .unwrap();
+    let marked = owner.pending_outbox().unwrap().into_iter().next().unwrap();
+    assert!(marked.owner_only);
+
+    let root = derive_root_key(PASSPHRASE, &vault.profile).unwrap();
+    let key = derive_purpose_key(&root, &vault.profile, KeyPurpose::Event).unwrap();
+    let (nonce, ciphertext) = marked.ciphertext.split_at(24);
+    let plaintext = decrypt(
+        &key,
+        &marked.aad_bytes().unwrap(),
+        &EncryptedEnvelope {
+            nonce: nonce.try_into().unwrap(),
+            ciphertext: ciphertext.to_vec(),
+        },
+    )
+    .unwrap();
+    let mut legacy = marked.clone();
+    legacy.owner_only = false;
+    let encrypted = encrypt(&key, &legacy.aad_bytes().unwrap(), &plaintext).unwrap();
+    legacy.ciphertext = [encrypted.nonce.as_slice(), encrypted.ciphertext.as_slice()].concat();
+    let server = Server { log: vec![legacy] };
+    let report = server.sync(&peer);
+    assert_eq!(report.quarantined, 1);
+    assert!(
+        peer.registered_network_connector_networks(connector_cfg.device_id)
+            .unwrap()
+            .is_empty()
+    );
+
+    let other = unlocked(&config(&dir, "owner-marker-other", &vault), &vault);
+    let report = Server { log: vec![marked] }.sync(&other);
+    assert_eq!(report.applied, 1);
+    assert_eq!(
+        other
+            .registered_network_connector_networks(connector_cfg.device_id)
+            .unwrap(),
+        vec!["whatsapp"]
+    );
 }
 
 #[test]
@@ -578,7 +706,7 @@ fn decoder_revision_16_requeues_unknown_network_records() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(revision, "16");
+    assert_eq!(revision, "17");
 }
 
 #[test]
@@ -1365,6 +1493,126 @@ fn media_link_reports_the_prepared_link_and_whether_it_is_uploaded() {
             .unwrap(),
         None,
         "an unlinked slot has no link"
+    );
+}
+
+#[test]
+fn overflow_does_not_supersede_a_later_provider_edit() {
+    let rig = retention_rig();
+    let message = pending_attachment_message(&rig.conversation, "edit-after-overflow", 0, b"photo");
+    rig.connector
+        .capture_network_message(message.clone())
+        .unwrap();
+    rig.connector
+        .capture_network_media_overflow(message.message_id, 0)
+        .unwrap();
+    let changed = rig
+        .connector
+        .capture_network_message_update(NetworkMessageUpdate {
+            message_id: message.message_id,
+            body: Some("edited".into()),
+            deleted: false,
+            attachments: vec![],
+            updated_at_ms: 31,
+        })
+        .unwrap();
+    assert!(changed);
+    let page = rig
+        .connector
+        .network_messages_page(rig.conversation.conversation_id, None, 10)
+        .unwrap();
+    assert_eq!(page[0].body, "edited");
+}
+
+#[test]
+fn overflow_settlement_preserves_linked_available_and_terminal_slots() {
+    let rig = retention_rig();
+    let bytes = b"\xff\xd8 overflow";
+    let linked = pending_attachment_message(&rig.conversation, "linked", 0, bytes);
+    rig.connector
+        .capture_network_message(linked.clone())
+        .unwrap();
+    let info = rig
+        .connector
+        .prepare_attachment_from_bytes(bytes, "image/jpeg", "photo.jpg")
+        .unwrap();
+    rig.connector
+        .link_network_media(linked.message_id, 0, info.attachment_id)
+        .unwrap();
+    assert!(
+        rig.connector
+            .capture_network_media_overflow(linked.message_id, 0)
+            .is_err()
+    );
+    assert_eq!(
+        rig.connector
+            .network_attachment_slot_state(linked.message_id, 0)
+            .unwrap(),
+        Some(NetworkAttachmentState::Pending)
+    );
+    rig.connector
+        .mark_attachment_uploaded(info.attachment_id, &Uuid::new_v4().to_string())
+        .unwrap();
+    rig.connector
+        .capture_network_media_available(linked.message_id, 0)
+        .unwrap();
+    rig.connector
+        .capture_network_media_overflow(linked.message_id, 0)
+        .unwrap();
+    assert_eq!(
+        rig.connector
+            .network_attachment_slot_state(linked.message_id, 0)
+            .unwrap(),
+        Some(NetworkAttachmentState::Available)
+    );
+
+    let failed = pending_attachment_message(&rig.conversation, "failed", 0, bytes);
+    rig.connector
+        .capture_network_message(failed.clone())
+        .unwrap();
+    rig.connector
+        .capture_network_media_overflow(MessageId::new(), 0)
+        .unwrap();
+    rig.connector
+        .capture_network_media_overflow(failed.message_id, 3)
+        .unwrap();
+    rig.connector
+        .capture_network_media_overflow(failed.message_id, 0)
+        .unwrap();
+    rig.connector
+        .capture_network_media_overflow(failed.message_id, 0)
+        .unwrap();
+    assert_eq!(
+        rig.connector
+            .network_attachment_slot_state(failed.message_id, 0)
+            .unwrap(),
+        Some(NetworkAttachmentState::Failed)
+    );
+    let quota = pending_attachment_message(&rig.conversation, "quota", 0, bytes);
+    rig.connector
+        .capture_network_message(quota.clone())
+        .unwrap();
+    rig.connector
+        .capture_network_message_update(NetworkMessageUpdate {
+            message_id: quota.message_id,
+            body: None,
+            deleted: false,
+            attachments: vec![NetworkAttachmentUpdate {
+                slot: 0,
+                state: NetworkAttachmentState::QuotaFull,
+                attachment: None,
+            }],
+            updated_at_ms: wall_ms(),
+        })
+        .unwrap();
+    rig.connector
+        .capture_network_media_overflow(quota.message_id, 0)
+        .unwrap();
+    assert_eq!(
+        rig.connector
+            .network_attachment_slot_state(quota.message_id, 0)
+            .unwrap(),
+        Some(NetworkAttachmentState::QuotaFull)
     );
 }
 

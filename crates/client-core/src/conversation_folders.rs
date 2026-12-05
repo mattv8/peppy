@@ -268,6 +268,7 @@ mod tests {
 
         let seal_plain = |plain: Vec<u8>, sequence| {
             let mut envelope = Envelope {
+                owner_only: false,
                 protocol_version: PROTOCOL_VERSION,
                 envelope_id: EnvelopeId::new(),
                 command_id: None,
@@ -389,6 +390,7 @@ mod tests {
             .unlock(&profile, &header, "correct horse battery staple")
             .unwrap();
         let mut envelope = Envelope {
+            owner_only: false,
             protocol_version: PROTOCOL_VERSION,
             envelope_id: EnvelopeId::new(),
             command_id: None,
@@ -482,6 +484,7 @@ mod tests {
             .unlock(&profile, &header, "correct horse battery staple")
             .unwrap();
         let mut envelope = Envelope {
+            owner_only: false,
             protocol_version: PROTOCOL_VERSION,
             envelope_id: EnvelopeId::new(),
             command_id: None,
@@ -617,6 +620,7 @@ mod tests {
         let mut envelopes = Vec::new();
         for (index, mut body) in bodies.into_iter().enumerate() {
             let mut envelope = Envelope {
+                owner_only: false,
                 protocol_version: PROTOCOL_VERSION,
                 envelope_id: EnvelopeId::new(),
                 command_id: None,
@@ -918,6 +922,7 @@ mod tests {
                 .unwrap();
             for sequence in 1..=2 {
                 let mut envelope = Envelope {
+                    owner_only: false,
                     protocol_version: PROTOCOL_VERSION,
                     envelope_id: EnvelopeId::new(),
                     command_id: None,
@@ -1003,6 +1008,7 @@ mod tests {
                 .unlock(&profile, &header, "correct horse battery staple")
                 .unwrap();
             let mut envelope = Envelope {
+                owner_only: false,
                 protocol_version: PROTOCOL_VERSION,
                 envelope_id: EnvelopeId::new(),
                 command_id: None,
@@ -1128,6 +1134,7 @@ mod tests {
             .conversation_id;
 
         let mut envelope = Envelope {
+            owner_only: false,
             protocol_version: PROTOCOL_VERSION,
             envelope_id: EnvelopeId::new(),
             command_id: None,

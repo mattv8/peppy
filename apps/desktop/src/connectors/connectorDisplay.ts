@@ -16,6 +16,7 @@ export function connectorCardState({ status, loadError, locked, owner, starting 
   if (!owner) return "not-owner";
   if (starting) return "starting";
   if (!status.enabled) return "off";
+  if (!status.registered) return "waiting";
   if (status.status === "waiting_for_devices") return "waiting";
   if (status.status === "paused") return "readonly";
   return "ready";
@@ -31,8 +32,8 @@ export function connectorBadge(status: ConnectorsStatusView): { label: string; t
   return undefined;
 }
 
-/** The DOM id part for an account: any character outside `[A-Za-z0-9_-]` becomes `_` (ux.md §7.4). */
-export const accountKey = (accountId: string): string => accountId.replace(/[^A-Za-z0-9_-]/g, "_");
+/** Encodes an account ID into a reversible DOM-safe component. */
+export const accountKey = (accountId: string): string => accountId.replace(/[^A-Za-z0-9-]/g, char => `_${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
 
 export function accountBadge(state: ConnectorAccountState): { label: string; tone?: Tone } {
   switch (state) {

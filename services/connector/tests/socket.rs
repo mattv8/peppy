@@ -550,6 +550,31 @@ async fn logout_resolves_on_the_logged_out_confirmation() {
 }
 
 #[tokio::test]
+async fn logout_rejects_correlated_confirmation_for_another_identity() {
+    for (network, account_id) in [("signal", "acct1"), ("whatsapp", "other")] {
+        let (rig, listener) = Rig::new();
+        let peer = serve_once(listener, move |mut stream, hello| async move {
+            write_frame(&mut stream, &reply(hello.id, Body::HelloOk(hello_ok()))).await;
+            let logout = read_frame(&mut stream).await;
+            let mut state = account_state(ConnectorAccountState::LoggedOut);
+            state.network = network.into();
+            state.account_id = account_id.into();
+            write_frame(&mut stream, &reply(logout.id, Body::AccountState(state))).await;
+            let mut buf = [0_u8; 1];
+            let _ = stream.read(&mut buf).await;
+        });
+        let (handle, _ok, _rx) = connect(&rig.endpoint(), &key(), None).await.unwrap();
+        assert!(matches!(
+            handle.logout("whatsapp", "acct1").await,
+            Err(BridgeError::Protocol(
+                "logout confirmation identity mismatch"
+            ))
+        ));
+        peer.abort();
+    }
+}
+
+#[tokio::test]
 async fn logout_fails_with_the_bridge_error_code() {
     let (rig, listener) = Rig::new();
     let peer = serve_once(listener, |mut stream, hello| async move {

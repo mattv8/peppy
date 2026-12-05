@@ -81,7 +81,7 @@ pub struct NetworkRecordsCapability {
 }
 impl NetworkRecordsCapability {
     pub fn validate(&self) -> Result<(), Error> {
-        valid(self.version == 1)
+        valid((1..=super::capability::CURRENT_VERSION).contains(&self.version))
     }
 }
 
@@ -416,10 +416,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn capability_version_is_exactly_one() {
+    fn capability_accepts_supported_versions() {
         assert!(NetworkRecordsCapability { version: 1 }.validate().is_ok());
         assert!(NetworkRecordsCapability { version: 0 }.validate().is_err());
-        assert!(NetworkRecordsCapability { version: 2 }.validate().is_err());
+        assert!(NetworkRecordsCapability { version: 2 }.validate().is_ok());
+        assert!(NetworkRecordsCapability { version: 3 }.validate().is_err());
     }
 
     #[test]

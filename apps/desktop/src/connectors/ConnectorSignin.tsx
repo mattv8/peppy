@@ -15,6 +15,7 @@ export type ConnectorSigninProps = {
   opener: RefObject<HTMLElement | null>;
   onSignedIn(displayName: string): void;
   onClose(): void;
+  isCurrent?(): boolean;
 };
 
 /** What the modal shows. Codes and QR data live only here and are dropped when the modal closes. */
@@ -62,7 +63,7 @@ function fieldPrompt(fields: LoginField[], networkName: string): string {
 }
 
 /** Sign-in for one account: QR, code, input and wait steps polled from the login relay (ux.md §8). */
-export function ConnectorSignin({ network, reauthAccount, opener, onSignedIn, onClose }: ConnectorSigninProps) {
+export function ConnectorSignin({ network, reauthAccount, opener, onSignedIn, onClose, isCurrent }: ConnectorSigninProps) {
   const [attempt, setAttempt] = useState(0);
   // A network with one flow starts at once; with several, the person chooses first (ux.md §8).
   const flows: ConnectorLoginFlow[] = network.loginFlows?.length ? network.loginFlows : [{ id: "qr", kind: "qr", label: "Scan a QR code" }];
@@ -96,6 +97,7 @@ export function ConnectorSignin({ network, reauthAccount, opener, onSignedIn, on
     setView({ step: "starting" });
     bridge.connector_login_start!({ network: network.id, flow })
       .then(({ loginId: started }) => {
+        if (isCurrent && !isCurrent()) return;
         // Cancel was pressed before the start returned: cancel the late login and never show it.
         if (closedRef.current) {
           void bridge.connector_login_cancel?.({ loginId: started }).catch(() => undefined);
@@ -127,7 +129,7 @@ export function ConnectorSignin({ network, reauthAccount, opener, onSignedIn, on
       while (active) {
         try {
           const { steps } = await bridge.connector_login_steps!({ loginId, after });
-          if (!active) return;
+          if (!active || (isCurrent && !isCurrent())) return;
           for (const entry of steps) {
             after = Math.max(after, entry.seq);
             if (!apply(entry.step)) return;

@@ -2321,6 +2321,7 @@ struct VaultResponse {
     profile_fingerprint: String,
     device_id: Uuid,
     role: String,
+    owner_only_events: bool,
 }
 async fn vault_header(State(s): State<ApiState>, h: HeaderMap) -> ApiResult<Json<VaultResponse>> {
     let p = authenticated(&s, &h, Operation::Read).await?;
@@ -2338,6 +2339,7 @@ async fn vault_header(State(s): State<ApiState>, h: HeaderMap) -> ApiResult<Json
         profile_fingerprint: r.get("profile_fingerprint"),
         device_id: p.device,
         role: p.role,
+        owner_only_events: true,
     }))
 }
 
@@ -2902,7 +2904,10 @@ async fn ingest(
     .fetch_one(&mut *tx)
     .await
     .map_err(|error| database_unavailable(&error, "ingest_vault_lock"))?;
-    revalidate_principal(&mut tx, &p).await?;
+    let role = revalidate_principal(&mut tx, &p).await?;
+    if e.owner_only && role != "owner" {
+        return Err(ApiError(StatusCode::FORBIDDEN, "owner_required"));
+    }
     withdraw_legacy_retention_mutation(&mut tx, &h, p.vault, p.device).await?;
     // Identity lives in the immutable records, which outlive transport-log
     // pruning. A retry stays observable after a key epoch or route changes.

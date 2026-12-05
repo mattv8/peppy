@@ -262,6 +262,7 @@ fn succession_envelope(
     let root = derive_root_key(PASSPHRASE, &vault.profile).unwrap();
     let key = derive_purpose_key(&root, &vault.profile, KeyPurpose::Event).unwrap();
     let mut envelope = Envelope {
+        owner_only: false,
         protocol_version: 1,
         envelope_id: EnvelopeId::new(),
         command_id: None,

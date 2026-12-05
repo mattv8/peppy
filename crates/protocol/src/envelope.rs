@@ -183,6 +183,8 @@ pub struct Envelope {
     pub profile_fingerprint: String,
     pub purpose: EnvelopePurpose,
     pub route: Option<GatewayRoute>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owner_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction: Option<CompactionMetadata>,
     #[serde(
@@ -231,6 +233,8 @@ pub enum EnvelopeError {
     InvalidCompaction,
     #[error("origin tag is only valid on event envelopes")]
     UnexpectedOriginTag,
+    #[error("owner-only envelopes must be events without compaction or origin tags")]
+    InvalidOwnerOnly,
 }
 
 impl Envelope {
@@ -248,6 +252,13 @@ impl Envelope {
             return Err(EnvelopeError::InvalidCryptoSuite);
         }
         validate_profile_fingerprint(&self.profile_fingerprint)?;
+        if self.owner_only
+            && (self.purpose != EnvelopePurpose::Event
+                || self.compaction.is_some()
+                || self.origin_tag.is_some())
+        {
+            return Err(EnvelopeError::InvalidOwnerOnly);
+        }
         match (self.purpose, self.command_id.is_some(), self.route.as_ref()) {
             (EnvelopePurpose::Command, false, _) => Err(EnvelopeError::CommandIdRequired),
             (EnvelopePurpose::Command, true, None) => Err(EnvelopeError::RouteRequired),
@@ -349,6 +360,9 @@ impl Envelope {
                 output.extend_from_slice(gateway_device_id.0.as_bytes());
             }
             None => output.push(0),
+        }
+        if self.owner_only {
+            output.extend_from_slice(b"peppy-envelope-owner-only-v1\0");
         }
         Ok(output)
     }

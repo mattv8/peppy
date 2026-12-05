@@ -273,6 +273,7 @@ fn seal_as(
         profile_fingerprint: keys.fingerprint.clone(),
         purpose: EnvelopePurpose::Event,
         route: None,
+        owner_only: matches!(payload, PrivatePayload::NetworkConnectorRegistered(_)),
         compaction: None,
         origin_tag: None,
         ciphertext: Vec::new(),

@@ -8,17 +8,16 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex as StdMutex, MutexGuard, PoisonError,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use hkdf::Hkdf;
 #[cfg(any(test, feature = "test-support"))]
-use peppy_client_core::AttachmentId;
+use peppy_client_core::{AttachmentId, networks::payload::NetworkAttachmentState};
 use peppy_client_core::{
-    Client, ClientConfig, DatabaseKey, NativeKeyCache,
-    networks::payload::{NetworkAttachmentState, NetworkSendOutcome},
+    Client, ClientConfig, DatabaseKey, NativeKeyCache, networks::payload::NetworkSendOutcome,
 };
 #[cfg(any(test, feature = "test-support"))]
 use peppy_domain::{ConversationId, MessageId};
@@ -45,7 +44,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::media::CrashPoint;
 use crate::{
-    bridge::{BridgeSupervisor, Disposition, InboundSink},
+    bridge::{BridgeSupervisor, Disposition, InboundSink, RevokeSession},
     bridge_protocol::{AccountState, Event, LoginFlowKind, NetworkDescriptor},
     config::WorkerConfig,
     enrollment::InstalledEnrollment,
@@ -55,8 +54,10 @@ use crate::{
 };
 
 const RECORD_NAME: &str = "runtime";
-/// Maximum `pending_media` rows; past it the ref is not stored and the event is still acked.
+/// Maximum `pending_media` rows; overflowed slots are settled before acknowledgement.
 const MAX_PENDING_MEDIA: usize = 100_000;
+/// Maximum rows moved out of the live queue per pressure-relief pass.
+const MEDIA_ARCHIVE_BATCH: i64 = 64;
 /// Media of messages older than this is not queued for download.
 const MEDIA_MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// Overall budget for the sequential logouts of one revoke. Over it, revoke fails and retries.
@@ -68,6 +69,10 @@ const STATE_SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS cursor (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         acked_through INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS media_overflow_events (
+        seq INTEGER PRIMARY KEY,
+        evaluated_at_ms INTEGER NOT NULL
     );
     CREATE TABLE IF NOT EXISTS pending_media (
         message_id TEXT NOT NULL,
@@ -88,6 +93,7 @@ const STATE_SCHEMA: &str = "
         PRIMARY KEY (message_id, slot)
     );
     CREATE INDEX IF NOT EXISTS pending_media_due ON pending_media (state, next_attempt_ms, received_at_ms);
+    CREATE INDEX IF NOT EXISTS pending_media_network ON pending_media (network);
     CREATE TABLE IF NOT EXISTS pending_results (
         request_id TEXT PRIMARY KEY,
         outcome TEXT NOT NULL,
@@ -100,6 +106,9 @@ const STATE_SCHEMA: &str = "
         published INTEGER NOT NULL DEFAULT 0 CHECK (published IN (0, 1)),
         confirmed INTEGER NOT NULL DEFAULT 0 CHECK (confirmed IN (0, 1)),
         PRIMARY KEY (network, account_id)
+    );
+    CREATE TABLE IF NOT EXISTS account_inventory_incomplete (
+        id INTEGER PRIMARY KEY CHECK (id = 1)
     );";
 /// How often the sync batch and the capability gate run.
 const SYNC_INTERVAL: Duration = Duration::from_secs(5);
@@ -191,6 +200,8 @@ pub struct VaultRuntime {
     pub(crate) transport: HttpTransport,
     pub(crate) client: Client,
     pub(crate) state: StdMutex<Connection>,
+    /// Fail closed in this process even if persisting the inventory marker fails.
+    inventory_incomplete: AtomicBool,
     vault_id: VaultId,
     device_id: DeviceId,
     pub(crate) credential: Zeroizing<String>,
@@ -200,6 +211,8 @@ pub struct VaultRuntime {
     counters: StdMutex<RunCounters>,
     /// Row cap of `pending_media`; a test seam can lower it.
     media_limit: AtomicUsize,
+    /// An unacknowledged overflow encountered rows on an unregistered network.
+    media_capacity_blocked: AtomicBool,
     /// Serializes sync, gate and revoke work on this vault.
     work: Mutex<()>,
     /// Publishes that fail before they reach core. A test seam; production never sets it.
@@ -266,6 +279,7 @@ impl VaultRuntime {
             state_dir,
             client,
             state: StdMutex::new(state),
+            inventory_incomplete: AtomicBool::new(false),
             vault_id: vault,
             device_id: device,
             credential: Zeroizing::new(std::mem::take(&mut stored.device_credential)),
@@ -277,6 +291,7 @@ impl VaultRuntime {
                 media_refs_dropped: 0,
             }),
             media_limit: AtomicUsize::new(MAX_PENDING_MEDIA),
+            media_capacity_blocked: AtomicBool::new(false),
             work: Mutex::new(()),
             #[cfg(any(test, feature = "test-support"))]
             publish_faults: AtomicUsize::new(0),
@@ -351,6 +366,32 @@ impl VaultRuntime {
         self.device_id
     }
 
+    /// Keep admission ordered with sync applying the latest accepted owner registration.
+    pub(crate) async fn admit_registered_login<T>(
+        &self,
+        network: &str,
+        operation: impl std::future::Future<Output = T>,
+    ) -> Option<T> {
+        let _work = self.work.lock().await;
+        if !lock(&self.gate).open {
+            return None;
+        }
+        if !self.owner_events_supported().await {
+            let mut gate = lock(&self.gate);
+            gate.open = false;
+            gate.paused = true;
+            return None;
+        }
+        let networks = self
+            .client
+            .registered_network_connector_networks(self.device_id)
+            .ok()?;
+        if !networks.iter().any(|registered| registered == network) {
+            return None;
+        }
+        Some(operation.await)
+    }
+
     /// How many times startup settlement ran and how many sync passes ran. Diagnostics and tests.
     pub fn run_counters(&self) -> RunCounters {
         *lock(&self.counters)
@@ -395,22 +436,35 @@ impl VaultRuntime {
     /// vault state. A failed logout stops before any deletion, so the caller can retry.
     pub async fn revoke(&self, bridge: &BridgeSupervisor) -> Result<(), RuntimeError> {
         let _work = self.work.lock().await;
+        let session = bridge.revoke_session().await?;
         let budget = *lock(&self.revoke_budget);
-        match timeout(budget, self.logout_unconfirmed(bridge)).await {
+        match timeout(budget, self.logout_unconfirmed(bridge, session.as_ref())).await {
             Ok(result) => result?,
             Err(_) => return Err(RuntimeError::Bridge("logout budget exceeded".into())),
         }
-        bridge.forget_store_key().await?;
+        bridge.retire_revoke_session(session.as_ref()).await?;
         Self::cleanup_state_dir(&self.state_dir)
     }
 
     /// Logs out, one at a time, every account without a persisted confirmation. Each confirmed
     /// logout is recorded before the next one starts, so a retry never repeats it.
-    async fn logout_unconfirmed(&self, bridge: &BridgeSupervisor) -> Result<(), RuntimeError> {
-        let pending = read_accounts(&lock(&self.state), true).map_err(state_error)?;
+    async fn logout_unconfirmed(
+        &self,
+        bridge: &BridgeSupervisor,
+        session: Option<&RevokeSession>,
+    ) -> Result<(), RuntimeError> {
+        if self.inventory_incomplete.load(Ordering::SeqCst) {
+            return Err(RuntimeError::Bridge("account inventory incomplete".into()));
+        }
+        if session.is_none() && !self.mirrored_accounts()?.is_empty() {
+            return Err(RuntimeError::Bridge("bridge unavailable".into()));
+        }
+        let pending = read_revoke_inventory(&lock(&self.state)).map_err(state_error)?;
         for account in pending {
+            let session =
+                session.ok_or_else(|| RuntimeError::Bridge("bridge unavailable".into()))?;
             bridge
-                .logout(&account.network, &account.account_id)
+                .revoke_logout(session, &account.network, &account.account_id)
                 .await
                 .map_err(|error| RuntimeError::Bridge(error.to_string()))?;
             let connection = lock(&self.state);
@@ -421,11 +475,18 @@ impl VaultRuntime {
                 )
                 .map_err(state_error)?;
         }
+        if self.inventory_incomplete.load(Ordering::SeqCst)
+            || !read_revoke_inventory(&lock(&self.state))
+                .map_err(state_error)?
+                .is_empty()
+        {
+            return Err(RuntimeError::Bridge("account inventory incomplete".into()));
+        }
         Ok(())
     }
 
     /// Runs one sync batch per interval until shutdown. Startup settles unfinished send attempts
-    /// once, before anything else; the capability gate runs before each batch.
+    /// once, before anything else; the capability gate is evaluated after each batch.
     pub async fn run(self: Arc<Self>, bridge: Arc<BridgeSupervisor>, shutdown: CancellationToken) {
         // Held bridge outcomes are recorded before startup settlement, so a result the bridge
         // already returned is not settled as `unknown`.
@@ -454,7 +515,47 @@ impl VaultRuntime {
             () = cancel.cancelled() => return,
             guard = self.work.lock() => guard,
         };
+        if cancel.is_cancelled() || !lock(&self.gate).open {
+            return;
+        }
+        if self.media_capacity_blocked.swap(false, Ordering::SeqCst)
+            && let Err(error) = self.archive_inactive_media()
+        {
+            self.media_capacity_blocked.store(true, Ordering::SeqCst);
+            tracing::warn!(%error, "connector media custody could not be archived");
+        }
         media::media_pass(self, source, cancel, || lock(&self.gate).open).await;
+    }
+
+    /// Called under the vault work lock, before any media operation loads rows from the queue.
+    fn archive_inactive_media(&self) -> Result<(), RuntimeError> {
+        let registered = self
+            .client
+            .registered_network_connector_networks(self.device_id)?;
+        let mut connection = lock(&self.state);
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(state_error)?;
+        let Some(network) =
+            inactive_media_network(&transaction, &registered).map_err(state_error)?
+        else {
+            return Ok(());
+        };
+        let selection =
+            "SELECT rowid FROM pending_media WHERE network = ?1 ORDER BY rowid LIMIT ?2";
+        transaction
+            .execute(
+                &format!("INSERT INTO legacy_pending_media SELECT * FROM pending_media WHERE rowid IN ({selection})"),
+                params![network, MEDIA_ARCHIVE_BATCH],
+            )
+            .map_err(state_error)?;
+        transaction
+            .execute(
+                &format!("DELETE FROM pending_media WHERE rowid IN ({selection})"),
+                params![network, MEDIA_ARCHIVE_BATCH],
+            )
+            .map_err(state_error)?;
+        transaction.commit().map_err(state_error)
     }
 
     /// Consumes one injected publish fault, if any. Production never injects one.
@@ -679,7 +780,6 @@ impl VaultRuntime {
     async fn pass(&self, bridge: &BridgeSupervisor) {
         let _work = self.work.lock().await;
         let roster = self.roster().await;
-        let gate_paused = self.gate_update(roster.as_deref().ok());
         // Only an affirmative full-write answer opens the gate. An empty outbox is not evidence.
         let writable = self.write_access().await;
         let sync_paused = match self.sync_batch().await {
@@ -693,7 +793,13 @@ impl VaultRuntime {
                 true
             }
         };
-        let paused = gate_paused || !writable || sync_paused;
+        let owner_events = self.owner_events_supported().await;
+        let gate_paused = self.gate_update(roster.as_deref().ok());
+        let registered = self
+            .client
+            .registered_network_connector_networks(self.device_id)
+            .is_ok_and(|networks| !networks.is_empty());
+        let paused = gate_paused || !registered || !owner_events || !writable || sync_paused;
         lock(&self.counters).passes += 1;
         let open = {
             let mut gate = lock(&self.gate);
@@ -734,6 +840,26 @@ impl VaultRuntime {
                 access: AccountAccessLevel::ReadWrite,
                 ..
             })
+        )
+    }
+
+    /// Require this credential's server to enforce owner-only event markers.
+    async fn owner_events_supported(&self) -> bool {
+        let response = self
+            .transport
+            .client()
+            .get(format!("{}/v1/vault", self.transport.origin()))
+            .bearer_auth(self.credential.as_str())
+            .send()
+            .await;
+        let Ok(response) = response else {
+            return false;
+        };
+        matches!(
+            read_bounded_json::<OwnerEventsResponse>(response).await,
+            Ok(header) if header.vault_id == self.vault_id.0
+                && header.device_id == self.device_id.0
+                && header.owner_only_events
         )
     }
     /// Records the roster view and returns whether the bridge must stay paused. A failed roster
@@ -843,8 +969,6 @@ impl VaultRuntime {
         }
     }
 
-    /// Persists the ack decision: the cursor and the event's media refs in one transaction.
-    /// `Ack` when committed; `Hold` when the write failed, so the event is delivered again.
     /// Overrides the revoke logout budget. A test seam; production keeps the default.
     #[doc(hidden)]
     pub fn set_revoke_budget(&self, budget: Duration) {
@@ -857,44 +981,73 @@ impl VaultRuntime {
         self.media_limit.store(limit, Ordering::SeqCst);
     }
 
+    /// Stores accepted refs, settles overflow, then advances the cursor. Each step is replay-safe.
     fn acknowledge(&self, seq: u64, media: &[PendingMedia]) -> Disposition {
         let Ok(seq) = i64::try_from(seq) else {
             tracing::error!("bridge sequence out of range; event held");
             return Disposition::Hold;
         };
         let limit = self.media_limit.load(Ordering::SeqCst);
-        let open: Vec<PendingMedia> = media
-            .iter()
-            .filter(|item| !self.slot_finished(item))
-            .cloned()
-            .collect();
-        match write_event(&mut lock(&self.state), seq, &open, limit, now_ms()) {
-            Ok(0) => Disposition::Ack,
-            Ok(dropped) => {
-                tracing::warn!(dropped, "pending media past the cap was not stored");
-                lock(&self.counters).media_refs_dropped += dropped;
-                Disposition::Ack
-            }
-            Err(error) => {
-                tracing::error!(error = %error, "connector state write failed; event held");
-                Disposition::Hold
+        let mut open = Vec::new();
+        for item in media {
+            match self
+                .client
+                .network_media_slot_pending(item.message_id, item.slot)
+            {
+                Ok(true) => open.push(item.clone()),
+                Ok(false) => {}
+                Err(_) => return Disposition::Hold,
             }
         }
+        let overflow = match write_event(&mut lock(&self.state), seq, &open, limit, now_ms()) {
+            Ok(overflow) => overflow,
+            Err(error) => {
+                tracing::error!(error = %error, "connector state write failed; event held");
+                return Disposition::Hold;
+            }
+        };
+        if !overflow.is_empty() && !self.settle_media_overflow(&overflow) {
+            return Disposition::Hold;
+        }
+        if let Err(error) = write_cursor(&mut lock(&self.state), seq) {
+            tracing::error!(error = %error, "connector cursor write failed; event held");
+            return Disposition::Hold;
+        }
+        lock(&self.counters).media_refs_dropped += overflow.len() as u64;
+        Disposition::Ack
     }
 
-    /// Whether a slot already reached a state no media work can change. A redelivered event must not
-    /// queue such a slot again. A read error keeps the slot queued, which is the safe side.
-    fn slot_finished(&self, item: &PendingMedia) -> bool {
-        matches!(
-            self.client
-                .network_attachment_slot_state(item.message_id, item.slot),
-            Ok(Some(
-                NetworkAttachmentState::Available
-                    | NetworkAttachmentState::Failed
-                    | NetworkAttachmentState::QuotaFull
-                    | NetworkAttachmentState::TooLarge
-            ))
-        )
+    fn settle_media_overflow(&self, overflow: &[PendingMedia]) -> bool {
+        let Ok(registered) = self
+            .client
+            .registered_network_connector_networks(self.device_id)
+        else {
+            return false;
+        };
+        match inactive_media_network(&lock(&self.state), &registered) {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                self.media_capacity_blocked.store(true, Ordering::SeqCst);
+                return false;
+            }
+            Err(_) => return false,
+        }
+        for item in overflow {
+            if self.take_publish_fault()
+                || self
+                    .client
+                    .capture_network_media_overflow_for_registration(
+                        item.message_id,
+                        item.slot,
+                        &registered,
+                    )
+                    .is_err()
+            {
+                tracing::warn!("overflow settlement failed; event held");
+                return false;
+            }
+        }
+        true
     }
 
     fn remember_account(&self, state: &AccountState, published: bool) {
@@ -904,7 +1057,12 @@ impl VaultRuntime {
             display_name: state.display_name.clone().unwrap_or_default(),
             state: state.state,
         };
-        if let Err(error) = write_account(&lock(&self.state), &account, published) {
+        let mut state = lock(&self.state);
+        if let Err(error) = write_account(&mut state, &account, published) {
+            self.inventory_incomplete.store(true, Ordering::SeqCst);
+            if let Err(marker_error) = mark_account_inventory_incomplete(&state) {
+                tracing::error!(error = %marker_error, "account inventory marker write failed");
+            }
             tracing::error!(error = %error, "account mirror write failed");
         }
     }
@@ -959,6 +1117,15 @@ impl InboundSink for VaultRuntime {
     fn event(&self, event: &Event) -> Disposition {
         if !lock(&self.gate).open {
             return Disposition::Hold;
+        }
+        if let Ok(inbound::Decoded::Message { media, .. }) = inbound::decode_event(event) {
+            let Ok(seq) = i64::try_from(event.seq) else {
+                return Disposition::Hold;
+            };
+            if let Err(error) = stamp_media_event(&lock(&self.state), seq, &media, now_ms()) {
+                tracing::error!(error = %error, "connector media stamp failed; event held");
+                return Disposition::Hold;
+            }
         }
         match inbound::apply_event(&self.client, event) {
             Ok(outcome) => self.acknowledge(event.seq, &outcome.media),
@@ -1033,6 +1200,14 @@ pub(crate) fn network_descriptor_view(
 }
 
 #[derive(Deserialize)]
+struct OwnerEventsResponse {
+    vault_id: Uuid,
+    device_id: Uuid,
+    #[serde(default)]
+    owner_only_events: bool,
+}
+
+#[derive(Deserialize)]
 struct VaultResponse {
     vault_id: Uuid,
     device_id: Uuid,
@@ -1078,6 +1253,19 @@ fn open_state(path: &Path, key: &[u8; 32]) -> Result<Connection, RuntimeError> {
         .map_err(state_error)?;
     connection
         .execute_batch(STATE_SCHEMA)
+        .map_err(state_error)?;
+    connection
+        .execute_batch(
+            "BEGIN IMMEDIATE;
+         CREATE TABLE IF NOT EXISTS media_state_migrations (id INTEGER PRIMARY KEY);
+         CREATE TABLE IF NOT EXISTS legacy_pending_media AS SELECT * FROM pending_media WHERE 0;
+         INSERT INTO legacy_pending_media SELECT * FROM pending_media
+           WHERE NOT EXISTS (SELECT 1 FROM media_state_migrations WHERE id=1);
+         DELETE FROM pending_media
+           WHERE NOT EXISTS (SELECT 1 FROM media_state_migrations WHERE id=1);
+         INSERT OR IGNORE INTO media_state_migrations(id) VALUES(1);
+         COMMIT;",
+        )
         .map_err(state_error)?;
     Ok(connection)
 }
@@ -1160,17 +1348,63 @@ fn media_is_queued(item: &PendingMedia, now: i64) -> bool {
     !item.imported && item.sent_at_ms >= now - MEDIA_MAX_AGE_MS && item.byte_size <= MEDIA_MAX_BYTES
 }
 
+/// Seek to each distinct network via the queue index; stop at the first one outside the grant.
+fn inactive_media_network(
+    connection: &Connection,
+    registered: &[String],
+) -> Result<Option<String>, rusqlite::Error> {
+    let mut next = connection
+        .query_row(
+            "SELECT network FROM pending_media ORDER BY network LIMIT 1",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    let mut seek = connection
+        .prepare("SELECT network FROM pending_media WHERE network > ?1 ORDER BY network LIMIT 1")?;
+    while let Some(network) = next {
+        if !registered.contains(&network) {
+            return Ok(Some(network));
+        }
+        next = seek.query_row([network], |row| row.get(0)).optional()?;
+    }
+    Ok(None)
+}
+
+fn stamp_media_event(
+    connection: &Connection,
+    seq: i64,
+    media: &[PendingMedia],
+    now: i64,
+) -> Result<(), rusqlite::Error> {
+    if media.iter().any(|item| media_is_queued(item, now)) {
+        connection.execute(
+            "INSERT OR IGNORE INTO media_overflow_events (seq, evaluated_at_ms) VALUES (?1, ?2)",
+            params![seq, now],
+        )?;
+    }
+    Ok(())
+}
+
 fn write_event(
     connection: &mut Connection,
     seq: i64,
     media: &[PendingMedia],
     limit: usize,
     now: i64,
-) -> Result<u64, rusqlite::Error> {
+) -> Result<Vec<PendingMedia>, rusqlite::Error> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let evaluated_at = transaction
+        .query_row(
+            "SELECT evaluated_at_ms FROM media_overflow_events WHERE seq = ?1",
+            [seq],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .unwrap_or(now);
     let queued: Vec<&PendingMedia> = media
         .iter()
-        .filter(|item| media_is_queued(item, now))
+        .filter(|item| media_is_queued(item, evaluated_at))
         .collect();
     let mut count = if queued.is_empty() {
         0
@@ -1182,7 +1416,7 @@ fn write_event(
         )
         .unwrap_or(usize::MAX)
     };
-    let mut dropped = 0_u64;
+    let mut overflow = Vec::new();
     for item in queued {
         let message = item.message_id.0.to_string();
         let stored: bool = transaction.query_row(
@@ -1192,7 +1426,7 @@ fn write_event(
         )?;
         if !stored {
             if count >= limit {
-                dropped += 1;
+                overflow.push(item.clone());
                 continue;
             }
             count += 1;
@@ -1215,22 +1449,32 @@ fn write_event(
             ],
         )?;
     }
+    transaction.commit()?;
+    Ok(overflow)
+}
+
+fn write_cursor(connection: &mut Connection, seq: i64) -> Result<(), rusqlite::Error> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     transaction.execute(
         "INSERT INTO cursor (id, acked_through) VALUES (1, ?1)
          ON CONFLICT (id) DO UPDATE SET acked_through = MAX(acked_through, excluded.acked_through)",
         params![seq],
     )?;
+    transaction.execute("DELETE FROM media_overflow_events WHERE seq = ?1", [seq])?;
     transaction.commit()?;
-    Ok(dropped)
+    Ok(())
 }
 
 fn write_account(
-    connection: &Connection,
+    connection: &mut Connection,
     account: &ConnectorAccount,
     published: bool,
 ) -> Result<(), String> {
     let body = serde_json::to_string(account).map_err(|error| error.to_string())?;
-    let known: bool = connection
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| error.to_string())?;
+    let known: bool = transaction
         .query_row(
             "SELECT EXISTS (SELECT 1 FROM accounts WHERE network = ?1 AND account_id = ?2)",
             params![account.network, account.account_id],
@@ -1238,17 +1482,18 @@ fn write_account(
         )
         .map_err(|error| error.to_string())?;
     if !known {
-        let count: i64 = connection
+        let count: i64 = transaction
             .query_row("SELECT COUNT(*) FROM accounts", [], |row| row.get(0))
             .map_err(|error| error.to_string())?;
         if count >= MAX_MIRRORED_ACCOUNTS {
-            tracing::warn!("account mirror is full; account state not mirrored");
-            return Ok(());
+            mark_account_inventory_incomplete(&transaction).map_err(|error| error.to_string())?;
+            transaction.commit().map_err(|error| error.to_string())?;
+            return Err("account mirror is full".into());
         }
     }
     // A confirmation is kept while the account stays logged out; any other state clears it.
     let logged_out = account.state == ConnectorAccountState::LoggedOut;
-    connection
+    transaction
         .execute(
             "INSERT INTO accounts (network, account_id, body, published) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (network, account_id) DO UPDATE SET
@@ -1263,8 +1508,16 @@ fn write_account(
                 logged_out
             ],
         )
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    transaction.commit().map_err(|error| error.to_string())
+}
+
+fn mark_account_inventory_incomplete(connection: &Connection) -> Result<(), rusqlite::Error> {
+    connection.execute(
+        "INSERT OR IGNORE INTO account_inventory_incomplete (id) VALUES (1)",
+        [],
+    )?;
+    Ok(())
 }
 /// Unpublished account states, as `(stored body, account)`, in a stable order.
 fn read_unpublished(
@@ -1397,21 +1650,48 @@ fn read_accounts(
     connection: &Connection,
     unconfirmed_only: bool,
 ) -> Result<Vec<ConnectorAccount>, rusqlite::Error> {
-    let filter = if unconfirmed_only {
-        " WHERE confirmed = 0"
-    } else {
-        ""
-    };
-    let mut statement = connection.prepare(&format!(
-        "SELECT body FROM accounts{filter} ORDER BY network, account_id"
-    ))?;
-    let bodies = statement
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(bodies
-        .iter()
-        .filter_map(|body| serde_json::from_str(body).ok())
-        .collect())
+    let mut statement = connection.prepare(
+        "SELECT network, account_id, body, confirmed FROM accounts ORDER BY network, account_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, bool>(3)?,
+        ))
+    })?;
+    let mut accounts = Vec::new();
+    for row in rows {
+        let (network, account_id, body, confirmed) = row?;
+        let account: ConnectorAccount =
+            serde_json::from_str(&body).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        if network.is_empty()
+            || account_id.is_empty()
+            || account.network != network
+            || account.account_id != account_id
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        if !unconfirmed_only || !confirmed {
+            accounts.push(account);
+        }
+    }
+    Ok(accounts)
+}
+
+fn read_revoke_inventory(
+    connection: &Connection,
+) -> Result<Vec<ConnectorAccount>, rusqlite::Error> {
+    let incomplete: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM account_inventory_incomplete) OR (SELECT COUNT(*) FROM accounts) >= ?1",
+        [MAX_MIRRORED_ACCOUNTS],
+        |row| row.get(0),
+    )?;
+    if incomplete {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    read_accounts(connection, true)
 }
 pub(crate) fn lock<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -1451,4 +1731,78 @@ fn sync_directory(path: &Path) -> io::Result<()> {
 
 fn runtime_aad(vault_id: VaultId, device_id: DeviceId) -> Vec<u8> {
     format!("peppy-connector-runtime-v1:{}:{}", vault_id.0, device_id.0).into_bytes()
+}
+
+#[cfg(test)]
+mod media_upgrade_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_media_is_quarantined_once_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let key = [3; 32];
+        prepare_state_file(&path).unwrap();
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(&format!("PRAGMA key = \"x'{}'\";", hex(&key)))
+            .unwrap();
+        connection.execute_batch(STATE_SCHEMA).unwrap();
+        connection.execute_batch(
+            "INSERT INTO pending_media(message_id,slot,media_ref,network,account_id,media_type,name,byte_size,state,attachment_id,attempts,received_at_ms)
+             VALUES('old',0,'opaque','net','acct','image/png','name',42,'upload','attachment',3,123);
+             INSERT INTO pending_media(message_id,slot,media_ref,network,account_id,media_type,name,byte_size,received_at_ms)
+             VALUES('fetch',0,'opaque-fetch','net','acct','image/png','name',9,122);"
+        ).unwrap();
+        drop(connection);
+        let connection = open_state(&path, &key).unwrap();
+        assert_eq!(
+            connection
+                .query_row("SELECT count(*) FROM pending_media", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        let row: (String, String, String, i64) = connection.query_row(
+            "SELECT media_ref,state,attachment_id,attempts FROM legacy_pending_media WHERE message_id='old'",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        ).unwrap();
+        assert_eq!(
+            row,
+            ("opaque".into(), "upload".into(), "attachment".into(), 3)
+        );
+        connection.execute_batch(
+            "INSERT INTO pending_media(message_id,slot,media_ref,network,account_id,media_type,name,byte_size,received_at_ms)
+             VALUES('new',0,'fresh','net','acct','image/png','name',1,124);"
+        ).unwrap();
+        drop(connection);
+        let connection = open_state(&path, &key).unwrap();
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT count(*) FROM pending_media WHERE message_id='new'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            connection
+                .query_row("SELECT count(*) FROM legacy_pending_media", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT media_ref FROM legacy_pending_media WHERE message_id='fetch'",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+            "opaque-fetch"
+        );
+    }
 }

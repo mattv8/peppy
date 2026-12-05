@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { bridge, fixtureBridge, type DesktopSnapshot } from "./bridge/bridge";
@@ -147,6 +147,29 @@ describe("signed-out network conversation in the fixture", () => {
     await waitFor(() => expect(document.getElementById("connector-signin")).not.toBeNull());
     expect(document.getElementById("settings-connected-apps")).not.toBeNull();
     expect(document.getElementById("connector-signin-title")).toHaveTextContent("Sign in to Rivera Bakery again");
+  });
+
+  it("does not replay a pending sign-in after Settings unmounts and the session changes", async () => {
+    window.localStorage.setItem("peppy.setup.mode", "self-hosted");
+    let refresh = () => {};
+    vi.mocked(bridge.subscribe).mockImplementation(callback => { refresh = callback as () => void; return () => {}; });
+    let release!: (value: Awaited<ReturnType<NonNullable<typeof bridge.connector_accounts>>>) => void;
+    const originalAccounts = await fixtureBridge.connector_accounts!();
+    vi.spyOn(bridge, "connector_accounts")
+      .mockImplementationOnce(() => new Promise(resolve => { release = resolve; }))
+      .mockResolvedValue(originalAccounts);
+    snapshot.sessionScopeId = "old";
+    await openNetworkConversation("conv-wa-bakery");
+    fireEvent.click(document.querySelector<HTMLElement>("#composer-status-network-account [data-inline-status-trigger]")!);
+    fireEvent.click(within(document.getElementById("composer-status-popover")!).getByRole("button", { name: "Sign in again" }));
+    await waitFor(() => expect(release).toBeDefined());
+    fireEvent.click(document.querySelector<HTMLButtonElement>('[data-rail-item="conversations"]')!);
+    snapshot.sessionScopeId = "new";
+    await act(async () => { refresh(); });
+    fireEvent.click(document.querySelector<HTMLButtonElement>('[data-rail-item="settings"]')!);
+    await waitFor(() => expect(document.getElementById("settings-connected-apps")).toHaveAttribute("data-connector-state", "ready"));
+    await act(async () => { release(originalAccounts); });
+    expect(document.getElementById("connector-signin")).toBeNull();
   });
 
   it("opens Connected apps without a sign-in when the person cannot manage accounts", async () => {

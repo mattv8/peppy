@@ -225,24 +225,44 @@ impl ConnectorService for ConnectorWorker {
         &self,
         request: ConnectorWorkerLoginStartRequest,
     ) -> ServiceResult<ConnectorWorkerLoginStartResponse> {
-        self.bound(request.vault_id, request.device_id).await?;
         let login_id = self
-            .bridge
-            .login_start(&request.network, &request.flow)
+            .registry
+            .admit_login(request.vault_id, request.device_id, |runtime| async move {
+                runtime
+                    .admit_registered_login(
+                        &request.network,
+                        self.bridge.login_start(&request.network, &request.flow),
+                    )
+                    .await
+                    .ok_or(ServiceError::Unavailable)?
+                    .map_err(bridge_error)
+            })
             .await
-            .map_err(bridge_error)?;
+            .ok_or_else(not_found)??;
         Ok(ConnectorWorkerLoginStartResponse { login_id })
     }
 
     async fn login_input(&self, request: ConnectorWorkerLoginInputRequest) -> ServiceResult<()> {
-        self.bound(request.vault_id, request.device_id).await?;
-        if !login_input_valid(&request.fields) {
-            return Err(invalid("login_input_invalid"));
-        }
-        self.bridge
-            .login_input(request.login_id, request.fields)
+        self.registry
+            .admit_login(request.vault_id, request.device_id, |runtime| async move {
+                if !login_input_valid(&request.fields) {
+                    return Err(invalid("login_input_invalid"));
+                }
+                let network = self
+                    .bridge
+                    .login_network(request.login_id)
+                    .map_err(ServiceError::Login)?;
+                runtime
+                    .admit_registered_login(
+                        &network,
+                        self.bridge.login_input(request.login_id, request.fields),
+                    )
+                    .await
+                    .ok_or(ServiceError::Unavailable)?
+                    .map_err(bridge_error)
+            })
             .await
-            .map_err(bridge_error)
+            .ok_or_else(not_found)?
     }
 
     async fn login_cancel(&self, request: ConnectorWorkerLoginCancelRequest) -> ServiceResult<()> {
