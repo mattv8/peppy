@@ -605,7 +605,7 @@ export const fixtureWhatsAppConversations: ConversationView[] = [
     name: "Bakery orders",
     preview: "Thanks, see you Monday.",
     unread: 0,
-    source: { kind: "network", network: "whatsapp", accountId: "wa-rivera-bakery", label: "WhatsApp", accountState: "logged_out", accountLabel: "Rivera Bakery" },
+    source: { kind: "network", network: "whatsapp", accountId: "wa-rivera-bakery", label: "WhatsApp", accountState: "bad_credentials", accountLabel: "Rivera Bakery" },
     messages: [
       { id: "message-wa-bakery-1", revision: "1", sender: "other", body: "Can you confirm Monday's order?", timestamp: fixtureMessageTime(20), attachments: [], network: "whatsapp" },
       { id: "message-wa-bakery-2", revision: "1", sender: "self", body: "Thanks, see you Monday.", timestamp: fixtureMessageTime(22), attachments: [], network: "whatsapp" },

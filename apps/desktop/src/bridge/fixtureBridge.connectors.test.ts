@@ -11,7 +11,7 @@ describe("fixture WhatsApp conversations", () => {
     expect(ids).toEqual(expect.arrayContaining(WHATSAPP_IDS));
     const ana = snapshot.conversations.find(conversation => conversation.id === "conv-wa-ana");
     expect(ana?.source).toEqual({ kind: "network", network: "whatsapp", accountId: "wa-alex", label: "WhatsApp", accountState: "connected", accountLabel: "Alex Rivera" });
-    expect(snapshot.conversations.find(conversation => conversation.id === "conv-wa-bakery")?.source?.accountState).toBe("logged_out");
+    expect(snapshot.conversations.find(conversation => conversation.id === "conv-wa-bakery")?.source?.accountState).toBe("bad_credentials");
   });
 
   it("serves WhatsApp history, message windows and search in fixture mode", async () => {

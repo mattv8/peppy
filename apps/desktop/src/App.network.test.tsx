@@ -118,11 +118,20 @@ describe("network group senders in the fixture", () => {
 });
 
 describe("signed-out network conversation in the fixture", () => {
+  it.each(["connecting", "paused"] as const)("does not offer sign-in while %s", async (state) => {
+    await openNetworkConversation("conv-wa-ana", "native", {
+      transform: conversation => ({ ...conversation, source: { ...conversation.source!, accountState: state } }),
+    });
+    const notice = document.getElementById("composer-status-network-account")!;
+    fireEvent.click(notice.querySelector<HTMLElement>("[data-inline-status-trigger]")!);
+    expect(document.getElementById("network-sign-in-again")).toBeNull();
+    expect(document.getElementById("composer-status-popover")).toHaveTextContent(state === "paused" ? "Paused while this account is read-only." : "Replies send once it's connected.");
+  });
   it("shows the signed-out notice with Sign in again, and blocks send", async () => {
     await openNetworkConversation("conv-wa-bakery");
-    expect(document.getElementById("network-route")).toHaveAttribute("data-account-state", "logged_out");
-    const notice = document.getElementById("composer-status-network-signed-out")!;
-    expect(notice).toHaveTextContent("Signed out of WhatsApp");
+    expect(document.getElementById("network-route")).toHaveAttribute("data-account-state", "bad_credentials");
+    const notice = document.getElementById("composer-status-network-account")!;
+    expect(notice).toHaveTextContent("WhatsApp needs sign-in");
     expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
     fireEvent.click(notice.querySelector<HTMLElement>("[data-inline-status-trigger]")!);
     expect(document.getElementById("composer-status-popover")).toHaveTextContent("Sign in again in Settings, Connected apps, to reply here.");
@@ -132,7 +141,7 @@ describe("signed-out network conversation in the fixture", () => {
     // Connected apps is offered only to a self-hosted native app (ux.md §7.1).
     window.localStorage.setItem("peppy.setup.mode", "self-hosted");
     await openNetworkConversation("conv-wa-bakery");
-    fireEvent.click(document.querySelector<HTMLElement>("#composer-status-network-signed-out [data-inline-status-trigger]")!);
+    fireEvent.click(document.querySelector<HTMLElement>("#composer-status-network-account [data-inline-status-trigger]")!);
     fireEvent.click(within(document.getElementById("composer-status-popover")!).getByRole("button", { name: "Sign in again" }));
 
     await waitFor(() => expect(document.getElementById("connector-signin")).not.toBeNull());
@@ -145,7 +154,7 @@ describe("signed-out network conversation in the fixture", () => {
     const roster = await fixtureBridge.list_devices();
     vi.spyOn(bridge, "list_devices").mockResolvedValue({ ...roster, devices: roster.devices.map(device => device.id === roster.currentDeviceId ? { ...device, role: "device" } : device) });
     await openNetworkConversation("conv-wa-bakery");
-    fireEvent.click(document.querySelector<HTMLElement>("#composer-status-network-signed-out [data-inline-status-trigger]")!);
+    fireEvent.click(document.querySelector<HTMLElement>("#composer-status-network-account [data-inline-status-trigger]")!);
     fireEvent.click(within(document.getElementById("composer-status-popover")!).getByRole("button", { name: "Sign in again" }));
 
     await waitFor(() => expect(document.getElementById("settings-connected-apps")).toHaveAttribute("data-connector-state", "not-owner"));
@@ -156,9 +165,9 @@ describe("signed-out network conversation in the fixture", () => {
 describe("connected network conversation in the fixture", () => {
   it("shows no notice and keeps send available", async () => {
     await openNetworkConversation("conv-wa-ana");
-    expect(document.getElementById("composer-status-network-signed-out")).toBeNull();
+    expect(document.getElementById("composer-status-network-account")).toBeNull();
     expect(document.getElementById("network-route")).toHaveAttribute("data-account-state", "connected");
-    expect(document.querySelector('[data-route-badge="status"]')).toHaveTextContent("Connected");
+    expect(document.querySelector('#network-route [data-route-status-dot]')).toHaveAttribute("data-account-state", "connected");
   });
 });
 

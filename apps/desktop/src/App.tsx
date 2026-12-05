@@ -5981,15 +5981,16 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     : failedDraftAttachment ? "failed-attachment" as const
     : syncedOffline ? "offline" as const
     : undefined;
-  const signedOutSource = active?.source;
-  const networkStatusItems: InlineStatusItem[] = networkBlock && signedOutSource ? [{
-    key: "network-signed-out",
-    id: "composer-status-network-signed-out",
-    tone: "warning",
+  const networkSource = active?.source;
+  const needsSignIn = networkSource?.accountState === "logged_out" || networkSource?.accountState === "bad_credentials";
+  const networkStatusItems: InlineStatusItem[] = networkBlock && networkSource ? [{
+    key: "network-account",
+    id: "composer-status-network-account",
+    tone: networkSource.accountState === "connecting" ? "info" : "warning",
     message: networkBlock,
-    detail: "Sign in again in Settings, Connected apps, to reply here.",
+    detail: needsSignIn ? "Sign in again in Settings, Connected apps, to reply here." : networkSource.accountState === "connecting" ? "Replies send once it's connected." : "Paused while this account is read-only.",
     role: "status",
-    actions: [{ id: "network-sign-in-again", label: "Sign in again", onAction: () => openConnectorSignin(signedOutSource) }],
+    actions: needsSignIn ? [{ id: "network-sign-in-again", label: "Sign in again", onAction: () => openConnectorSignin(networkSource) }] : undefined,
   }] : [];
   const statusItems: InlineStatusItem[] = [...networkStatusItems, ...composerStatusItems({
     writesPaused: isWritesPaused(snapshot),
@@ -6298,7 +6299,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
         gatewaySlot={snapshot ? (headPanel ? (
           <HeadRoutePill content={content} gateways={gateways} accountReadOnly={accountReadOnly} rcsBlock={rcsBlock} />
         ) : active?.source ? (
-          <NetworkRoute source={active.source} />
+          <NetworkRoute source={active.source} onSignIn={() => openConnectorSignin(active.source!)} />
         ) : (
           <GatewaySelector
           accountReadOnly={accountReadOnly}

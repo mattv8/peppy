@@ -1,12 +1,19 @@
 /* Network conversations (ux.md §9). Tokens only. */
 .conversation-network-marker { display: inline-grid; width: 14px; height: 14px; margin-right: 4px; vertical-align: -2px; place-items: center; color: var(--peppy-text-secondary); }
 #conversation-network-badge { display: inline-flex; flex: none; align-items: center; gap: 4px; padding: 2px 6px; border: 1px solid var(--peppy-border-strong); border-radius: var(--peppy-radius-pill); color: var(--peppy-text-secondary); font-size: 12px; line-height: 1; white-space: nowrap; }
-#network-route { display: flex; flex: 0 2 auto; align-items: center; gap: 4px; min-width: 0; padding: 4px 8px; font-size: 12px; }
-#network-route [data-route-badge="network"] { display: inline-flex; flex: none; align-items: center; gap: 4px; color: var(--peppy-text-primary); white-space: nowrap; }
-#network-route [data-route-badge="account"] { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#network-route [data-route-badge="status"] { flex: none; white-space: nowrap; }
-#network-route [data-route-badge="status"][data-account-state="connected"] { color: var(--peppy-success); }
-#network-route [data-route-badge="status"]:is([data-account-state="logged_out"], [data-account-state="bad_credentials"], [data-account-state="connecting"], [data-account-state="paused"]) { color: var(--peppy-warning-text); }
+#network-route { display: flex; flex: 0 2 auto; align-items: center; min-width: 0; overflow: hidden; padding: 4px 8px; font-size: 12px; }
+#composer-toolbar #network-route > button { display: flex; width: auto; height: auto; max-width: 100%; overflow: hidden; border: 1px solid var(--peppy-border); background: var(--peppy-surface-widget); color: var(--peppy-text-primary); }
+#network-route [data-route-badge] { padding: 0; border: 0; background: transparent; min-height: 0; }
+#network-route [data-route-badge="network"] { display: inline-flex; flex: 0 1 auto; min-width: 0; align-items: center; gap: 4px; color: var(--peppy-text-primary); white-space: nowrap; }
+#network-route [data-route-badge="network"] > svg { flex: none; }
+#network-route [data-route-label] { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#network-route [data-route-badge="account"] { display: block; flex-shrink: 999; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+[data-route-status-dot] { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--peppy-warning-text); }
+[data-route-status-dot][data-account-state="connected"] { background: var(--peppy-success); }
+[data-route-status-dot]:is([data-account-state="logged_out"], [data-account-state="bad_credentials"]) { background: var(--peppy-error); }
+#network-route-details { width: min(300px, calc(100vw - 16px)); padding: 10px 12px; gap: 6px; font-size: 12px; }
+#network-route-details [data-network-route-status] { display: flex; align-items: center; gap: 6px; }
+#network-route-details > button { justify-self: start; }
 .message-bubble[data-network-placeholder] { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 2px 8px; align-items: start; font-style: normal; }
 .message-bubble[data-network-placeholder] > svg { margin-top: 2px; }
 .message-bubble[data-network-placeholder] p { margin: 0; }
