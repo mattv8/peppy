@@ -17,6 +17,18 @@ name = "networks_records"
 path = "tests/networks_records.rs"
 
 [[test]]
+name = "networks_send"
+path = "tests/networks_send.rs"
+
+[[test]]
+name = "plugin_reads"
+path = "tests/plugin_reads.rs"
+
+[[test]]
+name = "networks_search"
+path = "tests/networks_search.rs"
+
+[[test]]
 name = "epoch_anchor"
 path = "tests/epoch_anchor.rs"
 

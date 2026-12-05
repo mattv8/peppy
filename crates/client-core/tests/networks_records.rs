@@ -455,7 +455,16 @@ fn capability_publishes_once_per_epoch_without_a_host_call() {
     let dir = TempDir::new().unwrap();
     let vault = Vault::new();
     let cfg = config(&dir, "solo", &vault);
-    let client = unlocked(&cfg, &vault);
+    // Raw unlock: `unlocked()` settles the setup capability, and this test counts it.
+    let unlock_raw = |cfg: &ClientConfig| {
+        let client = open(cfg);
+        client
+            .unlock(&vault.profile, &vault.header, PASSPHRASE)
+            .unwrap();
+        connect(&client);
+        client
+    };
+    let client = unlock_raw(&cfg);
     let count = |client: &Client| {
         decrypted_outbox(client, &vault)
             .iter()
@@ -464,7 +473,7 @@ fn capability_publishes_once_per_epoch_without_a_host_call() {
     };
     assert_eq!(count(&client), 1);
     drop(client);
-    let reopened = unlocked(&cfg, &vault);
+    let reopened = unlock_raw(&cfg);
     assert_eq!(count(&reopened), 1);
     assert!(reopened.network_capability_status(&[]).unwrap().is_ready());
     let stranger = DeviceId::new();
@@ -885,5 +894,71 @@ fn the_registering_device_authorizes_its_connectors_records_after_its_own_echo()
             .unwrap()
             .len(),
         1
+    );
+}
+
+#[test]
+fn first_unlock_seals_at_most_one_batch_and_the_backlog_drains_by_explicit_batches() {
+    let dir = TempDir::new().unwrap();
+    let vault = Vault::new();
+    let cfg = config(&dir, "budget", &vault);
+    let client = open(&cfg);
+    for n in 0..300 {
+        client
+            .capture_incoming(incoming("locked", &format!("bulk-{n}")))
+            .unwrap();
+    }
+    client
+        .unlock(&vault.profile, &vault.header, PASSPHRASE)
+        .unwrap();
+    // The capability is enqueued by the post-recovery step, not sealed on its own: one batch.
+    assert_eq!(client.pending_outbox().unwrap().len(), MAX_SEAL_BATCH);
+    let capabilities = |client: &Client| {
+        decrypted_outbox(client, &vault)
+            .iter()
+            .filter(|value| value["kind"] == "network_records_capability")
+            .count()
+    };
+    let first = client.seal_pending_batch(MAX_SEAL_BATCH).unwrap();
+    assert!(first <= MAX_SEAL_BATCH);
+    assert_eq!(capabilities(&client), 1, "published within the next batch");
+    loop {
+        let sealed = client.seal_pending_batch(MAX_SEAL_BATCH).unwrap();
+        assert!(sealed <= MAX_SEAL_BATCH);
+        if sealed == 0 {
+            break;
+        }
+    }
+    assert_eq!(client.pending_outbox().unwrap().len(), 301);
+    assert_eq!(capabilities(&client), 1);
+}
+
+#[test]
+fn a_capability_behind_an_older_backlog_is_sealed_in_the_first_post_unlock_batch() {
+    let dir = TempDir::new().unwrap();
+    let vault = Vault::new();
+    let cfg = config(&dir, "slot", &vault);
+    let client = open(&cfg);
+    for n in 0..600 {
+        client
+            .capture_incoming(incoming("locked", &format!("older-{n}")))
+            .unwrap();
+    }
+    client
+        .unlock(&vault.profile, &vault.header, PASSPHRASE)
+        .unwrap();
+    let sealed = decrypted_outbox(&client, &vault);
+    assert!(
+        sealed.len() <= MAX_SEAL_BATCH,
+        "first post-unlock seal sealed {} rows",
+        sealed.len()
+    );
+    assert_eq!(
+        sealed
+            .iter()
+            .filter(|value| value["kind"] == "network_records_capability")
+            .count(),
+        1,
+        "the owed capability is in the first batch"
     );
 }

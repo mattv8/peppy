@@ -15,7 +15,7 @@ export function usePlugins(options: UsePluginsOptions = {}) {
 
   useEffect(() => {
     store.invalidate();
-    void store.refresh();
+    if (sessionKey) void store.refresh();
   }, [store, sessionKey]);
 
   return {

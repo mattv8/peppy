@@ -1,18 +1,15 @@
 //! Desktop plugin host: broker, permissions, DTOs, storage, fetch, commands and lifecycle.
 
-// The broker, storage and fetch are not wired to commands or lifecycle yet; those land with the
-// runtime and lifecycle lanes. Until then their items are intentionally unreferenced.
-#[allow(dead_code)]
+mod assets;
 mod broker;
-mod commands;
-#[allow(dead_code)]
+pub(crate) mod commands;
+#[cfg(test)]
+pub(crate) use data_source::PluginDataSource;
 mod data_source;
-#[allow(dead_code)]
+#[cfg(test)]
+pub(crate) use dto::PluginSafeMessage;
 mod dto;
-#[allow(dead_code)]
 mod fetch;
-mod lifecycle;
-#[allow(dead_code)]
+pub(crate) mod lifecycle;
 mod permissions;
-#[allow(dead_code)]
 mod storage;

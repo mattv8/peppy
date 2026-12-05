@@ -259,6 +259,29 @@ func TestDeleteOneAccountKeepsAnother(t *testing.T) {
 	}
 }
 
+// Network libraries such as whatsmeow refuse a store whose connections do not enforce foreign keys.
+func TestAccountConnectionsEnforceForeignKeys(t *testing.T) {
+	ctx := context.Background()
+	a := openTestAccounts(t, filepath.Join(t.TempDir(), "store"), newKeyring(t, 6))
+	opened := map[string]func() (*sql.DB, error){
+		"account": func() (*sql.DB, error) { return a.OpenAccount(ctx, "whatsapp", "acc-1") },
+		"pending": func() (*sql.DB, error) { return a.OpenPending(ctx, "whatsapp", uuid.NewString()) },
+	}
+	for kind, open := range opened {
+		db, err := open()
+		if err != nil {
+			t.Fatalf("open %s: %v", kind, err)
+		}
+		var enabled int
+		if err := db.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&enabled); err != nil {
+			t.Fatalf("%s foreign_keys: %v", kind, err)
+		}
+		if enabled != 1 {
+			t.Fatalf("%s connection has foreign_keys=%d, want 1", kind, enabled)
+		}
+	}
+}
+
 func TestPendingPromotion(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "store")
 	ctx := context.Background()

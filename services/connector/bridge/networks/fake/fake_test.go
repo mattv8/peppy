@@ -353,12 +353,21 @@ func TestSendEchoesWithDerivedRemoteID(t *testing.T) {
 		t.Fatalf("result invalid: %v", err)
 	}
 	last := sink.events[len(sink.events)-1]
-	var payload messagePayload
+	var payload network.MessagePayload
 	if err := json.Unmarshal(last.Payload, &payload); err != nil {
 		t.Fatalf("payload: %v", err)
 	}
-	if last.Kind != network.EventMessage || payload.Direction != "out" || payload.Text != "hello" {
+	if last.Kind != network.EventMessage || payload.Direction != network.DirectionOutgoing || payload.Text != "hello" {
 		t.Fatalf("event = %+v payload = %+v", last, payload)
+	}
+	if payload.RequestID != requestID || payload.MessageRef != "fake-"+requestID || payload.SenderRef != account {
+		t.Fatalf("echo payload = %+v", payload)
+	}
+	if payload.Placeholder != network.PlaceholderNone || payload.Attachments == nil || len(payload.Attachments) != 0 {
+		t.Fatalf("echo placeholder or attachments = %+v", payload)
+	}
+	if err := last.Validate(); err != nil {
+		t.Fatalf("echo event invalid: %v", err)
 	}
 }
 
@@ -412,18 +421,93 @@ func TestInjectEmitsInboundMessage(t *testing.T) {
 		t.Fatalf("Inject: %v", err)
 	}
 	last := sink.events[len(sink.events)-1]
-	var payload messagePayload
+	var payload network.MessagePayload
 	if err := json.Unmarshal(last.Payload, &payload); err != nil {
 		t.Fatalf("payload: %v", err)
 	}
-	if payload.Direction != "in" || payload.MessageRef != "m1" || payload.SenderRef != "alice" || payload.Text != "hi" {
+	if payload.Direction != network.DirectionIncoming || payload.MessageRef != "m1" || payload.SenderRef != "alice" || payload.Text != "hi" {
 		t.Fatalf("payload = %+v", payload)
+	}
+	if payload.SentAtMs <= 0 || payload.RequestID != "" || payload.Placeholder != network.PlaceholderNone {
+		t.Fatalf("payload fields = %+v", payload)
 	}
 	if err := n.Inject(context.Background(), "fake-missing", msg); !errors.Is(err, ErrUnknownAccount) {
 		t.Fatalf("Inject unknown account = %v", err)
 	}
 	if err := n.Inject(context.Background(), account, InboundMessage{MessageRef: "m2", ConversationRef: "c", SenderRef: "s"}); !errors.Is(err, ErrBadInput) {
 		t.Fatalf("empty text = %v", err)
+	}
+}
+
+// conversationEvents returns the conversation events the sink has seen, in order.
+func (s *recordingSink) conversationEvents() []network.Event {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []network.Event
+	for _, ev := range s.events {
+		if ev.Kind == network.EventConversation {
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
+func TestConversationEventPrecedesFirstMessageOnly(t *testing.T) {
+	sink := newSink()
+	n := startFake(t, testStore{t.TempDir()}, sink)
+	account := signIn(t, n, sink)
+	ctx := context.Background()
+
+	msg := func(ref, conv string) InboundMessage {
+		return InboundMessage{MessageRef: ref, ConversationRef: conv, SenderRef: "alice", Text: "hi"}
+	}
+	for _, m := range []InboundMessage{msg("m1", "conv-a"), msg("m2", "conv-a"), msg("m3", "conv-b")} {
+		if err := n.Inject(ctx, account, m); err != nil {
+			t.Fatalf("Inject %s: %v", m.MessageRef, err)
+		}
+	}
+	req, err := network.NewSendRequest(uuid.NewString(), NetworkID, account, "conv-a", "reply", "")
+	if err != nil {
+		t.Fatalf("NewSendRequest: %v", err)
+	}
+	if got := n.Send(ctx, req); got.Outcome != network.SendSent {
+		t.Fatalf("Send = %+v", got)
+	}
+
+	convs := sink.conversationEvents()
+	if len(convs) != 2 {
+		t.Fatalf("conversation events = %d, want 2 (one per conversation)", len(convs))
+	}
+	var first network.ConversationPayload
+	if err := json.Unmarshal(convs[0].Payload, &first); err != nil {
+		t.Fatalf("conversation payload: %v", err)
+	}
+	if first.ConversationRef != "conv-a" || first.Type != network.ConversationDirect || len(first.Participants) != 1 || first.Participants[0].Ref != "alice" {
+		t.Fatalf("first conversation = %+v", first)
+	}
+
+	// Every message must follow the conversation event for its conversation.
+	announced := map[string]bool{}
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	for i, ev := range sink.events {
+		if err := ev.Validate(); err != nil {
+			t.Fatalf("event %d invalid: %v", i, err)
+		}
+		var ref struct {
+			ConversationRef string `json:"conversationRef"`
+		}
+		if err := json.Unmarshal(ev.Payload, &ref); err != nil {
+			t.Fatalf("event %d payload: %v", i, err)
+		}
+		switch ev.Kind {
+		case network.EventConversation:
+			announced[ref.ConversationRef] = true
+		case network.EventMessage:
+			if !announced[ref.ConversationRef] {
+				t.Fatalf("event %d: message in %q before its conversation event", i, ref.ConversationRef)
+			}
+		}
 	}
 }
 

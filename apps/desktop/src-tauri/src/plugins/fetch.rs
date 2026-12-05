@@ -344,7 +344,7 @@ fn timed_out() -> HostError {
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use super::{Resolution, Resolver};
+    use super::{map_policy_error, Resolution, Resolver};
     use url::Url;
 
     /// A resolver built from a closure, so tests can delay, pause or observe each lookup.
@@ -355,11 +355,26 @@ pub(crate) mod test_support {
             (self.0)(url)
         }
     }
+
+    /// The production address policy with loopback permitted (`peppy-egress-policy` test-support).
+    /// Tests use literal addresses, so no DNS lookup happens; every other check still applies.
+    pub struct LoopbackResolver;
+
+    impl Resolver for LoopbackResolver {
+        fn resolve(&self, url: Url) -> Resolution {
+            Box::pin(async move {
+                let checked = peppy_egress_policy::resolve_and_pin_with(&url, &[], true)
+                    .await
+                    .map_err(map_policy_error)?;
+                Ok(checked.addresses().to_vec())
+            })
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::FnResolver;
+    use super::test_support::{FnResolver, LoopbackResolver};
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -377,13 +392,6 @@ mod tests {
             headers: None,
             body: None,
         }
-    }
-
-    fn resolving(addresses: Vec<SocketAddr>) -> Arc<dyn Resolver> {
-        Arc::new(FnResolver(move |_url: Url| -> Resolution {
-            let addresses = addresses.clone();
-            Box::pin(async move { Ok(addresses) })
-        }))
     }
 
     fn block_on<F: Future>(future: F) -> F::Output {
@@ -548,6 +556,8 @@ mod tests {
         prepared
     }
 
+    /// Runs through the production address policy with loopback permitted, so the literal
+    /// `127.0.0.1` host is checked, pinned and connected without any DNS lookup.
     fn run_loopback(
         url: &str,
         address: SocketAddr,
@@ -556,10 +566,30 @@ mod tests {
     ) -> Result<FetchResponse, HostError> {
         block_on(run(
             &loopback(url, address),
-            resolving(vec![address]),
+            Arc::new(LoopbackResolver),
             Arc::clone(lease),
             deadline,
         ))
+    }
+
+    #[test]
+    fn loopback_resolver_still_applies_the_address_policy() {
+        // Loopback is the only exception. Private and link-local addresses are still refused,
+        // and no connection is attempted.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let error = block_on(run(
+            &loopback("https://10.0.0.1/", address),
+            Arc::new(LoopbackResolver),
+            Arc::new(Lease::new(0)),
+            in_two_seconds(),
+        ))
+        .unwrap_err();
+        assert_eq!(error.code, HostErrorCode::PermissionDenied);
+        assert!(listener
+            .accept()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock));
     }
 
     fn in_two_seconds() -> Instant {
@@ -578,21 +608,11 @@ mod tests {
         let redirect = b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
         let (address, server) = serve(vec![(redirect, None), (bytes, None)]);
         let lease = Arc::new(Lease::new(0));
-        let first = run_loopback(
-            "http://pin.invalid:8080/",
-            address,
-            &lease,
-            in_two_seconds(),
-        )
-        .unwrap();
+        let first =
+            run_loopback("http://127.0.0.1:8080/", address, &lease, in_two_seconds()).unwrap();
         assert_eq!(first.status, 302);
-        let second = run_loopback(
-            "http://pin.invalid:8080/",
-            address,
-            &lease,
-            in_two_seconds(),
-        )
-        .unwrap();
+        let second =
+            run_loopback("http://127.0.0.1:8080/", address, &lease, in_two_seconds()).unwrap();
         assert_eq!(second.status, 200);
         assert_eq!(second.body_text, "hello");
         assert_eq!(
@@ -619,7 +639,7 @@ mod tests {
         bytes.extend_from_slice(&body);
         let (address, server) = serve(vec![(bytes, None)]);
         let error = run_loopback(
-            "http://pin.invalid:8080/",
+            "http://127.0.0.1:8080/",
             address,
             &Arc::new(Lease::new(0)),
             in_two_seconds(),
@@ -641,7 +661,7 @@ mod tests {
         bytes.extend_from_slice(&body);
         let (address, server) = serve(vec![(bytes, None)]);
         let error = run_loopback(
-            "http://pin.invalid:8080/",
+            "http://127.0.0.1:8080/",
             address,
             &Arc::new(Lease::new(0)),
             in_two_seconds(),
@@ -657,7 +677,7 @@ mod tests {
         let (address, server) = serve(vec![(bytes, Some(Duration::from_millis(1500)))]);
         let started = Instant::now();
         let error = run_loopback(
-            "http://pin.invalid:8080/",
+            "http://127.0.0.1:8080/",
             address,
             &Arc::new(Lease::new(0)),
             Instant::now() + Duration::from_millis(300),
@@ -688,12 +708,7 @@ mod tests {
         let runner = {
             let lease = Arc::clone(&lease);
             thread::spawn(move || {
-                run_loopback(
-                    "http://pin.invalid:8080/",
-                    address,
-                    &lease,
-                    in_two_seconds(),
-                )
+                run_loopback("http://127.0.0.1:8080/", address, &lease, in_two_seconds())
             })
         };
         headed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -716,7 +731,7 @@ mod tests {
             Box::pin(async move { Ok(vec![address]) })
         }));
         let error = block_on(run(
-            &loopback("http://pin.invalid:8080/", address),
+            &loopback("http://127.0.0.1:8080/", address),
             resolver,
             lease,
             in_two_seconds(),

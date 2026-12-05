@@ -6,10 +6,11 @@
 use super::broker::Lease;
 use super::dto::host_error;
 use crate::fsutil;
+use hkdf::Hkdf;
 use peppy_crypto::{decrypt, encrypt, EncryptedEnvelope, KeyProfile, KeyPurpose, PurposeKey};
 use peppy_plugin_api::{HostError, HostErrorCode};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -24,23 +25,41 @@ pub const QUOTA_BYTES: usize = 5 * 1024 * 1024;
 /// The envelope serializes ciphertext bytes as text, at most four bytes per byte, plus framing.
 /// A larger file is refused before it is read.
 pub const MAX_ENVELOPE_BYTES: usize = 4 * QUOTA_BYTES + 64 * 1024;
-const DERIVATION_DOMAIN: &[u8] = b"peppy.plugin.storage.v1\0";
+const STORAGE_INFO: &[u8] = b"peppy.plugins.storage.v1\0";
+const GRANT_INFO: &[u8] = b"peppy.plugins.grant.v1\0";
 
-/// Derives the per-plugin, per-binding storage key from the host root secret.
+/// Derives the per-plugin, per-binding storage key from the host root secret (HKDF-SHA256).
 pub fn derive_storage_key(
     root: &[u8; 32],
     profile: &KeyProfile,
     binding: &str,
     plugin_id: &str,
 ) -> Result<PurposeKey, HostError> {
-    let mut hasher = Sha256::new();
-    hasher.update(DERIVATION_DOMAIN);
-    hasher.update(root);
-    hasher.update(framed(binding.as_bytes()));
-    hasher.update(framed(plugin_id.as_bytes()));
-    let digest = Zeroizing::new(<[u8; 32]>::from(hasher.finalize()));
-    PurposeKey::import_native_cache(*digest, profile, KeyPurpose::LocalWrap)
+    let mut info = STORAGE_INFO.to_vec();
+    info.extend_from_slice(binding.as_bytes());
+    info.push(0);
+    info.extend_from_slice(plugin_id.as_bytes());
+    let key = hkdf_expand(root, &info);
+    PurposeKey::import_native_cache(*key, profile, KeyPurpose::LocalWrap)
         .map_err(|_| storage_unavailable())
+}
+
+/// HKDF-SHA256 with the zero salt and a 32-byte output. Expansion of 32 bytes cannot fail: the
+/// limit is 255 hash blocks.
+fn hkdf_expand(root: &[u8; 32], info: &[u8]) -> Zeroizing<[u8; 32]> {
+    let hkdf = Hkdf::<Sha256>::new(None, root);
+    let mut key = Zeroizing::new([0_u8; 32]);
+    hkdf.expand(info, key.as_mut_slice())
+        .expect("32 bytes is below the HKDF-SHA256 output limit");
+    key
+}
+
+/// Derives the per-binding key that authenticates plugin grant records. It shares the root secret
+/// with storage, under its own HKDF info string, so the two keys never coincide.
+pub fn derive_grant_key(root: &[u8; 32], binding: &str) -> Zeroizing<[u8; 32]> {
+    let mut info = GRANT_INFO.to_vec();
+    info.extend_from_slice(binding.as_bytes());
+    hkdf_expand(root, &info)
 }
 
 /// Removes everything a plugin stored: the whole plugin folder, including `storage.bin`. Runs
@@ -239,9 +258,54 @@ mod tests {
 
     const ROOT: [u8; 32] = [7; 32];
     const BINDING: &str = "vault-a";
+    // Known answers from an independent HKDF-SHA256 (RFC 5869, zero salt) over the info strings.
+    const STORAGE_VECTOR: &str = "dba42ab3c9f5fabaf7cf7acc8ef8fe416c35c482855422c7d8a0ca1b9adab19b";
+    const GRANT_VECTOR: &str = "a0a23abe7036adac592401a544540d989cf5b8b3e7cd8a88ca88beb07125486e";
 
     fn profile() -> KeyProfile {
         KeyProfile::new(Uuid::from_u128(1), 1).unwrap()
+    }
+
+    fn storage_bytes(binding: &str, plugin: &str) -> Vec<u8> {
+        derive_storage_key(&ROOT, &profile(), binding, plugin)
+            .unwrap()
+            .with_native_cache_bytes(|bytes| bytes.to_vec())
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[test]
+    fn storage_key_matches_the_hkdf_vector() {
+        assert_eq!(
+            hex(&storage_bytes(BINDING, "com.example.notes")),
+            STORAGE_VECTOR
+        );
+    }
+
+    #[test]
+    fn grant_key_matches_the_hkdf_vector() {
+        assert_eq!(hex(&derive_grant_key(&ROOT, BINDING)[..]), GRANT_VECTOR);
+    }
+
+    #[test]
+    fn different_bindings_or_plugins_get_different_keys() {
+        let base = storage_bytes(BINDING, "com.example.one");
+        assert_ne!(base, storage_bytes(BINDING, "com.example.two"));
+        assert_ne!(base, storage_bytes("vault-b", "com.example.one"));
+        assert_ne!(
+            derive_grant_key(&ROOT, BINDING)[..],
+            derive_grant_key(&ROOT, "vault-b")[..]
+        );
+    }
+
+    #[test]
+    fn grant_and_storage_keys_differ_for_the_same_inputs() {
+        assert_ne!(
+            storage_bytes(BINDING, BINDING),
+            derive_grant_key(&ROOT, BINDING).to_vec()
+        );
     }
 
     fn storage_in(dir: &Path, binding: &str, plugin: &str) -> PluginStorage {

@@ -2,8 +2,10 @@ package server
 
 import (
 	"context"
+	"errors"
 	"log"
 
+	"github.com/mattv8/peppy/services/connector/bridge/network"
 	"github.com/mattv8/peppy/services/connector/bridge/protocol"
 )
 
@@ -79,7 +81,7 @@ func (s *session) sendOutcome(replyTo protocol.WireUUID, result protocol.SendRes
 // even when the network refuses, so records are never kept for an account the person removed. It
 // runs on a context that outlives the session, so a disconnect cannot skip it.
 func (s *session) logout(replyTo protocol.WireUUID, body protocol.Logout) {
-	network, ok := s.networks[body.Network]
+	module, ok := s.networks[body.Network]
 	if !ok {
 		s.replyError(replyTo, "unknown_network")
 		return
@@ -94,7 +96,11 @@ func (s *session) logout(replyTo protocol.WireUUID, body protocol.Logout) {
 	go func() {
 		defer s.logouts.Done()
 		defer release(s.logoutCalls)
-		networkErr := network.Logout(s.ctx, body.AccountID)
+		networkErr := module.Logout(s.ctx, body.AccountID)
+		// An unknown account means the network already lost it, so the network step succeeded.
+		if errors.Is(networkErr, network.ErrUnknownAccount) {
+			networkErr = nil
+		}
 		purgeCtx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), cleanupTimeout)
 		defer cancel()
 		purgeErr := s.stores.Host.PurgeAccount(purgeCtx, body.Network, body.AccountID)
@@ -102,8 +108,24 @@ func (s *session) logout(replyTo protocol.WireUUID, body protocol.Logout) {
 		if networkErr != nil || purgeErr != nil || storeErr != nil {
 			log.Printf("bridge: logout incomplete on %s", body.Network)
 			s.replyError(replyTo, "logout_failed")
+			return
 		}
+		s.logoutConfirmed(replyTo, body)
 	}()
+}
+
+// logoutConfirmed replies to the logout frame with the account's logged_out state. It is sent only
+// after the purge and the store deletion have both succeeded.
+func (s *session) logoutConfirmed(replyTo protocol.WireUUID, body protocol.Logout) {
+	_ = s.enqueue(s.ctx, protocol.Frame{
+		ID:      newWireID(),
+		ReplyTo: &replyTo,
+		Body: protocol.AccountState{
+			Network:   body.Network,
+			AccountID: body.AccountID,
+			State:     "logged_out",
+		},
+	})
 }
 
 func stringPtr(value string) *string {

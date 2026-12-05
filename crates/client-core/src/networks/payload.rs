@@ -172,12 +172,23 @@ impl NetworkAttachment {
                 && !self.name.contains(['/', '\\'])
                 && self.name != "."
                 && self.name != ".."
-                && self.byte_size <= 32 * 1024 * 1024
+                && self.byte_size <= self.max_byte_size()
                 && self
                     .attachment
                     .as_ref()
                     .is_none_or(MediaDescriptor::is_valid),
         )
+    }
+
+    /// A `too_large` attachment is never downloaded, so it may record the network's real size.
+    fn max_byte_size(&self) -> u64 {
+        const STORED_MAX_BYTES: u64 = 32 * 1024 * 1024;
+        const REPORTED_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+        if self.state == NetworkAttachmentState::TooLarge {
+            REPORTED_MAX_BYTES
+        } else {
+            STORED_MAX_BYTES
+        }
     }
 }
 
@@ -643,6 +654,13 @@ mod tests {
         assert!(attachment.validate().is_ok());
         attachment.byte_size += 1;
         assert!(attachment.validate().is_err());
+        attachment.state = NetworkAttachmentState::TooLarge;
+        assert!(attachment.validate().is_ok());
+        attachment.byte_size = 4 * 1024 * 1024 * 1024;
+        assert!(attachment.validate().is_ok());
+        attachment.byte_size += 1;
+        assert!(attachment.validate().is_err());
+        attachment.state = NetworkAttachmentState::Pending;
         attachment.byte_size = 0;
         attachment.name = "../file".into();
         assert!(attachment.validate().is_err());

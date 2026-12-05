@@ -39,3 +39,25 @@ it("gives contributed tabs a semantic hook and the full label as title", () => {
   expect(screen.getByRole("tab", { name: "Messages" })).not.toHaveAttribute("data-conversation-tab");
   expect(screen.getByRole("tab", { name: "Media" })).not.toHaveAttribute("data-conversation-tab");
 });
+
+it("gives plugin tabs DOM ids from their domId, a plugin hook and their icon", () => {
+  render(<ConversationViewTabs value="messages" onChange={vi.fn()} tabs={[
+    { id: "messages", label: "Messages" },
+    { id: "media", label: "Media" },
+    { id: "plugin:com.example.notes:notes", label: "Notes (Notes)", domId: "plugin-com_example_notes__notes", pluginTab: "com.example.notes/notes", icon: <svg data-testid="plugin-tab-icon" /> },
+  ]} />);
+  const tab = screen.getByRole("tab", { name: "Notes (Notes)" });
+  expect(tab.id).toBe("tab-plugin-com_example_notes__notes");
+  expect(tab).toHaveAttribute("aria-controls", "tabpanel-plugin-com_example_notes__notes");
+  expect(tab).toHaveAttribute("data-plugin-tab", "com.example.notes/notes");
+  expect(screen.getByTestId("plugin-tab-icon")).toBeInTheDocument();
+});
+
+it("appends extra tabs after the built-in tabs and cycles through them", () => {
+  const onChange = vi.fn();
+  render(<ConversationViewTabs value="media" onChange={onChange} extraTabs={[{ id: "plugin:a.b:notes", label: "Notes (B)", domId: "plugin-a_b__notes" }]} />);
+  const tabs = screen.getAllByRole("tab");
+  expect(tabs.map(tab => tab.id)).toEqual(["tab-messages", "tab-media", "tab-plugin-a_b__notes"]);
+  fireEvent.keyDown(screen.getByRole("tablist"), { key: "ArrowRight" });
+  expect(onChange).toHaveBeenLastCalledWith("plugin:a.b:notes");
+});

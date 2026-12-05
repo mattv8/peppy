@@ -15,7 +15,6 @@ use crate::{
 
 const RECORD_NAME: &str = "runtime";
 const MAX_CONTROL_RESPONSE_BYTES: usize = 8 * 1024 * 1024 + 64 * 1024;
-const MAX_RETENTION_PREPARATION_PASSES: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuntimeState {
@@ -464,11 +463,24 @@ impl Runtime {
             self.mark_offline().await;
             return Err(error);
         }
-        let retention_protocol = match self.negotiate_retention_and_compaction().await {
+        let retention_protocol = match peppy_gateway_simulator::worker_retention::negotiate(
+            &self.transport,
+            &self.client,
+            self.credential.as_str(),
+        )
+        .await
+        {
             Ok(enabled) => enabled,
             Err(error) => {
                 self.mark_offline().await;
-                return Err(error);
+                return Err(match error {
+                    peppy_gateway_simulator::worker_retention::RetentionError::Transport => {
+                        RuntimeError::Sync
+                    }
+                    peppy_gateway_simulator::worker_retention::RetentionError::Core => {
+                        RuntimeError::Core
+                    }
+                });
             }
         };
         let report = match peppy_gateway_simulator::sync_http_with_transport_report(
@@ -540,199 +552,6 @@ impl Runtime {
         *self.state.lock().await = RuntimeState::Online;
         *self.last_synced_at.lock().await = Some(SystemTime::now());
         Ok(report)
-    }
-
-    async fn negotiate_retention_and_compaction(&self) -> Result<bool, RuntimeError> {
-        let capability = peppy_hosted_api::attachments::RetentionCapabilityRequest {
-            protocol_version: peppy_hosted_api::attachments::RetentionCapabilityRequest::VERSION,
-            cleanup_ready: false,
-        };
-        let response = self
-            .transport
-            .client()
-            .put(format!(
-                "{}/v1/devices/self/retention-capability",
-                self.transport.origin()
-            ))
-            .bearer_auth(self.credential.as_str())
-            .json(&capability)
-            .send()
-            .await
-            .map_err(|_| RuntimeError::Sync)?;
-        if matches!(
-            response.status(),
-            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
-        ) {
-            self.client
-                .configure_attachment_retention_protocol(false)
-                .map_err(|_| RuntimeError::Core)?;
-        } else if response.status().is_success() {
-            self.client
-                .configure_attachment_retention_protocol(true)
-                .map_err(|_| RuntimeError::Core)?;
-            if !self.reconcile_retention().await? {
-                return Ok(false);
-            }
-        } else if response.status().as_u16() != 403 {
-            return Err(RuntimeError::Sync);
-        }
-        let compaction = self
-            .transport
-            .client()
-            .post(format!(
-                "{}/v1/compaction/capability",
-                self.transport.origin()
-            ))
-            .bearer_auth(self.credential.as_str())
-            .send()
-            .await
-            .map_err(|_| RuntimeError::Sync)?;
-        if compaction.status().as_u16() == 401 {
-            return Err(RuntimeError::Sync);
-        }
-        if !compaction.status().is_success() && !matches!(compaction.status().as_u16(), 403..=405) {
-            return Err(RuntimeError::Sync);
-        }
-        self.client
-            .attachment_retention_protocol_enabled()
-            .map_err(|_| RuntimeError::Core)
-    }
-
-    async fn reconcile_retention(&self) -> Result<bool, RuntimeError> {
-        for _ in 0..MAX_RETENTION_PREPARATION_PASSES {
-            let operations = self
-                .client
-                .prepare_attachment_retention_operations(256)
-                .map_err(|_| RuntimeError::Core)?;
-            for operation in operations {
-                let Some(response) = self.send_retention_operation(&operation).await? else {
-                    return Ok(false);
-                };
-                self.client
-                    .apply_attachment_retention_response(&response)
-                    .map_err(|_| RuntimeError::Core)?;
-            }
-            if !self
-                .client
-                .attachment_retention_preparation_pending()
-                .map_err(|_| RuntimeError::Core)?
-            {
-                self.client
-                    .mark_attachment_retention_reconciled()
-                    .map_err(|_| RuntimeError::Core)?;
-                let cleanup_ready = self
-                    .client
-                    .attachment_retention_ready()
-                    .map_err(|_| RuntimeError::Core)?;
-                let request = peppy_hosted_api::attachments::RetentionCapabilityRequest {
-                    protocol_version:
-                        peppy_hosted_api::attachments::RetentionCapabilityRequest::VERSION,
-                    cleanup_ready,
-                };
-                let response = self
-                    .transport
-                    .client()
-                    .put(format!(
-                        "{}/v1/devices/self/retention-capability",
-                        self.transport.origin()
-                    ))
-                    .bearer_auth(self.credential.as_str())
-                    .json(&request)
-                    .send()
-                    .await
-                    .map_err(|_| RuntimeError::Sync)?;
-                if response.status().is_success() {
-                    return Ok(cleanup_ready);
-                }
-                if response.status().as_u16() == 403 {
-                    return Ok(false);
-                }
-                return Err(RuntimeError::Sync);
-            }
-        }
-        Err(RuntimeError::Sync)
-    }
-
-    async fn send_retention_operation(
-        &self,
-        operation: &peppy_client_core::PendingAttachmentUseOperation,
-    ) -> Result<Option<peppy_client_core::AttachmentUseResponse>, RuntimeError> {
-        use peppy_client_core::{
-            AttachmentUseKind, AttachmentUseOperationKind, AttachmentUseResponse,
-            AttachmentUseState,
-        };
-        use peppy_hosted_api::attachments::{
-            ATTACHMENT_RETENTION_PROTOCOL_HEADER, ATTACHMENT_RETENTION_PROTOCOL_VERSION,
-            AttachmentUseKind as HostedKind, AttachmentUseResponse as HostedResponse,
-            RegisterAttachmentUseRequest, ReleaseAttachmentUseRequest,
-        };
-        let kind = match operation.kind {
-            AttachmentUseKind::MessageHistory => HostedKind::MessageHistory,
-            AttachmentUseKind::PendingSend => HostedKind::PendingSend,
-            AttachmentUseKind::ContactPhoto => HostedKind::ContactPhoto,
-            AttachmentUseKind::RestoreCritical => HostedKind::RestoreCritical,
-        };
-        let base = format!(
-            "{}/v1/attachments/{}/retention-uses",
-            self.transport.origin(),
-            operation.attachment_id
-        );
-        let response = match operation.operation {
-            AttachmentUseOperationKind::Register => {
-                self.transport
-                    .client()
-                    .post(base)
-                    .header(
-                        ATTACHMENT_RETENTION_PROTOCOL_HEADER,
-                        ATTACHMENT_RETENTION_PROTOCOL_VERSION,
-                    )
-                    .bearer_auth(self.credential.as_str())
-                    .json(&RegisterAttachmentUseRequest {
-                        use_id: operation.use_id,
-                        attachment_id: operation.attachment_id.0,
-                        device_id: operation.device_id.0,
-                        kind,
-                    })
-                    .send()
-                    .await
-            }
-            AttachmentUseOperationKind::Release => {
-                self.transport
-                    .client()
-                    .post(format!("{base}/{}/release", operation.use_id))
-                    .header(
-                        ATTACHMENT_RETENTION_PROTOCOL_HEADER,
-                        ATTACHMENT_RETENTION_PROTOCOL_VERSION,
-                    )
-                    .bearer_auth(self.credential.as_str())
-                    .json(&ReleaseAttachmentUseRequest {
-                        use_id: operation.use_id,
-                        attachment_id: operation.attachment_id.0,
-                        device_id: operation.device_id.0,
-                    })
-                    .send()
-                    .await
-            }
-        }
-        .map_err(|_| RuntimeError::Sync)?;
-        if response.status().as_u16() == 403 {
-            return Ok(None);
-        }
-        let hosted: HostedResponse = read_bounded_json(response).await?;
-        Ok(Some(AttachmentUseResponse {
-            use_id: hosted.use_id,
-            attachment_id: peppy_domain::AttachmentId(hosted.attachment_id),
-            device_id: DeviceId(hosted.device_id),
-            kind: operation.kind,
-            state: match hosted.state {
-                peppy_hosted_api::attachments::AttachmentUseState::Registered => {
-                    AttachmentUseState::Registered
-                }
-                peppy_hosted_api::attachments::AttachmentUseState::Released => {
-                    AttachmentUseState::Released
-                }
-            },
-        }))
     }
 
     #[cfg(test)]

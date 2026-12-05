@@ -17,6 +17,11 @@ const LoginFlowsMax = 8
 // ErrInvalid reports a value that breaks a bound. The wrapped text names the field.
 var ErrInvalid = errors.New("network value rejected")
 
+// ErrUnknownAccount is returned by a network's Logout when it no longer has the account, for
+// example after a lost confirmation. The host treats it as network-step success: it still purges
+// and deletes the local records, and then confirms the logout.
+var ErrUnknownAccount = errors.New("network: unknown account")
+
 // validator is satisfied by every DTO. Constructors return the value only when Validate passes.
 type validator interface {
 	Validate() error

@@ -97,4 +97,8 @@ sentAgain?: SentAgainView, reactions?: Array<MessageReactionView>, ownReactionRe
 /**
  * The message this one replies to; absent when the message is not a reply.
  */
-replyTo?: MessageReplyView, };
+replyTo?: MessageReplyView, 
+/**
+ * Network the message belongs to; absent for carrier messages. Carrier `transport` stays unset.
+ */
+network?: string, };

@@ -496,12 +496,13 @@ impl PluginStore {
         self.is_approved(id, record) && manifest.id == id && Grant::of(manifest) == record.grant()
     }
 
-    /// The record and manifest of a plugin that is approved right now.
+    /// The record and manifest of a plugin that is approved right now. The installed files must
+    /// also hash to the approved tree: an edited file is not approved, whatever the registry says.
     fn approved_install(&self, id: &str, index: &Index) -> Option<(Record, PluginManifest)> {
         let record = index.plugins.get(id)?;
         let dir = self.version_dir(id, &record.tree_hash)?;
         let manifest = read_manifest(&dir).ok()?;
-        self.is_grant_approved(id, record, &manifest)
+        (self.is_grant_approved(id, record, &manifest) && installed_tree_matches(&dir, record))
             .then(|| (record.clone(), manifest))
     }
 
@@ -510,7 +511,8 @@ impl PluginStore {
         check_plugin_id(id).ok()?;
         let dir = self.version_dir(id, &record.tree_hash)?;
         let manifest = read_manifest(&dir).ok()?;
-        let approved = self.is_grant_approved(id, record, &manifest);
+        let approved =
+            self.is_grant_approved(id, record, &manifest) && installed_tree_matches(&dir, record);
         let icon = icon_url(&dir, &manifest);
         Some(entry_of(record, manifest, icon, approved))
     }
@@ -722,6 +724,14 @@ fn random_name() -> String {
 
 fn new_preview_id() -> String {
     hex::encode(rand::random::<[u8; 16]>())
+}
+
+/// Whether the installed files of one version still hash to the tree the registry approved.
+fn installed_tree_matches(dir: &Path, record: &Record) -> bool {
+    read_folder(dir)
+        .ok()
+        .and_then(|files| validate_files(files).ok())
+        .is_some_and(|package| package.tree_hash == record.tree_hash)
 }
 
 #[cfg(test)]

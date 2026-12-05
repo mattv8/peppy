@@ -27,6 +27,8 @@ const WORKER_TOKEN_FILE_NAME: &str = "PEPPY_CONNECTOR_WORKER_TOKEN_FILE";
 /// Client errors that a route may pass through, by worker code. Anything else is a bad gateway.
 const PASSTHROUGH_REJECTIONS: &[(&str, StatusCode)] = &[
     ("login_active", StatusCode::CONFLICT),
+    // A worker serves one vault; another vault's enablement is refused.
+    ("connector_in_use", StatusCode::CONFLICT),
     ("login_not_found", StatusCode::NOT_FOUND),
     ("login_input_invalid", StatusCode::BAD_REQUEST),
 ];
@@ -72,17 +74,19 @@ impl WorkerPath {
         match self {
             Self::LoginSteps => Duration::from_secs(30),
             Self::Complete => Duration::from_millis(MCP_COMPLETE_REQUEST_TIMEOUT_MS),
+            // The worker waits up to 30 s for the bridge to confirm an account's erase.
+            Self::Logout => Duration::from_secs(35),
+            // Revocation logs out every account within the worker's 50 s budget.
+            Self::Revoke => Duration::from_secs(60),
             Self::Networks
             | Self::Prepare
             | Self::Activate
             | Self::Cancel
             | Self::Status
-            | Self::Revoke
             | Self::LoginStart
             | Self::LoginInput
             | Self::LoginCancel
-            | Self::Accounts
-            | Self::Logout => Duration::from_secs(5),
+            | Self::Accounts => Duration::from_secs(5),
         }
     }
 }
@@ -437,7 +441,7 @@ mod tests {
             (WorkerPath::Complete, "/internal/connector/complete", 45),
             (WorkerPath::Cancel, "/internal/connector/cancel", 5),
             (WorkerPath::Status, "/internal/connector/status", 5),
-            (WorkerPath::Revoke, "/internal/connector/revoke", 5),
+            (WorkerPath::Revoke, "/internal/connector/revoke", 60),
             (WorkerPath::LoginStart, "/internal/connector/login_start", 5),
             (WorkerPath::LoginInput, "/internal/connector/login_input", 5),
             (
@@ -451,7 +455,7 @@ mod tests {
                 30,
             ),
             (WorkerPath::Accounts, "/internal/connector/accounts", 5),
-            (WorkerPath::Logout, "/internal/connector/logout", 5),
+            (WorkerPath::Logout, "/internal/connector/logout", 35),
         ];
         for (path, expected, seconds) in cases {
             assert_eq!(path.path(), expected);
@@ -671,6 +675,14 @@ mod tests {
                 },
                 StatusCode::CONFLICT,
                 "login_active",
+            ),
+            (
+                WorkerError::Rejected {
+                    status: 409,
+                    code: Some("connector_in_use".into()),
+                },
+                StatusCode::CONFLICT,
+                "connector_in_use",
             ),
             (
                 WorkerError::Rejected {

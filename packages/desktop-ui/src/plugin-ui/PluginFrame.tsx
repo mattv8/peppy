@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type KeyboardEvent, type ReactElement, typ
 import { CircleAlert, MoreHorizontal, Puzzle, RotateCw, Settings, TriangleAlert, X } from "lucide-react";
 import type { StopReason, SurfaceKind } from "@peppy/generated/plugins";
 import { BusyIndicator } from "../BusyIndicator";
-import { frameIds } from "./domId";
+import { domId, frameIds } from "./domId";
 import { errorCodeText, stopReasonText } from "./frameCopy";
 import { isPluginIconSrc } from "./icons";
 import "./plugin-ui.css";
@@ -27,6 +27,11 @@ export type PluginFrameProps = {
   onRemove(): void;
   /** Only the message action and composer action popovers have a close button. */
   onClose?(): void;
+  /**
+   * `settings`: the settings card owns the section and its hooks; the frame draws only the heading row
+   * (16px icon, `h2#settings-plugin-<domId>-title`, Plugin badge, menu) and the body.
+   */
+  variant?: "surface" | "settings";
   children?: ReactNode;
 };
 
@@ -35,7 +40,7 @@ const FOCUSABLE_SELECTOR = "button:not([disabled]), [href], input:not([disabled]
 
 /** Host-drawn wrapper for every plugin surface. Plugin content renders only in the body. */
 export function PluginFrame(props: PluginFrameProps): ReactElement {
-  const { pluginId, pluginName, pluginAuthor, pluginIconDataUrl, surface, surfaceId, title, compact, status, stopReason, errorCode, onReload, onOpenSettings, onRemove, onClose, children } = props;
+  const { pluginId, pluginName, pluginAuthor, pluginIconDataUrl, surface, surfaceId, title, compact, status, stopReason, errorCode, onReload, onOpenSettings, onRemove, onClose, variant = "surface", children } = props;
   const ids = frameIds(pluginId, surface, surfaceId);
   const [menuOpen, setMenuOpen] = useState(false);
   const menuButtonRef = useRef<HTMLButtonElement>(null);
@@ -108,6 +113,51 @@ export function PluginFrame(props: PluginFrameProps): ReactElement {
   };
 
   const iconSrc = isPluginIconSrc(pluginIconDataUrl) ? pluginIconDataUrl : undefined;
+  const settingsTitleId = `settings-plugin-${domId(pluginId)}-title`;
+  const body = (
+    <div ref={bodyRef} className="plugin-frame-body plugin-ui" data-plugin-frame-body="">
+      {status === "ready" ? children : renderState(status, pluginName, stopReason, errorCode, ids.frameId, onReload)}
+    </div>
+  );
+
+  if (variant === "settings") {
+    return (
+      <>
+        <div className="settings-heading-row plugin-settings-heading" data-plugin-frame-header="">
+          {iconSrc ? (
+            <img className="plugin-icon" src={iconSrc} alt="" width={16} height={16} />
+          ) : (
+            <span className="plugin-icon plugin-icon-fallback" aria-hidden="true">
+              <Puzzle size={16} strokeWidth={1.75} aria-hidden />
+            </span>
+          )}
+          <h2 ref={titleRef} id={settingsTitleId} className="plugin-frame-title" data-plugin-frame-title="" tabIndex={-1}>
+            {title}
+          </h2>
+          <span className="plugin-frame-badge" data-plugin-frame-badge="" title={`Made by ${pluginAuthor ?? pluginName}, not by Peppy`}>
+            Plugin
+          </span>
+          <span className="settings-heading-end" />
+          <button ref={menuButtonRef} id={ids.menuButtonId} type="button" className="plugin-frame-icon-button" data-plugin-frame-menu-button="" aria-label={`${pluginName} options`} aria-haspopup="menu" aria-expanded={menuOpen} aria-controls={menuOpen ? ids.menuId : undefined} onClick={() => setMenuOpen(open => !open)}>
+            <MoreHorizontal size={16} strokeWidth={1.75} aria-hidden />
+          </button>
+        </div>
+        {menuOpen ? (
+          <div ref={menuRef} id={ids.menuId} className="plugin-frame-menu" data-plugin-frame-menu="" role="menu" aria-label={`${pluginName} options`} onKeyDown={onMenuKeyDown}>
+            <button type="button" role="menuitem" data-plugin-frame-action="reload" onClick={() => runMenuItem(onReload)}>
+              <RotateCw size={14} strokeWidth={1.75} aria-hidden />
+              <span>Reload</span>
+            </button>
+            <hr />
+            <button type="button" role="menuitem" data-plugin-frame-action="remove" className="plugin-frame-menu-danger" onClick={() => runMenuItem(onRemove)}>
+              <span>Remove plugin…</span>
+            </button>
+          </div>
+        ) : null}
+        {body}
+      </>
+    );
+  }
 
   return (
     <section
@@ -172,9 +222,7 @@ export function PluginFrame(props: PluginFrameProps): ReactElement {
           </button>
         </div>
       ) : null}
-      <div ref={bodyRef} className="plugin-frame-body plugin-ui" data-plugin-frame-body="">
-        {status === "ready" ? children : renderState(status, pluginName, stopReason, errorCode, ids.frameId, onReload)}
-      </div>
+      {body}
     </section>
   );
 }

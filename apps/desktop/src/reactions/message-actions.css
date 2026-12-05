@@ -1,0 +1,79 @@
+/* Positioned inside the reaction bar's layer, under the bar. */
+#message-actions-menu,
+#message-action-panel {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  width: min(300px, calc(100vw - 16px));
+  min-width: 220px;
+  max-height: min(420px, calc(100vh - 16px));
+  padding: 4px;
+  overflow: auto;
+  background: var(--peppy-surface-panel);
+  border: 1px solid var(--peppy-border-strong);
+  border-radius: var(--peppy-radius-md);
+  box-shadow: var(--peppy-shadow-floating);
+}
+
+#message-action-panel {
+  width: min(360px, calc(100vw - 16px));
+  max-height: min(420px, calc(100vh - 16px));
+  padding: 0;
+}
+
+/* Flipped above the bar when there is no room below. */
+#message-actions-menu[data-placement="above"],
+#message-action-panel[data-placement="above"] {
+  top: auto;
+  bottom: calc(100% + 6px);
+}
+
+#message-actions-menu [role=menuitem] {
+  width: 100%;
+  height: auto;
+  min-height: 28px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  font-size: 13px;
+  text-align: left;
+}
+
+.message-actions-group-label {
+  padding: 6px 8px 2px;
+  font-size: 11px;
+  color: var(--peppy-text-secondary);
+}
+
+.message-action-spinner {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border: 2px solid var(--peppy-border-strong);
+  border-top-color: var(--peppy-accent);
+  border-radius: 50%;
+  animation: message-action-spin 0.8s linear infinite;
+}
+
+@keyframes message-action-spin {
+  to { transform: rotate(360deg); }
+}
+
+#message-actions-menu [role=menuitem]:hover,
+#message-actions-menu [role=menuitem]:focus-visible {
+  background: var(--peppy-surface-hover);
+}
+
+#message-actions-menu [role=menuitem]:focus-visible,
+#message-action-panel button:focus-visible {
+  outline: 2px solid var(--peppy-focus-ring);
+  outline-offset: 1px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .message-action-spinner { animation: none; border-top-color: var(--peppy-border-strong); }
+}

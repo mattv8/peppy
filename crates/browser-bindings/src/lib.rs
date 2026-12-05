@@ -40,6 +40,8 @@ mod rcs_receive_tests;
 mod reactions;
 mod search_history;
 mod sync;
+#[cfg(test)]
+mod test_support;
 mod typing;
 
 const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
@@ -646,6 +648,7 @@ impl BrowserCore {
                 .rcs_conversation_metadata(conversation.conversation_id)
                 .map_err(core)?;
             views.push(dto::ConversationView {
+                source: None,
                 id: conversation.conversation_id.to_string(),
                 name,
                 preview,
@@ -675,6 +678,7 @@ impl BrowserCore {
             .filter(|draft| !conversation_ids.contains(&draft.conversation_id))
         {
             views.push(dto::ConversationView {
+                source: None,
                 id: draft.conversation_id.to_string(),
                 name: if draft.recipients.is_empty() {
                     "New message".into()
@@ -1856,6 +1860,7 @@ mod tests {
         )
         .unwrap();
         value(&core.dispatch(&json!({"command":"unlock","args":{"profile":profile,"header":header,"passphrase":"passphrase"}}).to_string()));
+        test_support::settle_setup_capability(core.client().unwrap(), &profile, "passphrase");
         value(&core.dispatch(&json!({"command":"set_host_context","args":{"connection":"connected","origin":"https://peppy.test/","deviceRole":"device","gateways":[{"id":device,"name":"Gateway","simId":"sim-1","online":true,"simulated":true,"supportsSms":true,"supportsMms":true}]}}).to_string()));
         let draft = value(&core.dispatch(&json!({"command":"save_draft","args":{"id":"","conversationId":"","text":"hello","recipientIds":["+15555550100"],"attachmentIds":[],"gatewayId":device,"simId":"sim-1","expectedRevision":"0"}}).to_string()));
         let sent = value(&core.dispatch(&json!({"command":"send_draft","args":{"id":draft["id"],"conversationId":draft["conversationId"],"text":draft["text"],"recipientIds":draft["recipientIds"],"attachmentIds":draft["attachmentIds"],"gatewayId":device,"simId":"sim-1","expectedRevision":draft["revision"]}}).to_string()));
@@ -2202,6 +2207,7 @@ mod tests {
         )
         .unwrap();
         value(&core.dispatch(&json!({"command":"unlock","args":{"profile":profile,"header":header,"passphrase":"passphrase"}}).to_string()));
+        test_support::settle_setup_capability(core.client().unwrap(), &profile, "passphrase");
         let conversation = ConversationId::new();
         for index in 0..1001 {
             core.client()

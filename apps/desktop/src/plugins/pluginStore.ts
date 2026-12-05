@@ -1,6 +1,7 @@
 import type { DesktopBridge } from "@peppy/desktop-ui/bridge-contracts";
 import type { StaleOutcome } from "@peppy/desktop-ui/plugin-ui";
-import type { InstallPreview, PluginActionRequest, PluginActionResult, PluginErrorCode, PluginRenderResult, PluginSummary, PluginSurfaceRequest } from "@peppy/generated/plugins";
+import type { InstallPreview, PluginActionResult, PluginErrorCode, PluginRenderResult, PluginSummary } from "@peppy/generated/plugins";
+import { pluginRequestContext, type PluginActionInput, type PluginSurfaceInput } from "./requestContext";
 
 /** The plugin bridge methods. Each is optional: browser and Mac App Store hosts omit them all. */
 export type PluginBridge = Partial<
@@ -91,26 +92,26 @@ export function createPluginStore(getBridge: () => PluginBridge) {
     publish({ loading: false, loadFailed: false, plugins: [] });
   };
 
-  const render = async (request: PluginSurfaceRequest): Promise<PluginRenderResult | StaleOutcome> => {
+  const render = async (request: PluginSurfaceInput): Promise<PluginRenderResult | StaleOutcome> => {
     const bridge = getBridge();
     const started = epoch;
     let result: PluginRenderResult;
     try {
       if (typeof bridge.plugin_render !== "function") throw unsupported();
-      result = await bridge.plugin_render(request);
+      result = await bridge.plugin_render({ ...request, ...pluginRequestContext() });
     } catch (error) {
       result = bridgeFailure(error);
     }
     return started === epoch ? result : { status: "stale" };
   };
 
-  const action = async (request: PluginActionRequest): Promise<PluginActionResult | StaleOutcome> => {
+  const action = async (request: PluginActionInput): Promise<PluginActionResult | StaleOutcome> => {
     const bridge = getBridge();
     const started = epoch;
     let result: PluginActionResult;
     try {
       if (typeof bridge.plugin_action !== "function") throw unsupported();
-      result = await bridge.plugin_action(request);
+      result = await bridge.plugin_action({ ...request, ...pluginRequestContext() });
     } catch (error) {
       result = bridgeFailure(error);
     }

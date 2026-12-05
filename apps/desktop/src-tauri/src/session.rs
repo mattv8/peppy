@@ -558,6 +558,8 @@ pub(crate) enum AuthorizedBatchError {
 
 pub struct Session {
     read_authority_gate: Mutex<()>,
+    /// Tears the bound plugin host down at this session's transitions (`plugins::lifecycle`).
+    pub(crate) plugin_fence: crate::plugins::lifecycle::Fence,
     pub generation: String,
     pub binding: Binding,
     pub client: Client,
@@ -803,6 +805,29 @@ impl Drop for Session {
 
 /// Projects one chat's RCS facts for the snapshot. A failed read claims nothing, so it cannot fail
 /// the snapshot for the other conversations.
+/// Metadata for one row of a plugin's conversation list. It carries no message content.
+pub(crate) struct PluginConversationRow {
+    pub id: String,
+    pub title: String,
+    pub unread: u64,
+    pub group: bool,
+}
+
+/// One page of plugin conversation rows and the number of conversations it was cut from.
+pub(crate) struct PluginConversationPage {
+    pub rows: Vec<PluginConversationRow>,
+    pub total: usize,
+}
+
+/// Enriches the rows of one conversation page. The client already sliced the page in SQL, so this
+/// runs once per returned item and never over the conversation list.
+pub(crate) fn enrich_conversation_page<U>(
+    page: &peppy_client_core::ConversationPage,
+    enrich: impl FnMut(&peppy_client_core::ConversationSummary) -> BridgeResult<U>,
+) -> BridgeResult<Vec<U>> {
+    page.items.iter().map(enrich).collect()
+}
+
 pub(crate) fn rcs_conversation_flags(
     metadata: Result<Option<peppy_client_core::RcsConversationMetadata>, peppy_client_core::Error>,
 ) -> (Option<bool>, bool) {
@@ -1024,6 +1049,7 @@ pub(crate) fn open_session_with_progress(
     };
     Ok(Session {
         read_authority_gate: Mutex::new(()),
+        plugin_fence: Default::default(),
         generation: uuid::Uuid::new_v4().to_string(),
         binding: binding.clone(),
         client,
@@ -1439,6 +1465,11 @@ impl Session {
             == MirrorPhase::Applying
     }
 
+    /// Whether the unlocked profile no longer matches the vault. Plugins never run for such a session.
+    pub(crate) fn profile_mismatched(&self) -> bool {
+        self.mismatch.load(Ordering::Acquire)
+    }
+
     pub(crate) fn set_mismatch(&self, mismatch: bool) {
         let changed = {
             let _gate = self
@@ -1447,6 +1478,9 @@ impl Session {
                 .unwrap_or_else(|p| p.into_inner());
             self.mismatch.swap(mismatch, Ordering::AcqRel) != mismatch
         };
+        if mismatch {
+            self.plugin_fence.trip();
+        }
         if changed {
             self.live_context_wake.notify_one();
         }
@@ -1769,24 +1803,30 @@ impl Session {
     }
 
     pub(crate) fn cancel_session(&self) {
-        let _gate = self
-            .read_authority_gate
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        self.cancel.cancel();
+        {
+            let _gate = self
+                .read_authority_gate
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            self.cancel.cancel();
+        }
+        self.plugin_fence.trip();
     }
 
     pub(crate) fn mark_revoked(&self) {
-        let _gate = self
-            .read_authority_gate
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        self.set_status(|status| {
-            status.revoked = true;
-            status.live = false;
-            status.error_code = Some("revoked");
-        });
-        self.cancel.cancel();
+        {
+            let _gate = self
+                .read_authority_gate
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            self.set_status(|status| {
+                status.revoked = true;
+                status.live = false;
+                status.error_code = Some("revoked");
+            });
+            self.cancel.cancel();
+        }
+        self.plugin_fence.trip();
     }
 
     pub(crate) fn try_lock_read_authority(&self) -> Result<std::sync::MutexGuard<'_, ()>, ()> {
@@ -2076,6 +2116,158 @@ impl Session {
         self.client
             .attachment_belongs_to_conversation(conversation, id)
             .map_err(core_error)
+    }
+
+    /// Read-only reads for plugin host methods (`plugins::data_source`). Each returns only the
+    /// fields the plugin mapping needs and never writes.
+    /// One page of conversation rows, sliced in SQL by the client. Per-row reads (latest message,
+    /// reply context) run for the page rows only.
+    pub(crate) fn plugin_conversation_page(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> BridgeResult<PluginConversationPage> {
+        let page = self
+            .client
+            .conversation_page(offset, limit)
+            .map_err(core_error)?;
+        let rows = enrich_conversation_page(&page, |item| self.plugin_conversation_row(item))?;
+        Ok(PluginConversationPage {
+            rows,
+            total: usize::try_from(page.total).unwrap_or(usize::MAX),
+        })
+    }
+
+    fn plugin_conversation_row(
+        &self,
+        item: &peppy_client_core::ConversationSummary,
+    ) -> BridgeResult<PluginConversationRow> {
+        let latest = self
+            .client
+            .latest_message(item.conversation_id)
+            .map_err(core_error)?;
+        let group = self
+            .client
+            .mms_reply_context(item.conversation_id)
+            .is_ok_and(|context| context.recipients.len() > 1);
+        let title = latest
+            .as_ref()
+            .map(dto::counterpart)
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "Conversation".into());
+        Ok(PluginConversationRow {
+            id: item.conversation_id.to_string(),
+            title,
+            unread: item.unread_count,
+            group,
+        })
+    }
+
+    /// The newest `limit` messages of a conversation, oldest first, with `has_more` for older ones.
+    pub(crate) fn newest_history_page(
+        &self,
+        conversation_id: &str,
+        limit: usize,
+    ) -> BridgeResult<HistoryPage> {
+        let conversation = ConversationId::from_str(conversation_id)
+            .map_err(|_| BridgeError::new("invalid-request", "The conversation ID is invalid."))?;
+        let page = self
+            .client
+            .messages_page(conversation, None, limit)
+            .map_err(core_error)?;
+        let (mut budget, mut hydration) = (MAX_PREVIEWS_PER_SNAPSHOT, DeferredHydration::default());
+        let messages = self.message_views(page.messages, &mut budget, &mut hydration, None)?;
+        Ok(HistoryPage {
+            conversation_id: conversation.to_string(),
+            messages,
+            has_more: page.has_more,
+        })
+    }
+
+    /// One message for a clicked message action. `None` when the message is missing or belongs to
+    /// another conversation than `conversation_id`.
+    pub(crate) fn plugin_message(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+    ) -> BridgeResult<Option<dto::MessageView>> {
+        let conversation = ConversationId::from_str(conversation_id)
+            .map_err(|_| BridgeError::new("invalid-request", "The conversation ID is invalid."))?;
+        let id = MessageId::from_str(message_id)
+            .map_err(|_| BridgeError::new("invalid-request", "The message ID is invalid."))?;
+        let Some(message) = self.client.message_by_id(id).map_err(core_error)? else {
+            return Ok(None);
+        };
+        if message.payload.record.conversation_id != conversation {
+            return Ok(None);
+        }
+        let (mut budget, mut hydration) = (MAX_PREVIEWS_PER_SNAPSHOT, DeferredHydration::default());
+        Ok(self
+            .message_views(vec![message], &mut budget, &mut hydration, None)?
+            .into_iter()
+            .next())
+    }
+
+    /// Contact hits for a plugin search. Contact search only; message text is never read here.
+    pub(crate) fn contact_search_hits(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> BridgeResult<Vec<peppy_client_core::LocalSearchHit>> {
+        let page = self
+            .client
+            .search_local(peppy_client_core::LocalSearchRequest {
+                query: query.to_owned(),
+                kind: Some(peppy_client_core::SearchKind::Contact),
+                cursor: None,
+                limit: Some(limit),
+            })
+            .map_err(core_error)?;
+        Ok(page.items)
+    }
+
+    /// Whether an attachment is part of a message in any conversation. Orphans and contact photos
+    /// are not.
+    pub(crate) fn attachment_in_any_message(&self, id: &str) -> BridgeResult<bool> {
+        let id = AttachmentId::from_str(id)
+            .map_err(|_| BridgeError::new("invalid-attachment", "The attachment ID is invalid."))?;
+        self.client
+            .attachment_belongs_to_any_message(id)
+            .map_err(core_error)
+    }
+
+    /// The media type and plaintext of a verified local attachment no larger than `max_bytes`.
+    /// `None` when the attachment is not local or is larger than the cap.
+    pub(crate) fn attachment_plaintext(
+        &self,
+        id: &str,
+        max_bytes: u64,
+    ) -> BridgeResult<Option<(String, Vec<u8>)>> {
+        use std::io::Read as _;
+
+        let id = AttachmentId::from_str(id)
+            .map_err(|_| BridgeError::new("invalid-attachment", "The attachment ID is invalid."))?;
+        let info = self.client.attachment_info(id).map_err(core_error)?;
+        if !info.state.is_local() || info.plaintext_bytes > max_bytes {
+            return Ok(None);
+        }
+        let plaintext = self.client.open_native_plaintext(id).map_err(core_error)?;
+        let unreadable = || {
+            BridgeError::new(
+                "attachment-unavailable",
+                "The attachment could not be read.",
+            )
+        };
+        let mut file = fs::File::open(plaintext.path()).map_err(|_| unreadable())?;
+        let mut bytes = Vec::new();
+        file.by_ref()
+            .take(max_bytes + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| unreadable())?;
+        if bytes.len() as u64 > max_bytes {
+            return Ok(None);
+        }
+        Ok(Some((info.media_type, bytes)))
     }
 
     pub fn save_attachment(&self, id: &str, destination: &Path) -> BridgeResult<()> {
@@ -2792,6 +2984,7 @@ impl Session {
                 draft.and_then(|draft| draft.route.as_ref()),
             );
             views.push(ConversationView {
+                source: None,
                 id: conversation.conversation_id.to_string(),
                 name,
                 preview,
@@ -2825,6 +3018,7 @@ impl Session {
             .filter(|d| scope.includes(d.conversation_id, active))
         {
             views.push(ConversationView {
+                source: None,
                 id: draft.conversation_id.to_string(),
                 name: if draft.recipients.is_empty() {
                     "New message".into()

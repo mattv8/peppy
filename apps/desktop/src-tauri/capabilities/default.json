@@ -179,6 +179,14 @@
     "allow-set-diagnostics-enabled",
     "allow-clear-diagnostics-log",
     "allow-export-diagnostics-log",
+    "allow-plugins-list",
+    "allow-plugin-pick-package",
+    "allow-plugin-install",
+    "allow-plugin-set-enabled",
+    "allow-plugin-reload",
+    "allow-plugin-remove",
+    "allow-plugin-render",
+    "allow-plugin-action",
     {
       "identifier": "opener:allow-open-url",
       "allow": [

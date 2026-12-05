@@ -344,4 +344,32 @@ describe("PluginFrame states", () => {
     expect(screen.getByRole("heading", { level: 2, name: "Notes" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Close" })).toBeInTheDocument();
   });
+
+  it("delivers a slow action result to the callback current when it arrives, not the one at the click", async () => {
+    const request = vi.fn(async () => ok({ version: 1, root: { type: "button", id: "go", label: "Go" } }));
+    let finish: (value: PluginActionResult) => void = () => undefined;
+    const actCall = vi.fn(() => new Promise<PluginActionResult>(resolve => { finish = resolve; }));
+    const first = vi.fn();
+    const second = vi.fn();
+    const { rerender, props } = mount({ request, act: actCall, surface: "composerAction", surfaceId: "tpl", title: "Template", onActionResult: first });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Go" }));
+    rerender(<PluginSurface {...props} surface="composerAction" surfaceId="tpl" title="Template" onActionResult={second} />);
+    await act(async () => finish({ status: "ok", result: { kind: "insert", text: "x" } }));
+    expect(second).toHaveBeenCalledWith({ kind: "insert", text: "x" });
+    expect(first).not.toHaveBeenCalled();
+  });
+
+  it("passes the settings variant through to the frame, so the card owns the section hooks", async () => {
+    const request = vi.fn(async () => ok(tree));
+    const { container } = mount({ request, act: vi.fn(), surface: "settings", surfaceId: "settings", title: "Notes settings", variant: "settings" });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(document.getElementById("settings-plugin-com_example_notes-title")?.tagName).toBe("H2");
+    expect(container.querySelector("[data-plugin-frame]")).toBeNull();
+    expect(screen.getByText("Hello from the plugin")).toBeInTheDocument();
+  });
 });
