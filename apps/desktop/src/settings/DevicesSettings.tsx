@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Modal, Plus } from "@peppy/desktop-ui";
 import { bridge, type DeviceRosterView, type ManagedDeviceView } from "../bridge/bridge";
-import { errorCode, errorMessage } from "../bridge/bridgeErrors";
+import { CONNECTOR_MANAGED_TEXT, errorCode, errorMessage } from "../bridge/bridgeErrors";
 import { peppyCopy } from "../generated/peppyCopy";
 import { McpDeviceSettings } from "./McpDeviceSettings";
 import { DeviceRenameDialog } from "./DeviceRenameDialog";
 import "./device-settings.css";
 
-const deviceKind = (kind: string | null) => ({ android: "Android", ios: "iPhone or iPad", desktop: "Desktop", browser: "Browser" }[kind ?? ""] ?? "Unknown platform");
+export const deviceKind = (kind: string | null) => ({ android: "Android", ios: "iPhone or iPad", desktop: "Desktop", browser: "Browser" }[kind ?? ""] ?? "Unknown platform");
 const deviceRole = (role: string) => ({ owner: "Owner", gateway: "Phone gateway", device: "Device" }[role] ?? "Unknown role");
 const deviceName = (device: ManagedDeviceView) => device.name.trim() || "Unnamed device";
 const presenceLabel = (device: ManagedDeviceView) => {
@@ -36,10 +36,11 @@ const revokeError = (error: unknown) => {
   if (code === "device_not_found") return "This device is no longer enrolled.";
   if (code === "invalid_bearer") return "This device no longer has permission to manage the roster.";
   if (code === "app-locked" || code === "app_lock") return "Unlock this app before managing devices.";
+  if (code === "connector_managed") return CONNECTOR_MANAGED_TEXT;
   return "The removal outcome is unknown. The roster was reloaded to check it.";
 };
 
-export function DevicesSettings({ serverOffline = false, accountReadOnly = false, browserHost = false, sessionKey = "unavailable", unlocked = false, onAddDevice }: { serverOffline?: boolean; accountReadOnly?: boolean; browserHost?: boolean; sessionKey?: string; unlocked?: boolean; onAddDevice?: () => void }) {
+export function DevicesSettings({ serverOffline = false, accountReadOnly = false, browserHost = false, sessionKey = "unavailable", unlocked = false, onAddDevice, onOpenConnectedApps }: { /** The connector's own row turns off in Connected apps, never by a plain revoke. */ onOpenConnectedApps?: () => void; serverOffline?: boolean; accountReadOnly?: boolean; browserHost?: boolean; sessionKey?: string; unlocked?: boolean; onAddDevice?: () => void }) {
   const [roster, setRoster] = useState<DeviceRosterView | null>(null);
   const [loading, setLoading] = useState(true);
   const [target, setTarget] = useState<ManagedDeviceView | null>(null);
@@ -50,6 +51,15 @@ export function DevicesSettings({ serverOffline = false, accountReadOnly = false
   const [offlineFromFailure, setOfflineFromFailure] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
   const [mcpDeviceId, setMcpDeviceId] = useState<string | null>(null);
+  const [connectorDeviceId, setConnectorDeviceId] = useState<string | null>(null);
+  /** The last removal was refused because the device is the connector; the error offers a route to Connected apps. */
+  const [connectorManaged, setConnectorManaged] = useState(false);
+  useEffect(() => {
+    if (browserHost || !bridge.connectors_status) return;
+    let active = true;
+    void bridge.connectors_status().then(status => { if (active) setConnectorDeviceId(status.deviceId ?? null); }).catch(() => undefined);
+    return () => { active = false; };
+  }, [browserHost]);
   const [mcpRefreshToken, setMcpRefreshToken] = useState(0);
   const mounted = useRef(true);
   const loadSequence = useRef(0);
@@ -118,6 +128,7 @@ export function DevicesSettings({ serverOffline = false, accountReadOnly = false
     if (!target || pendingRef.current || offline) return;
     pendingRef.current = true;
     setPending(true);
+    setConnectorManaged(false);
     const selected = target;
     try {
       await bridge.revoke_device(selected.id);
@@ -133,7 +144,10 @@ export function DevicesSettings({ serverOffline = false, accountReadOnly = false
       }
       const message = revokeError(error);
       const reloaded = await load();
-      if (mounted.current) setError(reloaded ? message : `${message} The latest roster could not be loaded.`);
+      if (mounted.current) {
+        setConnectorManaged(errorCode(error) === "connector_managed");
+        setError(reloaded ? message : `${message} The latest roster could not be loaded.`);
+      }
     } finally {
       pendingRef.current = false;
       if (mounted.current) { setPending(false); setTarget(null); }
@@ -158,7 +172,8 @@ export function DevicesSettings({ serverOffline = false, accountReadOnly = false
     </div>
     <span data-device-actions={device.id}>
       {canRename(device) && (offline ? <small data-rename-offline={device.id}>Unavailable while offline</small> : <button id={`device-rename-${device.id}`} className="secondary-button" type="button" aria-label={`Rename ${deviceName(device)}`} onClick={event => openRename(device, event.currentTarget)}>Rename</button>)}
-      {canRemove(device) && !offline && <button id={`device-remove-${device.id}`} className="secondary-button" type="button" aria-label={`Remove ${deviceName(device)}`} disabled={pending} onClick={event => { invoker.current = event.currentTarget; setTarget(device); }}>Remove</button>}
+      {canRemove(device) && !offline && device.id === connectorDeviceId && <button id={`device-connector-turn-off-${device.id}`} className="secondary-button" type="button" onClick={() => onOpenConnectedApps?.()}>Turn off in Connected apps</button>}
+      {canRemove(device) && !offline && device.id !== connectorDeviceId && <button id={`device-remove-${device.id}`} className="secondary-button" type="button" aria-label={`Remove ${deviceName(device)}`} disabled={pending} onClick={event => { invoker.current = event.currentTarget; setTarget(device); }}>Remove</button>}
     </span>
   </li>;
 
@@ -173,6 +188,7 @@ export function DevicesSettings({ serverOffline = false, accountReadOnly = false
     </div> : <p>{DEVICES_DESCRIPTION}</p>}
     {offline && <p id="devices-offline-notice" data-devices-offline-notice role="status" className="settings-note">{roster ? "Server offline. Showing the last loaded list; removing devices is unavailable." : "Server offline. The device list will load when the server is back."}</p>}
     {error && <p id="devices-error" role="alert" className="settings-error" data-devices-remove-error={error === OFFLINE_REMOVE_ERROR || undefined}>{error}</p>}
+    {error && connectorManaged && <button id="devices-connector-managed-link" type="button" className="link-button" onClick={() => onOpenConnectedApps?.()}>Open Connected apps</button>}
     {accountPaused && roster && <p id="devices-read-only-caption" data-devices-read-only-caption className="settings-note">{peppyCopy.devices_read_only_caption}</p>}
     {loading && <p id="devices-loading" role="status">Loading devices…</p>}
     {!loading && (!roster || offline || loadFailed) && <button id="devices-retry" className="secondary-button" type="button" onClick={() => void load()}>Retry loading devices</button>}

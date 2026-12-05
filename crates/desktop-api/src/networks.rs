@@ -12,11 +12,11 @@ use crate::{
 };
 use peppy_client_core::networks::apply::StoredAttachment;
 use peppy_client_core::networks::payload::{
-    NetworkAttachmentState, NetworkConversationKind, NetworkDirection, NetworkParticipant,
-    NetworkReaction,
+    NetworkAccountStatus, NetworkAttachmentState, NetworkConversationKind, NetworkDirection,
+    NetworkParticipant, NetworkPlaceholder, NetworkReaction,
 };
 use peppy_client_core::networks::store::{
-    NetworkConversationView, NetworkMessageView, NetworkReplyTarget,
+    NetworkAccountView, NetworkConversationView, NetworkMessageView, NetworkReplyTarget,
 };
 use peppy_client_core::{
     Client, ConversationFolder, ConversationId, Error, MessageId, MessageWindowRequest,
@@ -28,7 +28,8 @@ use serde::Serialize;
 const PREVIEW_CHARS: usize = 160;
 const EXCERPT_CHARS: usize = 120;
 
-/// The network a conversation belongs to. Serialized as `{kind:"network", network, accountId, label}`.
+/// The network a conversation belongs to. Serialized as `{kind:"network", network, accountId, label}`,
+/// plus `accountState` and `accountLabel` when the connector has reported the account.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, ts_rs::TS)]
 #[serde(
     tag = "kind",
@@ -45,7 +46,55 @@ pub enum ConversationSource {
         network: String,
         account_id: String,
         label: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        account_state: Option<NetworkAccountStateView>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        account_label: Option<String>,
     },
+}
+
+/// Connector account state. Serialized as the snake_case wire value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkAccountStateView {
+    Connected,
+    Connecting,
+    LoggedOut,
+    BadCredentials,
+    Paused,
+}
+
+impl From<NetworkAccountStatus> for NetworkAccountStateView {
+    fn from(value: NetworkAccountStatus) -> Self {
+        match value {
+            NetworkAccountStatus::Connected => Self::Connected,
+            NetworkAccountStatus::Connecting => Self::Connecting,
+            NetworkAccountStatus::LoggedOut => Self::LoggedOut,
+            NetworkAccountStatus::BadCredentials => Self::BadCredentials,
+            NetworkAccountStatus::Paused => Self::Paused,
+        }
+    }
+}
+
+/// Why a network message has no content. The body stays empty for these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkPlaceholderView {
+    Disappearing,
+    ViewOnce,
+    Unsupported,
+}
+
+/// The placeholder view of a stored placeholder; `None` for ordinary content.
+pub fn network_placeholder_view(placeholder: NetworkPlaceholder) -> Option<NetworkPlaceholderView> {
+    match placeholder {
+        NetworkPlaceholder::None => None,
+        NetworkPlaceholder::Disappearing => Some(NetworkPlaceholderView::Disappearing),
+        NetworkPlaceholder::ViewOnce => Some(NetworkPlaceholderView::ViewOnce),
+        NetworkPlaceholder::Unsupported => Some(NetworkPlaceholderView::Unsupported),
+    }
 }
 
 /// The label a network shows in lists, headers and route badges. Networks have no logo (trademark
@@ -69,6 +118,8 @@ pub fn network_source(source: &NetworkConversationSource) -> ConversationSource 
         network: source.network.clone(),
         account_id: source.account_id.clone(),
         label: network_label(&source.network),
+        account_state: source.account_state.map(NetworkAccountStateView::from),
+        account_label: source.account_label.clone(),
     }
 }
 
@@ -126,6 +177,11 @@ pub fn network_reply_view(target: &NetworkReplyTarget) -> MessageReplyView {
         } else {
             target.sender_ref.clone()
         },
+        sender_name: if outgoing {
+            None
+        } else {
+            target.sender_name.clone()
+        },
         excerpt: target
             .body
             .as_deref()
@@ -134,8 +190,18 @@ pub fn network_reply_view(target: &NetworkReplyTarget) -> MessageReplyView {
     }
 }
 
-/// A network conversation list row. Messages are loaded separately through `network_message_page`.
+/// A network conversation list row. `account` is the connector's record of the conversation's
+/// account, when one is known. Messages are loaded separately through `network_message_page`.
 pub fn network_conversation_view(view: &NetworkConversationView) -> ConversationView {
+    network_conversation_view_with_account(view, None)
+}
+
+/// `network_conversation_view` with the connector's account record, which fills `accountState`
+/// and `accountLabel` on the source.
+pub fn network_conversation_view_with_account(
+    view: &NetworkConversationView,
+    account: Option<&NetworkAccountView>,
+) -> ConversationView {
     let names = participant_names(&view.participants);
     let group = (view.kind == NetworkConversationKind::Group).then(|| GroupView {
         name: (!view.title.is_empty()).then(|| view.title.clone()),
@@ -174,6 +240,10 @@ pub fn network_conversation_view(view: &NetworkConversationView) -> Conversation
             conversation_id: view.conversation_id.to_string(),
             network: view.network.clone(),
             account_id: view.account_id.clone(),
+            account_state: account.map(|account| account.state),
+            account_label: account
+                .map(|account| account.display_name.clone())
+                .filter(|name| !name.is_empty()),
         })),
     }
 }
@@ -192,6 +262,7 @@ pub fn network_message_view(view: &NetworkMessageView) -> MessageView {
         revision: format!("{}:{}:{}", view.local_order, view.edited, view.deleted),
         sender,
         sender_address: Some(view.sender_ref.clone()),
+        sender_name: view.sender_name.clone().filter(|name| !name.is_empty()),
         body: view.body.clone(),
         one_time_code: None,
         timestamp: view.sent_at_ms.to_string(),
@@ -215,6 +286,7 @@ pub fn network_message_view(view: &NetworkMessageView) -> MessageView {
         reactable: None,
         reply_to: None,
         network: Some(view.network.clone()),
+        network_placeholder: network_placeholder_view(view.placeholder),
     }
 }
 
@@ -266,11 +338,17 @@ fn attachment_view(message_id: MessageId, attachment: &StoredAttachment) -> Atta
 
 /// Network conversations, newest first, as list rows.
 pub fn network_conversations(client: &Client) -> Result<Vec<ConversationView>, Error> {
-    Ok(client
+    client
         .network_conversations()?
         .iter()
-        .map(network_conversation_view)
-        .collect())
+        .map(|row| {
+            let account = client.network_account(&row.network, &row.account_id)?;
+            Ok(network_conversation_view_with_account(
+                row,
+                account.as_ref(),
+            ))
+        })
+        .collect()
 }
 
 /// One page of a network conversation, newest first. `before` is the `(sent_at_ms, local_order)`
@@ -331,6 +409,8 @@ pub fn queue_network_send(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use peppy_client_core::networks::payload::{NetworkAccountStatus, NetworkPlaceholder};
+    use peppy_client_core::networks::store::NetworkAccountView;
     use serde_json::json;
 
     fn conversation() -> NetworkConversationView {
@@ -378,6 +458,64 @@ mod tests {
     }
 
     #[test]
+    fn an_account_state_and_label_come_with_the_conversation_source() {
+        let account = NetworkAccountView {
+            network: "whatsapp".into(),
+            account_id: "acct-1".into(),
+            state: NetworkAccountStatus::Connected,
+            display_name: "Alice's phone".into(),
+        };
+        let row = network_conversation_view_with_account(&conversation(), Some(&account));
+        let json = serde_json::to_value(&row).unwrap();
+        assert_eq!(
+            json["source"],
+            json!({
+                "kind": "network",
+                "network": "whatsapp",
+                "accountId": "acct-1",
+                "label": "WhatsApp",
+                "accountState": "connected",
+                "accountLabel": "Alice's phone"
+            })
+        );
+    }
+
+    #[test]
+    fn a_source_without_an_account_row_omits_the_account_fields() {
+        let row = network_conversation_view_with_account(&conversation(), None);
+        let json = serde_json::to_value(&row).unwrap();
+        assert!(json["source"].get("accountState").is_none());
+        assert!(json["source"].get("accountLabel").is_none());
+    }
+
+    #[test]
+    fn placeholders_map_to_views_and_leave_the_body_empty() {
+        let cases = [
+            (NetworkPlaceholder::None, None),
+            (
+                NetworkPlaceholder::Disappearing,
+                Some(NetworkPlaceholderView::Disappearing),
+            ),
+            (
+                NetworkPlaceholder::ViewOnce,
+                Some(NetworkPlaceholderView::ViewOnce),
+            ),
+            (
+                NetworkPlaceholder::Unsupported,
+                Some(NetworkPlaceholderView::Unsupported),
+            ),
+        ];
+        for (placeholder, expected) in cases {
+            let mut stored = message(NetworkDirection::Incoming, None);
+            stored.placeholder = placeholder;
+            stored.body = String::new();
+            let view = network_message_view(&stored);
+            assert_eq!(view.network_placeholder, expected, "{placeholder:?}");
+            assert!(view.body.is_empty());
+        }
+    }
+
+    #[test]
     fn labels_name_networks_in_plain_words() {
         assert_eq!(network_label("whatsapp"), "WhatsApp");
         assert_eq!(network_label("slack"), "Slack");
@@ -386,7 +524,7 @@ mod tests {
 
     #[test]
     fn a_network_conversation_carries_its_source_and_a_carrier_one_has_none() {
-        let view = network_conversation_view(&conversation());
+        let view = network_conversation_view_with_account(&conversation(), None);
         let json = serde_json::to_value(&view).unwrap();
         assert_eq!(
             json["source"],
@@ -449,7 +587,7 @@ mod tests {
             },
         ];
         group.preview = Some("see you".into());
-        let row = network_conversation_view(&group);
+        let row = network_conversation_view_with_account(&group, None);
         assert_eq!(row.preview, "see you");
         assert_eq!(
             row.participants,
@@ -463,7 +601,7 @@ mod tests {
 
     #[test]
     fn direct_rows_have_no_group_and_no_participant_list_when_none_are_known() {
-        let row = network_conversation_view(&conversation());
+        let row = network_conversation_view_with_account(&conversation(), None);
         assert!(row.group.is_none());
         assert!(row.participants.is_none());
         assert!(row.preview.is_empty());
@@ -506,6 +644,27 @@ mod tests {
     }
 
     #[test]
+    fn a_network_message_carries_its_sender_name_and_omits_it_when_unknown() {
+        let named = network_message_view(&message(NetworkDirection::Incoming, None));
+        assert_eq!(named.sender_name.as_deref(), Some("Alice"));
+        assert_eq!(named.sender_address.as_deref(), Some("alice"));
+        assert_eq!(
+            serde_json::to_value(&named).unwrap()["senderName"],
+            json!("Alice")
+        );
+        let mut unnamed = message(NetworkDirection::Incoming, None);
+        unnamed.sender_name = Some(String::new());
+        let view = network_message_view(&unnamed);
+        assert!(view.sender_name.is_none());
+        assert!(
+            serde_json::to_value(&view)
+                .unwrap()
+                .get("senderName")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn reply_targets_map_to_reply_views_and_unloaded_targets_say_so() {
         let id: MessageId = "11111111-2222-8333-8444-555555555555".parse().unwrap();
         let loaded = network_reply_view(&NetworkReplyTarget {
@@ -513,11 +672,13 @@ mod tests {
             available: true,
             direction: Some(NetworkDirection::Incoming),
             sender_ref: Some("alice".into()),
+            sender_name: Some("Alice".into()),
             body: Some("hello".into()),
         });
         assert_eq!(loaded.message_id, id.to_string());
         assert_eq!(loaded.sender, MessageSender::Other);
         assert_eq!(loaded.sender_address.as_deref(), Some("alice"));
+        assert_eq!(loaded.sender_name.as_deref(), Some("Alice"));
         assert_eq!(loaded.excerpt.as_deref(), Some("hello"));
         assert!(loaded.available);
         let outgoing = network_reply_view(&NetworkReplyTarget {
@@ -525,19 +686,23 @@ mod tests {
             available: true,
             direction: Some(NetworkDirection::Outgoing),
             sender_ref: None,
+            sender_name: Some("Me".into()),
             body: Some("mine".into()),
         });
         assert_eq!(outgoing.sender, MessageSender::SelfSent);
+        assert!(outgoing.sender_name.is_none());
         let unloaded = network_reply_view(&NetworkReplyTarget {
             message_id: id,
             available: false,
             direction: None,
             sender_ref: None,
+            sender_name: None,
             body: None,
         });
         assert!(!unloaded.available);
         assert_eq!(unloaded.sender, MessageSender::Other);
         assert!(unloaded.sender_address.is_none());
+        assert!(unloaded.sender_name.is_none());
         assert!(unloaded.excerpt.is_none());
     }
 

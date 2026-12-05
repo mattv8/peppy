@@ -45,6 +45,11 @@ run_with_workspace_lock() {
   cd "$workspace"
 }
 
+# The workspace build compiles peppy-plugin-runtime, whose build.rs builds the guest offline.
+prepare_plugin_guest() {
+  rustup target add wasm32-wasip1 && cargo fetch --locked --manifest-path crates/plugin-runtime/guest/Cargo.toml
+}
+
 case "${1:-}" in
   serve)
     run_with_workspace_lock
@@ -77,7 +82,7 @@ case "${1:-}" in
   test)
     run_with_workspace_lock
     case "${2:-rust}" in
-      rust) cargo test --workspace --locked ;;
+      rust) prepare_plugin_guest && cargo test --workspace --locked ;;
       web) corepack pnpm install --frozen-lockfile && corepack pnpm --filter @peppy/desktop-ui test && corepack pnpm --filter @peppy/desktop test ;;
       *) usage ;;
     esac ;;

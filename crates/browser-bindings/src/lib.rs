@@ -108,6 +108,37 @@ fn response(value: Result<Value, Failure>) -> String {
 pub(crate) fn invalid() -> Failure {
     Failure::new("invalid-request", "The request is invalid.")
 }
+
+/// Whether `conversation_id` names a network conversation, which the browser shows read-only. An
+/// id that does not parse names no conversation.
+fn is_network_conversation(client: &Client, conversation_id: &str) -> Result<bool, Failure> {
+    let Ok(id) = ConversationId::from_str(conversation_id) else {
+        return Ok(false);
+    };
+    Ok(client
+        .network_conversations()
+        .map_err(core)?
+        .iter()
+        .any(|conversation| conversation.conversation_id == id))
+}
+
+fn window_conversation_id(request: &peppy_client_core::MessageWindowRequest) -> &str {
+    use peppy_client_core::MessageWindowRequest;
+    match request {
+        MessageWindowRequest::Around {
+            conversation_id, ..
+        }
+        | MessageWindowRequest::Older {
+            conversation_id, ..
+        }
+        | MessageWindowRequest::Newer {
+            conversation_id, ..
+        }
+        | MessageWindowRequest::Refresh {
+            conversation_id, ..
+        } => conversation_id,
+    }
+}
 pub(crate) fn unavailable() -> Failure {
     Failure::new("credentials-required", "Open a local vault first.")
 }
@@ -544,8 +575,13 @@ impl BrowserCore {
             .iter()
             .map(|conversation| conversation.conversation_id)
             .collect();
+        let network_conversations = client.network_conversations().map_err(core)?;
+        let network_ids: HashSet<_> = network_conversations
+            .iter()
+            .map(|conversation| conversation.conversation_id)
+            .collect();
         let redirect_target = match requested {
-            Some(id) if !conversation_ids.contains(&id) => {
+            Some(id) if !conversation_ids.contains(&id) && !network_ids.contains(&id) => {
                 client.conversation_redirect(id).map_err(core)?
             }
             _ => None,
@@ -561,6 +597,7 @@ impl BrowserCore {
         let requested = redirected.or_else(|| {
             requested.filter(|id| {
                 conversation_ids.contains(id)
+                    || network_ids.contains(id)
                     || drafts.iter().any(|draft| draft.conversation_id == *id)
             })
         });
@@ -672,6 +709,27 @@ impl BrowserCore {
                 reaction_support: Some(reactions.support),
                 reaction_gateway_id: reactions.gateway_id,
             });
+        }
+        // Network conversations are read-only here: rows carry `source`, the active one carries its
+        // newest page, and nothing is sent from them (see `send_draft`).
+        for conversation in &network_conversations {
+            let mut view = dto::networks::network_conversation_view(conversation);
+            if !metadata_only && Some(conversation.conversation_id) == active {
+                let page_size =
+                    u32::try_from(HISTORY_PAGE_SIZE + 1).map_err(|_| core(CoreError::Database))?;
+                let mut page = dto::networks::network_message_page(
+                    client,
+                    &conversation.conversation_id.to_string(),
+                    None,
+                    page_size,
+                )
+                .map_err(core)?;
+                let has_more = page.len() > HISTORY_PAGE_SIZE;
+                page.truncate(HISTORY_PAGE_SIZE);
+                view.messages = page;
+                view.has_older_messages = Some(has_more);
+            }
+            views.push(view);
         }
         for draft in drafts
             .iter()
@@ -934,8 +992,24 @@ impl BrowserCore {
         let conversation =
             ConversationId::from_str(&request.conversation_id).map_err(|_| invalid())?;
         let before = MessageId::from_str(&request.before_message_id).map_err(|_| invalid())?;
-        let page = self
-            .client()?
+        let client = self.client()?;
+        if is_network_conversation(client, &request.conversation_id)? {
+            let window = dto::networks::network_message_window(
+                client,
+                peppy_client_core::MessageWindowRequest::Older {
+                    conversation_id: request.conversation_id.clone(),
+                    message_id: before.to_string(),
+                },
+            )
+            .map_err(core)?;
+            return serde_json::to_value(dto::HistoryPage {
+                conversation_id: request.conversation_id,
+                messages: window.messages,
+                has_more: window.has_older,
+            })
+            .map_err(|_| core(CoreError::Database));
+        }
+        let page = client
             .messages_page(conversation, Some(before), HISTORY_PAGE_SIZE)
             .map_err(core)?;
         let client = self.client()?;
@@ -974,7 +1048,14 @@ impl BrowserCore {
         let input: dto::MessageWindowRequestView =
             serde_json::from_value(args).map_err(|_| invalid())?;
         let client = self.client()?;
-        let window = client.load_message_window(input.into()).map_err(core)?;
+        let request: peppy_client_core::MessageWindowRequest = input.into();
+        if is_network_conversation(client, window_conversation_id(&request))? {
+            return serde_json::to_value(
+                dto::networks::network_message_window(client, request).map_err(core)?,
+            )
+            .map_err(|_| core(CoreError::Database));
+        }
+        let window = client.load_message_window(request).map_err(core)?;
         let replies = rcs_receive::page_replies(client, &window.messages)?;
         serde_json::to_value(dto::try_message_window_view(window, |message| {
             rcs_receive::message_view(client, &message, &revoked, &replies)
@@ -1013,11 +1094,18 @@ impl BrowserCore {
     fn send_draft(&self, args: Value) -> Result<Value, Failure> {
         let input: DraftInput = serde_json::from_value(args).map_err(|_| invalid())?;
         parse_revision(&input.expected_revision)?;
+        let client = self.client()?;
+        if is_network_conversation(client, &input.conversation_id)? {
+            return Err(Failure::new(
+                "network-read-only",
+                "Network conversations are read-only in the browser.",
+            ));
+        }
         let gateways = self
             .gateways_known
             .then(|| self.context.gateways.as_deref().unwrap_or(&[]));
         serde_json::to_value(
-            compose::send_draft(self.client()?, &input, gateways).map_err(compose_failure)?,
+            compose::send_draft(client, &input, gateways).map_err(compose_failure)?,
         )
         .map_err(|_| core(CoreError::Database))
     }
@@ -1255,6 +1343,9 @@ pub unsafe extern "C" fn peppy_browser_free_response(response: *mut u8) {
         bytes.zeroize();
     }
 }
+
+#[cfg(test)]
+mod network_tests;
 
 #[cfg(test)]
 mod tests {

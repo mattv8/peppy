@@ -47,6 +47,14 @@ describe("validateUiTree", () => {
     expect(validateUiTree(tree({ type: "link", url: "javascript:alert(1)", label: "x" })).ok).toBe(false);
   });
 
+  it("refuses script, data and srcdoc navigation or embedding on links and images", () => {
+    expect(validateUiTree(tree({ type: "link", url: "data:text/html,<b>x</b>", label: "x" })).ok).toBe(false);
+    expect(validateUiTree(tree({ type: "link", url: "JavaScript:alert(1)", label: "x" })).ok).toBe(false);
+    expect(validateUiTree(tree({ type: "link", url: "https://example.com", label: "x", srcdoc: "<b>x</b>" })).ok).toBe(false);
+    expect(validateUiTree(tree({ type: "image", src: "data:text/html;base64,PGI+eDwvYj4=", alt: "" })).ok).toBe(false);
+    expect(validateUiTree(tree({ type: "image", src: PNG, alt: "", srcdoc: "<b>x</b>" })).ok).toBe(false);
+  });
+
   it("rejects control characters outside body text and allows line breaks in body text", () => {
     expect(validateUiTree(tree({ type: "heading", level: 3, text: "a\u0007b" })).ok).toBe(false);
     expect(validateUiTree(tree({ type: "heading", level: 3, text: "a\nb" })).ok).toBe(true);

@@ -29,6 +29,11 @@ name = "networks_search"
 path = "tests/networks_search.rs"
 
 [[test]]
+name = "network_seed"
+path = "tests/network_seed.rs"
+required-features = ["test-support"]
+
+[[test]]
 name = "epoch_anchor"
 path = "tests/epoch_anchor.rs"
 

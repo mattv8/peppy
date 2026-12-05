@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { createPortal } from "react-dom";
 import type { ActionResult, PluginSummary } from "@peppy/generated/plugins";
 import { PluginSurface, pluginIcon, domId } from "@peppy/desktop-ui/plugin-ui";
 import { actionEffect, type ComposerActionEntry } from "./pluginSlots";
@@ -27,6 +28,9 @@ const OverflowIcon = pluginIcon(undefined);
 /** Popover width and the margin kept from the window edge (ux.md §6.4). */
 const POPOVER_WIDTH_PX = 360;
 const WINDOW_MARGIN_PX = 8;
+const POPOVER_GAP_PX = 6;
+const POPOVER_MAX_HEIGHT_PX = 360;
+const MIN_SPACE_ABOVE_PX = 160;
 const MENU_ITEM = "[role=menuitem]";
 /** With this many actions or more, they share one overflow button (ux.md §6.4). */
 const OVERFLOW_FROM = 3;
@@ -43,12 +47,13 @@ export function ComposerPluginActions(props: ComposerPluginActionsProps) {
   /** Captured when an action opens, so a result for a draft that has since changed is refused. */
   const identityAtOpen = useRef<DraftIdentity | undefined>(undefined);
   const [menuOpen, setMenuOpen] = useState(false);
-  const [popoverLeft, setPopoverLeft] = useState(0);
+  const [position, setPosition] = useState<CSSProperties>({});
   const [announcement, setAnnouncement] = useState("");
   const anchorRef = useRef<HTMLSpanElement>(null);
   const triggerRefs = useRef(new Map<string, HTMLButtonElement>());
   const overflowRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
   const open = entries.find(entry => entry.key === openKey);
   const openPlugin = open && plugins.find(plugin => plugin.id === open.pluginId);
@@ -72,7 +77,7 @@ export function ComposerPluginActions(props: ComposerPluginActionsProps) {
     if (!menuOpen) return;
     menuRef.current?.querySelector<HTMLElement>(MENU_ITEM)?.focus();
     const onPointerDown = (event: PointerEvent) => {
-      if (!anchorRef.current?.contains(event.target as Node)) {
+      if (!anchorRef.current?.contains(event.target as Node) && !menuRef.current?.contains(event.target as Node)) {
         setMenuOpen(false);
         overflowRef.current?.focus();
       }
@@ -99,7 +104,7 @@ export function ComposerPluginActions(props: ComposerPluginActionsProps) {
   useEffect(() => {
     if (!openKey) return;
     const onPointerDown = (event: PointerEvent) => {
-      if (!anchorRef.current?.contains(event.target as Node)) setOpenKey(undefined);
+      if (!anchorRef.current?.contains(event.target as Node) && !popoverRef.current?.contains(event.target as Node)) setOpenKey(undefined);
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") close();
@@ -112,22 +117,32 @@ export function ComposerPluginActions(props: ComposerPluginActionsProps) {
     };
   }, [openKey]);
 
+  useLayoutEffect(() => {
+    if (!openKey && !menuOpen) return;
+    const updatePosition = () => {
+      const trigger = (openKey ? triggerRefs.current.get(openKey) : undefined) ?? overflowRef.current;
+      if (!trigger) return;
+      const rect = trigger.getBoundingClientRect();
+      const width = openKey ? POPOVER_WIDTH_PX : 280;
+      const above = Math.max(0, rect.top - POPOVER_GAP_PX - WINDOW_MARGIN_PX);
+      const below = Math.max(0, window.innerHeight - rect.bottom - POPOVER_GAP_PX - WINDOW_MARGIN_PX);
+      const flip = above < MIN_SPACE_ABOVE_PX && below > above;
+      setPosition({
+        left: Math.max(WINDOW_MARGIN_PX, Math.min(rect.left, window.innerWidth - width - WINDOW_MARGIN_PX)),
+        ...(flip ? { top: rect.bottom + POPOVER_GAP_PX } : { bottom: window.innerHeight - rect.top + POPOVER_GAP_PX }),
+        maxHeight: Math.min(POPOVER_MAX_HEIGHT_PX, flip ? below : above),
+      });
+    };
+    updatePosition();
+    window.addEventListener("resize", updatePosition);
+    return () => window.removeEventListener("resize", updatePosition);
+  }, [openKey, menuOpen]);
+
   if (!entries.length) return null;
 
   const openAction = (key: string) => {
     identityAtOpen.current = draftIdentity;
-    setPopoverLeft(popoverOffset(key));
     setOpenKey(key);
-  };
-
-  /** The popover's left edge: under its button, moved in so it stays inside the window. */
-  const popoverOffset = (key: string): number => {
-    const anchorBox = anchorRef.current?.getBoundingClientRect();
-    const trigger = (triggerRefs.current.get(key) ?? overflowRef.current)?.getBoundingClientRect();
-    if (!anchorBox || !trigger) return 0;
-    const lowest = WINDOW_MARGIN_PX - anchorBox.left;
-    const highest = window.innerWidth - POPOVER_WIDTH_PX - WINDOW_MARGIN_PX - anchorBox.left;
-    return Math.min(Math.max(trigger.left - anchorBox.left, lowest), highest);
   };
 
   const choose = (entry: ComposerActionEntry) => {
@@ -157,8 +172,8 @@ export function ComposerPluginActions(props: ComposerPluginActionsProps) {
       aria-label="Plugin actions"
       title="Plugin actions"
       aria-haspopup="menu"
-      aria-expanded={menuOpen}
-      aria-controls={menuOpen ? "composer-plugin-actions-menu" : undefined}
+      aria-expanded={menuOpen || !!openKey}
+      aria-controls={menuOpen ? "composer-plugin-actions-menu" : openKey ? POPOVER_ID : undefined}
       onClick={() => setMenuOpen(value => !value)}
     >
       <OverflowIcon size={16} strokeWidth={1.75} aria-hidden />
@@ -184,7 +199,7 @@ export function ComposerPluginActions(props: ComposerPluginActionsProps) {
 
   return <span ref={anchorRef} className="composer-action-anchor" data-composer-action-anchor>
     {triggers}
-    {overflow && menuOpen && <div id="composer-plugin-actions-menu" ref={menuRef} className="composer-plugin-actions-menu" role="menu" aria-label="Plugin actions" onKeyDown={onMenuKeyDown}>
+    {overflow && menuOpen && createPortal(<div id="composer-plugin-actions-menu" ref={menuRef} className="composer-plugin-actions-menu" role="menu" aria-label="Plugin actions" onKeyDown={onMenuKeyDown} style={position}>
       {plugins.filter(plugin => entries.some(entry => entry.pluginId === plugin.id)).map(plugin => {
         const labelId = `composer-action-group-${domId(plugin.id)}`;
         return <div key={plugin.id} role="group" aria-labelledby={labelId} data-plugin-id={plugin.id}>
@@ -198,9 +213,9 @@ export function ComposerPluginActions(props: ComposerPluginActionsProps) {
           })}
         </div>;
       })}
-    </div>}
+    </div>, document.body)}
     <span id="composer-action-announcer" className="sr-only" role="status" aria-live="polite" aria-atomic="true">{announcement}</span>
-    {open && openPlugin && <div id={POPOVER_ID} className="composer-action-popover" role="dialog" aria-label={`${open.title} (${open.pluginName})`} data-composer-action-popover={open.key} style={{ left: popoverLeft }}>
+    {open && openPlugin && createPortal(<div ref={popoverRef} id={POPOVER_ID} className="composer-action-popover" role="dialog" aria-label={`${open.title} (${open.pluginName})`} data-composer-action-popover={open.key} style={position}>
       <PluginSurface
         plugin={openPlugin}
         surface="composerAction"
@@ -216,6 +231,6 @@ export function ComposerPluginActions(props: ComposerPluginActionsProps) {
         onClose={close}
         onActionResult={handleResult}
       />
-    </div>}
+    </div>, document.body)}
   </span>;
 }

@@ -76,6 +76,42 @@
     "args": ["origin"]
   },
   {
+    "command": "connector_accounts",
+    "args": []
+  },
+  {
+    "command": "connector_disable",
+    "args": []
+  },
+  {
+    "command": "connector_enable",
+    "args": []
+  },
+  {
+    "command": "connector_login_cancel",
+    "args": ["loginId"]
+  },
+  {
+    "command": "connector_login_input",
+    "args": ["fields", "loginId"]
+  },
+  {
+    "command": "connector_login_start",
+    "args": ["flow", "network"]
+  },
+  {
+    "command": "connector_login_steps",
+    "args": ["after", "loginId"]
+  },
+  {
+    "command": "connector_logout",
+    "args": ["accountId", "network"]
+  },
+  {
+    "command": "connectors_status",
+    "args": []
+  },
+  {
     "command": "copy_attachment_image",
     "args": ["id"]
   },

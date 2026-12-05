@@ -397,6 +397,47 @@ impl Client {
         Ok(())
     }
 
+    /// Removes this device's link for one slot and discards the linked prepared attachment when it
+    /// was never uploaded and nothing else references it. The discard follows
+    /// `discard_unreferenced_attachment`'s rules and its errors are returned. An uploaded attachment
+    /// is kept, and an absent link is a no-op.
+    pub fn abandon_network_media(&self, message_id: MessageId, slot: u8) -> Result<(), Error> {
+        // One lock acquisition covers the link read, the uploaded check and the discard, so a
+        // concurrent `mark_attachment_uploaded` cannot land between the check and the discard.
+        let mut guard = self.lock()?;
+        let candidate = {
+            let tx = guard
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let linked: Option<String> = tx
+                .query_row(
+                    "SELECT prepared_attachment_id FROM network_media_local WHERE message_id=? AND slot=?",
+                    params![message_id.to_string(), slot],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(linked) = linked else {
+                tx.commit()?;
+                return Ok(());
+            };
+            let attachment_id: AttachmentId = linked.parse().map_err(|_| Error::Database)?;
+            tx.execute(
+                "DELETE FROM network_media_local WHERE message_id=? AND slot=?",
+                params![message_id.to_string(), slot],
+            )?;
+            let uploaded = crate::attachment_row(&tx, attachment_id)?
+                .ok_or(Error::Database)?
+                .remote_object_id
+                .is_some();
+            tx.commit()?;
+            (!uploaded).then_some(attachment_id)
+        };
+        if let Some(attachment_id) = candidate {
+            crate::discard_unreferenced_in(&mut guard, attachment_id)?;
+        }
+        Ok(())
+    }
+
     /// Publishes a linked attachment as available once it is uploaded (A3). Returns false when a
     /// newer update of the message already wins.
     pub fn capture_network_media_available(
@@ -416,10 +457,20 @@ impl Client {
             .optional()?
             .ok_or(Error::InvalidRequest("network media"))?;
         let attachment_id: AttachmentId = prepared.parse().map_err(|_| Error::Database)?;
-        let descriptor = crate::descriptor_for_attachment(conn, attachment_id)?
-            .ok_or(Error::InvalidRequest("attachment not uploaded"))?;
         let base =
             message_base(conn, message_id)?.ok_or(Error::InvalidRequest("network message"))?;
+        // Idempotent (CORE-FIX-10): a redelivered publication of the same attachment in an already
+        // available slot is a no-change. It writes no event and creates no retention use.
+        let attachment = attachment_id.to_string();
+        if base.attachments.iter().any(|item| {
+            item.slot == slot
+                && item.state == NetworkAttachmentState::Available
+                && item.attachment_id.as_deref() == Some(attachment.as_str())
+        }) {
+            return Ok(false);
+        }
+        let descriptor = crate::descriptor_for_attachment(conn, attachment_id)?
+            .ok_or(Error::InvalidRequest("attachment not uploaded"))?;
         let update = NetworkMessageUpdate {
             message_id,
             body: None,

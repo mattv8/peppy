@@ -268,13 +268,27 @@ fn attachments_return_their_media_refs_with_the_message_and_slot() {
     let expected = vec![
         PendingMedia {
             message_id: message.message_id,
+            network: NETWORK.into(),
+            account_id: ACCOUNT.into(),
             slot: 0,
             media_ref: "r-a".into(),
+            media_type: "image/png".into(),
+            name: "a.png".into(),
+            byte_size: 10,
+            sent_at_ms: 1000,
+            imported: false,
         },
         PendingMedia {
             message_id: message.message_id,
+            network: NETWORK.into(),
+            account_id: ACCOUNT.into(),
             slot: 3,
             media_ref: "r-b".into(),
+            media_type: "image/png".into(),
+            name: "b.png".into(),
+            byte_size: 20,
+            sent_at_ms: 1000,
+            imported: false,
         },
     ];
     assert_eq!(media, expected);

@@ -14,7 +14,14 @@ use std::{
 };
 
 use hkdf::Hkdf;
-use peppy_client_core::{Client, ClientConfig, DatabaseKey, NativeKeyCache};
+#[cfg(any(test, feature = "test-support"))]
+use peppy_client_core::AttachmentId;
+use peppy_client_core::{
+    Client, ClientConfig, DatabaseKey, NativeKeyCache,
+    networks::payload::{NetworkAttachmentState, NetworkSendOutcome},
+};
+#[cfg(any(test, feature = "test-support"))]
+use peppy_domain::{ConversationId, MessageId};
 use peppy_domain::{DeviceId, VaultId};
 use peppy_gateway_simulator::{
     HttpTransport, SimulatorError,
@@ -36,17 +43,22 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::media::CrashPoint;
 use crate::{
     bridge::{BridgeSupervisor, Disposition, InboundSink},
     bridge_protocol::{AccountState, Event, LoginFlowKind, NetworkDescriptor},
     config::WorkerConfig,
     enrollment::InstalledEnrollment,
-    inbound::{self, InboundError, PendingMedia},
+    executor,
+    inbound::{self, InboundError, MEDIA_MAX_BYTES, PendingMedia},
+    media::{self, MediaSource},
 };
 
 const RECORD_NAME: &str = "runtime";
 /// Maximum `pending_media` rows; past it the ref is not stored and the event is still acked.
 const MAX_PENDING_MEDIA: usize = 100_000;
+/// Media of messages older than this is not queued for download.
+const MEDIA_MAX_AGE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// Overall budget for the sequential logouts of one revoke. Over it, revoke fails and retries.
 const REVOKE_BUDGET: Duration = Duration::from_secs(50);
 const STATE_KEY_INFO: &[u8] = b"peppy.connector.state.v1";
@@ -61,7 +73,25 @@ const STATE_SCHEMA: &str = "
         message_id TEXT NOT NULL,
         slot INTEGER NOT NULL,
         media_ref TEXT NOT NULL,
+        network TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        media_type TEXT NOT NULL,
+        name TEXT NOT NULL,
+        byte_size INTEGER NOT NULL,
+        state TEXT NOT NULL DEFAULT 'fetch' CHECK (state IN ('fetch', 'upload', 'publish')),
+        attachment_id TEXT,
+        publish_state TEXT CHECK (publish_state IN ('available', 'failed', 'quota_full')),
+        cleanup_pending INTEGER NOT NULL DEFAULT 0 CHECK (cleanup_pending IN (0, 1)),
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_attempt_ms INTEGER NOT NULL DEFAULT 0,
+        received_at_ms INTEGER NOT NULL,
         PRIMARY KEY (message_id, slot)
+    );
+    CREATE INDEX IF NOT EXISTS pending_media_due ON pending_media (state, next_attempt_ms, received_at_ms);
+    CREATE TABLE IF NOT EXISTS pending_results (
+        request_id TEXT PRIMARY KEY,
+        outcome TEXT NOT NULL,
+        remote_id TEXT
     );
     CREATE TABLE IF NOT EXISTS accounts (
         network TEXT NOT NULL,
@@ -158,12 +188,12 @@ pub struct RunCounters {
 /// One `Client` for the vault this connector is bound to.
 pub struct VaultRuntime {
     state_dir: PathBuf,
-    transport: HttpTransport,
-    client: Client,
-    state: StdMutex<Connection>,
+    pub(crate) transport: HttpTransport,
+    pub(crate) client: Client,
+    pub(crate) state: StdMutex<Connection>,
     vault_id: VaultId,
     device_id: DeviceId,
-    credential: Zeroizing<String>,
+    pub(crate) credential: Zeroizing<String>,
     gate: StdMutex<GateState>,
     /// Logout budget of one revoke; a test seam can shorten it.
     revoke_budget: StdMutex<Duration>,
@@ -172,6 +202,24 @@ pub struct VaultRuntime {
     media_limit: AtomicUsize,
     /// Serializes sync, gate and revoke work on this vault.
     work: Mutex<()>,
+    /// Publishes that fail before they reach core. A test seam; production never sets it.
+    #[cfg(any(test, feature = "test-support"))]
+    publish_faults: AtomicUsize,
+    /// The armed crash point, if any. A test seam; production never arms one.
+    #[cfg(any(test, feature = "test-support"))]
+    crash_point: StdMutex<Option<CrashPoint>>,
+    /// Cleanup releases that fail after the unlink. A test seam.
+    #[cfg(any(test, feature = "test-support"))]
+    release_faults: AtomicUsize,
+    /// Terminal captures actually sent to core. A test seam for the single-publication checks.
+    #[cfg(any(test, feature = "test-support"))]
+    captures: AtomicUsize,
+    /// Available captures actually sent to core. A test seam.
+    #[cfg(any(test, feature = "test-support"))]
+    available_captures: AtomicUsize,
+    /// Slot link-state reads that fail. A test seam.
+    #[cfg(any(test, feature = "test-support"))]
+    link_state_faults: AtomicUsize,
 }
 
 impl VaultRuntime {
@@ -230,6 +278,18 @@ impl VaultRuntime {
             }),
             media_limit: AtomicUsize::new(MAX_PENDING_MEDIA),
             work: Mutex::new(()),
+            #[cfg(any(test, feature = "test-support"))]
+            publish_faults: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            crash_point: StdMutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            release_faults: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            captures: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            available_captures: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            link_state_faults: AtomicUsize::new(0),
         })
     }
 
@@ -367,6 +427,9 @@ impl VaultRuntime {
     /// Runs one sync batch per interval until shutdown. Startup settles unfinished send attempts
     /// once, before anything else; the capability gate runs before each batch.
     pub async fn run(self: Arc<Self>, bridge: Arc<BridgeSupervisor>, shutdown: CancellationToken) {
+        // Held bridge outcomes are recorded before startup settlement, so a result the bridge
+        // already returned is not settled as `unknown`.
+        executor::flush_held_results(&*self);
         self.settle_startup();
         let mut ticker = tokio::time::interval(SYNC_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -375,7 +438,192 @@ impl VaultRuntime {
                 break;
             }
             self.pass(&bridge).await;
+            self.send_requests(&bridge).await;
+            self.media_pass(bridge.as_ref(), &shutdown).await;
         }
+    }
+
+    /// Runs one media pass under the work lock, and only while the gate is open. The pass stops as
+    /// soon as `cancel` fires, which is the run's shutdown or a revoke.
+    pub(crate) async fn media_pass<S: MediaSource>(&self, source: &S, cancel: &CancellationToken) {
+        if cancel.is_cancelled() || !lock(&self.gate).open {
+            return;
+        }
+        let _work = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return,
+            guard = self.work.lock() => guard,
+        };
+        media::media_pass(self, source, cancel, || lock(&self.gate).open).await;
+    }
+
+    /// Consumes one injected publish fault, if any. Production never injects one.
+    pub(crate) fn take_publish_fault(&self) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        let fault = self
+            .publish_faults
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        #[cfg(not(any(test, feature = "test-support")))]
+        let fault = false;
+        fault
+    }
+
+    /// Consumes one injected cleanup fault, if any. Production never injects one.
+    pub(crate) fn take_release_fault(&self) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        let fault = self
+            .release_faults
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        #[cfg(not(any(test, feature = "test-support")))]
+        let fault = false;
+        fault
+    }
+
+    /// Counts one terminal capture sent to core. A test seam.
+    pub(crate) fn note_capture(&self) {
+        #[cfg(any(test, feature = "test-support"))]
+        self.captures.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Counts one Available capture sent to core. A test seam.
+    pub(crate) fn note_available(&self) {
+        #[cfg(any(test, feature = "test-support"))]
+        self.available_captures.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Consumes one injected slot link-state read failure, if any. Production never injects one.
+    pub(crate) fn take_link_state_fault(&self) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        let fault = self
+            .link_state_faults
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        #[cfg(not(any(test, feature = "test-support")))]
+        let fault = false;
+        fault
+    }
+
+    /// Makes the next `count` slot link-state reads fail. A test seam.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_link_state_faults_for_test(&self, count: usize) {
+        self.link_state_faults.store(count, Ordering::SeqCst);
+    }
+
+    /// The Available captures this runtime sent to core. A test seam.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn available_captures_for_test(&self) -> usize {
+        self.available_captures.load(Ordering::SeqCst)
+    }
+
+    /// Makes the next `count` cleanup releases fail after their unlink. A test seam.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_release_fault_for_test(&self, count: usize) {
+        self.release_faults.store(count, Ordering::SeqCst);
+    }
+
+    /// The terminal captures this runtime sent to core. A test seam.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn captures_for_test(&self) -> usize {
+        self.captures.load(Ordering::SeqCst)
+    }
+
+    /// Runs the media pass as the run loop does, with a caller-supplied source and cancel token.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn run_media_pass_for_test<S: MediaSource>(
+        &self,
+        source: &S,
+        cancel: &CancellationToken,
+    ) {
+        self.media_pass(source, cancel).await;
+    }
+
+    /// Consumes the armed crash point when it is `point`. Production never arms one.
+    pub(crate) fn take_crash_point(&self, point: CrashPoint) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        let fired = {
+            let mut armed = lock(&self.crash_point);
+            if *armed == Some(point) {
+                *armed = None;
+                true
+            } else {
+                false
+            }
+        };
+        #[cfg(not(any(test, feature = "test-support")))]
+        let fired = {
+            let _ = point;
+            false
+        };
+        fired
+    }
+
+    /// Arms a simulated crash at one recovery boundary of the next pass. A test seam.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_crash_point_for_test(&self, point: Option<CrashPoint>) {
+        *lock(&self.crash_point) = point;
+    }
+
+    /// The decrypted bytes of a stored attachment, as the connector's own client reads them. A test
+    /// seam.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn attachment_bytes_for_test(&self, attachment_id: &str) -> Option<Vec<u8>> {
+        let id = AttachmentId(Uuid::parse_str(attachment_id).ok()?);
+        let file = self.client.open_native_plaintext(id).ok()?;
+        std::fs::read(file.path()).ok()
+    }
+
+    /// Whether the connector's client still holds the attachment. A test seam.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn attachment_exists_for_test(&self, attachment_id: &str) -> bool {
+        Uuid::parse_str(attachment_id)
+            .ok()
+            .is_some_and(|id| self.client.attachment_info(AttachmentId(id)).is_ok())
+    }
+
+    /// Whether a slot of a message the connector produced still holds a prepared link. A test seam.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn has_network_link_for_test(&self, message: MessageId, slot: u8) -> bool {
+        matches!(self.client.network_media_link(message, slot), Ok(Some(_)))
+    }
+
+    /// Makes the next `count` publishes fail transiently. A test seam.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_publish_faults_for_test(&self, count: usize) {
+        self.publish_faults.store(count, Ordering::SeqCst);
+    }
+
+    /// The query plan of the due-row read. A test seam for the queue index.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn due_rows_plan_for_test(&self) -> Vec<String> {
+        let connection = lock(&self.state);
+        let mut statement = connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", media::DUE_ROWS_SQL))
+            .unwrap();
+        statement
+            .query_map(params!["fetch", 0_i64, 1_i64], |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    /// Runs the send executor after a pass, under the work lock, and only while the gate is open.
+    /// The executor reads the gate again before each permit.
+    async fn send_requests(&self, bridge: &BridgeSupervisor) {
+        if !lock(&self.gate).open {
+            return;
+        }
+        let _work = self.work.lock().await;
+        executor::send_pass(self, bridge, || lock(&self.gate).open).await;
     }
 
     // No registration happens here. `Client::register_network_connector` refuses the connector's
@@ -395,6 +643,37 @@ impl VaultRuntime {
                 tracing::error!("network send startup settlement failed; bridge stays paused")
             }
         }
+    }
+
+    /// The connector's own view of the first attachment of a message it produced. A test seam.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn first_attachment_state_for_test(
+        &self,
+        conversation: ConversationId,
+    ) -> Option<(NetworkAttachmentState, Option<String>)> {
+        let page = self
+            .client
+            .network_messages_page(conversation, None, 10)
+            .ok()?;
+        let attachment = page.first()?.attachments.first()?;
+        Some((attachment.state, attachment.attachment_id.clone()))
+    }
+
+    /// Forces the capability gate open or closed. A test seam; production sets it in `pass`.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn set_gate_open_for_test(&self, open: bool) {
+        lock(&self.gate).open = open;
+    }
+
+    /// Runs one settle, pass and send round without the run loop. A test seam; production uses `run`.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub async fn sync_once(&self, bridge: &BridgeSupervisor) {
+        self.settle_startup();
+        self.pass(bridge).await;
+        self.send_requests(bridge).await;
     }
 
     async fn pass(&self, bridge: &BridgeSupervisor) {
@@ -584,7 +863,12 @@ impl VaultRuntime {
             return Disposition::Hold;
         };
         let limit = self.media_limit.load(Ordering::SeqCst);
-        match write_event(&mut lock(&self.state), seq, media, limit) {
+        let open: Vec<PendingMedia> = media
+            .iter()
+            .filter(|item| !self.slot_finished(item))
+            .cloned()
+            .collect();
+        match write_event(&mut lock(&self.state), seq, &open, limit, now_ms()) {
             Ok(0) => Disposition::Ack,
             Ok(dropped) => {
                 tracing::warn!(dropped, "pending media past the cap was not stored");
@@ -596,6 +880,21 @@ impl VaultRuntime {
                 Disposition::Hold
             }
         }
+    }
+
+    /// Whether a slot already reached a state no media work can change. A redelivered event must not
+    /// queue such a slot again. A read error keeps the slot queued, which is the safe side.
+    fn slot_finished(&self, item: &PendingMedia) -> bool {
+        matches!(
+            self.client
+                .network_attachment_slot_state(item.message_id, item.slot),
+            Ok(Some(
+                NetworkAttachmentState::Available
+                    | NetworkAttachmentState::Failed
+                    | NetworkAttachmentState::QuotaFull
+                    | NetworkAttachmentState::TooLarge
+            ))
+        )
     }
 
     fn remember_account(&self, state: &AccountState, published: bool) {
@@ -855,14 +1154,25 @@ fn state_error(_: rusqlite::Error) -> RuntimeError {
     RuntimeError::Io(io::Error::other("connector state database"))
 }
 
+/// Whether an attachment is queued for download: not imported, sent within the last seven days,
+/// and no larger than the media cap. Other attachments keep their core state and are not queued.
+fn media_is_queued(item: &PendingMedia, now: i64) -> bool {
+    !item.imported && item.sent_at_ms >= now - MEDIA_MAX_AGE_MS && item.byte_size <= MEDIA_MAX_BYTES
+}
+
 fn write_event(
     connection: &mut Connection,
     seq: i64,
     media: &[PendingMedia],
     limit: usize,
+    now: i64,
 ) -> Result<u64, rusqlite::Error> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut count = if media.is_empty() {
+    let queued: Vec<&PendingMedia> = media
+        .iter()
+        .filter(|item| media_is_queued(item, now))
+        .collect();
+    let mut count = if queued.is_empty() {
         0
     } else {
         usize::try_from(
@@ -873,7 +1183,7 @@ fn write_event(
         .unwrap_or(usize::MAX)
     };
     let mut dropped = 0_u64;
-    for item in media {
+    for item in queued {
         let message = item.message_id.0.to_string();
         let stored: bool = transaction.query_row(
             "SELECT EXISTS (SELECT 1 FROM pending_media WHERE message_id = ?1 AND slot = ?2)",
@@ -887,9 +1197,22 @@ fn write_event(
             }
             count += 1;
         }
+        // A redelivered event must not reset a row that already has progress.
         transaction.execute(
-            "INSERT OR REPLACE INTO pending_media (message_id, slot, media_ref) VALUES (?1, ?2, ?3)",
-            params![message, item.slot, item.media_ref],
+            "INSERT OR IGNORE INTO pending_media (message_id, slot, media_ref, network, account_id,
+                media_type, name, byte_size, received_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                message,
+                item.slot,
+                item.media_ref,
+                item.network,
+                item.account_id,
+                item.media_type,
+                item.name,
+                i64::try_from(item.byte_size).unwrap_or(i64::MAX),
+                now,
+            ],
         )?;
     }
     transaction.execute(
@@ -974,6 +1297,100 @@ fn mark_published(
     Ok(())
 }
 
+impl executor::ResultStore for VaultRuntime {
+    fn client(&self) -> &Client {
+        &self.client
+    }
+
+    fn hold(&self, held: &executor::HeldResult) -> bool {
+        match write_pending_result(&lock(&self.state), held) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::error!(error = %error, "holding a network send outcome failed");
+                false
+            }
+        }
+    }
+
+    fn held(&self) -> Vec<executor::HeldResult> {
+        read_pending_results(&lock(&self.state)).unwrap_or_else(|error| {
+            tracing::error!(error = %error, "reading held network send outcomes failed");
+            Vec::new()
+        })
+    }
+
+    fn release(&self, request_id: &str) {
+        if let Err(error) = lock(&self.state).execute(
+            "DELETE FROM pending_results WHERE request_id = ?1",
+            params![request_id],
+        ) {
+            tracing::error!(error = %error, "releasing a held network send outcome failed");
+        }
+    }
+}
+
+fn outcome_code(outcome: NetworkSendOutcome) -> &'static str {
+    match outcome {
+        NetworkSendOutcome::Sent => "sent",
+        NetworkSendOutcome::Failed => "failed",
+        NetworkSendOutcome::Unknown => "unknown",
+        NetworkSendOutcome::NotSent => "not_sent",
+    }
+}
+
+fn outcome_from_code(code: &str) -> Option<NetworkSendOutcome> {
+    Some(match code {
+        "sent" => NetworkSendOutcome::Sent,
+        "failed" => NetworkSendOutcome::Failed,
+        "unknown" => NetworkSendOutcome::Unknown,
+        "not_sent" => NetworkSendOutcome::NotSent,
+        _ => return None,
+    })
+}
+
+fn write_pending_result(
+    connection: &Connection,
+    held: &executor::HeldResult,
+) -> Result<(), rusqlite::Error> {
+    connection.execute(
+        "INSERT OR REPLACE INTO pending_results (request_id, outcome, remote_id) VALUES (?1, ?2, ?3)",
+        params![
+            held.request_id,
+            outcome_code(held.outcome),
+            held.remote_id
+        ],
+    )?;
+    Ok(())
+}
+
+/// Held bridge outcomes in a stable order. A row with an unknown outcome code is skipped.
+fn read_pending_results(
+    connection: &Connection,
+) -> Result<Vec<executor::HeldResult>, rusqlite::Error> {
+    let mut statement = connection.prepare(
+        "SELECT request_id, outcome, remote_id FROM pending_results ORDER BY request_id",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(request_id, code, remote_id)| {
+            Some(executor::HeldResult {
+                request_id,
+                outcome: outcome_from_code(&code)?,
+                remote_id,
+            })
+        })
+        .collect())
+}
+
 /// Mirrored accounts in a stable order. With `unconfirmed_only`, accounts whose logout is already
 /// confirmed are left out.
 fn read_accounts(
@@ -996,11 +1413,11 @@ fn read_accounts(
         .filter_map(|body| serde_json::from_str(body).ok())
         .collect())
 }
-fn lock<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()

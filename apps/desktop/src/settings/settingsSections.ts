@@ -19,8 +19,10 @@ export function pluginSettingsSections(plugins: PluginSummary[]): SettingsSectio
 }
 
 export function settingsSections({
-  startupSupported, showUpdates, browserHost, hasAccount, hasTypingShare, hasDiagnostics, hasPlugins = false, extraSections = [],
+  startupSupported, showUpdates, browserHost, hasAccount, hasTypingShare, hasDiagnostics, hasPlugins = false, hasConnectedApps = false, extraSections = [],
 }: {
+  /** Native desktop in self-hosted mode with the connector methods (ux.md §1, §7.1). */
+  hasConnectedApps?: boolean;
   startupSupported: boolean;
   showUpdates: boolean;
   browserHost: boolean;
@@ -43,6 +45,7 @@ export function settingsSections({
     ...(browserHost ? [] : [{ id: "app-lock", label: "App lock" }]),
     ...(hasAccount ? [{ id: "account-billing", label: "Account" }] : []),
     ...(hasTypingShare ? [{ id: "rcs-features", label: "RCS Features" }] : []),
+    ...(hasConnectedApps ? [{ id: "connected-apps", label: "Connected apps" }] : []),
     ...(hasPlugins ? [{ id: "plugins", label: "Plugins" }] : []),
     ...extraSections,
     { id: "advanced", label: "Advanced" },

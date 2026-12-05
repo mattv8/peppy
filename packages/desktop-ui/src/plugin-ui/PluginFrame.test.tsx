@@ -26,3 +26,19 @@ describe("PluginFrame settings variant", () => {
     expect(screen.getByText("Settings body")).toBeInTheDocument();
   });
 });
+
+it("keeps focus in the tablist when a conversation tab frame opens", () => {
+  const tab = document.createElement("button");
+  document.body.append(tab);
+  tab.focus();
+  const { rerender } = render(<PluginFrame pluginId="notes" pluginName="Notes" surface="conversationTab" surfaceId="notes" title="Notes" status="loading" {...handlers()} />);
+  expect(tab).toHaveFocus();
+  rerender(<PluginFrame pluginId="notes" pluginName="Notes" surface="conversationTab" surfaceId="notes" title="Notes" status="ready" {...handlers()} />);
+  expect(tab).toHaveFocus();
+  tab.remove();
+});
+
+it("focuses the title when a view opens", () => {
+  render(<PluginFrame pluginId="notes" pluginName="Notes" surface="view" surfaceId="notes" title="Notes" status="ready" {...handlers()} />);
+  expect(screen.getByRole("heading", { name: "Notes" })).toHaveFocus();
+});

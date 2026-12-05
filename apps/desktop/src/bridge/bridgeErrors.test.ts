@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { errorCode, errorText } from "./bridgeErrors";
+import { CONNECTOR_MANAGED_TEXT, errorCode, errorText } from "./bridgeErrors";
 
 describe("bridge errors", () => {
+  it("explains that the connector device is managed in Connected apps, whatever the native message says", () => {
+    expect(errorText({ code: "connector_managed", message: "raw native text" })).toBe(CONNECTOR_MANAGED_TEXT);
+    expect(CONNECTOR_MANAGED_TEXT).toMatch(/Peppy connector/);
+    expect(CONNECTOR_MANAGED_TEXT).toMatch(/Connected apps/);
+  });
+
   it("explains when message updates pause a native operation", () => {
     expect(errorText({ code: "update-in-progress" })).toBe(
       "Peppy is updating your messages. Try again when it finishes.",

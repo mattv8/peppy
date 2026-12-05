@@ -33,6 +33,8 @@ packages/**
 !packages/generated/**
 !packages/mobile-design/
 !packages/mobile-design/**
+!packages/plugin-sdk/
+!packages/plugin-sdk/**
 !packages/typescript-ast/
 !packages/typescript-ast/**
 apps/desktop/node_modules

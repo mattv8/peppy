@@ -30,6 +30,7 @@ const (
 	envTokenDir      = "PEPPY_CONNECTOR_TOKEN_DIR"
 	envPeerUID       = "PEPPY_CONNECTOR_PEER_UID"
 	envStateDir      = "PEPPY_CONNECTOR_STATE_DIR"
+	envFakeControl   = "PEPPY_CONNECTOR_FAKE_CONTROL" // honoured only with the peppy_fakecontrol tag
 )
 
 // config is the bridge's environment configuration. Values are never logged.
@@ -51,7 +52,8 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	registry.Register(fake.New())
+	fakeNetwork := fake.New()
+	registry.Register(fakeNetwork)
 	srv, err := server.New(server.Config{
 		SocketPath:    cfg.socketPath,
 		TokenDir:      cfg.tokenDir,
@@ -66,6 +68,9 @@ func run() error {
 	defer func() { _ = srv.Close() }()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if err := startFakeControl(ctx, fakeNetwork); err != nil {
+		return err
+	}
 	return srv.Serve(ctx)
 }
 

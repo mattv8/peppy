@@ -1,4 +1,4 @@
-/* Positioned inside the reaction bar's layer, under the bar. */
+/* Positioned in the reaction layer, under the bar. */
 #message-actions-menu,
 #message-action-panel {
   position: absolute;
@@ -8,7 +8,7 @@
   display: flex;
   flex-direction: column;
   width: min(300px, calc(100vw - 16px));
-  min-width: 220px;
+  min-width: 0;
   max-height: min(420px, calc(100vh - 16px));
   padding: 4px;
   overflow: auto;

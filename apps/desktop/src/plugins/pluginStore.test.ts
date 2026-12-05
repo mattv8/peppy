@@ -106,6 +106,16 @@ describe("createPluginStore", () => {
     expect(bridge.plugin_remove).toHaveBeenCalledWith("b.two");
   });
 
+  it("replaces an installed plugin in place and keeps the list order", async () => {
+    const store = createPluginStore(() => ({
+      plugins_list: vi.fn(async () => [summary("a.one"), summary("b.two"), summary("c.three")]),
+      plugin_install: vi.fn(async () => summary("b.two", { version: "2.0.0" })),
+    }));
+    await store.refresh();
+    await store.install("preview-1");
+    expect(store.getState().plugins.map(plugin => [plugin.id, plugin.version])).toEqual([["a.one", "1.0.0"], ["b.two", "2.0.0"], ["c.three", "1.0.0"]]);
+  });
+
   it("does not apply an install that finished after the session changed", async () => {
     const install = deferred<PluginSummary>();
     const store = createPluginStore(() => ({ plugin_install: () => install.promise }));

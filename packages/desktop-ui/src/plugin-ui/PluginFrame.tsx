@@ -52,10 +52,10 @@ export function PluginFrame(props: PluginFrameProps): ReactElement {
   const state = status === "idle" ? "loading" : status;
   const settled = status === "ready" || status === "stopped" || status === "error";
 
-  // ux.md §5: a view or tab takes focus on open at its title. A popover moves focus into its body once the body has settled.
+  // Views take focus at the title; popovers focus their body once settled.
   useEffect(() => {
-    if (openFocused.current || surface === "settings") return;
-    if (surface === "view" || surface === "conversationTab") {
+    if (openFocused.current || surface === "settings" || surface === "conversationTab") return;
+    if (surface === "view") {
       openFocused.current = true;
       titleRef.current?.focus();
       return;

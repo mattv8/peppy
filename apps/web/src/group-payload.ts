@@ -1,4 +1,7 @@
-import type { AttachmentView, ConversationView, DesktopSnapshot, GroupNoticeView, GroupView, MessageStatus, MessageView, MessageWindow, SendDraftInput, SendResultView, TypingSignal } from "@peppy/desktop-ui/bridge-contracts";
+import type { AttachmentView, ConversationView, DesktopSnapshot, GroupNoticeView, GroupView, LocalSearchPage, MessageStatus, MessageView, MessageWindow, SendDraftInput, SendResultView, TypingSignal } from "@peppy/desktop-ui/bridge-contracts";
+type ConversationSource = NonNullable<ConversationView["source"]>;
+type NetworkAccountState = NonNullable<ConversationSource["accountState"]>;
+const NETWORK_ACCOUNT_STATES: readonly NetworkAccountState[] = ["connected", "connecting", "logged_out", "bad_credentials", "paused"];
 
 /**
  * Boundary checks for the group fields the browser worker sends back. Each parser returns a value
@@ -107,11 +110,41 @@ export function normalizeMessageWindow(window: MessageWindow): MessageWindow {
   return { ...window, messages: window.messages.map(normalizeRcsMessage) };
 }
 
-/** Keeps every conversation; drops only a malformed `group` so one bad projection cannot blank the list. Also checks RCS attachment fields. */
+/** Parses a network conversation's source. Returns undefined for anything that is not a complete network source. */
+export function parseConversationSource(value: unknown): ConversationSource | undefined {
+  if (!isRecord(value) || value.kind !== "network") return undefined;
+  const { network, accountId, label, accountState, accountLabel } = value;
+  if (typeof network !== "string" || typeof accountId !== "string" || typeof label !== "string") return undefined;
+  const state = NETWORK_ACCOUNT_STATES.find((item) => item === accountState);
+  return {
+    kind: "network",
+    network,
+    accountId,
+    label,
+    ...(state === undefined ? {} : { accountState: state }),
+    ...(typeof accountLabel === "string" ? { accountLabel } : {}),
+  };
+}
+
+/** Keeps a valid `source`, drops a malformed one alone. Carrier items carry no `source` and stay so. */
+function normalizeSource<T extends object>(item: T): T {
+  if (!("source" in item)) return item;
+  const { source, ...rest } = item as T & { source: unknown };
+  const parsed = parseConversationSource(source);
+  return (parsed ? { ...rest, source: parsed } : rest) as T;
+}
+
+/** Keeps every conversation; drops only a malformed `group` or `source` so one bad projection cannot blank the list. Also checks RCS attachment fields. */
 export function normalizeGroupSnapshot(snapshot: DesktopSnapshot): DesktopSnapshot {
   const checked = normalizeRcsMessages(snapshot);
-  if (!Array.isArray(checked.conversations) || !checked.conversations.some((conversation) => "group" in conversation)) return checked;
-  return { ...checked, conversations: checked.conversations.map(normalizeConversationGroup) };
+  if (!Array.isArray(checked.conversations) || !checked.conversations.some((conversation) => "group" in conversation || "source" in conversation)) return checked;
+  return { ...checked, conversations: checked.conversations.map((conversation) => normalizeSource(normalizeConversationGroup(conversation))) };
+}
+
+/** Checks each search hit's network source; a malformed source is dropped and the hit stays. */
+export function normalizeLocalSearchPage(page: LocalSearchPage): LocalSearchPage {
+  if (!Array.isArray(page.items)) return page;
+  return { ...page, items: page.items.map(normalizeSource) };
 }
 
 function normalizeConversationGroup(conversation: ConversationView): ConversationView {

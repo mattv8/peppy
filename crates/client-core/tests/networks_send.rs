@@ -9,7 +9,7 @@ use peppy_client_core::networks::payload::{
     network_conversation_id, network_message_id,
 };
 use peppy_client_core::networks::send::NetworkSendBegin;
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
 use tempfile::TempDir;
 use uuid::Uuid;
 
@@ -642,4 +642,161 @@ fn an_outgoing_message_projects_the_linked_request_status() {
     assert_eq!(page[0].request_id, Some(request_id));
     assert_eq!(page[0].send_state.as_deref(), Some("sent"));
     assert_eq!(page[0].send_refusal, None);
+}
+
+#[test]
+fn the_connector_lists_only_its_open_unattempted_unexpired_requests_oldest_first() {
+    let mut f = Fixture::new();
+    let first = f.queue("first");
+    let second = f.queue("second");
+    let third = f.queue("third");
+    f.deliver_requests();
+
+    assert_eq!(
+        f.connector.sendable_network_send_requests(10).unwrap(),
+        vec![first.clone(), second.clone(), third.clone()]
+    );
+    assert_eq!(
+        f.connector.sendable_network_send_requests(2).unwrap(),
+        vec![first.clone(), second.clone()],
+        "the limit caps the list"
+    );
+    assert!(matches!(
+        f.connector.begin_network_send_attempt(&first).unwrap(),
+        NetworkSendBegin::Begin(_)
+    ));
+    assert_eq!(
+        f.connector.sendable_network_send_requests(10).unwrap(),
+        vec![second.clone(), third.clone()],
+        "an attempted request is not listed again"
+    );
+    // Requests this connector must never attempt are not listed.
+    let db = f.connector_db();
+    db.execute(
+        "UPDATE network_send_requests SET from_snapshot=1 WHERE request_id=?",
+        [&second],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE network_send_requests SET requested_at_ms=? WHERE request_id=?",
+        params![now_ms() - 700_000, third],
+    )
+    .unwrap();
+    assert!(
+        f.connector
+            .sendable_network_send_requests(10)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_device_that_is_not_the_connector_lists_no_requests() {
+    let mut f = Fixture::new();
+    f.queue("hello");
+    f.deliver_requests();
+    assert!(
+        f.peer
+            .sendable_network_send_requests(10)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_stored_message_resolves_to_its_conversation_ref_and_remote_id_within_its_conversation() {
+    let f = Fixture::new();
+    let message = outgoing(&f.conversation, "m-1", "hi", now_ms(), Uuid::new_v4());
+    let message_id = message.message_id;
+    f.connector.capture_network_message(message).unwrap();
+
+    assert_eq!(
+        f.connector
+            .network_message_remote_ref(f.conversation.conversation_id, message_id)
+            .unwrap(),
+        Some(("chat".to_owned(), "m-1".to_owned()))
+    );
+    let elsewhere = conversation("acct", "other", "Bob", 20);
+    assert_eq!(
+        f.connector
+            .network_message_remote_ref(elsewhere.conversation_id, message_id)
+            .unwrap(),
+        None,
+        "a message is only resolved inside its own conversation"
+    );
+    let unknown = network_message_id("whatsapp", "acct", "chat", "m-404");
+    assert_eq!(
+        f.connector
+            .network_message_remote_ref(f.conversation.conversation_id, unknown)
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn an_expired_unattempted_request_settles_not_sent_on_the_next_pass_without_a_restart() {
+    let mut f = Fixture::new();
+    let request = f.queue("late");
+    f.deliver_requests();
+    f.connector_db()
+        .execute(
+            "UPDATE network_send_requests SET requested_at_ms=? WHERE request_id=?",
+            params![now_ms() - 700_000, request],
+        )
+        .unwrap();
+
+    assert!(
+        f.connector
+            .sendable_network_send_requests(10)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        result_outcomes(&f.connector, &f.vault, &request),
+        vec!["not_sent".to_owned()],
+        "the first pass publishes the expiry"
+    );
+    assert!(
+        f.connector
+            .sendable_network_send_requests(10)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        result_outcomes(&f.connector, &f.vault, &request),
+        vec!["not_sent".to_owned()],
+        "a second pass publishes nothing more"
+    );
+    f.server.upload(&f.connector);
+    f.server.sync(&f.peer);
+    assert_eq!(
+        request_row(&f.peer_db(), &request),
+        ("not_sent".to_owned(), Some("expired".to_owned()), None)
+    );
+}
+
+#[test]
+fn an_attempted_request_is_never_settled_as_expired() {
+    let mut f = Fixture::new();
+    let request = f.queue("in flight");
+    f.deliver_requests();
+    assert!(matches!(
+        f.connector.begin_network_send_attempt(&request).unwrap(),
+        NetworkSendBegin::Begin(_)
+    ));
+    f.connector_db()
+        .execute(
+            "UPDATE network_send_requests SET requested_at_ms=? WHERE request_id=?",
+            params![now_ms() - 700_000, request],
+        )
+        .unwrap();
+
+    assert!(
+        f.connector
+            .sendable_network_send_requests(10)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(result_outcomes(&f.connector, &f.vault, &request).is_empty());
+    assert_eq!(request_row(&f.connector_db(), &request).0, "sending");
 }

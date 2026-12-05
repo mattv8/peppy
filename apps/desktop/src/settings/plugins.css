@@ -91,6 +91,7 @@
 
 /* Add plugin source menu (folder or ZIP) */
 #settings-view .settings-intro-row > .plugins-add-anchor { display: inline-flex; flex: none; }
+#plugins-add { display: inline-flex; align-items: center; gap: 6px; }
 .plugins-add-anchor { position: relative; }
 .plugins-source-menu { position: absolute; top: calc(100% + 4px); right: 0; z-index: 30; display: grid; min-width: 180px; padding: 4px; border: 1px solid var(--peppy-border-strong); border-radius: var(--peppy-control-radius); background: var(--peppy-surface-widget); box-shadow: var(--peppy-shadow-floating); }
 .plugins-source-menu [role="menuitem"] { display: flex; height: 28px; align-items: center; padding: 0 8px; border: 0; border-radius: var(--peppy-control-radius); background: transparent; color: var(--peppy-text-primary); font-size: 13px; text-align: left; }

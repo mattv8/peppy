@@ -23,7 +23,7 @@ use uuid::Uuid;
 use crate::bridge_protocol::{AccountState as WireAccountState, Event, EventKind};
 
 /// Largest attachment stored for download; larger ones are `too_large`.
-const MEDIA_MAX_BYTES: u64 = 32 * 1024 * 1024;
+pub const MEDIA_MAX_BYTES: u64 = 32 * 1024 * 1024;
 /// Largest size a `too_large` attachment may record (core `max_byte_size`).
 const REPORTED_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const ATTACHMENTS_MAX: usize = 16;
@@ -56,8 +56,15 @@ pub enum Stored {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingMedia {
     pub message_id: MessageId,
+    pub network: String,
+    pub account_id: String,
     pub slot: u8,
     pub media_ref: String,
+    pub media_type: String,
+    pub name: String,
+    pub byte_size: u64,
+    pub sent_at_ms: i64,
+    pub imported: bool,
 }
 
 /// The result of applying one event.
@@ -384,8 +391,15 @@ fn message(network: &str, account: &str, wire: MessagePayload) -> Result<Decoded
     for item in wire.attachments {
         media.push(PendingMedia {
             message_id,
+            network: network.to_owned(),
+            account_id: account.to_owned(),
             slot: item.slot,
             media_ref: item.media_ref.clone(),
+            media_type: item.media_type.clone(),
+            name: item.name.clone(),
+            byte_size: item.byte_size,
+            sent_at_ms: wire.sent_at_ms,
+            imported: wire.imported,
         });
         attachments.push(attachment(item)?);
     }

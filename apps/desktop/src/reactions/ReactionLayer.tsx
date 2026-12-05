@@ -10,7 +10,7 @@ import { MessageActions } from "./MessageActions";
 import { ALREADY_REACTION_COPY, pickAnnouncement, withFirstEmojiNote } from "./announcements";
 import { QUICK_REACTIONS } from "./emoji";
 import { ReactionCapture } from "./ReactionCapture";
-import { BAR_OVERHANG, barMetrics, placeReactionBar, type ReactionPlacement } from "./placement";
+import { BAR_OVERHANG, barMetrics, placeReactionBar, surfaceLeft, type ReactionPlacement } from "./placement";
 import type { ReactionTargetControls } from "./useReactionTarget";
 
 export type BarNotice = "offline" | "update-needed" | "unconfirmed" | "busy";
@@ -27,6 +27,8 @@ const NOTICE_ICON: Record<BarNotice, typeof Clock> = { offline: WifiOff, "update
 
 /** Which bar a message gets: nothing, a route with buttons, or a route with a pill instead of buttons. */
 export function barViewFor(message: MessageView, reactionSupport: ReactionSupport | undefined, routeOffline: boolean): BarView | undefined {
+  // Network messages show the bar for Reply and plugin actions only; their emoji picks are never sent.
+  if (message.network) return { route: "native" };
   if (message.reactable) {
     const route = message.reactable;
     if (routeOffline) return { route, notice: "offline" };
@@ -40,7 +42,7 @@ export function barViewFor(message: MessageView, reactionSupport: ReactionSuppor
 
 /** Only a message that can take a reaction, or that is on a route that needs a phone update, shows the bar. */
 export function isReactionEligible(message: MessageView, reactionSupport: ReactionSupport | undefined): boolean {
-  return Boolean(message.reactable) || (reactionSupport === "needs_phone_update" && message.transport === "rcs");
+  return Boolean(message.reactable) || Boolean(message.network) || (reactionSupport === "needs_phone_update" && message.transport === "rcs");
 }
 
 /**
@@ -191,10 +193,12 @@ export function MessageReactionLayer({ reaction, barRef, messages, reactionSuppo
   const message = target ? messages.get(target.messageId) : undefined;
   const [mode, setMode] = useState<"quick" | "capture">("quick");
   const [placement, setPlacement] = useState<ReactionPlacement | null>(null);
+  const [clampedLeft, setClampedLeft] = useState<number>();
   const [quickCount, setQuickCount] = useState<number>(QUICK_REACTIONS.length);
   const [compactReply, setCompactReply] = useState(false);
   const [rovingIndex, setRovingIndex] = useState<number>();
   const [actionsOpen, setActionsOpen] = useState(false);
+  const [actionPanelOpen, setActionPanelOpen] = useState(false);
   const returnFocus = useRef<HTMLElement | null>(null);
   const focusMoreAfterBack = useRef(false);
   const focusedKeyboardOpen = useRef("");
@@ -211,7 +215,9 @@ export function MessageReactionLayer({ reaction, barRef, messages, reactionSuppo
   const selected = message && route === "native" ? nativeSelection(message) : undefined;
   const hidden = !target || !message || !view || !placement || reaction.selecting;
   const targetKey = target ? `${target.messageId}:${target.origin}` : "";
-  const quick = QUICK_REACTIONS.slice(0, quickCount);
+  // Network messages take no emoji picks, so their bar has no quick row and no More emoji.
+  const emojiPicks = !message?.network;
+  const quick = emojiPicks ? QUICK_REACTIONS.slice(0, quickCount) : [];
   const selectedQuick = selected ? quick.findIndex(({ emoji }) => emoji === selected) : -1;
   // Quick slots start after Reply when Reply is shown, so the first quick emoji is slot 0 without it.
   const firstQuick = replyOffered ? REPLY_SLOT + 1 : REPLY_SLOT;
@@ -223,6 +229,7 @@ export function MessageReactionLayer({ reaction, barRef, messages, reactionSuppo
     setPlacement(null);
     setRovingIndex(undefined);
     setActionsOpen(false);
+    setActionPanelOpen(false);
     returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   }, [targetKey]);
 
@@ -259,6 +266,12 @@ export function MessageReactionLayer({ reaction, barRef, messages, reactionSuppo
   }, [replyOffered, coarse, message, mode, target]);
 
   useLayoutEffect(() => { measure(); }, [measure]);
+
+  useLayoutEffect(() => {
+    if (!placement || hidden || !barRef.current) return;
+    const width = barRef.current.getBoundingClientRect().width || barRef.current.offsetWidth;
+    setClampedLeft(surfaceLeft(placement.left, width, window.innerWidth));
+  }, [placement, hidden, barRef, quickCount, compactReply, mode, notice, pluginActions]);
 
   useEffect(() => {
     if (!target) return undefined;
@@ -398,13 +411,24 @@ export function MessageReactionLayer({ reaction, barRef, messages, reactionSuppo
   const compact = quickCount < QUICK_REACTIONS.length;
   const busy = isInFlight(message.id);
   const moreIndex = quick.length + firstQuick;
-  const actionsIndex = moreIndex + 1;
+  const actionsIndex = emojiPicks ? moreIndex + 1 : moreIndex;
   const actionGroups = pluginActions ? messageActionGroups(pluginActions.plugins) : [];
 
-  return createPortal(<div id="message-reaction-layer" data-reaction-layer style={{ left: placement.left, top: placement.top }}>
+  return createPortal(<div
+    ref={barRef}
+    id="message-reaction-layer"
+    data-reaction-layer
+    style={{ left: clampedLeft ?? placement.left, top: placement.top }}
+    onPointerEnter={reaction.keepOpen}
+    onPointerLeave={() => { if (mode === "quick" && !actionPanelOpen) reaction.scheduleClose(); }}
+    onBlur={(event) => {
+      const next = event.relatedTarget;
+      if (next instanceof Node && !barRef.current?.contains(next)) reaction.close();
+    }}
+  >
     <div
-      ref={barRef}
       id="message-reaction-bar"
+      style={{ visibility: actionPanelOpen ? "hidden" : undefined, maxWidth: "calc(100vw - 16px)", boxSizing: "border-box", overflowX: "auto" }}
       data-reaction-bar={message.id}
       data-reaction-mode={notice ? "notice" : mode}
       data-reaction-route={route}
@@ -415,12 +439,6 @@ export function MessageReactionLayer({ reaction, barRef, messages, reactionSuppo
       role={notice ? undefined : "toolbar"}
       aria-label={notice ? undefined : toolbarLabel(route, message, target.article, nameOf, replyOffered && mode === "quick")}
       onKeyDown={onBarKeyDown}
-      onPointerEnter={reaction.keepOpen}
-      onPointerLeave={() => { if (mode === "quick") reaction.scheduleClose(); }}
-      onBlur={(event) => {
-        const next = event.relatedTarget;
-        if (next instanceof Node && !barRef.current?.contains(next)) reaction.close();
-      }}
     >
       {notice && Icon && <span data-reaction-bar-notice={notice}><Icon size={12} aria-hidden />{NOTICE_COPY[notice]}</span>}
       {!notice && mode === "capture" && <ReactionCapture
@@ -461,7 +479,7 @@ export function MessageReactionLayer({ reaction, barRef, messages, reactionSuppo
           onFocus={() => setRovingIndex(index + firstQuick)}
           onClick={() => choose(emoji, false)}
         >{emoji}</button>)}
-        <button
+        {emojiPicks && <button
           type="button"
           data-reaction-more
           aria-label="More emoji"
@@ -471,9 +489,10 @@ export function MessageReactionLayer({ reaction, barRef, messages, reactionSuppo
           tabIndex={moreIndex === tabStop ? 0 : -1}
           onFocus={() => setRovingIndex(moreIndex)}
           onClick={() => { if (!writesPaused) setMode("capture"); }}
-        ><SmilePlus size={18} aria-hidden /></button>
+        ><SmilePlus size={18} aria-hidden /></button>}
         {pluginActions && actionGroups.length > 0 && <>
-          <span data-reaction-divider aria-hidden />
+          {/* Reply already ends with a divider when a network bar has no emoji picks. */}
+          {emojiPicks && <span data-reaction-divider aria-hidden />}
           <button
             type="button"
             data-reaction-actions
@@ -487,7 +506,10 @@ export function MessageReactionLayer({ reaction, barRef, messages, reactionSuppo
             onFocus={() => setRovingIndex(actionsIndex)}
             onClick={() => { if (!writesPaused) setActionsOpen(open => !open); }}
           ><Ellipsis size={18} aria-hidden /></button>
-          {actionsOpen && <MessageActions
+        </>}
+      </>}
+    </div>
+    {actionsOpen && pluginActions && <MessageActions
             groups={actionGroups}
             plugins={pluginActions.plugins}
             messageId={message.id}
@@ -498,13 +520,16 @@ export function MessageReactionLayer({ reaction, barRef, messages, reactionSuppo
               setActionsOpen(false);
               requestAnimationFrame(() => barRef.current?.querySelector<HTMLElement>("[data-reaction-actions]")?.focus());
             }}
-            onClose={() => close(true)}
+            onPanelOpen={() => { reaction.keepOpen(); setActionPanelOpen(true); }}
+            anchorLeft={clampedLeft ?? placement.left}
+            anchorTop={placement.top}
+            onClose={() => {
+              reaction.close();
+              if (target.article.isConnected) reaction.restoreFocus(target.article);
+            }}
             onOpenSettings={pluginActions.onOpenSettings}
             onRemove={pluginActions.onRemove}
             announce={announce}
           />}
-        </>}
-      </>}
-    </div>
   </div>, document.body);
 }

@@ -37,7 +37,12 @@ url.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 
+[features]
+# Test seams for the media pipeline and the runtime. Enabled for this crate's own tests.
+test-support = ["peppy-gateway-simulator/test-support"]
+
 [dev-dependencies]
+peppy-connector = { path = ".", features = ["test-support"] }
 # Paused-clock tests for login long polls and socket deadlines.
 tokio = { workspace = true, features = ["fs", "io-util", "net", "sync", "test-util", "time"] }
 peppy-crypto.workspace = true

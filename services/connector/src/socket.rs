@@ -61,8 +61,18 @@ pub enum BridgeInbound {
     LoginStep(LoginStepFrame),
     Account(wire::AccountState),
     SendResult(SendResult),
+    MediaChunk(MediaChunkInbound),
+    MediaError(wire::MediaError),
     /// The connection ended, or the bridge sent something the protocol forbids after handshake.
     Closed,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct MediaChunkInbound {
+    pub fetch_id: Uuid,
+    pub offset: u64,
+    pub data_base64: Zeroizing<String>,
+    pub last: bool,
 }
 
 /// Why a socket operation failed.
@@ -286,7 +296,7 @@ async fn read_frame(reader: &mut OwnedReadHalf) -> Result<Frame, BridgeError> {
     if length == 0 || length > MAX_FRAME_BYTES {
         return Err(FrameError::BadLength(length).into());
     }
-    let mut body = vec![0_u8; length];
+    let mut body = Zeroizing::new(vec![0_u8; length]);
     timeout(FRAME_BODY_TIMEOUT, reader.read_exact(&mut body))
         .await
         .map_err(|_| BridgeError::Timeout)?
@@ -413,6 +423,13 @@ fn inbound_item(frame: Frame, tracking: &Mutex<Tracking>) -> Step {
             Step::Deliver(BridgeInbound::Account(state))
         }
         Body::SendResult(result) => Step::Deliver(BridgeInbound::SendResult(result)),
+        Body::MediaChunk(chunk) => Step::Deliver(BridgeInbound::MediaChunk(MediaChunkInbound {
+            fetch_id: chunk.fetch_id,
+            offset: chunk.offset,
+            data_base64: Zeroizing::new(chunk.data_base64),
+            last: chunk.last,
+        })),
+        Body::MediaError(error) => Step::Deliver(BridgeInbound::MediaError(error)),
         Body::Error(error) => {
             if let Some(to) = reply_to {
                 resolve_logout(
@@ -572,5 +589,21 @@ impl BridgeHandle {
     /// Added beyond the seam: one `send` frame. The result arrives as `BridgeInbound::SendResult`.
     pub async fn send_message(&self, send: wire::Send) -> Result<(), BridgeError> {
         self.send(Body::Send(send)).await
+    }
+
+    pub async fn send_media_fetch(&self, fetch: wire::MediaFetch) -> Result<(), BridgeError> {
+        self.send(Body::MediaFetch(fetch)).await
+    }
+
+    pub(crate) fn try_cancel_media(&self, fetch_id: Uuid) {
+        let frame = Frame {
+            id: Uuid::new_v4(),
+            reply_to: None,
+            body: Body::MediaCancel(wire::MediaCancel { fetch_id }),
+        };
+        if let Ok(bytes) = wire::encode(&frame) {
+            let (done, _) = oneshot::channel();
+            let _ = self.outbound.try_send(Outbound { bytes, done });
+        }
     }
 }

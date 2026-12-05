@@ -2299,6 +2299,7 @@ dependencies = [
  "libc",
  "libsodium-rs",
  "peppy-client-core",
+ "peppy-connector",
  "peppy-crypto",
  "peppy-desktop-api",
  "peppy-domain",

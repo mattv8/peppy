@@ -16,7 +16,7 @@ import { validateAccountUrl } from "./account-navigation";
 import { beginHostedAuthorization, fetchHostedWebConfig } from "./newhosted-app-auth";
 import { appSessionRenewal } from "./app-session-renewal";
 import { inlineMediaType, safeSuggestedFilename } from "./attachment-safety";
-import { groupDraftFields, normalizeGroupSnapshot, normalizeMessageWindow, parseSendResult, parseTypingSignal } from "./group-payload";
+import { groupDraftFields, normalizeGroupSnapshot, normalizeLocalSearchPage, normalizeMessageWindow, parseSendResult, parseTypingSignal } from "./group-payload";
 
 /** Runs a bridge call whose input validation may throw, reporting the failure as a rejected promise. */
 function callChecked<T>(call: () => Promise<T>): Promise<T> {
@@ -49,6 +49,7 @@ const MAX_ADMIN_PASSWORD_BYTES = 1024;
 const IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
 const CONVERSATION_FOLDERS: readonly ConversationFolder[] = ["inbox", "archived", "spam"];
 const NOTIFICATION_PERSISTENCE_KEY = "peppy.notification-persistence";
+const NETWORK_READ_ONLY_REASON = "Network conversations are read-only in the browser.";
 let activeSecretDialog: (() => void) | undefined;
 let capturedInviteLink = captureInviteLink();
 
@@ -339,6 +340,8 @@ export class BrowserBridge implements DesktopBridge {
   private readonly blobUrls = new Set<string>();
   private readonly mediaBlobUrls = new Map<string, { attachmentId: string; byteSize: number }>();
   private readonly banners = new Set<Notification>();
+  /** Network conversation ids seen in snapshots. Sends to them are refused before the worker. */
+  private readonly networkConversationIds = new Set<string>();
   private notificationContext?: { view: "conversations" | "notifications" | "settings" | "contacts"; conversationId?: string };
   private accountUrl?: string;
   private enrollmentMode: "community" | "hosted" = "community";
@@ -511,9 +514,14 @@ export class BrowserBridge implements DesktopBridge {
       ...(conversationId ? { conversationId } : {}),
       ...(historyFromMessageId ? { historyFromMessageId } : {}),
       ...(options?.metadataOnly === undefined ? {} : { metadataOnly: options.metadataOnly }),
-    }).then(normalizeGroupSnapshot);
+    }).then(normalizeGroupSnapshot).then(snapshot => {
+      for (const conversation of snapshot.conversations ?? []) {
+        if (conversation.source !== undefined) this.networkConversationIds.add(conversation.id);
+      }
+      return snapshot;
+    });
   }
-  public search_local(input: LocalSearchRequest): Promise<LocalSearchPage> { return this.call("search_local", input); }
+  public search_local(input: LocalSearchRequest): Promise<LocalSearchPage> { return this.call<LocalSearchPage>("search_local", input).then(normalizeLocalSearchPage); }
   public advance_search_index(input?: { budgetRows?: number }): Promise<SearchIndexProgress> { return this.call("advance_search_index", input ?? {}); }
   /** Query-free: each command forwards only the operation or attempt identity, never extra renderer fields. */
   public get_history_search(): Promise<HistorySearchSnapshot> { return this.call("get_history_search"); }
@@ -522,7 +530,12 @@ export class BrowserBridge implements DesktopBridge {
   public load_message_window(input: MessageWindowRequest): Promise<MessageWindow> { return this.call<MessageWindow>("load_message_window", input).then(normalizeMessageWindow); }
   public load_history(conversationId: string, beforeMessageId: string): Promise<HistoryPage> { return this.call("load_history", { conversationId, beforeMessageId }); }
   public save_draft(input: DraftInput): Promise<Draft> { return callChecked(() => this.call<Draft>("save_draft", { input: { ...input, ...groupDraftFields(input) } })); }
-  public send_draft(input: SendDraftInput): Promise<SendResultView> { return callChecked(() => this.call<unknown>("send_draft", { input: { ...input, ...groupDraftFields(input) } }).then(parseSendResult)); }
+  public send_draft(input: SendDraftInput): Promise<SendResultView> {
+    return callChecked(() => {
+      if (this.networkConversationIds.has(input.conversationId)) throw new Error(NETWORK_READ_ONLY_REASON);
+      return this.call<unknown>("send_draft", { input: { ...input, ...groupDraftFields(input) } }).then(parseSendResult);
+    });
+  }
   public discard_draft(input: { id: string; conversationId: string; expectedRevision: string }): Promise<void> { return this.call("discard_draft", { input }); }
   public send_again(input: { messageId: string; gatewayId: string; simId: string }): Promise<{ messageId: string }> { return this.call("send_again", input); }
   public mark_seen(visibleMessageIds: string[]): Promise<void> { return this.call("mark_seen", { visibleMessageIds }); }

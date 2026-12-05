@@ -8,7 +8,7 @@ require 'tempfile'
 require 'yaml'
 
 ROOT = File.expand_path('..', __dir__)
-VALIDATION_JOBS = %w[changes source-audit workflow-security version release-tooling release-macos-tooling development-tools rust integration-build integration frontend desktop desktop-windows-build desktop-windows-check desktop-windows desktop-updater android google-messages-go swift-bindings container-image development-artifacts].freeze
+VALIDATION_JOBS = %w[changes source-audit workflow-security version release-tooling release-macos-tooling development-tools rust integration-build integration frontend desktop desktop-windows-build desktop-windows-check desktop-windows desktop-updater android google-messages-go connector-bridge swift-bindings container-image development-artifacts].freeze
 PUBLICATION_JOBS = %w[publish-prerelease publish-prerelease-android publish-production-server publish-production-relay publish-production-mcp notify-hosted-production stable-release].freeze
 FULL_MATRIX = [{ 'os' => 'ubuntu-24.04', 'index' => 1, 'count' => 1 }, { 'os' => 'macos-15', 'index' => 1, 'count' => 1 }].freeze
 LINUX_MATRIX = [{ 'os' => 'ubuntu-24.04', 'index' => 1, 'count' => 1 }].freeze
@@ -94,7 +94,7 @@ updater_cache = rust_cache_with.call(updater, 'desktop-updater')
 fail!('desktop and desktop-updater must share the desktop Rust cache key') unless desktop_cache['shared-key'] == '${{ matrix.os }}-desktop' && updater_cache['shared-key'] == '${{ matrix.os }}-desktop'
 fail!('desktop Rust caches must not set key alongside shared-key') if desktop_cache.key?('key') || updater_cache.key?('key')
 fail!('desktop-updater Rust cache must be restore-only') unless updater_cache['save-if'] == false
-updater_cargo_runs = updater.fetch('steps').map { |step| step['run'] }.compact.select { |run| run.include?('cargo ') }
+updater_cargo_runs = updater.fetch('steps').map { |step| step['run'] }.compact.select { |run| run.include?('cargo ') && !run.start_with?('cargo fetch --locked --manifest-path crates/plugin-runtime/guest') }
 fail!('desktop-updater must run cargo check before cargo test covering the library, binaries and updates:: tests') unless updater_cargo_runs == [
   'cargo check --locked --no-default-features --manifest-path apps/desktop/src-tauri/Cargo.toml',
   'bash .github/scripts/run-selected-tests.sh prefix updates:: -- cargo test --locked --no-default-features --manifest-path apps/desktop/src-tauri/Cargo.toml --lib --bins updates::'
@@ -177,6 +177,7 @@ required_scopes = {
   'desktop-updater' => 'desktop',
   'android' => 'android',
   'google-messages-go' => 'android',
+  'connector-bridge' => 'connector',
   'swift-bindings' => 'swift_bindings',
   'container-image' => 'container_image',
   'development-artifacts' => 'development_artifacts'

@@ -12,6 +12,8 @@ rust_shared:
   - 'crates/client-core/**'
   - 'crates/hosted-api/**'
   - 'crates/hosted-client/**'
+  - 'crates/egress-policy/**'
+  - 'crates/worker-custody/**'
 
 rust_mobile:
   - 'crates/mobile-bindings/**'
@@ -19,6 +21,9 @@ rust_mobile:
 rust_desktop:
   - 'crates/desktop-api/**'
   - 'crates/tauri-command-manifest/**'
+  - 'crates/plugin-api/**'
+  - 'crates/plugin-package/**'
+  - 'crates/plugin-runtime/**'
 
 rust_browser:
   - 'crates/browser-bindings/**'
@@ -32,6 +37,9 @@ rust_server:
   - 'crates/tester-crypto/**'
   - 'packages/contracts/**'
   - 'packages/generated/**'
+
+connector:
+  - 'services/connector/**'
 
 android_bindings:
   - 'apps/android/app/src/main/java/uniffi/**'
@@ -118,9 +126,14 @@ unclassified:
   - '!crates/client-core/**'
   - '!crates/hosted-api/**'
   - '!crates/hosted-client/**'
+  - '!crates/egress-policy/**'
+  - '!crates/worker-custody/**'
   - '!crates/mobile-bindings/**'
   - '!crates/desktop-api/**'
   - '!crates/tauri-command-manifest/**'
+  - '!crates/plugin-api/**'
+  - '!crates/plugin-package/**'
+  - '!crates/plugin-runtime/**'
   - '!crates/browser-bindings/**'
   - '!crates/hosted-onboarding/**'
   - '!crates/tester-crypto/**'
@@ -128,6 +141,7 @@ unclassified:
   - '!services/push-relay/**'
   - '!services/gateway-simulator/**'
   - '!services/mcp/**'
+  - '!services/connector/**'
   - '!packages/contracts/**'
   - '!packages/generated/**'
   - '!apps/desktop/**'

@@ -3,13 +3,14 @@ import { createRef } from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MessageView, ReactionRoute } from "@peppy/desktop-ui/bridge-contracts";
-import { MessageReactionLayer } from "./ReactionLayer";
+import { MessageReactionLayer, type MessagePluginActions } from "./ReactionLayer";
 import type { ReactionTarget, ReactionTargetControls } from "./useReactionTarget";
 
 // jsdom lays out nothing, so every rect is zero and the real placement would hide the bar.
+const mockedPlacement = vi.hoisted(() => ({ left: 16 }));
 vi.mock("./placement", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./placement")>()),
-  placeReactionBar: () => ({ left: 16, top: 16, placement: "above" as const }),
+  placeReactionBar: () => ({ left: mockedPlacement.left, top: 16, placement: "above" as const }),
 }));
 
 let list: HTMLElement;
@@ -27,11 +28,33 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   list.remove();
+  mockedPlacement.left = 16;
 });
 
 function messageView(overrides: Partial<MessageView>): MessageView {
   return { id: "m1", sender: "other", transport: "rcs", reactable: "native", ...overrides } as MessageView;
 }
+
+describe("reaction bar viewport placement", () => {
+  it.each([false, true])("keeps the bar inside the window with plugin actions: %s", (withActions) => {
+    const originalWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1100 });
+    mockedPlacement.left = 796;
+    const width = withActions ? 320 : 290;
+    const offsetWidth = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(width);
+    const pluginActions: MessagePluginActions = {
+      plugins: [{ id: "notes", name: "Notes", version: "1", state: "enabled", permissions: [], origins: [], contributes: { messageActions: [{ id: "save", title: "Save" }] }, installedAt: "", updatedAt: "", treeHash: "" }],
+      calls: { render: vi.fn(), reload: vi.fn(), action: vi.fn() },
+      onOpenConversation: vi.fn(), onOpenSettings: vi.fn(), onRemove: vi.fn(),
+    };
+    const { bar } = renderBar({ pluginActions: withActions ? pluginActions : undefined });
+    const left = parseFloat(bar.parentElement!.style.left);
+    expect(left).toBeGreaterThanOrEqual(8);
+    expect(left + width).toBeLessThanOrEqual(1092);
+    offsetWidth.mockRestore();
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: originalWidth });
+  });
+});
 
 function controls(target: ReactionTarget): ReactionTargetControls {
   return { target, selecting: false, reveal: vi.fn(), close: vi.fn(), keepOpen: vi.fn(), scheduleClose: vi.fn(), restoreFocus: vi.fn() };
@@ -45,9 +68,10 @@ type BarOptions = {
   selected?: string;
   listWidth?: number;
   canReply?: boolean;
+  pluginActions?: MessagePluginActions;
 };
 
-function renderBar({ route = "native", sender = "other", writesPaused = false, origin = "pointer", selected, listWidth = 771, canReply = true }: BarOptions = {}) {
+function renderBar({ route = "native", sender = "other", writesPaused = false, origin = "pointer", selected, listWidth = 771, canReply = true, pluginActions }: BarOptions = {}) {
   // The bar sizes itself from the list's width, so the list reports one.
   list.getBoundingClientRect = () => ({ top: 0, bottom: 800, left: 0, right: listWidth, width: listWidth, height: 800, x: 0, y: 0, toJSON() {} });
   const message = messageView({
@@ -71,9 +95,49 @@ function renderBar({ route = "native", sender = "other", writesPaused = false, o
     onSubmit={onSubmit}
     onReply={onReply}
     canReply={canReply}
+    pluginActions={pluginActions}
   />);
   return { reaction, onReply, onSubmit, bar: document.getElementById("message-reaction-bar")! };
 }
+
+describe("message action result", () => {
+  it.each(["Escape", "Close"])("hides the toolbar and returns focus to the message on %s", async (dismiss) => {
+    const article = list.querySelector<HTMLElement>("article")!;
+    article.tabIndex = 0;
+    const reactionActions: MessagePluginActions = {
+      plugins: [{ id: "notes", name: "Notes", version: "1", state: "enabled", permissions: [], origins: [], contributes: { messageActions: [{ id: "save", title: "Save" }] }, installedAt: "", updatedAt: "", treeHash: "" }],
+      calls: { render: vi.fn(), reload: vi.fn(), action: vi.fn().mockResolvedValue({ status: "stopped", reason: "timeout" }) },
+      onOpenConversation: vi.fn(), onOpenSettings: vi.fn(), onRemove: vi.fn(),
+    };
+    const { reaction, bar } = renderBar({ pluginActions: reactionActions });
+    vi.mocked(reaction.restoreFocus).mockImplementation(node => node.focus());
+    fireEvent.click(screen.getByRole("button", { name: "More actions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Save" }));
+    const panel = await screen.findByRole("dialog", { name: "Save (Notes)" });
+    expect(bar).not.toContainElement(panel);
+    expect(bar).not.toBeVisible();
+    const reload = screen.getByRole("button", { name: "Reload" });
+    expect(reload).toHaveClass("secondary-button");
+    expect(reload.matches("#message-reaction-bar > button")).toBe(false);
+    if (dismiss === "Escape") fireEvent.keyDown(panel, { key: "Escape" });
+    else fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(reaction.restoreFocus).toHaveBeenCalledWith(article);
+    expect(article).toHaveFocus();
+  });
+});
+
+describe("reaction bar on a network message", () => {
+  it("keeps Reply and drops the emoji picks", () => {
+    const message = { id: "m1", sender: "other", network: "whatsapp" } as MessageView;
+    list.getBoundingClientRect = () => ({ top: 0, bottom: 800, left: 0, right: 771, width: 771, height: 800, x: 0, y: 0, toJSON() {} });
+    const reaction = controls({ messageId: "m1", article: list.querySelector<HTMLElement>("article")!, origin: "pointer" });
+    render(<MessageReactionLayer reaction={reaction} barRef={createRef<HTMLDivElement>()} messages={new Map([["m1", message]])} routeOffline={false} nameOf={() => "Alex"} announce={vi.fn()} isInFlight={() => false} onSubmit={vi.fn(async () => undefined)} onReply={vi.fn()} canReply />);
+    const bar = document.getElementById("message-reaction-bar")!;
+    expect(bar.querySelector("[data-reaction-reply]")).toHaveAccessibleName("Reply to Alex");
+    expect(bar.querySelector("[data-reaction-quick]")).toBeNull();
+    expect(bar.querySelector("[data-reaction-more]")).toBeNull();
+  });
+});
 
 describe("reaction bar Reply", () => {
   it("puts Reply first, then the divider and the quick emoji, on the native route", () => {
