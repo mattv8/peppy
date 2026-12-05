@@ -570,12 +570,18 @@ class ComposeDevelopmentTests(unittest.TestCase):
                 env["PEPPY_CONNECTOR_CORE_IMAGE"] = core
             self.assertNotEqual(self.render("docker-compose.yml", "infra/compose/compose.connector.yml", **env).returncode, 0)
 
-        legacy = self.render("docker-compose.yml", "infra/compose/compose.connector.yml", PEPPY_CONNECTOR_IMAGE="legacy:test", PEPPY_CONNECTOR_CORE_IMAGE="core:test")
-        self.assertEqual(legacy.returncode, 0, legacy.stderr)
-        legacy_services = json.loads(legacy.stdout)["services"]
-        self.assertEqual(legacy_services["connector"]["image"], "core:test")
-        self.assertEqual(legacy_services["connector-state-init"]["image"], "core:test")
-        self.assertEqual(legacy_services["connector-bridge"]["image"], "legacy:test")
+        for bridge_override in ({}, {"PEPPY_CONNECTOR_BRIDGE_IMAGE": ""}):
+            with self.subTest(bridge_override=bridge_override):
+                legacy = self.render(
+                    "docker-compose.yml", "infra/compose/compose.connector.yml",
+                    PEPPY_CONNECTOR_IMAGE="legacy:test", PEPPY_CONNECTOR_CORE_IMAGE="core:test",
+                    **bridge_override,
+                )
+                self.assertEqual(legacy.returncode, 0, legacy.stderr)
+                legacy_services = json.loads(legacy.stdout)["services"]
+                self.assertEqual(legacy_services["connector"]["image"], "core:test")
+                self.assertEqual(legacy_services["connector-state-init"]["image"], "core:test")
+                self.assertEqual(legacy_services["connector-bridge"]["image"], "legacy:test")
 
         selected = self.render(
             "docker-compose.yml", "infra/compose/compose.connector.yml",
@@ -592,19 +598,21 @@ class ComposeDevelopmentTests(unittest.TestCase):
         )
         self.assertNotEqual(missing_build_ref.returncode, 0)
         missing_bridge = self.render(
-            "docker-compose.yml", "infra/compose/compose.connector.yml", "infra/compose/compose.connector-build.yml",
+            "docker-compose.yml", "infra/compose/compose.connector.yml",
             PEPPY_CONNECTOR_CORE_IMAGE="core:test",
         )
         self.assertNotEqual(missing_bridge.returncode, 0)
 
         built = self.render(
             "docker-compose.yml", "infra/compose/compose.connector.yml",
-            "infra/compose/compose.connector-build.yml", PEPPY_CONNECTOR_IMAGE="peppy-connector:local",
-            PEPPY_CONNECTOR_CORE_IMAGE="peppy-connector:local",
+            "infra/compose/compose.connector-build.yml",
+            PEPPY_CONNECTOR_CORE_IMAGE="core:test",
         )
         self.assertEqual(built.returncode, 0, built.stderr)
+        built_services = json.loads(built.stdout)["services"]
         for name in ("connector", "connector-bridge", "connector-state-init"):
-            self.assertEqual(json.loads(built.stdout)["services"][name]["image"], "peppy-connector:local")
+            self.assertEqual(built_services[name]["image"], "peppy-connector:local")
+            self.assertEqual(built_services[name]["build"]["dockerfile"], "infra/docker/connector.Dockerfile")
 
     def test_connector_bridge_is_health_checked_without_gating_the_api(self):
         result = self.render(

@@ -54,9 +54,9 @@ an explicit nonempty core reference, including when using the local build overla
 
 Migrating from `PEPPY_CONNECTOR_IMAGE`: set the core to the independently verified Peppy core
 image, and set the bridge to the previously used image after verifying it. The legacy variable
-is accepted only as a bridge fallback when the new bridge variable is unset or empty. If neither
-bridge variable is set, or the core variable is empty or unset, Compose fails during interpolation,
-even when the build overlay replaces the image. Remove the legacy setting after migration.
+is accepted only as a bridge fallback when the new bridge variable is unset or empty. Without the
+build overlay, Compose rejects the configuration if neither bridge variable has a value. Remove
+the legacy setting after migration.
 
 If you return to the old Compose file, restore its single `PEPPY_CONNECTOR_IMAGE` setting. That
 layout uses the same image for the initializer, worker, and bridge, so it requires an image
@@ -65,10 +65,11 @@ trusted with core secrets.
 An older bridge cannot open a store upgraded to bridge schema 3. Keep the store and key if a
 downgrade fails. Removing either would lose the durable send history and pending cleanup state.
 
-To build the image locally, add the build overlay. It tags the image `peppy-connector:local`:
+To build the image locally, add the build overlay. It supplies `peppy-connector:local` for all
+connector services, so no bridge image variable is needed:
 
 ```sh
-PEPPY_CONNECTOR_CORE_IMAGE=peppy-connector:local PEPPY_CONNECTOR_BRIDGE_IMAGE=peppy-connector:local \
+PEPPY_CONNECTOR_CORE_IMAGE=peppy-connector:local \
   docker compose -f docker-compose.yml -f infra/compose/compose.connector.yml \
   -f infra/compose/compose.connector-build.yml build
 ```
@@ -246,7 +247,7 @@ rollback; do not roll images back first and thereby disable the cleanup machiner
 ## Verify
 
 ```sh
-PEPPY_CONNECTOR_CORE_IMAGE=peppy-connector:local PEPPY_CONNECTOR_BRIDGE_IMAGE=peppy-connector:local \
+PEPPY_CONNECTOR_CORE_IMAGE=peppy-connector:local \
   docker compose -f docker-compose.yml -f infra/compose/compose.connector.yml \
   -f infra/compose/compose.connector-build.yml config --quiet
 bash infra/docker/test-connector-image.sh peppy-connector:local
