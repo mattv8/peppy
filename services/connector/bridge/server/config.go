@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"syscall"
+	"time"
 
 	"github.com/mattv8/peppy/services/connector/bridge/protocol"
 )
@@ -55,6 +56,8 @@ type Server struct {
 	// observeWrite is a test hook. It sees each media chunk frame after the writer has finished
 	// with its buffer, and the buffer is already zeroed.
 	observeWrite func(encoded []byte, sensitive bool)
+	startupWait  time.Duration
+	startupGrace time.Duration
 }
 
 // New validates the configuration, checks the socket directory and binds the socket.
@@ -122,7 +125,9 @@ func (s *Server) Serve(ctx context.Context) error {
 			}
 			return err
 		}
-		s.handle(ctx, conn)
+		if err := s.handle(ctx, conn); err != nil {
+			return err
+		}
 	}
 }
 

@@ -49,7 +49,7 @@ var (
 
 // handle serves one connection. It sends nothing to a peer whose UID does not match. The
 // connection is closed when ctx ends, which unblocks any read in progress.
-func (s *Server) handle(ctx context.Context, conn *net.UnixConn) {
+func (s *Server) handle(ctx context.Context, conn *net.UnixConn) error {
 	done := make(chan struct{})
 	defer close(done)
 	defer conn.Close()
@@ -62,13 +62,13 @@ func (s *Server) handle(ctx context.Context, conn *net.UnixConn) {
 	}()
 	uid, err := peerUID(conn)
 	if err != nil || uid != s.cfg.PeerUID {
-		return
+		return nil
 	}
 	sess, err := s.authenticate(ctx, conn)
 	if err != nil {
-		return
+		return nil
 	}
-	sess.run()
+	return sess.run()
 }
 
 // authenticate reads hello within helloTimeout, consumes the boot token, opens the stores and

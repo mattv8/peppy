@@ -54,6 +54,68 @@ func TestLogoutSuccessRepliesOnceWithLoggedOutState(t *testing.T) {
 	expectNoFrame(t, conn)
 }
 
+func TestLogoutConsumesProviderLoggedOutCallback(t *testing.T) {
+	rig := newRig(t)
+	rig.start(t, uint32(os.Geteuid()))
+	token := newToken(t)
+	rig.writeToken(t, token)
+	conn := rig.dial(t)
+	conn.hello(token, nil)
+	sink := awaitSink(t, rig.module)
+	rig.module.setLimitHooks(nil, func(ctx context.Context, accountID string) error {
+		if err := sink.AccountState(ctx, network.AccountState{Network: testNetwork, AccountID: accountID, State: network.AccountConnected}); !errors.Is(err, errAccountFenced) {
+			return fmt.Errorf("connected callback was not fenced: %v", err)
+		}
+		if err := sink.AccountState(ctx, network.AccountState{Network: testNetwork, AccountID: accountID, State: network.AccountLoggedOut, DisplayName: string(make([]byte, 129))}); err == nil {
+			return errors.New("invalid callback was accepted")
+		}
+		return sink.AccountState(ctx, network.AccountState{Network: testNetwork, AccountID: accountID, State: network.AccountLoggedOut})
+	})
+
+	id := newID()
+	conn.send(protocol.Frame{ID: id, Body: protocol.Logout{Network: testNetwork, AccountID: "acct-1"}})
+	frame := conn.next()
+	if state, ok := frame.Body.(protocol.AccountState); !ok || state.State != "logged_out" || frame.ReplyTo == nil || *frame.ReplyTo != id {
+		t.Fatalf("expected correlated confirmation, got %#v", frame)
+	}
+	if rig.host.purgedCount() != 1 || rig.accounts.deletedCount() != 1 {
+		t.Fatal("confirmation must follow local erasure")
+	}
+	if err := sink.AccountState(context.Background(), network.AccountState{Network: testNetwork, AccountID: "acct-1", State: network.AccountLoggedOut}); !errors.Is(err, errAccountFenced) {
+		t.Fatalf("callback after confirmation: %v", err)
+	}
+	expectNoFrame(t, conn)
+}
+
+func TestLogoutCallbackDoesNotProveProviderSuccess(t *testing.T) {
+	rig := newRig(t)
+	rig.start(t, uint32(os.Geteuid()))
+	token := newToken(t)
+	rig.writeToken(t, token)
+	conn := rig.dial(t)
+	conn.hello(token, nil)
+	sink := awaitSink(t, rig.module)
+	rig.module.setLimitHooks(nil, func(ctx context.Context, accountID string) error {
+		if err := sink.AccountState(ctx, network.AccountState{Network: testNetwork, AccountID: accountID, State: network.AccountLoggedOut}); err != nil {
+			return err
+		}
+		return errors.New("provider failed after callback")
+	})
+	id := newID()
+	conn.send(protocol.Frame{ID: id, Body: protocol.Logout{Network: testNetwork, AccountID: "acct-1"}})
+	frame := conn.next()
+	if body, ok := frame.Body.(protocol.ErrorBody); !ok || body.Code != "logout_failed" || frame.ReplyTo == nil || *frame.ReplyTo != id {
+		t.Fatalf("expected correlated failure, got %#v", frame)
+	}
+	if rig.host.purgedCount() != 0 || rig.accounts.deletedCount() != 0 {
+		t.Fatal("provider failure must not purge")
+	}
+	if err := sink.AccountState(context.Background(), network.AccountState{Network: testNetwork, AccountID: "acct-1", State: network.AccountLoggedOut}); !errors.Is(err, errAccountFenced) {
+		t.Fatalf("callback after failure: %v", err)
+	}
+	expectNoFrame(t, conn)
+}
+
 // A network that no longer has the account returns ErrUnknownAccount. The host still purges and
 // deletes, and confirms the logout; a wrapped sentinel counts too.
 func TestLogoutOfUnknownAccountConfirms(t *testing.T) {
@@ -139,8 +201,7 @@ func TestLogoutOtherNetworkErrorStaysFailed(t *testing.T) {
 	expectNoFrame(t, conn)
 }
 
-// A refused logout still erases the records, and replies once with logout_failed to the logout
-// frame and nothing else.
+// A refused logout retains the records for retry and replies once with logout_failed.
 func TestLogoutFailureRepliesOnceWithError(t *testing.T) {
 	rig := newRig(t)
 	rig.start(t, uint32(os.Geteuid()))
@@ -160,6 +221,19 @@ func TestLogoutFailureRepliesOnceWithError(t *testing.T) {
 	}
 	if frame.ReplyTo == nil || *frame.ReplyTo != id {
 		t.Fatalf("error does not name the logout frame: %v", frame.ReplyTo)
+	}
+	if rig.host.purgedCount() != 0 || rig.accounts.deletedCount() != 0 {
+		t.Fatal("failed provider logout must retain account records for retry")
+	}
+	rig.module.setLimitHooks(nil, func(context.Context, string) error { return nil })
+	retryID := newID()
+	conn.send(protocol.Frame{ID: retryID, Body: protocol.Logout{Network: testNetwork, AccountID: "acct-1"}})
+	retry := conn.next()
+	if state, ok := retry.Body.(protocol.AccountState); !ok || state.State != "logged_out" || retry.ReplyTo == nil || *retry.ReplyTo != retryID {
+		t.Fatalf("expected successful retry confirmation, got %#v", retry)
+	}
+	if rig.host.purgedCount() != 1 || rig.accounts.deletedCount() != 1 {
+		t.Fatal("successful retry must purge and delete account records")
 	}
 	expectNoFrame(t, conn)
 }

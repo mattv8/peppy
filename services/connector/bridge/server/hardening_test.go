@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -59,8 +60,8 @@ func TestCancelServeReturnsPromptly(t *testing.T) {
 	}
 }
 
-// Logout purges the host's records even when the network refuses the logout.
-func TestLogoutPurgesWhenNetworkRefuses(t *testing.T) {
+// Logout retains the host's records when the network refuses the logout.
+func TestLogoutRetainsRecordsWhenNetworkRefuses(t *testing.T) {
 	rig := newRig(t)
 	rig.start(t, uint32(os.Geteuid()))
 	token := newToken(t)
@@ -75,11 +76,11 @@ func TestLogoutPurgesWhenNetworkRefuses(t *testing.T) {
 	if errBody, ok := frame.Body.(protocol.ErrorBody); !ok || errBody.Code != "logout_failed" {
 		t.Fatalf("expected logout_failed, got %#v", frame.Body)
 	}
-	if rig.host.purgedCount() != 1 {
-		t.Fatal("logout must purge the host's records whatever the network returned")
+	if rig.host.purgedCount() != 0 {
+		t.Fatal("failed logout must retain the host's records")
 	}
-	if rig.accounts.deletedCount() != 1 {
-		t.Fatal("logout must erase the account store whatever the network returned")
+	if rig.accounts.deletedCount() != 0 {
+		t.Fatal("failed logout must retain the account store")
 	}
 }
 
@@ -97,8 +98,8 @@ func TestLogoutOverCapIsRefused(t *testing.T) {
 		return nil
 	})
 
-	for range maxLogoutCalls {
-		conn.send(protocol.Frame{ID: newID(), Body: protocol.Logout{Network: testNetwork, AccountID: "acct-1"}})
+	for i := range maxLogoutCalls {
+		conn.send(protocol.Frame{ID: newID(), Body: protocol.Logout{Network: testNetwork, AccountID: fmt.Sprintf("acct-%d", i)}})
 	}
 	third := newID()
 	conn.send(protocol.Frame{ID: third, Body: protocol.Logout{Network: testNetwork, AccountID: "acct-1"}})
@@ -120,10 +121,6 @@ func TestLoginInputOverCapIsRefused(t *testing.T) {
 	conn := rig.dial(t)
 	conn.hello(token, nil)
 	awaitSink(t, rig.module)
-	rig.module.setHooks(func(ctx context.Context, _ string, _ network.EventSink) error {
-		<-ctx.Done()
-		return nil
-	}, nil, nil)
 	loginID := newID()
 	conn.send(protocol.Frame{ID: newID(), Body: protocol.LoginStart{LoginID: loginID, Network: testNetwork, Flow: "qr_login"}})
 	rig.module.setLimitHooks(func(ctx context.Context, _ string, _ map[string]string) error {

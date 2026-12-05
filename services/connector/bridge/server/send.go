@@ -28,8 +28,19 @@ func (s *session) startSend(replyTo protocol.WireUUID, body protocol.Send) {
 		})
 		return
 	}
+	key := accountKey{network: body.Network, id: body.AccountID}
+	if !s.accountWork.admit(key) {
+		release(s.sendSlots)
+		s.sendOutcome(replyTo, protocol.SendResult{
+			RequestID: body.RequestID,
+			Outcome:   "failed",
+			ErrorCode: stringPtr("busy"),
+		})
+		return
+	}
 	go func() {
 		defer release(s.sendSlots)
+		defer s.accountWork.finish(key)
 		s.runSend(replyTo, network, body)
 	}()
 }
@@ -77,9 +88,8 @@ func (s *session) sendOutcome(replyTo protocol.WireUUID, result protocol.SendRes
 	_ = s.enqueue(s.ctx, protocol.Frame{ID: newWireID(), ReplyTo: &replyTo, Body: result})
 }
 
-// logout closes the account on the network, then erases its local records. The erase always runs,
-// even when the network refuses, so records are never kept for an account the person removed. It
-// runs on a context that outlives the session, so a disconnect cannot skip it.
+// logout closes the account on the network, then erases its local records. A failed network logout
+// retains the records for retry. Erasure outlives the session so a disconnect cannot skip it.
 func (s *session) logout(replyTo protocol.WireUUID, body protocol.Logout) {
 	module, ok := s.networks[body.Network]
 	if !ok {
@@ -90,27 +100,69 @@ func (s *session) logout(replyTo protocol.WireUUID, body protocol.Logout) {
 		s.replyError(replyTo, "busy")
 		return
 	}
+	key := accountKey{network: body.Network, id: body.AccountID}
+	done, admitted := s.accountWork.beginLogout(key)
+	if !admitted {
+		release(s.logoutCalls)
+		s.replyError(replyTo, "busy")
+		return
+	}
 	// dispatch runs on the reader goroutine, which is also where cleanup runs, so Add cannot race
 	// with Wait.
 	s.logouts.Add(1)
 	go func() {
 		defer s.logouts.Done()
 		defer release(s.logoutCalls)
-		networkErr := module.Logout(s.ctx, body.AccountID)
+		finalized := false
+		defer func() {
+			if !finalized {
+				s.accountWork.finishLogout(key, false)
+			}
+		}()
+		fail := func() {
+			s.accountWork.finishLogout(key, false)
+			finalized = true
+			s.replyError(replyTo, "logout_failed")
+		}
+		waitCtx, cancelWait := context.WithTimeout(context.WithoutCancel(s.ctx), cleanupTimeout)
+		defer cancelWait()
+		select {
+		case <-done:
+		case <-waitCtx.Done():
+			fail()
+			return
+		}
+		if waitCtx.Err() != nil {
+			fail()
+			return
+		}
+		s.accountWork.setProviderCall(key, true)
+		networkErr := func() error {
+			defer s.accountWork.setProviderCall(key, false)
+			return module.Logout(s.ctx, body.AccountID)
+		}()
 		// An unknown account means the network already lost it, so the network step succeeded.
 		if errors.Is(networkErr, network.ErrUnknownAccount) {
 			networkErr = nil
+		}
+		if networkErr != nil {
+			log.Printf("bridge: logout incomplete on %s", body.Network)
+			fail()
+			return
 		}
 		purgeCtx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), cleanupTimeout)
 		defer cancel()
 		purgeErr := s.stores.Host.PurgeAccount(purgeCtx, body.Network, body.AccountID)
 		storeErr := s.stores.Accounts.DeleteAccount(purgeCtx, body.Network, body.AccountID)
-		if networkErr != nil || purgeErr != nil || storeErr != nil {
+		if purgeErr != nil || storeErr != nil {
 			log.Printf("bridge: logout incomplete on %s", body.Network)
-			s.replyError(replyTo, "logout_failed")
+			fail()
 			return
 		}
+		s.accountWork.markLogoutSuccess(key)
 		s.logoutConfirmed(replyTo, body)
+		s.accountWork.finishLogout(key, true)
+		finalized = true
 	}()
 }
 

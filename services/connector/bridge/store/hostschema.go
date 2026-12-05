@@ -12,7 +12,7 @@ import (
 
 // hostSchemaVersion is the current host schema. Version 1 had no network or
 // account columns and no schema_version row.
-const hostSchemaVersion = 2
+const hostSchemaVersion = 3
 
 // hostMetaSchema holds the counters every version shares.
 const hostMetaSchema = `
@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
 INSERT OR IGNORE INTO meta (key, value) VALUES ('next_seq', 1), ('acked_through', 0);
 `
 
-// hostSchemaV2 creates the current tables on an empty host database.
+// hostSchemaV2 creates the original account-scoped tables on an empty database.
 const hostSchemaV2 = `
 CREATE TABLE events (
 	seq INTEGER PRIMARY KEY,
@@ -50,6 +50,32 @@ CREATE INDEX events_by_account ON events (network, account_id);
 CREATE INDEX sends_by_account ON sends (network, account_id);
 `
 
+// Old rows, including any v7 IDs accepted by older hosts, remain permanent fences.
+// The accounting reservation below must match maxSendResultBytes in hostdb.go.
+const hostUpgradeV2 = `
+ALTER TABLE sends ADD COLUMN request_time_ms INTEGER;
+CREATE INDEX sends_by_request_time ON sends (request_time_ms) WHERE request_time_ms IS NOT NULL AND state = 'finished';
+INSERT INTO meta (key, value) VALUES
+ ('send_cutoff_ms', 0),
+ ('send_legacy_count', (SELECT COUNT(*) FROM sends)),
+ ('send_legacy_bytes', (SELECT COALESCE(SUM(LENGTH(CAST(request_id AS BLOB)) + LENGTH(CAST(network AS BLOB)) + LENGTH(CAST(account_id AS BLOB)) + 1536), 0) FROM sends)),
+ ('send_v7_count', 0), ('send_v7_bytes', 0);
+CREATE TRIGGER sends_insert_accounting AFTER INSERT ON sends BEGIN
+ UPDATE meta SET value = value + 1 WHERE key = CASE WHEN NEW.request_time_ms IS NULL THEN 'send_legacy_count' ELSE 'send_v7_count' END;
+ UPDATE meta SET value = value + LENGTH(CAST(NEW.request_id AS BLOB)) + LENGTH(CAST(NEW.network AS BLOB)) + LENGTH(CAST(NEW.account_id AS BLOB)) + 1536
+  WHERE key = CASE WHEN NEW.request_time_ms IS NULL THEN 'send_legacy_bytes' ELSE 'send_v7_bytes' END;
+END;
+CREATE TRIGGER sends_delete_accounting AFTER DELETE ON sends BEGIN
+ UPDATE meta SET value = value - 1 WHERE key = CASE WHEN OLD.request_time_ms IS NULL THEN 'send_legacy_count' ELSE 'send_v7_count' END;
+ UPDATE meta SET value = value - LENGTH(CAST(OLD.request_id AS BLOB)) - LENGTH(CAST(OLD.network AS BLOB)) - LENGTH(CAST(OLD.account_id AS BLOB)) - 1536
+  WHERE key = CASE WHEN OLD.request_time_ms IS NULL THEN 'send_legacy_bytes' ELSE 'send_v7_bytes' END;
+END;
+CREATE TRIGGER sends_update_accounting AFTER UPDATE OF network, account_id ON sends BEGIN
+ UPDATE meta SET value = value + LENGTH(CAST(NEW.network AS BLOB)) + LENGTH(CAST(NEW.account_id AS BLOB)) - LENGTH(CAST(OLD.network AS BLOB)) - LENGTH(CAST(OLD.account_id AS BLOB))
+  WHERE key = CASE WHEN NEW.request_time_ms IS NULL THEN 'send_legacy_bytes' ELSE 'send_v7_bytes' END;
+END;
+`
+
 // migrateHost brings the host database to hostSchemaVersion in one transaction.
 func migrateHost(ctx context.Context, db *sql.DB) error {
 	if _, err := db.ExecContext(ctx, hostMetaSchema); err != nil {
@@ -75,6 +101,11 @@ func migrateHost(ctx context.Context, db *sql.DB) error {
 	case version == 1:
 		if err := upgradeHostV1(ctx, tx); err != nil {
 			return fmt.Errorf("store: host schema upgrade: %w", err)
+		}
+	}
+	if version < 3 {
+		if _, err := tx.ExecContext(ctx, hostUpgradeV2); err != nil {
+			return fmt.Errorf("store: host schema upgrade v3: %w", err)
 		}
 	}
 	if _, err := tx.ExecContext(ctx,

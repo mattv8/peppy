@@ -63,6 +63,12 @@ func (s *session) startMedia(body protocol.MediaFetch) {
 		s.replyMediaError(body.FetchID, "too_many_fetches")
 		return
 	}
+	account := accountKey{network: body.Network, id: body.AccountID}
+	if !s.accountWork.admit(account) {
+		s.mu.Unlock()
+		s.replyMediaError(body.FetchID, "busy")
+		return
+	}
 	ctx, cancel := context.WithCancel(s.ctx)
 	s.fetches[key] = cancel
 	s.mu.Unlock()
@@ -71,6 +77,7 @@ func (s *session) startMedia(body protocol.MediaFetch) {
 
 // runMedia drives one fetch to its terminal frame. A cancelled fetch sends nothing more.
 func (s *session) runMedia(ctx context.Context, cancel context.CancelFunc, key string, network Network, body protocol.MediaFetch) {
+	defer s.accountWork.finish(accountKey{network: body.Network, id: body.AccountID})
 	defer func() {
 		s.mu.Lock()
 		delete(s.fetches, key)
