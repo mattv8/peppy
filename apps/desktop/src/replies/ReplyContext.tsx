@@ -15,7 +15,7 @@ export function ReplyContext({ reply, sourceMessageId, resolution, excerpt, onOp
   excerpt?: string;
   onOpen(messageId: string): void;
 }) {
-  const name = reply.sender === "self" ? "you" : senderLabel(reply.senderAddress, resolution).text;
+  const name = reply.sender === "self" ? "you" : senderLabel(reply.senderAddress, resolution, reply.senderName).text;
   const subject = reply.sender === "self" ? "Replying to you" : `Replying to ${name}`;
   // The full text, untruncated, for a tooltip and the button's name. The visible excerpt may be cut with an ellipsis.
   const fullText = reply.available ? `${subject}${excerpt ? ` “${excerpt}”` : ""}` : `${subject}: Original message not available`;

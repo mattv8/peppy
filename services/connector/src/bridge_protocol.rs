@@ -706,8 +706,7 @@ impl Body {
                 if body.data_base64.len() > MEDIA_CHUNK_BASE64_MAX_CHARS {
                     return Err(FrameError::Invalid("media chunk size"));
                 }
-                let bytes = STANDARD
-                    .decode(&body.data_base64)
+                let bytes = decode_media_chunk(&body.data_base64)
                     .map_err(|_| FrameError::Invalid("media chunk base64"))?;
                 if bytes.len() > MEDIA_CHUNK_MAX_BYTES
                     || bytes.len() as u64 > MEDIA_MAX_BYTES - body.offset
@@ -743,6 +742,15 @@ impl Body {
             }
         }
     }
+}
+
+pub(crate) fn decode_media_chunk(
+    encoded: &str,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, base64::DecodeSliceError> {
+    let mut decoded = zeroize::Zeroizing::new(vec![0; base64::decoded_len_estimate(encoded.len())]);
+    let written = STANDARD.decode_slice(encoded, &mut decoded)?;
+    decoded.truncate(written);
+    Ok(decoded)
 }
 
 fn validate_login_step(step: &LoginStep) -> Result<(), FrameError> {
@@ -1129,6 +1137,13 @@ mod tests {
         };
         assert!(chunk(at_limit).validate().is_ok());
         assert!(chunk(over_limit).validate().is_err());
+    }
+
+    #[test]
+    fn media_chunk_decode_uses_zeroizing_storage_and_refuses_malformed_data() {
+        let decoded: zeroize::Zeroizing<Vec<u8>> = decode_media_chunk("aGk=").unwrap();
+        assert_eq!(&*decoded, b"hi");
+        assert!(decode_media_chunk("aGk!").is_err());
     }
 
     #[test]

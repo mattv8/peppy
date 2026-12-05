@@ -1,6 +1,8 @@
 //! Running-process notification activation. OS callbacks retain identifiers only.
 use crate::{error::BridgeResult, session::Session, AppState};
-use peppy_client_core::{MessageId, NotificationTarget, OneTimeCodeTarget, SourceSequence};
+use peppy_client_core::{
+    ConversationId, MessageId, NotificationTarget, OneTimeCodeTarget, SourceSequence,
+};
 use peppy_desktop_api::{
     NotificationActivation, NotificationActivationDestination as Destination,
     NotificationActivationTarget,
@@ -47,6 +49,11 @@ pub(crate) enum MarkReadTarget {
     Notification {
         target: NotificationTarget,
         content_sequence: SourceSequence,
+    },
+    /// A network message: its conversation's read watermark moves to it, never backwards.
+    Network {
+        conversation_id: ConversationId,
+        message_id: MessageId,
     },
 }
 
@@ -161,7 +168,7 @@ pub fn destination(candidate: &peppy_client_core::BannerCandidate) -> Destinatio
                 },
             };
         }
-    } else if candidate.kind == "message" {
+    } else if crate::notifications::is_message_kind(&candidate.kind) {
         if let Some(conversation_id) = &candidate.conversation_id {
             return Destination::Conversation {
                 conversation_id: conversation_id.clone(),
@@ -346,6 +353,12 @@ fn apply_state_effect(session: &Session, effect: &PopupEffect) -> BridgeResult<(
         PopupEffect::MarkRead(MarkReadTarget::Message { message_id }) => {
             session.mark_read_through(*message_id).map(|_| ())
         }
+        PopupEffect::MarkRead(MarkReadTarget::Network {
+            conversation_id,
+            message_id,
+        }) => session
+            .mark_network_read_through(*conversation_id, *message_id)
+            .map(|_| ()),
         PopupEffect::MarkRead(MarkReadTarget::Notification {
             target,
             content_sequence,
@@ -822,6 +835,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(unread(), 1, "the later message stays unread");
+    }
+
+    #[test]
+    fn network_message_banners_open_their_conversation() {
+        let candidate = peppy_client_core::BannerCandidate {
+            id: "network-message".into(),
+            kind: "network_message".into(),
+            conversation_id: Some("network-conversation".into()),
+            notification_target: None,
+            title: "Family · WhatsApp".into(),
+            body: "See you at six".into(),
+            created_at: 0,
+            source_name: Some("WhatsApp".into()),
+            app_icon_png_base64: None,
+            one_time_code: None,
+            content_sequence: None,
+            dismissible: false,
+            mark_read_supported: false,
+        };
+        assert_eq!(
+            destination(&candidate),
+            Destination::Conversation {
+                conversation_id: "network-conversation".into()
+            }
+        );
     }
 
     #[test]

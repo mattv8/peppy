@@ -1,10 +1,10 @@
 use peppy_desktop_api::{
     AttachmentStateDto, AttachmentTransfer, AttachmentView, DraftAttachmentState, GroupHint,
     MediaHold, MediaMetadataView, MediaPreviewUnavailable, MessageReactionView, MessageReplyView,
-    MessageSender, MessageStatus, MessageTransport, MessageView, OwnReactionRefusal,
-    OwnReactionRequestState, OwnReactionRequestView, RcsAttachmentState, RcsSendStatus,
-    ReactionActorView, ReactionRouteDto, SendCancellationStateDto, SendCancellationView,
-    SendRecoveryKind, SendRecoveryView, SentAgainView,
+    MessageSender, MessageStatus, MessageTransport, MessageView, NetworkPlaceholderView,
+    OwnReactionRefusal, OwnReactionRequestState, OwnReactionRequestView, RcsAttachmentState,
+    RcsSendStatus, ReactionActorView, ReactionRouteDto, SendCancellationStateDto,
+    SendCancellationView, SendRecoveryKind, SendRecoveryView, SentAgainView,
 };
 use std::{env, fs, path::Path};
 use ts_rs::TS;
@@ -12,6 +12,7 @@ use ts_rs::TS;
 fn contracts() -> String {
     let declarations = [
         MessageSender::decl(),
+        NetworkPlaceholderView::decl(),
         MessageStatus::decl(),
         GroupHint::decl(),
         MessageTransport::decl(),

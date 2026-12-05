@@ -743,7 +743,8 @@ impl Client {
             i64,
             Option<i64>,
         );
-        let rows: Vec<CandidateRow> = s.conn.prepare(&format!("SELECT id,kind,COALESCE((SELECT target_id FROM conversation_merges WHERE source_id=b.conversation_id),b.conversation_id),source_device_id,notification_key,lifetime,title,body,created_at,content_sequence FROM banner_candidates b WHERE acknowledged=0 AND NOT EXISTS(SELECT 1 FROM conversation_folders f WHERE f.conversation_id=({}) AND f.folder='spam') AND ((kind='message' AND EXISTS(SELECT 1 FROM messages m WHERE m.id=b.id AND m.seen=0)) OR (kind='notification' AND EXISTS(SELECT 1 FROM notifications n WHERE n.source_device_id=b.source_device_id AND n.notification_key=b.notification_key AND n.lifetime=b.lifetime AND n.removed=0 AND NOT n.seen AND NOT EXISTS(SELECT 1 FROM notification_dismissals d WHERE d.source_device_id=n.source_device_id AND d.notification_key=n.notification_key AND d.lifetime=n.lifetime) AND NOT EXISTS(SELECT 1 FROM app_filters f WHERE f.source_device_id=n.source_device_id AND f.package_name=n.package_name AND f.muted=1)))) ORDER BY rowid LIMIT ?", crate::conversation_folders::winner_sql("COALESCE((SELECT target_id FROM conversation_merges WHERE source_id=b.conversation_id),b.conversation_id)")))?.query_map(params![limit.min(1000) as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)))?.collect::<Result<_, _>>()?;
+        let unread_network = network_unread("b.id");
+        let rows: Vec<CandidateRow> = s.conn.prepare(&format!("SELECT id,kind,COALESCE((SELECT target_id FROM conversation_merges WHERE source_id=b.conversation_id),b.conversation_id),source_device_id,notification_key,lifetime,title,body,created_at,content_sequence FROM banner_candidates b WHERE acknowledged=0 AND NOT EXISTS(SELECT 1 FROM conversation_folders f WHERE f.conversation_id=({}) AND f.folder='spam') AND ((kind='message' AND EXISTS(SELECT 1 FROM messages m WHERE m.id=b.id AND m.seen=0)) OR (kind='network_message' AND {unread_network}) OR (kind='notification' AND EXISTS(SELECT 1 FROM notifications n WHERE n.source_device_id=b.source_device_id AND n.notification_key=b.notification_key AND n.lifetime=b.lifetime AND n.removed=0 AND NOT n.seen AND NOT EXISTS(SELECT 1 FROM notification_dismissals d WHERE d.source_device_id=n.source_device_id AND d.notification_key=n.notification_key AND d.lifetime=n.lifetime) AND NOT EXISTS(SELECT 1 FROM app_filters f WHERE f.source_device_id=n.source_device_id AND f.package_name=n.package_name AND f.muted=1)))) ORDER BY rowid LIMIT ?", crate::conversation_folders::winner_sql("COALESCE((SELECT target_id FROM conversation_merges WHERE source_id=b.conversation_id),b.conversation_id)")))?.query_map(params![limit.min(1000) as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)))?.collect::<Result<_, _>>()?;
         let rows = rows
             .into_iter()
             .map(|row| {
@@ -760,10 +761,14 @@ impl Client {
                     })
                     .transpose()?
                     .flatten();
-                Ok((row, message, app))
+                let network = (kind == "network_message")
+                    .then(|| network_source_name(&s.conn, id))
+                    .transpose()?
+                    .flatten();
+                Ok((row, message, app, network))
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        let has_message_sender = rows.iter().any(|(_, message, _)| {
+        let has_message_sender = rows.iter().any(|(_, message, _, _)| {
             message
                 .as_ref()
                 .is_some_and(|payload| payload.sender_address.is_some())
@@ -790,6 +795,7 @@ impl Client {
                     ),
                     message,
                     app,
+                    network,
                 )| {
                     let notification_target = match (
                         source_device_id.as_deref(),
@@ -827,7 +833,9 @@ impl Client {
                             ))
                         })
                         .unwrap_or((None, false, false));
-                    let (source_name, app_icon_png_base64) = if kind == "message" {
+                    let (source_name, app_icon_png_base64) = if kind == "network_message" {
+                        (network, None)
+                    } else if kind == "message" {
                         let source_name = message.and_then(|payload| {
                             let sender = payload.sender_address?;
                             resolver
@@ -1017,8 +1025,63 @@ pub(super) fn apply_filter(
     Ok(())
 }
 
+/// Characters of an untrusted conversation title shown in a network banner.
+const NETWORK_TITLE_CHARS: usize = 64;
+
+/// Bidi formatting controls, which could reorder the trusted suffix when displayed.
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// The banner title of a network message: "<conversation title> · <network label>". The
+/// untrusted title is flattened to one line (each run of line breaks or control characters
+/// becomes one space), stripped of bidi controls and bounded, so the trusted label stays last and
+/// visible. The stored conversation title is unchanged.
+pub(super) fn network_banner_title(conversation_title: &str, label: &str) -> String {
+    let mut flattened = String::with_capacity(conversation_title.len());
+    let mut in_break = false;
+    for c in conversation_title.chars() {
+        if is_bidi_control(c) {
+            continue;
+        }
+        if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+            if !in_break {
+                flattened.push(' ');
+            }
+            in_break = true;
+        } else {
+            in_break = false;
+            flattened.push(c);
+        }
+    }
+    let bounded: String = flattened.chars().take(NETWORK_TITLE_CHARS).collect();
+    format!("{bounded} · {label}")
+}
+
+/// True while the network message `message_id_column` names is unread: no read watermark of its
+/// conversation has reached it, comparing `(sent_at_ms, message_id)` as the watermark does.
+fn network_unread(message_id_column: &str) -> String {
+    format!(
+        "EXISTS(SELECT 1 FROM network_messages m WHERE m.message_id={message_id_column} AND m.deleted=0 AND NOT EXISTS(SELECT 1 FROM network_read_watermarks w WHERE w.conversation_id=m.conversation_id AND (m.sent_at_ms,m.message_id)<=(w.read_through_sort_ms,w.read_through_message_id)))"
+    )
+}
+
+/// The network label of a network message candidate's source, shown when hidden banners show
+/// their source.
+fn network_source_name(conn: &Connection, message_id: &str) -> Result<Option<String>, Error> {
+    Ok(conn
+        .query_row(
+            "SELECT network FROM network_messages WHERE message_id=?",
+            [message_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|network| crate::networks::apply::network_label(&network)))
+}
+
 pub(super) fn prune_banners(c: &Connection) -> Result<(), Error> {
-    c.execute("DELETE FROM banner_candidates WHERE created_at<? OR (kind='message' AND NOT EXISTS(SELECT 1 FROM messages m WHERE m.id=banner_candidates.id AND m.seen=0)) OR (kind='notification' AND NOT EXISTS(SELECT 1 FROM notifications n WHERE n.source_device_id=banner_candidates.source_device_id AND n.notification_key=banner_candidates.notification_key AND n.lifetime=banner_candidates.lifetime AND n.removed=0 AND n.seen=0 AND NOT EXISTS(SELECT 1 FROM notification_dismissals d WHERE d.source_device_id=n.source_device_id AND d.notification_key=n.notification_key AND d.lifetime=n.lifetime)))", params![now_ms().saturating_sub(86_400_000)])?;
+    let unread_network = network_unread("banner_candidates.id");
+    c.execute(&format!("DELETE FROM banner_candidates WHERE created_at<? OR (kind='message' AND NOT EXISTS(SELECT 1 FROM messages m WHERE m.id=banner_candidates.id AND m.seen=0)) OR (kind='network_message' AND NOT {unread_network}) OR (kind='notification' AND NOT EXISTS(SELECT 1 FROM notifications n WHERE n.source_device_id=banner_candidates.source_device_id AND n.notification_key=banner_candidates.notification_key AND n.lifetime=banner_candidates.lifetime AND n.removed=0 AND n.seen=0 AND NOT EXISTS(SELECT 1 FROM notification_dismissals d WHERE d.source_device_id=n.source_device_id AND d.notification_key=n.notification_key AND d.lifetime=n.lifetime)))"), params![now_ms().saturating_sub(86_400_000)])?;
     Ok(())
 }
 fn has_dismissal(c: &Connection, t: &NotificationTarget) -> Result<bool, Error> {
@@ -1230,6 +1293,61 @@ mod tests {
     use super::*;
     use peppy_crypto::{create_vault_check_header, derive_root_key};
     use serde_json::json;
+
+    #[test]
+    fn plain_network_titles_are_unchanged_apart_from_the_suffix() {
+        assert_eq!(
+            network_banner_title("Family", "WhatsApp"),
+            "Family · WhatsApp"
+        );
+        assert_eq!(
+            network_banner_title("Book club  night", "WhatsApp"),
+            "Book club  night · WhatsApp"
+        );
+    }
+
+    #[test]
+    fn line_breaks_become_one_space_each_and_crlf_is_one_break() {
+        assert_eq!(
+            network_banner_title("Family\r\nWhatsApp\nfake", "WhatsApp"),
+            "Family WhatsApp fake · WhatsApp"
+        );
+        assert_eq!(
+            network_banner_title("a\u{2028}b\u{2029}c", "WhatsApp"),
+            "a b c · WhatsApp"
+        );
+    }
+
+    #[test]
+    fn bidi_controls_are_removed_from_the_untrusted_title() {
+        let spoofed = "Family\u{202E}evil\u{2066}x\u{2069}\u{200F}\u{200E}\u{202A}";
+        assert_eq!(
+            network_banner_title(spoofed, "WhatsApp"),
+            "Familyevilx · WhatsApp"
+        );
+    }
+
+    #[test]
+    fn long_titles_are_bounded_so_the_network_label_stays_visible() {
+        let long = "x".repeat(200);
+        let title = network_banner_title(&long, "WhatsApp");
+        assert_eq!(title.chars().count(), 64 + " · WhatsApp".chars().count());
+        assert!(title.ends_with(" · WhatsApp"));
+    }
+
+    #[test]
+    fn a_hostile_group_title_cannot_hide_the_network_label() {
+        let hostile = format!("Family\r\n\u{202E}{}\nWhatsApp", "y".repeat(100));
+        let title = network_banner_title(&hostile, "WhatsApp");
+        assert!(!title.contains('\n') && !title.contains('\r'));
+        assert!(
+            !title
+                .chars()
+                .any(|c| ('\u{202A}'..='\u{202E}').contains(&c))
+        );
+        assert!(title.ends_with(" · WhatsApp"));
+        assert_eq!(title.lines().count(), 1);
+    }
 
     #[test]
     fn banner_freshness_allows_unknown_future_and_the_cutoff_boundary() {

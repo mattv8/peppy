@@ -84,7 +84,7 @@ function renderNode(node: UiNode, ctx: RenderContext): ReactElement | null {
     case "list":
       return (
         <ul className="plugin-ui-list" id={ctx.boundaryIds.get(node)} data-plugin-list="">
-          {node.items.map((item, index) => <li key={`${index}:${item.id}`}>{renderListItem(item, ctx)}</li>)}
+          {node.items.map((item, index) => <li key={`${index}:${item.id}`} data-plugin-list-item={item.id}>{renderListItem(item, ctx)}</li>)}
         </ul>
       );
     case "table":
@@ -131,7 +131,7 @@ function rowAlignItems(align: RowAlign | undefined): CSSProperties["alignItems"]
 }
 
 function Badge({ text, tone }: { text: string; tone?: Tone }): ReactElement {
-  return <span className="plugin-ui-badge" data-tone={toneAttribute(tone)}>{text}</span>;
+  return <span className={tone === "info" ? "plugin-ui-badge plugin-ui-badge-info" : "plugin-ui-badge"} data-tone={toneAttribute(tone)}>{text}</span>;
 }
 
 function renderListItem(item: Extract<UiNode, { type: "list" }>["items"][number], ctx: RenderContext): ReactElement {

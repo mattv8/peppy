@@ -62,9 +62,8 @@ export function createPluginStore(getBridge: () => PluginBridge) {
   };
 
   const upsert = (summary: PluginSummary) => {
-    const others = state.plugins.filter(plugin => plugin.id !== summary.id);
     const index = state.plugins.findIndex(plugin => plugin.id === summary.id);
-    const plugins = index === -1 ? [...others, summary] : state.plugins.map(plugin => (plugin.id === summary.id ? summary : plugin));
+    const plugins = index === -1 ? [...state.plugins, summary] : state.plugins.map((plugin, position) => (position === index ? summary : plugin));
     publish({ plugins });
   };
 

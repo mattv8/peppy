@@ -697,7 +697,7 @@ mod tests {
     use axum::{
         Json, Router,
         body::Bytes,
-        extract::State,
+        extract::{Path, State},
         http::StatusCode,
         response::{IntoResponse, Response},
         routing::{get, post, put},
@@ -721,6 +721,9 @@ mod tests {
         vault: serde_json::Value,
         events: Vec<serde_json::Value>,
         ciphertext: Vec<u8>,
+        /// Set by a PUT; finalize before it answers `attachment_unavailable`, as the server does.
+        /// Object ids whose bytes were stored; each reservation has its own upload state.
+        uploaded: std::collections::HashSet<String>,
         event_response: EventResponse,
         reject_media: bool,
         download_status: StatusCode,
@@ -825,16 +828,32 @@ mod tests {
             .into_response()
     }
 
-    async fn fixture_upload(State(fixture): State<SharedFixture>, body: Bytes) -> StatusCode {
+    async fn fixture_upload(
+        State(fixture): State<SharedFixture>,
+        Path(id): Path<String>,
+        body: Bytes,
+    ) -> StatusCode {
         let mut fixture = fixture.lock().unwrap();
         fixture.transfers += 1;
         fixture.ciphertext = body.to_vec();
+        fixture.uploaded.insert(id);
         StatusCode::NO_CONTENT
     }
 
-    async fn fixture_finalize(State(fixture): State<SharedFixture>) -> StatusCode {
-        fixture.lock().unwrap().transfers += 1;
-        StatusCode::OK
+    async fn fixture_finalize(
+        State(fixture): State<SharedFixture>,
+        Path(id): Path<String>,
+    ) -> Response {
+        let mut fixture = fixture.lock().unwrap();
+        fixture.transfers += 1;
+        if !fixture.uploaded.contains(&id) {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({"code":"attachment_unavailable"})),
+            )
+                .into_response();
+        }
+        StatusCode::OK.into_response()
     }
 
     async fn fixture_no_content() -> StatusCode {
@@ -913,6 +932,7 @@ mod tests {
             }),
             events: Vec::new(),
             ciphertext: Vec::new(),
+            uploaded: std::collections::HashSet::new(),
             event_response: EventResponse::Accept,
             reject_media: false,
             download_status: StatusCode::OK,

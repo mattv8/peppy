@@ -7,6 +7,8 @@ export type PluginInstallConsentProps = {
   /** The preview that needs the person's approval: a new plugin, or an update that grows what it can do. */
   preview: InstallPreview;
   install(previewId: string): Promise<PluginSummary>;
+  /** The icon of the installed plugin an update replaces; used when the preview carries none. */
+  installedIconDataUrl?: string;
   opener: RefObject<HTMLElement | null>;
   onInstalled(summary: PluginSummary): void;
   onCancel(): void;
@@ -56,7 +58,7 @@ export function GrantGroup({ title, headingId, listId, rows, empty }: { title: s
 }
 
 /** Install consent for a new plugin, or an update that adds access. Nothing is installed until the box is checked and confirmed. */
-export function PluginInstallConsent({ preview, install, opener, onInstalled, onCancel, onChooseAgain }: PluginInstallConsentProps) {
+export function PluginInstallConsent({ preview, install, installedIconDataUrl, opener, onInstalled, onCancel, onChooseAgain }: PluginInstallConsentProps) {
   const { manifest } = preview;
   const update = preview.kind === "update";
   const name = manifest.name;
@@ -67,7 +69,7 @@ export function PluginInstallConsent({ preview, install, opener, onInstalled, on
   const grants = grantLists(manifest, update ? preview.added : undefined);
   const egress = egressLevel(manifest);
   const copy = EGRESS_COPY[egress];
-  const iconSrc = pluginIconSrc(preview.iconDataUrl);
+  const iconSrc = pluginIconSrc(preview.iconDataUrl) ?? pluginIconSrc(installedIconDataUrl);
   const versionText = update ? `Version ${preview.current?.version ?? ""} to ${manifest.version}` : `Version ${manifest.version}`;
   const identity = manifest.author ? `${versionText}, by ${manifest.author}` : versionText;
   const verb = update ? "update" : "add";

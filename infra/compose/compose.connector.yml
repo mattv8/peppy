@@ -1,0 +1,150 @@
+# Connector worker overlay: Rust runtime (peppy-connector) and Go bridge (peppy-connector-bridge)
+# from one image, run as two containers with separate UIDs. Pass root docker-compose.yml first.
+#
+# UIDs and shared group (fixed; the binaries check them):
+#   connector (runtime)  10001   owns state, control and boot-token directories
+#   connector-bridge     10002   owns the socket directory and the bridge store
+#   group                10100   shared by both containers for bridge.sock and boot-token
+#
+# Only the bridge joins connector-egress. Nothing publishes a port. Run one vault per worker:
+# the bridge protocol has no vault field, so a worker binds to the first enrolled vault.
+services:
+  connector-state-init:
+    image: ${PEPPY_CONNECTOR_IMAGE:?set a digest-pinned image}
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-ec"]
+    # A one-element list keeps the script intact; Compose splits a string command into argv words.
+    command:
+      - |
+        mkdir -p /var/lib/peppy-connector /var/lib/peppy-connector-bridge /run/peppy-connector-control /run/peppy-connector/bridge /run/peppy-connector/runtime
+        if [ ! -s /run/peppy-connector-control/control-token ]; then
+          umask 077
+          head -c 32 /dev/urandom | base64 -w0 > /run/peppy-connector-control/control-token
+        fi
+        chown 10001:10001 /var/lib/peppy-connector
+        chmod 0700 /var/lib/peppy-connector
+        chown 0:0 /run/peppy-connector-control
+        chmod 0755 /run/peppy-connector-control
+        chown 10001:10001 /run/peppy-connector-control/control-token
+        chmod 0400 /run/peppy-connector-control/control-token
+        chown 10002:10002 /var/lib/peppy-connector-bridge
+        chmod 0700 /var/lib/peppy-connector-bridge
+        chown 10002:10100 /run/peppy-connector/bridge
+        chmod 0750 /run/peppy-connector/bridge
+        chown 10001:10100 /run/peppy-connector/runtime
+        chmod 0750 /run/peppy-connector/runtime
+    volumes:
+      - connector-state:/var/lib/peppy-connector
+      - connector-bridge-state:/var/lib/peppy-connector-bridge
+      - connector-control:/run/peppy-connector-control
+      - connector-socket:/run/peppy-connector/bridge
+      - connector-token:/run/peppy-connector/runtime
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, FOWNER]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 64m
+    pids_limit: 32
+    network_mode: none
+    restart: "no"
+
+  connector:
+    image: ${PEPPY_CONNECTOR_IMAGE:?set a digest-pinned image}
+    entrypoint: ["/usr/local/bin/peppy-connector"]
+    user: "10001:10100"
+    environment:
+      PUBLIC_API_URL: ${PUBLIC_API_URL:-https://${PUBLIC_HOST:-}}
+      PEPPY_CONNECTOR_API_URL: http://api:8080
+      PEPPY_CONNECTOR_STATE_DIR: /var/lib/peppy-connector
+      PEPPY_CONNECTOR_BIND_ADDR: 0.0.0.0:8092
+      PEPPY_CONNECTOR_WORKER_TOKEN_FILE: /run/peppy-connector-control/control-token
+      PEPPY_CONNECTOR_SOCKET_DIR: /run/peppy-connector/bridge
+      PEPPY_CONNECTOR_TOKEN_DIR: /run/peppy-connector/runtime
+      PEPPY_CONNECTOR_BRIDGE_UID: "10002"
+    depends_on:
+      connector-state-init:
+        condition: service_completed_successfully
+    volumes:
+      - connector-state:/var/lib/peppy-connector
+      - connector-control:/run/peppy-connector-control:ro
+      - connector-socket:/run/peppy-connector/bridge:ro
+      - connector-token:/run/peppy-connector/runtime
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    pids_limit: 256
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail --silent --show-error http://127.0.0.1:8092/healthz >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+    # connector-api carries the internal server API only; the worker has no egress.
+    networks: [connector-api]
+    restart: unless-stopped
+
+  connector-bridge:
+    image: ${PEPPY_CONNECTOR_IMAGE:?set a digest-pinned image}
+    entrypoint: ["/usr/local/bin/peppy-connector-bridge"]
+    user: "10002:10100"
+    environment:
+      PEPPY_CONNECTOR_SOCKET_DIR: /run/peppy-connector/bridge
+      PEPPY_CONNECTOR_TOKEN_DIR: /run/peppy-connector/runtime
+      PEPPY_CONNECTOR_PEER_UID: "10001"
+      PEPPY_CONNECTOR_STATE_DIR: /var/lib/peppy-connector-bridge
+    depends_on:
+      connector-state-init:
+        condition: service_completed_successfully
+    volumes:
+      - connector-bridge-state:/var/lib/peppy-connector-bridge
+      - connector-socket:/run/peppy-connector/bridge
+      - connector-token:/run/peppy-connector/runtime:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    pids_limit: 256
+    # The bridge removes a stale bridge.sock before listening, so the socket exists once it is up.
+    # Only `up --wait` reads this; connector and api do not depend on it.
+    healthcheck:
+      test: ["CMD-SHELL", "test -S /run/peppy-connector/bridge/bridge.sock"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+    # connector-egress is the only route to the networks. It is not internal and carries no
+    # other service. No published ports.
+    networks: [connector-egress]
+    restart: unless-stopped
+
+  api:
+    environment:
+      PEPPY_CONNECTOR_WORKER_URL: http://connector:8092/
+      # The worker is reached by this exact service name on the internal-only network.
+      PEPPY_CONNECTOR_WORKER_INTERNAL_HOST: connector
+      PEPPY_CONNECTOR_WORKER_TOKEN_FILE: /run/peppy-connector-control/control-token
+    depends_on:
+      connector:
+        condition: service_healthy
+    networks: [private, edge, connector-api]
+    volumes:
+      - connector-control:/run/peppy-connector-control:ro
+
+networks:
+  connector-api:
+    internal: true
+  connector-egress:
+
+volumes:
+  connector-state:
+  connector-bridge-state:
+  connector-control:
+  connector-socket:
+  connector-token:

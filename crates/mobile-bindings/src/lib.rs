@@ -4575,6 +4575,112 @@ mod tests {
         ));
     }
 
+    /// Seeded network conversations never reach the mobile lists or history. Mobile exports no
+    /// search method; the core still indexes the seeded message, so the seed is searchable and the
+    /// absence from mobile is not an empty fixture.
+    #[test]
+    fn network_conversations_stay_out_of_mobile_lists_history_and_search() {
+        use peppy_client_core::networks::payload::{
+            NetworkConversation, NetworkConversationKind, NetworkDirection, NetworkMessage,
+            NetworkPlaceholder, network_conversation_id, network_message_id,
+        };
+        use peppy_client_core::{LocalSearchRequest, NetworkSeed, SearchKind};
+
+        let path = std::env::temp_dir().join(format!("network-mobile-{}.db", uuid::Uuid::new_v4()));
+        let vault = uuid::Uuid::new_v4();
+        let client = open_at(&path, &vault.to_string(), &uuid::Uuid::new_v4().to_string());
+        let profile = KeyProfile::new(vault, 1).unwrap();
+        let header = peppy_crypto::create_vault_check_header(
+            &peppy_crypto::derive_root_key("passphrase", &profile).unwrap(),
+            profile.clone(),
+        )
+        .unwrap();
+        with_client(&client.client, |core| {
+            core.unlock(&profile, &header, "passphrase")
+        })
+        .unwrap();
+        let carrier = client
+            .capture_incoming(NativeIncomingSms {
+                conversation_id: None,
+                sender_address: "+15550004444".into(),
+                body: "carrier body".into(),
+                provider_message_id: Some("carrier-mobile".into()),
+                imported: false,
+            })
+            .unwrap();
+
+        let conversation = NetworkConversation {
+            conversation_id: network_conversation_id("whatsapp", "acct-1", "chat-1"),
+            network: "whatsapp".into(),
+            account_id: "acct-1".into(),
+            remote_ref: "chat-1".into(),
+            kind: NetworkConversationKind::Direct,
+            title: "Alice".into(),
+            participants: Vec::new(),
+            ephemeral_timer_s: None,
+            updated_at_ms: 20,
+        };
+        let message = NetworkMessage {
+            message_id: network_message_id("whatsapp", "acct-1", "chat-1", "m1"),
+            conversation_id: conversation.conversation_id,
+            conversation_ref: "chat-1".into(),
+            network: "whatsapp".into(),
+            account_id: "acct-1".into(),
+            remote_id: "m1".into(),
+            request_id: None,
+            direction: NetworkDirection::Incoming,
+            sender_ref: "alice".into(),
+            sender_name: Some("Alice".into()),
+            body: "network lamp body".into(),
+            reply_to_remote_id: None,
+            sent_at_ms: 10,
+            attachments: Vec::new(),
+            placeholder: NetworkPlaceholder::None,
+            imported: false,
+        };
+        let network_id = conversation.conversation_id.to_string();
+        with_client(&client.client, |core| {
+            let mut seed = NetworkSeed::register(core, DeviceId::new(), vec!["whatsapp".into()])?;
+            seed.conversation(conversation.clone())?;
+            seed.message(message.clone())
+        })
+        .unwrap();
+
+        let listed: Vec<String> = client
+            .list_conversations()
+            .unwrap()
+            .into_iter()
+            .map(|item| item.conversation_id)
+            .collect();
+        assert_eq!(listed, vec![carrier.conversation_id.clone()]);
+        assert!(client.messages(network_id.clone()).unwrap().is_empty());
+        assert_eq!(
+            client
+                .messages(carrier.conversation_id.clone())
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let hits = with_client(&client.client, |core| {
+            core.search_local(LocalSearchRequest {
+                query: "lamp".into(),
+                kind: Some(SearchKind::Message),
+                cursor: None,
+                limit: None,
+            })
+        })
+        .unwrap();
+        assert!(
+            hits.items.iter().any(|hit| matches!(
+                hit,
+                peppy_client_core::LocalSearchHit::Message { conversation_id, .. }
+                    if conversation_id == &network_id
+            )),
+            "the seeded message must be searchable in the core"
+        );
+    }
+
     #[test]
     fn manifest_binding_validates_flags_and_maps_begin_and_progress() {
         let path =

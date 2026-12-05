@@ -7,7 +7,7 @@ import { ReactionIssuePopover, type IssueFocus } from "./ReactionIssuePopover";
 import "./reactions.css";
 import "./reaction-chips.css";
 
-export type ActorName = (actor: { sender: MessageView["sender"]; senderAddress?: string }) => string;
+export type ActorName = (actor: { sender: MessageView["sender"]; senderAddress?: string; senderName?: string }) => string;
 
 type ChipRef = (key: string, node: HTMLElement | null) => void;
 type IssueState = { requestId: string; anchor: HTMLElement; returnTarget: HTMLElement | null };

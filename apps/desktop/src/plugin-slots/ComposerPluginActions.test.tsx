@@ -29,7 +29,7 @@ function setup(plugins: PluginSummary[]) {
     reload: vi.fn(async (_id: string) => plugins[0]),
   };
   const handlers = { onInsert: vi.fn(() => true), onAttach: vi.fn(() => true), onOpenConversation: vi.fn(), onOpenSettings: vi.fn(), onRemove: vi.fn() };
-  render(<ComposerPluginActions entries={composerActionEntries(plugins)} plugins={plugins} calls={calls} conversationId="conv-1" draftIdentity={{ slot: "slot-1", draftId: "draft-1" }} {...handlers} />);
+  render(<div data-testid="composer"><ComposerPluginActions entries={composerActionEntries(plugins)} plugins={plugins} calls={calls} conversationId="conv-1" draftIdentity={{ slot: "slot-1", draftId: "draft-1" }} {...handlers} /></div>);
   return { calls, ...handlers };
 }
 
@@ -112,6 +112,7 @@ describe("composer plugin actions results", () => {
     fireEvent.click(trigger);
     fireEvent.click(screen.getByRole("menuitem", { name: "c text" }));
     await screen.findByRole("dialog", { name: "c text (Two)" });
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
     fireEvent.keyDown(document, { key: "Escape" });
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(trigger).toHaveFocus();
@@ -124,13 +125,51 @@ describe("composer popover placement", () => {
     Object.defineProperty(window, "innerWidth", { configurable: true, value: 400 });
     setup([plugin("com.example.one", "One", ["a"]), plugin("org.two.tool", "Two", ["c"])]);
     const anchor = document.querySelector<HTMLElement>("[data-composer-action-anchor]")!;
-    const box = (left: number) => ({ left, right: left + 28, top: 0, bottom: 28, width: 28, height: 28, x: left, y: 0, toJSON: () => ({}) }) as DOMRect;
+    const box = (left: number) => ({ left, right: left + 28, top: 500, bottom: 528, width: 28, height: 28, x: left, y: 500, toJSON: () => ({}) }) as DOMRect;
     vi.spyOn(anchor, "getBoundingClientRect").mockReturnValue(box(0));
     const trigger = screen.getByRole("button", { name: "a text (One)" });
     vi.spyOn(trigger, "getBoundingClientRect").mockReturnValue(box(100));
     fireEvent.click(trigger);
     const popover = await screen.findByRole("dialog", { name: "a text (One)" });
+    expect(screen.getByTestId("composer")).not.toContainElement(popover);
     expect(popover.style.left).toBe("32px");
+    expect(popover.style.bottom).toBe(`${window.innerHeight - 500 + 6}px`);
+    expect(popover.style.maxHeight).toBe("360px");
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 800 });
+    fireEvent.resize(window);
+    expect(popover.style.left).toBe("100px");
     Object.defineProperty(window, "innerWidth", { configurable: true, value: innerWidth });
+  });
+
+  it.each(["popover", "menu"])("bounds and flips the %s on resize", async kind => {
+    setup([plugin("com.example.one", "One", kind === "menu" ? ["a", "b", "c"] : ["a"])]);
+    const trigger = screen.getByRole("button", { name: kind === "menu" ? "Plugin actions" : "a text (One)" });
+    let top = 250;
+    vi.spyOn(trigger, "getBoundingClientRect").mockImplementation(() => ({ left: 100, top, bottom: top + 28 } as DOMRect));
+    fireEvent.click(trigger);
+    const panel = kind === "menu" ? screen.getByRole("menu") : await screen.findByRole("dialog");
+    expect(panel.style.maxHeight).toBe("236px");
+    expect(panel.style.bottom).toBe(`${window.innerHeight - 250 + 6}px`);
+    top = 100;
+    fireEvent.resize(window);
+    expect(panel.style.top).toBe("134px");
+    expect(panel.style.bottom).toBe("");
+    expect(panel.style.maxHeight).toBe(`${Math.min(360, window.innerHeight - 134 - 8)}px`);
+  });
+
+  it("places the overflow menu outside the composer and keeps inside clicks open", () => {
+    setup([plugin("com.example.one", "One", ["a", "b", "c"])]);
+    const trigger = screen.getByRole("button", { name: "Plugin actions" });
+    vi.spyOn(trigger, "getBoundingClientRect").mockReturnValue({ left: 100, top: 200 } as DOMRect);
+    fireEvent.click(trigger);
+    const menu = screen.getByRole("menu");
+    expect(screen.getByTestId("composer")).not.toContainElement(menu);
+    expect(menu.style.left).toBe("100px");
+    expect(menu.style.bottom).toBe(`${window.innerHeight - 200 + 6}px`);
+    fireEvent.pointerDown(menu);
+    expect(menu).toBeInTheDocument();
+    fireEvent.pointerDown(document.body);
+    expect(trigger).toHaveFocus();
+    expect(screen.queryByRole("menu")).toBeNull();
   });
 });

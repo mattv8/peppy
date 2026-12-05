@@ -5,18 +5,46 @@
   min-width: 0;
 }
 
+#plugin-view > .plugin-frame {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+[data-plugin-tab-panel] {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+
+[data-plugin-tab-panel] > .plugin-frame {
+  flex: 1 1 auto;
+}
+
+[data-plugin-tab-panel] > .plugin-frame > .plugin-frame-body {
+  padding-bottom: calc(var(--composer-overlay-height, 120px) + var(--composer-gutter));
+}
+
+[data-plugin-tab] img {
+  display: block;
+}
+
+#composer-toolbar [data-composer-action][aria-expanded="true"],
+#composer-plugin-actions[aria-expanded="true"] {
+  background: var(--peppy-surface-active);
+}
+
 .composer-action-anchor {
   position: relative;
   display: inline-flex;
 }
 
 .composer-action-popover {
-  position: absolute;
-  bottom: calc(100% + 6px);
-  left: 0; /* set inline from the trigger's position */
-  z-index: 20;
+  position: fixed;
+  z-index: 40;
   display: flex;
   flex-direction: column;
+  box-sizing: border-box;
   width: min(360px, calc(100vw - 16px));
   max-height: 360px;
   overflow: hidden;
@@ -24,6 +52,16 @@
   border: 1px solid var(--peppy-border);
   border-radius: var(--peppy-radius-md);
   box-shadow: var(--peppy-shadow-floating);
+}
+
+.composer-action-popover > .plugin-frame {
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 0;
+}
+
+.composer-action-popover .plugin-frame-header {
+  flex: none;
 }
 
 .rail-plugin-overflow-menu {
@@ -66,12 +104,12 @@
 }
 
 .composer-plugin-actions-menu {
-  position: absolute;
-  bottom: calc(100% + 6px);
-  left: 0;
-  z-index: 20;
+  position: fixed;
+  z-index: 40;
   display: flex;
   flex-direction: column;
+  box-sizing: border-box;
+  overflow: auto;
   min-width: 200px;
   max-width: min(280px, calc(100vw - 16px));
   padding: 4px;

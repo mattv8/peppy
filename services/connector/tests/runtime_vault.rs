@@ -4,23 +4,31 @@
 
 use std::{
     fs,
+    future::Future,
     os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
-    sync::Arc,
     sync::Mutex as StdMutex,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use peppy_client_core::{Client, ClientConfig, DatabaseKey, KeyProfile, VaultCheckHeader};
+use peppy_client_core::{
+    Client, ClientConfig, DatabaseKey, KeyProfile, VaultCheckHeader,
+    networks::payload::{NetworkAttachmentState, network_conversation_id},
+};
 use peppy_connector::{
-    bridge::{BridgeSupervisor, Disposition, InboundSink},
+    bridge::{BridgeSupervisor, Disposition, InboundSink, MediaFetchError},
     bridge_protocol::{
         AccountState, Body, Event, EventKind, Frame, HelloOk, Logout, NetworkDescriptor, decode,
         encode,
     },
     config::WorkerConfig,
     enrollment::EnrollmentManager,
+    media::{CrashPoint, MediaSource},
     runtime::{RuntimeError, VaultRuntime, connector_state_key},
     socket::{BridgeEndpoint, SOCKET_NAME},
 };
@@ -50,7 +58,7 @@ use peppy_server::{
     config::Config,
 };
 use peppy_worker_custody::Custody;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, postgres::PgPoolOptions};
@@ -63,6 +71,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 const PHRASE: &str = "correct horse battery staple";
 const NETWORK: &str = "whatsapp";
@@ -194,6 +203,32 @@ fn pending_media(config: &WorkerConfig) -> Vec<(String, i64, String)> {
         .collect()
 }
 
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+/// The client's cleanup intents for one attachment: the vault database is keyed with the raw key.
+fn cleanup_intents_for_test(config: &WorkerConfig, attachment_id: &str) -> i64 {
+    let connection = Connection::open(state_dir_vault(config)).unwrap();
+    connection
+        .execute_batch(&format!("PRAGMA key = \"x'{}'\";", hex(&DATABASE_KEY)))
+        .unwrap();
+    connection
+        .query_row(
+            "SELECT COUNT(*) FROM attachment_cleanup_intents WHERE attachment_id = ?1",
+            [attachment_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn state_dir_vault(config: &WorkerConfig) -> PathBuf {
+    config.state_dir.join("vault.sqlite")
+}
+
 fn message_event(seq: u64, message_ref: &str, text: &str, attachments: Value) -> Event {
     Event {
         seq,
@@ -206,7 +241,7 @@ fn message_event(seq: u64, message_ref: &str, text: &str, attachments: Value) ->
             "direction": "incoming",
             "senderRef": "u-1",
             "text": text,
-            "sentAtMs": 1_700_000_000_000_i64,
+            "sentAtMs": now_ms(),
             "attachments": attachments,
             "placeholder": "none",
             "imported": false,
@@ -423,6 +458,1646 @@ async fn start_connector(
     .await
     .expect("the connector never received its registration");
     running
+}
+
+#[tokio::test]
+async fn imported_media_is_not_queued() {
+    let server = start_server(AccessMode::Full).await;
+    let vault = new_vault();
+    let (owner, owner_token) = create_vault_owner(&server, &vault).await;
+    let root = TempDir::new().unwrap();
+    let reader = open_client(root.path(), "reader", &vault, owner);
+    round(&reader, &server, &owner_token).await;
+    let connector = DeviceId(Uuid::new_v4());
+    let connector_token = enroll_device(&server, &vault, connector).await;
+    let config = config(root.path(), &server.url);
+    let running = start_connector(
+        &server,
+        &vault,
+        &config,
+        (&reader, &owner_token),
+        connector,
+        &connector_token,
+    )
+    .await;
+    let mut event = message_event(
+        2,
+        "imported",
+        "hello",
+        json!([{
+            "slot": 0, "mediaRef": "media-1", "mediaType": "image/png", "name": "a.png", "byteSize": 10
+        }]),
+    );
+    event.payload["imported"] = json!(true);
+    event.payload["sentAtMs"] = json!(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+    );
+    assert_eq!(running.runtime.event(&event), Disposition::Ack);
+    assert!(pending_media(&config).is_empty());
+    running.stop().await;
+}
+
+/// Starts a connector whose gate is open, for the media eligibility tests below.
+async fn started_for_media(root: &TempDir) -> (Running, WorkerConfig) {
+    let server = start_server(AccessMode::Full).await;
+    let vault = new_vault();
+    let (owner, owner_token) = create_vault_owner(&server, &vault).await;
+    let reader = open_client(root.path(), "reader", &vault, owner);
+    round(&reader, &server, &owner_token).await;
+    let connector = DeviceId(Uuid::new_v4());
+    let connector_token = enroll_device(&server, &vault, connector).await;
+    let config = config(root.path(), &server.url);
+    let running = start_connector(
+        &server,
+        &vault,
+        &config,
+        (&reader, &owner_token),
+        connector,
+        &connector_token,
+    )
+    .await;
+    (running, config)
+}
+
+fn one_attachment(media_ref: &str, byte_size: u64) -> Value {
+    json!([{
+        "slot": 0, "mediaRef": media_ref, "mediaType": "image/png", "name": "a.png", "byteSize": byte_size
+    }])
+}
+
+#[tokio::test]
+async fn media_older_than_seven_days_is_not_queued() {
+    let root = TempDir::new().unwrap();
+    let (running, config) = started_for_media(&root).await;
+    let mut event = message_event(2, "old", "hello", one_attachment("media-old", 10));
+    let eight_days_ms = 8 * 24 * 60 * 60 * 1000;
+    event.payload["sentAtMs"] = json!(now_ms() - eight_days_ms);
+    assert_eq!(running.runtime.event(&event), Disposition::Ack);
+    assert!(pending_media(&config).is_empty());
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn media_over_thirty_two_mib_is_not_queued() {
+    let root = TempDir::new().unwrap();
+    let (running, config) = started_for_media(&root).await;
+    let over_cap = 32 * 1024 * 1024 + 1;
+    let event = message_event(2, "big", "hello", one_attachment("media-big", over_cap));
+    assert_eq!(running.runtime.event(&event), Disposition::Ack);
+    assert!(pending_media(&config).is_empty());
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_queued_media_row_records_its_fields_in_the_fetch_state() {
+    let root = TempDir::new().unwrap();
+    let (running, config) = started_for_media(&root).await;
+    let event = message_event(2, "fields", "hello", one_attachment("media-f", 10));
+    assert_eq!(running.runtime.event(&event), Disposition::Ack);
+    let row = media_row(&config);
+    assert_eq!(row.network, NETWORK);
+    assert_eq!(row.account_id, ACCOUNT);
+    assert_eq!(row.media_type, "image/png");
+    assert_eq!(row.name, "a.png");
+    assert_eq!(row.byte_size, 10);
+    assert_eq!(row.state, "fetch");
+    assert_eq!(row.attempts, 0);
+    assert!(row.received_at_ms > 0);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn a_redelivered_event_does_not_reset_a_media_row_in_progress() {
+    let root = TempDir::new().unwrap();
+    let (running, config) = started_for_media(&root).await;
+    let event = message_event(2, "again", "hello", one_attachment("media-r", 10));
+    assert_eq!(running.runtime.event(&event), Disposition::Ack);
+    keyed_state(&config)
+        .execute("UPDATE pending_media SET attempts = 3", [])
+        .unwrap();
+    let redelivered = message_event(3, "again", "hello", one_attachment("media-r", 10));
+    assert_eq!(running.runtime.event(&redelivered), Disposition::Ack);
+    assert_eq!(media_row(&config).attempts, 3);
+    running.stop().await;
+}
+
+struct MediaRow {
+    network: String,
+    account_id: String,
+    media_type: String,
+    name: String,
+    byte_size: i64,
+    state: String,
+    attempts: i64,
+    received_at_ms: i64,
+}
+
+fn media_row(config: &WorkerConfig) -> MediaRow {
+    keyed_state(config)
+        .query_row(
+            "SELECT network, account_id, media_type, name, byte_size, state, attempts, received_at_ms FROM pending_media",
+            [],
+            |row| {
+                Ok(MediaRow {
+                    network: row.get(0)?,
+                    account_id: row.get(1)?,
+                    media_type: row.get(2)?,
+                    name: row.get(3)?,
+                    byte_size: row.get(4)?,
+                    state: row.get(5)?,
+                    attempts: row.get(6)?,
+                    received_at_ms: row.get(7)?,
+                })
+            },
+        )
+        .unwrap()
+}
+
+/// A bridge media fetch replaced by a fixed reply, counting its calls.
+struct FakeSource {
+    calls: AtomicUsize,
+    reply: Box<dyn Fn() -> Result<Vec<u8>, MediaFetchError> + Send + Sync>,
+}
+
+impl FakeSource {
+    fn replying(
+        reply: impl Fn() -> Result<Vec<u8>, MediaFetchError> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            reply: Box::new(reply),
+        }
+    }
+
+    fn bytes() -> Self {
+        Self::replying(|| Ok(MEDIA_BYTES.to_vec()))
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl MediaSource for FakeSource {
+    fn fetch_media<'a>(
+        &'a self,
+        _network: &'a str,
+        _account_id: &'a str,
+        _media_ref: &'a str,
+        _max_bytes: u64,
+    ) -> impl Future<Output = Result<Zeroizing<Vec<u8>>, MediaFetchError>> + Send + 'a {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let reply = (self.reply)().map(Zeroizing::new);
+        async move { reply }
+    }
+}
+
+const MEDIA_BYTES: &[u8] = b"fake-png-bytes";
+
+/// A connector runtime whose gate is open. No run loop: each `sync_once` is one round on demand,
+/// so the media pass is the only thing that moves the queued rows.
+struct MediaRig {
+    runtime: Arc<VaultRuntime>,
+    _rig: Rig,
+}
+
+async fn media_rig(
+    server: &Server,
+    vault: &Vault,
+    config: &WorkerConfig,
+    reader: (&Client, &str),
+    connector: DeviceId,
+    connector_token: &str,
+) -> MediaRig {
+    reader
+        .0
+        .register_network_connector(connector, vec![NETWORK.into()], false)
+        .unwrap();
+    round(reader.0, server, reader.1).await;
+    seal_connector(vault, config, connector, connector_token);
+    reopen_media_rig(vault, config, connector).await
+}
+
+/// Opens the sealed connector again, as after a restart, and waits until its gate is open.
+async fn reopen_media_rig(vault: &Vault, config: &WorkerConfig, connector: DeviceId) -> MediaRig {
+    let runtime = Arc::new(open_runtime(vault, config, connector));
+    let rig = Rig::new();
+    let bridge = rig.supervisor();
+    timeout(CONVERGE, async {
+        loop {
+            runtime.sync_once(&bridge).await;
+            if runtime.event(&conversation_event(1)) == Disposition::Ack {
+                break;
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the connector never opened its gate");
+    MediaRig { runtime, _rig: rig }
+}
+
+/// One queued attachment on message `m-media`, slot 0.
+fn queue_one_attachment(rig: &MediaRig) {
+    assert_eq!(
+        rig.runtime.event(&message_event(
+            2,
+            "m-media",
+            "photo",
+            one_attachment("media-1", 10)
+        )),
+        Disposition::Ack
+    );
+}
+
+/// The connector's own published state of slot 0 of `m-media`.
+fn local_slot_zero(rig: &MediaRig) -> (NetworkAttachmentState, Option<String>) {
+    rig.runtime
+        .first_attachment_state_for_test(network_conversation_id(NETWORK, ACCOUNT, "c-1"))
+        .expect("the message is stored")
+}
+
+#[derive(Debug)]
+struct Queued {
+    state: String,
+    attachment_id: Option<String>,
+    attempts: i64,
+    next_attempt_ms: i64,
+    publish_state: Option<String>,
+    cleanup_pending: bool,
+}
+
+fn queued(config: &WorkerConfig) -> Option<Queued> {
+    keyed_state(config)
+        .query_row(
+            "SELECT state, attachment_id, attempts, next_attempt_ms, publish_state, cleanup_pending FROM pending_media",
+            [],
+            |row| {
+                Ok(Queued {
+                    state: row.get(0)?,
+                    attachment_id: row.get(1)?,
+                    attempts: row.get(2)?,
+                    next_attempt_ms: row.get(3)?,
+                    publish_state: row.get(4)?,
+                    cleanup_pending: row.get(5)?,
+                })
+            },
+        )
+        .optional()
+        .unwrap()
+}
+
+/// Opens the sealed connector against an unreachable API, with its gate forced open. The pass can
+/// fetch, prepare and link, but every upload attempt fails at the transport: rows stop in `upload`.
+fn offline_runtime(vault: &Vault, config: &WorkerConfig, connector: DeviceId) -> Arc<VaultRuntime> {
+    let offline = WorkerConfig {
+        api_url: "http://127.0.0.1:9".into(),
+        ..config.clone()
+    };
+    let runtime = Arc::new(open_runtime(vault, &offline, connector));
+    runtime.set_gate_open_for_test(true);
+    runtime
+}
+
+/// Makes every queued row due now, so a test can run the next attempt without waiting.
+fn make_due(config: &WorkerConfig) {
+    keyed_state(config)
+        .execute("UPDATE pending_media SET next_attempt_ms = 0", [])
+        .unwrap();
+}
+
+#[tokio::test]
+async fn eligible_media_becomes_available_for_the_desktop() {
+    let server = start_media_server().await;
+    let vault = new_vault();
+    let (owner, owner_token) = create_vault_owner(&server, &vault).await;
+    let root = TempDir::new().unwrap();
+    let reader = open_client(root.path(), "reader", &vault, owner);
+    round(&reader, &server, &owner_token).await;
+    let connector = DeviceId(Uuid::new_v4());
+    let connector_token = enroll_device(&server, &vault, connector).await;
+    let config = config(root.path(), &server.url);
+    let rig = media_rig(
+        &server,
+        &vault,
+        &config,
+        (&reader, &owner_token),
+        connector,
+        &connector_token,
+    )
+    .await;
+    queue_one_attachment(&rig);
+    let source = FakeSource::bytes();
+
+    rig.runtime
+        .run_media_pass_for_test(&source, &CancellationToken::new())
+        .await;
+
+    assert_eq!(source.calls(), 1);
+    assert!(queued(&config).is_none(), "a published row is removed");
+    let (state, attachment_id) = local_slot_zero(&rig);
+    assert_eq!(state, NetworkAttachmentState::Available);
+    let attachment_id = attachment_id.expect("the uploaded attachment is linked");
+
+    // Ordinary sync rounds: the connector's own sync runs the retention passes, the reader syncs
+    // the published update, and the server keeps the attachment's use registered throughout.
+    let bridge = rig._rig.supervisor();
+    for _ in 0..3 {
+        rig.runtime.sync_once(&bridge).await;
+        round(&reader, &server, &owner_token).await;
+    }
+    let mut tx = server.pool.begin().await.unwrap();
+    sqlx::query("SELECT set_config('peppy.vault_id', $1, true)")
+        .bind(vault.id.to_string())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let released: Vec<bool> = sqlx::query_scalar(
+        "SELECT released_at IS NOT NULL FROM attachment_retention_uses WHERE vault_id=$1 AND attachment_id=$2 AND kind='message_history'",
+    )
+    .bind(vault.id.0)
+    .bind(Uuid::parse_str(&attachment_id).unwrap())
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(
+        released,
+        vec![false],
+        "the server keeps the live use registered"
+    );
+    drop(tx);
+
+    let page = reader
+        .network_messages_page(network_conversation_id(NETWORK, ACCOUNT, "c-1"), None, 10)
+        .unwrap();
+    let attachment = &page[0].attachments[0];
+    assert_eq!(attachment.state, NetworkAttachmentState::Available);
+    let reader_attachment = attachment.attachment_id.as_ref().unwrap().parse().unwrap();
+    let transport = peppy_gateway_simulator::private_http_transport(&server.url).unwrap();
+    peppy_gateway_simulator::download_media_with_transport(
+        &reader,
+        &transport,
+        &owner_token,
+        root.path(),
+    )
+    .await
+    .unwrap();
+    let plaintext = reader.open_native_plaintext(reader_attachment).unwrap();
+    assert_eq!(fs::read(plaintext.path()).unwrap(), MEDIA_BYTES);
+}
+
+#[tokio::test]
+async fn a_bridge_refusal_publishes_failed_and_removes_the_row() {
+    let server = start_media_server().await;
+    let vault = new_vault();
+    let (owner, owner_token) = create_vault_owner(&server, &vault).await;
+    let root = TempDir::new().unwrap();
+    let reader = open_client(root.path(), "reader", &vault, owner);
+    round(&reader, &server, &owner_token).await;
+    let connector = DeviceId(Uuid::new_v4());
+    let connector_token = enroll_device(&server, &vault, connector).await;
+    let config = config(root.path(), &server.url);
+    let rig = media_rig(
+        &server,
+        &vault,
+        &config,
+        (&reader, &owner_token),
+        connector,
+        &connector_token,
+    )
+    .await;
+    queue_one_attachment(&rig);
+    let source = FakeSource::replying(|| Err(MediaFetchError::Bridge("not_found".into())));
+
+    rig.runtime
+        .run_media_pass_for_test(&source, &CancellationToken::new())
+        .await;
+
+    assert!(queued(&config).is_none());
+    let (state, _) = local_slot_zero(&rig);
+    assert_eq!(state, NetworkAttachmentState::Failed);
+}
+
+#[tokio::test]
+async fn an_unavailable_bridge_keeps_the_row_with_a_backoff() {
+    let root = TempDir::new().unwrap();
+    let server = start_media_server().await;
+    let vault = new_vault();
+    let (owner, owner_token) = create_vault_owner(&server, &vault).await;
+    let reader = open_client(root.path(), "reader", &vault, owner);
+    round(&reader, &server, &owner_token).await;
+    let connector = DeviceId(Uuid::new_v4());
+    let connector_token = enroll_device(&server, &vault, connector).await;
+    let config = config(root.path(), &server.url);
+    let rig = media_rig(
+        &server,
+        &vault,
+        &config,
+        (&reader, &owner_token),
+        connector,
+        &connector_token,
+    )
+    .await;
+    queue_one_attachment(&rig);
+    let source = FakeSource::replying(|| Err(MediaFetchError::Unavailable));
+
+    rig.runtime
+        .run_media_pass_for_test(&source, &CancellationToken::new())
+        .await;
+
+    let row = queued(&config).expect("the row is kept for a later attempt");
+    assert_eq!(row.state, "fetch");
+    assert_eq!(row.attempts, 1);
+    assert!(
+        row.next_attempt_ms > now_ms(),
+        "the retry waits for the backoff"
+    );
+}
+
+#[tokio::test]
+async fn five_unavailable_attempts_publish_failed() {
+    let root = TempDir::new().unwrap();
+    let server = start_media_server().await;
+    let vault = new_vault();
+    let (owner, owner_token) = create_vault_owner(&server, &vault).await;
+    let reader = open_client(root.path(), "reader", &vault, owner);
+    round(&reader, &server, &owner_token).await;
+    let connector = DeviceId(Uuid::new_v4());
+    let connector_token = enroll_device(&server, &vault, connector).await;
+    let config = config(root.path(), &server.url);
+    let rig = media_rig(
+        &server,
+        &vault,
+        &config,
+        (&reader, &owner_token),
+        connector,
+        &connector_token,
+    )
+    .await;
+    queue_one_attachment(&rig);
+    let source = FakeSource::replying(|| Err(MediaFetchError::Unavailable));
+
+    for attempt in 1..=4 {
+        make_due(&config);
+        rig.runtime
+            .run_media_pass_for_test(&source, &CancellationToken::new())
+            .await;
+        assert_eq!(queued(&config).unwrap().attempts, attempt);
+    }
+    make_due(&config);
+    rig.runtime
+        .run_media_pass_for_test(&source, &CancellationToken::new())
+        .await;
+
+    assert_eq!(source.calls(), 5);
+    assert!(queued(&config).is_none(), "the fifth failure is terminal");
+    let (state, _) = local_slot_zero(&rig);
+    assert_eq!(state, NetworkAttachmentState::Failed);
+}
+
+#[tokio::test]
+async fn a_redelivered_event_does_not_reset_an_upload_row() {
+    let root = TempDir::new().unwrap();
+    let server = start_media_server().await;
+    let vault = new_vault();
+    let (owner, owner_token) = create_vault_owner(&server, &vault).await;
+    let reader = open_client(root.path(), "reader", &vault, owner);
+    round(&reader, &server, &owner_token).await;
+    let connector = DeviceId(Uuid::new_v4());
+    let connector_token = enroll_device(&server, &vault, connector).await;
+    let config = config(root.path(), &server.url);
+    let rig = media_rig(
+        &server,
+        &vault,
+        &config,
+        (&reader, &owner_token),
+        connector,
+        &connector_token,
+    )
+    .await;
+    queue_one_attachment(&rig);
+    // The transport is down, so the fetched object is prepared and linked but never uploaded.
+    let offline = offline_runtime(&vault, &config, connector);
+    offline
+        .run_media_pass_for_test(&FakeSource::bytes(), &CancellationToken::new())
+        .await;
+    let before = queued(&config).expect("the row waits for its upload");
+    assert_eq!(before.state, "upload");
+
+    let mut redelivered = message_event(3, "m-media", "photo", one_attachment("media-1", 10));
+    redelivered.payload["text"] = json!("photo again");
+    assert_eq!(offline.event(&redelivered), Disposition::Ack);
+
+    let after = queued(&config).unwrap();
+    assert_eq!(after.state, "upload");
+    assert_eq!(after.attachment_id, before.attachment_id);
+}
+
+#[tokio::test]
+async fn a_restart_uploads_the_row_without_fetching_it_again() {
+    let root = TempDir::new().unwrap();
+    let server = start_media_server().await;
+    let vault = new_vault();
+    let (owner, owner_token) = create_vault_owner(&server, &vault).await;
+    let reader = open_client(root.path(), "reader", &vault, owner);
+    round(&reader, &server, &owner_token).await;
+    let connector = DeviceId(Uuid::new_v4());
+    let connector_token = enroll_device(&server, &vault, connector).await;
+    let config = config(root.path(), &server.url);
+    let first = media_rig(
+        &server,
+        &vault,
+        &config,
+        (&reader, &owner_token),
+        connector,
+        &connector_token,
+    )
+    .await;
+    queue_one_attachment(&first);
+    let offline = offline_runtime(&vault, &config, connector);
+    offline
+        .run_media_pass_for_test(&FakeSource::bytes(), &CancellationToken::new())
+        .await;
+    assert_eq!(queued(&config).unwrap().state, "upload");
+    drop(offline);
+    drop(first);
+
+    let restarted = reopen_media_rig(&vault, &config, connector).await;
+    let source = FakeSource::bytes();
+    restarted
+        .runtime
+        .run_media_pass_for_test(&source, &CancellationToken::new())
+        .await;
+
+    assert_eq!(source.calls(), 0, "the stored row is not fetched again");
+    assert!(queued(&config).is_none());
+    let (state, _) = local_slot_zero(&restarted);
+    assert_eq!(state, NetworkAttachmentState::Available);
+}
+
+#[tokio::test]
+async fn a_closed_gate_means_no_fetch() {
+    let root = TempDir::new().unwrap();
+    let server = start_media_server().await;
+    let vault = new_vault();
+    let (owner, owner_token) = create_vault_owner(&server, &vault).await;
+    let reader = open_client(root.path(), "reader", &vault, owner);
+    round(&reader, &server, &owner_token).await;
+    let connector = DeviceId(Uuid::new_v4());
+    let connector_token = enroll_device(&server, &vault, connector).await;
+    let config = config(root.path(), &server.url);
+    let rig = media_rig(
+        &server,
+        &vault,
+        &config,
+        (&reader, &owner_token),
+        connector,
+        &connector_token,
+    )
+    .await;
+    queue_one_attachment(&rig);
+    rig.runtime.set_gate_open_for_test(false);
+    let source = FakeSource::bytes();
+
+    rig.runtime
+        .run_media_pass_for_test(&source, &CancellationToken::new())
+        .await;
+
+    assert_eq!(source.calls(), 0);
+    assert_eq!(queued(&config).unwrap().state, "fetch");
+}
+
+/// A fetch that never completes. Dropping it sets `dropped`, which is how the bridge sees a cancel.
+struct StallSource {
+    started: Arc<std::sync::atomic::AtomicBool>,
+    dropped: Arc<std::sync::atomic::AtomicBool>,
+    calls: AtomicUsize,
+}
+
+struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+impl MediaSource for StallSource {
+    fn fetch_media<'a>(
+        &'a self,
+        _network: &'a str,
+        _account_id: &'a str,
+        _media_ref: &'a str,
+        _max_bytes: u64,
+    ) -> impl Future<Output = Result<Zeroizing<Vec<u8>>, MediaFetchError>> + Send + 'a {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.started.store(true, Ordering::SeqCst);
+        let guard = DropFlag(Arc::clone(&self.dropped));
+        async move {
+            let _guard = guard;
+            std::future::pending::<Result<Zeroizing<Vec<u8>>, MediaFetchError>>().await
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_quota_refusal_publishes_quota_full_and_removes_the_row() {
+    let root = TempDir::new().unwrap();
+    let server = start_media_server_with_quota(1).await;
+    let vault = new_vault();
+    let (owner, owner_token) = create_vault_owner(&server, &vault).await;
+    let reader = open_client(root.path(), "reader", &vault, owner);
+    round(&reader, &server, &owner_token).await;
+    let connector = DeviceId(Uuid::new_v4());
+    let connector_token = enroll_device(&server, &vault, connector).await;
+    let config = config(root.path(), &server.url);
+    let rig = media_rig(
+        &server,
+        &vault,
+        &config,
+        (&reader, &owner_token),
+        connector,
+        &connector_token,
+    )
+    .await;
+    queue_one_attachment(&rig);
+    let source = FakeSource::bytes();
+
+    rig.runtime
+        .run_media_pass_for_test(&source, &CancellationToken::new())
+        .await;
+
+    assert!(queued(&config).is_none(), "the refused row is removed");
+    assert_eq!(
+        local_slot_zero(&rig).0,
+        NetworkAttachmentState::QuotaFull,
+        "the vault quota refusal is published"
+    );
+}
+
+#[tokio::test]
+async fn a_stalled_fetch_stops_promptly_when_the_pass_is_cancelled() {
+    let root = TempDir::new().unwrap();
+    let server = start_media_server().await;
+    let vault = new_vault();
+    let (owner, owner_token) = create_vault_owner(&server, &vault).await;
+    let reader = open_client(root.path(), "reader", &vault, owner);
+    round(&reader, &server, &owner_token).await;
+    let connector = DeviceId(Uuid::new_v4());
+    let connector_token = enroll_device(&server, &vault, connector).await;
+    let config = config(root.path(), &server.url);
+    let rig = media_rig(
+        &server,
+        &vault,
+        &config,
+        (&reader, &owner_token),
+        connector,
+        &connector_token,
+    )
+    .await;
+    queue_one_attachment(&rig);
+    let source = StallSource {
+        started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        dropped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        calls: AtomicUsize::new(0),
+    };
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    let started = Arc::clone(&source.started);
+    let canceller = tokio::spawn(async move {
+        while !started.load(Ordering::SeqCst) {
+            sleep(Duration::from_millis(10)).await;
+        }
+        trigger.cancel();
+    });
+
+    timeout(
+        Duration::from_secs(5),
+        rig.runtime.run_media_pass_for_test(&source, &cancel),
+    )
+    .await
+    .expect("the pass stopped promptly after cancellation");
+    canceller.await.unwrap();
+
+    assert_eq!(
+        source.calls.load(Ordering::SeqCst),
+        1,
+        "no fetch after the cancel"
+    );
+    assert!(
+        source.dropped.load(Ordering::SeqCst),
+        "the stalled bridge fetch was dropped"
+    );
+    let row = queued(&config).expect("the row is resumable");
+    assert_eq!(row.state, "fetch");
+    assert_eq!(row.attempts, 0);
+}
+
+#[tokio::test]
+async fn a_transient_publish_failure_is_delivered_after_a_reopen() {
+    let root = TempDir::new().unwrap();
+    let server = start_media_server().await;
+    let vault = new_vault();
+    let (owner, owner_token) = create_vault_owner(&server, &vault).await;
+    let reader = open_client(root.path(), "reader", &vault, owner);
+    round(&reader, &server, &owner_token).await;
+    let connector = DeviceId(Uuid::new_v4());
+    let connector_token = enroll_device(&server, &vault, connector).await;
+    let config = config(root.path(), &server.url);
+    let rig = media_rig(
+        &server,
+        &vault,
+        &config,
+        (&reader, &owner_token),
+        connector,
+        &connector_token,
+    )
+    .await;
+    queue_one_attachment(&rig);
+    rig.runtime.set_publish_faults_for_test(1);
+    let refused = FakeSource::replying(|| Err(MediaFetchError::Bridge("not_found".into())));
+    rig.runtime
+        .run_media_pass_for_test(&refused, &CancellationToken::new())
+        .await;
+
+    let waiting = queued(&config).expect("the terminal state waits for a publish");
+    assert_eq!(waiting.state, "publish");
+    assert_eq!(local_slot_zero(&rig).0, NetworkAttachmentState::Pending);
+
+    drop(rig);
+    make_due(&config);
+    let reopened = reopen_media_rig(&vault, &config, connector).await;
+    let untouched = FakeSource::bytes();
+    reopened
+        .runtime
+        .run_media_pass_for_test(&untouched, &CancellationToken::new())
+        .await;
+
+    assert_eq!(
+        untouched.calls(),
+        0,
+        "the publish is retried without a fetch"
+    );
+    assert!(queued(&config).is_none());
+    assert_eq!(local_slot_zero(&reopened).0, NetworkAttachmentState::Failed);
+}
+
+#[tokio::test]
+async fn the_due_rows_read_uses_the_queue_index() {
+    let root = TempDir::new().unwrap();
+    let server = start_media_server().await;
+    let vault = new_vault();
+    let (owner, owner_token) = create_vault_owner(&server, &vault).await;
+    let reader = open_client(root.path(), "reader", &vault, owner);
+    round(&reader, &server, &owner_token).await;
+    let connector = DeviceId(Uuid::new_v4());
+    let connector_token = enroll_device(&server, &vault, connector).await;
+    let config = config(root.path(), &server.url);
+    let rig = media_rig(
+        &server,
+        &vault,
+        &config,
+        (&reader, &owner_token),
+        connector,
+        &connector_token,
+    )
+    .await;
+
+    let plan = rig.runtime.due_rows_plan_for_test();
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("USING INDEX pending_media_due")),
+        "{plan:?}"
+    );
+    assert!(
+        !plan
+            .iter()
+            .any(|step| step.starts_with("SCAN pending_media")),
+        "{plan:?}"
+    );
+}
+
+/// A registered, sealed connector on a storage-backed server, with the fixtures the crash tests use.
+struct MediaFixture {
+    server: Server,
+    vault: Vault,
+    reader: Client,
+    owner_token: String,
+    connector: DeviceId,
+    connector_token: String,
+    config: WorkerConfig,
+}
+
+async fn media_fixture(root: &TempDir, server: Server) -> MediaFixture {
+    let vault = new_vault();
+    let (owner, owner_token) = create_vault_owner(&server, &vault).await;
+    let reader = open_client(root.path(), "reader", &vault, owner);
+    round(&reader, &server, &owner_token).await;
+    let connector = DeviceId(Uuid::new_v4());
+    let connector_token = enroll_device(&server, &vault, connector).await;
+    let config = config(root.path(), &server.url);
+    MediaFixture {
+        server,
+        vault,
+        reader,
+        owner_token,
+        connector,
+        connector_token,
+        config,
+    }
+}
+
+/// Registers and seals the fixture's connector and opens it with its gate open.
+async fn open_media(fixture: &MediaFixture) -> MediaRig {
+    media_rig(
+        &fixture.server,
+        &fixture.vault,
+        &fixture.config,
+        (&fixture.reader, &fixture.owner_token),
+        fixture.connector,
+        &fixture.connector_token,
+    )
+    .await
+}
+
+fn media_message_id() -> peppy_domain::MessageId {
+    peppy_client_core::networks::payload::network_message_id(NETWORK, ACCOUNT, "c-1", "m-media")
+}
+
+#[tokio::test]
+async fn a_crash_after_the_link_resumes_without_a_second_fetch() {
+    let root = TempDir::new().unwrap();
+    let fixture = media_fixture(&root, start_media_server().await).await;
+    let rig = open_media(&fixture).await;
+    queue_one_attachment(&rig);
+    rig.runtime
+        .set_crash_point_for_test(Some(CrashPoint::AfterLink));
+    let first = FakeSource::bytes();
+    rig.runtime
+        .run_media_pass_for_test(&first, &CancellationToken::new())
+        .await;
+    assert_eq!(first.calls(), 1);
+    assert_eq!(
+        queued(&fixture.config).unwrap().state,
+        "fetch",
+        "the crash left the link but not the row's progress"
+    );
+    drop(rig);
+
+    let reopened = reopen_media_rig(&fixture.vault, &fixture.config, fixture.connector).await;
+    let second = FakeSource::bytes();
+    reopened
+        .runtime
+        .run_media_pass_for_test(&second, &CancellationToken::new())
+        .await;
+
+    assert_eq!(
+        second.calls(),
+        0,
+        "the existing link is uploaded, not fetched again"
+    );
+    assert!(queued(&fixture.config).is_none());
+    let (state, attachment_id) = local_slot_zero(&reopened);
+    assert_eq!(state, NetworkAttachmentState::Available);
+    let bytes = reopened
+        .runtime
+        .attachment_bytes_for_test(&attachment_id.unwrap())
+        .unwrap();
+    assert_eq!(bytes, MEDIA_BYTES);
+}
+
+#[tokio::test]
+async fn a_crash_after_the_capture_publishes_once_and_resumes_without_a_fetch() {
+    let root = TempDir::new().unwrap();
+    let fixture = media_fixture(&root, start_media_server().await).await;
+    let rig = open_media(&fixture).await;
+    queue_one_attachment(&rig);
+    rig.runtime
+        .set_crash_point_for_test(Some(CrashPoint::AfterCapture));
+    let first = FakeSource::bytes();
+    rig.runtime
+        .run_media_pass_for_test(&first, &CancellationToken::new())
+        .await;
+    assert_eq!(first.calls(), 1);
+    assert_eq!(local_slot_zero(&rig).0, NetworkAttachmentState::Available);
+    assert!(
+        queued(&fixture.config).is_some(),
+        "the row outlived the crash"
+    );
+    drop(rig);
+
+    let reopened = reopen_media_rig(&fixture.vault, &fixture.config, fixture.connector).await;
+    let second = FakeSource::bytes();
+    reopened
+        .runtime
+        .run_media_pass_for_test(&second, &CancellationToken::new())
+        .await;
+
+    assert_eq!(second.calls(), 0);
+    assert!(queued(&fixture.config).is_none());
+    let (state, attachment_id) = local_slot_zero(&reopened);
+    assert_eq!(state, NetworkAttachmentState::Available);
+    let bytes = reopened
+        .runtime
+        .attachment_bytes_for_test(&attachment_id.unwrap())
+        .unwrap();
+    assert_eq!(bytes, MEDIA_BYTES);
+}
+
+#[tokio::test]
+async fn a_redelivered_finished_slot_is_not_queued_again() {
+    let root = TempDir::new().unwrap();
+    let fixture = media_fixture(&root, start_media_server().await).await;
+    let rig = open_media(&fixture).await;
+    queue_one_attachment(&rig);
+    let first = FakeSource::bytes();
+    rig.runtime
+        .run_media_pass_for_test(&first, &CancellationToken::new())
+        .await;
+    assert_eq!(local_slot_zero(&rig).0, NetworkAttachmentState::Available);
+
+    let redelivered = message_event(3, "m-media", "photo", one_attachment("media-1", 10));
+    assert_eq!(rig.runtime.event(&redelivered), Disposition::Ack);
+    assert!(
+        queued(&fixture.config).is_none(),
+        "a finished slot is not requeued"
+    );
+
+    let again = FakeSource::bytes();
+    rig.runtime
+        .run_media_pass_for_test(&again, &CancellationToken::new())
+        .await;
+    assert_eq!(again.calls(), 0);
+}
+
+#[tokio::test]
+async fn a_refused_terminal_upload_releases_its_link_and_prepared_object() {
+    let root = TempDir::new().unwrap();
+    let fixture = media_fixture(&root, start_media_server_with_quota(1).await).await;
+    // Registers and seals the connector; the live runtime is not needed past this point.
+    drop(open_media(&fixture).await);
+    // Transport down: the object is prepared and linked, and every upload waits.
+    let offline = offline_runtime(&fixture.vault, &fixture.config, fixture.connector);
+    assert_eq!(
+        offline.event(&message_event(
+            2,
+            "m-media",
+            "photo",
+            one_attachment("media-1", 10)
+        )),
+        Disposition::Ack
+    );
+    offline
+        .run_media_pass_for_test(&FakeSource::bytes(), &CancellationToken::new())
+        .await;
+    let prepared = queued(&fixture.config)
+        .unwrap()
+        .attachment_id
+        .expect("the row is linked to a prepared object");
+    assert!(offline.attachment_exists_for_test(&prepared));
+    drop(offline);
+
+    // The live server refuses the upload for the vault quota.
+    let rig = reopen_media_rig(&fixture.vault, &fixture.config, fixture.connector).await;
+    rig.runtime
+        .run_media_pass_for_test(&FakeSource::bytes(), &CancellationToken::new())
+        .await;
+
+    assert!(queued(&fixture.config).is_none());
+    assert_eq!(local_slot_zero(&rig).0, NetworkAttachmentState::QuotaFull);
+    assert!(
+        !rig.runtime.has_network_link_for_test(media_message_id(), 0),
+        "the slot link is released"
+    );
+    assert!(
+        !rig.runtime.attachment_exists_for_test(&prepared),
+        "the unuploaded prepared object is discarded"
+    );
+}
+
+/// Ends in a terminal error in the same poll that cancels the pass: the pass must not publish.
+struct CancelThenRefuse {
+    cancel: CancellationToken,
+    calls: AtomicUsize,
+}
+
+impl MediaSource for CancelThenRefuse {
+    fn fetch_media<'a>(
+        &'a self,
+        _network: &'a str,
+        _account_id: &'a str,
+        _media_ref: &'a str,
+        _max_bytes: u64,
+    ) -> impl Future<Output = Result<Zeroizing<Vec<u8>>, MediaFetchError>> + Send + 'a {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let cancel = self.cancel.clone();
+        async move {
+            cancel.cancel();
+            Err(MediaFetchError::Bridge("not_found".into()))
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_cancel_in_the_same_poll_as_a_terminal_fetch_error_publishes_nothing() {
+    let root = TempDir::new().unwrap();
+    let fixture = media_fixture(&root, start_media_server().await).await;
+    let rig = open_media(&fixture).await;
+    queue_one_attachment(&rig);
+    let cancel = CancellationToken::new();
+    let source = CancelThenRefuse {
+        cancel: cancel.clone(),
+        calls: AtomicUsize::new(0),
+    };
+
+    rig.runtime.run_media_pass_for_test(&source, &cancel).await;
+
+    assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+    let row = queued(&fixture.config).expect("the terminal decision waits for a live pass");
+    assert_eq!(row.state, "fetch");
+    assert_eq!(row.attempts, 0);
+    assert_eq!(local_slot_zero(&rig).0, NetworkAttachmentState::Pending);
+}
+
+#[tokio::test]
+async fn stopping_the_run_sends_media_cancel_for_a_stalled_bridge_fetch() {
+    let root = TempDir::new().unwrap();
+    let fixture = media_fixture(&root, start_media_server().await).await;
+    // Registers and seals the connector; the run loop below opens its own gate.
+    drop(open_media(&fixture).await);
+    let runtime = Arc::new(open_runtime(
+        &fixture.vault,
+        &fixture.config,
+        fixture.connector,
+    ));
+    let rig = Rig::new();
+    let bridge = rig.supervisor();
+    bridge
+        .bind(Arc::clone(&runtime) as Arc<dyn InboundSink>)
+        .await;
+    let bridge_stop = CancellationToken::new();
+    let bridge_task = tokio::spawn(Arc::clone(&bridge).run(bridge_stop.clone()));
+    let run_stop = CancellationToken::new();
+    let run_task = tokio::spawn(Arc::clone(&runtime).run(Arc::clone(&bridge), run_stop.clone()));
+    let mut stream = accept_hello(&rig.listener).await;
+
+    timeout(CONVERGE, async {
+        while runtime.event(&conversation_event(1)) != Disposition::Ack {
+            sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the run loop never opened the gate");
+    assert_eq!(
+        runtime.event(&message_event(
+            2,
+            "m-media",
+            "photo",
+            one_attachment("media-1", 10)
+        )),
+        Disposition::Ack
+    );
+    // The next pass asks the peer for the bytes, and the peer never answers.
+    expect_frame(&mut stream, CONVERGE, |body| {
+        matches!(body, Body::MediaFetch(_))
+    })
+    .await;
+
+    run_stop.cancel();
+    timeout(PEER_WAIT * 3, run_task).await.unwrap().unwrap();
+    expect_frame(&mut stream, PEER_WAIT, |body| {
+        matches!(body, Body::MediaCancel(_))
+    })
+    .await;
+    let row = queued(&fixture.config).expect("the row is resumable");
+    assert_eq!(row.state, "fetch");
+    assert_eq!(row.attempts, 0);
+
+    bridge_stop.cancel();
+    timeout(PEER_WAIT * 3, bridge_task).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_finalized_object_survives_an_expired_reservation_without_a_put() {
+    let root = TempDir::new().unwrap();
+    let fixture = media_fixture(&root, start_media_server().await).await;
+    let rig = open_media(&fixture).await;
+    queue_one_attachment(&rig);
+    // The object is stored and finalized on the server, but the connector never marks it.
+    rig.runtime
+        .set_crash_point_for_test(Some(CrashPoint::AfterFinalize));
+    let first = FakeSource::bytes();
+    rig.runtime
+        .run_media_pass_for_test(&first, &CancellationToken::new())
+        .await;
+    assert_eq!(first.calls(), 1);
+    let attachment_id = queued(&fixture.config)
+        .unwrap()
+        .attachment_id
+        .expect("the row is linked to its prepared object");
+    drop(rig);
+
+    // The reservation is now past its expiry; the server keeps it finalized.
+    let expired = sqlx::query(
+        "UPDATE upload_reservations SET expires_at = now() - interval '2 hours' WHERE attachment_id = $1",
+    )
+    .bind(Uuid::parse_str(&attachment_id).unwrap())
+    .execute(&fixture.server.pool)
+    .await
+    .unwrap();
+    assert_eq!(expired.rows_affected(), 1);
+
+    let reopened = reopen_media_rig(&fixture.vault, &fixture.config, fixture.connector).await;
+    let second = FakeSource::bytes();
+    reopened
+        .runtime
+        .run_media_pass_for_test(&second, &CancellationToken::new())
+        .await;
+
+    assert_eq!(second.calls(), 0);
+    assert!(queued(&fixture.config).is_none());
+    let (state, id) = local_slot_zero(&reopened);
+    assert_eq!(state, NetworkAttachmentState::Available);
+    let bytes = reopened
+        .runtime
+        .attachment_bytes_for_test(&id.unwrap())
+        .unwrap();
+    assert_eq!(bytes, MEDIA_BYTES);
+}
+
+/// A connector whose linked, unuploaded object meets a vault quota that refuses it: the live upload
+/// is the terminal refusal `QuotaFull`. Returns the fixture and the prepared attachment id.
+async fn quota_refusal_ready(root: &TempDir) -> (MediaFixture, String) {
+    let fixture = media_fixture(root, start_media_server_with_quota(1).await).await;
+    // Registers and seals the connector; the offline runtime below does the rest.
+    drop(open_media(&fixture).await);
+    let offline = offline_runtime(&fixture.vault, &fixture.config, fixture.connector);
+    assert_eq!(
+        offline.event(&message_event(
+            2,
+            "m-media",
+            "photo",
+            one_attachment("media-1", 10)
+        )),
+        Disposition::Ack
+    );
+    offline
+        .run_media_pass_for_test(&FakeSource::bytes(), &CancellationToken::new())
+        .await;
+    let prepared = queued(&fixture.config)
+        .unwrap()
+        .attachment_id
+        .expect("the row is linked to a prepared object");
+    (fixture, prepared)
+}
+
+#[tokio::test]
+async fn a_stop_after_the_unlink_resumes_the_terminal_publication_once() {
+    let root = TempDir::new().unwrap();
+    let (fixture, prepared) = quota_refusal_ready(&root).await;
+    let rig = reopen_media_rig(&fixture.vault, &fixture.config, fixture.connector).await;
+    rig.runtime
+        .set_crash_point_for_test(Some(CrashPoint::AfterRelease));
+    rig.runtime
+        .run_media_pass_for_test(&FakeSource::bytes(), &CancellationToken::new())
+        .await;
+
+    let durable = queued(&fixture.config).expect("the terminal decision is durable");
+    assert_eq!(durable.state, "publish");
+    assert_eq!(durable.publish_state.as_deref(), Some("quota_full"));
+    assert!(
+        !durable.cleanup_pending,
+        "the cleanup completed before the stop"
+    );
+    assert!(!rig.runtime.has_network_link_for_test(media_message_id(), 0));
+    assert!(!rig.runtime.attachment_exists_for_test(&prepared));
+    assert_eq!(local_slot_zero(&rig).0, NetworkAttachmentState::Pending);
+    assert_eq!(rig.runtime.captures_for_test(), 0);
+    drop(rig);
+
+    let reopened = reopen_media_rig(&fixture.vault, &fixture.config, fixture.connector).await;
+    let source = FakeSource::bytes();
+    reopened
+        .runtime
+        .run_media_pass_for_test(&source, &CancellationToken::new())
+        .await;
+
+    assert_eq!(source.calls(), 0, "no refetch");
+    assert!(queued(&fixture.config).is_none());
+    assert_eq!(
+        local_slot_zero(&reopened).0,
+        NetworkAttachmentState::QuotaFull
+    );
+    assert_eq!(
+        reopened.runtime.captures_for_test(),
+        1,
+        "one terminal publication"
+    );
+    assert!(
+        !reopened
+            .runtime
+            .has_network_link_for_test(media_message_id(), 0)
+    );
+}
+
+#[tokio::test]
+async fn a_cleanup_error_after_the_unlink_is_retried_to_one_terminal_publication() {
+    let root = TempDir::new().unwrap();
+    let (fixture, prepared) = quota_refusal_ready(&root).await;
+    let rig = reopen_media_rig(&fixture.vault, &fixture.config, fixture.connector).await;
+    rig.runtime.set_release_fault_for_test(1);
+    rig.runtime
+        .run_media_pass_for_test(&FakeSource::bytes(), &CancellationToken::new())
+        .await;
+
+    let durable = queued(&fixture.config).expect("the decision is kept while cleanup fails");
+    assert_eq!(durable.state, "publish");
+    assert_eq!(durable.publish_state.as_deref(), Some("quota_full"));
+    assert!(durable.cleanup_pending, "the cleanup is still owed");
+    assert!(
+        !rig.runtime.has_network_link_for_test(media_message_id(), 0),
+        "the unlink happened"
+    );
+    assert!(!rig.runtime.attachment_exists_for_test(&prepared));
+    assert_eq!(local_slot_zero(&rig).0, NetworkAttachmentState::Pending);
+    assert_eq!(rig.runtime.captures_for_test(), 0);
+    drop(rig);
+
+    make_due(&fixture.config);
+    let reopened = reopen_media_rig(&fixture.vault, &fixture.config, fixture.connector).await;
+    let source = FakeSource::bytes();
+    reopened
+        .runtime
+        .run_media_pass_for_test(&source, &CancellationToken::new())
+        .await;
+
+    assert_eq!(source.calls(), 0);
+    assert!(queued(&fixture.config).is_none());
+    assert_eq!(
+        local_slot_zero(&reopened).0,
+        NetworkAttachmentState::QuotaFull
+    );
+    assert_eq!(reopened.runtime.captures_for_test(), 1);
+    assert!(
+        !reopened
+            .runtime
+            .has_network_link_for_test(media_message_id(), 0)
+    );
+}
+
+#[tokio::test]
+async fn a_terminal_capture_with_a_lost_row_delete_is_not_published_twice() {
+    let root = TempDir::new().unwrap();
+    let (fixture, _prepared) = quota_refusal_ready(&root).await;
+    let rig = reopen_media_rig(&fixture.vault, &fixture.config, fixture.connector).await;
+    rig.runtime
+        .set_crash_point_for_test(Some(CrashPoint::AfterTerminalCapture));
+    rig.runtime
+        .run_media_pass_for_test(&FakeSource::bytes(), &CancellationToken::new())
+        .await;
+
+    let durable = queued(&fixture.config).expect("the row delete was lost");
+    assert_eq!(durable.state, "publish");
+    assert_eq!(
+        local_slot_zero(&rig).0,
+        NetworkAttachmentState::QuotaFull,
+        "the capture committed"
+    );
+    assert_eq!(rig.runtime.captures_for_test(), 1);
+    drop(rig);
+
+    let reopened = reopen_media_rig(&fixture.vault, &fixture.config, fixture.connector).await;
+    let source = FakeSource::bytes();
+    reopened
+        .runtime
+        .run_media_pass_for_test(&source, &CancellationToken::new())
+        .await;
+
+    assert_eq!(source.calls(), 0);
+    assert!(
+        queued(&fixture.config).is_none(),
+        "the lost delete is completed"
+    );
+    assert_eq!(
+        local_slot_zero(&reopened).0,
+        NetworkAttachmentState::QuotaFull
+    );
+    assert_eq!(
+        reopened.runtime.captures_for_test(),
+        0,
+        "the committed terminal state is recognised; nothing is published again"
+    );
+    assert!(
+        !reopened
+            .runtime
+            .has_network_link_for_test(media_message_id(), 0)
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_decision_write_leaves_the_link_and_ciphertext_and_captures_nothing() {
+    let root = TempDir::new().unwrap();
+    let (fixture, prepared) = quota_refusal_ready(&root).await;
+    // Reject only the write that records the terminal decision.
+    keyed_state(&fixture.config)
+        .execute_batch(
+            "CREATE TRIGGER reject_publish BEFORE UPDATE OF state ON pending_media
+             WHEN NEW.state = 'publish' BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        )
+        .unwrap();
+    let rig = reopen_media_rig(&fixture.vault, &fixture.config, fixture.connector).await;
+    rig.runtime
+        .run_media_pass_for_test(&FakeSource::bytes(), &CancellationToken::new())
+        .await;
+
+    assert_eq!(
+        queued(&fixture.config).unwrap().state,
+        "upload",
+        "the row is as it was"
+    );
+    assert!(
+        rig.runtime.has_network_link_for_test(media_message_id(), 0),
+        "the link stays"
+    );
+    assert_eq!(
+        rig.runtime.attachment_bytes_for_test(&prepared).unwrap(),
+        MEDIA_BYTES,
+        "the ciphertext stays intact"
+    );
+    assert_eq!(rig.runtime.captures_for_test(), 0);
+    assert_eq!(local_slot_zero(&rig).0, NetworkAttachmentState::Pending);
+    drop(rig);
+
+    keyed_state(&fixture.config)
+        .execute_batch("DROP TRIGGER reject_publish;")
+        .unwrap();
+    let reopened = reopen_media_rig(&fixture.vault, &fixture.config, fixture.connector).await;
+    let source = FakeSource::bytes();
+    reopened
+        .runtime
+        .run_media_pass_for_test(&source, &CancellationToken::new())
+        .await;
+
+    assert_eq!(source.calls(), 0, "no second fetch");
+    assert!(queued(&fixture.config).is_none());
+    assert_eq!(
+        local_slot_zero(&reopened).0,
+        NetworkAttachmentState::QuotaFull
+    );
+    assert_eq!(
+        reopened.runtime.captures_for_test(),
+        1,
+        "exactly one QuotaFull"
+    );
+    assert!(
+        !reopened
+            .runtime
+            .has_network_link_for_test(media_message_id(), 0)
+    );
+    assert!(!reopened.runtime.attachment_exists_for_test(&prepared));
+}
+
+#[tokio::test]
+async fn a_failed_discard_keeps_the_owed_object_and_publishes_nothing_terminal() {
+    let root = TempDir::new().unwrap();
+    let (fixture, prepared) = quota_refusal_ready(&root).await;
+    // A deterministic removal failure: a directory sits where the ciphertext file is, so the file
+    // removal fails on its file type, not on a permission check.
+    let cipher_file = fixture
+        .config
+        .state_dir
+        .join("vault.sqlite.media")
+        .join("cipher")
+        .join(format!("{prepared}.ppss"));
+    let rig = reopen_media_rig(&fixture.vault, &fixture.config, fixture.connector).await;
+    fs::remove_file(&cipher_file).unwrap();
+    fs::create_dir(&cipher_file).unwrap();
+    rig.runtime
+        .run_media_pass_for_test(&FakeSource::bytes(), &CancellationToken::new())
+        .await;
+
+    let owed = queued(&fixture.config).expect("the cleanup is still owed");
+    assert_eq!(owed.state, "publish");
+    assert!(owed.cleanup_pending);
+    assert_eq!(owed.attachment_id.as_deref(), Some(prepared.as_str()));
+    assert!(
+        !rig.runtime.has_network_link_for_test(media_message_id(), 0),
+        "the unlink happened"
+    );
+    assert_eq!(rig.runtime.captures_for_test(), 0);
+    assert_eq!(local_slot_zero(&rig).0, NetworkAttachmentState::Pending);
+}
+
+#[tokio::test]
+async fn a_failed_discard_is_retried_until_the_prepared_object_is_gone() {
+    let root = TempDir::new().unwrap();
+    let (fixture, prepared) = quota_refusal_ready(&root).await;
+    // A deterministic removal failure: a directory sits where the ciphertext file is, so the file
+    // removal fails on its file type, not on a permission check.
+    let cipher_file = fixture
+        .config
+        .state_dir
+        .join("vault.sqlite.media")
+        .join("cipher")
+        .join(format!("{prepared}.ppss"));
+    let cipher_bytes = fs::read(&cipher_file).unwrap();
+    let rig = reopen_media_rig(&fixture.vault, &fixture.config, fixture.connector).await;
+    fs::remove_file(&cipher_file).unwrap();
+    fs::create_dir(&cipher_file).unwrap();
+    rig.runtime
+        .run_media_pass_for_test(&FakeSource::bytes(), &CancellationToken::new())
+        .await;
+
+    let owed = queued(&fixture.config).expect("the cleanup is still owed");
+    assert_eq!(owed.state, "publish");
+    assert!(owed.cleanup_pending);
+    assert_eq!(owed.attachment_id.as_deref(), Some(prepared.as_str()));
+    assert!(
+        !rig.runtime.has_network_link_for_test(media_message_id(), 0),
+        "the unlink happened"
+    );
+    assert_eq!(rig.runtime.captures_for_test(), 0);
+    drop(rig);
+
+    fs::remove_dir(&cipher_file).unwrap();
+    fs::write(&cipher_file, &cipher_bytes).unwrap();
+    make_due(&fixture.config);
+    let reopened = reopen_media_rig(&fixture.vault, &fixture.config, fixture.connector).await;
+    reopened
+        .runtime
+        .run_media_pass_for_test(&FakeSource::bytes(), &CancellationToken::new())
+        .await;
+
+    assert!(queued(&fixture.config).is_none());
+    assert!(!cipher_file.exists(), "the ciphertext file is gone");
+    assert_eq!(
+        cleanup_intents_for_test(&fixture.config, &prepared),
+        0,
+        "the cleanup intent is gone"
+    );
+    assert!(
+        !reopened.runtime.attachment_exists_for_test(&prepared),
+        "the object is gone"
+    );
+    assert_eq!(reopened.runtime.captures_for_test(), 1);
+    assert_eq!(
+        local_slot_zero(&reopened).0,
+        NetworkAttachmentState::QuotaFull
+    );
+}
+
+#[tokio::test]
+async fn an_uploaded_object_at_the_attempt_ceiling_survives_failed_link_reads() {
+    let root = TempDir::new().unwrap();
+    let fixture = media_fixture(&root, start_media_server().await).await;
+    let rig = open_media(&fixture).await;
+    queue_one_attachment(&rig);
+    // The upload completes and the descriptor is stored, but the publish fails.
+    rig.runtime.set_publish_faults_for_test(1);
+    rig.runtime
+        .run_media_pass_for_test(&FakeSource::bytes(), &CancellationToken::new())
+        .await;
+    let stored = queued(&fixture.config).expect("the publish waits");
+    assert_eq!(stored.state, "publish");
+    let attachment_id = stored
+        .attachment_id
+        .expect("the uploaded object is recorded");
+    // A restart finds the row back in `upload`, one attempt from its ceiling. Both link-state reads
+    // fail, and the attempt must not turn into a discard.
+    keyed_state(&fixture.config)
+        .execute(
+            "UPDATE pending_media SET state = 'upload', attempts = 4, publish_state = NULL, next_attempt_ms = 0",
+            [],
+        )
+        .unwrap();
+    rig.runtime.set_link_state_faults_for_test(2);
+    for _ in 0..2 {
+        make_due(&fixture.config);
+        rig.runtime
+            .run_media_pass_for_test(&FakeSource::bytes(), &CancellationToken::new())
+            .await;
+        let row = queued(&fixture.config).expect("fail closed: the row stays");
+        assert_eq!(row.state, "upload");
+        assert_eq!(row.attempts, 4);
+        assert!(
+            rig.runtime.attachment_exists_for_test(&attachment_id),
+            "the upload survives"
+        );
+        assert!(
+            rig.runtime.has_network_link_for_test(media_message_id(), 0),
+            "the link survives"
+        );
+    }
+
+    make_due(&fixture.config);
+    let source = FakeSource::bytes();
+    rig.runtime
+        .run_media_pass_for_test(&source, &CancellationToken::new())
+        .await;
+
+    assert_eq!(source.calls(), 0, "no refetch");
+    assert!(queued(&fixture.config).is_none());
+    assert_eq!(
+        local_slot_zero(&rig),
+        (
+            NetworkAttachmentState::Available,
+            Some(attachment_id.clone())
+        ),
+        "the descriptor is published"
+    );
+    assert_eq!(
+        rig.runtime
+            .attachment_bytes_for_test(&attachment_id)
+            .unwrap(),
+        MEDIA_BYTES
+    );
+    assert_eq!(
+        rig.runtime.available_captures_for_test(),
+        1,
+        "exactly one Available"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_read_at_a_terminal_decision_keeps_the_row_then_publishes_failed_once() {
+    let root = TempDir::new().unwrap();
+    let fixture = media_fixture(&root, start_media_server().await).await;
+    let rig = open_media(&fixture).await;
+    queue_one_attachment(&rig);
+    keyed_state(&fixture.config)
+        .execute("UPDATE pending_media SET attempts = 4", [])
+        .unwrap();
+    rig.runtime.set_link_state_faults_for_test(1);
+    let refused = FakeSource::replying(|| Err(MediaFetchError::Bridge("not_found".into())));
+    rig.runtime
+        .run_media_pass_for_test(&refused, &CancellationToken::new())
+        .await;
+
+    let kept = queued(&fixture.config).expect("fail closed: no terminal decision on a failed read");
+    assert_eq!(kept.state, "fetch");
+    assert_eq!(kept.attempts, 4);
+    assert_eq!(local_slot_zero(&rig).0, NetworkAttachmentState::Pending);
+
+    make_due(&fixture.config);
+    rig.runtime
+        .run_media_pass_for_test(&refused, &CancellationToken::new())
+        .await;
+    assert!(queued(&fixture.config).is_none());
+    assert_eq!(local_slot_zero(&rig).0, NetworkAttachmentState::Failed);
+    assert_eq!(rig.runtime.captures_for_test(), 1);
+}
+
+#[tokio::test]
+async fn an_owed_discard_of_an_object_uploaded_since_the_decision_publishes_available() {
+    let root = TempDir::new().unwrap();
+    let fixture = media_fixture(&root, start_media_server().await).await;
+    let rig = open_media(&fixture).await;
+    queue_one_attachment(&rig);
+    // The upload completes and stores its descriptor, but the publish fails.
+    rig.runtime.set_publish_faults_for_test(1);
+    rig.runtime
+        .run_media_pass_for_test(&FakeSource::bytes(), &CancellationToken::new())
+        .await;
+    let attachment_id = queued(&fixture.config)
+        .unwrap()
+        .attachment_id
+        .expect("the uploaded object is recorded");
+    // A terminal decision recorded while the object was unuploaded is now stale: it owes a discard
+    // of an uploaded object. The cleanup must keep the object and publish its descriptor.
+    keyed_state(&fixture.config)
+        .execute(
+            "UPDATE pending_media SET publish_state = 'quota_full', cleanup_pending = 1",
+            [],
+        )
+        .unwrap();
+    make_due(&fixture.config);
+    let source = FakeSource::bytes();
+    rig.runtime
+        .run_media_pass_for_test(&source, &CancellationToken::new())
+        .await;
+
+    assert_eq!(source.calls(), 0);
+    assert!(queued(&fixture.config).is_none());
+    assert_eq!(
+        local_slot_zero(&rig),
+        (
+            NetworkAttachmentState::Available,
+            Some(attachment_id.clone())
+        ),
+        "the uploaded descriptor is published, not replaced by QuotaFull"
+    );
+    assert_eq!(rig.runtime.captures_for_test(), 0, "no terminal capture");
+    assert_eq!(rig.runtime.available_captures_for_test(), 1);
+    assert_eq!(
+        rig.runtime
+            .attachment_bytes_for_test(&attachment_id)
+            .unwrap(),
+        MEDIA_BYTES,
+        "the ciphertext survives"
+    );
 }
 
 #[tokio::test]
@@ -1684,6 +3359,20 @@ impl AccessPolicy for SwitchableAccess {
 }
 
 async fn start_server(mode: AccessMode) -> Server {
+    start_server_with(mode, false, 512 * 1024 * 1024).await
+}
+
+/// A server with attachment storage (S3 from the test environment), for upload tests.
+async fn start_media_server() -> Server {
+    start_server_with(AccessMode::Full, true, 512 * 1024 * 1024).await
+}
+
+/// A storage-backed server whose vault attachment quota is `quota_bytes`.
+async fn start_media_server_with_quota(quota_bytes: i64) -> Server {
+    start_server_with(AccessMode::Full, true, quota_bytes).await
+}
+
+async fn start_server_with(mode: AccessMode, storage: bool, quota_bytes: i64) -> Server {
     let database_url =
         std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL: source the test infra env");
     let pool = PgPoolOptions::new()
@@ -1696,9 +3385,13 @@ async fn start_server(mode: AccessMode) -> Server {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         database_url,
         release_identity: "connector-runtime-test".into(),
-        s3: None,
+        s3: if storage {
+            Config::from_env().expect("S3 test configuration").s3
+        } else {
+            None
+        },
         public_api_url: None,
-        vault_attachment_quota_bytes: 512 * 1024 * 1024,
+        vault_attachment_quota_bytes: quota_bytes,
         trusted_proxy_cidrs: vec![],
         replay_retention: Duration::from_secs(30 * 86_400),
         relay_url: None,

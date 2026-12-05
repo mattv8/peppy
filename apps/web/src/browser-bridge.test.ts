@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { HistorySearchAttemptInput, StartHistorySearchInput } from "@peppy/desktop-ui/bridge-contracts";
+import type { HistorySearchAttemptInput, SendDraftInput, StartHistorySearchInput } from "@peppy/desktop-ui/bridge-contracts";
 import { BrowserBridge, parseVaultRequestSnapshot } from "./browser-bridge";
 
 const originalCreateObjectURL = Object.getOwnPropertyDescriptor(URL, "createObjectURL");
@@ -50,6 +50,40 @@ function installLocalStorage(): { storage: Storage; restore(): void } {
   Object.defineProperty(globalThis, "localStorage", { configurable: true, value: storage });
   return { storage, restore: () => { if (original) Object.defineProperty(globalThis, "localStorage", original); else delete (globalThis as { localStorage?: Storage }).localStorage; } };
 }
+
+describe("BrowserBridge network conversations", () => {
+  const networkSource = { kind: "network", network: "whatsapp", accountId: "acct-1", label: "WhatsApp" };
+
+  it("refuses to send from a network conversation without reaching the worker", async () => {
+    const port = new TestPort();
+    const bridge = new BrowserBridge(port as unknown as MessagePort);
+    const state = bridge.load_state();
+    port.reply({ id: 1, ok: true, value: { version: "1", mode: "browser", conversations: [{ id: "net-1", name: "Alice", source: networkSource, messages: [] }, { id: "carrier-1", name: "Bob", messages: [] }] } });
+    await state;
+    const sent = bridge.send_draft({ id: "draft-1", conversationId: "net-1", text: "hi", recipientIds: [], attachmentIds: [], gatewayId: "gw", simId: "sim", expectedRevision: "1" } as unknown as SendDraftInput);
+    await expect(sent).rejects.toThrow("Network conversations are read-only in the browser.");
+    expect(port.sent).toHaveLength(1);
+  });
+
+  it("keeps carrier sends unchanged", async () => {
+    const port = new TestPort();
+    const bridge = new BrowserBridge(port as unknown as MessagePort);
+    const state = bridge.load_state();
+    port.reply({ id: 1, ok: true, value: { version: "1", mode: "browser", conversations: [{ id: "net-1", name: "Alice", source: networkSource, messages: [] }] } });
+    await state;
+    void bridge.send_draft({ id: "draft-2", conversationId: "carrier-1", text: "hi", recipientIds: [], attachmentIds: [], gatewayId: "gw", simId: "sim", expectedRevision: "1" } as unknown as SendDraftInput);
+    expect(port.sent[1]).toMatchObject({ command: "send_draft", args: { input: { conversationId: "carrier-1" } } });
+  });
+
+  it("labels search hits from their source", async () => {
+    const port = new TestPort();
+    const bridge = new BrowserBridge(port as unknown as MessagePort);
+    const search = bridge.search_local({ query: "alice", kind: "conversation" });
+    port.reply({ id: 1, ok: true, value: { query: "alice", indexState: "ready", hasMore: { conversation: false, message: false, contact: false }, items: [{ kind: "conversation", conversationId: "net-1", title: "Alice", subtitle: "", timestamp: "", source: networkSource }] } });
+    const page = await search;
+    expect(page.items[0]).toMatchObject({ conversationId: "net-1", source: networkSource });
+  });
+});
 
 describe("BrowserBridge", () => {
   it.each([

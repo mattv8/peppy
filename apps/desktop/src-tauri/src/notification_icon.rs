@@ -25,7 +25,7 @@ pub(crate) fn for_candidate(
     if locked || (preferences.preview == NotificationPreview::Hidden && !preferences.show_source) {
         return None;
     }
-    if candidate.kind == "message" {
+    if crate::notifications::is_message_kind(&candidate.kind) {
         return Some(Icon::Message);
     }
     let allows_app_icon =
@@ -168,6 +168,31 @@ mod tests {
             .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
             .unwrap();
         STANDARD.encode(bytes)
+    }
+
+    #[test]
+    fn network_message_icons_are_the_message_icon_at_full_preview() {
+        let candidate = peppy_client_core::BannerCandidate {
+            id: "network-message".into(),
+            kind: "network_message".into(),
+            conversation_id: Some("network-conversation".into()),
+            notification_target: None,
+            title: "Family · WhatsApp".into(),
+            body: "See you at six".into(),
+            created_at: 0,
+            source_name: Some("WhatsApp".into()),
+            app_icon_png_base64: None,
+            one_time_code: None,
+            content_sequence: None,
+            dismissible: false,
+            mark_read_supported: false,
+        };
+        let full = NotificationPreferences::default();
+        assert!(matches!(
+            for_candidate(&full, &candidate, false),
+            Some(Icon::Message)
+        ));
+        assert!(for_candidate(&full, &candidate, true).is_none());
     }
 
     #[test]

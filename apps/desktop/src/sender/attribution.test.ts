@@ -35,6 +35,24 @@ describe("senderLabel", () => {
     expect(senderLabel("+18015551234", {})).toEqual({ text: "(801) 555-1234", isName: false });
   });
 
+  it("names a network sender with the connector's display name when no contact matches", () => {
+    expect(senderLabel("wa-ben", {}, "Ben Okafor")).toEqual({ text: "Ben Okafor", isName: true });
+  });
+
+  it("prefers a resolved contact over the connector's display name", () => {
+    expect(senderLabel("wa-ben", {
+      "wa-ben": { bookId: "book-1", contactId: "contact-1", displayName: "Ben at work" },
+    }, "Ben Okafor")).toEqual({
+      text: "Ben at work",
+      isName: true,
+      contact: { bookId: "book-1", contactId: "contact-1" },
+    });
+  });
+
+  it("keeps the address when a network sender has no display name", () => {
+    expect(senderLabel("wa-ben", {}, undefined)).toEqual({ text: "wa-ben", isName: false });
+  });
+
   it("uses an unknown label for missing addresses", () => {
     expect(senderLabel(undefined, {})).toEqual({ text: "Unknown sender", isName: false });
     expect(senderLabel("", {})).toEqual({ text: "Unknown sender", isName: false });

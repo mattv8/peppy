@@ -368,6 +368,7 @@ fn app_acl_restricts_composer_windows_to_conversation_operations() {
     let enrollment = include_str!("enrollment.rs");
     let computer_enrollment = include_str!("enrollment/computer.rs");
     let mcp = include_str!("mcp.rs");
+    let connectors = include_str!("connectors.rs");
     let history_search = include_str!("search_history.rs");
     let notification_activation = include_str!("notification_activation.rs");
     let notification_quick_reply = include_str!("notification_activation/quick_reply.rs");
@@ -391,6 +392,7 @@ fn app_acl_restricts_composer_windows_to_conversation_operations() {
                     enrollment,
                     computer_enrollment,
                     mcp,
+                    connectors,
                     history_search,
                     notification_activation,
                     notification_quick_reply,
@@ -719,6 +721,119 @@ fn mcp_management_commands_are_main_window_only() {
             .unwrap();
         assert!(definition.contains("crate::require_main(window.label())?;"));
     }
+}
+
+const CONNECTOR_COMMANDS: &[&str] = &[
+    "connectors_status",
+    "connector_enable",
+    "connector_disable",
+    "connector_login_start",
+    "connector_login_input",
+    "connector_login_cancel",
+    "connector_login_steps",
+    "connector_accounts",
+    "connector_logout",
+];
+
+#[test]
+fn connector_commands_are_declared_registered_and_main_window_only() {
+    let commands = declared_commands();
+    let registered = include_str!("lib.rs");
+    let connectors = include_str!("connectors.rs");
+    let main = permissions(include_str!("../capabilities/default.json"));
+    let composer = permissions(include_str!("../capabilities/composer.json"));
+    let media = permissions(include_str!("../capabilities/media.json"));
+
+    for command in CONNECTOR_COMMANDS {
+        assert!(
+            commands.contains(&command.to_string()),
+            "{command} is not declared"
+        );
+        assert!(
+            registered.contains(&format!("connectors::{command},")),
+            "{command} is not registered"
+        );
+        assert!(main.contains(&allow(command)), "main lacks {command}");
+        assert!(
+            !composer.contains(&allow(command)),
+            "composer can call {command}"
+        );
+        assert!(!media.contains(&allow(command)), "media can call {command}");
+        let definition = connectors
+            .split(&format!("pub async fn {command}("))
+            .nth(1)
+            .unwrap_or_else(|| panic!("{command} has no definition"))
+            .split("\n}")
+            .next()
+            .unwrap();
+        assert!(
+            definition.contains("crate::require_main(window.label())?;"),
+            "{command} is not main-window gated"
+        );
+    }
+}
+
+#[test]
+fn connector_commands_are_not_on_the_locked_allowlist() {
+    let lib = include_str!("lib.rs");
+    let start = lib
+        .find("let allowed = matches!(")
+        .expect("locked allowlist");
+    let end = start + lib[start..].find(");").expect("allowlist end");
+    let allowlist = &lib[start..end];
+    for command in CONNECTOR_COMMANDS {
+        assert!(
+            !allowlist.contains(&format!("\"{command}\"")),
+            "{command} is callable while locked"
+        );
+    }
+}
+
+#[test]
+fn devices_revoke_refuses_the_connector_device() {
+    let lib = include_str!("lib.rs");
+    let definition = lib
+        .split("async fn revoke_device(")
+        .nth(1)
+        .unwrap()
+        .split("\n}")
+        .next()
+        .unwrap();
+    let refusal = definition
+        .find("connectors::refuse_connector_device(")
+        .expect("revoke_device checks the connector device");
+    let revoke = definition
+        .find("devices::revoke(")
+        .expect("revoke_device revokes");
+    assert!(
+        refusal < revoke,
+        "the connector refusal must precede the revoke"
+    );
+}
+
+#[test]
+fn connector_errors_keep_known_codes_and_hide_unknown_detail() {
+    use crate::connectors::connector_error;
+    use crate::net::NetError;
+    for code in [
+        "connector_in_use",
+        "login_active",
+        "login_not_found",
+        "login_input_invalid",
+        "owner_required",
+    ] {
+        let error = connector_error(NetError::Status {
+            status: 409,
+            code: Some(code.into()),
+        });
+        assert_eq!(error.code, code);
+        assert!(!error.message.contains(code));
+    }
+    let unknown = connector_error(NetError::Status {
+        status: 500,
+        code: Some("connector_worker_secret_detail".into()),
+    });
+    assert_eq!(unknown.code, "server-rejected");
 }
 
 #[test]

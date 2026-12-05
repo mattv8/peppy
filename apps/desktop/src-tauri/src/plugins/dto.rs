@@ -244,10 +244,12 @@ pub(in crate::plugins) mod redaction_tests {
     pub(in crate::plugins) fn view_with_code() -> MessageView {
         MessageView {
             network: None,
+            network_placeholder: None,
             id: "m1".into(),
             revision: "1".into(),
             sender: MessageSender::Other,
             sender_address: Some("+15550001111".into()),
+            sender_name: None,
             body: format!("Your verification code is {CODE}. Don't share it."),
             one_time_code: Some(CODE.into()),
             timestamp: "1767517200000".into(),

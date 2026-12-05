@@ -1,8 +1,8 @@
 use peppy_hosted_api::connectors::{
-    ConnectorAccount, ConnectorAccountList, ConnectorAccountState, ConnectorNetwork,
-    ConnectorStatus, ConnectorStatusState, ConnectorWaitingDevice, LoginField, LoginFieldKind,
-    LoginInputRequest, LoginStartRequest, LoginStartResponse, LoginStep, LoginStepEntry,
-    LoginSteps,
+    ConnectorAccount, ConnectorAccountList, ConnectorAccountState, ConnectorLoginFlow,
+    ConnectorNetwork, ConnectorStatus, ConnectorStatusState, ConnectorWaitingDevice,
+    ConnectorWorkerLoginFlowKind, LoginField, LoginFieldKind, LoginInputRequest, LoginStartRequest,
+    LoginStartResponse, LoginStep, LoginStepEntry, LoginSteps,
 };
 use std::{env, fs, path::Path};
 use ts_rs::TS;
@@ -18,6 +18,8 @@ fn exported_declaration<T: TS>() -> String {
 fn contracts() -> String {
     let declarations = [
         exported_declaration::<ConnectorStatusState>(),
+        exported_declaration::<ConnectorWorkerLoginFlowKind>(),
+        exported_declaration::<ConnectorLoginFlow>(),
         exported_declaration::<ConnectorNetwork>(),
         exported_declaration::<ConnectorWaitingDevice>(),
         exported_declaration::<ConnectorStatus>(),

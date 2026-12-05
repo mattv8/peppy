@@ -214,7 +214,7 @@ describe("Rust parity rules", () => {
 
   it("refuses an attachment that decodes to more than 1 MiB", () => {
     const bytes = Buffer.alloc(1024 * 1024 + 1).toString("base64");
-    expect(validateActionResult({ kind: "attach", name: "a.png", mediaType: "image/png", bytesBase64: bytes })).not.toEqual([]);
+    expect(validateActionResult({ kind: "attach", name: "a.png", mediaType: "image/png", bytesBase64: bytes }).join(" ")).toContain("decodes to more than 1 MiB");
   });
 });
 

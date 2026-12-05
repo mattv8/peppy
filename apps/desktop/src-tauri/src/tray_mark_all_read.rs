@@ -595,4 +595,60 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn mark_all_read_advances_inbox_network_watermarks_under_the_same_gates() {
+        use crate::tests::network_session::{conversation, incoming, network_session};
+        use peppy_client_core::{networks::payload::NetworkConversation, DeviceId, NetworkSeed};
+
+        let (_fixture, session) = network_session();
+        let inbox: NetworkConversation = conversation("alice", "Alice", 20);
+        let spam: NetworkConversation = conversation("bob", "Bob", 21);
+        let mut seed =
+            NetworkSeed::register(&session.client, DeviceId::new(), vec!["whatsapp".into()])
+                .unwrap();
+        seed.conversation(inbox.clone()).unwrap();
+        seed.conversation(spam.clone()).unwrap();
+        seed.message(incoming(&inbox, "a1", "a1", 30)).unwrap();
+        seed.message(incoming(&spam, "b1", "b1", 31)).unwrap();
+        seed.folder(spam.conversation_id, ConversationFolder::Spam, 1)
+            .unwrap();
+        let unread = |id| {
+            session
+                .client
+                .network_conversations()
+                .unwrap()
+                .into_iter()
+                .find(|view| view.conversation_id == id)
+                .unwrap()
+                .unread_count
+        };
+
+        session.mismatch.store(true, Ordering::Release);
+        assert!(matches!(
+            execute_for_session(&session, || true),
+            Outcome::Locked
+        ));
+        assert_eq!(
+            unread(inbox.conversation_id),
+            1,
+            "a locked tray action moves no watermark"
+        );
+        session.mismatch.store(false, Ordering::Release);
+
+        assert!(matches!(
+            execute_for_session(&session, || true),
+            Outcome::Marked(1)
+        ));
+        assert_eq!(unread(inbox.conversation_id), 0);
+        assert_eq!(
+            unread(spam.conversation_id),
+            1,
+            "spam stays unread, as carrier mark-all does"
+        );
+        assert!(matches!(
+            execute_for_session(&session, || true),
+            Outcome::Marked(0)
+        ));
+    }
 }

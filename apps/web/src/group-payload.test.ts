@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { ConversationView, DesktopSnapshot } from "@peppy/desktop-ui/bridge-contracts";
-import { groupDraftFields, normalizeGroupSnapshot, parseGroupView, parseSendResult, parseTypingSignal } from "./group-payload";
+import type { ConversationView, DesktopSnapshot, LocalSearchPage } from "@peppy/desktop-ui/bridge-contracts";
+import { groupDraftFields, normalizeGroupSnapshot, normalizeLocalSearchPage, parseConversationSource, parseGroupView, parseSendResult, parseTypingSignal } from "./group-payload";
 import { conversationWireDefaults } from "../../desktop/src/test-support/conversationWireDefaults";
 
 /** Wire fixtures, one per UX state in ux-spec §12 and contracts §6. */
@@ -163,5 +163,45 @@ describe("groupDraftFields", () => {
 
   it("rejects a non-decimal revision", () => {
     expect(() => groupDraftFields({ expectedMemberRevision: "-1" })).toThrow("Invalid member revision.");
+  });
+});
+
+const networkSource = { kind: "network", network: "whatsapp", accountId: "acct-1", label: "WhatsApp" };
+
+describe("network conversation source", () => {
+  it("accepts a complete network source and rejects anything else", () => {
+    expect(parseConversationSource(networkSource)).toEqual(networkSource);
+    expect(parseConversationSource({ ...networkSource, accountState: "paused", accountLabel: "+1 555" })).toEqual({ ...networkSource, accountState: "paused", accountLabel: "+1 555" });
+    expect(parseConversationSource({ ...networkSource, accountState: "bogus" })).toEqual(networkSource);
+    expect(parseConversationSource({ ...networkSource, kind: "carrier" })).toBeUndefined();
+    expect(parseConversationSource({ ...networkSource, label: 3 })).toBeUndefined();
+    expect(parseConversationSource({ kind: "network", network: "whatsapp" })).toBeUndefined();
+    expect(parseConversationSource("whatsapp")).toBeUndefined();
+  });
+
+  it("keeps a valid source and drops only a malformed one", () => {
+    const result = normalizeGroupSnapshot(snapshot([
+      { ...conversation(), id: "conv-net", source: networkSource } as ConversationView,
+      { ...conversation(), id: "conv-bad", source: { kind: "network" } } as unknown as ConversationView,
+    ]));
+    expect(result.conversations.map((item) => item.id)).toEqual(["conv-net", "conv-bad"]);
+    expect(result.conversations[0].source).toEqual(networkSource);
+    expect(result.conversations[1]).not.toHaveProperty("source");
+  });
+
+  it("labels search hits from their source and drops a malformed source alone", () => {
+    const page = normalizeLocalSearchPage({
+      query: "alice",
+      indexState: "ready",
+      hasMore: { conversation: false, message: false, contact: false },
+      items: [
+        { kind: "conversation", conversationId: "conv-net", title: "Alice", subtitle: "", timestamp: "", source: networkSource },
+        { kind: "conversation", conversationId: "conv-bad", title: "Bob", subtitle: "", timestamp: "", source: { kind: "network" } },
+        { kind: "conversation", conversationId: "conv-carrier", title: "Carol", subtitle: "", timestamp: "" },
+      ],
+    } as unknown as LocalSearchPage);
+    expect(page.items[0]).toMatchObject({ conversationId: "conv-net", source: networkSource });
+    expect(page.items[1]).not.toHaveProperty("source");
+    expect(page.items[2]).not.toHaveProperty("source");
   });
 });

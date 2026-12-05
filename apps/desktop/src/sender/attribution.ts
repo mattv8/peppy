@@ -19,11 +19,15 @@ export type SenderRunOptions<T> = {
   endsRunAfter(item: T): boolean;
 };
 
-export function senderLabel(address: string | undefined, resolution: ContactResolutionMap): SenderLabel {
-  if (!address) return { text: peppyCopy.sender_unknown, isName: false };
+/**
+ * The sender's label. A resolved contact wins; otherwise a network sender's connector display name (`senderName`);
+ * otherwise the address, formatted as a phone number.
+ */
+export function senderLabel(address: string | undefined, resolution: ContactResolutionMap, senderName?: string): SenderLabel {
+  if (!address) return senderName ? { text: senderName, isName: true } : { text: peppyCopy.sender_unknown, isName: false };
 
   const contact = resolution[address];
-  if (!contact) return { text: formatPhoneNumber(address), isName: false };
+  if (!contact) return senderName ? { text: senderName, isName: true } : { text: formatPhoneNumber(address), isName: false };
 
   if (contact.bookId && contact.contactId) {
     return {

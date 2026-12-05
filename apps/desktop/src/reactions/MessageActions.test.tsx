@@ -29,6 +29,20 @@ function setup(action: () => Promise<PluginActionResult | { status: "stale" }>) 
 }
 
 describe("message actions menu", () => {
+  it("keeps the menu within the viewport margin when its trigger is near the right edge", () => {
+    const width = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1100 });
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({ top: 100, bottom: 132, left: 796, right: 1115, width: 319, height: 32, x: 796, y: 100, toJSON: () => ({}) } as DOMRect);
+    const offsetWidth = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(319);
+    setup(async () => ({ status: "ok", result: { kind: "none" } }));
+    const menu = screen.getByRole("menu", { name: "More actions" });
+    expect(menu).toHaveStyle({ left: "-4px", right: "auto" });
+    expect(796 + parseFloat(menu.style.left) + 300).toBeLessThanOrEqual(1100 - 8);
+    rect.mockRestore();
+    offsetWidth.mockRestore();
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
+  });
+
   it("lists each contributing plugin's actions under its name", () => {
     setup(async () => ({ status: "ok", result: { kind: "none" } }));
     const menu = screen.getByRole("menu", { name: "More actions" });

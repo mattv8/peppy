@@ -51,11 +51,13 @@ var (
 )
 
 // InboundMessage is a message the fake receives from a remote contact, delivered by Inject.
+// Attachments are optional; Inject validates them with the payload rules.
 type InboundMessage struct {
 	MessageRef      string
 	ConversationRef string
 	SenderRef       string
 	Text            string
+	Attachments     []network.Attachment
 }
 
 // Option configures a Network.
@@ -320,6 +322,10 @@ func (n *Network) Inject(ctx context.Context, accountID string, msg InboundMessa
 	if !known {
 		return ErrUnknownAccount
 	}
+	attachments := slices.Clone(msg.Attachments)
+	if attachments == nil {
+		attachments = []network.Attachment{}
+	}
 	payload := network.MessagePayload{
 		MessageRef:      msg.MessageRef,
 		ConversationRef: msg.ConversationRef,
@@ -327,8 +333,11 @@ func (n *Network) Inject(ctx context.Context, accountID string, msg InboundMessa
 		SenderRef:       msg.SenderRef,
 		Text:            msg.Text,
 		SentAtMs:        nowMs(),
-		Attachments:     []network.Attachment{},
+		Attachments:     attachments,
 		Placeholder:     network.PlaceholderNone,
+	}
+	if err := payload.Validate(); err != nil {
+		return ErrBadInput
 	}
 	return n.emitMessage(ctx, st.sink, accountID, payload)
 }

@@ -54,6 +54,10 @@ pub struct SandboxSpec {
     pub plugin_id: String,
     pub instance: u64,
     pub dispatcher: Arc<dyn HostDispatcher>,
+    /// Test-only: replaces the wall budget of render and action calls, so a test can reach the
+    /// memory cap without racing the deadline on a loaded machine.
+    #[cfg(test)]
+    pub call_budget: Option<Duration>,
 }
 
 /// Handler ids the guest registered, which must equal the manifest's contributions.
@@ -536,8 +540,9 @@ impl Worker {
                 self.replay_init()?;
             }
         }
+        let budget = self.call_budget(export);
         let result = match self.live.as_mut() {
-            Some(live) => execute(live, export, input, context, max_output),
+            Some(live) => execute(live, export, input, context, max_output, budget),
             None => {
                 return Err(Failure::Error {
                     code: PluginErrorCode::Unavailable,
@@ -604,7 +609,14 @@ impl Worker {
         };
         let context = self.host_context(generation, None);
         let outcome = match self.live.as_mut() {
-            Some(live) => execute(live, Export::Init, &input, context, RENDER_OUTPUT_BYTES),
+            Some(live) => execute(
+                live,
+                Export::Init,
+                &input,
+                context,
+                RENDER_OUTPUT_BYTES,
+                wall_deadline(Export::Init),
+            ),
             None => Err(ExecError::Protocol),
         };
         let output = match outcome {
@@ -788,8 +800,9 @@ fn execute(
     input: &str,
     context: CallContext,
     max_output: usize,
+    budget: Duration,
 ) -> Result<String, ExecError> {
-    let deadline = Instant::now() + wall_deadline(export);
+    let deadline = Instant::now() + budget;
     {
         let state = live.store.data_mut();
         state.ctx = context;
@@ -863,6 +876,20 @@ fn execute(
         .read(&live.store, result_pointer as usize, &mut buffer)
         .map_err(|_| ExecError::Protocol)?;
     String::from_utf8(buffer).map_err(|_| ExecError::Protocol)
+}
+
+impl Worker {
+    /// The wall budget for this call: the spec's test override for render and action, else the
+    /// production budget for the export.
+    fn call_budget(&self, export: Export) -> Duration {
+        #[cfg(test)]
+        {
+            if let (Export::Call, Some(budget)) = (export, self.spec.call_budget) {
+                return budget;
+            }
+        }
+        wall_deadline(export)
+    }
 }
 
 /// Wall budget for one guest export: `init` gets [`INIT_DEADLINE`], render and action keep

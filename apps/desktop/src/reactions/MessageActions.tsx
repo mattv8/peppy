@@ -3,6 +3,7 @@ import type { PluginActionResult, PluginSummary, UiEvent } from "@peppy/generate
 import { domId, PluginFrame, PluginTree, pluginIcon } from "@peppy/desktop-ui/plugin-ui";
 import { messageActionView, type MessageActionEntry, type MessageActionGroup, type MessageActionView } from "../plugin-slots/pluginSlots";
 import type { PluginSurfaceCalls } from "../plugin-slots/PluginViewPane";
+import { surfaceLeft } from "./placement";
 import "./message-actions.css";
 
 export type MessageActionsProps = {
@@ -15,6 +16,9 @@ export type MessageActionsProps = {
   onOpenConversation(conversationId: string): void;
   /** Escape in the menu: close it and return focus to the More actions button. */
   onMenuClose(): void;
+  onPanelOpen?(): void;
+  anchorLeft?: number;
+  anchorTop?: number;
   /** Closes the whole bar and restores focus to the message. */
   onClose(): void;
   onOpenSettings(pluginId: string): void;
@@ -42,12 +46,14 @@ async function writeClipboard(text: string): Promise<boolean> {
   }
 }
 
-/** The More actions menu and, after a run, the result panel anchored under the bar. Both sit inside the bar, so focus moves do not close it. */
+/** The More actions menu and result panel share the reaction layer's message anchor. */
 export function MessageActions(props: MessageActionsProps) {
-  const { groups, plugins, messageId, conversationId, calls, onOpenConversation, onMenuClose, onClose, onOpenSettings, onRemove, announce } = props;
+  const { groups, plugins, messageId, conversationId, calls, onOpenConversation, onMenuClose, onPanelOpen, anchorLeft, anchorTop, onClose, onOpenSettings, onRemove, announce } = props;
   const [running, setRunning] = useState<string>();
   const [panel, setPanel] = useState<Panel>();
   const [placement, setPlacement] = useState<"below" | "above">("below");
+  const [surfaceOffset, setSurfaceOffset] = useState<number>();
+  const [panelMaxHeight, setPanelMaxHeight] = useState<number>();
   const menuRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
 
@@ -61,9 +67,22 @@ export function MessageActions(props: MessageActionsProps) {
     const surface = (panel ? panelRef : menuRef).current;
     const bar = surface?.parentElement;
     if (!surface || !bar) return;
-    const below = bar.getBoundingClientRect().bottom + PLACEMENT_GAP_PX + surface.offsetHeight;
-    setPlacement(below > window.innerHeight - VIEWPORT_MARGIN_PX ? "above" : "below");
-  }, [panel]);
+    const rect = bar.getBoundingClientRect();
+    const belowSpace = window.innerHeight - VIEWPORT_MARGIN_PX - rect.bottom - PLACEMENT_GAP_PX;
+    const aboveSpace = rect.top - VIEWPORT_MARGIN_PX - PLACEMENT_GAP_PX;
+    const above = surface.offsetHeight > belowSpace && aboveSpace > belowSpace;
+    setPlacement(above ? "above" : "below");
+    const width = Math.min(panel ? 360 : 300, window.innerWidth - VIEWPORT_MARGIN_PX * 2);
+    const left = anchorLeft ?? rect.left;
+    setSurfaceOffset(surfaceLeft(left + bar.offsetWidth - width, width, window.innerWidth) - left);
+    if (panel) {
+      setPanelMaxHeight(Math.max(0, Math.min(420, above ? aboveSpace : belowSpace)));
+    }
+  }, [panel, anchorLeft, anchorTop]);
+
+  useLayoutEffect(() => {
+    if (panel) panelRef.current?.focus();
+  }, [Boolean(panel)]);
 
   const settle = async (plugin: PluginSummary, actionId: string, title: string, view: MessageActionView) => {
     if (view.kind === "selected") {
@@ -84,6 +103,7 @@ export function MessageActions(props: MessageActionsProps) {
       announce("Copied.");
     }
     setPanel({ plugin, actionId, title, view });
+    onPanelOpen?.();
   };
 
   const runAction = async (plugin: PluginSummary, actionId: string, title: string) => {
@@ -135,7 +155,7 @@ export function MessageActions(props: MessageActionsProps) {
     const { plugin, view } = panel;
     const status = view.kind === "stopped" ? "stopped" : view.kind === "error" ? "error" : "ready";
     const scope = `plugin-${domId(plugin.id, panel.actionId)}-messageAction`;
-    return <div id="message-action-panel" ref={panelRef} role="dialog" aria-label={`${panel.title} (${plugin.name})`} data-message-action-panel={`${plugin.id}/${panel.actionId}`} data-placement={placement} onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); onClose(); } }}>
+    return <div id="message-action-panel" ref={panelRef} role="dialog" tabIndex={-1} style={{ left: surfaceOffset, right: "auto", maxHeight: panelMaxHeight }} aria-label={`${panel.title} (${plugin.name})`} data-message-action-panel={`${plugin.id}/${panel.actionId}`} data-placement={placement} onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); onClose(); } }}>
       <PluginFrame
         pluginId={plugin.id}
         pluginName={plugin.name}
@@ -160,7 +180,7 @@ export function MessageActions(props: MessageActionsProps) {
     </div>;
   }
 
-  return <div id="message-actions-menu" ref={menuRef} role="menu" aria-label="More actions" data-placement={placement} onKeyDown={onMenuKeyDown}>
+  return <div id="message-actions-menu" ref={menuRef} role="menu" style={{ left: surfaceOffset, right: "auto" }} aria-label="More actions" data-placement={placement} onKeyDown={onMenuKeyDown}>
     {groups.map(group => {
       const plugin = plugins.find(candidate => candidate.id === group.pluginId);
       if (!plugin) return null;

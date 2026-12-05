@@ -166,6 +166,64 @@ describe("PluginsSettings", () => {
     await waitFor(() => expect(status()).toBe("Conversation notes wasn't updated."));
   });
 
+  it("shows the pending install in add mode and disables its actions", async () => {
+    renderCard(fakePlugins({ pick: vi.fn(async () => preview()), install: vi.fn(() => new Promise<PluginSummary>(() => undefined)) }));
+    chooseFrom("folder");
+    await waitFor(() => expect(dialogTitle()).toBe("Add Table tools?"));
+    fireEvent.click(document.getElementById("plugin-install-check") as HTMLElement);
+    fireEvent.click(document.getElementById("plugin-install-confirm") as HTMLElement);
+    expect(await screen.findByText("Adding Table tools…")).toHaveAttribute("id", "plugin-install-progress");
+    expect(document.getElementById("plugin-install-confirm")).toBeDisabled();
+    expect(document.getElementById("plugin-install-cancel")).toBeDisabled();
+  });
+
+  it("shows the pending install in update mode and disables its actions", async () => {
+    const update = preview({ kind: "update", requiresApproval: true, manifest: { ...preview().manifest, id: "com.example.notes", name: "Conversation notes", version: "1.3.0" } });
+    renderCard(fakePlugins({ pick: vi.fn(async () => update), install: vi.fn(() => new Promise<PluginSummary>(() => undefined)) }));
+    chooseFrom("folder");
+    await waitFor(() => expect(dialogTitle()).toBe("Update Conversation notes?"));
+    fireEvent.click(document.getElementById("plugin-install-check") as HTMLElement);
+    fireEvent.click(document.getElementById("plugin-install-confirm") as HTMLElement);
+    expect(await screen.findByText("Updating Conversation notes…")).toHaveAttribute("id", "plugin-install-progress");
+    expect(document.getElementById("plugin-install-confirm")).toBeDisabled();
+    expect(document.getElementById("plugin-install-cancel")).toBeDisabled();
+  });
+
+  it("shows an update failure in the consent body and keeps it open to retry", async () => {
+    const update = preview({ kind: "update", requiresApproval: true, manifest: { ...preview().manifest, id: "com.example.notes", name: "Conversation notes", version: "1.3.0" } });
+    renderCard(fakePlugins({ pick: vi.fn(async () => update), install: vi.fn(async () => Promise.reject(new Error("boom"))) }));
+    chooseFrom("folder");
+    await waitFor(() => expect(dialogTitle()).toBe("Update Conversation notes?"));
+    fireEvent.click(document.getElementById("plugin-install-check") as HTMLElement);
+    fireEvent.click(document.getElementById("plugin-install-confirm") as HTMLElement);
+    const message = await screen.findByText("Couldn't update Conversation notes. Try again.");
+    expect(message).toHaveAttribute("role", "alert");
+    expect(document.getElementById("plugin-install-body")).toContainElement(message);
+    expect(document.getElementById("plugin-install-confirm")).toBeEnabled();
+  });
+
+  it("states the photo limit in update consent as the enforced 1 MB", async () => {
+    const update = preview({
+      kind: "update",
+      requiresApproval: true,
+      manifest: { ...preview().manifest, id: "com.example.notes", name: "Conversation notes", version: "1.3.0", permissions: ["media:read"] },
+    });
+    renderCard(fakePlugins({ pick: vi.fn(async () => update) }));
+    chooseFrom("folder");
+    await waitFor(() => expect(dialogTitle()).toBe("Update Conversation notes?"));
+    expect(document.getElementById("plugin-install-reads")).toHaveTextContent("Images up to 1 MB in conversations it can read.");
+    expect(document.getElementById("plugin-install-reads")).not.toHaveTextContent("5 MB");
+  });
+
+  it("uses the installed plugin's icon in update consent when the preview has none", async () => {
+    const icon = "data:image/png;base64,iVBORw0KGgo=";
+    const update = preview({ kind: "update", requiresApproval: true, manifest: { ...preview().manifest, id: "com.example.notes", name: "Conversation notes", version: "1.3.0" } });
+    renderCard(fakePlugins({ plugins: [{ ...notes, iconDataUrl: icon }, digest, quick], pick: vi.fn(async () => update) }));
+    chooseFrom("folder");
+    await waitFor(() => expect(dialogTitle()).toBe("Update Conversation notes?"));
+    expect(document.querySelector("#plugin-install-identity img")).toHaveAttribute("src", icon);
+  });
+
   it("uses the sends notice when the plugin reads messages and can connect", async () => {
     renderCard(fakePlugins({ pick: vi.fn(async () => preview({ manifest: { ...preview().manifest, origins: ["https://x.example"] } })) }));
     chooseFrom("folder");
@@ -258,6 +316,18 @@ describe("PluginsSettings", () => {
     expect(screen.getByText("Couldn't load plugins.")).toHaveAttribute("role", "alert");
     fireEvent.click(document.getElementById("plugins-retry") as HTMLElement);
     await waitFor(() => expect(plugins.refresh).toHaveBeenCalled());
+  });
+
+  it("shows the loading note while the list is pending", () => {
+    renderCard(fakePlugins({ plugins: [], loading: true }));
+    expect(document.getElementById("plugins-loading")).toHaveAttribute("role", "status");
+    expect(document.getElementById("plugins-loading")).toHaveTextContent("Loading plugins…");
+  });
+
+  it("does not draw a switch for a plugin that needs approval", () => {
+    renderCard(fakePlugins({ plugins: [contacts] }));
+    expect(document.getElementById("plugin-enabled-org_sample_contacts")).toBeNull();
+    expect(document.getElementById("plugin-add-again-org_sample_contacts")).toBeInTheDocument();
   });
 
   it("shows the empty note when there are no plugins", () => {

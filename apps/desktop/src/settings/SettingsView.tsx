@@ -6,6 +6,7 @@ import { NotificationSettings } from "../notifications/NotificationSettings";
 import { DevicesSettings } from "./DevicesSettings";
 import { pluginSettingsSections, pluginsWithSettings, settingsSections, type SettingsSection } from "./settingsSections";
 import { PluginSettingsSection, PluginsSettings, type PluginSettingsRequest, type PluginsApi } from "./PluginsSettings";
+import { ConnectedAppsSettings, type ConnectorSigninRequest } from "./ConnectedAppsSettings";
 import { McpConnectHelp } from "./McpConnectHelp";
 import { AttachmentStorageSettingsHost, HostedAccountSettings } from "./HostedAccountSettings";
 import { FeedbackSettings } from "./FeedbackSettings";
@@ -25,7 +26,7 @@ import { FALLBACK_ERROR, errorCode, errorText } from "../bridge/bridgeErrors";
 
 
 /** Sections a caller can open: built-in ids, Plugins, or one plugin's settings section (`plugin-<domId>`). */
-export type RequestedSettingsSection = "notifications" | "notification-apps" | "devices" | "updates" | "plugins" | `plugin-${string}`;
+export type RequestedSettingsSection = "notifications" | "notification-apps" | "devices" | "updates" | "plugins" | "connected-apps" | `plugin-${string}`;
 
 type SettingsAction = "origin" | "unlock" | "account";
 
@@ -142,6 +143,8 @@ export function SettingsView({
   extraSections,
   pluginRequest,
   onPluginRequestHandled,
+  connectorSigninRequest,
+  onConnectorSigninRequestHandled,
   plugins,
 }: {
   /** The one plugin store, owned by App, so the rail, tabs and this card always agree. */
@@ -211,6 +214,9 @@ export function SettingsView({
   pluginRequest?: PluginSettingsRequest;
   /** Called once a request has been delivered to this card, so the owner does not replay it on the next mount. */
   onPluginRequestHandled?(nonce: number): void;
+  /** From the composer's "Sign in again": Connected apps opens that account's sign-in when it can be managed. */
+  connectorSigninRequest?: ConnectorSigninRequest;
+  onConnectorSigninRequestHandled?(nonce: number): void;
 }) {
   const platform = detectPlatform();
   const [startupStatus, setStartupStatus] = useState<{ state: "on" | "off" | "approval_needed" | "unavailable"; background: boolean }>();
@@ -286,12 +292,15 @@ export function SettingsView({
     onPluginRequestHandled?.(pluginRequest.nonce);
   }, [pluginRequest, onPluginRequestHandled]);
   const pluginSettings = plugins.supported && !pluginsLocked ? pluginSettingsSections(plugins.plugins) : [];
+  /** Connected apps is native, self-hosted only (ux.md §7.1). */
+  const connectedAppsVisible = !browserHost && mode === "self-hosted" && typeof bridge.connectors_status === "function";
   const sections = settingsSections({
     startupSupported: Boolean(desktop?.startupSupported),
     showUpdates, browserHost, hasAccount,
     hasTypingShare: typingShare !== undefined,
     hasDiagnostics: Boolean(diagnostics),
     hasPlugins: plugins.supported,
+    hasConnectedApps: connectedAppsVisible,
     extraSections: [...pluginSettings, ...(extraSections ?? [])],
   });
   const sectionElementId = (id: string) => {
@@ -325,6 +334,15 @@ export function SettingsView({
     }
   }, []);
 
+  /** The card heading takes focus, as the Plugins heading does. Shared by a request and the Devices link. */
+  const focusConnectedApps = useCallback(() => {
+    window.setTimeout(() => document.getElementById("settings-connected-apps-title")?.focus({ preventScroll: true }), 0);
+  }, []);
+  const openConnectedApps = useCallback(() => {
+    selectSection("connected-apps");
+    focusConnectedApps();
+  }, [focusConnectedApps, selectSection]);
+
   useEffect(() => {
     if (!requestedSection) return;
     selectSection(requestedSection);
@@ -333,6 +351,8 @@ export function SettingsView({
         const addDevice = document.getElementById("devices-add-device") as HTMLButtonElement | null;
         (addDevice && !addDevice.disabled ? addDevice : document.getElementById("settings-devices-title"))?.focus({ preventScroll: true });
       }, 0);
+    } else if (requestedSection === "connected-apps") {
+      focusConnectedApps();
     } else if (requestedSection === "plugins" || requestedSection.startsWith("plugin-")) {
       // Plugins focuses its heading; a plugin section focuses its frame title, which is the surface's heading.
       window.setTimeout(() => {
@@ -446,7 +466,7 @@ export function SettingsView({
           </button>
         )}
       </section>
-      <DevicesSettings key={`${sessionScopeId ?? "none"}:${encryption}`} serverOffline={serverOffline} accountReadOnly={accountReadOnly} browserHost={browserHost} sessionKey={sessionScopeId ?? "unavailable"} unlocked={encryption === "unlocked"} onAddDevice={onAddDevice} />
+      <DevicesSettings key={`${sessionScopeId ?? "none"}:${encryption}`} serverOffline={serverOffline} accountReadOnly={accountReadOnly} browserHost={browserHost} sessionKey={sessionScopeId ?? "unavailable"} unlocked={encryption === "unlocked"} onAddDevice={onAddDevice} onOpenConnectedApps={openConnectedApps} />
       <NotificationSettings
         notifications={notifications}
         filters={filters}
@@ -616,6 +636,7 @@ export function SettingsView({
         </> : <HostedAccountSettings sessionScopeId={sessionScopeId} onAccountDeleted={onAccountDeleted} onDeletionCanceled={onDeletionCanceled} />}
       </section>}
       {typingShare !== undefined && <RcsFeaturesSettings typingShare={{ enabled: typingShare, onChange: onTypingShare, error: typingShareError }} />}
+      {connectedAppsVisible && <ConnectedAppsSettings configuredOrigin={configuredOrigin} locked={pluginsLocked} serverOffline={serverOffline} accountReadOnly={accountReadOnly} onOpenDevices={() => selectSection("devices")} signinRequest={connectorSigninRequest} onSigninRequestHandled={onConnectorSigninRequestHandled} />}
       <PluginsSettings plugins={plugins} locked={pluginsLocked} pluginRequest={pluginRequestState} />
       {plugins.supported && !pluginsLocked && pluginsWithSettings(plugins.plugins).map((plugin) => (
         <PluginSettingsSection

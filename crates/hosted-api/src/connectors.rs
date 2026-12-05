@@ -40,6 +40,16 @@ pub struct ConnectorNetwork {
     pub id: String,
     pub name: String,
     pub send_supported: bool,
+    #[serde(default)]
+    pub login_flows: Vec<ConnectorLoginFlow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConnectorLoginFlow {
+    pub id: String,
+    pub kind: ConnectorWorkerLoginFlowKind,
+    pub label: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -222,7 +232,7 @@ pub struct ConnectorCompletionRequest {
 #[serde(deny_unknown_fields)]
 pub struct ConnectorWorkerEmptyRequest {}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "lowercase")]
 pub enum ConnectorWorkerLoginFlowKind {
     Qr,
@@ -574,6 +584,20 @@ mod worker_wire_tests {
             serde_json::from_value::<ConnectorWorkerEmptyRequest>(json!({"x": 1})).is_err(),
             "empty requests stay closed"
         );
+    }
+
+    #[test]
+    fn public_network_accepts_flows_and_defaults_old_responses() {
+        let old = json!({"id": "whatsapp", "name": "WhatsApp", "sendSupported": true});
+        let parsed: ConnectorNetwork = serde_json::from_value(old).unwrap();
+        assert!(parsed.login_flows.is_empty());
+        let value = json!({"id": "whatsapp", "name": "WhatsApp", "sendSupported": true,
+            "loginFlows": [{"id": "code", "kind": "code", "label": "Link with phone number"}]});
+        let parsed: ConnectorNetwork = round_trip(&value);
+        assert_eq!(parsed.login_flows[0].id, "code");
+        let mut invalid = value;
+        invalid["loginFlows"][0]["kind"] = json!("sms");
+        assert!(serde_json::from_value::<ConnectorNetwork>(invalid).is_err());
     }
 
     #[test]

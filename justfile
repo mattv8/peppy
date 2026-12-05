@@ -182,6 +182,8 @@ server-test:
     cargo test -p peppy-server --locked
 
 contracts-check:
+    cargo run --locked -p peppy-plugin-api --bin generate-plugin-contracts -- --check
+    cargo run --locked -p peppy-hosted-api --bin generate-connector-contracts -- --check
     cargo run --locked -p peppy-desktop-api --bin generate-search-contracts -- --check
     cargo run --locked -p peppy-desktop-api --bin generate-draft-contracts -- --check
     cargo run --locked -p peppy-desktop-api --bin generate-conversation-contracts -- --check
@@ -198,6 +200,7 @@ contracts-check:
 
 desktop-build:
     pnpm --filter @peppy/desktop build
+    node apps/desktop/scripts/check-no-fixtures.mjs
 
 desktop-test:
     pnpm --filter @peppy/desktop-ui test & ui=$!; pnpm --filter @peppy/desktop test & app=$!; trap 'kill "$ui" "$app" 2>/dev/null' INT TERM; status=0; wait "$ui" || status=$?; wait "$app" || status=$?; exit "$status"
@@ -220,6 +223,18 @@ storage-contract:
     @test -f .env || { echo ".env is required" >&2; exit 1; }
     {{ compose }} up --detach --wait
     {{ compose }} run --rm api storage-check
+
+plugin-guest-fetch:
+    cargo fetch --locked --manifest-path crates/plugin-runtime/guest/Cargo.toml
+
+connector-image tag="peppy-connector:local":
+    docker build -f infra/docker/connector.Dockerfile -t {{tag}} .
+
+connector-image-test tag="peppy-connector:local":
+    bash infra/docker/test-connector-image.sh {{tag}}
+
+connector-bridge-test:
+    cd services/connector/bridge && go test -race -count=1 ./... && go vet ./... && test -z "$(gofmt -l .)" && ./check-licenses.sh
 
 audit-dependencies:
     cargo deny check licenses bans sources

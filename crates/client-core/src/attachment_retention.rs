@@ -1092,6 +1092,7 @@ fn terminal_evidence(
                     WHERE u.use_id=?1 AND (
                         EXISTS(SELECT 1 FROM message_attachments ma WHERE ma.attachment_id=u.attachment_id)
                         OR EXISTS(SELECT 1 FROM message_media_meta mm WHERE mm.thumbnail_attachment_id=u.attachment_id)
+                        OR EXISTS(SELECT 1 FROM network_attachment_refs nr WHERE nr.attachment_id=u.attachment_id)
                     )
                  )",
                 [use_id.to_string()],
