@@ -4,7 +4,7 @@ The connector worker links a self-hosted Peppy server to external messaging netw
 experimental. It runs as a separate service on the server's internal Docker network, is off by
 default, and publishes no port. The hosted service does not support connectors in this release.
 
-The worker is two processes built from one image:
+The worker is two processes, normally built together but selected separately at deployment:
 
 - `peppy-connector` (Rust runtime, `services/connector`) holds the enrolled vault device, syncs
   records and seals network records. It holds the bridge store key and is the only process that
@@ -26,10 +26,17 @@ network registration. **Devices** refuses to revoke the connector device and sho
 `connector_managed`, which points back to Connected apps. If the worker cannot be reached when you
 disable it, Peppy uses the registration it stored on the desktop, so the disable still goes ahead.
 
-Before a vault's connector runs, every non-revoked device in the vault must publish its
-`network_records_capability` record. The record is published on unlock by current builds. Until
-every device has published it, the worker keeps the connector idle: it syncs but does not apply
-network messages or send. Devices on older builds, including phone apps, must be updated first.
+The worker needs a server that verifies owner-authored events, an accepted registration from the
+vault owner, and a version 2 `network_records_capability` from every non-revoked vault device.
+Update the server, worker, bridge, and vault devices together, then unlock each device so it can
+publish its capability. While any requirement is missing, the worker continues vault sync but
+keeps network login, message processing, and sends paused.
+
+For an existing connector, wait for the updated devices to sync. Then as the vault owner, open
+**Settings → Connected apps**, choose **Finish setup**, and confirm the custody prompt. This
+reauthorizes the enrolled connector without creating another device. Older registrations cannot
+authorize live work. The upgrade retains legacy records and attachment references in encrypted
+storage; they may be absent from the active view until compatible records are received.
 
 ## Enable the overlay
 
@@ -39,19 +46,36 @@ Pass the root `docker-compose.yml` first, then the overlay:
 docker compose -f docker-compose.yml -f infra/compose/compose.connector.yml up -d
 ```
 
-`PEPPY_CONNECTOR_IMAGE` must be set; Compose fails without it. Pin it by digest
-(`registry/name@sha256:…`). Compose does not check that the value is a digest, so review the value
-yourself. Do not use a `latest` or other mutable tag.
+For production set `PEPPY_CONNECTOR_CORE_IMAGE` to a trusted core image digest and
+`PEPPY_CONNECTOR_BRIDGE_IMAGE` to the bridge image digest (`registry/name@sha256:…`).
+Compose checks neither provenance nor digest syntax: verify both references yourself. Do not
+use mutable tags. Core selection never uses the bridge or legacy variable. Compose requires
+an explicit nonempty core reference, including when using the local build overlay.
+
+Migrating from `PEPPY_CONNECTOR_IMAGE`: set the core to the independently verified Peppy core
+image, and set the bridge to the previously used image after verifying it. The legacy variable
+is accepted only as a bridge fallback when the new bridge variable is unset or empty. If neither
+bridge variable is set, or the core variable is empty or unset, Compose fails during interpolation,
+even when the build overlay replaces the image. Remove the legacy setting after migration.
+
+If you return to the old Compose file, restore its single `PEPPY_CONNECTOR_IMAGE` setting. That
+layout uses the same image for the initializer, worker, and bridge, so it requires an image
+trusted with core secrets.
+
+An older bridge cannot open a store upgraded to bridge schema 3. Keep the store and key if a
+downgrade fails. Removing either would lose the durable send history and pending cleanup state.
 
 To build the image locally, add the build overlay. It tags the image `peppy-connector:local`:
 
 ```sh
-docker compose -f docker-compose.yml -f infra/compose/compose.connector.yml \
+PEPPY_CONNECTOR_CORE_IMAGE=peppy-connector:local PEPPY_CONNECTOR_BRIDGE_IMAGE=peppy-connector:local \
+  docker compose -f docker-compose.yml -f infra/compose/compose.connector.yml \
   -f infra/compose/compose.connector-build.yml build
 ```
 
 Build and test the image on its own with `just connector-image` and `just connector-image-test`,
-or `bash infra/docker/test-connector-image.sh peppy-connector:local`.
+or `bash infra/docker/test-connector-image.sh peppy-connector:local`. To test separate artifacts,
+pass core and bridge image references as the first and second arguments respectively.
 
 Without the overlay, the server does not advertise connectors. The server enables them only when
 `PEPPY_CONNECTOR_WORKER_URL` is set, which the overlay sets to `http://connector:8092/`.
@@ -87,7 +111,8 @@ Container limits in the overlay:
 | `connector-token` | `/run/peppy-connector/runtime` | 10001:10100, 0750 | The worker writes `boot-token` (0440) per connection, then removes it. The bridge reads it. |
 | `connector-bridge-state` | `/var/lib/peppy-connector-bridge` | 10002, 0700 | Bridge encrypted store. Only the bridge has access. |
 
-The shared group `10100` lets the two containers use the socket and the token directory. Each
+The initializer uses the core image as root with both state volumes and all shared volumes
+mounted; trust it with their contents. The shared group `10100` lets the two containers use the socket and the token directory. Each
 process has a different UID. The bridge rejects peers whose UID is not `PEPPY_CONNECTOR_PEER_UID`,
 and the worker rejects a bridge whose UID is not `PEPPY_CONNECTOR_BRIDGE_UID`.
 
@@ -149,7 +174,12 @@ completes without a real service. Use it for development and testing, not for re
 A network module that needs more than the fake network ships in a companion image built `FROM`
 the connector image. The companion replaces only the bridge binary at
 `/usr/local/bin/peppy-connector-bridge`. It keeps the same UID, the same mounts and the
-entrypoint. Point `PEPPY_CONNECTOR_IMAGE` at the companion image digest.
+entrypoint. Point `PEPPY_CONNECTOR_BRIDGE_IMAGE` at the companion digest, not
+`PEPPY_CONNECTOR_CORE_IMAGE`. A companion can replace any binary in its own image; selecting it
+only for the bridge prevents those replacements from running as the worker or initializer.
+This separation does not make an untrusted bridge safe: it receives the bridge store key and
+network message plaintext for its operation and has egress, so a malicious bridge can disclose
+them. Socket authentication and the encrypted store do not protect against the bridge itself.
 
 ```dockerfile
 FROM peppy-connector:local
@@ -161,27 +191,63 @@ policy in `bridge/check-licenses.sh`, and must not add copyleft modules to the P
 
 ## Revoke and wipe
 
-Disabling the connector in Connected apps revokes its device. The worker then logs out each
-account, confirming each one, and deletes its store key. Logouts run one after another inside a
-50-second budget. A revoke that cannot finish in that budget fails and is retried; the worker keeps
-the store key until every logout is confirmed.
+Disabling the connector in Connected apps revokes its device. The worker requests logout for
+each account it has recorded and waits for a matching bridge confirmation, within a 50-second
+budget. A failed cleanup is retried. The worker can retire the key after cleanup of its local
+inventory; this does not establish that it found every provider session or that the provider
+finished cancelling all in-progress logins.
 
-After a revoke, the bridge store cannot be reused: the key is gone, so the bridge refuses the old
-store. Before you enable the connector again, stop the stack and remove the bridge store:
+Before wiping the bridge store, confirm that cleanup has completed and independently verify that
+the provider sessions are disconnected. If either is uncertain, retain the store and any
+remaining key material for recovery. Once the key is retired, the old bridge store cannot be
+reused. Before enabling again, identify the exact Compose project used to start this deployment
+(including any `-p` override), set `CONNECTOR_PROJECT` to that verified name, and use the same
+project and deployment overlays throughout. The following uses the root and connector overlays:
 
 ```sh
-docker compose -f docker-compose.yml -f infra/compose/compose.connector.yml stop connector connector-bridge
-docker volume rm <project>_connector-bridge-state
+export CONNECTOR_PROJECT=<verified-project-name>
+docker compose -p "$CONNECTOR_PROJECT" -f docker-compose.yml -f infra/compose/compose.connector.yml config --format json
+docker compose -p "$CONNECTOR_PROJECT" -f docker-compose.yml -f infra/compose/compose.connector.yml ps --all
+docker volume ls --filter "label=com.docker.compose.project=$CONNECTOR_PROJECT" --filter label=com.docker.compose.volume=connector-bridge-state
 ```
 
-Use `docker compose ... down -v` only when you also intend to remove the worker state. Removing
-the bridge store leaves the worker state in place, so a later enrollment starts with a fresh
+Inspect the output, confirm the project and exact bridge volume belong to this connector, and
+set `CONNECTOR_BRIDGE_VOLUME` to the exact listed name. Inspect its labels before stopping or
+removing anything:
+
+```sh
+export CONNECTOR_BRIDGE_VOLUME=<verified-volume-name>
+docker volume inspect "$CONNECTOR_BRIDGE_VOLUME"
+docker compose -p "$CONNECTOR_PROJECT" -f docker-compose.yml -f infra/compose/compose.connector.yml stop connector connector-bridge
+docker compose -p "$CONNECTOR_PROJECT" -f docker-compose.yml -f infra/compose/compose.connector.yml rm -f connector-bridge connector-state-init
+docker volume rm "$CONNECTOR_BRIDGE_VOLUME"
+```
+
+This removes only the bridge store, leaving worker state and
+server PostgreSQL and object-store volumes intact. Never use `docker compose down -v` for
+connector cleanup: it also removes shared server volumes. A later enrollment starts with a fresh
 bridge store.
+
+## Backup and SQL downgrade
+
+The ordinary Peppy backup covers server PostgreSQL and object storage, not connector custody:
+it does not back up the connector worker state, control token, bridge store, or their keys.
+Plan separate protected custody and recovery for that state; a server backup alone is not a
+connector recovery procedure.
+
+Before applying the connector SQL down migration, keep the current API and worker running while
+disabling connectors and wait for revocations, logouts and all cleanup obligations to be
+acknowledged. Pending jobs, operations, cleanup, or active connector devices block the migration.
+Run the downgrade using a fully privileged schema role able to lock the relevant tables and
+inspect all rows without row-security filtering. An RLS-limited role fails closed. Follow the
+database backup and recovery runbook before a downgrade. SQL downgrade is separate from image
+rollback; do not roll images back first and thereby disable the cleanup machinery.
 
 ## Verify
 
 ```sh
-docker compose -f docker-compose.yml -f infra/compose/compose.connector.yml \
+PEPPY_CONNECTOR_CORE_IMAGE=peppy-connector:local PEPPY_CONNECTOR_BRIDGE_IMAGE=peppy-connector:local \
+  docker compose -f docker-compose.yml -f infra/compose/compose.connector.yml \
   -f infra/compose/compose.connector-build.yml config --quiet
 bash infra/docker/test-connector-image.sh peppy-connector:local
 ```

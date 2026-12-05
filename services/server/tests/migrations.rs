@@ -145,6 +145,7 @@ async fn migrations_round_trip_in_an_isolated_schema() {
     );
 
     assert_populated_draft_downgrade_refused(&mut database, &schema, &latest_schema).await;
+    assert_connector_downgrade_safety(&mut database, &schema, &latest_schema).await;
 
     sqlx::query(&format!("DROP SCHEMA {quoted_schema} CASCADE"))
         .execute(&mut database)
@@ -158,6 +159,64 @@ const DRAFT_BASE_SEED: &str = "
     INSERT INTO devices(vault_id, device_id, role, public_key, profile_fingerprint, key_epoch)
     VALUES ('00000000-0000-0000-0000-000000000030', '00000000-0000-0000-0000-000000000031', 'device', '{}', repeat('d', 64), 1);
 ";
+
+async fn assert_connector_downgrade_safety(
+    database: &mut PgConnection,
+    schema: &str,
+    latest_schema: &str,
+) {
+    let cases = [
+        (
+            "active device",
+            "INSERT INTO connector_devices(vault_id, device_id, networks) VALUES ('00000000-0000-0000-0000-000000000030', '00000000-0000-0000-0000-000000000031', '{}')",
+        ),
+        (
+            "device cleanup",
+            "UPDATE devices SET revoked_at = now() WHERE device_id = '00000000-0000-0000-0000-000000000031'; INSERT INTO connector_devices(vault_id, device_id, networks, cleanup_pending) VALUES ('00000000-0000-0000-0000-000000000030', '00000000-0000-0000-0000-000000000031', '{}', true)",
+        ),
+        (
+            "prepared",
+            "INSERT INTO connector_operations(id, vault_id, owner_device_id, worker_device_id, state) VALUES ('00000000-0000-0000-0000-000000000032', '00000000-0000-0000-0000-000000000030', '00000000-0000-0000-0000-000000000031', '00000000-0000-0000-0000-000000000031', 'prepared')",
+        ),
+        (
+            "activated",
+            "INSERT INTO connector_operations(id, vault_id, owner_device_id, worker_device_id, state) VALUES ('00000000-0000-0000-0000-000000000032', '00000000-0000-0000-0000-000000000030', '00000000-0000-0000-0000-000000000031', '00000000-0000-0000-0000-000000000031', 'activated')",
+        ),
+        (
+            "operation cleanup",
+            "INSERT INTO connector_operations(id, vault_id, owner_device_id, worker_device_id, state, cleanup_pending) VALUES ('00000000-0000-0000-0000-000000000032', '00000000-0000-0000-0000-000000000030', '00000000-0000-0000-0000-000000000031', '00000000-0000-0000-0000-000000000031', 'revoked', true)",
+        ),
+        (
+            "cleanup job",
+            "INSERT INTO connector_cleanup_jobs(vault_id, worker_device_id, revoke_device) VALUES ('00000000-0000-0000-0000-000000000030', '00000000-0000-0000-0000-000000000031', true)",
+        ),
+    ];
+    for (source, seed) in cases {
+        run(database, "BEGIN").await;
+        run(database, DRAFT_BASE_SEED).await;
+        run(database, seed).await;
+        let error = run_result(database, DOWN[37])
+            .await
+            .expect_err(source)
+            .to_string();
+        assert!(
+            error.contains("active state or cleanup work"),
+            "{source}: {error}"
+        );
+        run(database, "ROLLBACK").await;
+        assert_eq!(
+            schema_fingerprint(database, schema).await,
+            latest_schema,
+            "{source}"
+        );
+    }
+    run(database, "BEGIN").await;
+    run(database, DRAFT_BASE_SEED).await;
+    run(database, "UPDATE devices SET revoked_at = now() WHERE device_id = '00000000-0000-0000-0000-000000000031'; INSERT INTO connector_devices(vault_id, device_id, networks) VALUES ('00000000-0000-0000-0000-000000000030', '00000000-0000-0000-0000-000000000031', '{}'); INSERT INTO connector_operations(id, vault_id, owner_device_id, worker_device_id, state) VALUES ('00000000-0000-0000-0000-000000000032', '00000000-0000-0000-0000-000000000030', '00000000-0000-0000-0000-000000000031', '00000000-0000-0000-0000-000000000031', 'completed')").await;
+    run(database, DOWN[37]).await;
+    run(database, "ROLLBACK").await;
+    assert_eq!(schema_fingerprint(database, schema).await, latest_schema);
+}
 
 /// Each populated draft source must refuse the 0026 downgrade and leave the schema unchanged.
 async fn assert_populated_draft_downgrade_refused(

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Verify the connector image: both binaries exist, run as non-root, start with the Compose
+# Verify core and bridge images: binaries exist, run as non-root, start with the Compose
 # ownership layout, and the worker restarts with its private volumes intact.
 set -euo pipefail
 
-image=${1:-peppy-connector:ci}
+core_image=${1:-peppy-connector:ci}
+bridge_image=${2:-$core_image}
 name="peppy-connector-image-smoke-$$"
 bridge_name="${name}-bridge"
 state_volume="${name}-state"
@@ -39,16 +40,21 @@ for volume in "$state_volume" "$bridge_state_volume" "$control_volume" \
   docker volume create "$volume" >/dev/null
 done
 
-# Both binaries exist and the image runs as the worker's non-root UID by default.
+# The core image runs as the worker's non-root UID by default.
 docker run --rm --network none --read-only --cap-drop ALL \
-  --security-opt no-new-privileges:true --entrypoint /bin/sh "$image" -ec '
+  --security-opt no-new-privileges:true --entrypoint /bin/sh "$core_image" -ec '
     test "$(id -u)" = 10001
     test -s /etc/ssl/certs/ca-certificates.crt
     test -x /usr/local/bin/peppy-connector
-    test -x /usr/local/bin/peppy-connector-bridge
     command -v ldd >/dev/null
     command -v curl >/dev/null
     if ldd /usr/local/bin/peppy-connector | grep "not found"; then exit 1; fi
+  '
+
+docker run --rm --network none --read-only --cap-drop ALL --user 10002:10100 \
+  --security-opt no-new-privileges:true --entrypoint /bin/sh "$bridge_image" -ec '
+    test -x /usr/local/bin/peppy-connector-bridge
+    command -v ldd >/dev/null
     if ldd /usr/local/bin/peppy-connector-bridge | grep "not found"; then exit 1; fi
   '
 
@@ -60,7 +66,7 @@ docker run --rm --network none --read-only --cap-drop ALL --cap-add CHOWN --cap-
   -v "$control_volume:/run/peppy-connector-control" \
   -v "$socket_volume:/run/peppy-connector/bridge" \
   -v "$token_volume:/run/peppy-connector/runtime" \
-  --entrypoint /bin/sh "$image" -ec '
+  --entrypoint /bin/sh "$core_image" -ec '
     mkdir -p /var/lib/peppy-connector /var/lib/peppy-connector-bridge /run/peppy-connector-control /run/peppy-connector/bridge /run/peppy-connector/runtime
     if [ ! -s /run/peppy-connector-control/control-token ]; then
       umask 077
@@ -90,7 +96,7 @@ docker run -d --name "$bridge_name" --network none --read-only --cap-drop ALL \
   -e PEPPY_CONNECTOR_TOKEN_DIR=/run/peppy-connector/runtime \
   -e PEPPY_CONNECTOR_PEER_UID=10001 \
   -e PEPPY_CONNECTOR_STATE_DIR=/var/lib/peppy-connector-bridge \
-  --entrypoint /usr/local/bin/peppy-connector-bridge "$image" >/dev/null
+  --entrypoint /usr/local/bin/peppy-connector-bridge "$bridge_image" >/dev/null
 
 socket_ready=0
 for _ in {1..10}; do
@@ -127,7 +133,7 @@ docker run -d --name "$name" --network none --read-only --cap-drop ALL \
   -e PEPPY_CONNECTOR_SOCKET_DIR=/run/peppy-connector/bridge \
   -e PEPPY_CONNECTOR_TOKEN_DIR=/run/peppy-connector/runtime \
   -e PEPPY_CONNECTOR_BRIDGE_UID=10002 \
-  --entrypoint /usr/local/bin/peppy-connector "$image" >/dev/null
+  --entrypoint /usr/local/bin/peppy-connector "$core_image" >/dev/null
 
 healthy=0
 for _ in {1..10}; do

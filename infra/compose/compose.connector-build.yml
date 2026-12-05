@@ -1,5 +1,5 @@
 # Builds the connector image locally, tagged peppy-connector:local. Use with compose.connector.yml
-# and the root docker-compose.yml. Production uses a digest-pinned PEPPY_CONNECTOR_IMAGE instead.
+# and the root docker-compose.yml. Set both image variables even for local interpolation.
 services:
   connector-state-init:
     image: peppy-connector:local
