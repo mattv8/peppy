@@ -35,7 +35,8 @@ fun main() {
         )
     )
     check(!captured.duplicate)
-    check(client.pendingOutboxJson().size == 1)
+    // The first unlock also queues this device's network records capability, beside the SMS.
+    check(client.pendingOutboxJson().size == 2)
     check(client.requestMmsRecheck("generation", "android-mms-provider", 32uL) == 0uL)
     try {
         client.requestMmsRecheck("generation", "android-mms-provider", 50uL)

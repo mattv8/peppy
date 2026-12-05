@@ -398,7 +398,7 @@ import Testing
         _ = try await session.unlock(passphrase: passphrase)
         let before = server.paths.count
         let report = try await session.syncOnce()
-        #expect(report.complete && report.uploaded == 0 && report.receiveCursor == "0")
+        #expect(report.complete && report.uploaded == capabilityEnvelopesPerDevice && report.receiveCursor == String(capabilityEnvelopesPerDevice), "the unlock-queued capability record uploads in the first pass")
         let paths = Array(server.paths.dropFirst(before))
         let replay = try #require(paths.firstIndex(of: "GET /v1/events"))
         let capabilities = paths.indices.filter { paths[$0] == "PUT /v1/devices/self/retention-capability" }
