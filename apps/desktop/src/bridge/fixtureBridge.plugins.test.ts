@@ -105,7 +105,7 @@ describe("fixture WhatsApp plugin", () => {
       permissions: ["conversations:list", "messages:read:open"],
       contributes: {
         views: [{ id: "whatsapp", title: "WhatsApp", icon: "message-circle" }],
-        conversationTabs: [{ id: "chat-info", title: "Chat info" }],
+        conversationTabs: [{ id: "chat-info", title: "Chat info", networks: ["whatsapp"] }],
       },
     });
   });

@@ -2184,16 +2184,6 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   const pluginViewOpen = !revoked && activeView.startsWith("plugin:");
   const openPluginView = pluginViewEntries.find(entry => entry.target === activeView);
   const openPluginViewPlugin = installedPlugins.find(plugin => plugin.id === openPluginView?.pluginId);
-  const pluginTabs = useMemo(() => pluginTabEntries(installedPlugins), [installedPlugins]);
-  const openPluginTab = pluginTabs.find(tab => tab.id === conversationTab);
-  const openPluginTabPlugin = installedPlugins.find(plugin => plugin.id === openPluginTab?.pluginId);
-  const pluginConversationTabs = useMemo(() => pluginTabs.map(tab => ({
-    id: tab.id,
-    label: `${tab.title} (${tab.pluginName})`,
-    domId: tab.domId,
-    pluginTab: `${tab.pluginId}/${tab.tabId}`,
-    icon: <PluginGlyph iconDataUrl={tab.iconDataUrl} size={16} />,
-  })), [pluginTabs]);
   const pluginComposerEntries = useMemo(() => composerActionEntries(installedPlugins), [installedPlugins]);
   /** A plugin's Settings request: its own section, or the Plugins card's details for a plugin with no section. */
   const [pluginRequest, setPluginRequest] = useState<PluginSettingsRequest>();
@@ -2226,9 +2216,6 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     if (!pluginViewOpen || openPluginView || plugins.loading || !plugins.supported) return;
     setActiveView("conversations");
   }, [pluginViewOpen, openPluginView, plugins.loading, plugins.supported]);
-  useEffect(() => {
-    if (conversationTab.startsWith("plugin:") && !openPluginTab && !plugins.loading && plugins.supported) setConversationTab("messages");
-  }, [conversationTab, openPluginTab, plugins.loading, plugins.supported]);
   const [settingsSectionRequested, setSettingsSectionRequested] = useState<RequestedSettingsSection>();
   const [connectorSigninRequest, setConnectorSigninRequest] = useState<ConnectorSigninRequest>();
   const connectorSigninNonce = useRef(0);
@@ -3788,6 +3775,20 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   const active = snapshot?.conversations.find(
     (conversation) => conversation.id === slotKey,
   );
+  const pluginTabNetwork = active ? (active.source?.network ?? "phone") : undefined;
+  const pluginTabs = useMemo(() => pluginTabEntries(installedPlugins, pluginTabNetwork), [installedPlugins, pluginTabNetwork]);
+  const openPluginTab = pluginTabs.find(tab => tab.id === conversationTab);
+  const openPluginTabPlugin = installedPlugins.find(plugin => plugin.id === openPluginTab?.pluginId);
+  const pluginConversationTabs = useMemo(() => pluginTabs.map(tab => ({
+    id: tab.id,
+    label: `${tab.title} (${tab.pluginName})`,
+    domId: tab.domId,
+    pluginTab: `${tab.pluginId}/${tab.tabId}`,
+    icon: <PluginGlyph iconDataUrl={tab.iconDataUrl} size={16} />,
+  })), [pluginTabs]);
+  useEffect(() => {
+    if (conversationTab.startsWith("plugin:") && !openPluginTab && !plugins.loading && plugins.supported) setConversationTab("messages");
+  }, [conversationTab, openPluginTab, plugins.loading, plugins.supported]);
   const features = conversationFeatures(active?.source);
   /** Why a network conversation cannot send right now: its account is not connected. */
   const networkBlock = active?.source ? networkSendBlock(active.source) : undefined;

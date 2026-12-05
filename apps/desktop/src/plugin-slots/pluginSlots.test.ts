@@ -80,8 +80,17 @@ describe("plugin navigation", () => {
 });
 
 describe("conversation tabs and message and composer actions", () => {
+  it("limits tabs to their conversation network while unrestricted tabs remain visible", () => {
+    const whatsapp = plugin({ id: "org.example.whatsapp", contributes: { conversationTabs: [{ id: "info", title: "Info", networks: ["whatsapp"] }] } });
+    const phone = plugin({ id: "org.example.phone", contributes: { conversationTabs: [{ id: "phone", title: "Phone", networks: ["phone"] }] } });
+    expect(pluginTabEntries([notes, phone], undefined).map(tab => tab.tabId)).toEqual(["notes"]);
+    expect(pluginTabEntries([notes, whatsapp], "phone").map(tab => tab.tabId)).toEqual(["notes"]);
+    const tabs = pluginTabEntries([notes, whatsapp], "whatsapp");
+    expect(tabs.map(tab => tab.tabId)).toEqual(["notes", "info"]);
+    expect(nextConversationTab(tabs[1].id, pluginTabEntries([notes, whatsapp], "phone"))).toBe("messages");
+  });
   it("lists turned-on conversation tabs with their plugin name", () => {
-    expect(pluginTabEntries([notes])).toEqual([
+    expect(pluginTabEntries([notes], "phone")).toEqual([
       expect.objectContaining({ id: "plugin:com.example.notes:notes", title: "Notes", pluginName: "Notes", pluginId: "com.example.notes" }),
     ]);
   });
@@ -102,7 +111,7 @@ describe("conversation tabs and message and composer actions", () => {
     const off = { ...notes, state: "disabled" as const };
     expect(messageActionGroups([off])).toEqual([]);
     expect(composerActionEntries([off])).toEqual([]);
-    expect(pluginTabEntries([off])).toEqual([]);
+    expect(pluginTabEntries([off], "phone")).toEqual([]);
   });
 });
 
@@ -177,7 +186,7 @@ describe("settings requests from a plugin surface", () => {
 });
 
 describe("conversation tab memory", () => {
-  const tabs = pluginTabEntries([notes]);
+  const tabs = pluginTabEntries([notes], "phone");
 
   it("keeps the selected plugin tab while the same plugin still contributes it", () => {
     expect(nextConversationTab("plugin:com.example.notes:notes", tabs)).toBe("plugin:com.example.notes:notes");

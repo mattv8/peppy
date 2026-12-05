@@ -1,10 +1,11 @@
 import "@testing-library/jest-dom/vitest";
 import { resetAppStorage } from "./test-support/appSetup";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginSummary } from "@peppy/generated/plugins";
 import { App } from "./App";
 import { bridge, fixtureBridge, type DesktopSnapshot } from "./bridge/bridge";
+import { fixtureWhatsAppConversations } from "./bridge/fixtureBridge";
 
 const VIEW = "plugin:com.example.notes:inbox";
 
@@ -148,6 +149,56 @@ describe("plugin store shared by App and Settings", () => {
     await waitFor(() => expect(document.querySelector("[data-conversation-id][aria-current]")?.getAttribute("data-conversation-id")).toBe(other!.getAttribute("data-conversation-id")));
     expect(await screen.findByRole("tab", { name: "Notes (Notes)" })).toHaveAttribute("aria-selected", "true");
     expect(document.getElementById("tabpanel-plugin-com_example_notes__notes")).not.toBeNull();
+  });
+
+  it("shows WhatsApp-only tabs on WhatsApp and returns to Messages on a carrier conversation", async () => {
+    const whatsapp = structuredClone(fixtureWhatsAppConversations.find(conversation => conversation.id === "conv-wa-ana")!);
+    snapshot.conversations.unshift(whatsapp);
+    snapshot.activeConversationId = whatsapp.id;
+    vi.spyOn(bridge, "plugins_list").mockResolvedValue([{ ...notes("enabled"), name: "WhatsApp", contributes: { conversationTabs: [{ id: "chat-info", title: "Chat info", networks: ["whatsapp"] }] } }]);
+    vi.spyOn(bridge, "load_state").mockImplementation(async id => ({ ...structuredClone(snapshot), activeConversationId: id ?? snapshot.activeConversationId }));
+    render(<App />);
+    fireEvent.click(await screen.findByRole("tab", { name: "Chat info (WhatsApp)" }));
+    expect(screen.getByRole("tab", { name: "Chat info (WhatsApp)" })).toHaveAttribute("aria-selected", "true");
+
+    fireEvent.click(document.querySelector<HTMLElement>('[data-conversation-id="conv-aurora"]')!);
+    await waitFor(() => expect(screen.getByRole("tab", { name: "Messages" })).toHaveAttribute("aria-selected", "true"));
+    expect(screen.queryByRole("tab", { name: "Chat info (WhatsApp)" })).toBeNull();
+
+    fireEvent.click(document.querySelector<HTMLElement>('[data-conversation-id="conv-wa-ana"]')!);
+    expect(await screen.findByRole("tab", { name: "Chat info (WhatsApp)" })).toBeVisible();
+  });
+
+  it("clears a phone-only tab when archiving the selected conversation", async () => {
+    vi.spyOn(bridge, "plugins_list").mockResolvedValue([{ ...notes("enabled"), contributes: { conversationTabs: [{ id: "phone", title: "Phone", networks: ["phone"] }] } }]);
+    vi.spyOn(bridge, "load_state").mockImplementation(async id => ({ ...structuredClone(snapshot), activeConversationId: id ?? snapshot.activeConversationId }));
+    vi.spyOn(bridge, "set_conversation_folder").mockImplementation(async (id, folder) => {
+      snapshot.conversations = snapshot.conversations.map(conversation => conversation.id === id ? { ...conversation, folder } : conversation);
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("tab", { name: "Phone (Notes)" }));
+    fireEvent.click(document.querySelector<HTMLElement>('[data-archive-conversation-id="conv-aurora"]')!);
+    const confirmation = await screen.findByRole("dialog", { name: /^Archive the conversation with/ });
+    fireEvent.click(within(confirmation).getByRole("button", { name: "Archive" }));
+    await waitFor(() => expect(document.getElementById("tabpanel-plugin-com_example_notes__phone")).toBeNull());
+    fireEvent.click(document.querySelector<HTMLElement>('[data-conversation-id="conv-river"]')!);
+    expect(await screen.findByRole("tab", { name: "Messages" })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("shows a restricted tab once the selected conversation arrives in a later snapshot", async () => {
+    const whatsapp = structuredClone(fixtureWhatsAppConversations.find(conversation => conversation.id === "conv-wa-ana")!);
+    snapshot.conversations = snapshot.conversations.filter(conversation => conversation.id !== whatsapp.id);
+    snapshot.activeConversationId = whatsapp.id;
+    let refresh = () => {};
+    vi.spyOn(bridge, "subscribe").mockImplementation(callback => { refresh = callback as () => void; return () => {}; });
+    vi.spyOn(bridge, "plugins_list").mockResolvedValue([{ ...notes("enabled"), contributes: { conversationTabs: [{ id: "info", title: "Info", networks: ["whatsapp"] }] } }]);
+    vi.spyOn(bridge, "load_state").mockImplementation(async id => ({ ...structuredClone(snapshot), activeConversationId: id ?? snapshot.activeConversationId }));
+    render(<App />);
+    await waitFor(() => expect(bridge.plugins_list).toHaveBeenCalled());
+    expect(screen.queryByRole("tab", { name: "Info (Notes)" })).toBeNull();
+    snapshot.conversations.unshift(whatsapp);
+    await act(async () => refresh());
+    expect(await screen.findByRole("tab", { name: "Info (Notes)" })).toBeVisible();
   });
 
   it("falls back to Messages when the plugin no longer contributes the selected tab after a switch", async () => {

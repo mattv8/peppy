@@ -87,6 +87,12 @@ Unknown fields are refused everywhere.
 | `composerActions` | 5 | ≤ 40 | optional |
 | `settings` | one object | ≤ 48 | not allowed |
 
+Conversation tabs may specify `networks`, an array of 1–8 unique network ids
+matching `^[a-z][a-z0-9-]{0,31}$`. The tab appears only in those conversation
+kinds. Omit it to show the tab in every conversation. IDs match the conversation
+source network (for example `whatsapp`); the reserved `phone` id covers carrier
+SMS, MMS and RCS conversations, which have no source.
+
 Each id matches `^[a-z][a-z0-9-]{0,31}$` and is unique within its kind. Icon names: `puzzle`, `inbox`, `message-circle`, `file-text`, `languages`, `sparkles`, `bookmark`, `star`, `tag`, `calendar`, `clock`, `search`, `list`, `bell`, `user`, `users`, `phone`, `link`, `image`, `notebook-pen`.
 
 ## Permissions

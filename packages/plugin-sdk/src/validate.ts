@@ -378,7 +378,7 @@ function validateContributions(report: Report, value: unknown, path: string): vo
         report.add(entryPath, "must be an object");
         return;
       }
-      checkKeys(report, entry, category === "conversationTabs" ? ["id", "title"] : ["id", "title", "icon"], entryPath);
+      checkKeys(report, entry, category === "conversationTabs" ? ["id", "title", "networks"] : ["id", "title", "icon"], entryPath);
       if (checkString(report, entry.id, `${entryPath}.id`, { min: 1, max: 32, pattern: CONTRIBUTION_ID, patternMessage: "must match ^[a-z][a-z0-9-]{0,31}$" })) {
         if (ids.has(entry.id as string)) {
           report.add(`${entryPath}.id`, "must be unique within its category");
@@ -386,6 +386,17 @@ function validateContributions(report: Report, value: unknown, path: string): vo
         ids.add(entry.id as string);
       }
       checkString(report, entry.title, `${entryPath}.title`, { min: 1, max: titleMax });
+      if (category === "conversationTabs" && entry.networks !== undefined) {
+        const networks = checkArray(report, entry.networks, `${entryPath}.networks`, 1, 8);
+        const seen = new Set<string>();
+        networks?.forEach((network, index) => {
+          const networkPath = `${entryPath}.networks[${index}]`;
+          if (checkString(report, network, networkPath, { min: 1, max: 32, pattern: CONTRIBUTION_ID })) {
+            if (seen.has(network)) report.add(networkPath, "must be unique");
+            seen.add(network);
+          }
+        });
+      }
       if (entry.icon !== undefined && !isOneOf(ICON_NAMES, entry.icon)) {
         report.add(`${entryPath}.icon`, "is not a known icon");
       }

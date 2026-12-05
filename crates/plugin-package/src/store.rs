@@ -771,6 +771,101 @@ mod commit_tests {
         dir
     }
 
+    fn tab_folder(parent: &Path, version: &str, networks: Option<&[&str]>) -> PathBuf {
+        let dir = parent.join(version);
+        fs::create_dir_all(&dir).expect("folder");
+        let mut tab = json!({ "id": "info", "title": "Info" });
+        if let Some(networks) = networks {
+            tab["networks"] = json!(networks);
+        }
+        let manifest = json!({
+            "id": ID, "name": "Notes", "version": version, "apiVersion": 1,
+            "main": "main.js", "permissions": [], "origins": [],
+            "contributes": { "conversationTabs": [tab] }
+        });
+        fs::write(dir.join("peppy-plugin.json"), manifest.to_string()).expect("manifest");
+        fs::write(dir.join("main.js"), "code").expect("main");
+        dir
+    }
+
+    #[test]
+    fn tab_network_updates_require_approval_except_reordering() {
+        for (old, new, expected_key, approval) in [
+            (
+                Some(&["whatsapp"][..]),
+                Some(&["whatsapp", "phone"][..]),
+                "conversationTabs:info:networks:phone,whatsapp",
+                true,
+            ),
+            (
+                Some(&["whatsapp"][..]),
+                None,
+                "conversationTabs:info:networks:*",
+                true,
+            ),
+            (
+                Some(&["whatsapp", "phone"][..]),
+                Some(&["whatsapp"][..]),
+                "conversationTabs:info:networks:whatsapp",
+                true,
+            ),
+            (
+                Some(&["phone", "whatsapp"][..]),
+                Some(&["whatsapp", "phone"][..]),
+                "",
+                false,
+            ),
+        ] {
+            let root = tempfile::tempdir().expect("root");
+            let sources = tempfile::tempdir().expect("sources");
+            let mut store = open(root.path());
+            let first = store
+                .preview_folder(&tab_folder(sources.path(), "1.0.0", old))
+                .expect("preview");
+            assert!(first.requires_approval);
+            store.install(&first.preview_id).expect("approve install");
+            let update = store
+                .preview_folder(&tab_folder(sources.path(), "1.1.0", new))
+                .expect("update preview");
+            assert_eq!(update.requires_approval, approval);
+            if approval {
+                assert_eq!(update.added.contributions, vec![expected_key]);
+            } else {
+                assert!(update.added.contributions.is_empty());
+            }
+            store.install(&update.preview_id).expect("approve update");
+            assert!(store.list().expect("list")[0].approved);
+            store.load(ID).expect("load approved update");
+        }
+    }
+
+    #[test]
+    fn authenticated_legacy_tab_grant_requires_approval_after_reopening() {
+        let root = tempfile::tempdir().expect("root");
+        let sources = tempfile::tempdir().expect("sources");
+        let mut store = open(root.path());
+        let folder = tab_folder(sources.path(), "1.0.0", None);
+        let preview = store.preview_folder(&folder).expect("preview");
+        store.install(&preview.preview_id).expect("install");
+        let mut index = store.read_index().expect("index");
+        let record = index.plugins.get_mut(ID).expect("record");
+        record
+            .contributions
+            .retain(|key| key == "conversationTabs:info");
+        *record = store.auth.seal_record(record);
+        store.write_index(&index).expect("write legacy record");
+        drop(store);
+
+        let mut reopened = open(root.path());
+        assert!(!reopened.list().expect("list")[0].approved);
+        assert!(reopened.load(ID).is_err());
+        let preview = reopened.preview_folder(&folder).expect("preview");
+        assert!(preview.requires_approval);
+        reopened.install(&preview.preview_id).expect("approve");
+        assert!(reopened.list().expect("list")[0].approved);
+        reopened.load(ID).expect("load");
+    }
+
     #[test]
     fn an_interrupted_install_reopens_to_a_complete_old_or_new_state() {
         for step in [

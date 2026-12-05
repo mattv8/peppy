@@ -1,6 +1,48 @@
 {
   "cases": [
     {
+      "name": "manifest-null-tab-networks",
+      "target": "manifest",
+      "reason": "A network list cannot be null.",
+      "value": { "id": "com.example.notes", "name": "Notes", "version": "1.0.0", "apiVersion": 1, "main": "main.js", "permissions": [], "origins": [], "contributes": { "conversationTabs": [{ "id": "info", "title": "Info", "networks": null }] } }
+    },
+    {
+      "name": "manifest-view-networks",
+      "target": "manifest",
+      "reason": "Views cannot declare networks.",
+      "value": { "id": "com.example.notes", "name": "Notes", "version": "1.0.0", "apiVersion": 1, "main": "main.js", "permissions": [], "origins": [], "contributes": { "views": [{ "id": "info", "title": "Info", "networks": ["phone"] }] } }
+    },
+    {
+      "name": "manifest-message-action-networks",
+      "target": "manifest",
+      "reason": "Message actions cannot declare networks.",
+      "value": { "id": "com.example.notes", "name": "Notes", "version": "1.0.0", "apiVersion": 1, "main": "main.js", "permissions": [], "origins": [], "contributes": { "messageActions": [{ "id": "info", "title": "Info", "networks": ["phone"] }] } }
+    },
+    {
+      "name": "manifest-empty-tab-networks",
+      "target": "manifest",
+      "reason": "A network list cannot be empty.",
+      "value": { "id": "com.example.notes", "name": "Notes", "version": "1.0.0", "apiVersion": 1, "main": "main.js", "permissions": [], "origins": [], "contributes": { "conversationTabs": [{ "id": "info", "title": "Info", "networks": [] }] } }
+    },
+    {
+      "name": "manifest-duplicate-tab-networks",
+      "target": "manifest",
+      "reason": "Networks must be unique.",
+      "value": { "id": "com.example.notes", "name": "Notes", "version": "1.0.0", "apiVersion": 1, "main": "main.js", "permissions": [], "origins": [], "contributes": { "conversationTabs": [{ "id": "info", "title": "Info", "networks": ["phone", "phone"] }] } }
+    },
+    {
+      "name": "manifest-bad-tab-network",
+      "target": "manifest",
+      "reason": "Network ids must be lowercase.",
+      "value": { "id": "com.example.notes", "name": "Notes", "version": "1.0.0", "apiVersion": 1, "main": "main.js", "permissions": [], "origins": [], "contributes": { "conversationTabs": [{ "id": "info", "title": "Info", "networks": ["WhatsApp"] }] } }
+    },
+    {
+      "name": "manifest-too-many-tab-networks",
+      "target": "manifest",
+      "reason": "At most eight networks are allowed.",
+      "value": { "id": "com.example.notes", "name": "Notes", "version": "1.0.0", "apiVersion": 1, "main": "main.js", "permissions": [], "origins": [], "contributes": { "conversationTabs": [{ "id": "info", "title": "Info", "networks": ["a", "b", "c", "d", "e", "f", "g", "h", "i"] }] } }
+    },
+    {
       "name": "manifest-no-contributions",
       "target": "manifest",
       "reason": "A manifest with no contributions is invalid.",

@@ -675,7 +675,7 @@ const fixturePlugins: PluginSummary[] = [
     permissions: ["conversations:list", "messages:read:open"],
     contributes: {
       views: [{ id: "whatsapp", title: "WhatsApp", icon: "message-circle" }],
-      conversationTabs: [{ id: "chat-info", title: "Chat info" }],
+      conversationTabs: [{ id: "chat-info", title: "Chat info", networks: ["whatsapp"] }],
     },
     treeHash: fixturePluginHash("3"),
   }),
