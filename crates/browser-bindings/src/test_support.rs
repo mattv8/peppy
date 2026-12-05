@@ -18,7 +18,7 @@ pub(crate) fn settle_setup_capability(client: &Client, profile: &KeyProfile, pas
         .unwrap()
         .into_iter()
         .filter(|envelope| {
-            if envelope.key_epoch != profile.key_epoch || envelope.vault_id.0 != profile.vault_id {
+            if envelope.vault_id.0 != profile.vault_id || envelope.key_epoch != profile.key_epoch {
                 return false;
             }
             let key = match envelope.purpose {

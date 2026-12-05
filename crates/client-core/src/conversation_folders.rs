@@ -96,7 +96,7 @@ impl Client {
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let archived_through_ms: Option<i64> = tx.query_row(
-            "SELECT MAX(sort_at_ms) FROM messages WHERE effective_conversation_id=?",
+            "SELECT MAX(t) FROM (SELECT sort_at_ms AS t FROM messages WHERE effective_conversation_id=?1 UNION ALL SELECT sent_at_ms FROM network_messages WHERE conversation_id=?1)",
             [conversation_id.to_string()],
             |row| row.get(0),
         )?;

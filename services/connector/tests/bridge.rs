@@ -227,6 +227,306 @@ async fn wait_connected(bridge: &BridgeSupervisor) {
     .expect("bridge never connected");
 }
 
+#[tokio::test]
+async fn media_fetch_reassembles_contiguous_chunks() {
+    let rig = Rig::new();
+    let bridge = rig.supervisor();
+    let (shutdown, task) = start(&bridge);
+    let (mut peer, _) = accept_hello(&rig.listener, whatsapp()).await;
+    wait_connected(&bridge).await;
+    let fetcher = Arc::clone(&bridge);
+    let fetch =
+        tokio::spawn(async move { fetcher.fetch_media("whatsapp", "acct1", "media", 8).await });
+    let Body::MediaFetch(request) = read_frame(&mut peer).await.body else {
+        panic!("expected media_fetch");
+    };
+    for (offset, data, last) in [(0, "aGk=", false), (2, "IQ==", true)] {
+        write_frame(
+            &mut peer,
+            &unsolicited(Body::MediaChunk(
+                peppy_connector::bridge_protocol::MediaChunk {
+                    fetch_id: request.fetch_id,
+                    offset,
+                    data_base64: data.into(),
+                    last,
+                },
+            )),
+        )
+        .await;
+    }
+    assert_eq!(&*fetch.await.unwrap().unwrap(), b"hi!");
+    stop(shutdown, task).await;
+}
+
+#[tokio::test]
+async fn media_fetch_accepts_maximum_sized_burst() {
+    let rig = Rig::new();
+    let bridge = rig.supervisor();
+    let (shutdown, task) = start(&bridge);
+    let (mut peer, _) = accept_hello(&rig.listener, whatsapp()).await;
+    wait_connected(&bridge).await;
+    let fetcher = Arc::clone(&bridge);
+    let fetch = tokio::spawn(async move {
+        fetcher
+            .fetch_media("whatsapp", "acct1", "media", 32 * 1024 * 1024)
+            .await
+    });
+    let Body::MediaFetch(request) = read_frame(&mut peer).await.body else {
+        panic!("expected fetch");
+    };
+    let data = STANDARD.encode(vec![42_u8; wire::MEDIA_CHUNK_MAX_BYTES]);
+    for i in 0..64 {
+        write_frame(
+            &mut peer,
+            &unsolicited(Body::MediaChunk(wire::MediaChunk {
+                fetch_id: request.fetch_id,
+                offset: i * wire::MEDIA_CHUNK_MAX_BYTES as u64,
+                data_base64: data.clone(),
+                last: i == 63,
+            })),
+        )
+        .await;
+    }
+    let result = fetch.await.unwrap().unwrap();
+    assert_eq!(result.len(), 32 * 1024 * 1024);
+    assert!(result.iter().all(|byte| *byte == 42));
+    stop(shutdown, task).await;
+}
+
+#[tokio::test]
+async fn media_fetch_rejects_invalid_limits_without_sending() {
+    let rig = Rig::new();
+    let bridge = rig.supervisor();
+    let (shutdown, task) = start(&bridge);
+    let (mut peer, _) = accept_hello(&rig.listener, whatsapp()).await;
+    wait_connected(&bridge).await;
+    for limit in [0, 32 * 1024 * 1024 + 1] {
+        assert!(matches!(
+            bridge
+                .fetch_media("whatsapp", "acct1", "media", limit)
+                .await,
+            Err(peppy_connector::bridge::MediaFetchError::TooLarge)
+        ));
+    }
+    expect_silence(&mut peer).await;
+    stop(shutdown, task).await;
+}
+
+#[tokio::test]
+async fn media_fetch_rejects_offset_gap_and_cancels() {
+    let rig = Rig::new();
+    let bridge = rig.supervisor();
+    let (shutdown, task) = start(&bridge);
+    let (mut peer, _) = accept_hello(&rig.listener, whatsapp()).await;
+    wait_connected(&bridge).await;
+    let fetcher = Arc::clone(&bridge);
+    let fetch =
+        tokio::spawn(async move { fetcher.fetch_media("whatsapp", "acct1", "media", 8).await });
+    let Body::MediaFetch(request) = read_frame(&mut peer).await.body else {
+        panic!("expected media_fetch");
+    };
+    write_frame(
+        &mut peer,
+        &unsolicited(Body::MediaChunk(
+            peppy_connector::bridge_protocol::MediaChunk {
+                fetch_id: request.fetch_id,
+                offset: 1,
+                data_base64: "YQ==".into(),
+                last: true,
+            },
+        )),
+    )
+    .await;
+    assert!(matches!(
+        fetch.await.unwrap(),
+        Err(peppy_connector::bridge::MediaFetchError::Protocol)
+    ));
+    let Body::MediaCancel(cancel) = read_frame(&mut peer).await.body else {
+        panic!("expected media_cancel");
+    };
+    assert_eq!(cancel.fetch_id, request.fetch_id);
+    stop(shutdown, task).await;
+}
+
+#[tokio::test]
+async fn media_fetch_over_limit_cancels() {
+    let rig = Rig::new();
+    let bridge = rig.supervisor();
+    let (shutdown, task) = start(&bridge);
+    let (mut peer, _) = accept_hello(&rig.listener, whatsapp()).await;
+    wait_connected(&bridge).await;
+    let fetcher = Arc::clone(&bridge);
+    let fetch =
+        tokio::spawn(async move { fetcher.fetch_media("whatsapp", "acct1", "media", 1).await });
+    let Body::MediaFetch(request) = read_frame(&mut peer).await.body else {
+        panic!("expected fetch")
+    };
+    write_frame(
+        &mut peer,
+        &unsolicited(Body::MediaChunk(
+            peppy_connector::bridge_protocol::MediaChunk {
+                fetch_id: request.fetch_id,
+                offset: 0,
+                data_base64: "aGk=".into(),
+                last: true,
+            },
+        )),
+    )
+    .await;
+    assert!(matches!(
+        fetch.await.unwrap(),
+        Err(peppy_connector::bridge::MediaFetchError::TooLarge)
+    ));
+    assert!(
+        matches!(read_frame(&mut peer).await.body, Body::MediaCancel(cancel) if cancel.fetch_id == request.fetch_id)
+    );
+    stop(shutdown, task).await;
+}
+
+#[tokio::test]
+async fn media_fetch_reports_bridge_error() {
+    let rig = Rig::new();
+    let bridge = rig.supervisor();
+    let (shutdown, task) = start(&bridge);
+    let (mut peer, _) = accept_hello(&rig.listener, whatsapp()).await;
+    wait_connected(&bridge).await;
+    let fetcher = Arc::clone(&bridge);
+    let fetch =
+        tokio::spawn(async move { fetcher.fetch_media("whatsapp", "acct1", "media", 8).await });
+    let Body::MediaFetch(request) = read_frame(&mut peer).await.body else {
+        panic!("expected fetch")
+    };
+    write_frame(
+        &mut peer,
+        &unsolicited(Body::MediaError(
+            peppy_connector::bridge_protocol::MediaError {
+                fetch_id: request.fetch_id,
+                code: "not_found".into(),
+            },
+        )),
+    )
+    .await;
+    assert!(
+        matches!(fetch.await.unwrap(), Err(peppy_connector::bridge::MediaFetchError::Bridge(code)) if code == "not_found")
+    );
+    stop(shutdown, task).await;
+}
+
+#[tokio::test]
+async fn media_fetch_reports_disconnect() {
+    let rig = Rig::new();
+    let bridge = rig.supervisor();
+    let (shutdown, task) = start(&bridge);
+    let (mut peer, _) = accept_hello(&rig.listener, whatsapp()).await;
+    wait_connected(&bridge).await;
+    let fetcher = Arc::clone(&bridge);
+    let fetch =
+        tokio::spawn(async move { fetcher.fetch_media("whatsapp", "acct1", "media", 8).await });
+    assert!(matches!(
+        read_frame(&mut peer).await.body,
+        Body::MediaFetch(_)
+    ));
+    drop(peer);
+    assert!(matches!(
+        fetch.await.unwrap(),
+        Err(peppy_connector::bridge::MediaFetchError::Unavailable)
+    ));
+    stop(shutdown, task).await;
+}
+
+#[tokio::test]
+async fn media_fetch_concurrency_is_bounded() {
+    let rig = Rig::new();
+    let bridge = rig.supervisor();
+    let (shutdown, task) = start(&bridge);
+    let (mut peer, _) = accept_hello(&rig.listener, whatsapp()).await;
+    wait_connected(&bridge).await;
+    let mut fetches = Vec::new();
+    for _ in 0..5 {
+        let fetcher = Arc::clone(&bridge);
+        fetches.push(tokio::spawn(async move {
+            fetcher.fetch_media("whatsapp", "acct1", "media", 8).await
+        }));
+    }
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        let Body::MediaFetch(request) = read_frame(&mut peer).await.body else {
+            panic!("expected fetch")
+        };
+        ids.push(request.fetch_id);
+    }
+    expect_silence(&mut peer).await;
+    write_frame(
+        &mut peer,
+        &unsolicited(Body::MediaChunk(
+            peppy_connector::bridge_protocol::MediaChunk {
+                fetch_id: ids[0],
+                offset: 0,
+                data_base64: String::new(),
+                last: true,
+            },
+        )),
+    )
+    .await;
+    assert!(matches!(
+        read_frame(&mut peer).await.body,
+        Body::MediaFetch(_)
+    ));
+    drop(peer);
+    for fetch in fetches {
+        let _ = fetch.await;
+    }
+    stop(shutdown, task).await;
+}
+
+#[tokio::test]
+async fn unknown_media_frame_does_not_close_session() {
+    let rig = Rig::new();
+    let bridge = rig.supervisor();
+    let (shutdown, task) = start(&bridge);
+    let (mut peer, _) = accept_hello(&rig.listener, whatsapp()).await;
+    wait_connected(&bridge).await;
+    write_frame(
+        &mut peer,
+        &unsolicited(Body::MediaError(
+            peppy_connector::bridge_protocol::MediaError {
+                fetch_id: Uuid::new_v4(),
+                code: "not_found".into(),
+            },
+        )),
+    )
+    .await;
+    bridge.set_paused(true).await.unwrap();
+    assert!(matches!(read_frame(&mut peer).await.body, Body::Pause(_)));
+    stop(shutdown, task).await;
+}
+
+#[tokio::test]
+async fn media_fetch_idle_timeout_sends_cancel() {
+    let rig = Rig::new();
+    let bridge = rig.supervisor();
+    let (shutdown, task) = start(&bridge);
+    let (mut peer, _) = accept_hello(&rig.listener, whatsapp()).await;
+    wait_connected(&bridge).await;
+    let fetcher = Arc::clone(&bridge);
+    let fetch =
+        tokio::spawn(async move { fetcher.fetch_media("whatsapp", "acct1", "media", 8).await });
+    let Body::MediaFetch(request) = read_frame(&mut peer).await.body else {
+        panic!("expected fetch");
+    };
+    assert!(matches!(
+        timeout(Duration::from_secs(35), fetch)
+            .await
+            .unwrap()
+            .unwrap(),
+        Err(peppy_connector::bridge::MediaFetchError::Timeout)
+    ));
+    assert!(
+        matches!(read_frame(&mut peer).await.body, Body::MediaCancel(cancel) if cancel.fetch_id == request.fetch_id)
+    );
+    stop(shutdown, task).await;
+}
+
 fn whatsapp() -> Vec<NetworkDescriptor> {
     vec![NetworkDescriptor {
         id: "whatsapp".into(),
@@ -472,6 +772,14 @@ async fn send_waits_for_the_matching_result() {
     let (shutdown, task) = start(&bridge);
     let (mut stream, _) = accept_hello(&rig.listener, whatsapp()).await;
     wait_connected(&bridge).await;
+    write_frame(
+        &mut stream,
+        &unsolicited(Body::MediaError(wire::MediaError {
+            fetch_id: Uuid::new_v4(),
+            code: "not_found".into(),
+        })),
+    )
+    .await;
 
     let request_id = Uuid::new_v4();
     let request = wire::Send {

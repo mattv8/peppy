@@ -1,3 +1,4 @@
+use crate::networks::payload::NetworkAccountStatus;
 use crate::networks::store::{
     NetworkMessageView, NetworkWindowAnchor, is_network_conversation, network_message_window,
 };
@@ -122,6 +123,8 @@ pub struct NetworkConversationSource {
     pub conversation_id: String,
     pub network: String,
     pub account_id: String,
+    pub account_state: Option<NetworkAccountStatus>,
+    pub account_label: Option<String>,
 }
 
 impl Client {
@@ -344,10 +347,15 @@ fn network_sources(
             )
             .optional()?;
         if let Some((network, account_id)) = source {
+            let account = crate::networks::store::account_for(&store.conn, &network, &account_id)?;
             sources.push(NetworkConversationSource {
                 conversation_id: conversation_id.clone(),
                 network,
                 account_id,
+                account_state: account.as_ref().map(|account| account.state),
+                account_label: account
+                    .map(|account| account.display_name)
+                    .filter(|name| !name.is_empty()),
             });
         }
     }

@@ -3946,3 +3946,1063 @@ mod real_server {
         server.shutdown().await;
     }
 }
+
+/// Network conversations on the desktop session: snapshot merge, history and windows, mark-read,
+/// in-memory drafts and send. Records are journaled through `NetworkSeed` (test-support only).
+pub(crate) mod network_session {
+    use super::*;
+    use crate::dto::{ConversationSource, MessageWindowRequestView};
+    use crate::notifications::NotificationPreferences;
+    use crate::AppState;
+    use peppy_client_core::EnvelopePurpose;
+    use peppy_client_core::{
+        networks::payload::{
+            network_conversation_id, network_message_id, NetworkAccountStatus, NetworkConversation,
+            NetworkConversationKind, NetworkDirection, NetworkMessage, NetworkPlaceholder,
+        },
+        ConversationFolder, MessageId, NetworkSeed,
+    };
+
+    pub(crate) fn conversation(
+        remote: &str,
+        title: &str,
+        updated_at_ms: i64,
+    ) -> NetworkConversation {
+        NetworkConversation {
+            conversation_id: network_conversation_id("whatsapp", "acct", remote),
+            network: "whatsapp".into(),
+            account_id: "acct".into(),
+            remote_ref: remote.into(),
+            kind: NetworkConversationKind::Direct,
+            title: title.into(),
+            participants: Vec::new(),
+            ephemeral_timer_s: None,
+            updated_at_ms,
+        }
+    }
+
+    pub(crate) fn incoming(
+        conv: &NetworkConversation,
+        remote_id: &str,
+        body: &str,
+        sent_at_ms: i64,
+    ) -> NetworkMessage {
+        NetworkMessage {
+            message_id: network_message_id(
+                &conv.network,
+                &conv.account_id,
+                &conv.remote_ref,
+                remote_id,
+            ),
+            conversation_id: conv.conversation_id,
+            conversation_ref: conv.remote_ref.clone(),
+            network: conv.network.clone(),
+            account_id: conv.account_id.clone(),
+            remote_id: remote_id.into(),
+            request_id: None,
+            direction: NetworkDirection::Incoming,
+            sender_ref: "alice".into(),
+            sender_name: Some("Alice".into()),
+            body: body.into(),
+            reply_to_remote_id: None,
+            sent_at_ms,
+            attachments: Vec::new(),
+            placeholder: NetworkPlaceholder::None,
+            imported: false,
+        }
+    }
+
+    fn message_id(conv: &NetworkConversation, remote_id: &str) -> MessageId {
+        network_message_id(&conv.network, &conv.account_id, &conv.remote_ref, remote_id)
+    }
+
+    pub(crate) fn network_session() -> (Fixture, Session) {
+        let fixture = fixture_at("http://127.0.0.1:9");
+        let session = crate::tests::open(&fixture, &fixture.binding, &[]);
+        crate::tests::unlock(&session, &fixture);
+        (fixture, session)
+    }
+
+    #[test]
+    fn network_conversations_merge_into_the_snapshot_with_source_pin_and_folder() {
+        let (_fixture, session) = network_session();
+        let conv = conversation("alice", "Alice", 20);
+        let mut seed =
+            NetworkSeed::register(&session.client, DeviceId::new(), vec!["whatsapp".into()])
+                .unwrap();
+        seed.conversation(conv.clone()).unwrap();
+        seed.message(incoming(&conv, "m1", "hi", 30)).unwrap();
+        seed.pin(conv.conversation_id, true, 1).unwrap();
+        seed.folder(conv.conversation_id, ConversationFolder::Spam, 1)
+            .unwrap();
+        let id = conv.conversation_id.to_string();
+
+        let (snapshot, _) = session
+            .snapshot(
+                None,
+                None,
+                crate::head(),
+                None,
+                NotificationPreferences::default(),
+            )
+            .unwrap();
+        let view = snapshot
+            .conversations
+            .iter()
+            .find(|view| view.id == id)
+            .expect("network row");
+
+        assert_eq!(
+            view.source,
+            Some(ConversationSource::Network {
+                network: "whatsapp".into(),
+                account_id: "acct".into(),
+                label: "WhatsApp".into(),
+                account_state: None,
+                account_label: None,
+            })
+        );
+        assert!(view.pinned);
+        assert_eq!(view.folder, ConversationFolder::Spam);
+        assert_eq!(view.unread, 1);
+    }
+
+    #[test]
+    fn carrier_rows_keep_no_source() {
+        let (_fixture, session) = network_session();
+        let captured = session
+            .client
+            .capture_incoming(IncomingSms {
+                conversation_id: None,
+                sender_address: "+15555550100".into(),
+                body: "carrier".into(),
+                provider_message_id: Some("carrier-source".into()),
+                imported: false,
+            })
+            .unwrap();
+        let (snapshot, _) = session
+            .snapshot(
+                None,
+                None,
+                crate::head(),
+                None,
+                NotificationPreferences::default(),
+            )
+            .unwrap();
+        let view = snapshot
+            .conversations
+            .iter()
+            .find(|view| view.id == captured.conversation_id.to_string())
+            .unwrap();
+        assert_eq!(view.source, None);
+    }
+
+    #[test]
+    fn network_history_and_window_read_through_the_network_store() {
+        let (_fixture, session) = network_session();
+        let conv = conversation("alice", "Alice", 20);
+        let mut seed =
+            NetworkSeed::register(&session.client, DeviceId::new(), vec!["whatsapp".into()])
+                .unwrap();
+        seed.conversation(conv.clone()).unwrap();
+        for (remote, sent) in [("m1", 30), ("m2", 40), ("m3", 50)] {
+            seed.message(incoming(&conv, remote, remote, sent)).unwrap();
+        }
+        let id = conv.conversation_id.to_string();
+
+        let window = session
+            .message_window(MessageWindowRequestView::Around {
+                conversation_id: id.clone(),
+                message_id: message_id(&conv, "m2").to_string(),
+            })
+            .unwrap();
+        let ids: Vec<_> = window.messages.iter().map(|m| m.id.clone()).collect();
+        assert_eq!(
+            ids,
+            ["m1", "m2", "m3"].map(|r| message_id(&conv, r).to_string())
+        );
+
+        let page = session
+            .history_page(&id, &message_id(&conv, "m3").to_string())
+            .unwrap();
+        let ids: Vec<_> = page.messages.iter().map(|m| m.id.clone()).collect();
+        assert_eq!(ids, ["m1", "m2"].map(|r| message_id(&conv, r).to_string()));
+        assert!(!page.has_more);
+    }
+
+    #[test]
+    fn mark_seen_on_a_network_conversation_moves_its_watermark_and_mark_all_covers_them() {
+        let (_fixture, session) = network_session();
+        let alice = conversation("alice", "Alice", 20);
+        let bob = conversation("bob", "Bob", 21);
+        let mut seed =
+            NetworkSeed::register(&session.client, DeviceId::new(), vec!["whatsapp".into()])
+                .unwrap();
+        seed.conversation(alice.clone()).unwrap();
+        seed.conversation(bob.clone()).unwrap();
+        seed.message(incoming(&alice, "a1", "a1", 30)).unwrap();
+        seed.message(incoming(&alice, "a2", "a2", 40)).unwrap();
+        seed.message(incoming(&bob, "b1", "b1", 35)).unwrap();
+        let unread = |session: &Session, conv: &NetworkConversation| {
+            session
+                .client
+                .network_conversations()
+                .unwrap()
+                .into_iter()
+                .find(|view| view.conversation_id == conv.conversation_id)
+                .unwrap()
+                .unread_count
+        };
+        assert_eq!(unread(&session, &alice), 2);
+
+        session
+            .mark_seen_scoped(
+                &[message_id(&alice, "a1").to_string()],
+                Some(alice.conversation_id),
+            )
+            .unwrap();
+        assert_eq!(
+            unread(&session, &alice),
+            1,
+            "a1 moves the watermark only to a1"
+        );
+        session
+            .mark_seen_scoped(
+                &[message_id(&alice, "a2").to_string()],
+                Some(alice.conversation_id),
+            )
+            .unwrap();
+        assert_eq!(unread(&session, &alice), 0);
+
+        assert_eq!(session.mark_all_read().unwrap(), "1");
+        assert_eq!(unread(&session, &bob), 0);
+        assert_eq!(session.mark_all_read().unwrap(), "0");
+    }
+
+    #[test]
+    fn network_drafts_stay_in_memory_with_their_reply_and_refuse_attachments() {
+        let (_fixture, session) = network_session();
+        let conv = conversation("alice", "Alice", 20);
+        let mut seed =
+            NetworkSeed::register(&session.client, DeviceId::new(), vec!["whatsapp".into()])
+                .unwrap();
+        seed.conversation(conv.clone()).unwrap();
+        seed.message(incoming(&conv, "m1", "hi", 30)).unwrap();
+        let id = conv.conversation_id.to_string();
+
+        let mut draft = input("network-draft", &id, "hello", &[], "0");
+        draft.reply_to = Some(message_id(&conv, "m1").to_string());
+        let saved = session.save_draft(&draft).unwrap();
+        assert_eq!(saved.conversation_id, id);
+        assert_eq!(saved.text, "hello");
+        assert!(session
+            .client
+            .compose_drafts()
+            .unwrap()
+            .iter()
+            .all(|carrier| carrier.conversation_id != conv.conversation_id));
+
+        let (snapshot, _) = session
+            .snapshot(
+                Some(&id),
+                None,
+                crate::head(),
+                None,
+                NotificationPreferences::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            snapshot.draft.as_ref().map(|d| d.text.as_str()),
+            Some("hello")
+        );
+
+        let mut with_attachment = input("network-draft", &id, "hello", &[], &saved.revision);
+        with_attachment.attachment_ids = vec![uuid::Uuid::new_v4().to_string()];
+        let refused = session.save_draft(&with_attachment).unwrap_err();
+        assert_eq!(refused.code, "invalid-request");
+
+        session.cancel_session();
+        let (snapshot, _) = session
+            .snapshot(
+                Some(&id),
+                None,
+                crate::head(),
+                None,
+                NotificationPreferences::default(),
+            )
+            .unwrap();
+        assert!(
+            snapshot.draft.is_none(),
+            "network drafts are cleared with the session"
+        );
+    }
+
+    #[test]
+    fn network_send_without_a_connected_account_creates_no_carrier_draft() {
+        let (_fixture, session) = network_session();
+        let conv = conversation("alice", "Alice", 20);
+        let mut seed =
+            NetworkSeed::register(&session.client, DeviceId::new(), vec!["whatsapp".into()])
+                .unwrap();
+        seed.conversation(conv.clone()).unwrap();
+        let id = conv.conversation_id.to_string();
+        let draft = input("network-send", &id, "hello", &[], "0");
+
+        let error = session.send_draft(&draft).unwrap_err();
+        assert_eq!(error.code, "invalid-request");
+        assert!(session
+            .client
+            .compose_drafts()
+            .unwrap()
+            .iter()
+            .all(|carrier| carrier.conversation_id != conv.conversation_id));
+    }
+
+    #[test]
+    fn a_saved_network_draft_is_gone_after_the_app_locks_and_unlocks() {
+        let (_fixture, session) = network_session();
+        let conv = conversation("alice", "Alice", 20);
+        let mut seed =
+            NetworkSeed::register(&session.client, DeviceId::new(), vec!["whatsapp".into()])
+                .unwrap();
+        seed.conversation(conv.clone()).unwrap();
+        let id = conv.conversation_id.to_string();
+        session
+            .save_draft(&input("network-lock", &id, "private", &[], "0"))
+            .unwrap();
+
+        session.clear_network_drafts();
+
+        let (snapshot, _) = session
+            .snapshot(
+                Some(&id),
+                None,
+                crate::head(),
+                None,
+                NotificationPreferences::default(),
+            )
+            .unwrap();
+        assert!(
+            snapshot.draft.is_none(),
+            "the draft text must not survive a lock"
+        );
+        // After unlock the draft starts again from revision 0; the old text is not restored.
+        let fresh = session
+            .save_draft(&input("network-lock", &id, "", &[], "0"))
+            .unwrap();
+        assert_eq!(fresh.text, "");
+    }
+
+    #[test]
+    fn a_network_send_queues_with_its_reply_and_clears_the_in_memory_draft() {
+        let (_fixture, session) = network_session();
+        let conv = conversation("alice", "Alice", 20);
+        let mut seed =
+            NetworkSeed::register(&session.client, DeviceId::new(), vec!["whatsapp".into()])
+                .unwrap();
+        seed.account_state("whatsapp", "acct", NetworkAccountStatus::Connected, "Me")
+            .unwrap();
+        seed.conversation(conv.clone()).unwrap();
+        seed.message(incoming(&conv, "m1", "hi", 30)).unwrap();
+        let id = conv.conversation_id.to_string();
+        let outbox_before = session.client.pending_outbox_count().unwrap() as u64;
+
+        let mut draft = input("network-send-ok", &id, "hello", &[], "0");
+        draft.reply_to = Some(message_id(&conv, "m1").to_string());
+        let saved = session.save_draft(&draft).unwrap();
+        let sent = session
+            .send_draft(&input("network-send-ok", &id, "", &[], &saved.revision))
+            .unwrap();
+
+        assert!(sent.accepted);
+        assert_eq!(sent.status, "queued-local");
+        assert_eq!(
+            session.client.pending_outbox_count().unwrap() as u64,
+            outbox_before + 1,
+            "the network request is one new outbox command"
+        );
+        assert!(session
+            .client
+            .compose_drafts()
+            .unwrap()
+            .iter()
+            .all(|carrier| carrier.conversation_id != conv.conversation_id));
+        let (snapshot, _) = session
+            .snapshot(
+                Some(&id),
+                None,
+                crate::head(),
+                None,
+                NotificationPreferences::default(),
+            )
+            .unwrap();
+        let kept = snapshot.draft.expect("the sent draft keeps its revision");
+        assert_eq!(kept.text, "", "the sent text leaves memory");
+        assert_eq!(kept.revision, "2");
+    }
+
+    fn now_ms_for_test() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_millis()).unwrap())
+            .unwrap()
+    }
+
+    #[test]
+    fn network_and_carrier_rows_interleave_by_activity_with_pins_first() {
+        let (_fixture, session) = network_session();
+        let now = now_ms_for_test();
+        let carrier = session
+            .client
+            .capture_incoming(IncomingSms {
+                conversation_id: None,
+                sender_address: "+15555550100".into(),
+                body: "carrier".into(),
+                provider_message_id: Some("order-carrier".into()),
+                imported: false,
+            })
+            .unwrap()
+            .conversation_id;
+        let newer = conversation("newer", "Newer", 20);
+        let pinned = conversation("pinned", "Pinned", 20);
+        let mut seed =
+            NetworkSeed::register(&session.client, DeviceId::new(), vec!["whatsapp".into()])
+                .unwrap();
+        seed.conversation(newer.clone()).unwrap();
+        seed.conversation(pinned.clone()).unwrap();
+        // The newer network row is one minute in the future: newer than the carrier row, which
+        // was captured now. The pinned row is an hour old but pinned.
+        seed.message(incoming(&newer, "n1", "newer", now + 60_000))
+            .unwrap();
+        seed.message(incoming(&pinned, "p1", "pinned", now - 3_600_000))
+            .unwrap();
+        seed.pin(pinned.conversation_id, true, 1).unwrap();
+
+        let (snapshot, _) = session
+            .snapshot(
+                None,
+                None,
+                crate::head(),
+                None,
+                NotificationPreferences::default(),
+            )
+            .unwrap();
+        let ids: Vec<String> = snapshot
+            .conversations
+            .iter()
+            .map(|view| view.id.clone())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                pinned.conversation_id.to_string(),
+                newer.conversation_id.to_string(),
+                carrier.to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_send_wrapper_never_looks_up_a_carrier_draft_for_a_network_send() {
+        let (_fixture, session) = network_session();
+        let carrier = session
+            .save_draft(&input("", "", "carrier", &["+15555550100"], "0"))
+            .unwrap();
+        let conv = conversation("alice", "Alice", 20);
+        let mut seed =
+            NetworkSeed::register(&session.client, DeviceId::new(), vec!["whatsapp".into()])
+                .unwrap();
+        seed.conversation(conv.clone()).unwrap();
+        let network_id = conv.conversation_id.to_string();
+        // A network draft that reuses the carrier draft's id must not be read as that carrier draft.
+        session
+            .save_draft(&input(&carrier.id, &network_id, "network", &[], "0"))
+            .unwrap();
+
+        assert!(crate::cleared_draft_after_send_for_conversation(
+            &session,
+            &carrier.id,
+            &network_id,
+            true
+        )
+        .is_none());
+        // Carrier behaviour is unchanged: an accepted carrier send returns the stored draft, a refused one nothing.
+        assert!(crate::cleared_draft_after_send_for_conversation(
+            &session,
+            &carrier.id,
+            &carrier.conversation_id,
+            true
+        )
+        .is_some());
+        assert!(crate::cleared_draft_after_send_for_conversation(
+            &session,
+            &carrier.id,
+            &carrier.conversation_id,
+            false
+        )
+        .is_none());
+    }
+
+    /// The pending outbox, decrypted with the fixture vault's keys (the desktop side of the
+    /// client-core `decrypted_outbox` helper).
+    pub(crate) fn decrypted_outbox(fixture: &Fixture, session: &Session) -> Vec<serde_json::Value> {
+        use peppy_crypto::{decrypt, derive_purpose_key, EncryptedEnvelope, KeyPurpose};
+        let root = derive_root_key(PHRASE, &fixture.profile).unwrap();
+        session
+            .client
+            .pending_outbox()
+            .unwrap()
+            .iter()
+            .map(|envelope| {
+                let purpose = match envelope.purpose {
+                    EnvelopePurpose::Event => KeyPurpose::Event,
+                    EnvelopePurpose::Command => KeyPurpose::Command,
+                };
+                let key = derive_purpose_key(&root, &fixture.profile, purpose).unwrap();
+                let (nonce, ciphertext) = envelope.ciphertext.split_at(24);
+                let encrypted = EncryptedEnvelope {
+                    nonce: nonce.try_into().unwrap(),
+                    ciphertext: ciphertext.to_vec(),
+                };
+                let plaintext = decrypt(&key, &envelope.aad_bytes().unwrap(), &encrypted).unwrap();
+                serde_json::from_slice(&plaintext).unwrap()
+            })
+            .collect()
+    }
+
+    fn connected_network(session: &Session) -> NetworkSeed<'_> {
+        let mut seed =
+            NetworkSeed::register(&session.client, DeviceId::new(), vec!["whatsapp".into()])
+                .unwrap();
+        seed.account_state("whatsapp", "acct", NetworkAccountStatus::Connected, "Me")
+            .unwrap();
+        seed
+    }
+
+    #[test]
+    fn native_snapshots_carry_the_connector_account_state_and_label() {
+        let (_fixture, session) = network_session();
+        let conv = conversation("alice", "Alice", 20);
+        let mut seed =
+            NetworkSeed::register(&session.client, DeviceId::new(), vec!["whatsapp".into()])
+                .unwrap();
+        seed.account_state("whatsapp", "acct", NetworkAccountStatus::LoggedOut, "Me")
+            .unwrap();
+        seed.conversation(conv.clone()).unwrap();
+        let id = conv.conversation_id.to_string();
+
+        let (snapshot, _) = session
+            .snapshot(
+                Some(&id),
+                None,
+                crate::head(),
+                None,
+                NotificationPreferences::default(),
+            )
+            .unwrap();
+        let view = snapshot
+            .conversations
+            .iter()
+            .find(|view| view.id == id)
+            .unwrap();
+
+        assert_eq!(
+            view.source,
+            Some(ConversationSource::Network {
+                network: "whatsapp".into(),
+                account_id: "acct".into(),
+                label: "WhatsApp".into(),
+                account_state: Some(
+                    peppy_desktop_api::networks::NetworkAccountStateView::LoggedOut
+                ),
+                account_label: Some("Me".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn a_blank_network_draft_keeps_its_cas_revision_in_snapshots() {
+        let (_fixture, session) = network_session();
+        let conv = conversation("alice", "Alice", 20);
+        let mut seed =
+            NetworkSeed::register(&session.client, DeviceId::new(), vec!["whatsapp".into()])
+                .unwrap();
+        seed.conversation(conv.clone()).unwrap();
+        let id = conv.conversation_id.to_string();
+
+        let saved = session.save_draft(&input("", &id, "", &[], "0")).unwrap();
+        assert_eq!(saved.revision, "1");
+        let (snapshot, _) = session
+            .snapshot(
+                Some(&id),
+                None,
+                crate::head(),
+                None,
+                NotificationPreferences::default(),
+            )
+            .unwrap();
+        let shown = snapshot
+            .draft
+            .expect("a saved blank draft is still a draft");
+        assert_eq!(
+            shown.revision, "1",
+            "the composer's next save must present the stored revision"
+        );
+        let next = session
+            .save_draft(&input(&shown.id, &id, "typed", &[], &shown.revision))
+            .unwrap();
+        assert_eq!(next.revision, "2");
+    }
+
+    #[test]
+    fn a_save_admitted_before_a_lock_cannot_repopulate_the_network_drafts() {
+        let (_fixture, session) = network_session();
+        let conv = conversation("alice", "Alice", 20);
+        let mut seed =
+            NetworkSeed::register(&session.client, DeviceId::new(), vec!["whatsapp".into()])
+                .unwrap();
+        seed.conversation(conv.clone()).unwrap();
+        let id = conv.conversation_id.to_string();
+
+        let admitted = session.network_draft_generation();
+        session.clear_network_drafts();
+        let refused = session
+            .save_draft_as_of(&input("late", &id, "late text", &[], "0"), admitted)
+            .unwrap_err();
+
+        assert_eq!(refused.code, "session-changed");
+        let (snapshot, _) = session
+            .snapshot(
+                Some(&id),
+                None,
+                crate::head(),
+                None,
+                NotificationPreferences::default(),
+            )
+            .unwrap();
+        assert!(
+            snapshot.draft.is_none(),
+            "a fenced save leaves no draft behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_send_command_queues_the_request_reply_without_the_carrier_preflight() {
+        let (fixture, session) = network_session();
+        let conv = conversation("alice", "Alice", 20);
+        let mut seed = connected_network(&session);
+        seed.conversation(conv.clone()).unwrap();
+        seed.message(incoming(&conv, "m1", "hi", 30)).unwrap();
+        let id = conv.conversation_id.to_string();
+        // The draft is saved without a reply; the reply arrives on the send request only.
+        let saved = session
+            .save_draft(&input("", &id, "hello", &[], "0"))
+            .unwrap();
+        let mut request = input(&saved.id, &id, "hello", &[], &saved.revision);
+        request.reply_to = Some(message_id(&conv, "m1").to_string());
+        let session = Arc::new(session);
+        let state = AppState::new(
+            fixture.dir.path().to_path_buf(),
+            Arc::new(crate::secure_store::MemoryStore::default()),
+            Arc::new(|| {}),
+        );
+
+        let sent =
+            crate::send_draft_for_window(&state, crate::tray::MAIN, session.clone(), request)
+                .await
+                .unwrap();
+
+        assert!(sent.accepted);
+        let queued = decrypted_outbox(&fixture, &session)
+            .into_iter()
+            .find(|value| value["kind"] == "network_send_request")
+            .expect("the send is a network request");
+        assert_eq!(queued["body"], "hello");
+        assert_eq!(
+            queued["reply_to_message_id"],
+            message_id(&conv, "m1").to_string()
+        );
+    }
+
+    #[test]
+    fn a_main_window_mark_seen_of_one_network_thread_moves_its_watermark() {
+        let (_fixture, session) = network_session();
+        let alice = conversation("alice", "Alice", 20);
+        let bob = conversation("bob", "Bob", 21);
+        let mut seed =
+            NetworkSeed::register(&session.client, DeviceId::new(), vec!["whatsapp".into()])
+                .unwrap();
+        seed.conversation(alice.clone()).unwrap();
+        seed.conversation(bob.clone()).unwrap();
+        seed.message(incoming(&alice, "a1", "a1", 30)).unwrap();
+        seed.message(incoming(&alice, "a2", "a2", 40)).unwrap();
+        seed.message(incoming(&bob, "b1", "b1", 35)).unwrap();
+        let carrier = session
+            .client
+            .capture_incoming(IncomingSms {
+                conversation_id: None,
+                sender_address: "+15555550100".into(),
+                body: "carrier".into(),
+                provider_message_id: Some("main-mark-carrier".into()),
+                imported: false,
+            })
+            .unwrap()
+            .message_id;
+        let unread = |conv: &NetworkConversation| {
+            session
+                .client
+                .network_conversations()
+                .unwrap()
+                .into_iter()
+                .find(|view| view.conversation_id == conv.conversation_id)
+                .unwrap()
+                .unread_count
+        };
+
+        // The main window passes no conversation: the ids name the thread.
+        session
+            .mark_seen_scoped(
+                &[
+                    message_id(&alice, "a1").to_string(),
+                    message_id(&alice, "a2").to_string(),
+                ],
+                None,
+            )
+            .unwrap();
+        assert_eq!(unread(&alice), 0);
+
+        let thread_and_other =
+            [message_id(&bob, "b1"), message_id(&alice, "a1")].map(|id| id.to_string());
+        assert!(
+            session.mark_seen_scoped(&thread_and_other, None).is_err(),
+            "a batch spanning two threads is refused"
+        );
+        let mixed = [message_id(&bob, "b1"), carrier].map(|id| id.to_string());
+        assert!(
+            session.mark_seen_scoped(&mixed, None).is_err(),
+            "a batch mixing carrier and network messages is refused"
+        );
+        assert_eq!(unread(&bob), 1, "refused batches move no watermark");
+    }
+
+    #[test]
+    fn a_snapshot_with_more_rows_than_the_client_batch_cap_still_orders_them() {
+        let (_fixture, session) = network_session();
+        for index in 0..501 {
+            session
+                .client
+                .capture_incoming(IncomingSms {
+                    conversation_id: None,
+                    sender_address: format!("+1555{index:07}"),
+                    body: "bulk".into(),
+                    provider_message_id: Some(format!("bulk-{index}")),
+                    imported: false,
+                })
+                .unwrap();
+        }
+        let (snapshot, _) = session
+            .snapshot(
+                None,
+                None,
+                crate::head(),
+                None,
+                NotificationPreferences::default(),
+            )
+            .unwrap();
+        assert_eq!(snapshot.conversations.len(), 501);
+    }
+
+    #[test]
+    fn network_media_lists_only_attachments_that_can_be_opened() {
+        use peppy_client_core::networks::payload::{NetworkAttachment, NetworkAttachmentState};
+        let (_fixture, session) = network_session();
+        let conv = conversation("alice", "Alice", 20);
+        let mut seed =
+            NetworkSeed::register(&session.client, DeviceId::new(), vec!["whatsapp".into()])
+                .unwrap();
+        seed.conversation(conv.clone()).unwrap();
+        let mut pending = incoming(&conv, "m1", "photo", 30);
+        pending.attachments = vec![NetworkAttachment {
+            slot: 0,
+            attachment: None,
+            media_type: "image/png".into(),
+            name: "pic.png".into(),
+            byte_size: 5,
+            state: NetworkAttachmentState::Pending,
+        }];
+        seed.message(pending).unwrap();
+
+        // Without a media id the attachment cannot be opened, so the Media tab must not list it.
+        let page = session.media_page(conv.conversation_id, None, 10).unwrap();
+        assert!(page.items.is_empty());
+    }
+
+    #[test]
+    fn send_then_reload_then_edit_saves_at_the_retained_revision() {
+        let (_fixture, session) = network_session();
+        let conv = conversation("alice", "Alice", 20);
+        let mut seed = connected_network(&session);
+        seed.conversation(conv.clone()).unwrap();
+        seed.message(incoming(&conv, "m1", "hi", 30)).unwrap();
+        let id = conv.conversation_id.to_string();
+        let saved = session
+            .save_draft(&input("", &id, "hello", &[], "0"))
+            .unwrap();
+        session
+            .send_draft(&input(&saved.id, &id, "hello", &[], &saved.revision))
+            .unwrap();
+
+        // The renderer reloads: the snapshot must hand back the revision the send left behind.
+        let (snapshot, _) = session
+            .snapshot(
+                Some(&id),
+                None,
+                crate::head(),
+                None,
+                NotificationPreferences::default(),
+            )
+            .unwrap();
+        let reloaded = snapshot
+            .draft
+            .expect("the send keeps its revision for the next save");
+        assert_eq!(reloaded.revision, "2");
+        assert_eq!(reloaded.text, "");
+
+        let edited = session
+            .save_draft(&input(
+                &reloaded.id,
+                &id,
+                "edited after send",
+                &[],
+                &reloaded.revision,
+            ))
+            .expect("the edit saves without a CAS conflict");
+        assert_eq!(edited.revision, "3");
+    }
+
+    #[test]
+    fn mark_all_moves_the_watermark_to_the_greatest_message_on_a_timestamp_tie() {
+        let (_fixture, session) = network_session();
+        let conv = conversation("alice", "Alice", 20);
+        let mut seed =
+            NetworkSeed::register(&session.client, DeviceId::new(), vec!["whatsapp".into()])
+                .unwrap();
+        seed.conversation(conv.clone()).unwrap();
+        let by_id = |remote: &str| message_id(&conv, remote);
+        let (greater, smaller) = if by_id("tie-1") > by_id("tie-2") {
+            ("tie-1", "tie-2")
+        } else {
+            ("tie-2", "tie-1")
+        };
+        // Same send time. Insertion order and message-id order disagree: the smaller id is inserted last.
+        seed.message(incoming(&conv, greater, "g", 30)).unwrap();
+        seed.message(incoming(&conv, smaller, "s", 30)).unwrap();
+
+        assert_eq!(session.mark_all_read().unwrap(), "1");
+        // The watermark is the (sent, id) maximum, so the greater id is no longer ahead of it.
+        assert!(
+            !session
+                .client
+                .set_network_read_watermark(conv.conversation_id, by_id(greater))
+                .unwrap(),
+            "mark-all must stop at the greatest (sent, id), not at the last insertion"
+        );
+    }
+
+    #[test]
+    fn mark_seen_moves_the_watermark_to_the_greatest_message_on_a_timestamp_tie() {
+        let (_fixture, session) = network_session();
+        let conv = conversation("alice", "Alice", 20);
+        let mut seed =
+            NetworkSeed::register(&session.client, DeviceId::new(), vec!["whatsapp".into()])
+                .unwrap();
+        seed.conversation(conv.clone()).unwrap();
+        let by_id = |remote: &str| message_id(&conv, remote);
+        let (greater, smaller) = if by_id("tie-1") > by_id("tie-2") {
+            ("tie-1", "tie-2")
+        } else {
+            ("tie-2", "tie-1")
+        };
+        seed.message(incoming(&conv, greater, "g", 30)).unwrap();
+        seed.message(incoming(&conv, smaller, "s", 30)).unwrap();
+
+        session
+            .mark_seen_scoped(
+                &[by_id(greater).to_string(), by_id(smaller).to_string()],
+                None,
+            )
+            .unwrap();
+        assert!(
+            !session
+                .client
+                .set_network_read_watermark(conv.conversation_id, by_id(greater))
+                .unwrap(),
+            "mark-seen must stop at the greatest (sent, id), not at the last insertion"
+        );
+    }
+
+    /// The client cursor a viewer sends back for a view cursor (the viewer passes it through unchanged).
+    fn client_media_cursor(
+        view: &peppy_desktop_api::MediaCursorView,
+    ) -> peppy_client_core::MediaCursor {
+        peppy_client_core::MediaCursor {
+            sort_at_ms: view.sort_at_ms.parse().unwrap(),
+            local_order: view.local_order.parse().unwrap(),
+            message_id: view.message_id.parse().unwrap(),
+            attachment_position: view.attachment_position,
+        }
+    }
+
+    #[test]
+    fn network_media_around_pages_to_the_newer_items_beyond_the_first_window() {
+        let (_fixture, session) = network_session();
+        let conv = conversation("alice", "Alice", 20);
+        let mut seed =
+            NetworkSeed::register(&session.client, DeviceId::new(), vec!["whatsapp".into()])
+                .unwrap();
+        seed.conversation(conv.clone()).unwrap();
+        // 60 messages, each with one available attachment. The around window holds the anchor and
+        // 49 newer messages, so 10 messages lie beyond the first window.
+        let mut media = Vec::new();
+        for index in 0..60 {
+            let remote = format!("m{index}");
+            let attachment = seed
+                .available_attachment(
+                    &conv,
+                    &remote,
+                    "image/png",
+                    format!("bytes-{index}").as_bytes(),
+                )
+                .unwrap();
+            media.push((remote, attachment.to_string()));
+        }
+        let (anchor_remote, anchor_attachment) = media[0].clone();
+        let around = session
+            .media_page_around(
+                conv.conversation_id,
+                anchor_attachment.parse().unwrap(),
+                Some(message_id(&conv, &anchor_remote)),
+                40,
+            )
+            .unwrap();
+        let newer_cursor = around
+            .newer_cursor
+            .as_ref()
+            .expect("the window has newer media, so the viewer can page on");
+
+        // Newer pages are ascending from the cursor; a small page exercises next_cursor.
+        let mut seen = Vec::new();
+        let mut cursor = Some(client_media_cursor(newer_cursor));
+        while let Some(current) = cursor.take() {
+            let page = session
+                .media_page_newer(conv.conversation_id, &current, 4)
+                .unwrap();
+            seen.extend(page.items.iter().map(|item| item.attachment.id.clone()));
+            cursor = page.next_cursor.as_ref().map(client_media_cursor);
+        }
+        let beyond: Vec<String> = media[50..]
+            .iter()
+            .map(|(_, attachment)| attachment.clone())
+            .collect();
+        assert_eq!(
+            seen, beyond,
+            "the newer pages carry the 10 messages beyond the first window, in order"
+        );
+    }
+
+    #[test]
+    fn a_network_attachment_opens_natively_from_the_media_viewer() {
+        let (fixture, session) = network_session();
+        let conv = conversation("alice", "Alice", 20);
+        let mut seed =
+            NetworkSeed::register(&session.client, DeviceId::new(), vec!["whatsapp".into()])
+                .unwrap();
+        seed.conversation(conv.clone()).unwrap();
+        let first = seed
+            .available_attachment(&conv, "m1", "image/png", b"one")
+            .unwrap();
+        let second = seed
+            .available_attachment(&conv, "m2", "image/png", b"two")
+            .unwrap();
+        let third = seed
+            .available_attachment(&conv, "m3", "image/png", b"three")
+            .unwrap();
+
+        let around = session
+            .media_page_around(
+                conv.conversation_id,
+                second,
+                Some(message_id(&conv, "m2")),
+                40,
+            )
+            .unwrap();
+
+        assert_eq!(around.target.attachment.id, second.to_string());
+        assert_eq!(
+            around.target.message_id,
+            message_id(&conv, "m2").to_string()
+        );
+        let newer: Vec<_> = around
+            .newer
+            .iter()
+            .map(|item| item.attachment.id.clone())
+            .collect();
+        let older: Vec<_> = around
+            .older
+            .iter()
+            .map(|item| item.attachment.id.clone())
+            .collect();
+        assert_eq!(
+            newer,
+            vec![third.to_string()],
+            "newer items ascend after the target"
+        );
+        assert_eq!(
+            older,
+            vec![first.to_string()],
+            "older items descend before the target"
+        );
+
+        let destination = fixture.dir.path().join("second.png");
+        session
+            .save_attachment(&second.to_string(), &destination)
+            .unwrap();
+        assert_eq!(
+            std::fs::read(destination).unwrap(),
+            b"two",
+            "the attachment's bytes open"
+        );
+    }
+
+    #[test]
+    fn mark_all_lands_on_the_greatest_id_when_more_than_a_page_ties_at_the_newest_time() {
+        let (_fixture, session) = network_session();
+        let conv = conversation("alice", "Alice", 20);
+        let mut seed =
+            NetworkSeed::register(&session.client, DeviceId::new(), vec!["whatsapp".into()])
+                .unwrap();
+        seed.conversation(conv.clone()).unwrap();
+        let remotes: Vec<String> = (0..101).map(|index| format!("t{index:03}")).collect();
+        let greatest = remotes
+            .iter()
+            .max_by_key(|remote| message_id(&conv, remote).to_string())
+            .unwrap()
+            .clone();
+        // All 101 share the newest send time. The greatest id is inserted first, so insertion order
+        // and id order disagree: the last inserted message is not the greatest.
+        seed.message(incoming(&conv, &greatest, "greatest", 500))
+            .unwrap();
+        for remote in remotes.iter().filter(|remote| **remote != greatest) {
+            seed.message(incoming(&conv, remote, "tied", 500)).unwrap();
+        }
+
+        assert_eq!(session.mark_all_read().unwrap(), "1");
+        assert!(
+            !session
+                .client
+                .set_network_read_watermark(conv.conversation_id, message_id(&conv, &greatest))
+                .unwrap(),
+            "mark-all must land on the greatest (sent, id), even beyond a 100-message page"
+        );
+    }
+}

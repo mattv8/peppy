@@ -192,6 +192,8 @@ fn network_conversations_are_found_by_title_with_their_source() {
             conversation_id: id,
             network: "whatsapp".into(),
             account_id: "acct".into(),
+            account_state: None,
+            account_label: None,
         }]
     );
 }
@@ -279,6 +281,7 @@ fn network_messages_carry_reactions_and_reply_targets() {
     assert_eq!(target.message_id, a.message_id);
     assert_eq!(target.body.as_deref(), Some("first"));
     assert_eq!(target.sender_ref.as_deref(), Some("alice"));
+    assert_eq!(target.sender_name.as_deref(), Some("Alice"));
     assert_eq!(target.direction, Some(NetworkDirection::Incoming));
     let missing = connector
         .network_reply_target(conv.conversation_id, "gone")

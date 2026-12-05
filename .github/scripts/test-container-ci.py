@@ -18,6 +18,7 @@ IMAGES = {
     "server": ("peppy-server", "infra/docker/server.Dockerfile"),
     "relay": ("peppy-push-relay", "infra/docker/push-relay.Dockerfile"),
     "mcp": ("peppy-mcp", "infra/docker/mcp.Dockerfile"),
+    "connector": ("peppy-connector", "infra/docker/connector.Dockerfile"),
 }
 RESULTS_THAT_MUST_FAIL = ("failure", "skipped", "cancelled", "")
 RUBY_YAML_JOBS = (
@@ -124,6 +125,7 @@ class ContainerWorkflowTests(unittest.TestCase):
                 "SERVER_RESULT": "${{ needs.server.result }}",
                 "RELAY_RESULT": "${{ needs.relay.result }}",
                 "MCP_RESULT": "${{ needs.mcp.result }}",
+                "CONNECTOR_RESULT": "${{ needs.connector.result }}",
             },
         )
 
@@ -136,7 +138,7 @@ class ContainerWorkflowTests(unittest.TestCase):
                     outcomes = success | {job: result}
                     self.assertNotEqual(aggregate_result(script, outcomes).returncode, 0)
 
-    def test_builds_exactly_the_three_required_images_with_hardening_smokes(self):
+    def test_builds_exactly_the_required_images_with_hardening_smokes(self):
         self.assertEqual(set(self.jobs), {*IMAGES, "complete"})
         self.assert_required_jobs_are_unconditional(self.jobs)
         for job, (image, dockerfile) in IMAGES.items():
@@ -155,6 +157,7 @@ class ContainerWorkflowTests(unittest.TestCase):
             self.assertIn("ca-certificates.crt", smoke)
             self.assertIn('grep "not found"', smoke)
         self.assertEqual(self.jobs["mcp"]["steps"][-1]["run"], "bash infra/docker/test-mcp-image.sh peppy-mcp:ci")
+        self.assertEqual(self.jobs["connector"]["steps"][-1]["run"], "bash infra/docker/test-connector-image.sh peppy-connector:ci")
 
     def test_preserves_source_revision_and_version_labels(self):
         for job, (image, _) in IMAGES.items():
@@ -186,7 +189,7 @@ class ContainerWorkflowTests(unittest.TestCase):
     def test_complete_fails_for_every_non_success_dependency_result(self):
         complete = self.jobs["complete"]
         self.assertEqual(complete["if"], "${{ always() }}")
-        self.assertEqual(complete["needs"], ["server", "relay", "mcp"])
+        self.assertEqual(complete["needs"], ["server", "relay", "mcp", "connector"])
         self.assert_aggregate_env_wiring(self.jobs)
         self.assert_aggregate_rejects_non_success(aggregate_script(self.jobs))
 

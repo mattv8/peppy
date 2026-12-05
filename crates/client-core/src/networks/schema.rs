@@ -96,3 +96,46 @@ pub(crate) fn migrate_67(conn: &Connection) -> Result<(), Error> {
     conn.execute_batch(NETWORKS_MIGRATION_67)?;
     Ok(())
 }
+
+/// The live network attachment references: one row per slot of a non-deleted message that names
+/// an attachment. Maintained by `apply` on every write that changes `attachments_json` or
+/// `deleted` (`sync_attachment_refs`), so retention can ask "is this attachment referenced?" with
+/// an index probe instead of scanning JSON.
+pub(crate) const NETWORK_ATTACHMENT_REFS_SQL: &str = "
+CREATE TABLE IF NOT EXISTS network_attachment_refs(
+ message_id TEXT NOT NULL, slot INTEGER NOT NULL, attachment_id TEXT NOT NULL,
+ PRIMARY KEY(message_id, slot)
+);
+CREATE INDEX IF NOT EXISTS network_attachment_refs_attachment
+ ON network_attachment_refs(attachment_id);
+CREATE TRIGGER IF NOT EXISTS network_attachment_ref_candidate_delete
+AFTER DELETE ON network_attachment_refs BEGIN
+  INSERT INTO attachment_retention_lifecycle_candidates(use_id)
+  SELECT use_id FROM attachment_retention_uses
+  WHERE attachment_id=OLD.attachment_id AND kind='message_history'
+    AND registered=1 AND released=0 AND suppressed=0
+  ON CONFLICT(use_id) DO UPDATE SET due_at=0;
+END;
+";
+
+/// Creates the reference relation and its lifecycle trigger, and backfills it once from the live
+/// rows. It runs on every open after `attachment_retention::initialize`, so the candidate table it
+/// writes to exists. The backfill is guarded by a metadata flag, as the retention seeding is.
+pub(crate) fn ensure_attachment_refs(conn: &Connection) -> Result<(), Error> {
+    conn.execute_batch(NETWORK_ATTACHMENT_REFS_SQL)?;
+    let seeded: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM metadata WHERE k='network_attachment_refs_seeded')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !seeded {
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO network_attachment_refs(message_id,slot,attachment_id)
+             SELECT m.message_id,CAST(json_extract(j.value,'$.slot') AS INTEGER),json_extract(j.value,'$.attachment_id')
+             FROM network_messages m, json_each(m.attachments_json) j
+             WHERE m.deleted=0 AND json_extract(j.value,'$.attachment_id') IS NOT NULL;
+             INSERT OR IGNORE INTO metadata(k,v) VALUES('network_attachment_refs_seeded','1');",
+        )?;
+    }
+    Ok(())
+}

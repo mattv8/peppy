@@ -17,6 +17,14 @@ const plugin = (id: string, overrides: Partial<PluginSummary> = {}): PluginSumma
 });
 
 describe("settingsSections", () => {
+  it("lists Connected apps before Plugins only when the host has connector methods", () => {
+    const base = { startupSupported: false, showUpdates: false, browserHost: false, hasAccount: false, hasTypingShare: false, hasDiagnostics: false, hasPlugins: true };
+    expect(settingsSections({ ...base, hasConnectedApps: true }).map(({ id }) => id)).toEqual(expect.arrayContaining(["connected-apps", "plugins"]));
+    const ids = settingsSections({ ...base, hasConnectedApps: true }).map(({ id }) => id);
+    expect(ids.indexOf("connected-apps")).toBeLessThan(ids.indexOf("plugins"));
+    expect(settingsSections(base).map(({ id }) => id)).not.toContain("connected-apps");
+  });
+
   it("inserts extra sections before Advanced without disturbing built-in order", () => {
     const sections = settingsSections({
       startupSupported: true,

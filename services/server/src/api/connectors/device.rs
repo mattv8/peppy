@@ -15,12 +15,12 @@ use axum::{
 };
 use peppy_hosted_api::connectors::{
     CONNECTOR_BODY_MAX_BYTES, ConnectorActivationRequest, ConnectorActivationResponse,
-    ConnectorCompletionRequest, ConnectorEnablePreparation, ConnectorNetwork, ConnectorStatus,
-    ConnectorStatusState, ConnectorWorkerActivateRequest, ConnectorWorkerActivateResponse,
-    ConnectorWorkerCancelRequest, ConnectorWorkerCompleteRequest, ConnectorWorkerCompleteResponse,
-    ConnectorWorkerEmptyRequest, ConnectorWorkerNetworkDescriptor, ConnectorWorkerNetworksResponse,
-    ConnectorWorkerPrepareRequest, ConnectorWorkerPrepareResponse, ConnectorWorkerRevokeRequest,
-    ConnectorWorkerStatusRequest, ConnectorWorkerStatusResponse,
+    ConnectorCompletionRequest, ConnectorEnablePreparation, ConnectorLoginFlow, ConnectorNetwork,
+    ConnectorStatus, ConnectorStatusState, ConnectorWorkerActivateRequest,
+    ConnectorWorkerActivateResponse, ConnectorWorkerCancelRequest, ConnectorWorkerCompleteRequest,
+    ConnectorWorkerCompleteResponse, ConnectorWorkerEmptyRequest, ConnectorWorkerNetworkDescriptor,
+    ConnectorWorkerNetworksResponse, ConnectorWorkerPrepareRequest, ConnectorWorkerPrepareResponse,
+    ConnectorWorkerRevokeRequest, ConnectorWorkerStatusRequest, ConnectorWorkerStatusResponse,
 };
 use sha2::{Digest, Sha256};
 use sqlx::Row;
@@ -778,8 +778,48 @@ fn public_networks(networks: Vec<ConnectorWorkerNetworkDescriptor>) -> Vec<Conne
             id: network.id,
             name: network.name,
             send_supported: network.send_supported,
+            login_flows: network
+                .login_flows
+                .into_iter()
+                .filter(|flow| {
+                    (1..=32).contains(&flow.id.len())
+                        && flow.id.bytes().all(|byte| {
+                            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'
+                        })
+                        && (1..=64).contains(&flow.label.chars().count())
+                        && !flow.label.contains('\0')
+                })
+                .map(|flow| ConnectorLoginFlow {
+                    id: flow.id,
+                    kind: flow.kind,
+                    label: flow.label,
+                })
+                .collect(),
         })
         .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn public_networks_preserve_login_flows() {
+    let network = serde_json::from_value(serde_json::json!({
+        "id": "whatsapp", "name": "WhatsApp", "send_supported": true,
+        "login_flows": [
+            {"id": "qr", "kind": "qr", "label": "Scan QR code"},
+            {"id": "bad-id", "kind": "input", "label": "Invalid"},
+            {"id": "empty", "kind": "input", "label": ""},
+            {"id": "code", "kind": "code", "label": "Link with phone number"}
+        ]
+    }))
+    .unwrap();
+    let networks = public_networks(vec![network]);
+    assert_eq!(
+        serde_json::to_value(&networks[0].login_flows).unwrap(),
+        serde_json::json!([
+            {"id": "qr", "kind": "qr", "label": "Scan QR code"},
+            {"id": "code", "kind": "code", "label": "Link with phone number"}
+        ])
+    );
 }
 
 /// Finalizes an installed completion in lock order: advisory lock (held by the caller), then the

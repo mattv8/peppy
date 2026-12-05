@@ -8,8 +8,8 @@ use std::{
 
 use futures_util::StreamExt;
 use peppy_client_core::{
-    Client, CommandId, Cursor, DeviceId, PermitDecision, RawSnapshotRecord, SendResult,
-    SnapshotPurpose,
+    CipherObject, Client, CommandId, Cursor, DeviceId, PermitDecision, RawSnapshotRecord,
+    SendResult, SnapshotPurpose,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -675,59 +675,295 @@ pub async fn upload_media_with_transport_retention(
     token: &str,
     retention_protocol: bool,
 ) -> Result<(), SimulatorError> {
-    let api_origin = transport.origin();
-    let http = transport.client();
     for item in client.pending_uploads().map_err(|_| SimulatorError::Core)? {
-        let retention = client
-            .attachment_upload_retention(item.attachment_id)
-            .map_err(|_| SimulatorError::Core)?;
-        let retention_class = match retention.retention_class {
-            peppy_client_core::AttachmentRetentionClass::Protected => "protected",
-            peppy_client_core::AttachmentRetentionClass::MessageMedia => "message_media",
-        };
-        let reservation = read_upload_json(retention_request(http.post(format!("{api_origin}/v1/attachments/reserve")), retention_protocol)
-            .bearer_auth(token).json(&serde_json::json!({"attachment_id":item.attachment_id.0,"declared_ciphertext_bytes":item.ciphertext_bytes,"declared_ciphertext_sha256":item.ciphertext_sha256,"retention_class":retention_class,"reference_tracking":retention.reference_tracking}))
-            .send().await.map_err(|_| SimulatorError::Http)?).await?;
-        let remote = reservation["attachment_id"]
-            .as_str()
-            .ok_or(SimulatorError::Response)?;
-        let path = client
-            .native_cipher_file(item.attachment_id)
-            .map_err(|_| SimulatorError::Core)?;
-        let source = tokio::fs::File::open(path)
-            .await
-            .map_err(|_| SimulatorError::Io)?;
-        let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(source));
-        upload_response(
-            retention_request(
-                http.put(format!("{api_origin}/v1/attachments/{remote}/upload")),
-                retention_protocol,
-            )
-            .bearer_auth(token)
-            .body(body)
-            .send()
-            .await
-            .map_err(|_| SimulatorError::Http)?,
-            RejectedEndpoint::Media,
+        upload_one_media_with_transport_retention(
+            client,
+            transport,
+            token,
+            retention_protocol,
+            &item,
         )
         .await?;
-        upload_response(
-            retention_request(
-                http.post(format!("{api_origin}/v1/attachments/{remote}/finalize")),
-                retention_protocol,
-            )
-            .bearer_auth(token)
-            .send()
-            .await
-            .map_err(|_| SimulatorError::Http)?,
-            RejectedEndpoint::Media,
-        )
-        .await?;
-        client
-            .mark_attachment_uploaded(item.attachment_id, remote)
-            .map_err(|_| SimulatorError::Core)?;
     }
     Ok(())
+}
+
+/// Why one prepared attachment's upload did not succeed, decided from the server's answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaUploadFailure {
+    /// The vault quota or storage policy refuses the object for good: the connector publishes
+    /// `QuotaFull`.
+    Quota,
+    /// The server refuses the object for good, for example because it is too large: `Failed`.
+    Failed,
+    /// Temporary. Retry later with the same attachment id; nothing is discarded.
+    Retry,
+    /// The server asked for fresh pairing; the pass must stop.
+    FreshPairingRequired,
+    /// A local client-core or file fault.
+    Local,
+}
+
+/// One refused or failed step of a single-object upload, before classification.
+enum UploadAttempt {
+    /// A non-success status. `code` is the body's code when the server sent one.
+    Refused {
+        status: u16,
+        code: Option<String>,
+    },
+    Failed(SimulatorError),
+}
+
+impl UploadAttempt {
+    /// The bulk helper's historical error: a coded refusal is `Rejected(Media)`, anything else is
+    /// `Http` or the local error.
+    fn into_simulator(self) -> SimulatorError {
+        match self {
+            Self::Refused { code: Some(_), .. } => {
+                SimulatorError::Rejected(RejectedEndpoint::Media)
+            }
+            Self::Refused { code: None, .. } => SimulatorError::Http,
+            Self::Failed(error) => error,
+        }
+    }
+
+    fn classify(self) -> MediaUploadFailure {
+        match self {
+            Self::Refused { status, code } => classify_refusal(status, code.as_deref()),
+            Self::Failed(SimulatorError::Http | SimulatorError::Response) => {
+                MediaUploadFailure::Retry
+            }
+            Self::Failed(SimulatorError::FreshPairingRequired) => {
+                MediaUploadFailure::FreshPairingRequired
+            }
+            Self::Failed(_) => MediaUploadFailure::Local,
+        }
+    }
+}
+
+/// The server's refusal codes. Temporary responses retry with the same attachment; quota and
+/// storage-policy refusals are terminal `QuotaFull`; an unknown code is a terminal failure.
+fn classify_refusal(status: u16, code: Option<&str>) -> MediaUploadFailure {
+    match (status, code) {
+        // Timeouts and throttling are temporary by status, before any body code is read.
+        (408 | 429, _) => MediaUploadFailure::Retry,
+        (_, Some("vault_quota_exceeded" | "attachment_removed_by_storage_policy")) => {
+            MediaUploadFailure::Quota
+        }
+        (
+            409,
+            Some(
+                "storage_cleanup_pending"
+                | "attachment_upload_in_progress"
+                | "attachment_unavailable",
+            ),
+        )
+        | (500..=599, _) => MediaUploadFailure::Retry,
+        _ => MediaUploadFailure::Failed,
+    }
+}
+
+/// Uploads one prepared attachment's ciphertext with its typed outcome. `item` comes from
+/// `Client::pending_uploads`; no other attachment is touched. Retrying after any failure reuses
+/// the same attachment id and finalizes a stored object instead of uploading it again.
+pub async fn upload_one_media_outcome(
+    client: &Client,
+    transport: &HttpTransport,
+    token: &str,
+    retention_protocol: bool,
+    item: &CipherObject,
+) -> Result<(), MediaUploadFailure> {
+    upload_object(client, transport, token, retention_protocol, item, false)
+        .await
+        .map_err(UploadAttempt::classify)
+}
+
+/// Uploads one prepared attachment's ciphertext; the bulk helper's error contract.
+pub async fn upload_one_media_with_transport_retention(
+    client: &Client,
+    transport: &HttpTransport,
+    token: &str,
+    retention_protocol: bool,
+    item: &CipherObject,
+) -> Result<(), SimulatorError> {
+    upload_object(client, transport, token, retention_protocol, item, false)
+        .await
+        .map_err(UploadAttempt::into_simulator)
+}
+
+/// Uploads one prepared object. The server keys the reservation by the attachment id this connector
+/// prepared, so reconciliation starts from that id and not from a fresh reserve: a finalized
+/// reservation stays finalizable after it expires, and finalize answers 200 for it. Only the
+/// specific "not stored" answers fall through to reserve, PUT and finalize.
+/// `crash_after_finalize` stops after the server finalized the object and before the local mark: a
+/// simulated crash at that boundary. Only tests set it.
+async fn upload_object(
+    client: &Client,
+    transport: &HttpTransport,
+    token: &str,
+    retention_protocol: bool,
+    item: &CipherObject,
+    crash_after_finalize: bool,
+) -> Result<(), UploadAttempt> {
+    let known = item.attachment_id.to_string();
+    match finalize(transport, token, retention_protocol, &known).await {
+        Ok(()) => {}
+        Err(error) if is_not_stored(&error) => {
+            reserve_put_finalize(client, transport, token, retention_protocol, item).await?;
+        }
+        Err(error) => return Err(error),
+    }
+    if crash_after_finalize {
+        return Err(UploadAttempt::Failed(SimulatorError::Core));
+    }
+    client
+        .mark_attachment_uploaded(item.attachment_id, &known)
+        .map_err(|_| UploadAttempt::Failed(SimulatorError::Core))
+}
+
+/// A finalize answer that means the server does not hold stored bytes for this id yet: the
+/// reservation exists but is not uploaded (`attachment_unavailable`), or there is no live
+/// reservation for it (`upload_reservation_not_found`).
+fn is_not_stored(error: &UploadAttempt) -> bool {
+    matches!(
+        error,
+        UploadAttempt::Refused { status: 409, code: Some(code) } if code == "attachment_unavailable"
+    ) || matches!(
+        error,
+        UploadAttempt::Refused { status: 404, code: Some(code) } if code == "upload_reservation_not_found"
+    )
+}
+
+async fn finalize(
+    transport: &HttpTransport,
+    token: &str,
+    retention_protocol: bool,
+    id: &str,
+) -> Result<(), UploadAttempt> {
+    let api_origin = transport.origin();
+    let response = sent(
+        retention_request(
+            transport
+                .client()
+                .post(format!("{api_origin}/v1/attachments/{id}/finalize")),
+            retention_protocol,
+        )
+        .bearer_auth(token)
+        .send()
+        .await,
+    )?;
+    checked(response).await.map(drop)
+}
+
+async fn reserve_put_finalize(
+    client: &Client,
+    transport: &HttpTransport,
+    token: &str,
+    retention_protocol: bool,
+    item: &CipherObject,
+) -> Result<(), UploadAttempt> {
+    let api_origin = transport.origin();
+    let http = transport.client();
+    let known = item.attachment_id.to_string();
+    let retention = client
+        .attachment_upload_retention(item.attachment_id)
+        .map_err(|_| UploadAttempt::Failed(SimulatorError::Core))?;
+    let retention_class = match retention.retention_class {
+        peppy_client_core::AttachmentRetentionClass::Protected => "protected",
+        peppy_client_core::AttachmentRetentionClass::MessageMedia => "message_media",
+    };
+    let reserved = sent(
+        retention_request(
+            http.post(format!("{api_origin}/v1/attachments/reserve")),
+            retention_protocol,
+        )
+        .bearer_auth(token)
+        .json(&serde_json::json!({"attachment_id":item.attachment_id.0,"declared_ciphertext_bytes":item.ciphertext_bytes,"declared_ciphertext_sha256":item.ciphertext_sha256,"retention_class":retention_class,"reference_tracking":retention.reference_tracking}))
+        .send()
+        .await,
+    )?;
+    match checked_json(reserved).await {
+        Ok(_) => {}
+        // The server still holds this reservation, finalized: reconcile it and never fail it.
+        Err(UploadAttempt::Refused {
+            status: 409,
+            code: Some(code),
+        }) if code == "attachment_reservation_conflict" => {
+            return finalize(transport, token, retention_protocol, &known).await;
+        }
+        Err(error) => return Err(error),
+    }
+    let path = client
+        .native_cipher_file(item.attachment_id)
+        .map_err(|_| UploadAttempt::Failed(SimulatorError::Core))?;
+    let source = tokio::fs::File::open(path)
+        .await
+        .map_err(|_| UploadAttempt::Failed(SimulatorError::Io))?;
+    let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(source));
+    let put = sent(
+        retention_request(
+            http.put(format!("{api_origin}/v1/attachments/{known}/upload")),
+            retention_protocol,
+        )
+        .bearer_auth(token)
+        .body(body)
+        .send()
+        .await,
+    )?;
+    checked(put).await?;
+    finalize(transport, token, retention_protocol, &known).await
+}
+
+/// The single-item upload that stops after the server finalized the object and before the local
+/// mark, as a crash at that boundary would. The connector arms it through its test seam.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn upload_one_media_stopping_after_finalize(
+    client: &Client,
+    transport: &HttpTransport,
+    token: &str,
+    retention_protocol: bool,
+    item: &CipherObject,
+) -> Result<(), MediaUploadFailure> {
+    upload_object(client, transport, token, retention_protocol, item, true)
+        .await
+        .map_err(UploadAttempt::classify)
+}
+
+fn sent(
+    result: Result<reqwest::Response, reqwest::Error>,
+) -> Result<reqwest::Response, UploadAttempt> {
+    result.map_err(|_| UploadAttempt::Failed(SimulatorError::Http))
+}
+
+/// Passes a success through; turns any other status into a `Refused` carrying the body's code.
+async fn checked(response: reqwest::Response) -> Result<reqwest::Response, UploadAttempt> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let code = if status.is_client_error() {
+        read_bounded_json_body(response)
+            .await
+            .ok()
+            .and_then(|body| {
+                body.get("code")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+    } else {
+        None
+    };
+    Err(UploadAttempt::Refused {
+        status: status.as_u16(),
+        code,
+    })
+}
+
+async fn checked_json(response: reqwest::Response) -> Result<serde_json::Value, UploadAttempt> {
+    let response = checked(response).await?;
+    read_bounded_json_body(response)
+        .await
+        .map_err(UploadAttempt::Failed)
 }
 
 fn retention_request(request: reqwest::RequestBuilder, enabled: bool) -> reqwest::RequestBuilder {
@@ -873,12 +1109,6 @@ async fn upload_response(
         };
     }
     Err(SimulatorError::Http)
-}
-
-async fn read_upload_json(
-    response: reqwest::Response,
-) -> Result<serde_json::Value, SimulatorError> {
-    read_bounded_json_body(upload_response(response, RejectedEndpoint::Media).await?).await
 }
 
 async fn remove_stale_download_parts(download_dir: &Path) -> Result<(), SimulatorError> {
@@ -1142,7 +1372,7 @@ mod fake_http_tests {
     use axum::{
         Json, Router,
         body::Bytes,
-        extract::State,
+        extract::{Path as AxumPath, State},
         http::StatusCode,
         response::{IntoResponse, Response},
         routing::{get, post, put},
@@ -1157,7 +1387,6 @@ mod fake_http_tests {
     use super::*;
 
     const PHRASE: &str = "correct horse battery staple";
-    const REMOTE: &str = "6f1d2c3b-4a59-4e7f-8a1b-2c3d4e5f6a7b";
 
     /// Download behaviour served for each successive GET of the stored ciphertext.
     #[derive(Clone, Copy)]
@@ -1179,24 +1408,64 @@ mod fake_http_tests {
         reject_events: bool,
         event_status: Option<StatusCode>,
         reject_media: bool,
+        /// Refusals answered, in order, before the next PUT succeeds. `None` answers with an empty
+        /// body, as a proxy does.
+        upload_refusals: Vec<(StatusCode, Option<&'static str>)>,
+        /// Refusals answered, in order, by finalize once the object is uploaded.
+        finalize_refusals: Vec<(StatusCode, Option<&'static str>)>,
+        /// Object ids whose bytes were stored, as the server tracks them per reservation.
+        uploaded: std::collections::HashSet<String>,
+        puts: usize,
     }
 
     type Shared = Arc<Mutex<FakeState>>;
 
-    async fn reserve(State(state): State<Shared>) -> Response {
+    /// The remote id is the reserved id, so each object has its own upload state.
+    async fn reserve(State(state): State<Shared>, Json(body): Json<serde_json::Value>) -> Response {
         if state.lock().unwrap().reject_media {
             return policy_rejection();
         }
-        Json(serde_json::json!({ "attachment_id": REMOTE })).into_response()
+        Json(serde_json::json!({ "attachment_id": body["attachment_id"] })).into_response()
     }
 
-    async fn upload(State(state): State<Shared>, body: Bytes) -> StatusCode {
-        state.lock().unwrap().ciphertext = body.to_vec();
-        StatusCode::NO_CONTENT
+    async fn upload(
+        State(state): State<Shared>,
+        AxumPath(id): AxumPath<String>,
+        body: Bytes,
+    ) -> Response {
+        let mut state = state.lock().unwrap();
+        state.puts += 1;
+        if !state.upload_refusals.is_empty() {
+            let (status, code) = state.upload_refusals.remove(0);
+            return refusal(status, code);
+        }
+        state.ciphertext = body.to_vec();
+        state.uploaded.insert(id);
+        StatusCode::NO_CONTENT.into_response()
     }
 
-    async fn finalize() -> StatusCode {
-        StatusCode::OK
+    fn refusal(status: StatusCode, code: Option<&'static str>) -> Response {
+        match code {
+            Some(code) => (status, Json(serde_json::json!({ "code": code }))).into_response(),
+            None => status.into_response(),
+        }
+    }
+
+    /// Like the server: finalize of an object that was never uploaded is `attachment_unavailable`.
+    async fn finalize(State(state): State<Shared>, AxumPath(id): AxumPath<String>) -> Response {
+        let mut state = state.lock().unwrap();
+        if !state.uploaded.contains(&id) {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({ "code": "attachment_unavailable" })),
+            )
+                .into_response();
+        }
+        if !state.finalize_refusals.is_empty() {
+            let (status, code) = state.finalize_refusals.remove(0);
+            return refusal(status, code);
+        }
+        Json(serde_json::json!({ "attachment_id": id, "duplicate": false })).into_response()
     }
 
     async fn event(
@@ -1357,7 +1626,7 @@ mod fake_http_tests {
         deliver(&desktop, &state, 1);
         let pending = desktop.pending_downloads().unwrap();
         assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].remote_object_id.as_deref(), Some(REMOTE));
+        assert!(pending[0].remote_object_id.is_some());
 
         let desktop_dir = temp.path().join("desktop-state");
         let download_dir = desktop_dir.join("SIMULATED-downloads");
@@ -1564,6 +1833,287 @@ mod fake_http_tests {
             Err(SimulatorError::Http)
         ));
         assert_eq!(client.pending_outbox_batch(OUTBOX_BATCH).unwrap().len(), 2);
+    }
+
+    /// One prepared attachment on a fake server, ready for a single-item upload.
+    async fn one_prepared_attachment(
+        state: &Shared,
+    ) -> (TempDir, Client, HttpTransport, CipherObject) {
+        let origin = start_fake(state.clone()).await;
+        let temp = TempDir::new().unwrap();
+        let vault = vault();
+        let gateway = client(temp.path(), "gateway", &vault, DeviceId::new());
+        let png = fs::read(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/media/valid-1x1.png"),
+        )
+        .unwrap();
+        let source = temp.path().join("incoming.png");
+        fs::write(&source, &png).unwrap();
+        let attachment = gateway
+            .prepare_attachment(&source, "image/png", "incoming.png")
+            .unwrap();
+        gateway
+            .capture_incoming_mms(IncomingMms {
+                conversation_id: None,
+                sender_address: "+15555550100".into(),
+                body: "one image".into(),
+                recipients: Vec::new(),
+                subject: None,
+                provider_message_id: Some("fake-mms-3".into()),
+                imported: false,
+                attachment_ids: vec![attachment.attachment_id],
+            })
+            .unwrap();
+        let object = gateway.pending_uploads().unwrap().remove(0);
+        let transport = private_http_transport(&origin).unwrap();
+        (temp, gateway, transport, object)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retryable_upload_refusals_keep_the_attachment_and_succeed_on_the_next_attempt() {
+        for (status, code) in [
+            (409, "storage_cleanup_pending"),
+            (429, "too_many_uploads"),
+            (408, "upload_timeout"),
+        ] {
+            let state: Shared = Arc::new(Mutex::new(FakeState {
+                upload_refusals: vec![(StatusCode::from_u16(status).unwrap(), Some(code))],
+                ..FakeState::default()
+            }));
+            let (_temp, gateway, transport, object) = one_prepared_attachment(&state).await;
+
+            assert_eq!(
+                upload_one_media_outcome(&gateway, &transport, "token", false, &object).await,
+                Err(MediaUploadFailure::Retry),
+                "{code} is temporary"
+            );
+            assert_eq!(
+                gateway.pending_uploads().unwrap().len(),
+                1,
+                "{code}: still pending"
+            );
+
+            assert_eq!(
+                upload_one_media_outcome(&gateway, &transport, "token", false, &object).await,
+                Ok(()),
+                "{code} then succeeds"
+            );
+            assert!(
+                gateway.pending_uploads().unwrap().is_empty(),
+                "{code}: uploaded"
+            );
+            assert!(
+                !state.lock().unwrap().ciphertext.is_empty(),
+                "{code}: bytes stored"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn terminal_and_unknown_refusals_are_classified_without_retry() {
+        let cases = [
+            (413, "vault_quota_exceeded", MediaUploadFailure::Quota),
+            (413, "attachment_too_large", MediaUploadFailure::Failed),
+            (422, "ciphertext_mismatch", MediaUploadFailure::Failed),
+            (400, "invented_code", MediaUploadFailure::Failed),
+            (503, "storage_unavailable", MediaUploadFailure::Retry),
+        ];
+        for (status, code, expected) in cases {
+            let state: Shared = Arc::new(Mutex::new(FakeState {
+                upload_refusals: vec![(StatusCode::from_u16(status).unwrap(), Some(code))],
+                ..FakeState::default()
+            }));
+            let (_temp, gateway, transport, object) = one_prepared_attachment(&state).await;
+            assert_eq!(
+                upload_one_media_outcome(&gateway, &transport, "token", false, &object).await,
+                Err(expected),
+                "{status} {code}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_interrupted_finalize_is_reconciled_without_a_second_put() {
+        let state: Shared = Arc::new(Mutex::new(FakeState {
+            finalize_refusals: vec![(StatusCode::SERVICE_UNAVAILABLE, Some("storage_unavailable"))],
+            ..FakeState::default()
+        }));
+        let (_temp, gateway, transport, object) = one_prepared_attachment(&state).await;
+
+        assert_eq!(
+            upload_one_media_outcome(&gateway, &transport, "token", false, &object).await,
+            Err(MediaUploadFailure::Retry)
+        );
+        assert_eq!(state.lock().unwrap().puts, 1);
+
+        assert_eq!(
+            upload_one_media_outcome(&gateway, &transport, "token", false, &object).await,
+            Ok(())
+        );
+        assert_eq!(
+            state.lock().unwrap().puts,
+            1,
+            "the retry finalizes the stored object instead of PUTting it again"
+        );
+        assert!(gateway.pending_uploads().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn timeout_and_throttling_status_wins_over_a_body_code() {
+        // A 429 or 408 is temporary by status, even with a body code that reads as quota.
+        for (status, code) in [
+            (429, "vault_quota_exceeded"),
+            (408, "attachment_removed_by_storage_policy"),
+        ] {
+            let state: Shared = Arc::new(Mutex::new(FakeState {
+                upload_refusals: vec![(StatusCode::from_u16(status).unwrap(), Some(code))],
+                ..FakeState::default()
+            }));
+            let (_temp, gateway, transport, object) = one_prepared_attachment(&state).await;
+            assert_eq!(
+                upload_one_media_outcome(&gateway, &transport, "token", false, &object).await,
+                Err(MediaUploadFailure::Retry),
+                "{status} {code}"
+            );
+            assert_eq!(
+                gateway.pending_uploads().unwrap().len(),
+                1,
+                "{status} {code}: kept"
+            );
+        }
+    }
+
+    /// Arms one refusal on the fake before an upload.
+    type ArmRefusal = fn(&mut FakeState, StatusCode);
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn uncoded_proxy_timeouts_and_throttling_retry_by_status() {
+        let cases: [(&str, ArmRefusal); 3] = [
+            ("PUT 408", |state, status| {
+                state.upload_refusals = vec![(status, None)];
+            }),
+            ("PUT 429", |state, status| {
+                state.upload_refusals = vec![(status, None)];
+            }),
+            ("finalize 429", |state, status| {
+                state.finalize_refusals = vec![(status, None)];
+            }),
+        ];
+        for (label, arm) in cases {
+            let status = if label.ends_with("408") {
+                StatusCode::REQUEST_TIMEOUT
+            } else {
+                StatusCode::TOO_MANY_REQUESTS
+            };
+            let mut fake = FakeState::default();
+            arm(&mut fake, status);
+            let state: Shared = Arc::new(Mutex::new(fake));
+            let (_temp, gateway, transport, object) = one_prepared_attachment(&state).await;
+
+            assert_eq!(
+                upload_one_media_outcome(&gateway, &transport, "token", false, &object).await,
+                Err(MediaUploadFailure::Retry),
+                "{label}: an uncoded {status} is temporary"
+            );
+            assert_eq!(
+                gateway.pending_uploads().unwrap().len(),
+                1,
+                "{label}: still pending"
+            );
+            assert_eq!(
+                upload_one_media_outcome(&gateway, &transport, "token", false, &object).await,
+                Ok(()),
+                "{label}: the same id succeeds next"
+            );
+            assert!(gateway.pending_uploads().unwrap().is_empty(), "{label}");
+        }
+    }
+
+    /// The single-item upload, stopped after the server finalized the object and before the local mark.
+    async fn upload_crashing_after_finalize(
+        client: &Client,
+        transport: &HttpTransport,
+        item: &CipherObject,
+    ) -> Result<(), UploadAttempt> {
+        upload_object(client, transport, "token", false, item, true).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_crash_after_finalize_before_the_mark_retries_without_a_second_put() {
+        let state: Shared = Arc::new(Mutex::new(FakeState::default()));
+        let (_temp, gateway, transport, object) = one_prepared_attachment(&state).await;
+
+        assert!(
+            upload_crashing_after_finalize(&gateway, &transport, &object)
+                .await
+                .is_err()
+        );
+        assert_eq!(state.lock().unwrap().puts, 1);
+        assert_eq!(
+            gateway.pending_uploads().unwrap().len(),
+            1,
+            "not marked locally"
+        );
+
+        assert_eq!(
+            upload_one_media_outcome(&gateway, &transport, "token", false, &object).await,
+            Ok(())
+        );
+        assert_eq!(
+            state.lock().unwrap().puts,
+            1,
+            "the retry finalizes, it does not PUT"
+        );
+        assert!(gateway.pending_uploads().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_media_item_uploads_without_touching_the_others() {
+        let state: Shared = Arc::default();
+        let origin = start_fake(state.clone()).await;
+        let temp = TempDir::new().unwrap();
+        let vault = vault();
+        let gateway = client(temp.path(), "gateway", &vault, DeviceId::new());
+        let png = fs::read(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/media/valid-1x1.png"),
+        )
+        .unwrap();
+        let mut attachment_ids = Vec::new();
+        for name in ["first.png", "second.png"] {
+            let source = temp.path().join(name);
+            fs::write(&source, &png).unwrap();
+            attachment_ids.push(
+                gateway
+                    .prepare_attachment(&source, "image/png", name)
+                    .unwrap()
+                    .attachment_id,
+            );
+        }
+        gateway
+            .capture_incoming_mms(IncomingMms {
+                conversation_id: None,
+                sender_address: "+15555550100".into(),
+                body: "two images".into(),
+                recipients: Vec::new(),
+                subject: None,
+                provider_message_id: Some("fake-mms-2".into()),
+                imported: false,
+                attachment_ids: attachment_ids.clone(),
+            })
+            .unwrap();
+        let transport = private_http_transport(&origin).unwrap();
+        let items = gateway.pending_uploads().unwrap();
+        assert_eq!(items.len(), 2);
+
+        upload_one_media_with_transport_retention(&gateway, &transport, "token", false, &items[0])
+            .await
+            .unwrap();
+
+        let remaining = gateway.pending_uploads().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].attachment_id, items[1].attachment_id);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

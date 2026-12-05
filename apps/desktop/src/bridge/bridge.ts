@@ -168,6 +168,15 @@ export const tauriBridge: DesktopBridge = {
   plugin_remove: id => invoke("plugin_remove", { id }),
   plugin_render: request => invoke("plugin_render", { request }),
   plugin_action: request => invoke("plugin_action", { request }),
+  connectors_status: () => invoke("connectors_status"),
+  connector_enable: () => invoke("connector_enable"),
+  connector_disable: () => invoke("connector_disable"),
+  connector_login_start: input => invoke("connector_login_start", { ...input }),
+  connector_login_input: input => invoke("connector_login_input", { ...input }),
+  connector_login_cancel: input => invoke("connector_login_cancel", { ...input }),
+  connector_login_steps: input => invoke("connector_login_steps", { ...input }),
+  connector_accounts: () => invoke("connector_accounts"),
+  connector_logout: input => invoke("connector_logout", { ...input }),
   subscribe_launch_progress: listener => subscribeWindowEvent("peppy://launch-progress", payload => listener(payload as LaunchProgress)),
   prepare_pasted_attachments: async files => {
     const views: AttachmentView[] = [];
@@ -486,6 +495,15 @@ export const MISSING_HOST_METHOD_NAMES = [
   "plugin_remove",
   "plugin_render",
   "plugin_action",
+  "connectors_status",
+  "connector_enable",
+  "connector_disable",
+  "connector_login_start",
+  "connector_login_input",
+  "connector_login_cancel",
+  "connector_login_steps",
+  "connector_accounts",
+  "connector_logout",
 ] as const satisfies readonly (keyof DesktopBridge)[];
 export const missingHostBridge: DesktopBridge = Object.fromEntries(MISSING_HOST_METHOD_NAMES.map(key => [key, key === "subscribe" || key === "subscribe_maximize_button_hover" || key === "subscribe_drafts" || key === "subscribe_typing" || key === "subscribe_lifecycle" || key === "subscribe_lifecycle_finished" ? (() => () => undefined) : missingHost(key)])) as unknown as DesktopBridge;
 /** Fixtures are development/test-only and are never chosen after a native error. */

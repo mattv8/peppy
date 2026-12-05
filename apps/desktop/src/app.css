@@ -1554,7 +1554,7 @@ button.message-reply-context:focus-visible { outline: 2px solid var(--peppy-focu
   flex: 1 1 100%;
   margin: 0;
 }
-#settings-view .settings-option-cards {
+:is(#settings-view, .peppy-modal) .settings-option-cards {
   display: grid;
   gap: 8px;
   padding: 0;
@@ -1562,17 +1562,17 @@ button.message-reply-context:focus-visible { outline: 2px solid var(--peppy-focu
   margin: 4px 0;
   min-width: 0;
 }
-#settings-view .settings-option-card-list {
+:is(#settings-view, .peppy-modal) .settings-option-card-list {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(176px, 1fr));
   gap: 8px;
 }
-#settings-view .settings-option-cards legend {
+:is(#settings-view, .peppy-modal) .settings-option-cards legend {
   padding: 0;
   color: var(--peppy-text-primary);
   font-size: 12px;
 }
-#settings-view .settings-option-card-list > label {
+:is(#settings-view, .peppy-modal) .settings-option-card-list > label {
   display: grid;
   grid-template-columns: 16px minmax(0, 1fr);
   min-width: 0;
@@ -1584,32 +1584,32 @@ button.message-reply-context:focus-visible { outline: 2px solid var(--peppy-focu
   gap: 4px 8px;
   cursor: pointer;
 }
-#settings-view .settings-option-card-list > label:hover { background: var(--peppy-surface-hover); }
-#settings-view .settings-option-card-list > label:has(input:checked) {
+:is(#settings-view, .peppy-modal) .settings-option-card-list > label:hover { background: var(--peppy-surface-hover); }
+:is(#settings-view, .peppy-modal) .settings-option-card-list > label:has(input:checked) {
   border-color: var(--peppy-accent);
   background: color-mix(in srgb, var(--peppy-accent) 8%, transparent);
 }
-#settings-view .settings-option-card-list > label:has(input:focus-visible) {
+:is(#settings-view, .peppy-modal) .settings-option-card-list > label:has(input:focus-visible) {
   outline: 2px solid var(--peppy-focus);
   outline-offset: 2px;
 }
-#settings-view .settings-option-card-list > label:has(input:disabled) {
+:is(#settings-view, .peppy-modal) .settings-option-card-list > label:has(input:disabled) {
   cursor: not-allowed;
   opacity: .55;
 }
-#settings-view .settings-option-card-list > label:has(input:disabled):hover { background: transparent; }
-#settings-view .settings-option-cards input[type="radio"] {
+:is(#settings-view, .peppy-modal) .settings-option-card-list > label:has(input:disabled):hover { background: transparent; }
+:is(#settings-view, .peppy-modal) .settings-option-cards input[type="radio"] {
   width: 16px;
   height: 16px;
   margin: 2px 0 0;
   accent-color: var(--peppy-accent);
 }
-#settings-view .settings-option-card-list > label > span {
+:is(#settings-view, .peppy-modal) .settings-option-card-list > label > span {
   grid-column: 2;
   color: var(--peppy-text-primary);
   font-size: 12px;
 }
-#settings-view .settings-option-card-list > label > span + span {
+:is(#settings-view, .peppy-modal) .settings-option-card-list > label > span + span {
   color: var(--peppy-text-secondary);
   overflow-wrap: anywhere;
 }

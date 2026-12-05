@@ -16,9 +16,9 @@ use std::{
 
 use peppy_hosted_api::connectors::LoginStep;
 use tokio::{
-    sync::{Mutex as AsyncMutex, mpsc, oneshot},
+    sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc, oneshot},
     task,
-    time::{MissedTickBehavior, interval, sleep},
+    time::{Instant, MissedTickBehavior, interval, sleep, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -30,7 +30,7 @@ use crate::{
         NetworkDescriptor, SendResult,
     },
     login::{LoginError, LoginRegistry},
-    socket::{self, BridgeEndpoint, BridgeError, BridgeHandle, BridgeInbound},
+    socket::{self, BridgeEndpoint, BridgeError, BridgeHandle, BridgeInbound, MediaChunkInbound},
 };
 
 /// First reconnect delay; also the delay after a connection that served traffic.
@@ -41,6 +41,39 @@ pub const RECONNECT_MAX: Duration = Duration::from_secs(30);
 const LOGIN_EXPIRY_TICK: Duration = Duration::from_secs(30);
 /// Size of the Go store key.
 const STORE_KEY_BYTES: usize = 32;
+const MEDIA_DEADLINE: Duration = Duration::from_secs(120);
+const MEDIA_IDLE: Duration = Duration::from_secs(30);
+
+#[derive(Debug, thiserror::Error)]
+pub enum MediaFetchError {
+    #[error("bridge unavailable")]
+    Unavailable,
+    #[error("bridge media error: {0}")]
+    Bridge(String),
+    #[error("media protocol violation")]
+    Protocol,
+    #[error("media fetch timed out")]
+    Timeout,
+    #[error("media exceeds the limit")]
+    TooLarge,
+}
+
+enum AssemblyState {
+    Open,
+    Done,
+    Failed(MediaFetchError),
+}
+
+struct Assembly {
+    buffer: Zeroizing<Vec<u8>>,
+    max_bytes: u64,
+    state: AssemblyState,
+}
+
+struct MediaWaiter {
+    assembly: Mutex<Assembly>,
+    notify: Notify,
+}
 
 /// Whether an inbound event was applied and may be acknowledged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +123,41 @@ struct Shared {
     /// Logins started on the current connection that are not yet finished.
     open_logins: BTreeSet<Uuid>,
     pending_sends: HashMap<Uuid, oneshot::Sender<SendResult>>,
+    pending_media: HashMap<Uuid, Arc<MediaWaiter>>,
+}
+
+struct MediaSlot<'a> {
+    supervisor: &'a BridgeSupervisor,
+    handle: BridgeHandle,
+    fetch_id: Uuid,
+    finished: bool,
+}
+
+impl Drop for MediaSlot<'_> {
+    fn drop(&mut self) {
+        self.supervisor
+            .shared()
+            .pending_media
+            .remove(&self.fetch_id);
+        if !self.finished {
+            self.handle.try_cancel_media(self.fetch_id);
+        }
+    }
+}
+
+/// Releases a request id's `pending_sends` entry when the send that claimed it ends.
+struct PendingSlot<'a> {
+    supervisor: &'a BridgeSupervisor,
+    request_id: Uuid,
+}
+
+impl Drop for PendingSlot<'_> {
+    fn drop(&mut self) {
+        self.supervisor
+            .shared()
+            .pending_sends
+            .remove(&self.request_id);
+    }
 }
 
 /// A freshly authenticated connection, ready for dispatch.
@@ -108,6 +176,7 @@ pub struct BridgeSupervisor {
     shared: Mutex<Shared>,
     /// Serialises store-key use: connect and install under it, revoke deletes under it.
     key_gate: AsyncMutex<()>,
+    media_permits: Semaphore,
 }
 
 impl BridgeSupervisor {
@@ -118,6 +187,7 @@ impl BridgeSupervisor {
             logins: LoginRegistry::new(),
             shared: Mutex::new(Shared::default()),
             key_gate: AsyncMutex::new(()),
+            media_permits: Semaphore::new(wire::MAX_MEDIA_FETCHES),
         })
     }
 
@@ -262,11 +332,98 @@ impl BridgeSupervisor {
             }
             shared.pending_sends.insert(request_id, waiter);
         }
+        // A caller that stops waiting (a timeout or a cancelled task) frees the slot, so the
+        // request id is never stuck as in flight.
+        let _slot = PendingSlot {
+            supervisor: self,
+            request_id,
+        };
         if let Err(error) = handle.send_message(request).await {
             self.shared().pending_sends.remove(&request_id);
             return Err(error.into());
         }
         result.await.map_err(|_| BridgeOpError::Unavailable)
+    }
+
+    pub async fn fetch_media(
+        &self,
+        network: &str,
+        account_id: &str,
+        media_ref: &str,
+        max_bytes: u64,
+    ) -> Result<Zeroizing<Vec<u8>>, MediaFetchError> {
+        if max_bytes == 0 || max_bytes > wire::MEDIA_MAX_BYTES {
+            return Err(MediaFetchError::TooLarge);
+        }
+        let _permit = self
+            .media_permits
+            .acquire()
+            .await
+            .map_err(|_| MediaFetchError::Unavailable)?;
+        let fetch_id = Uuid::new_v4();
+        let waiter = Arc::new(MediaWaiter {
+            assembly: Mutex::new(Assembly {
+                buffer: Zeroizing::new(Vec::with_capacity(max_bytes as usize)),
+                max_bytes,
+                state: AssemblyState::Open,
+            }),
+            notify: Notify::new(),
+        });
+        let handle = {
+            let mut shared = self.shared();
+            let handle = shared
+                .session
+                .as_ref()
+                .ok_or(MediaFetchError::Unavailable)?
+                .handle
+                .clone();
+            shared.pending_media.insert(fetch_id, Arc::clone(&waiter));
+            handle
+        };
+        let mut slot = MediaSlot {
+            supervisor: self,
+            handle: handle.clone(),
+            fetch_id,
+            finished: false,
+        };
+        let deadline = Instant::now() + MEDIA_DEADLINE;
+        handle
+            .send_media_fetch(wire::MediaFetch {
+                fetch_id,
+                network: network.to_owned(),
+                account_id: account_id.to_owned(),
+                media_ref: media_ref.to_owned(),
+                max_bytes,
+            })
+            .await
+            .map_err(|_| MediaFetchError::Unavailable)?;
+        loop {
+            let notified = waiter.notify.notified();
+            {
+                let mut shared = self.shared();
+                let mut assembly = waiter
+                    .assembly
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if !matches!(assembly.state, AssemblyState::Open) {
+                    shared.pending_media.remove(&fetch_id);
+                    match std::mem::replace(&mut assembly.state, AssemblyState::Open) {
+                        AssemblyState::Done => {
+                            slot.finished = true;
+                            return Ok(std::mem::take(&mut assembly.buffer));
+                        }
+                        AssemblyState::Failed(error) => {
+                            slot.finished = matches!(error, MediaFetchError::Bridge(_));
+                            return Err(error);
+                        }
+                        AssemblyState::Open => unreachable!(),
+                    }
+                }
+            }
+            timeout_at(deadline.min(Instant::now() + MEDIA_IDLE), notified)
+                .await
+                .map_err(|_| MediaFetchError::Timeout)?;
+        }
     }
 
     /// Revocation: disconnects, then deletes the store key. The next connect creates a new key.
@@ -357,6 +514,8 @@ impl BridgeSupervisor {
                 Some(BridgeInbound::LoginStep(frame)) => self.relay_login_step(frame),
                 Some(BridgeInbound::Account(state)) => self.deliver_account(state).await,
                 Some(BridgeInbound::SendResult(result)) => self.complete_send(result),
+                Some(BridgeInbound::MediaChunk(chunk)) => self.relay_media_chunk(chunk),
+                Some(BridgeInbound::MediaError(error)) => self.relay_media_error(error),
             }
         }
     }
@@ -414,6 +573,66 @@ impl BridgeSupervisor {
         }
     }
 
+    fn relay_media_chunk(&self, chunk: MediaChunkInbound) {
+        let shared = self.shared();
+        let Some(waiter) = shared.pending_media.get(&chunk.fetch_id) else {
+            tracing::debug!("media frame has no caller");
+            return;
+        };
+        let mut assembly = waiter
+            .assembly
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if matches!(assembly.state, AssemblyState::Failed(_)) {
+            return;
+        }
+        let result = if !matches!(assembly.state, AssemblyState::Open)
+            || chunk.offset != assembly.buffer.len() as u64
+        {
+            Err(MediaFetchError::Protocol)
+        } else {
+            wire::decode_media_chunk(&chunk.data_base64)
+                .map_err(|_| MediaFetchError::Protocol)
+                .and_then(|data| {
+                    if data.len() > wire::MEDIA_CHUNK_MAX_BYTES {
+                        Err(MediaFetchError::Protocol)
+                    } else if assembly.buffer.len() as u64 + data.len() as u64 > assembly.max_bytes
+                    {
+                        Err(MediaFetchError::TooLarge)
+                    } else {
+                        assembly.buffer.extend_from_slice(&data);
+                        Ok(())
+                    }
+                })
+        };
+        match result {
+            Err(error) => assembly.state = AssemblyState::Failed(error),
+            Ok(()) if chunk.last => assembly.state = AssemblyState::Done,
+            Ok(()) => {}
+        }
+        waiter.notify.notify_one();
+    }
+
+    fn relay_media_error(&self, error: wire::MediaError) {
+        let shared = self.shared();
+        let Some(waiter) = shared.pending_media.get(&error.fetch_id) else {
+            return;
+        };
+        let mut assembly = waiter
+            .assembly
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if matches!(assembly.state, AssemblyState::Failed(_)) {
+            return;
+        }
+        assembly.state = AssemblyState::Failed(if matches!(assembly.state, AssemblyState::Open) {
+            MediaFetchError::Bridge(error.code)
+        } else {
+            MediaFetchError::Protocol
+        });
+        waiter.notify.notify_one();
+    }
+
     async fn expire_logins_until(self: Arc<Self>, shutdown: CancellationToken) {
         let mut ticks = interval(LOGIN_EXPIRY_TICK);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -450,6 +669,17 @@ impl BridgeSupervisor {
                 session.cancel.cancel();
             }
             shared.holding = false;
+            for waiter in shared.pending_media.values() {
+                let mut assembly = waiter
+                    .assembly
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if matches!(assembly.state, AssemblyState::Open) {
+                    assembly.state = AssemblyState::Failed(MediaFetchError::Unavailable);
+                    waiter.notify.notify_one();
+                }
+            }
+            shared.pending_media.clear();
             (
                 std::mem::take(&mut shared.pending_sends),
                 std::mem::take(&mut shared.open_logins),
@@ -508,4 +738,79 @@ fn create_store_key(path: &Path) -> io::Result<()> {
         return Err(error);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod media_tests {
+    use super::*;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    fn setup(max_bytes: u64) -> (Arc<BridgeSupervisor>, Uuid, Arc<MediaWaiter>) {
+        let supervisor = BridgeSupervisor::new(
+            BridgeEndpoint {
+                socket_dir: PathBuf::new(),
+                token_dir: PathBuf::new(),
+                bridge_uid: 0,
+            },
+            PathBuf::new(),
+        );
+        let fetch_id = Uuid::new_v4();
+        let waiter = Arc::new(MediaWaiter {
+            assembly: Mutex::new(Assembly {
+                buffer: Zeroizing::new(Vec::with_capacity(max_bytes as usize)),
+                max_bytes,
+                state: AssemblyState::Open,
+            }),
+            notify: Notify::new(),
+        });
+        supervisor
+            .shared()
+            .pending_media
+            .insert(fetch_id, Arc::clone(&waiter));
+        (supervisor, fetch_id, waiter)
+    }
+
+    fn chunk(fetch_id: Uuid, offset: u64, encoded: &str, last: bool) -> MediaChunkInbound {
+        MediaChunkInbound {
+            fetch_id,
+            offset,
+            data_base64: Zeroizing::new(encoded.to_owned()),
+            last,
+        }
+    }
+
+    #[test]
+    fn full_media_burst_fits_without_consumer_progress() {
+        for size in [512 * 1024, 8 * 1024] {
+            let (supervisor, id, waiter) = setup(wire::MEDIA_MAX_BYTES);
+            let encoded = STANDARD.encode(vec![42_u8; size]);
+            for index in 0..(wire::MEDIA_MAX_BYTES as usize / size) {
+                supervisor.relay_media_chunk(chunk(id, (index * size) as u64, &encoded, false));
+            }
+            supervisor.relay_media_chunk(chunk(id, wire::MEDIA_MAX_BYTES, "", true));
+            let assembly = waiter.assembly.lock().unwrap();
+            assert!(matches!(assembly.state, AssemblyState::Done));
+            assert_eq!(assembly.buffer.len() as u64, wire::MEDIA_MAX_BYTES);
+            assert!(assembly.buffer.iter().all(|byte| *byte == 42));
+        }
+    }
+
+    #[test]
+    fn queued_chunk_after_terminal_is_a_protocol_violation() {
+        let (supervisor, id, waiter) = setup(8);
+        supervisor.relay_media_chunk(chunk(id, 0, "", true));
+        supervisor.relay_media_chunk(chunk(id, 0, "", false));
+        assert!(matches!(
+            waiter.assembly.lock().unwrap().state,
+            AssemblyState::Failed(MediaFetchError::Protocol)
+        ));
+        supervisor.shared().pending_media.remove(&id);
+        supervisor.relay_media_chunk(chunk(id, 0, "", false));
+    }
+
+    #[test]
+    fn inbound_media_encoded_string_has_zeroizing_ownership() {
+        let encoded: Zeroizing<String> = chunk(Uuid::new_v4(), 0, "YQ==", false).data_base64;
+        assert_eq!(encoded.as_str(), "YQ==");
+    }
 }

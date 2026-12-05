@@ -89,7 +89,9 @@ import {
   type InlineStatusItem,
 } from "@peppy/desktop-ui";
 import "./settings/settings.css";
+import "./conversation/network.css";
 import { SettingsView, type RequestedSettingsSection } from "./settings/SettingsView";
+import type { ConnectorSigninRequest } from "./settings/ConnectedAppsSettings";
 import type { PluginSettingsRequest } from "./settings/PluginsSettings";
 export { notificationPersistenceSettings, notificationQuickReplySettings } from "./settings/SettingsView";
 import { bridge, renewHostedSession, type AttachmentView, type ConversationView, type DesktopSnapshot, type GatewayView, type MessageStatus, type MessageView, type HistoryPage, type AppFilter, type MirroredNotification, type PublicCopy, type ContactResolutionMap, type AppLockStatus, type Draft } from "./bridge/bridge";
@@ -138,6 +140,9 @@ import { ConversationFolderConfirmation } from "./conversation/ConversationFolde
 import { ConversationFolderNotice, type FolderNotice } from "./conversation/ConversationFolderNotice";
 import { ConversationFolderSwitcher } from "./conversation/ConversationFolderSwitcher";
 import { SenderUnblockConfirmation } from "./conversation/SenderUnblockConfirmation";
+import { NetworkBadge, NetworkRoute } from "./conversation/NetworkRoute";
+import { NetworkPlaceholder } from "./conversation/NetworkPlaceholder";
+import { conversationFeatures, networkAttachmentRefusal, networkAttachTitle, networkComposerPlaceholder, networkSendBlock } from "./conversation/networkConversation";
 import { ConversationSpamNotice } from "./conversation/ConversationSpamNotice";
 import { SenderUnblockNotice, type SenderUnblockNoticeState } from "./conversation/SenderUnblockNotice";
 import { MediaLightbox } from "./media/MediaLightbox";
@@ -1462,7 +1467,7 @@ function MessageList({
     const message = group.messages[0];
     const edge = senderEdges.get(group.id);
     if (!edge) return undefined;
-    const label = senderLabel(message.senderAddress, resolution);
+    const label = senderLabel(message.senderAddress, resolution, message.senderName);
     const actionable = Boolean(message.senderAddress && onOpenSender && !senderLocked);
     const openSender = () => message.senderAddress && onOpenSender?.(message.senderAddress);
     const labelNode = edge.start ? actionable ? (
@@ -1501,6 +1506,9 @@ function MessageList({
       </div>}
       <div ref={setReactionContent} id="message-list-content" aria-live={suppressHistoryAnnouncements ? "off" : undefined} onKeyDown={roving.onKeyDown}>
         {conversation.messages.filter(message => suppressed.has(message.id)).map(message => <ReactionNotice key={message.id} reaction={message} notice={reactions.notices.get(message.id)!} actorName={actorName} rowRef={row => registerRow(message.id, row)} onOpen={onOpenReactionTarget} suppressedHint />)}
+        {conversation.source && !hasOlderMessages && conversation.messages.length > 0 && <div id="network-timeline-notice" className="timeline-notice" data-network={conversation.source.network}>
+          <span className="timeline-notice-text">{`Messages from ${conversation.source.label}, synced by your Peppy connector`}</span>
+        </div>}
         {historyExhausted && <p id="history-beginning-marker" className="history-load-band" data-history-state="beginning">Beginning of conversation</p>}
         {!visualMessages.length && !suppressEmptyPrompt && <p>Start the conversation.</p>}
         {timeline.map((item) => {
@@ -1555,6 +1563,7 @@ function MessageList({
               aria-keyshortcuts={reactionEligible(message) ? "Enter" : undefined}
               className={chromeless ? "message-bubble" : `message-bubble ${message.sender}`}
               data-chromeless={chromeless || undefined}
+              data-network-placeholder={message.networkPlaceholder}
               data-peppy-tone={(!chromeless && message.sender === "other") || undefined}
               style={bubbleStyle}
               title={hiddenMetaTitle(message)}
@@ -1562,6 +1571,7 @@ function MessageList({
               {sender && <span className="sr-only">From {sender.label.text}: </span>}
               {cancellationPending ? <SendCancellationPending messageId={message.id} waitingForPhone /> : <>
                 {message.sender === "self" && message.sendCancellation?.canCancel && !message.sendRecovery && bridge.cancel_send && <CancelSendControl messageId={message.id} disabled={cancellingMessageIds.has(message.id)} onCancel={() => void requestSendCancellation(message)} />}
+                {!chromeless && message.networkPlaceholder && <NetworkPlaceholder kind={message.networkPlaceholder} networkLabel={conversation?.source?.label ?? ""} />}
                 {!chromeless && message.body && <p><MessageText text={message.body} onOpenExternal={onOpenExternal} /></p>}
                 {!chromeless && message.subject && <p className="message-subject">Subject: <bdi>{message.subject}</bdi></p>}
               {message.attachments.map((file) => {
@@ -1688,7 +1698,7 @@ function MessageList({
       reactionSupport={conversation.reactionSupport}
       routeOffline={reactionRouteOffline}
       writesPaused={writesPaused}
-      nameOf={(candidate) => actorName({ sender: candidate.sender, senderAddress: candidate.senderAddress })}
+      nameOf={(candidate) => actorName({ sender: candidate.sender, senderAddress: candidate.senderAddress, senderName: candidate.senderName })}
       announce={announceReaction}
       openPicker={bridge.open_emoji_picker}
       onSubmit={(candidate, emoji) => submitReaction(candidate.id, emoji)}
@@ -2188,6 +2198,13 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   /** A plugin's Settings request: its own section, or the Plugins card's details for a plugin with no section. */
   const [pluginRequest, setPluginRequest] = useState<PluginSettingsRequest>();
   const pluginNonce = useRef(0);
+  /** Opens Settings at Connected apps, with that network account's sign-in when the person can manage it (UX §9). */
+  const openConnectorSignin = (source: { network: string; accountId: string }) => {
+    connectorSigninNonce.current += 1;
+    setConnectorSigninRequest({ network: source.network, accountId: source.accountId, nonce: connectorSigninNonce.current });
+    setSettingsSectionRequested("connected-apps");
+    setActiveView("settings");
+  };
   const openPluginSettings = (pluginId: string) => {
     const plugin = installedPlugins.find(candidate => candidate.id === pluginId);
     if (plugin?.contributes.settings) {
@@ -2213,6 +2230,8 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     if (conversationTab.startsWith("plugin:") && !openPluginTab && !plugins.loading && plugins.supported) setConversationTab("messages");
   }, [conversationTab, openPluginTab, plugins.loading, plugins.supported]);
   const [settingsSectionRequested, setSettingsSectionRequested] = useState<RequestedSettingsSection>();
+  const [connectorSigninRequest, setConnectorSigninRequest] = useState<ConnectorSigninRequest>();
+  const connectorSigninNonce = useRef(0);
   const [notificationAppFilter, setNotificationAppFilter] = useState<string | null>(null);
   const notificationSearchRequestId = useRef(0);
   const [actionNotice, setActionNotice] = useState<ActionNotice>();
@@ -3769,6 +3788,9 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   const active = snapshot?.conversations.find(
     (conversation) => conversation.id === slotKey,
   );
+  const features = conversationFeatures(active?.source);
+  /** Why a network conversation cannot send right now: its account is not connected. */
+  const networkBlock = active?.source ? networkSendBlock(active.source) : undefined;
   useEffect(() => {
     for (const conversation of snapshot?.conversations ?? []) {
       if (conversation.id !== active?.id) pendingReactionStore.observe(conversation.id, conversation.messages);
@@ -4217,7 +4239,8 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   const routeRecipients = recipientCount(content, active);
   const estimateBytes = draftEstimateBytes(content, attachmentViews);
   const mmsPlan = planDraftMms(content, route, attachmentViews);
-  const problem = routeProblem(
+  // A network conversation has no phone route: its account state is its own send gate (`networkBlock`).
+  const problem = active?.source ? undefined : routeProblem(
     route,
     gateways,
     mmsRequired,
@@ -4292,7 +4315,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     sendSupported: Boolean(slotKey) && draftHydrated && !draftSubscriptionError && !routeUnavailableReason && !sending,
     readOnly: composerReadOnly,
     visible: conversationSurfaceVisible,
-    sharingEnabled: shareTyping,
+    sharingEnabled: shareTyping && features.typing,
     groupAllowsTyping: groupAllowsTypingSend(active),
   });
   const isGroup = (active?.participants?.length ?? 0) > 1;
@@ -4727,21 +4750,29 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       const latestGateways = latestSnapshot?.gateways ?? [];
       const chosen = resolveRoute(current.content, latestGateways);
       const latestMmsPlan = planDraftMms(current.content, chosen, attachmentViews);
-      const blocked = routeProblem(
-        chosen,
-        latestGateways,
-        !currentRcsRoute({ snapshot: latestSnapshot ?? undefined, activeConversationId: current.conversationId, gatewayId: chosen.kind === "route" ? chosen.gateway.id : undefined, nowMs: Date.now(), locked: Boolean(appLockRef.current?.locked) }).current && requiresMms(current.content, latestConversation),
-        recipientCount(current.content, latestConversation),
-        latestMmsPlan,
-        latestMmsPlan.kind === "error" ? attachmentViews[latestMmsPlan.imageId ?? ""]?.name : undefined,
-      );
-      if (blocked || chosen.kind !== "route")
-        return setComposerNotice(current.key, `Not sent: ${blocked ?? "choose a phone and SIM"}.`);
-      const rcsBlocked = rcsSendBlock({ snapshot: latestSnapshot ?? undefined, activeConversationId: current.conversationId, gatewayId: chosen.gateway.id, nowMs: Date.now(), locked: Boolean(appLockRef.current?.locked) });
-      if (rcsBlocked.kind !== "none") {
-        const reason = rcsComposerReason(rcsBlocked)!;
-        return setComposerNotice(current.key, `Not sent: ${reason}.`);
+      // A network conversation sends through its account, not a phone route: only its account state can block it.
+      const networkSource = latestConversation?.source;
+      if (networkSource) {
+        const networkReason = networkSendBlock(networkSource);
+        if (networkReason) return setComposerNotice(current.key, `Not sent: ${networkReason}.`);
+      } else {
+        const blocked = routeProblem(
+          chosen,
+          latestGateways,
+          !currentRcsRoute({ snapshot: latestSnapshot ?? undefined, activeConversationId: current.conversationId, gatewayId: chosen.kind === "route" ? chosen.gateway.id : undefined, nowMs: Date.now(), locked: Boolean(appLockRef.current?.locked) }).current && requiresMms(current.content, latestConversation),
+          recipientCount(current.content, latestConversation),
+          latestMmsPlan,
+          latestMmsPlan.kind === "error" ? attachmentViews[latestMmsPlan.imageId ?? ""]?.name : undefined,
+        );
+        if (blocked || chosen.kind !== "route")
+          return setComposerNotice(current.key, `Not sent: ${blocked ?? "choose a phone and SIM"}.`);
+        const rcsBlocked = rcsSendBlock({ snapshot: latestSnapshot ?? undefined, activeConversationId: current.conversationId, gatewayId: chosen.gateway.id, nowMs: Date.now(), locked: Boolean(appLockRef.current?.locked) });
+        if (rcsBlocked.kind !== "none") {
+          const reason = rcsComposerReason(rcsBlocked)!;
+          return setComposerNotice(current.key, `Not sent: ${reason}.`);
+        }
       }
+      const sendRoute = chosen.kind === "route" ? chosen.gateway : undefined;
       const sendContent = { ...current.content, recipientIds: [...current.content.recipientIds], attachmentIds: [...current.content.attachmentIds] };
       if (isWritesPaused(snapshotRef.current))
         return setComposerNotice(current.key, UPDATE_SEND_FAILURE, "warning");
@@ -4780,8 +4811,9 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
           ...sendContent,
           groupName: groupSend ? normalizeGroupName(sendContent.groupName) : undefined,
           expectedRevision: current.revision,
-          gatewayId: chosen.gateway.id,
-          simId: chosen.gateway.simId,
+          // A network send names no phone route; the host reads the account from the conversation.
+          gatewayId: sendRoute?.id ?? "",
+          simId: sendRoute?.simId ?? "",
           ...(expectedMemberRevision === undefined ? {} : { expectedMemberRevision }),
           ...(options.groupCreateConfirmDuplicate ? { groupCreateConfirmDuplicate: true } : {}),
           ...(replyTo ? { replyTo } : {}),
@@ -5318,7 +5350,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   const typingRow = useMemo<TypingRowData | undefined>(() => {
     const detached = detachedHistory?.conversationId === active?.id;
     const hasVisualMessages = Boolean(active?.messages.some(message => message.sendCancellation?.state !== "confirmed") || visiblePendingSendRows.length);
-    if (!active || !conversationLoaded || !typing.visible || !hasVisualMessages || detached || groupLeft) return undefined;
+    if (!active || !conversationLoaded || !features.typing || !typing.visible || !hasVisualMessages || detached || groupLeft) return undefined;
     if (isGroup) return {
       scope: "group",
       label: typingLabel,
@@ -5335,7 +5367,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       label: peppyCopy.typing_indicator_direct,
       typers: [{ address, name: resolution[address]?.displayName, photoDataUrl: resolution[address]?.photoDataUrl, toneSeed: incomingToneSeed(conversationToneSeed, address) }],
     };
-  }, [active, conversationLoaded, conversationToneSeed, detachedHistory, groupLeft, isGroup, latestIncomingSender, resolution, typing, typingLabel, visiblePendingSendRows]);
+  }, [active, conversationLoaded, conversationToneSeed, detachedHistory, features.typing, groupLeft, isGroup, latestIncomingSender, resolution, typing, typingLabel, visiblePendingSendRows]);
   const typingRowsKey = typingRow ? `${typingRow.scope}:${typingRow.typers.map(({ address }) => address).join(",")}` : "";
   useLayoutEffect(() => {
     if (nearBottom.current && !searchReadGate.current && !detachedHistoryRef.current) stickToBottom();
@@ -5363,9 +5395,10 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
         folder: "inbox" as const,
         recipientlessDraft: recipientIds.length === 0,
       })),
-    ...(snapshot?.conversations ?? []).map(({ id, name, preview, unread, participants, recipientlessDraft, draftOnly, pinned, folder, folderReason, unblock, canUnblock }) => ({
+    ...(snapshot?.conversations ?? []).map(({ id, name, preview, unread, participants, recipientlessDraft, draftOnly, pinned, folder, folderReason, unblock, canUnblock, source }) => ({
       id,
       ...displayConversation(name, participants, resolution, id, recipientlessDraft),
+      source,
       preview,
       unread,
       recipientlessDraft,
@@ -5665,9 +5698,10 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   const actorName: ActorName = (actor) => {
     if (actor.sender === "self") return "You";
     if (!actor.senderAddress) return activeDisplay?.name ?? "Someone";
-    if ((active?.participants?.length ?? 0) > 1) return senderLabel(actor.senderAddress, resolution).text;
+    if ((active?.participants?.length ?? 0) > 1) return senderLabel(actor.senderAddress, resolution, actor.senderName).text;
     const contactName = resolution[actor.senderAddress]?.displayName;
     if (contactName) return contactName;
+    if (actor.senderName) return actor.senderName;
     const isSoleParticipant = active?.participants?.length === 1 && active.participants[0] === actor.senderAddress;
     return isSoleParticipant && activeDisplay?.name ? activeDisplay.name : actor.senderAddress;
   };
@@ -5683,10 +5717,11 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       : { kind: "create", phone: address, requestId };
     void openContactTarget(target, "Sender not opened");
   };
-  const addConversationContactAddress = conversationLoaded
+  // Network conversations never use the contact book (spec §5.2): no Add to contacts, no name chooser.
+  const addConversationContactAddress = conversationLoaded && !active?.source
     ? conversationContactAddress({ conversation: active, resolution, books: snapshot?.contactBooks, conflicts: snapshot?.contactNameConflicts })
     : undefined;
-  const chooserAddress = conversationLoaded && !active?.group && active?.participants?.length === 1 ? active.participants[0] : undefined;
+  const chooserAddress = conversationLoaded && !active?.group && !active?.source && active?.participants?.length === 1 ? active.participants[0] : undefined;
   const chooserState = chooserAddress && (snapshot?.contactNameConflicts?.includes(chooserAddress) ? "conflict" : resolution[chooserAddress]?.nameBasis);
   const chooserOpen = nameChooser?.conversationId === active?.id;
   const closeNameChooser = () => {
@@ -5945,7 +5980,17 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     : failedDraftAttachment ? "failed-attachment" as const
     : syncedOffline ? "offline" as const
     : undefined;
-  const statusItems: InlineStatusItem[] = composerStatusItems({
+  const signedOutSource = active?.source;
+  const networkStatusItems: InlineStatusItem[] = networkBlock && signedOutSource ? [{
+    key: "network-signed-out",
+    id: "composer-status-network-signed-out",
+    tone: "warning",
+    message: networkBlock,
+    detail: "Sign in again in Settings, Connected apps, to reply here.",
+    role: "status",
+    actions: [{ id: "network-sign-in-again", label: "Sign in again", onAction: () => openConnectorSignin(signedOutSource) }],
+  }] : [];
+  const statusItems: InlineStatusItem[] = [...networkStatusItems, ...composerStatusItems({
     writesPaused: isWritesPaused(snapshot),
     showUpdateNotice: updateNoticeVisible,
     pendingRecipientReason: effectivePendingRecipient ? pendingRecipientReason : undefined,
@@ -5958,7 +6003,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     mainWindowRecovery: mainWindowRouteRecovery,
     groupItems: groupStatusItems,
     composerFeedback: composerFeedback?.key === slotKey ? composerFeedback : undefined,
-  });
+  })];
   const resolveDraftConflict = async (branchId: string | null): Promise<DraftResolutionResult> => {
     if (resolutionRef.current !== undefined) return { ok: false, message: "A version is already being applied." };
     if (!activeDraftView?.id || !slotKey)
@@ -6127,6 +6172,10 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   };
   const attachPluginFile = (file: File, draftIdentity: DraftIdentity | undefined): boolean => {
     if (!sameDraftIdentity(draftIdentity, latestDraft.current.identity)) return false;
+    if (!features.attachments && active?.source) {
+      setComposerNotice(store.resolve(slotKey ?? ""), networkAttachmentRefusal(active.source.label), "error", "attachment-feedback");
+      return false;
+    }
     void latestAttach.current([file]);
     return true;
   };
@@ -6146,18 +6195,19 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       <Composer
         draft={content.text}
         attachments={attachments}
-        sendSupported={Boolean(slotKey) && (Boolean(active) || legacyNewConversation) && draftHydrated && !draftSubscriptionError && !unavailableReason && !sending && !resolvingDraftConflict && !isWritesPaused(snapshot)}
+        sendSupported={Boolean(slotKey) && (Boolean(active) || legacyNewConversation) && draftHydrated && !draftSubscriptionError && !unavailableReason && !sending && !resolvingDraftConflict && !isWritesPaused(snapshot) && features.send && !networkBlock}
         hideSmsCounter={rcsRoute.current || rcsBlock.kind !== "none"}
         replySlot={replySlot}
         counterPrefix={replyTarget?.quote ? replyCounterPrefix(replyTarget.quote) : undefined}
         onEscapeWhenEmpty={replyTarget && active ? () => cancelReply(replyTarget.selection) : undefined}
         typingSendState={typingSender.state}
-        unavailableReason={isWritesPaused(snapshot) ? UPDATE_SEND_REASON : resolvingDraftConflict ? "resolving draft conflict…" : sending ? "sending…" : draftSubscriptionError ? "draft updates unavailable; retry setup" : composerReadOnly ? "draft is loading" : composerUnavailableReason}
+        unavailableReason={isWritesPaused(snapshot) ? UPDATE_SEND_REASON : networkBlock ? networkBlock : resolvingDraftConflict ? "resolving draft conflict…" : sending ? "sending…" : draftSubscriptionError ? "draft updates unavailable; retry setup" : composerReadOnly ? "draft is loading" : composerUnavailableReason}
         readOnly={composerReadOnly || resolvingDraftConflict || groupLeft}
-        placeholder={composerReadOnly ? "Loading draft…" : undefined}
+        placeholder={composerReadOnly ? "Loading draft…" : active?.source ? networkComposerPlaceholder(title ?? active.name, active.source.label) : undefined}
         onDraftChange={(text) => { typingSender.noteInput(text); edit({ text }); }}
         onSend={() => { typingSender.noteSend(); void send(); }}
-        onAddAttachment={slotKey && !composerReadOnly && !resolvingDraftConflict ? () => void addAttachment() : undefined}
+        onAddAttachment={slotKey && !composerReadOnly && !resolvingDraftConflict && features.attachments ? () => void addAttachment() : undefined}
+        attachTitle={active?.source ? networkAttachTitle(active.source.label) : undefined}
         toolbarActionsSlot={slotKey && !composerReadOnly && !resolvingDraftConflict && pluginComposerEntries.length > 0 ? (
           <ComposerPluginActions
             entries={pluginComposerEntries}
@@ -6172,7 +6222,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
             onRemove={openPluginRemove}
           />
         ) : undefined}
-        onPasteImages={slotKey && !composerReadOnly && !resolvingDraftConflict ? files => void addPastedAttachments(files) : undefined}
+        onPasteImages={slotKey && !composerReadOnly && !resolvingDraftConflict && features.attachments ? files => void addPastedAttachments(files) : undefined}
         onRemoveAttachment={slotKey && !composerReadOnly && !resolvingDraftConflict ? (id) => edit({ attachmentIds: content.attachmentIds.filter((attachmentId) => attachmentId !== id) }) : undefined}
         onRetryAttachment={composerReadOnly || resolvingDraftConflict ? undefined : id => {
           const session = currentSearchSessionKey();
@@ -6246,6 +6296,8 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
         platform={platform}
         gatewaySlot={snapshot ? (headPanel ? (
           <HeadRoutePill content={content} gateways={gateways} accountReadOnly={accountReadOnly} rcsBlock={rcsBlock} />
+        ) : active?.source ? (
+          <NetworkRoute source={active.source} />
         ) : (
           <GatewaySelector
           accountReadOnly={accountReadOnly}
@@ -6368,7 +6420,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       onGoToLatest={goToLatest}
       compactTimestamps={compactTimestamps}
       showSenderAvatars={groupSenderAvatars}
-      onOpenSender={!composerConversation ? openSender : undefined}
+      onOpenSender={!composerConversation && !active?.source ? openSender : undefined}
       senderLocked={!snapshot || snapshot.encryption.state !== "unlocked" || Boolean(appLock?.locked)}
       resolution={resolution}
       showReactions={showReactions}
@@ -6766,7 +6818,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
             )}
             <div className="header-copy">
               <div className="header-copy-details">
-                <div data-header-title-row><b data-header-title title={title}>{revoked ? "Set up Peppy" : title ?? (showSetup ? "Set up Peppy" : "Peppy")}</b>{!recipientHistoryHidden && !revoked && !headPanel && rcsRoute.current && <RcsBadge encryptionReported={active?.rcsEncryption === true} paused={active?.group?.state === "paused"} />}{!recipientHistoryHidden && !revoked && !headPanel && active?.group && !rcsRoute.current && active.group.state !== "withdrawn" && <MmsGroupBadge />}</div>
+                <div data-header-title-row><b data-header-title title={title}>{revoked ? "Set up Peppy" : title ?? (showSetup ? "Set up Peppy" : "Peppy")}</b>{!recipientHistoryHidden && !revoked && !headPanel && rcsRoute.current && <RcsBadge encryptionReported={active?.rcsEncryption === true} paused={active?.group?.state === "paused"} />}{!recipientHistoryHidden && !revoked && !headPanel && active?.group && !rcsRoute.current && active.group.state !== "withdrawn" && <MmsGroupBadge />}{active?.source && <NetworkBadge source={active.source} />}</div>
                 {!recipientHistoryHidden && (active?.group
                   ? <small data-conversation-participants>{groupSubtitle({ name: active.group.name, memberNames: groupMembers(active).map((part) => displayAddressName(part, resolution)) })}</small>
                   : participantsLine && participantsLine !== title && <small data-conversation-participants>{participantsLine}</small>)}
@@ -6802,7 +6854,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
                 <UserPlus size={16} aria-hidden />
               </button>}
               {active?.folder === "spam" && <button id="header-not-spam" aria-label="Not spam" title={isWritesPaused(snapshot) ? UPDATE_PAUSED_DESCRIPTION : snapshot?.encryption.state !== "unlocked" || appLock?.locked ? "Unavailable while locked" : active.folderReason === "blocked" ? "Not spam (unblocks this number on your phone)" : "Not spam"} aria-haspopup={active.folderReason === "blocked" ? "dialog" : undefined} aria-expanded={active.folderReason === "blocked" ? senderUnblockConfirmation?.id === active.id : undefined} aria-controls={active.folderReason === "blocked" && senderUnblockConfirmation?.id === active.id ? "sender-unblock-confirmation" : undefined} aria-describedby={isWritesPaused(snapshot) ? "update-paused-description" : undefined} disabled={isWritesPaused(snapshot) || snapshot?.encryption.state !== "unlocked" || Boolean(appLock?.locked) || Boolean(pendingSenderUnblockId) || Boolean(pendingFolderId)} onClick={event => requestFolderChange(active.id, "inbox", event.currentTarget)}><ShieldCheck size={16} aria-hidden /></button>}
-              {!browserHost && conversationLoaded && (
+              {!browserHost && conversationLoaded && features.popout && (
                 <button id="header-popout-conversation"
                   aria-label={popoutMode === "bubble" ? "Open as chat bubble" : "Open in new window"}
                   title={popoutMode === "bubble" ? "Open as chat bubble" : "Open in new window"}
@@ -6933,6 +6985,8 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
                onTypingShare={changeTypingShare}
                diagnostics={hasDiagnosticsBridge(bridge) ? bridge : undefined}
                 requestedSection={settingsSectionRequested}
+                connectorSigninRequest={connectorSigninRequest}
+                onConnectorSigninRequestHandled={nonce => setConnectorSigninRequest(current => current?.nonce === nonce ? undefined : current)}
                 onRequestedSectionConsumed={() => setSettingsSectionRequested(undefined)}
                 onAddDevice={snapshot?.deviceRole === "owner" ? openAddDevice : undefined}
                 onAccountDeleted={result => {

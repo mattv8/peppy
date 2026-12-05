@@ -13,10 +13,11 @@ use crate::{
     secure_store::SecretStore,
     sync::DownloadRetryState,
 };
+use peppy_client_core::networks::payload::NetworkDirection;
 use peppy_client_core::{
     AttachmentId, AttachmentInfo, Client, ClientConfig, ConversationFolder, ConversationId, Cursor,
     DatabaseKey, DeviceId, DraftId, GatewayRoute, HistoryBlock, MediaCursor, MediaMetadata,
-    Message, MessageId, NativeKeyCache, ReplayProgress, VaultId,
+    Message, MessageId, MessageWindowRequest, NativeKeyCache, ReplayProgress, VaultId,
 };
 use peppy_desktop_api::compose::{self, ComposeError};
 use std::{
@@ -25,7 +26,7 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, OnceLock, Weak,
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -556,6 +557,15 @@ pub(crate) enum AuthorizedBatchError {
     Core(BridgeError),
 }
 
+/// An in-memory draft of a network conversation. It is never persisted and is cleared with the
+/// session. Attachments are refused, so the draft is text plus an optional reply target.
+#[derive(Clone, Debug, Default)]
+struct NetworkDraft {
+    id: String,
+    text: String,
+    revision: u64,
+}
+
 pub struct Session {
     read_authority_gate: Mutex<()>,
     /// Tears the bound plugin host down at this session's transitions (`plugins::lifecycle`).
@@ -604,6 +614,10 @@ pub struct Session {
     pub(crate) draft_push_locks: Mutex<HashMap<DraftId, Weak<tokio::sync::Mutex<()>>>>,
     pub(crate) draft_push_evidence: Mutex<HashMap<DraftId, crate::sync::DraftPushEvidence>>,
     pub(crate) draft_review_offset: std::sync::atomic::AtomicUsize,
+    network_drafts: Mutex<HashMap<ConversationId, NetworkDraft>>,
+    /// Bumped, under the `network_drafts` lock, whenever the drafts are cleared. A save or send
+    /// admitted at an older generation is refused instead of repopulating the drafts.
+    network_draft_generation: AtomicU64,
     #[cfg(test)]
     pub(crate) draft_page_wait: tokio::sync::Notify,
     /// Opt-in test signal for the send lock-wait ordering fixture; `None` keeps the production timer.
@@ -1080,6 +1094,8 @@ pub(crate) fn open_session_with_progress(
         draft_push_locks: Mutex::new(HashMap::new()),
         draft_push_evidence: Mutex::new(HashMap::new()),
         draft_review_offset: std::sync::atomic::AtomicUsize::new(0),
+        network_drafts: Mutex::new(HashMap::new()),
+        network_draft_generation: AtomicU64::new(0),
         #[cfg(test)]
         draft_page_wait: tokio::sync::Notify::new(),
         #[cfg(test)]
@@ -1672,6 +1688,15 @@ impl Session {
 
     /// CAS draft save. Text, recipients, attachments and route are persisted together.
     pub fn save_draft(&self, input: &DraftInput) -> BridgeResult<DraftView> {
+        self.save_draft_as_of(input, self.network_draft_generation())
+    }
+
+    /// `save_draft` for a save admitted at `admitted` (see `network_draft_generation`). A network
+    /// save admitted before a lock or retire is refused instead of repopulating the drafts.
+    pub fn save_draft_as_of(&self, input: &DraftInput, admitted: u64) -> BridgeResult<DraftView> {
+        if let Some(conversation) = self.network_draft_target(&input.conversation_id)? {
+            return self.save_network_draft(conversation, input, admitted);
+        }
         let previous = DraftId::from_str(&input.id)
             .ok()
             .and_then(|id| self.client.compose_draft(id).ok().flatten());
@@ -1749,11 +1774,170 @@ impl Session {
         Ok(())
     }
 
+    /// Whether `conversation` is a network conversation of this vault.
+    fn is_network_conversation(&self, conversation: ConversationId) -> BridgeResult<bool> {
+        self.client
+            .network_conversation_exists(conversation)
+            .map_err(core_error)
+    }
+
+    /// The network conversation named by `conversation_id`, when it is one.
+    pub(crate) fn network_draft_target(
+        &self,
+        conversation_id: &str,
+    ) -> BridgeResult<Option<ConversationId>> {
+        let Ok(conversation) = ConversationId::from_str(conversation_id) else {
+            return Ok(None);
+        };
+        Ok(self
+            .is_network_conversation(conversation)?
+            .then_some(conversation))
+    }
+
+    /// The generation of the in-memory network drafts. Capture it when a save or send is admitted.
+    pub fn network_draft_generation(&self) -> u64 {
+        self.network_draft_generation.load(Ordering::Acquire)
+    }
+
+    fn save_network_draft(
+        &self,
+        conversation: ConversationId,
+        input: &DraftInput,
+        admitted: u64,
+    ) -> BridgeResult<DraftView> {
+        if !input.attachment_ids.is_empty() {
+            return Err(network_attachment_refused());
+        }
+        // The reply target is the composer's send request (`replyTo`), not part of the saved draft.
+        compose::draft_reply_target(input).map_err(compose_error)?;
+        let saved = {
+            let mut drafts = self
+                .network_drafts
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if self.network_draft_generation() != admitted {
+                return Err(session_changed());
+            }
+            let current = drafts.get(&conversation).map_or(0, |draft| draft.revision);
+            if input.expected_revision != current.to_string() {
+                return Err(
+                    BridgeError::new("stale-draft", "The draft changed elsewhere.")
+                        .with_revision(current),
+                );
+            }
+            let id = if input.id.is_empty() {
+                conversation.to_string()
+            } else {
+                input.id.clone()
+            };
+            let draft = NetworkDraft {
+                id,
+                text: input.text.clone(),
+                revision: current + 1,
+            };
+            drafts.insert(conversation, draft.clone());
+            draft
+        };
+        self.notify();
+        Ok(network_draft_view(conversation, &saved))
+    }
+
+    /// The in-memory draft of a network conversation, with its revision. After a send the text is
+    /// empty but the revision stays, so a reload hands the composer the revision for its next save.
+    fn network_draft_snapshot(&self, conversation: ConversationId) -> Option<DraftView> {
+        self.network_drafts
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&conversation)
+            .map(|draft| network_draft_view(conversation, draft))
+    }
+
+    /// Queues the send. The text is the stored draft; the reply target is the send request's own
+    /// `replyTo`, as the composer sent it. The drafts lock is held across the queue, so a lock or
+    /// retire cannot interleave with a send admitted before it.
+    fn send_network_draft(
+        &self,
+        conversation: ConversationId,
+        input: &DraftInput,
+        admitted: u64,
+    ) -> BridgeResult<peppy_desktop_api::SendResultView> {
+        if !input.attachment_ids.is_empty() {
+            return Err(network_attachment_refused());
+        }
+        let reply = compose::draft_reply_target(input).map_err(compose_error)?;
+        let mut drafts = self
+            .network_drafts
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if self.network_draft_generation() != admitted {
+            return Err(session_changed());
+        }
+        let stored = drafts.get(&conversation).cloned().unwrap_or_default();
+        if input.expected_revision != stored.revision.to_string() {
+            return Err(
+                BridgeError::new("stale-draft", "The draft changed elsewhere.")
+                    .with_revision(stored.revision),
+            );
+        }
+        peppy_desktop_api::networks::queue_network_send(
+            &self.client,
+            &conversation.to_string(),
+            &stored.text,
+            reply.map(|id| id.to_string()).as_deref(),
+        )
+        .map_err(core_error)?;
+        // The sent text leaves memory; the revision stays so the next save is a valid CAS.
+        drafts.insert(
+            conversation,
+            NetworkDraft {
+                id: stored.id,
+                text: String::new(),
+                revision: stored.revision + 1,
+            },
+        );
+        drop(drafts);
+        self.notify();
+        self.request_work();
+        Ok(peppy_desktop_api::SendResultView {
+            accepted: true,
+            status: "queued-local",
+            reason: None,
+            revision: Some((stored.revision + 1).to_string()),
+            parts: None,
+            group: None,
+            refused_attachment_ids: None,
+        })
+    }
+
+    /// Drops every in-memory network draft and fences saves and sends admitted before now. Called
+    /// on app lock, sign-out and binding change.
+    pub(crate) fn clear_network_drafts(&self) {
+        let mut drafts = self
+            .network_drafts
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        self.network_draft_generation.fetch_add(1, Ordering::AcqRel);
+        drafts.clear();
+    }
+
     /// Queues locally only after shared composition policy accepts the stored draft.
     pub fn send_draft(
         &self,
         input: &DraftInput,
     ) -> BridgeResult<peppy_desktop_api::SendResultView> {
+        self.send_draft_as_of(input, self.network_draft_generation())
+    }
+
+    /// `send_draft` for a send admitted at `admitted`; a network send admitted before a lock or
+    /// retire is refused.
+    pub fn send_draft_as_of(
+        &self,
+        input: &DraftInput,
+        admitted: u64,
+    ) -> BridgeResult<peppy_desktop_api::SendResultView> {
+        if let Some(conversation) = self.network_draft_target(&input.conversation_id)? {
+            return self.send_network_draft(conversation, input, admitted);
+        }
         let (gateways, known) = self.gateways();
         let result = compose::send_draft(&self.client, input, known.then_some(gateways.as_slice()))
             .map_err(compose_error)?;
@@ -1795,11 +1979,80 @@ impl Session {
             .map_err(core_error)
     }
 
+    /// Moves this device's read watermark of a network conversation to `message_id`. Returns
+    /// whether it advanced; a watermark never moves backwards.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+    pub fn mark_network_read_through(
+        &self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+    ) -> BridgeResult<bool> {
+        let advanced = self
+            .client
+            .set_network_read_watermark(conversation_id, message_id)
+            .map_err(core_error)?;
+        if advanced {
+            self.notify();
+        }
+        Ok(advanced)
+    }
+
     pub fn mark_all_read(&self) -> BridgeResult<String> {
         let batches = self.client.unread_message_batches().map_err(core_error)?;
-        self.apply_read_batches(batches, |batch| self.client.mark_read_batch(batch))
-            .map(|changed| changed.to_string())
-            .map_err(core_error)
+        let carrier = self
+            .apply_read_batches(batches, |batch| self.client.mark_read_batch(batch))
+            .map_err(core_error)?;
+        let network = self.mark_network_conversations_read()?;
+        Ok((carrier + network).to_string())
+    }
+
+    /// Moves each unread network conversation's watermark to its newest message. Returns how many
+    /// watermarks advanced.
+    fn mark_network_conversations_read(&self) -> BridgeResult<u64> {
+        let mut moved = 0;
+        for (conversation, message) in self.network_read_targets()? {
+            if self.mark_network_read_through(conversation, message)? {
+                moved += 1;
+            }
+        }
+        Ok(moved)
+    }
+
+    /// Each unread network conversation in the inbox, with its newest message: the watermarks that
+    /// mark-all moves. Spam and archived conversations stay unread, as carrier mark-all does.
+    fn network_read_targets(&self) -> BridgeResult<Vec<(ConversationId, MessageId)>> {
+        let unread: Vec<ConversationId> = self
+            .client
+            .network_conversations()
+            .map_err(core_error)?
+            .iter()
+            .filter(|view| view.unread_count > 0)
+            .map(|view| view.conversation_id)
+            .collect();
+        let folders = self.pin_states(&unread)?;
+        let inbox: Vec<ConversationId> = unread
+            .into_iter()
+            .filter(|id| {
+                folders
+                    .get(id)
+                    .is_some_and(|(_, folder)| *folder == ConversationFolder::Inbox)
+            })
+            .collect();
+        // The newest (sent, id) of each thread, read in batches. The store's key is the greatest
+        // pair, so ties at the newest time resolve by message id, not by insertion order.
+        let mut targets = Vec::new();
+        for chunk in inbox.chunks(CLIENT_BATCH) {
+            let newest = self
+                .client
+                .network_latest_message_keys(chunk)
+                .map_err(core_error)?;
+            targets.extend(
+                chunk
+                    .iter()
+                    .filter_map(|id| newest.get(id).map(|(_, message)| (*id, *message))),
+            );
+        }
+        Ok(targets)
     }
 
     pub(crate) fn cancel_session(&self) {
@@ -1810,6 +2063,7 @@ impl Session {
                 .unwrap_or_else(|p| p.into_inner());
             self.cancel.cancel();
         }
+        self.clear_network_drafts();
         self.plugin_fence.trip();
     }
 
@@ -1826,6 +2080,7 @@ impl Session {
             });
             self.cancel.cancel();
         }
+        self.clear_network_drafts();
         self.plugin_fence.trip();
     }
 
@@ -1874,7 +2129,10 @@ impl Session {
             .client
             .unread_message_batches()
             .map_err(|e| AuthorizedBatchError::Core(core_error(e)))?;
-        if batches.is_empty() {
+        let network = self
+            .network_read_targets()
+            .map_err(AuthorizedBatchError::Core)?;
+        if batches.is_empty() && network.is_empty() {
             let keys = self
                 .client
                 .key_status()
@@ -1906,7 +2164,7 @@ impl Session {
             on_authorized()
         };
         let mut batch_index = 0;
-        self.apply_read_batches(batches, |batch| {
+        let carrier = self.apply_read_batches(batches, |batch| {
             let keys = self
                 .client
                 .key_status()
@@ -1925,7 +2183,42 @@ impl Session {
             self.client
                 .mark_read_batch(batch)
                 .map_err(|e| AuthorizedBatchError::Core(core_error(e)))
-        })
+        })?;
+        let moved = self.mark_network_targets_authorized(network, &mut still_authorized)?;
+        Ok(carrier + moved)
+    }
+
+    /// Moves network watermarks one at a time, each under the authority gate after a fresh
+    /// authorization check. Returns how many advanced.
+    fn mark_network_targets_authorized(
+        &self,
+        targets: Vec<(ConversationId, MessageId)>,
+        still_authorized: &mut impl FnMut(&peppy_client_core::KeyStatus) -> BridgeResult<bool>,
+    ) -> Result<u64, AuthorizedBatchError> {
+        let mut moved = 0;
+        for (conversation, message) in targets {
+            let keys = self
+                .client
+                .key_status()
+                .map_err(|e| AuthorizedBatchError::Core(core_error(e)))?;
+            let advanced = {
+                let _gate = self
+                    .read_authority_gate
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if !still_authorized(&keys).map_err(AuthorizedBatchError::Core)? {
+                    return Err(AuthorizedBatchError::Unauthorized);
+                }
+                self.client
+                    .set_network_read_watermark(conversation, message)
+                    .map_err(|e| AuthorizedBatchError::Core(core_error(e)))?
+            };
+            if advanced {
+                moved += 1;
+                self.notify();
+            }
+        }
+        Ok(moved)
     }
 
     fn apply_read_batches<E>(
@@ -1969,6 +2262,52 @@ impl Session {
     /// Validates a complete batch before applying any read marks. Composer
     /// ownership loads its transcript exactly once, so mixed-conversation IDs
     /// cannot partially acknowledge messages before the scope error is found.
+    /// The one network thread a batch of message ids belongs to, with the batch's newest message in
+    /// it. `None` when no id is a network message. A batch that mixes network and other messages, or
+    /// spans two threads, is refused.
+    fn network_batch(
+        &self,
+        ids: &[MessageId],
+    ) -> BridgeResult<Option<(ConversationId, MessageId)>> {
+        let mut threads = HashSet::new();
+        let mut carrier = false;
+        for id in ids {
+            match self
+                .client
+                .network_message_conversation(*id)
+                .map_err(core_error)?
+            {
+                Some(thread) => {
+                    threads.insert(thread);
+                }
+                None => carrier = true,
+            }
+        }
+        let Some(thread) = threads.iter().next().copied() else {
+            return Ok(None);
+        };
+        if carrier || threads.len() != 1 {
+            return Err(batch_refused());
+        }
+        let distinct = ids.iter().collect::<HashSet<_>>().len();
+        let window = self
+            .client
+            .load_message_window(MessageWindowRequest::Refresh {
+                conversation_id: thread.to_string(),
+                message_ids: ids.iter().map(MessageId::to_string).collect(),
+            })
+            .map_err(core_error)?;
+        if window.network_messages.len() != distinct {
+            return Err(batch_refused());
+        }
+        let newest = window
+            .network_messages
+            .iter()
+            .max_by_key(|row| watermark_key(row.sent_at_ms, &row.message_id))
+            .ok_or_else(batch_refused)?;
+        Ok(Some((thread, newest.message_id)))
+    }
+
     pub fn mark_seen_scoped(
         &self,
         ids: &[String],
@@ -1987,7 +2326,25 @@ impl Session {
                     .map_err(|_| BridgeError::new("invalid-message", "The message ID is invalid."))
             })
             .collect::<BridgeResult<Vec<_>>>()?;
+        // A network thread is marked by one watermark at its newest message of the batch. The main
+        // window passes no conversation, so the ids themselves name the thread.
+        let network_thread = match conversation {
+            Some(conversation) if !self.is_network_conversation(conversation)? => None,
+            _ => self.network_batch(&parsed)?,
+        };
+        if let Some((thread, newest)) = network_thread {
+            if conversation.is_some_and(|conversation| conversation != thread) {
+                return Err(window_context_refused());
+            }
+            if self.mark_network_read_through(thread, newest)? {
+                self.request_work();
+            }
+            return Ok(());
+        }
         if let Some(conversation) = conversation {
+            if self.is_network_conversation(conversation)? {
+                return Err(window_context_refused());
+            }
             if !self
                 .client
                 .messages_belong_to_conversation(conversation, &parsed)
@@ -2655,6 +3012,21 @@ impl Session {
             .map_err(|_| BridgeError::new("invalid-request", "The conversation ID is invalid."))?;
         let anchor = MessageId::from_str(before_message_id)
             .map_err(|_| BridgeError::new("invalid-request", "The message ID is invalid."))?;
+        if self.is_network_conversation(conversation)? {
+            let window = peppy_desktop_api::networks::network_message_window(
+                &self.client,
+                MessageWindowRequest::Older {
+                    conversation_id: conversation.to_string(),
+                    message_id: anchor.to_string(),
+                },
+            )
+            .map_err(core_error)?;
+            return Ok(HistoryPage {
+                conversation_id: conversation.to_string(),
+                messages: window.messages,
+                has_more: window.has_older,
+            });
+        }
         let page = self
             .client
             .messages_page(conversation, Some(anchor), INITIAL_HISTORY_MESSAGES)
@@ -2672,9 +3044,16 @@ impl Session {
         &self,
         input: peppy_desktop_api::MessageWindowRequestView,
     ) -> BridgeResult<peppy_desktop_api::MessageWindowView<dto::MessageView>> {
+        let request: MessageWindowRequest = input.into();
+        if let Ok(conversation) = ConversationId::from_str(window_conversation(&request)) {
+            if self.is_network_conversation(conversation)? {
+                return peppy_desktop_api::networks::network_message_window(&self.client, request)
+                    .map_err(core_error);
+            }
+        }
         let window = self
             .client
-            .load_message_window(input.into())
+            .load_message_window(request)
             .map_err(core_error)?;
         let mut budget = MAX_PREVIEWS_PER_SNAPSHOT;
         let mut hydration = DeferredHydration::default();
@@ -2698,6 +3077,9 @@ impl Session {
                 "invalid-request",
                 "The media page size is invalid.",
             ));
+        }
+        if self.is_network_conversation(conversation)? {
+            return self.network_media_page(conversation, cursor, limit);
         }
         let page = self
             .client
@@ -2756,6 +3138,141 @@ impl Session {
         Ok(view)
     }
 
+    /// The Media tab's page for a network conversation: the attachments of its messages, newest
+    /// first. Pages are whole messages, so a page can hold more than `limit` items. Previews and
+    /// downloads of network media are not wired yet; each item carries the message's attachment view.
+    fn network_media_page(
+        &self,
+        conversation: ConversationId,
+        cursor: Option<&MediaCursor>,
+        limit: usize,
+    ) -> BridgeResult<peppy_desktop_api::MediaPageView> {
+        let mut before = cursor.map(|cursor| (cursor.sort_at_ms, cursor.local_order));
+        let mut items = Vec::new();
+        let mut next_cursor = None;
+        let mut scanned_pages = 0;
+        'pages: loop {
+            let rows = self
+                .client
+                .network_messages_page(conversation, before, NETWORK_MEDIA_SCAN_PAGE)
+                .map_err(core_error)?;
+            let Some(last) = rows.last() else {
+                break;
+            };
+            let full = rows.len() == NETWORK_MEDIA_SCAN_PAGE as usize;
+            for (index, row) in rows.iter().enumerate() {
+                items.extend(network_media_items(row));
+                if items.len() >= limit {
+                    if index + 1 < rows.len() || full {
+                        next_cursor = Some(network_media_cursor(row, 0));
+                    }
+                    break 'pages;
+                }
+            }
+            if !full {
+                break;
+            }
+            scanned_pages += 1;
+            if scanned_pages == NETWORK_MEDIA_MAX_SCAN_PAGES {
+                next_cursor = Some(network_media_cursor(last, 0));
+                break;
+            }
+            before = Some((last.sent_at_ms, last.local_order));
+        }
+        Ok(peppy_desktop_api::MediaPageView { items, next_cursor })
+    }
+
+    /// The next page of network media strictly newer than `cursor`, oldest first. The page is whole
+    /// messages and stops at the first message that reaches `limit` items; `next_cursor` names it.
+    fn network_media_newer(
+        &self,
+        conversation: ConversationId,
+        cursor: &MediaCursor,
+        limit: usize,
+    ) -> BridgeResult<peppy_desktop_api::MediaPageView> {
+        let window = self
+            .client
+            .load_message_window(MessageWindowRequest::Newer {
+                conversation_id: conversation.to_string(),
+                message_id: cursor.message_id.to_string(),
+            })
+            .map_err(core_error)?;
+        let rows = &window.network_messages;
+        let mut items = Vec::new();
+        let mut next_cursor = None;
+        for (index, row) in rows.iter().enumerate() {
+            items.extend(network_media_items(row));
+            if items.len() >= limit {
+                if index + 1 < rows.len() || window.has_newer {
+                    next_cursor = Some(network_media_cursor(row, 0));
+                }
+                break;
+            }
+        }
+        if items.len() < limit && window.has_newer {
+            next_cursor = rows.last().map(|row| network_media_cursor(row, 0));
+        }
+        Ok(peppy_desktop_api::MediaPageView { items, next_cursor })
+    }
+
+    /// The lightbox window around a network attachment: the attachments of the messages around its
+    /// message. Newer pages continue from `newer_cursor`, the window's newest message.
+    fn network_media_around(
+        &self,
+        conversation: ConversationId,
+        attachment: AttachmentId,
+        message: MessageId,
+    ) -> BridgeResult<peppy_desktop_api::MediaPageAroundView> {
+        let window = self
+            .client
+            .load_message_window(MessageWindowRequest::Around {
+                conversation_id: conversation.to_string(),
+                message_id: message.to_string(),
+            })
+            .map_err(core_error)?;
+        let mut items: Vec<_> = window
+            .network_messages
+            .iter()
+            .flat_map(network_media_items)
+            .collect();
+        let (message_id, attachment_id) = (message.to_string(), attachment.to_string());
+        let target_index = items
+            .iter()
+            .position(|item| item.message_id == message_id && item.attachment.id == attachment_id)
+            .ok_or_else(|| {
+                BridgeError::new("not-found", "The requested stored item was not found.")
+            })?;
+        let newer = items.split_off(target_index + 1);
+        let target = items.pop().ok_or_else(BridgeError::host_state)?;
+        let older = items.into_iter().rev().collect();
+        let older_cursor = window
+            .has_older
+            .then(|| {
+                window
+                    .network_messages
+                    .first()
+                    .map(|row| network_media_cursor(row, 0))
+            })
+            .flatten();
+        // Newer pages start after the window's newest message.
+        let newer_cursor = window
+            .has_newer
+            .then(|| {
+                window
+                    .network_messages
+                    .last()
+                    .map(|row| network_media_cursor(row, 0))
+            })
+            .flatten();
+        Ok(peppy_desktop_api::MediaPageAroundView {
+            target,
+            newer,
+            older,
+            newer_cursor,
+            older_cursor,
+        })
+    }
+
     pub fn media_page_around(
         &self,
         conversation: ConversationId,
@@ -2768,6 +3285,12 @@ impl Session {
                 "invalid-request",
                 "The media page size is invalid.",
             ));
+        }
+        if self.is_network_conversation(conversation)? {
+            let message = message.ok_or_else(|| {
+                BridgeError::new("not-found", "The requested stored item was not found.")
+            })?;
+            return self.network_media_around(conversation, attachment, message);
         }
         let page = match message {
             Some(message) => {
@@ -2794,6 +3317,9 @@ impl Session {
                 "invalid-request",
                 "The media page size is invalid.",
             ));
+        }
+        if self.is_network_conversation(conversation)? {
+            return self.network_media_newer(conversation, cursor, limit);
         }
         let page = self
             .client
@@ -2854,6 +3380,9 @@ impl Session {
             SnapshotScope::Conversation(requested) => Some(requested),
         };
         let conversations = self.client.list_conversations().map_err(core_error)?;
+        let network = self.client.network_conversations().map_err(core_error)?;
+        let network_ids: HashSet<ConversationId> =
+            network.iter().map(|view| view.conversation_id).collect();
         let drafts = self.client.compose_drafts().map_err(core_error)?;
         let (reaction_gateways, _) = self.gateways();
         let drafts_by_conversation: HashMap<ConversationId, _> = drafts
@@ -2864,11 +3393,15 @@ impl Session {
             .iter()
             .map(|c| c.conversation_id)
             .chain(drafts.iter().map(|d| d.conversation_id))
+            .chain(network_ids.iter().copied())
             .collect();
         let explicitly_requested = requested.is_some();
         let requested_id = requested.and_then(|id| ConversationId::from_str(id).ok());
-        let conversation_ids: HashSet<_> =
-            conversations.iter().map(|c| c.conversation_id).collect();
+        let conversation_ids: HashSet<_> = conversations
+            .iter()
+            .map(|c| c.conversation_id)
+            .chain(network_ids.iter().copied())
+            .collect();
         let redirect_target = match requested_id {
             Some(id) if !conversation_ids.contains(&id) => self.redirected_conversation(id)?,
             _ => None,
@@ -2891,6 +3424,7 @@ impl Session {
         } else {
             requested_conversation
                 .or_else(|| conversations.first().map(|c| c.conversation_id))
+                .or_else(|| network.first().map(|view| view.conversation_id))
                 .or_else(|| drafts.first().map(|d| d.conversation_id))
         };
         if let SnapshotScope::Conversation(id) = scope {
@@ -2903,6 +3437,7 @@ impl Session {
         }
         let (mut budget, mut hydration) = (MAX_PREVIEWS_PER_SNAPSHOT, DeferredHydration::default());
         let mut views = Vec::new();
+        let mut established: Vec<EstablishedRow<ConversationView>> = Vec::new();
         for conversation in &conversations {
             if !scope.includes(conversation.conversation_id, active) {
                 continue;
@@ -2983,35 +3518,86 @@ impl Session {
                 &reaction_gateways,
                 draft.and_then(|draft| draft.route.as_ref()),
             );
-            views.push(ConversationView {
-                source: None,
-                id: conversation.conversation_id.to_string(),
-                name,
-                preview,
-                unread: conversation.unread_count,
-                messages: message_views,
-                has_older_messages,
-                participants: reply_context
-                    .as_ref()
-                    .map(|context| context.recipients.clone()),
-                recipientless_draft: false,
-                draft_only,
+            established.push(EstablishedRow {
                 pinned: conversation.pinned,
-                folder: conversation.folder,
-                folder_reason: conversation.folder_reason,
-                unblock: conversation.unblock,
-                can_unblock: conversation.can_unblock,
-                rcs_encryption,
-                rcs_history_gap,
-                group: peppy_desktop_api::conversation_group_view(
-                    &self.client,
-                    conversation.conversation_id,
-                )
-                .map_err(core_error)?,
-                reaction_support: Some(reactions.support),
-                reaction_gateway_id: reactions.gateway_id,
+                own_key: message_activity_ms(last),
+                id: conversation.conversation_id,
+                tie: (0, established.len(), String::new()),
+                view: ConversationView {
+                    source: None,
+                    id: conversation.conversation_id.to_string(),
+                    name,
+                    preview,
+                    unread: conversation.unread_count,
+                    messages: message_views,
+                    has_older_messages,
+                    participants: reply_context
+                        .as_ref()
+                        .map(|context| context.recipients.clone()),
+                    recipientless_draft: false,
+                    draft_only,
+                    pinned: conversation.pinned,
+                    folder: conversation.folder,
+                    folder_reason: conversation.folder_reason,
+                    unblock: conversation.unblock,
+                    can_unblock: conversation.can_unblock,
+                    rcs_encryption,
+                    rcs_history_gap,
+                    group: peppy_desktop_api::conversation_group_view(
+                        &self.client,
+                        conversation.conversation_id,
+                    )
+                    .map_err(core_error)?,
+                    reaction_support: Some(reactions.support),
+                    reaction_gateway_id: reactions.gateway_id,
+                },
             });
         }
+        let network_in_scope: Vec<_> = network
+            .iter()
+            .filter(|view| scope.includes(view.conversation_id, active))
+            .collect();
+        let network_pins = self.pin_states(
+            &network_in_scope
+                .iter()
+                .map(|view| view.conversation_id)
+                .collect::<Vec<_>>(),
+        )?;
+        for network_view in network_in_scope {
+            let account = self
+                .client
+                .network_account(&network_view.network, &network_view.account_id)
+                .map_err(core_error)?;
+            let mut row = peppy_desktop_api::networks::network_conversation_view_with_account(
+                network_view,
+                account.as_ref(),
+            );
+            let (pinned, folder) = network_pins
+                .get(&network_view.conversation_id)
+                .copied()
+                .unwrap_or((false, ConversationFolder::Inbox));
+            row.pinned = pinned;
+            row.folder = folder;
+            if !metadata_only && Some(network_view.conversation_id) == active {
+                let (messages, has_more) =
+                    self.network_newest_history(network_view.conversation_id)?;
+                row.messages = messages;
+                row.has_older_messages = Some(has_more);
+            }
+            // A network row's own key is 0: the batched activity key carries its newest message.
+            established.push(EstablishedRow {
+                pinned,
+                own_key: 0,
+                id: network_view.conversation_id,
+                tie: (1, 0, network_view.conversation_id.to_string()),
+                view: row,
+            });
+        }
+        // Established rows (carrier and network) sort like the carrier list: pinned first, then
+        // newest activity, using the batched activity key from the store.
+        let ids: Vec<ConversationId> = established.iter().map(|row| row.id).collect();
+        let activity = self.activity_keys(&ids)?;
+        views.extend(order_established(established, &activity));
         for draft in drafts
             .iter()
             .filter(|d| !conversation_ids.contains(&d.conversation_id))
@@ -3048,11 +3634,14 @@ impl Session {
                 reaction_gateway_id: None,
             });
         }
-        let draft = active
-            .and_then(|id| drafts_by_conversation.get(&id).copied())
-            .map(|draft| self.draft_view_if_present(draft))
-            .transpose()?
-            .flatten();
+        let draft = match active {
+            Some(id) if network_ids.contains(&id) => self.network_draft_snapshot(id),
+            _ => active
+                .and_then(|id| drafts_by_conversation.get(&id).copied())
+                .map(|draft| self.draft_view_if_present(draft))
+                .transpose()?
+                .flatten(),
+        };
         let pending = self.client.pending_outbox_count().map_err(core_error)? as u64;
         let quarantine = self.client.quarantine_count().map_err(core_error)? as u64;
         let notification_snapshot = self.client.notification_snapshot().map_err(core_error)?;
@@ -3281,6 +3870,218 @@ impl Session {
         }
         self.live_context_wake.notify_one();
     }
+}
+
+/// The newest page of a network conversation, oldest first, and whether older messages exist.
+impl Session {
+    /// The store's activity key for each conversation, batched under the client's cap.
+    fn activity_keys(&self, ids: &[ConversationId]) -> BridgeResult<HashMap<ConversationId, i64>> {
+        let mut keys = HashMap::new();
+        for chunk in ids.chunks(CLIENT_BATCH) {
+            keys.extend(
+                self.client
+                    .conversation_activity_ms(chunk)
+                    .map_err(core_error)?,
+            );
+        }
+        Ok(keys)
+    }
+
+    /// The pin and folder of each conversation, batched under the client's cap.
+    fn pin_states(
+        &self,
+        ids: &[ConversationId],
+    ) -> BridgeResult<HashMap<ConversationId, (bool, ConversationFolder)>> {
+        let mut states = HashMap::new();
+        for chunk in ids.chunks(CLIENT_BATCH) {
+            for (id, pinned, folder) in self
+                .client
+                .conversation_pin_states(chunk)
+                .map_err(core_error)?
+            {
+                states.insert(id, (pinned, folder));
+            }
+        }
+        Ok(states)
+    }
+
+    fn network_newest_history(
+        &self,
+        conversation: ConversationId,
+    ) -> BridgeResult<(Vec<dto::MessageView>, bool)> {
+        let mut rows = peppy_desktop_api::networks::network_message_page(
+            &self.client,
+            &conversation.to_string(),
+            None,
+            u32::try_from(INITIAL_HISTORY_MESSAGES + 1).unwrap_or(u32::MAX),
+        )
+        .map_err(core_error)?;
+        let has_more = rows.len() > INITIAL_HISTORY_MESSAGES;
+        rows.truncate(INITIAL_HISTORY_MESSAGES);
+        rows.reverse();
+        Ok((rows, has_more))
+    }
+}
+
+const NETWORK_MEDIA_SCAN_PAGE: u32 = 100;
+/// Bounds the messages one Media page scans when most of them carry no attachments.
+const NETWORK_MEDIA_MAX_SCAN_PAGES: usize = 10;
+
+/// The Media tab items of one network message: its attachments that carry a media id. An attachment
+/// without one cannot be opened, so it is not listed.
+fn network_media_items(
+    row: &peppy_client_core::networks::store::NetworkMessageView,
+) -> Vec<peppy_desktop_api::MediaPageItemView> {
+    peppy_desktop_api::networks::network_message_view(row)
+        .attachments
+        .into_iter()
+        .enumerate()
+        .filter(|(_, attachment)| AttachmentId::from_str(&attachment.id).is_ok())
+        .map(
+            |(position, attachment)| peppy_desktop_api::MediaPageItemView {
+                message_id: row.message_id.to_string(),
+                sender_address: (row.direction == NetworkDirection::Incoming)
+                    .then(|| row.sender_ref.clone()),
+                timestamp: row.sent_at_ms.to_string(),
+                attachment,
+                media_meta: None,
+                cursor: network_media_cursor(row, position),
+            },
+        )
+        .collect()
+}
+
+fn network_media_cursor(
+    row: &peppy_client_core::networks::store::NetworkMessageView,
+    position: usize,
+) -> peppy_desktop_api::MediaCursorView {
+    peppy_desktop_api::MediaCursorView {
+        sort_at_ms: row.sent_at_ms.to_string(),
+        local_order: row.local_order.to_string(),
+        message_id: row.message_id.to_string(),
+        attachment_position: u32::try_from(position).unwrap_or(u32::MAX),
+    }
+}
+
+/// The read-watermark order of a network message: its send time, then its message id. Client-core
+/// moves a watermark only forward in this order, so the mark targets the greatest pair.
+fn watermark_key(sent_at_ms: i64, message_id: &MessageId) -> (i64, String) {
+    (sent_at_ms, message_id.to_string())
+}
+
+fn window_context_refused() -> BridgeError {
+    BridgeError::new(
+        "window-context",
+        "A composer window can only mark its own conversation messages as seen.",
+    )
+}
+
+fn batch_refused() -> BridgeError {
+    BridgeError::new(
+        "invalid-message",
+        "Mark-seen batches must belong to one network conversation.",
+    )
+}
+
+fn session_changed() -> BridgeError {
+    BridgeError::new(
+        "session-changed",
+        "The session changed before the draft was saved.",
+    )
+}
+
+fn network_attachment_refused() -> BridgeError {
+    BridgeError::new(
+        "invalid-request",
+        "Attachments can't be sent in a network conversation yet.",
+    )
+}
+
+fn network_draft_view(conversation: ConversationId, draft: &NetworkDraft) -> DraftView {
+    DraftView {
+        id: draft.id.clone(),
+        conversation_id: conversation.to_string(),
+        text: draft.text.clone(),
+        recipient_ids: Vec::new(),
+        attachment_ids: Vec::new(),
+        attachments: None,
+        gateway_id: None,
+        sim_id: None,
+        revision: draft.revision.to_string(),
+        group_name: None,
+        sync: None,
+    }
+}
+
+fn window_conversation(request: &MessageWindowRequest) -> &str {
+    match request {
+        MessageWindowRequest::Around {
+            conversation_id, ..
+        }
+        | MessageWindowRequest::Older {
+            conversation_id, ..
+        }
+        | MessageWindowRequest::Newer {
+            conversation_id, ..
+        }
+        | MessageWindowRequest::Refresh {
+            conversation_id, ..
+        } => conversation_id,
+    }
+}
+
+/// The client's batch cap for conversation-id reads.
+const CLIENT_BATCH: usize = 500;
+
+/// One conversation row of the merged list, with the key its own list used as a fallback.
+struct EstablishedRow<T> {
+    pinned: bool,
+    own_key: i64,
+    id: ConversationId,
+    /// Ties on activity: carrier rows keep their list order `(0, index, "")`; network rows sort by
+    /// conversation id `(1, 0, id)`. Carrier rows come before network rows.
+    tie: (u8, usize, String),
+    view: T,
+}
+
+/// A row with its order key: pinned, activity, tie-break, and the row's view.
+type Keyed<T> = (bool, i64, (u8, usize, String), T);
+
+/// Orders carrier and network rows like the carrier list: pinned first, then newest activity. The
+/// activity key is the batched store key (carrier `MAX(sort_at_ms)`, network `MAX(sent_at_ms)`); a
+/// row the batch did not return keeps its own key. Ties break on the conversation id.
+fn order_established<T>(
+    rows: Vec<EstablishedRow<T>>,
+    activity: &HashMap<ConversationId, i64>,
+) -> Vec<T> {
+    let mut keyed: Vec<Keyed<T>> = rows
+        .into_iter()
+        .map(|row| {
+            let key = activity.get(&row.id).copied().unwrap_or(row.own_key);
+            (row.pinned, key, row.tie, row.view)
+        })
+        .collect();
+    keyed.sort_by_key(|(pinned, key, tie, _)| {
+        (
+            std::cmp::Reverse(*pinned),
+            std::cmp::Reverse(*key),
+            tie.clone(),
+        )
+    });
+    keyed.into_iter().map(|(_, _, _, view)| view).collect()
+}
+
+/// The carrier list's activity key: the message's actual send time, else its ordering time.
+fn message_activity_ms(message: Option<&Message>) -> i64 {
+    message
+        .and_then(|message| {
+            message
+                .payload
+                .sent_at_ms
+                .filter(|time| *time > 0)
+                .or(message.payload.ordered_at_ms.filter(|time| *time > 0))
+        })
+        .unwrap_or(0)
 }
 
 fn now_ms() -> i64 {
@@ -4616,5 +5417,135 @@ mod tests {
             Some(RemoteAttachmentStateDto::Available)
         );
         assert_eq!(kept_view.local_available, Some(true));
+    }
+}
+
+#[cfg(test)]
+mod activity_order_tests {
+    use super::*;
+
+    #[test]
+    fn a_legacy_carrier_row_sorts_by_its_stored_key_not_zero() {
+        let legacy = ConversationId::new();
+        let other = ConversationId::new();
+        // The legacy row has no payload timestamps (its own key is 0); the batched activity key is
+        // its stored insertion time, so it sorts above the row whose own key is 100.
+        let activity = HashMap::from([(legacy, 500_i64)]);
+        let ordered = order_established(
+            vec![
+                EstablishedRow {
+                    pinned: false,
+                    own_key: 0,
+                    id: legacy,
+                    tie: (0, 0, String::new()),
+                    view: "legacy",
+                },
+                EstablishedRow {
+                    pinned: false,
+                    own_key: 100,
+                    id: other,
+                    tie: (0, 0, String::new()),
+                    view: "other",
+                },
+            ],
+            &activity,
+        );
+        assert_eq!(ordered, vec!["legacy", "other"]);
+    }
+
+    #[test]
+    fn pinned_rows_lead_then_activity_then_the_carrier_list_order() {
+        let (a, b, pinned) = (
+            ConversationId::new(),
+            ConversationId::new(),
+            ConversationId::new(),
+        );
+        let activity = HashMap::from([(a, 10_i64), (b, 10_i64), (pinned, 1_i64)]);
+        let ordered = order_established(
+            vec![
+                EstablishedRow {
+                    pinned: false,
+                    own_key: 0,
+                    id: a,
+                    tie: (0, 0, String::new()),
+                    view: "a",
+                },
+                EstablishedRow {
+                    pinned: true,
+                    own_key: 0,
+                    id: pinned,
+                    tie: (0, 0, String::new()),
+                    view: "pinned",
+                },
+                EstablishedRow {
+                    pinned: false,
+                    own_key: 0,
+                    id: b,
+                    tie: (0, 1, String::new()),
+                    view: "b",
+                },
+            ],
+            &activity,
+        );
+        assert_eq!(ordered[0], "pinned");
+        // Equal activity: the carrier list order decides (`a` was listed before `b`).
+        assert_eq!(ordered[1..], ["a", "b"]);
+    }
+
+    #[test]
+    fn equal_time_carrier_rows_keep_the_list_order_and_network_ties_sort_by_id() {
+        let (first, second) = (ConversationId::new(), ConversationId::new());
+        let (larger, smaller) = if first > second {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        // The carrier list listed `larger` first; its UUID is the greater one, so a UUID tie-break
+        // would put it second. The list order must win.
+        let activity = HashMap::from([(larger, 7_i64), (smaller, 7_i64)]);
+        let carriers = order_established(
+            vec![
+                EstablishedRow {
+                    pinned: false,
+                    own_key: 0,
+                    id: larger,
+                    tie: (0, 0, String::new()),
+                    view: "carrier-listed-first",
+                },
+                EstablishedRow {
+                    pinned: false,
+                    own_key: 0,
+                    id: smaller,
+                    tie: (0, 1, String::new()),
+                    view: "carrier-listed-second",
+                },
+            ],
+            &activity,
+        );
+        assert_eq!(
+            carriers,
+            vec!["carrier-listed-first", "carrier-listed-second"]
+        );
+
+        let networks = order_established(
+            vec![
+                EstablishedRow {
+                    pinned: false,
+                    own_key: 0,
+                    id: larger,
+                    tie: (1, 0, larger.to_string()),
+                    view: "network-larger-id",
+                },
+                EstablishedRow {
+                    pinned: false,
+                    own_key: 0,
+                    id: smaller,
+                    tie: (1, 0, smaller.to_string()),
+                    view: "network-smaller-id",
+                },
+            ],
+            &activity,
+        );
+        assert_eq!(networks, vec!["network-smaller-id", "network-larger-id"]);
     }
 }

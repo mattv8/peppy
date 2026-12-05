@@ -71,10 +71,15 @@ fn manifest() -> PluginManifest {
 }
 
 fn sandbox(dispatcher: Arc<FakeHost>) -> PluginSandbox {
+    sandbox_with_budget(dispatcher, None)
+}
+
+fn sandbox_with_budget(dispatcher: Arc<FakeHost>, budget: Option<Duration>) -> PluginSandbox {
     PluginSandbox::start(SandboxSpec {
         plugin_id: "com.example.notes".to_owned(),
         instance: 1,
         dispatcher,
+        call_budget: budget,
     })
     .expect("sandbox starts")
 }
@@ -98,7 +103,11 @@ fn inbox(locale: &str) -> RenderContext {
 }
 
 fn started(dispatcher: Arc<FakeHost>) -> PluginSandbox {
-    let sandbox = sandbox(dispatcher);
+    started_with_budget(dispatcher, None)
+}
+
+fn started_with_budget(dispatcher: Arc<FakeHost>, budget: Option<Duration>) -> PluginSandbox {
+    let sandbox = sandbox_with_budget(dispatcher, budget);
     sandbox
         .init(1, &manifest(), PLUGIN_SOURCE)
         .expect("plugin initialises");
@@ -345,9 +354,11 @@ fn huge_return_value_is_invalid_output() {
     ));
 }
 
+/// The memory cap must stop the bomb before the wall budget does. The budget is widened for this
+/// test only, so a loaded machine cannot turn the expected `Memory` into `Timeout`.
 #[test]
 fn memory_bomb_stops_the_sandbox_as_memory() {
-    let sandbox = started(Arc::new(FakeHost::default()));
+    let sandbox = started_with_budget(Arc::new(FakeHost::default()), Some(Duration::from_secs(60)));
     assert_eq!(
         render_stop(sandbox.render(1, inbox("bomb"))),
         StopReason::Memory
@@ -395,6 +406,7 @@ fn host_call_past_the_deadline_stops_the_call() {
         plugin_id: "com.example.notes".to_owned(),
         instance: 1,
         dispatcher: Arc::new(SlowHost),
+        call_budget: None,
     })
     .expect("sandbox starts");
     sandbox.init(1, &manifest(), PLUGIN_SOURCE).expect("init");
@@ -452,6 +464,7 @@ fn forged_result_pointer_is_invalid_output() {
             plugin_id: "com.example.notes".to_owned(),
             instance: 1,
             dispatcher: Arc::new(FakeHost::default()),
+            call_budget: None,
         },
         &guest_module(None, 0x7fff_0000, 16, 0),
     )
@@ -469,6 +482,7 @@ fn forged_result_length_is_invalid_output() {
             plugin_id: "com.example.notes".to_owned(),
             instance: 1,
             dispatcher: Arc::new(FakeHost::default()),
+            call_budget: None,
         },
         &guest_module(None, 1024, 0x7fff_ffff, 0),
     )
@@ -486,6 +500,7 @@ fn forged_negative_status_is_invalid_output() {
             plugin_id: "com.example.notes".to_owned(),
             instance: 1,
             dispatcher: Arc::new(FakeHost::default()),
+            call_budget: None,
         },
         &guest_module(None, 1024, 0, -1),
     )
@@ -530,6 +545,7 @@ fn measure_cold_start_call_latency_and_fuel_rate() {
         plugin_id: "com.example.notes".to_owned(),
         instance: 1,
         dispatcher,
+        call_budget: None,
     })
     .expect("start");
     sandbox.init(1, &manifest(), PLUGIN_SOURCE).expect("init");
@@ -734,6 +750,7 @@ fn blocked_host_call_times_out_and_its_late_write_is_not_observable() {
         dispatcher: Arc::new(LateWriter {
             late_write: Arc::clone(&late_write),
         }),
+        call_budget: None,
     })
     .expect("sandbox starts");
     sandbox.init(1, &manifest(), PLUGIN_SOURCE).expect("init");

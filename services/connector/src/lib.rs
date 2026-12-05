@@ -8,6 +8,7 @@ pub mod executor;
 pub mod http;
 pub mod inbound;
 pub mod login;
+pub mod media;
 pub mod registry;
 pub mod runtime;
 pub mod service;

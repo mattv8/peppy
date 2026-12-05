@@ -391,6 +391,8 @@ mod tests {
                 conversation_id: "network-conversation".into(),
                 network: "whatsapp".into(),
                 account_id: "acct".into(),
+                account_state: None,
+                account_label: None,
             }],
         };
         let view = serde_json::to_value(local_search_page_view(page)).unwrap();

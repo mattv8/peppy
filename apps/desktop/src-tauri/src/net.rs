@@ -250,6 +250,17 @@ impl Api {
         self.json(self.http.get(self.url(path)), cap).await
     }
 
+    /// `timeout` replaces the client's default deadline for this request only.
+    pub async fn get_json_with_timeout<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        cap: usize,
+        timeout: Duration,
+    ) -> Result<T, NetError> {
+        self.json(self.http.get(self.url(path)).timeout(timeout), cap)
+            .await
+    }
+
     pub async fn get_json_200<T: DeserializeOwned>(
         &self,
         path: &str,
@@ -779,6 +790,25 @@ pub mod tests {
         }
         out.extend_from_slice(b"0\r\n\r\n");
         out
+    }
+
+    #[tokio::test]
+    async fn get_json_with_timeout_replaces_the_default_deadline() {
+        // The listener accepts and never answers, so only the per-request deadline can end the call.
+        // The client default is 20 s; this test would hang for that long without the override.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let _held = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let api = Api::new(&origin, "t").unwrap();
+        let started = std::time::Instant::now();
+        let result: Result<serde_json::Value, NetError> = api
+            .get_json_with_timeout("/", 4096, Duration::from_millis(200))
+            .await;
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[tokio::test]

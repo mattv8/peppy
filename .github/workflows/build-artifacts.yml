@@ -486,6 +486,12 @@ jobs:
           $certificate = Import-PfxCertificate -FilePath $path -CertStoreLocation Cert:\CurrentUser\My -Password $password
           Remove-Item -LiteralPath $path -Force
           "PEPPY_WINDOWS_CERT_THUMBPRINT=$($certificate.Thumbprint)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Install plugin guest target
+        shell: bash
+        run: rustup target add wasm32-wasip1
+      - name: Fetch plugin guest sources
+        shell: bash
+        run: cargo fetch --locked --manifest-path crates/plugin-runtime/guest/Cargo.toml
       - name: Build Tauri bundles
         shell: bash
         env:

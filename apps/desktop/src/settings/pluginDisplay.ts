@@ -35,7 +35,7 @@ const READ_ROWS: Record<string, { icon: GrantIcon; title: string; detail: string
   "messages:read:open": { icon: MessageSquareText, title: "The conversation you have open", detail: "Only while one of its views is showing for that conversation." },
   "messages:read:all": { icon: MessageSquareText, title: "All your messages", detail: "Every conversation, including older messages." },
   "contacts:read": { icon: Users, title: "Your contacts", detail: "Names and phone numbers from your synced contact books." },
-  "media:read": { icon: ImageIcon, title: "Photos in your messages", detail: "Images up to 5 MB in conversations it can read." },
+  "media:read": { icon: ImageIcon, title: "Photos in your messages", detail: "Images up to 1 MB in conversations it can read." },
   storage: { icon: Database, title: "Its own saved data on this computer", detail: "Up to 5 MB, encrypted. Deleted when you remove the plugin." },
 };
 

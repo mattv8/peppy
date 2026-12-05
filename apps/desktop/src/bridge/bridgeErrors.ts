@@ -5,10 +5,15 @@ export { errorCode, errorMessage };
 export const FALLBACK_ERROR =
   "The native operation failed. Your edits remain in this window.";
 
-export const errorText = (error: unknown): string =>
-  errorCode(error) === "update-in-progress"
-    ? UPDATE_ERROR
-    : errorMessage(error) ?? FALLBACK_ERROR;
+/** The native side refuses a plain revoke of the connector device; it is turned off in Connected apps. */
+export const CONNECTOR_MANAGED_TEXT = "This device is the Peppy connector. Turn connected apps off in Connected apps instead.";
+
+export const errorText = (error: unknown): string => {
+  const code = errorCode(error);
+  if (code === "update-in-progress") return UPDATE_ERROR;
+  if (code === "connector_managed") return CONNECTOR_MANAGED_TEXT;
+  return errorMessage(error) ?? FALLBACK_ERROR;
+};
 
 export const errorDetail = (
   error: unknown,

@@ -740,7 +740,7 @@ export function validateActionResult(value: unknown): string[] {
       const maxEncoded = Math.ceil(LIMITS.mediaBytes / 3) * 4;
       if (checkString(report, value.bytesBase64, "result.bytesBase64", { max: maxEncoded, pattern: BASE64, patternMessage: "must be base64" })) {
         if (Buffer.from(value.bytesBase64 as string, "base64").length > LIMITS.mediaBytes) {
-          report.add("result.bytesBase64", "decodes to more than 5 MiB");
+          report.add("result.bytesBase64", "decodes to more than 1 MiB");
         }
       }
       break;

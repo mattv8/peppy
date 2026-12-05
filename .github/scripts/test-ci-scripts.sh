@@ -58,7 +58,7 @@ env PATH="$temp_dir/bin:$PATH" RUSTUP_LIST="$toolchains" RUSTUP_REMOVED="$remove
 printf '%s\n' '1.100.0-x86_64-pc-windows-msvc' > "$toolchains"
 expect_failure env PATH="$temp_dir/bin:$PATH" RUSTUP_LIST="$toolchains" RUSTUP_REMOVED="$removed" bash "$cleanup" 1.98.1
 
-scope_cases=(force_full production_push production_reuse schedule docs_only rust_shared rust_mobile rust_desktop rust_browser rust_server android_bindings desktop web android ios mobile_design server build ci unclassified)
+scope_cases=(force_full production_push production_reuse schedule docs_only rust_shared rust_mobile rust_desktop rust_browser rust_server connector android_bindings desktop web android ios mobile_design server build ci unclassified)
 for case_name in "${scope_cases[@]}"; do
   output="$temp_dir/$case_name"
   : > "$output"
@@ -73,6 +73,7 @@ for case_name in "${scope_cases[@]}"; do
     rust_desktop) env GITHUB_OUTPUT="$output" FILTER_RUST_DESKTOP=true "$SCOPE" ;;
     rust_browser) env GITHUB_OUTPUT="$output" FILTER_RUST_BROWSER=true "$SCOPE" ;;
     rust_server) env GITHUB_OUTPUT="$output" FILTER_RUST_SERVER=true "$SCOPE" ;;
+    connector) env GITHUB_OUTPUT="$output" FILTER_CONNECTOR=true "$SCOPE" ;;
     android_bindings) env GITHUB_OUTPUT="$output" FILTER_ANDROID_BINDINGS=true "$SCOPE" ;;
     desktop) env GITHUB_OUTPUT="$output" FILTER_DESKTOP=true "$SCOPE" ;;
     web) env GITHUB_OUTPUT="$output" FILTER_WEB=true "$SCOPE" ;;
@@ -208,6 +209,12 @@ expect_output "$temp_dir/server" 'artifacts_android=false'
 expect_output "$temp_dir/server" 'artifacts_desktop=false'
 expect_output "$temp_dir/server" 'artifacts_ios=false'
 expect_output "$temp_dir/server" 'development_artifacts=false'
+expect_output "$temp_dir/connector" 'rust=true'
+expect_output "$temp_dir/connector" 'integration=true'
+expect_output "$temp_dir/connector" 'connector=true'
+expect_output "$temp_dir/connector" 'container_image=true'
+expect_output "$temp_dir/connector" 'desktop=true'
+expect_output "$temp_dir/rust_server" 'connector=false'
 expect_output "$temp_dir/build" 'rust=false'
 expect_output "$temp_dir/build" 'integration=false'
 expect_output "$temp_dir/build" 'artifacts_android=true'
@@ -235,6 +242,7 @@ gate_env=(
   DESKTOP_UPDATER_RESULT=success DESKTOP_UPDATER_REQUIRED=true
   ANDROID_RESULT=success ANDROID_REQUIRED=true
   GOOGLE_MESSAGES_GO_RESULT=success GOOGLE_MESSAGES_GO_REQUIRED=true
+  CONNECTOR_BRIDGE_RESULT=success CONNECTOR_BRIDGE_REQUIRED=true
   SWIFT_BINDINGS_RESULT=success SWIFT_BINDINGS_REQUIRED=true
   CONTAINER_IMAGE_RESULT=success CONTAINER_IMAGE_REQUIRED=true
   DEVELOPMENT_ARTIFACTS_RESULT=success DEVELOPMENT_ARTIFACTS_REQUIRED=true
@@ -251,7 +259,7 @@ expect_failure env "${gate_env[@]}" RUST_RESULT=invalid "$GATE"
 expect_failure env CHANGES_RESULT=success "$GATE"
 expect_failure env "${gate_env[@]}" CHANGES_RESULT=failure RUST_RESULT=skipped RUST_REQUIRED= "$GATE"
 
-for prefix in INTEGRATION_BUILD INTEGRATION FRONTEND DESKTOP DESKTOP_WINDOWS_BUILD DESKTOP_WINDOWS_CHECK DESKTOP_WINDOWS DESKTOP_UPDATER GOOGLE_MESSAGES_GO DEVELOPMENT_ARTIFACTS; do
+for prefix in INTEGRATION_BUILD INTEGRATION FRONTEND DESKTOP DESKTOP_WINDOWS_BUILD DESKTOP_WINDOWS_CHECK DESKTOP_WINDOWS DESKTOP_UPDATER GOOGLE_MESSAGES_GO CONNECTOR_BRIDGE DEVELOPMENT_ARTIFACTS; do
   env "${gate_env[@]}" "${prefix}_RESULT=skipped" "${prefix}_REQUIRED=false" "$GATE"
   expect_failure env "${gate_env[@]}" "${prefix}_RESULT=skipped" "${prefix}_REQUIRED=true" "$GATE"
   expect_failure env "${gate_env[@]}" "${prefix}_RESULT=failure" "$GATE"
@@ -279,6 +287,15 @@ bash "$SCRIPT_DIR/test-platform-companion-notify.sh"
 bash "$SCRIPT_DIR/test-release-context-guard.sh"
 ruby "$SCRIPT_DIR/test-release-workflows.rb"
 ruby "$SCRIPT_DIR/test-merge-serializer.rb"
+ruby "$SCRIPT_DIR/check-plugin-guest-prereqs.rb"
+plugin_guest_workflows="$temp_dir/plugin-guest-workflows"
+mkdir -p "$plugin_guest_workflows"
+cp "$SCRIPT_DIR/../workflows/"*.yml "$plugin_guest_workflows/"
+grep -vF 'cargo fetch --locked --manifest-path crates/plugin-runtime/guest/Cargo.toml' "$SCRIPT_DIR/../workflows/build-artifacts.yml" > "$plugin_guest_workflows/build-artifacts.yml"
+expect_failure ruby "$SCRIPT_DIR/check-plugin-guest-prereqs.rb" --workflows "$plugin_guest_workflows"
+cp "$SCRIPT_DIR/../workflows/"*.yml "$plugin_guest_workflows/"
+grep -vF 'rustup target add wasm32-wasip1' "$SCRIPT_DIR/../workflows/ci.yml" > "$plugin_guest_workflows/ci.yml"
+expect_failure ruby "$SCRIPT_DIR/check-plugin-guest-prereqs.rb" --workflows "$plugin_guest_workflows"
 python3 "$SCRIPT_DIR/test-container-ci.py"
 python3 "$SCRIPT_DIR/test-ci-reuse.py"
 python3 "$SCRIPT_DIR/test-rust-test-shards.py"

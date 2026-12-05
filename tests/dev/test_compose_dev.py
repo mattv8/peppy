@@ -527,6 +527,45 @@ class ComposeDevelopmentTests(unittest.TestCase):
         self.assertEqual(built.returncode, 0, built.stderr)
         self.assertEqual(json.loads(built.stdout)["services"]["mcp"]["build"]["dockerfile"], "infra/docker/mcp.Dockerfile")
 
+    @unittest.skipUnless(compose, "Docker Compose is unavailable")
+    def test_connector_overlay_isolates_worker_bridge_and_egress(self):
+        result = self.render(
+            "docker-compose.yml", "infra/compose/compose.connector.yml", PEPPY_CONNECTOR_IMAGE="peppy-connector:local"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        services = json.loads(result.stdout)["services"]
+        for name in ("connector", "connector-bridge", "connector-state-init"):
+            with self.subTest(service=name):
+                self.assertEqual(services[name]["image"], "peppy-connector:local")
+                self.assertTrue(services[name]["read_only"])
+                self.assertEqual(services[name].get("cap_drop"), ["ALL"])
+                self.assertNotIn("ports", services[name])
+                self.assertNotIn("build", services[name])
+        self.assertEqual(services["connector"]["user"], "10001:10100")
+        self.assertEqual(services["connector-bridge"]["user"], "10002:10100")
+        self.assertEqual(set(services["connector"]["networks"]), {"connector-api"})
+        self.assertEqual(set(services["connector-bridge"]["networks"]), {"connector-egress"})
+        self.assertTrue(json.loads(result.stdout)["networks"]["connector-api"]["internal"])
+        self.assertIn("connector-api", services["api"]["networks"])
+        self.assertEqual(services["connector-state-init"]["network_mode"], "none")
+
+        unset = self.render("docker-compose.yml", "infra/compose/compose.connector.yml")
+        self.assertNotEqual(unset.returncode, 0)
+
+    def test_connector_bridge_is_health_checked_without_gating_the_api(self):
+        result = self.render(
+            "docker-compose.yml", "infra/compose/compose.connector.yml", PEPPY_CONNECTOR_IMAGE="peppy-connector:local"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        services = json.loads(result.stdout)["services"]
+        self.assertEqual(
+            services["connector-bridge"]["healthcheck"]["test"],
+            ["CMD-SHELL", "test -S /run/peppy-connector/bridge/bridge.sock"],
+        )
+        for name in ("connector", "api"):
+            with self.subTest(service=name):
+                self.assertNotIn("connector-bridge", services[name].get("depends_on", {}))
+
     def test_shell_entrypoints_receive_their_script_as_one_argument(self):
         # Compose splits a string command into argv words, so `sh -c` would run only the first word.
         result = self.render("docker-compose.yml", "infra/compose/compose.mcp.yml", PEPPY_MCP_IMAGE="peppy-mcp:local")

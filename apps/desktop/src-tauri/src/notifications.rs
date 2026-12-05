@@ -479,23 +479,32 @@ fn should_suppress_main_focus(
     }
 }
 
+/// Core's banner kind for a message from a network connector (WhatsApp, fake network). Its
+/// `title` is the conversation title and its `source_name` is the network label.
+const NETWORK_MESSAGE_KIND: &str = "network_message";
+
+/// Carrier and network messages share the message banner rules.
+pub(crate) fn is_message_kind(kind: &str) -> bool {
+    kind == "message" || kind == NETWORK_MESSAGE_KIND
+}
+
 fn allowed(preferences: &NotificationPreferences, candidate: &BannerCandidate) -> bool {
     match candidate.kind.as_str() {
-        "message" => preferences.message_banners,
+        kind if is_message_kind(kind) => preferences.message_banners,
         "notification" => preferences.mirrored_banners,
         _ => false,
     }
 }
 
-/// Only SMS/MMS banners for a conversation with a live chat head are muted. Mirrored app
-/// notifications and other conversations keep their banners.
+/// Only message banners (SMS/MMS and network) for a conversation with a live chat head are
+/// muted. Mirrored app notifications and other conversations keep their banners.
 fn suppressed_by_head(
     preferences: &NotificationPreferences,
     candidate: &BannerCandidate,
     has_head: impl Fn(&str) -> bool,
 ) -> bool {
     preferences.mute_with_heads
-        && candidate.kind == "message"
+        && is_message_kind(&candidate.kind)
         && candidate.conversation_id.as_deref().is_some_and(has_head)
 }
 
@@ -504,6 +513,7 @@ fn banner_text(
     candidate: &BannerCandidate,
 ) -> (String, String) {
     match preferences.preview {
+        // Core composes network titles as "<conversation> · <network label>".
         Preview::Full => (candidate.title.clone(), candidate.body.clone()),
         Preview::Hidden if preferences.show_source => (
             source_or_generic_title(&candidate.kind, candidate.source_name.as_deref()),
@@ -562,6 +572,18 @@ fn banner_effects(candidate: &BannerCandidate) -> (Option<MarkReadTarget>, Optio
                 }),
             )
         }
+        NETWORK_MESSAGE_KIND => (
+            candidate
+                .conversation_id
+                .as_deref()
+                .and_then(|conversation| conversation.parse().ok())
+                .zip(candidate.id.parse().ok())
+                .map(|(conversation_id, message_id)| MarkReadTarget::Network {
+                    conversation_id,
+                    message_id,
+                }),
+            None,
+        ),
         _ => (None, None),
     }
 }
@@ -570,7 +592,7 @@ fn source_or_generic_title(kind: &str, source_name: Option<&str>) -> String {
     if let Some(source_name) = source_name.filter(|name| !name.trim().is_empty()) {
         return source_name.to_owned();
     }
-    if kind == "message" {
+    if is_message_kind(kind) {
         "New message".into()
     } else {
         "New notification".into()
@@ -586,13 +608,21 @@ fn effective_delivery_policy(
     settings: &NotificationSettings,
     app_locked: &impl Fn() -> bool,
 ) -> BridgeResult<(NotificationPreferences, bool)> {
-    let mut preferences = session.delivery_notification_preferences(settings)?;
+    let preferences = session.delivery_notification_preferences(settings)?;
     let locked = app_locked();
+    Ok((locked_preferences(preferences, locked), locked))
+}
+
+/// A locked app shows only the hidden tier, with no source name.
+fn locked_preferences(
+    mut preferences: NotificationPreferences,
+    locked: bool,
+) -> NotificationPreferences {
     if locked {
         preferences.preview = Preview::Hidden;
         preferences.show_source = false;
     }
-    Ok((preferences, locked))
+    preferences
 }
 
 /// Drains only durable live candidates produced by core. A candidate is acknowledged after an OS
@@ -772,8 +802,11 @@ fn drain_with_candidate_delivery(
                 }
                 let (mut title, body) = banner_text(&preferences, &candidate);
                 // Full previews only: a phone-number title may show the contact's name. Hidden
-                // previews stay generic and never resolve names.
-                if matches!(preferences.preview, Preview::Full) {
+                // previews stay generic and never resolve names. Network titles are conversation
+                // titles and are never resolved against the contact book.
+                if matches!(preferences.preview, Preview::Full)
+                    && candidate.kind != NETWORK_MESSAGE_KIND
+                {
                     let source = candidate
                         .notification_target
                         .as_ref()
@@ -1375,6 +1408,158 @@ mod tests {
             dismissible: false,
             mark_read_supported: false,
         }
+    }
+
+    fn network_candidate(body: &str) -> BannerCandidate {
+        BannerCandidate {
+            id: "network-message".into(),
+            kind: "network_message".into(),
+            conversation_id: Some("conversation-family".into()),
+            notification_target: None,
+            title: "Family · WhatsApp".into(),
+            body: body.into(),
+            created_at: 0,
+            source_name: Some("WhatsApp".into()),
+            app_icon_png_base64: None,
+            one_time_code: None,
+            content_sequence: None,
+            dismissible: false,
+            mark_read_supported: false,
+        }
+    }
+
+    fn preferences(preview: Preview, show_source: bool) -> NotificationPreferences {
+        NotificationPreferences {
+            preview,
+            show_source,
+            ..NotificationPreferences::default()
+        }
+    }
+
+    #[test]
+    fn network_full_banner_titles_the_conversation_with_its_network_label() {
+        assert_eq!(
+            banner_text(
+                &preferences(Preview::Full, false),
+                &network_candidate("See you at six")
+            ),
+            ("Family · WhatsApp".into(), "See you at six".into())
+        );
+    }
+
+    #[test]
+    fn network_hidden_banner_shows_no_conversation_title_or_body() {
+        assert_eq!(
+            banner_text(
+                &preferences(Preview::Hidden, false),
+                &network_candidate("See you at six")
+            ),
+            ("New message".into(), String::new())
+        );
+    }
+
+    #[test]
+    fn network_hidden_banner_shows_only_the_network_label_when_source_is_shown() {
+        assert_eq!(
+            banner_text(
+                &preferences(Preview::Hidden, true),
+                &network_candidate("See you at six")
+            ),
+            ("WhatsApp".into(), String::new())
+        );
+    }
+
+    #[test]
+    fn network_placeholders_are_shown_at_full_preview_and_never_at_hidden() {
+        for placeholder in ["Disappearing message", "View-once photo"] {
+            assert_eq!(
+                banner_text(
+                    &preferences(Preview::Full, false),
+                    &network_candidate(placeholder)
+                ),
+                ("Family · WhatsApp".into(), placeholder.into())
+            );
+            assert_eq!(
+                banner_text(
+                    &preferences(Preview::Hidden, false),
+                    &network_candidate(placeholder)
+                ),
+                ("New message".into(), String::new())
+            );
+        }
+    }
+
+    #[test]
+    fn locked_network_banners_drop_to_the_hidden_tier() {
+        let locked = locked_preferences(preferences(Preview::Full, true), true);
+        assert_eq!(locked.preview, Preview::Hidden);
+        assert!(!locked.show_source);
+        assert_eq!(
+            banner_text(&locked, &network_candidate("See you at six")),
+            ("New message".into(), String::new())
+        );
+        assert_eq!(
+            locked_preferences(preferences(Preview::Full, true), false).preview,
+            Preview::Full
+        );
+    }
+
+    #[test]
+    fn network_banners_follow_the_message_banner_switch_not_the_mirrored_one() {
+        let candidate = network_candidate("See you at six");
+        let on = NotificationPreferences {
+            message_banners: true,
+            mirrored_banners: false,
+            ..NotificationPreferences::default()
+        };
+        let off = NotificationPreferences {
+            message_banners: false,
+            mirrored_banners: true,
+            ..NotificationPreferences::default()
+        };
+        assert!(allowed(&on, &candidate));
+        assert!(!allowed(&off, &candidate));
+    }
+
+    #[test]
+    fn network_banners_are_muted_by_chat_heads_like_carrier_messages() {
+        let preferences = NotificationPreferences {
+            mute_with_heads: true,
+            ..NotificationPreferences::default()
+        };
+        let candidate = network_candidate("See you at six");
+        assert!(suppressed_by_head(&preferences, &candidate, |id| {
+            id == "conversation-family"
+        }));
+        assert!(!suppressed_by_head(&preferences, &candidate, |_| false));
+    }
+
+    #[test]
+    fn network_banners_offer_a_network_watermark_mark_read() {
+        use peppy_client_core::{ConversationId, MessageId};
+        let conversation = ConversationId::new();
+        let message = MessageId::new();
+        let mut candidate = network_candidate("See you at six");
+        candidate.id = message.to_string();
+        candidate.conversation_id = Some(conversation.to_string());
+        assert_eq!(
+            banner_effects(&candidate),
+            (
+                Some(MarkReadTarget::Network {
+                    conversation_id: conversation,
+                    message_id: message,
+                }),
+                None
+            )
+        );
+    }
+
+    #[test]
+    fn network_banners_without_valid_ids_offer_no_mark_read() {
+        assert_eq!(
+            banner_effects(&network_candidate("See you at six")),
+            (None, None)
+        );
     }
 
     #[test]

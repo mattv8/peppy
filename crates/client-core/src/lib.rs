@@ -121,6 +121,8 @@ pub use ephemeral_v2::{
     LiveAction, LiveClock, LiveEnableContext, LiveEnableGeneration, LiveError, LiveExecutor,
     LiveOutbound, LiveOutcome, LiveTypingCause, PeerSessionUpdate,
 };
+#[cfg(feature = "test-support")]
+pub use test_support::NetworkSeed;
 mod mcp_commands;
 pub use draft_sync::{
     DraftApplySummary, DraftAttachmentState, DraftConflictVersion, DraftNotice, DraftPush,
@@ -8572,64 +8574,23 @@ impl Client {
 
     /// Deletes an attachment only when no message, acquisition, draft, or contact photo
     /// reference (live, restore window, pending edit, registration, unfinished reclaim) holds it.
+    /// Discards a prepared attachment only when it was never uploaded and nothing references it
+    /// (CORE-FIX-12). The upload-state and reference checks and the discard run under one lock
+    /// acquisition. An uploaded attachment is kept with its descriptor and ciphertext.
+    pub fn discard_unuploaded_attachment(
+        &self,
+        attachment_id: AttachmentId,
+    ) -> Result<DiscardOutcome, Error> {
+        let mut guard = self.lock()?;
+        discard_unuploaded_in(&mut guard, attachment_id)
+    }
+
     pub fn discard_unreferenced_attachment(
         &self,
         attachment_id: AttachmentId,
     ) -> Result<bool, Error> {
         let mut guard = self.lock()?;
-        let cipher_path = media::cipher_path(&guard.media_dir, attachment_id);
-        let tx = guard
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let id = attachment_id.to_string();
-        let referenced: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM message_attachments WHERE attachment_id=? UNION SELECT 1 FROM message_media_meta WHERE thumbnail_attachment_id=? UNION SELECT 1 FROM mms_acquisition_parts WHERE attachment_id=? OR thumbnail_attachment_id=? UNION SELECT 1 FROM compose_drafts WHERE instr(attachment_ids, ?) > 0 UNION SELECT 1 FROM draft_media_references WHERE attachment_id=?)",
-            params![id, id, id, id, id, id], |row| row.get(0),
-        )?;
-        if referenced || contact_media::blocks_discard(&tx, attachment_id)? {
-            return Ok(false);
-        }
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM attachments WHERE attachment_id=?)",
-            [attachment_id.to_string()],
-            |row| row.get(0),
-        )?;
-        if !exists {
-            tx.commit()?;
-            return Ok(false);
-        }
-        // Commit an explicit cleanup intent before removing ciphertext. If deletion fails after
-        // unlinking, this intent survives reopen and excludes the object from reuse and download.
-        tx.execute(
-            "INSERT INTO attachment_cleanup_intents(attachment_id) VALUES(?) ON CONFLICT(attachment_id) DO NOTHING",
-            params![attachment_id.to_string()],
-        )?;
-        tx.execute(
-            "UPDATE attachments SET state=? WHERE attachment_id=?",
-            params![
-                AttachmentState::PendingDownload.code(),
-                attachment_id.to_string()
-            ],
-        )?;
-        tx.commit()?;
-        match std::fs::remove_file(cipher_path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err(Error::Storage),
-        }
-        let tx = guard
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "DELETE FROM attachments WHERE attachment_id=?",
-            params![attachment_id.to_string()],
-        )?;
-        tx.execute(
-            "DELETE FROM attachment_cleanup_intents WHERE attachment_id=?",
-            params![attachment_id.to_string()],
-        )?;
-        tx.commit()?;
-        Ok(true)
+        discard_unreferenced_in(&mut guard, attachment_id)
     }
 
     /// Locally prepared objects referenced by a message or a contact photo and not yet
@@ -9541,6 +9502,128 @@ impl Client {
         advance_processed_frontier(&tx)?;
         tx.commit()?;
         Ok(result)
+    }
+}
+
+/// `discard_unreferenced_attachment` under a lock the caller already holds (CORE-FIX-11), so a
+/// caller can check and discard in one lock acquisition.
+/// True when a message, draft, network slot or link references the attachment, or contact
+/// media blocks its discard. Shared by the generic discard and the unuploaded discard (CORE-FIX-12).
+fn retained_by_reference(conn: &Connection, attachment_id: AttachmentId) -> Result<bool, Error> {
+    let id = attachment_id.to_string();
+    let referenced: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM message_attachments WHERE attachment_id=? UNION SELECT 1 FROM message_media_meta WHERE thumbnail_attachment_id=? UNION SELECT 1 FROM mms_acquisition_parts WHERE attachment_id=? OR thumbnail_attachment_id=? UNION SELECT 1 FROM compose_drafts WHERE instr(attachment_ids, ?) > 0 UNION SELECT 1 FROM draft_media_references WHERE attachment_id=? UNION SELECT 1 FROM network_attachment_refs WHERE attachment_id=? UNION SELECT 1 FROM network_media_local WHERE prepared_attachment_id=?)",
+        params![id, id, id, id, id, id, id, id], |row| row.get(0),
+    )?;
+    Ok(referenced || contact_media::blocks_discard(conn, attachment_id)?)
+}
+
+pub(crate) fn discard_unreferenced_in(
+    store: &mut Store,
+    attachment_id: AttachmentId,
+) -> Result<bool, Error> {
+    let cipher_path = media::cipher_path(&store.media_dir, attachment_id);
+    let tx = store
+        .conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if retained_by_reference(&tx, attachment_id)? {
+        return Ok(false);
+    }
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM attachments WHERE attachment_id=?)",
+        [attachment_id.to_string()],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        tx.commit()?;
+        return Ok(false);
+    }
+    // Commit an explicit cleanup intent before removing ciphertext. If deletion fails after
+    // unlinking, this intent survives reopen and excludes the object from reuse and download.
+    tx.execute(
+        "INSERT INTO attachment_cleanup_intents(attachment_id) VALUES(?) ON CONFLICT(attachment_id) DO NOTHING",
+        params![attachment_id.to_string()],
+    )?;
+    tx.execute(
+        "UPDATE attachments SET state=? WHERE attachment_id=?",
+        params![
+            AttachmentState::PendingDownload.code(),
+            attachment_id.to_string()
+        ],
+    )?;
+    tx.commit()?;
+    match std::fs::remove_file(cipher_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(Error::Storage),
+    }
+    let tx = store
+        .conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "DELETE FROM attachments WHERE attachment_id=?",
+        params![attachment_id.to_string()],
+    )?;
+    tx.execute(
+        "DELETE FROM attachment_cleanup_intents WHERE attachment_id=?",
+        params![attachment_id.to_string()],
+    )?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// The result of `discard_unuploaded_attachment`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiscardOutcome {
+    /// Never uploaded and unreferenced: the ciphertext and row were removed.
+    Discarded,
+    /// No such attachment (already discarded, or never prepared).
+    AlreadyGone,
+    /// Uploaded (a remote id or the `uploaded` state): kept untouched.
+    KeptUploaded,
+    /// Referenced by a message, draft, network slot or link, or blocked by contact media.
+    KeptReferenced,
+}
+
+/// `discard_unuploaded_attachment` under a lock the caller holds. The upload state is rechecked
+/// here, under the same lock as the reference check and the discard, so an upload recorded after
+/// the caller decided cannot be discarded.
+pub(crate) fn discard_unuploaded_in(
+    store: &mut Store,
+    attachment_id: AttachmentId,
+) -> Result<DiscardOutcome, Error> {
+    let Some(row) = attachment_row(&store.conn, attachment_id)? else {
+        return Ok(DiscardOutcome::AlreadyGone);
+    };
+    if retained_by_reference(&store.conn, attachment_id)? {
+        return Ok(DiscardOutcome::KeptReferenced);
+    }
+    // Uploaded means evidence of an upload: a remote object id, or the uploaded state. A discard
+    // interrupted after its intent committed leaves no remote id and the state it set, so the
+    // intent itself identifies that case.
+    let intent: bool = store.conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM attachment_cleanup_intents WHERE attachment_id=?)",
+        [attachment_id.to_string()],
+        |row| row.get(0),
+    )?;
+    let uploaded = row.remote_object_id.is_some()
+        || matches!(
+            row.state,
+            AttachmentState::Uploaded | AttachmentState::Available
+        );
+    if uploaded || !(row.state == AttachmentState::PendingUpload || intent) {
+        return Ok(DiscardOutcome::KeptUploaded);
+    }
+    // Resuming an interrupted discard, or a fresh one: the same file-then-row discard. A missing
+    // ciphertext means there was nothing left to remove.
+    let had_ciphertext = media::cipher_path(&store.media_dir, attachment_id).exists();
+    if !discard_unreferenced_in(store, attachment_id)? {
+        return Ok(DiscardOutcome::KeptReferenced);
+    }
+    if had_ciphertext {
+        Ok(DiscardOutcome::Discarded)
+    } else {
+        Ok(DiscardOutcome::AlreadyGone)
     }
 }
 
@@ -12218,6 +12301,7 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
     sms_acquisition::initialize(conn)?;
     draft_sync::initialize_review_evidence(conn)?;
     attachment_retention::initialize(conn)?;
+    networks::schema::ensure_attachment_refs(conn)?;
     mcp_commands::initialize(conn)?;
     rcs_mirror::initialize(conn)?;
     conn.execute_batch(

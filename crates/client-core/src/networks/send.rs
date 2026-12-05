@@ -149,6 +149,67 @@ impl Client {
         Ok(jobs)
     }
 
+    /// Requests this connector may take an attempt at now, oldest first, at most `limit`. First it
+    /// settles, as `not_sent{expired}`, the open unattempted requests that are now outside their
+    /// window or on a retired epoch, so a request that expired while the connector was offline
+    /// does not stay `sending` until a restart. Attempted requests are never settled here. Lists
+    /// open, unattempted, unexpired requests on the active epoch that were not learned from a
+    /// snapshot. `begin_network_send_attempt` still makes the decision. Empty while a restored
+    /// gateway holds the restore guard.
+    pub fn sendable_network_send_requests(&self, limit: usize) -> Result<Vec<String>, Error> {
+        let mut guard = self.lock()?;
+        ensure_recovery_complete(&guard)?;
+        let (conn, ctx) = guard.parts();
+        let epoch = active_epoch(&ctx)?;
+        if crate::restore_guarded(conn)? {
+            return Ok(Vec::new());
+        }
+        let now = notifications::now_ms();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        expire_stale_requests(&tx, &ctx, epoch, now)?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let sendable = tx.prepare(
+            "SELECT r.request_id FROM network_send_requests r
+             WHERE r.connector_device_id=? AND r.state='sending' AND r.from_snapshot=0 AND r.key_epoch=?
+             AND r.requested_at_ms>? AND r.requested_at_ms<=?
+             AND NOT EXISTS(SELECT 1 FROM network_send_attempts a WHERE a.request_id=r.request_id)
+             ORDER BY r.requested_at_ms,r.rowid LIMIT ?",
+        )?
+        .query_map(
+            params![
+                ctx.device_id.to_string(),
+                epoch,
+                now - NETWORK_SEND_TTL_MS,
+                now + NETWORK_SEND_SKEW_MS,
+                limit
+            ],
+            |row| row.get(0),
+        )?
+        .collect::<Result<Vec<String>, _>>()?;
+        tx.commit()?;
+        Ok(sendable)
+    }
+
+    /// The conversation ref and remote id of a stored message, for a reply quote. `None` when the
+    /// message is not stored in `conversation_id`.
+    pub fn network_message_remote_ref(
+        &self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+    ) -> Result<Option<(String, String)>, Error> {
+        let mut guard = self.lock()?;
+        let (conn, _ctx) = guard.parts();
+        conn.query_row(
+            "SELECT c.remote_ref, m.remote_id FROM network_messages m
+             JOIN network_conversations c ON c.conversation_id=m.conversation_id
+             WHERE m.message_id=? AND m.conversation_id=?",
+            params![message_id.to_string(), conversation_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(Error::from)
+    }
+
     /// Takes the one attempt for a request, or refuses it. The attempt is durable before this
     /// returns. An attempt left open by a crash is settled `unknown` by `pending_network_send_jobs`
     /// and is never retried.

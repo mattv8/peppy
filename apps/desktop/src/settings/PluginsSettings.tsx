@@ -91,21 +91,23 @@ function PluginRow({ plugin, busy, rowError, onToggle, onReload, onDetails, onAd
         {stopped && (
           <button id={`plugin-reload-${dom}`} type="button" className="secondary-button" aria-describedby={statusId} aria-busy={busy || undefined} onClick={() => onReload(plugin)}>Reload</button>
         )}
-        <span className="settings-switch">
-          <input
-            id={`plugin-enabled-${dom}`}
-            type="checkbox"
-            role="switch"
-            checked={on}
-            aria-label={`${plugin.name} on`}
-            aria-disabled={busy || approval || undefined}
-            aria-busy={busy || undefined}
-            onChange={event => {
-              if (!busy && !approval) onToggle(plugin, event.target.checked);
-            }}
-          />
-          <span aria-hidden />
-        </span>
+        {!approval && (
+          <span className="settings-switch">
+            <input
+              id={`plugin-enabled-${dom}`}
+              type="checkbox"
+              role="switch"
+              checked={on}
+              aria-label={`${plugin.name} on`}
+              aria-disabled={busy || undefined}
+              aria-busy={busy || undefined}
+              onChange={event => {
+                if (!busy) onToggle(plugin, event.target.checked);
+              }}
+            />
+            <span aria-hidden />
+          </span>
+        )}
         <button
           id={`plugin-details-open-${dom}`}
           type="button"
@@ -449,6 +451,7 @@ export function PluginsSettings({ plugins, locked, pluginRequest }: PluginsSetti
         <PluginInstallConsent
           preview={consent}
           install={plugins.install}
+          installedIconDataUrl={plugins.plugins.find(plugin => plugin.id === consent.manifest.id)?.iconDataUrl}
           opener={addRef}
           onInstalled={summary => {
             setStatus(consent.kind === "update" ? `${summary.name} updated to ${summary.version}.` : `${summary.name} added.`);

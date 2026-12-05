@@ -356,6 +356,18 @@ describe("ConversationList interactions", () => {
     expect(onSelect).toHaveBeenCalledOnce();
   });
 
+  it("marks a network row with its network and offers no popout", () => {
+    const network = { id: "wa-family", name: "Rivera family", preview: "Dad: Who's bringing dessert?", unread: 0, source: { kind: "network" as const, network: "whatsapp", accountId: "acct-1", label: "WhatsApp" } };
+    const { container } = render(<ConversationList conversations={[...threads, network]} selectedId="" onSelect={() => {}} onPopout={() => {}} />);
+    const marker = container.querySelector<HTMLElement>('[data-conversation-row="wa-family"] .conversation-network-marker');
+    expect(marker).toHaveAttribute("data-network-marker", "whatsapp");
+    expect(marker).toHaveAttribute("role", "img");
+    expect(marker).toHaveAttribute("aria-label", "WhatsApp");
+    expect(container.querySelector('[data-conversation-row="wa-family"] [data-popout-conversation-id]')).toBeNull();
+    expect(container.querySelector('[data-conversation-row="conv-a"] [data-popout-conversation-id]')).not.toBeNull();
+    expect(container.querySelector('[data-conversation-row="conv-a"] .conversation-network-marker')).toBeNull();
+  });
+
   it("labels popout actions for the selected popout mode", () => {
     const { rerender } = render(<ConversationList conversations={threads} selectedId="conv-a" onSelect={() => {}} onPopout={() => {}} />);
 

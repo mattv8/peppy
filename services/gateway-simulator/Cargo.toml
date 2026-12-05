@@ -26,6 +26,10 @@ tokio = { workspace = true, features = ["fs", "io-util", "sync", "time"] }
 tokio-tungstenite.workspace = true
 tokio-util = { workspace = true, features = ["io"] }
 
+[features]
+# Test seams for the connector's recovery tests. Enabled by the connector's test-support feature.
+test-support = []
+
 [dev-dependencies]
 axum.workspace = true
 peppy-server = { path = "../server", version = "0.1.0" }

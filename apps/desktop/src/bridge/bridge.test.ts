@@ -528,7 +528,8 @@ describe("fixture draft saves", () => {
   });
 
   it("marks every fixture conversation unread count once", async () => {
-    expect(await fixtureBridge.mark_all_read()).toBe("2");
+    // Aurora Chen 2, Ana Ruiz 2 and Weekend plans 5 are unread in the default fixture.
+    expect(await fixtureBridge.mark_all_read()).toBe("9");
     expect(await fixtureBridge.mark_all_read()).toBe("0");
     const state = await fixtureBridge.load_state();
     expect(state.conversations.every(conversation => conversation.unread === 0)).toBe(true);

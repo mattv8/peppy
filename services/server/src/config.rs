@@ -217,7 +217,12 @@ impl Config {
                         message: "must be an HTTP(S) origin".into(),
                     });
                 }
-                if production && url.scheme() != "https" && !is_loopback_host(&url) {
+                let internal_host =
+                    get("PEPPY_CONNECTOR_WORKER_INTERNAL_HOST").filter(|value| !value.is_empty());
+                if production
+                    && url.scheme() != "https"
+                    && !is_private_worker_host(&url, internal_host.as_deref())
+                {
                     return Err(ConfigError::InsecureProductionUrl {
                         name: "PEPPY_CONNECTOR_WORKER_URL",
                     });
@@ -458,13 +463,19 @@ fn public_url(
     Ok(Some(url))
 }
 
-/// Loopback worker hosts may use plaintext HTTP even in production: the traffic never leaves the
-/// machine. Every other origin must use HTTPS there, so the control token is never sent in clear.
-fn is_loopback_host(url: &Url) -> bool {
+/// Worker hosts that may use plaintext HTTP even in production: loopback, whose traffic never
+/// leaves the machine, and the one internal service name the operator declares in
+/// `PEPPY_CONNECTOR_WORKER_INTERNAL_HOST` (the compose overlay sets `connector`, on an internal-only
+/// network). Hostname shape alone proves nothing about locality, so every other origin must use
+/// HTTPS there, and the control token is never sent in clear across a network.
+fn is_private_worker_host(url: &Url, internal_host: Option<&str>) -> bool {
     match url.host() {
         Some(url::Host::Ipv4(address)) => address.is_loopback(),
         Some(url::Host::Ipv6(address)) => address.is_loopback(),
-        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Domain(domain)) => {
+            domain.eq_ignore_ascii_case("localhost")
+                || internal_host.is_some_and(|host| domain.eq_ignore_ascii_case(host))
+        }
         None => false,
     }
 }
@@ -693,6 +704,38 @@ mod tests {
         assert!(config.connector_worker_url.is_some());
         let config = Config::from_get(with_worker("http://[::1]:9100/")).unwrap();
         assert!(config.connector_worker_url.is_some());
+        // Hostname shape proves nothing about locality: a bare name may resolve anywhere through a
+        // search domain, so it is refused unless the operator names it as the internal host.
+        for routable in [
+            "http://connector:8092/",
+            "http://untrusted:8092/",
+            "http://connector.example.test:8092/",
+            "http://connector.:8092/",
+        ] {
+            let error = Config::from_get(with_worker(routable)).unwrap_err();
+            assert!(
+                matches!(error, ConfigError::InsecureProductionUrl { .. }),
+                "{routable}"
+            );
+        }
+        let with_internal_host = |url: &'static str| {
+            move |name: &str| match name {
+                "PEPPY_CONNECTOR_WORKER_INTERNAL_HOST" => Some("connector".into()),
+                _ => with_worker(url)(name),
+            }
+        };
+        let config = Config::from_get(with_internal_host("http://connector:8092/")).unwrap();
+        assert!(config.connector_worker_url.is_some());
+        for other in [
+            "http://untrusted:8092/",
+            "http://connector.example.test:8092/",
+        ] {
+            let error = Config::from_get(with_internal_host(other)).unwrap_err();
+            assert!(
+                matches!(error, ConfigError::InsecureProductionUrl { .. }),
+                "{other}"
+            );
+        }
     }
 
     #[test]

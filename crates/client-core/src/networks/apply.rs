@@ -6,13 +6,14 @@
 
 use super::payload::{
     NetworkAccountState, NetworkAttachmentState, NetworkConnectorRegistered, NetworkConversation,
-    NetworkMessage, NetworkMessageUpdate, NetworkReactions, NetworkReadWatermark,
-    NetworkRecordsCapability, NetworkSendOutcome, NetworkSendRequest, NetworkSendResult,
+    NetworkDirection, NetworkMessage, NetworkMessageUpdate, NetworkPlaceholder, NetworkReactions,
+    NetworkReadWatermark, NetworkRecordsCapability, NetworkSendOutcome, NetworkSendRequest,
+    NetworkSendResult,
 };
 use super::store::{
     APPLY_FUTURE_LIMIT_MS, authorizing_registration, is_future, newer_than, wire_string,
 };
-use crate::{Error, PrivatePayload};
+use crate::{Error, PrivatePayload, notifications};
 use peppy_domain::DeviceId;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -64,7 +65,7 @@ pub(crate) fn record(
         }
         PrivatePayload::NetworkAccountState(p) => account_state(conn, p, &who, sequence, cursor)?,
         PrivatePayload::NetworkConversation(p) => conversation(conn, p, &who, sequence, cursor)?,
-        PrivatePayload::NetworkMessage(p) => message(conn, p, &who, cursor)?,
+        PrivatePayload::NetworkMessage(p) => message(conn, p, &who, cursor, historical)?,
         PrivatePayload::NetworkMessageUpdate(p) => message_update(conn, p, &who, sequence, cursor)?,
         PrivatePayload::NetworkReactions(p) => reactions(conn, p, &who, sequence, cursor)?,
         PrivatePayload::NetworkReadWatermark(p) => read_watermark(conn, p, &who, sequence)?,
@@ -210,6 +211,7 @@ fn message(
     payload: &NetworkMessage,
     producer: &str,
     cursor: i64,
+    historical: bool,
 ) -> Result<Outcome, Error> {
     if payload.validate().is_err() {
         return Ok(Outcome::Invalid);
@@ -264,6 +266,7 @@ fn message(
     if inserted == 0 {
         return Ok(Outcome::Ignored);
     }
+    sync_attachment_refs(conn, &payload.message_id.to_string())?;
     if let Some(request_id) = payload.request_id {
         conn.execute(
             "UPDATE network_send_requests SET state='sent',remote_id=?,updated_at_ms=? \
@@ -276,7 +279,66 @@ fn message(
             ],
         )?;
     }
+    if !historical && !payload.imported && payload.direction == NetworkDirection::Incoming {
+        queue_banner(conn, payload)?;
+    }
     Ok(Outcome::Applied)
+}
+
+/// Queues the live banner for an incoming network message. Its title is the conversation title
+/// (or "New message" while the conversation row is compacted away) and the network label. Stale
+/// messages queue nothing, as carrier messages do. The body is the copy for placeholders.
+fn queue_banner(conn: &Connection, message: &NetworkMessage) -> Result<(), Error> {
+    if !notifications::banner_is_fresh(Some(message.sent_at_ms), notifications::now_ms()) {
+        return Ok(());
+    }
+    let conversation_title: Option<String> = conn
+        .query_row(
+            "SELECT title FROM network_conversations WHERE conversation_id=?",
+            [message.conversation_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let title = notifications::network_banner_title(
+        conversation_title.as_deref().unwrap_or("New message"),
+        &network_label(&message.network),
+    );
+    conn.execute(
+        "INSERT OR IGNORE INTO banner_candidates(id,kind,conversation_id,title,body,created_at) \
+         VALUES(?, 'network_message', ?, ?, ?, ?)",
+        params![
+            message.message_id.to_string(),
+            message.conversation_id.to_string(),
+            title,
+            banner_body(message),
+            notifications::now_ms(),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Placeholders never carry content, so their banner body is fixed copy.
+fn banner_body(message: &NetworkMessage) -> String {
+    match message.placeholder {
+        NetworkPlaceholder::None => message.body.clone(),
+        NetworkPlaceholder::Disappearing => "Disappearing message".into(),
+        NetworkPlaceholder::ViewOnce => "View-once photo".into(),
+        NetworkPlaceholder::Unsupported => "Unsupported message".into(),
+    }
+}
+
+/// The user-facing name of a network id, as shown in banner titles.
+pub(crate) fn network_label(network: &str) -> String {
+    match network {
+        "whatsapp" => "WhatsApp".into(),
+        other => {
+            let mut chars = other.chars();
+            chars
+                .next()
+                .map(|first| first.to_uppercase().chain(chars).collect())
+                .unwrap_or_default()
+        }
+    }
 }
 
 /// Last-writer-wins per message by `(updated_at_ms, producer, sequence)`. Only the base message's
@@ -358,6 +420,7 @@ fn message_update(
             "UPDATE network_messages SET body='',attachments_json='[]',deleted=1,update_at_ms=?,update_producer_device_id=?,update_sequence=? WHERE message_id=?",
             params![payload.updated_at_ms, producer, sequence, payload.message_id.to_string()],
         )?;
+        sync_attachment_refs(conn, &payload.message_id.to_string())?;
         return Ok(Outcome::Applied);
     }
     let mut attachments: Vec<StoredAttachment> =
@@ -388,7 +451,59 @@ fn message_update(
             payload.message_id.to_string()
         ],
     )?;
+    sync_attachment_refs(conn, &payload.message_id.to_string())?;
     Ok(Outcome::Applied)
+}
+
+/// Makes `network_attachment_refs` match one message's live attachments: a non-deleted message's
+/// slots that name an attachment. Only the rows that differ change. A removed or replaced
+/// reference is deleted first, which enqueues its retention candidate (`network_attachment_ref_
+/// candidate_delete`); an added one is then inserted. Called after every write that can change
+/// `attachments_json` or `deleted`.
+pub(crate) fn sync_attachment_refs(conn: &Connection, message_id: &str) -> Result<(), Error> {
+    let live: Option<(bool, String)> = conn
+        .query_row(
+            "SELECT deleted,attachments_json FROM network_messages WHERE message_id=?",
+            [message_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let desired: Vec<(i64, String)> = match live {
+        Some((false, json)) => {
+            let attachments: Vec<StoredAttachment> =
+                serde_json::from_str(&json).map_err(|_| Error::Database)?;
+            attachments
+                .into_iter()
+                .filter_map(|item| {
+                    item.attachment_id
+                        .map(|attachment_id| (i64::from(item.slot), attachment_id))
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    let current: Vec<(i64, String)> = conn
+        .prepare("SELECT slot,attachment_id FROM network_attachment_refs WHERE message_id=?")?
+        .query_map([message_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (slot, attachment_id) in &current {
+        if !desired.contains(&(*slot, attachment_id.clone())) {
+            conn.execute(
+                "DELETE FROM network_attachment_refs WHERE message_id=? AND slot=?",
+                params![message_id, slot],
+            )?;
+        }
+    }
+    for (slot, attachment_id) in &desired {
+        if !current.contains(&(*slot, attachment_id.clone())) {
+            conn.execute(
+                "INSERT INTO network_attachment_refs(message_id,slot,attachment_id) VALUES(?,?,?)
+                 ON CONFLICT(message_id,slot) DO UPDATE SET attachment_id=excluded.attachment_id",
+                params![message_id, slot, attachment_id],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Full-set last-writer-wins per message, from the message's own producer (B1), while authorized
@@ -911,6 +1026,103 @@ mod tests {
             Outcome::Applied
         );
         assert_eq!(f.count("SELECT COUNT(*) FROM network_messages"), 1);
+    }
+
+    const NETWORK_BANNERS: &str =
+        "SELECT COUNT(*) FROM banner_candidates WHERE kind='network_message'";
+
+    /// Applies a registered connector's conversation and one message sent now, edited by `edit`.
+    /// Returns the fixture and the connector, which produced the records.
+    fn banner_fixture(
+        edit: impl FnOnce(&mut NetworkMessage),
+        historical: bool,
+    ) -> (Fixture, DeviceId) {
+        let f = fixture();
+        let desktop = DeviceId::new();
+        let connector = DeviceId::new();
+        f.apply(registration(connector, &["whatsapp"], false, 1), desktop, 1);
+        let conv = conversation("chat", "Family", 10);
+        f.apply(
+            PrivatePayload::NetworkConversation(conv.clone()),
+            connector,
+            2,
+        );
+        let mut inbound = message(&conv, "m1");
+        inbound.sent_at_ms = crate::notifications::now_ms();
+        edit(&mut inbound);
+        f.apply_at(
+            PrivatePayload::NetworkMessage(inbound),
+            connector,
+            3,
+            1,
+            historical,
+        );
+        (f, connector)
+    }
+
+    #[test]
+    fn a_live_incoming_network_message_queues_one_titled_banner_candidate() {
+        let (f, _) = banner_fixture(|_| {}, false);
+        assert_eq!(f.count(NETWORK_BANNERS), 1);
+        assert_eq!(
+            f.text("SELECT title FROM banner_candidates"),
+            "Family · WhatsApp"
+        );
+        assert_eq!(f.text("SELECT body FROM banner_candidates"), "hi");
+    }
+
+    #[test]
+    fn imported_historical_and_outgoing_network_messages_queue_no_banner() {
+        assert_eq!(
+            banner_fixture(|m| m.imported = true, false)
+                .0
+                .count(NETWORK_BANNERS),
+            0
+        );
+        assert_eq!(banner_fixture(|_| {}, true).0.count(NETWORK_BANNERS), 0);
+        let (outgoing, _) = banner_fixture(|m| m.direction = NetworkDirection::Outgoing, false);
+        assert_eq!(
+            outgoing.count("SELECT COUNT(*) FROM network_messages"),
+            1,
+            "the message is stored"
+        );
+        assert_eq!(outgoing.count(NETWORK_BANNERS), 0);
+    }
+
+    #[test]
+    fn network_placeholders_queue_their_copy_as_the_banner_body() {
+        for (placeholder, copy) in [
+            (NetworkPlaceholder::Disappearing, "Disappearing message"),
+            (NetworkPlaceholder::ViewOnce, "View-once photo"),
+            (NetworkPlaceholder::Unsupported, "Unsupported message"),
+        ] {
+            let (f, _) = banner_fixture(
+                |m| {
+                    m.placeholder = placeholder;
+                    m.body = String::new();
+                },
+                false,
+            );
+            assert_eq!(f.text("SELECT body FROM banner_candidates"), copy);
+        }
+    }
+
+    #[test]
+    fn a_read_network_message_no_longer_offers_its_banner() {
+        let (f, connector) = banner_fixture(|_| {}, false);
+        assert_eq!(f.client.pending_banner_candidates(10).unwrap().len(), 1);
+        let sent = f.count("SELECT sent_at_ms FROM network_messages");
+        let conversation_id = network_conversation_id("whatsapp", "acct", "chat");
+        let message_id = network_message_id("whatsapp", "acct", "chat", "m1");
+        assert_eq!(
+            f.apply(
+                watermark(conversation_id, sent, message_id, connector),
+                connector,
+                4
+            ),
+            Outcome::Applied
+        );
+        assert!(f.client.pending_banner_candidates(10).unwrap().is_empty());
     }
 
     #[test]

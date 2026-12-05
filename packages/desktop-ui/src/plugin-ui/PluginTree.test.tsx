@@ -46,6 +46,13 @@ describe("PluginTree", () => {
     fireEvent.click(screen.getByRole("button", { name: /Ada/ }));
     expect(onEvent).toHaveBeenCalledWith({ type: "click", id: "open", itemId: "row-1" });
     expect(screen.getByText("Plain").closest("button")).toBeNull();
+    expect(screen.getByText("Ada").closest("li")).toHaveAttribute("data-plugin-list-item", "row-1");
+    expect(screen.getByText("Plain").closest("li")).toHaveAttribute("data-plugin-list-item", "row-2");
+  });
+
+  it("marks info badges with their filled accent style", () => {
+    renderTree({ type: "badge", text: "2", tone: "info" });
+    expect(screen.getByText("2")).toHaveClass("plugin-ui-badge-info");
   });
 
   it("sends change events for a switch and a select outside a form, and nothing for a text input", () => {
