@@ -3,7 +3,7 @@ set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 mobile_pin='v0.0.0-20261011034528-197770444867'
-libgm_version='v0.2610.1-0.20261103213626-d9140a5e807e'
+libgm_version='v0.2611.0'
 cd "$root"
 
 expected_safety_patch_sha256=$(awk 'NR == 1 { print $1 }' upstream-safety.patch.sha256)

@@ -86,14 +86,14 @@
     },
     {
       "path": "github.com/mattn/go-sqlite3",
-      "version": "v1.14.52",
+      "version": "v1.14.53",
       "licenseFile": "LICENSE",
       "licenseFamily": "MIT",
       "distributed": false
     },
     {
       "path": "github.com/petermattis/goid",
-      "version": "v0.0.0-20260918085751-abfca077860b",
+      "version": "v0.0.0-20261109124353-7cfa343ad0ab",
       "licenseFile": "LICENSE",
       "licenseFamily": "Apache-2.0",
       "distributed": false
@@ -158,7 +158,7 @@
     },
     {
       "path": "github.com/tidwall/pretty",
-      "version": "v1.2.1",
+      "version": "v1.3.0",
       "licenseFile": "LICENSE",
       "licenseFamily": "MIT",
       "distributed": false
@@ -172,14 +172,14 @@
     },
     {
       "path": "github.com/yuin/goldmark",
-      "version": "v1.8.6",
+      "version": "v1.8.7",
       "licenseFile": "LICENSE",
       "licenseFamily": "MIT",
       "distributed": false
     },
     {
       "path": "go.mau.fi/mautrix-gmessages",
-      "version": "v0.2610.1-0.20261103213626-d9140a5e807e",
+      "version": "v0.2611.0",
       "licenseFile": "LICENSE",
       "licenseFamily": "AGPL-3.0-or-later",
       "distributed": true,
@@ -193,7 +193,7 @@
     },
     {
       "path": "go.mau.fi/util",
-      "version": "v0.11.0",
+      "version": "v0.11.1",
       "licenseFile": "LICENSE",
       "licenseFamily": "MPL-2.0",
       "distributed": true,
@@ -209,7 +209,7 @@
     },
     {
       "path": "golang.org/x/crypto",
-      "version": "v0.58.0",
+      "version": "v0.59.0",
       "licenseFile": "LICENSE",
       "licenseFamily": "BSD-3-Clause",
       "distributed": true,
@@ -218,7 +218,7 @@
     },
     {
       "path": "golang.org/x/exp",
-      "version": "v0.0.0-20261014143641-f0251eb4aa3e",
+      "version": "v0.0.0-20261113113407-e3970619a1a4",
       "licenseFile": "LICENSE",
       "licenseFamily": "BSD-3-Clause",
       "distributed": true,
@@ -250,14 +250,14 @@
     },
     {
       "path": "golang.org/x/mod",
-      "version": "v0.42.0",
+      "version": "v0.43.0",
       "licenseFile": "LICENSE",
       "licenseFamily": "BSD-3-Clause",
       "distributed": false
     },
     {
       "path": "golang.org/x/net",
-      "version": "v0.61.0",
+      "version": "v0.62.0",
       "licenseFile": "LICENSE",
       "licenseFamily": "BSD-3-Clause",
       "distributed": true,
@@ -266,14 +266,14 @@
     },
     {
       "path": "golang.org/x/sync",
-      "version": "v0.24.0",
+      "version": "v0.25.0",
       "licenseFile": "LICENSE",
       "licenseFamily": "BSD-3-Clause",
       "distributed": false
     },
     {
       "path": "golang.org/x/sys",
-      "version": "v0.49.0",
+      "version": "v0.50.0",
       "licenseFile": "LICENSE",
       "licenseFamily": "BSD-3-Clause",
       "distributed": true,
@@ -289,14 +289,14 @@
     },
     {
       "path": "golang.org/x/term",
-      "version": "v0.47.0",
+      "version": "v0.48.0",
       "licenseFile": "LICENSE",
       "licenseFamily": "BSD-3-Clause",
       "distributed": false
     },
     {
       "path": "golang.org/x/text",
-      "version": "v0.43.0",
+      "version": "v0.44.0",
       "licenseFile": "LICENSE",
       "licenseFamily": "BSD-3-Clause",
       "distributed": true,
@@ -305,7 +305,7 @@
     },
     {
       "path": "golang.org/x/tools",
-      "version": "v0.52.0",
+      "version": "v0.52.1-0.20261106145633-d407941a339a",
       "licenseFile": "LICENSE",
       "licenseFamily": "BSD-3-Clause",
       "distributed": false
@@ -363,7 +363,7 @@
     },
     {
       "path": "maunium.net/go/mautrix",
-      "version": "v0.32.0",
+      "version": "v0.33.0",
       "licenseFile": "LICENSE",
       "licenseFamily": "MPL-2.0",
       "distributed": false
