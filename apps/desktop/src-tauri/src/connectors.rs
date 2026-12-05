@@ -1140,7 +1140,8 @@ mod tests {
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut buffer = [0; 8192];
-            socket.read(&mut buffer).await.unwrap();
+            let received = socket.read(&mut buffer).await.unwrap();
+            assert!(received > 0, "expected the status request before locking");
             reached_tx.send(()).unwrap();
             release_rx.await.unwrap();
             let body = serde_json::json!({
