@@ -144,7 +144,7 @@ Link unit tests stay in `src/testSideload`. `verifyReleaseGoogleMessagesLink` ch
 
 ### Build and check commands
 
-Use Go `1.27.3` (the module declares `go 1.26.0` and `toolchain go1.27.3`), JDK 17, Android SDK API 37/build-tools 36.0.0, and NDK `27.2.12479018`. Pins are libgm `v0.2610.1-0.20261103213626-d9140a5e807e` and gomobile/gobind `v0.0.0-20261011034528-197770444867`. The private safety patch SHA-256 is `1df57d2779a62ae3ee7352f308f9df31a675be1fa85dffea2c579d5b24da7242`; `prepare-libgm.sh` checks it, copies the pinned upstream into ignored `build/third_party`, applies it, and verifies the resulting tree. From the repository root:
+Use Go `1.27.3` (the module declares `go 1.26.0` and `toolchain go1.27.3`), JDK 17, Android SDK API 37/build-tools 36.0.0, and NDK `27.2.12479018`. Pins are libgm `v0.2611.0` and gomobile/gobind `v0.0.0-20261011034528-197770444867`. The private safety patch SHA-256 is recorded in `upstream-safety.patch.sha256`; `prepare-libgm.sh` checks it, copies the pinned upstream into ignored `build/third_party`, applies it, and verifies the resulting tree. From the repository root:
 
 ```sh
 cd apps/android/googlemessages

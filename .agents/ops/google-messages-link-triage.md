@@ -370,6 +370,8 @@ What that log already implies, with a caveat: the untargeted bootstrap ran befor
 
 What is not established: why the index lacks the IDs; whether the group row's 36-character ID equals any ID the link reports for the same message (if it does not, a group text delivered by both paths is stored twice); and how the capture fallback behaves on a phone.
 
+The first of these was established on 2026-12-05; see the next entry.
+
 What to read in the next log:
 
 - 411 against 412 per full scan.
@@ -377,6 +379,37 @@ What to read in the next log:
 - 406 or 418 at the time of a group message.
 - 415 to 417 per bootstrap run.
 - For the ID question, a controlled observation, not the capture record: send one incoming group message while both paths complete, then count the copies of that message on another device. A `captured=0` or `captured=1` line does not show whether the IDs matched. Kotlin reports `captured=1` on any successful completion, including one that core resolves to the link's existing message, and `captured=0` has several other causes.
+
+## Observed on 2026-12-05 on the same Pixel 7 running 0.60.0 (Play)
+
+Incoming messages in a one-to-one RCS chat reached Google Messages and no other device. It looked like a regression from the 0.60.0 capture change. It was not.
+
+What the 0.60.0 log (17.6 hours) showed:
+
+- All 72 full scans reported 411 = 0 and 412 = 526, with 377 (`missing_id_group_id_present`) as the only shape.
+- Each of the 30 most recent incoming messages in that chat coincided with a 418.
+- All 145 sweeps reported 413 = 0 and 414 = 118.
+- 72 untargeted bootstrap runs reported 415.
+- The MMS capture saw no row for the chat. One-to-one mirrored rows are restricted, and `READ_RESTRICTED_MESSAGES` is `ignore` on the Play build.
+- The phone queued no RCS upload.
+
+When it started: the 0.55.1 log, ending 2026-11-28, shows 97 of 98 probes adopted, 127 completed chat walks, and no blank-ID scan report. The 0.56.2 log, ending 2026-12-01, shows 0 of 21 probes adopted, 0 of 1,110 walks completed, and blank-ID reports on every scan. The libgm pin did not change in that period.
+
+Cause: on this account, Google Messages now serves conversations and messages with the top-level conversation ID blank and the ID in the nested `someKindOfGroupID.conversationID`. The pinned libgm (upstream commit of 2026-11-03) did not read it. Upstream added the fallback on 2026-11-12 (`b580a1a1`, "fall back to nested IDs when conversations and messages arrive without them"). The pin moved to the tagged release `v0.2611.0`, which contains it. This answers the open question in the 2026-12-03 entry about why the index lacks the IDs.
+
+Not established: whether the nested ID equals the ID Peppy stored for chats it already owns, and how the link behaves on a phone after the bump.
+
+What to read in the next log after the bump:
+
+- 411 near the full row count and 412 near 0.
+- 413 rising and 414 falling. This happens only if the nested IDs equal the stored ones. 377 shows the nested field is filled, not that it matches an owned chat. If 411 recovers and 414 stays high, the IDs differ.
+- No 418 for events that carry a nested conversation ID. An event with neither ID still records 418.
+- No 156 (`conflicting_duplicate`). Rows that were unidentified can now normalize to one ID with different content, and the scan then fails closed.
+- Sweeps completing walks again (event 28 `processed`), and 282 against 283.
+- Once the link ingests again, sweeps issue real history requests. Group messages may then arrive by both the link and the capture; verify it with the controlled duplicate check in the 2026-12-03 entry.
+- libgm also fills a blank message ID from the nested one. The link identifies its own observations by the primary ID. Whether Google presents one message under two different primary IDs is not established; watch history walks for repeated messages.
+
+Lesson: a rising 155 with 377 as the only shape means the IDs are in the nested field. Check upstream libgm commits newer than the pin before changing index logic.
 
 ## Evidence boundary
 
@@ -401,3 +434,4 @@ Not established:
 - Whether Google sends one STARTED per typing burst or repeats it. Reasons 309 and 310 exist to measure it.
 - Whether the confirm-then-resend bounds, the 60-second peer close, and the fuse cooldowns behave as written on a device.
 - Whether Google Messages reports the typing indicators setting (311 and 312) on a device.
+- Whether the nested conversation ID that libgm now falls back to equals the ID stored for chats owned before 2026-11-28.
