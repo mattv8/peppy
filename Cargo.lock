@@ -2293,6 +2293,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "hkdf",
  "hmac 0.12.1",
  "image",
  "libc",
@@ -2308,6 +2309,7 @@ dependencies = [
  "peppy-server",
  "peppy-worker-custody",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2315,6 +2317,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.17",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
  "url",

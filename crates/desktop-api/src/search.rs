@@ -1,7 +1,9 @@
+use crate::networks::{ConversationSource, network_source};
 use peppy_client_core::{
     LocalSearchHit, LocalSearchPage, Message, MessageWindow, SearchIndexProgress, SearchIndexState,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use ts_rs::TS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, TS)]
@@ -73,6 +75,10 @@ pub enum LocalSearchHitView {
         conversation_id: String,
         title: String,
         subtitle: String,
+        /// Present only for a network conversation; carrier hits omit it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        source: Option<ConversationSource>,
     },
     Message {
         conversation_id: String,
@@ -80,6 +86,10 @@ pub enum LocalSearchHitView {
         title: String,
         snippet: String,
         timestamp: String,
+        /// Present only for a network conversation; carrier hits omit it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        source: Option<ConversationSource>,
     },
     Contact {
         book_id: String,
@@ -155,6 +165,11 @@ pub struct SearchIndexProgressView {
 }
 
 pub fn local_search_page_view(page: LocalSearchPage) -> LocalSearchPageView {
+    let sources: HashMap<String, ConversationSource> = page
+        .network_sources
+        .iter()
+        .map(|source| (source.conversation_id.clone(), network_source(source)))
+        .collect();
     LocalSearchPageView {
         query: page.query,
         items: page
@@ -166,6 +181,7 @@ pub fn local_search_page_view(page: LocalSearchPage) -> LocalSearchPageView {
                     title,
                     subtitle,
                 } => LocalSearchHitView::Conversation {
+                    source: sources.get(&conversation_id).cloned(),
                     conversation_id,
                     title,
                     subtitle,
@@ -177,6 +193,7 @@ pub fn local_search_page_view(page: LocalSearchPage) -> LocalSearchPageView {
                     snippet,
                     timestamp,
                 } => LocalSearchHitView::Message {
+                    source: sources.get(&conversation_id).cloned(),
                     conversation_id,
                     message_id,
                     title,
@@ -338,9 +355,56 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn network_hits_carry_their_source_and_carrier_hits_do_not() {
+        use peppy_client_core::{NetworkConversationSource, SearchHasMore};
+        let page = LocalSearchPage {
+            query: "lamp".into(),
+            items: vec![
+                LocalSearchHit::Message {
+                    conversation_id: "network-conversation".into(),
+                    message_id: "network-message".into(),
+                    title: "Alice".into(),
+                    snippet: "lamp".into(),
+                    timestamp: "30".into(),
+                },
+                LocalSearchHit::Conversation {
+                    conversation_id: "network-conversation".into(),
+                    title: "Alice".into(),
+                    subtitle: String::new(),
+                },
+                LocalSearchHit::Message {
+                    conversation_id: "carrier-conversation".into(),
+                    message_id: "carrier-message".into(),
+                    title: "Message".into(),
+                    snippet: "lamp".into(),
+                    timestamp: "40".into(),
+                },
+            ],
+            next_cursor: None,
+            index_state: SearchIndexState::Ready,
+            has_more: SearchHasMore {
+                conversation: false,
+                message: false,
+                contact: false,
+            },
+            network_sources: vec![NetworkConversationSource {
+                conversation_id: "network-conversation".into(),
+                network: "whatsapp".into(),
+                account_id: "acct".into(),
+            }],
+        };
+        let view = serde_json::to_value(local_search_page_view(page)).unwrap();
+        let expected = json!({"kind": "network", "network": "whatsapp", "accountId": "acct", "label": "WhatsApp"});
+        assert_eq!(view["items"][0]["source"], expected);
+        assert_eq!(view["items"][1]["source"], expected);
+        assert!(view["items"][2].get("source").is_none());
+    }
+
+    #[test]
     fn contact_search_projection_omits_private_attachment_and_missing_fields() {
         let page = LocalSearchPage {
             query: "ada".into(),
+            network_sources: Vec::new(),
             items: vec![LocalSearchHit::Contact {
                 book_id: "book".into(),
                 contact_id: "contact".into(),
@@ -377,6 +441,7 @@ mod tests {
     fn contact_search_projection_preserves_display_metadata() {
         let page = LocalSearchPage {
             query: "ada".into(),
+            network_sources: Vec::new(),
             items: vec![LocalSearchHit::Contact {
                 book_id: "book".into(),
                 contact_id: "contact".into(),
@@ -418,6 +483,7 @@ mod tests {
                     conversation_id: "conversation".into(),
                     title: "Conversation".into(),
                     subtitle: "Subtitle".into(),
+                    source: None,
                 },
                 json!({"kind":"conversation","conversationId":"conversation","title":"Conversation","subtitle":"Subtitle"}),
             ),
@@ -428,6 +494,7 @@ mod tests {
                     title: "Message".into(),
                     snippet: "Snippet".into(),
                     timestamp: "1".into(),
+                    source: None,
                 },
                 json!({"kind":"message","conversationId":"conversation","messageId":"message","title":"Message","snippet":"Snippet","timestamp":"1"}),
             ),
@@ -523,6 +590,7 @@ mod tests {
         let source = MessageWindow {
             conversation_id: message.payload.record.conversation_id.to_string(),
             messages: vec![message.clone(), message.clone(), message],
+            network_messages: Vec::new(),
             has_older: true,
             has_newer: false,
         };

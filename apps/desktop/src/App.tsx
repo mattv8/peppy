@@ -50,6 +50,7 @@ import {
   NavButtons,
   type NavigationPosition,
   type NavigationTarget,
+  type NavigationOverflowTarget,
   type PopoutMode,
   Panel,
   RecipientPanel,
@@ -88,7 +89,8 @@ import {
   type InlineStatusItem,
 } from "@peppy/desktop-ui";
 import "./settings/settings.css";
-import { SettingsView } from "./settings/SettingsView";
+import { SettingsView, type RequestedSettingsSection } from "./settings/SettingsView";
+import type { PluginSettingsRequest } from "./settings/PluginsSettings";
 export { notificationPersistenceSettings, notificationQuickReplySettings } from "./settings/SettingsView";
 import { bridge, renewHostedSession, type AttachmentView, type ConversationView, type DesktopSnapshot, type GatewayView, type MessageStatus, type MessageView, type HistoryPage, type AppFilter, type MirroredNotification, type PublicCopy, type ContactResolutionMap, type AppLockStatus, type Draft } from "./bridge/bridge";
 import { useMaximizeButtonRegion } from "./shell/useMaximizeButtonRegion";
@@ -146,6 +148,11 @@ import { MediaTile } from "./media/MediaTile";
 import { expiryText } from "./media/publicCopyExpiry";
 import { originalPending } from "./media/mediaState";
 import { ConversationViewTabs, type ConversationView as ConversationTab } from "./ConversationViewTabs";
+import { usePlugins } from "./plugins/usePlugins";
+import { composerActionEntries, insertAtSelection, nextConversationTab, PLUGIN_OVERFLOW_TARGET, pluginNavigation, pluginTabEntries, sameDraftIdentity, settingsSectionForPlugin } from "./plugin-slots/pluginSlots";
+import { ComposerPluginActions } from "./plugin-slots/ComposerPluginActions";
+import { PluginGlyph, PluginTabPanel, PluginViewPane, pluginRailItems } from "./plugin-slots/PluginViewPane";
+import { PluginOverflowMenu } from "./plugin-slots/PluginOverflowMenu";
 import { MediaActionsProvider, type SaveOutcome as GallerySaveOutcome } from "./media/MediaActionsContext";
 import { clipboardImageSupported } from "./media/clipboard";
 import { InlineMedia } from "./media/InlineMedia";
@@ -194,7 +201,7 @@ import { ReplyContext } from "./replies/ReplyContext";
 import { replyCounterPrefix } from "./replies/excerpt";
 import { NO_REPLY_SCOPE, replyBelongsTo, replyLineExcerpt, replySubject, replyTargetFrom, replyTargetsIn, type ReplyScope } from "./replies/replyTarget";
 import { createSeenReactionLedger, linkReactions, locateReactionTarget, mergeReactions, NO_REACTIONS, ReactionAnnouncer, ReactionBadges, ReactionNotice, useSeenBadges, useShowReactions, type ActorName, type MergedReactionBadge, type OwnChipState, type ReactionNoticeInfo, type ReactionTargetResult, type SeenReactionLedger } from "./reactions";
-import { type Announcement, isReactionEligible, MessageReactionLayer, NO_ANNOUNCEMENT, nativeSelection, REACTION_HINT_IDS, replyAvailable } from "./reactions/ReactionLayer";
+import { type Announcement, isReactionEligible, MessageReactionLayer, type MessagePluginActions, NO_ANNOUNCEMENT, nativeSelection, REACTION_HINT_IDS, replyAvailable } from "./reactions/ReactionLayer";
 import { pickAnnouncement, REFUSAL_COPY, requestAnnouncement, type RequestSnapshot, UNREACHABLE_COPY } from "./reactions/announcements";
 import type { ReactionSubmitView } from "@peppy/desktop-ui/bridge-contracts";
 import { PendingReactionStore, usePendingReactions } from "./reactions/usePendingReactions";
@@ -208,6 +215,7 @@ import {
   DraftStore,
   blankContent,
   draftIdentityOf,
+  type DraftIdentity,
   isDirty,
   isLocalDraftKey,
   shouldConfirmPostFlushDelete,
@@ -1015,6 +1023,7 @@ function MessageList({
   onOpenReply,
   onReply,
   canReply,
+  pluginActions,
   announcement,
   announceReaction,
   pendingReactionId,
@@ -1095,6 +1104,7 @@ function MessageList({
   onReply(message: MessageView): void;
   /** False when the conversation cannot take a reply (a group the user left, or a read-only composer). Hides Reply. */
   canReply: boolean;
+  pluginActions?: MessagePluginActions;
   /** The latest reaction announcement; `ReactionAnnouncer` renders it outside the log. Owned by App, so the composer can announce too. */
   announcement: Announcement;
   announceReaction(text: string, alert?: boolean): void;
@@ -1684,6 +1694,7 @@ function MessageList({
       onSubmit={(candidate, emoji) => submitReaction(candidate.id, emoji)}
       onReply={onReply}
       canReply={canReply}
+      pluginActions={pluginActions}
     />}
     {/* Outside the log: the hint and both live regions are never announced as list content. */}
     {reactionsEnabled && <span id={REACTION_HINT_IDS.enter.reply} className="sr-only">Press Enter to react or reply.</span>}
@@ -2138,7 +2149,70 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   const notificationsOpen = !revoked && activeView === "notifications";
   const notificationsLocked = snapshot?.encryption.state !== "unlocked";
   const contactsOpen = !revoked && activeView === "contacts";
-  const [settingsSectionRequested, setSettingsSectionRequested] = useState<"notifications" | "notification-apps" | "devices" | "updates">();
+  // Plugins are main-window only: the native list is main-only, and composer and head windows show no contributions.
+  const mainWindow = !composerConversation && !headPanelBootstrap;
+  const plugins = usePlugins({ sessionKey: mainWindow ? snapshot?.sessionScopeId : undefined });
+  /** Plugin surfaces are shown only while unlocked; locking hides the rail items and returns to Conversations. */
+  const pluginsShown = mainWindow && snapshot?.encryption.state === "unlocked" && !appLock?.locked;
+  const installedPlugins = pluginsShown ? plugins.plugins : [];
+  const pluginViews = useMemo(() => pluginNavigation(installedPlugins), [installedPlugins]);
+  const pluginRailEntries = useMemo(() => pluginRailItems(pluginViews.items, 20, pluginViews.overflow.length), [pluginViews.items, pluginViews.overflow.length]);
+  const pluginTitleBarEntries = useMemo(() => pluginRailItems(pluginViews.items, 16, pluginViews.overflow.length), [pluginViews.items, pluginViews.overflow.length]);
+  /** The More button's menu. It holds the button it opened from, so it can return focus there. */
+  const [pluginOverflowAnchor, setPluginOverflowAnchor] = useState<HTMLElement | undefined>(undefined);
+  /** Where the caret goes once a plugin insert reaches the draft. */
+  const pendingCaret = useRef<{ text: string; caret: number } | undefined>(undefined);
+  const openNavigation = (target: NavigationTarget | NavigationOverflowTarget) => {
+    if (target === PLUGIN_OVERFLOW_TARGET) {
+      setPluginOverflowAnchor(document.querySelector<HTMLElement>(`[data-rail-item="${PLUGIN_OVERFLOW_TARGET}"]`) ?? undefined);
+      return;
+    }
+    setPluginOverflowAnchor(undefined);
+    setActiveView(target);
+  };
+  const pluginViewEntries = [...pluginViews.items, ...pluginViews.overflow];
+  const pluginViewOpen = !revoked && activeView.startsWith("plugin:");
+  const openPluginView = pluginViewEntries.find(entry => entry.target === activeView);
+  const openPluginViewPlugin = installedPlugins.find(plugin => plugin.id === openPluginView?.pluginId);
+  const pluginTabs = useMemo(() => pluginTabEntries(installedPlugins), [installedPlugins]);
+  const openPluginTab = pluginTabs.find(tab => tab.id === conversationTab);
+  const openPluginTabPlugin = installedPlugins.find(plugin => plugin.id === openPluginTab?.pluginId);
+  const pluginConversationTabs = useMemo(() => pluginTabs.map(tab => ({
+    id: tab.id,
+    label: `${tab.title} (${tab.pluginName})`,
+    domId: tab.domId,
+    pluginTab: `${tab.pluginId}/${tab.tabId}`,
+    icon: <PluginGlyph iconDataUrl={tab.iconDataUrl} size={16} />,
+  })), [pluginTabs]);
+  const pluginComposerEntries = useMemo(() => composerActionEntries(installedPlugins), [installedPlugins]);
+  /** A plugin's Settings request: its own section, or the Plugins card's details for a plugin with no section. */
+  const [pluginRequest, setPluginRequest] = useState<PluginSettingsRequest>();
+  const pluginNonce = useRef(0);
+  const openPluginSettings = (pluginId: string) => {
+    const plugin = installedPlugins.find(candidate => candidate.id === pluginId);
+    if (plugin?.contributes.settings) {
+      setSettingsSectionRequested(settingsSectionForPlugin(plugin));
+    } else {
+      setPluginRequest({ pluginId, mode: "details", nonce: ++pluginNonce.current });
+      setSettingsSectionRequested("plugins");
+    }
+    setActiveView("settings");
+  };
+  /** The frame's "Remove plugin…": the Plugins card with that plugin's details in remove mode. */
+  const openPluginRemove = (pluginId: string) => {
+    setPluginRequest({ pluginId, mode: "remove", nonce: ++pluginNonce.current });
+    setSettingsSectionRequested("plugins");
+    setActiveView("settings");
+  };
+  const pluginCalls = useMemo(() => ({ render: plugins.render, action: plugins.action, reload: plugins.reload }), [plugins.render, plugins.action, plugins.reload]);
+  useEffect(() => {
+    if (!pluginViewOpen || openPluginView || plugins.loading || !plugins.supported) return;
+    setActiveView("conversations");
+  }, [pluginViewOpen, openPluginView, plugins.loading, plugins.supported]);
+  useEffect(() => {
+    if (conversationTab.startsWith("plugin:") && !openPluginTab && !plugins.loading && plugins.supported) setConversationTab("messages");
+  }, [conversationTab, openPluginTab, plugins.loading, plugins.supported]);
+  const [settingsSectionRequested, setSettingsSectionRequested] = useState<RequestedSettingsSection>();
   const [notificationAppFilter, setNotificationAppFilter] = useState<string | null>(null);
   const notificationSearchRequestId = useRef(0);
   const [actionNotice, setActionNotice] = useState<ActionNotice>();
@@ -3726,7 +3800,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     }
   }, [active?.messages, cancelledSendRestore]);
   useEffect(() => {
-    setConversationTab("messages");
+    setConversationTab(current => nextConversationTab(current, pluginTabs));
     setLightboxItems(null);
     setLightboxAttachmentId(undefined);
     setLightboxMessageId(undefined);
@@ -4117,6 +4191,18 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
 
   const slot = store.get(slotKey);
   const content = slot?.content ?? blankContent();
+  /** The draft as of the latest render. A plugin result that arrives late reads this, not the render that started it. */
+  const latestDraft = useRef({ slotKey, text: content.text, identity: slotKey ? store.identityOf(slotKey) : undefined });
+  latestDraft.current = { slotKey, text: content.text, identity: slotKey ? store.identityOf(slotKey) : undefined };
+  const latestEdit = useRef<(patch: Partial<DraftContent>) => void>(() => undefined);
+  const latestAttach = useRef<(files: File[]) => Promise<void>>(async () => undefined);
+  // The composer's value is controlled, so the caret is placed once the inserted text has reached the draft.
+  useEffect(() => {
+    const pending = pendingCaret.current;
+    if (!pending || content.text !== pending.text) return;
+    pendingCaret.current = undefined;
+    (document.getElementById(COMPOSER_TEXTAREA_ID) as HTMLTextAreaElement | null)?.setSelectionRange(pending.caret, pending.caret);
+  }, [content.text]);
   const gateways = snapshot?.gateways ?? [];
   const route = resolveRoute(content, gateways);
   const rcsRoute = useRcsRoute({
@@ -4231,6 +4317,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     draftNoticesRef.current.delete(slotKey);
     void editDraft(slotKey, patch);
   };
+  latestEdit.current = edit;
   const commitRecipients = (recipientIds: string[]) => {
     if (!slotKey || resolvingDraftConflict) return;
     autoAcknowledgeDraftSyncNotice();
@@ -5488,7 +5575,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   const canRecoverNativeSync = browserHost && bridge.unlock_with_passphrase ? Boolean(unlockVariant) : canUnlock || nativeCredentialed;
   const narrowConversationListMode = narrowBrowserViewport && !showSetup && activeView === "conversations";
   const showingMobileConversationList = narrowConversationListMode && (!selected || mobileConversationListOpen);
-  const hideThreadList = settingsOpen || notificationsOpen || contactsOpen || (narrowConversationListMode ? !showingMobileConversationList : listCollapsed);
+  const hideThreadList = settingsOpen || notificationsOpen || contactsOpen || pluginViewOpen || (narrowConversationListMode ? !showingMobileConversationList : listCollapsed);
   const threadListToastHost = hideThreadList ? undefined : threadListHost;
   const serverOffline = Boolean(snapshot && enrolled && isServerUnreachable(snapshot.connection));
   const accountNoticeShown = enrolled ? accountNotice.notice : null;
@@ -6025,6 +6112,28 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       onCancel={() => { cancelReply(replyTarget.selection); document.getElementById(COMPOSER_TEXTAREA_ID)?.focus(); }}
     />
   );
+  /** Inserts into the latest draft, and only when it is still the draft the action was opened for. */
+  latestAttach.current = addPastedAttachments;
+  const insertPluginText = (text: string, draftIdentity: DraftIdentity | undefined): boolean => {
+    const draft = latestDraft.current;
+    if (!sameDraftIdentity(draftIdentity, draft.identity)) return false;
+    const textarea = document.getElementById(COMPOSER_TEXTAREA_ID) as HTMLTextAreaElement | null;
+    const selection = { start: textarea?.selectionStart ?? draft.text.length, end: textarea?.selectionEnd ?? draft.text.length };
+    const next = insertAtSelection(draft.text, selection, text);
+    pendingCaret.current = { text: next.text, caret: next.caret };
+    latestEdit.current({ text: next.text });
+    textarea?.focus();
+    return true;
+  };
+  const attachPluginFile = (file: File, draftIdentity: DraftIdentity | undefined): boolean => {
+    if (!sameDraftIdentity(draftIdentity, latestDraft.current.identity)) return false;
+    void latestAttach.current([file]);
+    return true;
+  };
+  const openPluginConversation = (conversationId: string) => {
+    setActiveView("conversations");
+    select(conversationId);
+  };
   const composer = (
             <section
       id="composer-area"
@@ -6049,6 +6158,20 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
         onDraftChange={(text) => { typingSender.noteInput(text); edit({ text }); }}
         onSend={() => { typingSender.noteSend(); void send(); }}
         onAddAttachment={slotKey && !composerReadOnly && !resolvingDraftConflict ? () => void addAttachment() : undefined}
+        toolbarActionsSlot={slotKey && !composerReadOnly && !resolvingDraftConflict && pluginComposerEntries.length > 0 ? (
+          <ComposerPluginActions
+            entries={pluginComposerEntries}
+            plugins={installedPlugins}
+            calls={pluginCalls}
+            conversationId={active?.id}
+            draftIdentity={slotKey ? store.identityOf(slotKey) : undefined}
+            onInsert={insertPluginText}
+            onAttach={attachPluginFile}
+            onOpenConversation={openPluginConversation}
+            onOpenSettings={openPluginSettings}
+            onRemove={openPluginRemove}
+          />
+        ) : undefined}
         onPasteImages={slotKey && !composerReadOnly && !resolvingDraftConflict ? files => void addPastedAttachments(files) : undefined}
         onRemoveAttachment={slotKey && !composerReadOnly && !resolvingDraftConflict ? (id) => edit({ attachmentIds: content.attachmentIds.filter((attachmentId) => attachmentId !== id) }) : undefined}
         onRetryAttachment={composerReadOnly || resolvingDraftConflict ? undefined : id => {
@@ -6254,6 +6377,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       onOpenReply={openReplyTarget}
       onReply={replyToMessage}
       canReply={!composerReadOnly && !resolvingDraftConflict && !groupLeft}
+      pluginActions={{ plugins: installedPlugins, calls: pluginCalls, conversationId: active?.id, onOpenConversation: openPluginConversation, onOpenSettings: openPluginSettings, onRemove: openPluginRemove }}
       announcement={announcement}
       announceReaction={announceReaction}
       writesPaused={isWritesPaused(snapshot)}
@@ -6287,6 +6411,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
           return { items: page.items.map(toGalleryItem), nextCursor: page.nextCursor };
         }} onOpen={(item) => void openGalleryItem(item)} refreshKey={mediaStateHint} />}
       </div>}
+      {openPluginTab && openPluginTabPlugin && <PluginTabPanel plugin={openPluginTabPlugin} tab={openPluginTab} conversationId={active?.id} calls={pluginCalls} onOpenSettings={() => openPluginSettings(openPluginTab.pluginId)} onRemove={() => openPluginRemove(openPluginTab.pluginId)} onOpenConversation={openPluginConversation} />}
       {lightboxItems && lightboxAttachmentId && <MediaLightbox items={lightboxItems} initialAttachmentId={lightboxAttachmentId} initialMessageId={lightboxMessageId} onDismiss={() => { setLightboxItems(null); setLightboxAttachmentId(undefined); setLightboxMessageId(undefined); }} requestOriginal={requestOriginal} checkOriginal={checkOriginal} saveMedia={async (id) => { await bridge.save_attachment(id); }} releaseMedia={releaseMedia} hasNextPage={lightboxHasNextPage} hasPreviousPage={lightboxHasPreviousPage} retryKey={mediaStateHint} loadAdjacentPage={async (direction) => {
         const cache = galleryCacheRef.current;
         const cursor = direction === "previous" ? cache.newerCursor : cache.olderCursor;
@@ -6378,13 +6503,13 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
         >
           {!headPanel && <AppTitlebar
             isComposer platform={platform} title={revoked ? "Peppy" : title}
-            viewSwitch={revoked ? undefined : <ConversationViewTabs value={conversationTab} onChange={setConversationTab} />}
+            viewSwitch={revoked ? undefined : <ConversationViewTabs value={conversationTab} onChange={setConversationTab} extraTabs={pluginConversationTabs} />}
             status={composerConnectionDot}
             onMinimize={browserHost ? undefined : () => {}} onMaximize={browserHost ? undefined : () => {}} onClose={browserHost ? undefined : handlers.current.close}
           />}
           {headPanel && <header id="head-panel-header" aria-label={revoked ? "Peppy" : `Floating conversation with ${title ?? "Conversation"}`} data-tauri-drag-region>
             <strong data-tauri-drag-region>{revoked ? "Peppy" : title ?? "Conversation"}</strong>
-            {!revoked && <ConversationViewTabs value={conversationTab} onChange={setConversationTab} />}
+            {!revoked && <ConversationViewTabs value={conversationTab} onChange={setConversationTab} extraTabs={pluginConversationTabs} />}
             <span className="head-panel-status">{composerConnectionDot}</span>
             <button id="head-panel-collapse" type="button" aria-label="Collapse to bubble" title="Collapse" onClick={handlers.current.collapse}><Minus size={14} strokeWidth={1.75} aria-hidden /></button>
             <button id="head-panel-close" type="button" aria-label={closingHead ? "Closing…" : "Close bubble"} title="Close" disabled={closingHead} aria-busy={closingHead || undefined} onClick={handlers.current.closeHead}><X size={14} strokeWidth={1.75} aria-hidden /></button>
@@ -6477,12 +6602,13 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
           <NavButtons
             orientation="titlebar"
             activeView={activeView}
-            onView={setActiveView}
+            onView={openNavigation}
             onToggleList={toggleConversationList}
             listCollapsed={narrowConversationListMode ? !showingMobileConversationList : listCollapsed}
             threadListId="thread-list"
             notificationUnread={notificationUnread}
             contactsPending={contactsPending}
+            extraItems={pluginTitleBarEntries}
           />
         ) : undefined}
         status={navigationPosition === "title-bar" ? (
@@ -6501,16 +6627,23 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       {rememberFailure && !browserLocked && <div id="browser-unlock-remember-failed" className="app-notice-row" data-app-notice-severity="warning" role="status"><p>Peppy couldn't remember your key phrase on this browser, so you'll be asked again next time.</p><button id="browser-unlock-remember-failed-dismiss" className="app-notice-dismiss" type="button" onClick={() => setRememberFailure(false)}>Dismiss</button></div>}
       {mcpNotice && snapshot && <div id="mcp-authorization-waiting" className="app-notice-row" role="status" data-mcp-authorization-waiting={mcpNotice.state} data-app-notice-severity={mcpNotice.state === "timed-out" ? "warning" : undefined}><p>{mcpNotice.message}</p>{browserHost && snapshot.mode === "browser" && snapshot.encryption.state === "mismatch" && (!bridge.unlock_with_passphrase || unlockVariant === "key-changed") && <button id="mcp-authorization-mismatch-unlock" type="button" className="secondary-button" onClick={event => { if (bridge.unlock_with_passphrase) { if (unlockVariant === "key-changed") { keyChangedOpener.current = event.currentTarget; setKeyChangedOpen(true); } } else void bridge.unlock_sync().catch(() => setNotice("Peppy couldn't unlock. Try again.")); }}>Unlock</button>}<button className="app-notice-dismiss" type="button" onClick={dismissMcpAuthorization}>Dismiss</button></div>}
       {mcpAuthorizationId && snapshot?.encryption.state === "unlocked" && snapshot.deviceRole === "owner" && snapshot.sessionScopeId && <McpAuthorizationConsent key={`${snapshot.sessionScopeId}:${mcpAuthorizationId}`} authorizationId={mcpAuthorizationId} browserHost={browserHost} sessionKey={snapshot.sessionScopeId} focusFallback={mainRef} onClose={dismissMcpAuthorization} />}
+      {pluginOverflowAnchor && <PluginOverflowMenu
+        entries={pluginViews.overflow}
+        anchor={pluginOverflowAnchor}
+        onSelect={target => { setPluginOverflowAnchor(undefined); setActiveView(target); }}
+        onClose={() => setPluginOverflowAnchor(undefined)}
+      />}
       <div ref={desktopBodyRef} id="desktop-body" className="desktop-layout">
         {navigationPosition === "side-rail" && <Panel
           activeView={activeView}
-          onView={setActiveView}
+          onView={openNavigation}
           onToggleList={toggleConversationList}
           listCollapsed={narrowConversationListMode ? !showingMobileConversationList : listCollapsed}
           threadListId="thread-list"
           status={panelStatus}
           notificationUnread={notificationUnread}
           contactsPending={contactsPending}
+          extraItems={pluginRailEntries}
         />}
         {loading || (!snapshot && draftSubscriptionError) ? (
           <section id="desktop-loading-state">
@@ -6622,7 +6755,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
         <section
           id="conversation-pane"
           className="conversation-pane"
-          aria-label={settingsOpen ? "Settings pane" : notificationsOpen ? "Notifications pane" : contactsOpen ? "Contacts pane" : "Conversation"}
+          aria-label={settingsOpen ? "Settings pane" : notificationsOpen ? "Notifications pane" : contactsOpen ? "Contacts pane" : openPluginView ? `${openPluginView.title} (${openPluginView.pluginName}) pane` : "Conversation"}
           data-view={activeView}
           data-mobile-list={showingMobileConversationList || undefined}
           ref={paneRef}
@@ -6653,7 +6786,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
               >
                 <Info size={16} aria-hidden />
               </button>}
-              {conversationLoaded && <ConversationViewTabs value={conversationTab} onChange={setConversationTab} />}
+              {conversationLoaded && <ConversationViewTabs value={conversationTab} onChange={setConversationTab} extraTabs={pluginConversationTabs} />}
               {(chooserState || chooserOpen) && <div className="contact-source-anchor" data-contact-source-anchor>
                 {chooserState && <button id="conversation-contact-chooser" type="button" className="link-button" data-name-state={chooserState} aria-haspopup="dialog" aria-expanded={Boolean(chooserOpen)} onClick={event => chooserOpen ? closeNameChooser() : setNameChooser({ address: chooserAddress!, conversationId: active!.id, returnFocus: event.currentTarget })}>
                   {chooserState === "conflict" ? "Choose contact" : chooserState === "pinned" ? "Name chosen" : "Contact sources"}
@@ -6734,6 +6867,9 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
           />
           {settingsOpen ? (
             <SettingsView
+              plugins={plugins}
+              pluginRequest={pluginRequest}
+              onPluginRequestHandled={nonce => setPluginRequest(current => current?.nonce === nonce ? undefined : current)}
               storageRequest={storageSettingsRequest}
               mode={mode}
               configuredOrigin={browserHost ? fixedOrigin ?? snapshot?.connection.origin : snapshot?.connection.origin}
@@ -6863,6 +6999,16 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
             />
           ) : contactsOpen ? (
             <ContactsView books={snapshot?.contactBooks ?? []} sync={snapshot?.contactSync} serverConnected={snapshot?.connection.state === "connected"} writesPaused={isWritesPaused(snapshot)} pauseNoticeVisible={updateNoticeVisible} onUpdateInProgress={() => { void refresh().catch(reportRefresh("")); }} toneOverrides={toneOverrides} toneDisabled={!snapshot || snapshot.encryption.state === "locked" || Boolean(appLock?.locked) || isWritesPaused(snapshot)} pendingToneSeeds={pendingToneSeeds} toneErrors={toneErrors} onSelectTone={(seed, index) => { void saveTone(seed, index); }} target={contactTarget} onTargetConsumed={(requestId) => setContactTarget(current => current?.requestId === requestId ? undefined : current)} onNavigationGuard={registerContactNavigation} bookCollapsed={contactsBookCollapsed} onBookCollapsedChange={setContactsBookCollapsedPersisted} query={contactQuery} onClearQuery={() => setContactQuery("")} />
+          ) : openPluginView && openPluginViewPlugin ? (
+            <PluginViewPane
+              plugin={openPluginViewPlugin}
+              viewId={openPluginView.viewId}
+              title={openPluginView.title}
+              calls={pluginCalls}
+              onOpenSettings={() => openPluginSettings(openPluginView.pluginId)}
+              onRemove={() => openPluginRemove(openPluginView.pluginId)}
+              onOpenConversation={openPluginConversation}
+            />
           ) : (
             <>
               {reenrolRequired && !revoked ? (

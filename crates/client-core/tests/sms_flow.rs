@@ -184,6 +184,7 @@ fn locked_capture_survives_reopen_and_is_sealed_exactly_once() {
     gateway
         .unlock(&vault.profile, &vault.header, PASSPHRASE)
         .unwrap();
+    settle_setup_capability(&gateway, &vault);
     let sealed = gateway.pending_outbox().unwrap();
     assert_eq!(sealed.len(), 1);
 
@@ -326,6 +327,7 @@ fn wrong_key_profile_passphrase_and_cross_vault_never_reset_or_apply() {
     gateway
         .unlock(&vault.profile, &vault.header, PASSPHRASE)
         .unwrap();
+    settle_setup_capability(&gateway, &vault);
 
     // A same-epoch profile with a different salt is rejected before any KDF and keeps the pin.
     let mut tampered = vault.profile.clone();

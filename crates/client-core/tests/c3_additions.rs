@@ -52,6 +52,7 @@ fn cutover_retires_commands_received_before_activation_once() {
         "unlock alone is not a cutover"
     );
     gateway.activate_epoch(2).unwrap();
+    settle_setup_capability(&gateway, &e2);
     let after = gateway.pending_outbox().unwrap();
     assert_eq!(
         after.len(),
@@ -103,6 +104,9 @@ fn cutover_retires_commands_received_before_activation_once() {
     // A later cutover does not retire the same commands again.
     gateway.unlock(&e3.profile, &e3.header, PASSPHRASE).unwrap();
     gateway.activate_epoch(3).unwrap();
+    // The epoch-2 setup capability is sealed once epoch-3 keys arrive; acknowledge both setup records.
+    settle_setup_capability(&gateway, &e2);
+    settle_setup_capability(&gateway, &e3);
     assert!(gateway.pending_outbox().unwrap().is_empty());
 }
 
@@ -286,6 +290,9 @@ fn native_key_cache_restores_keys_and_rejects_tamper_device_and_profile() {
     gateway
         .import_native_key_cache(&NativeKeyCache::from_native_storage(cache2))
         .unwrap();
+    // The epoch-2 capability owed since activation seals with the imported key; it is not the
+    // status this assertion counts.
+    settle_setup_capability(&gateway, &e2);
     let sealed = gateway.pending_outbox().unwrap();
     assert_eq!((sealed.len(), sealed[0].key_epoch), (1, 2));
 }
@@ -444,6 +451,7 @@ fn oversize_markers_conflict_and_bounded_outbox_batches() {
     client
         .unlock(&vault.profile, &vault.header, PASSPHRASE)
         .unwrap();
+    settle_setup_capability(&client, &vault);
     for n in 0..3 {
         client
             .capture_incoming(incoming("batch", &format!("p-{n}")))

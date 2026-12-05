@@ -1,1 +1,1037 @@
+//! The bound vault runtime: one `Client`, its device credential, and connector-local state.
+//! Mirrors `services/mcp/src/runtime.rs`; grants and webhooks do not apply here.
 
+use std::{
+    fs::{self, OpenOptions},
+    io::{self, ErrorKind},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex as StdMutex, MutexGuard, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use hkdf::Hkdf;
+use peppy_client_core::{Client, ClientConfig, DatabaseKey, NativeKeyCache};
+use peppy_domain::{DeviceId, VaultId};
+use peppy_gateway_simulator::{
+    HttpTransport, SimulatorError,
+    worker_retention::{self, RetentionError},
+};
+use peppy_hosted_api::account_access::{AccountAccessLevel, AccountAccessResponse, routes};
+use peppy_hosted_api::connectors::{
+    ConnectorAccount, ConnectorAccountState, ConnectorStatusState, ConnectorWaitingDevice,
+    ConnectorWorkerLoginFlow, ConnectorWorkerLoginFlowKind, ConnectorWorkerNetworkDescriptor,
+    ConnectorWorkerStatusResponse,
+};
+use peppy_worker_custody::{Custody, CustodyError};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::Sha256;
+use thiserror::Error;
+use tokio::{sync::Mutex, time::timeout};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::{
+    bridge::{BridgeSupervisor, Disposition, InboundSink},
+    bridge_protocol::{AccountState, Event, LoginFlowKind, NetworkDescriptor},
+    config::WorkerConfig,
+    enrollment::InstalledEnrollment,
+    inbound::{self, InboundError, PendingMedia},
+};
+
+const RECORD_NAME: &str = "runtime";
+/// Maximum `pending_media` rows; past it the ref is not stored and the event is still acked.
+const MAX_PENDING_MEDIA: usize = 100_000;
+/// Overall budget for the sequential logouts of one revoke. Over it, revoke fails and retries.
+const REVOKE_BUDGET: Duration = Duration::from_secs(50);
+const STATE_KEY_INFO: &[u8] = b"peppy.connector.state.v1";
+/// Connector-local state: the ack cursor, pending media refs and the account mirror.
+const STATE_FILE: &str = "connector-state.sqlite";
+const STATE_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS cursor (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        acked_through INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS pending_media (
+        message_id TEXT NOT NULL,
+        slot INTEGER NOT NULL,
+        media_ref TEXT NOT NULL,
+        PRIMARY KEY (message_id, slot)
+    );
+    CREATE TABLE IF NOT EXISTS accounts (
+        network TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        body TEXT NOT NULL,
+        published INTEGER NOT NULL DEFAULT 0 CHECK (published IN (0, 1)),
+        confirmed INTEGER NOT NULL DEFAULT 0 CHECK (confirmed IN (0, 1)),
+        PRIMARY KEY (network, account_id)
+    );";
+/// How often the sync batch and the capability gate run.
+const SYNC_INTERVAL: Duration = Duration::from_secs(5);
+/// Upper bound on mirrored account states; a bridge that reports more is not mirrored past it.
+const MAX_MIRRORED_ACCOUNTS: i64 = 256;
+const MAX_CONTROL_RESPONSE_BYTES: usize = 8 * 1024 * 1024 + 64 * 1024;
+
+/// Failures of the bound vault runtime. Messages never carry key material or identifiers.
+#[derive(Debug, Error)]
+pub enum RuntimeError {
+    #[error("worker custody is unavailable")]
+    Custody(#[from] CustodyError),
+    #[error("client core rejected local state")]
+    Core(#[from] peppy_client_core::Error),
+    #[error("transport is unavailable: {0}")]
+    Transport(String),
+    #[error("another vault is already bound to this connector")]
+    InUse,
+    #[error("no sealed runtime record exists for this vault and device")]
+    NotFound,
+    #[error("bridge operation failed: {0}")]
+    Bridge(String),
+    #[error("local state I/O failed")]
+    Io(#[from] io::Error),
+}
+
+/// Sealed restart material for one vault/device binding.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredRuntime {
+    vault_id: Uuid,
+    device_id: Uuid,
+    database_key: Vec<u8>,
+    device_credential: String,
+    key_cache: Vec<u8>,
+}
+
+impl Drop for StoredRuntime {
+    fn drop(&mut self) {
+        self.database_key.zeroize();
+        self.device_credential.zeroize();
+        self.key_cache.zeroize();
+    }
+}
+
+/// What the last capability-gate pass decided. Read by `status`.
+#[derive(Clone, Default)]
+struct GateState {
+    startup_settled: bool,
+    roster_ok: bool,
+    paused: bool,
+    /// True only when the last pass found the roster readable, every device capable, and the
+    /// writes accepted. While false, inbound events are held and account states are not published.
+    open: bool,
+    waiting: Vec<ConnectorWaitingDevice>,
+}
+
+#[derive(Deserialize)]
+struct RosterResponse {
+    devices: Vec<RosterDevice>,
+}
+
+#[derive(Deserialize)]
+struct RosterDevice {
+    device_id: Uuid,
+    revoked: bool,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// Why a sync batch did not finish. A refusal is the server saying writes are not permitted.
+enum BatchError {
+    Refused,
+    Failed(RuntimeError),
+}
+
+/// Counts of the run loop's one-time and repeated work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunCounters {
+    pub settlements: u32,
+    pub passes: u32,
+    /// Pending media refs not stored because the cap was reached. Counted, never logged with content.
+    pub media_refs_dropped: u64,
+}
+
+/// One `Client` for the vault this connector is bound to.
+pub struct VaultRuntime {
+    state_dir: PathBuf,
+    transport: HttpTransport,
+    client: Client,
+    state: StdMutex<Connection>,
+    vault_id: VaultId,
+    device_id: DeviceId,
+    credential: Zeroizing<String>,
+    gate: StdMutex<GateState>,
+    /// Logout budget of one revoke; a test seam can shorten it.
+    revoke_budget: StdMutex<Duration>,
+    counters: StdMutex<RunCounters>,
+    /// Row cap of `pending_media`; a test seam can lower it.
+    media_limit: AtomicUsize,
+    /// Serializes sync, gate and revoke work on this vault.
+    work: Mutex<()>,
+}
+
+impl VaultRuntime {
+    /// Opens only a complete, previously sealed binding. A missing record is `NotFound`; it never
+    /// allocates a replacement device, database key or cache.
+    pub fn open_existing(
+        config: &WorkerConfig,
+        state_dir: PathBuf,
+        vault: VaultId,
+        device: DeviceId,
+    ) -> Result<Self, RuntimeError> {
+        let custody = Custody::open_existing(state_dir.join("custody"), &config.key_file)?;
+        let Some(bytes) = custody.load(RECORD_NAME, &runtime_aad(vault, device))? else {
+            return Err(RuntimeError::NotFound);
+        };
+        let mut stored: StoredRuntime =
+            serde_json::from_slice(&bytes).map_err(|_| CustodyError::Invalid)?;
+        if stored.vault_id != vault.0
+            || stored.device_id != device.0
+            || stored.database_key.len() != 32
+            || stored.device_credential.is_empty()
+            || stored.key_cache.is_empty()
+        {
+            return Err(CustodyError::Invalid.into());
+        }
+        let client = Client::open(
+            ClientConfig {
+                database_path: state_dir.join("vault.sqlite"),
+                vault_id: vault,
+                device_id: device,
+            },
+            DatabaseKey::new(&stored.database_key)?,
+        )?;
+        client.import_native_key_cache(&NativeKeyCache::from_native_storage(std::mem::take(
+            &mut stored.key_cache,
+        )))?;
+        let state = open_state(
+            &state_dir.join(STATE_FILE),
+            &connector_state_key(&stored.database_key),
+        )?;
+        Ok(Self {
+            transport: peppy_gateway_simulator::private_http_transport(&config.api_url)
+                .map_err(|_| RuntimeError::Transport("private API origin".into()))?,
+            state_dir,
+            client,
+            state: StdMutex::new(state),
+            vault_id: vault,
+            device_id: device,
+            credential: Zeroizing::new(std::mem::take(&mut stored.device_credential)),
+            gate: StdMutex::new(GateState::default()),
+            revoke_budget: StdMutex::new(REVOKE_BUDGET),
+            counters: StdMutex::new(RunCounters {
+                settlements: 0,
+                passes: 0,
+                media_refs_dropped: 0,
+            }),
+            media_limit: AtomicUsize::new(MAX_PENDING_MEDIA),
+            work: Mutex::new(()),
+        })
+    }
+
+    /// Seals the restart material of a completed enrollment, then opens the vault the same way a
+    /// later start does.
+    /// Seals a completed enrollment and opens the vault. `installed` is only borrowed: the handoff
+    /// commit is the last step, so a failure at any earlier step leaves the material usable for the
+    /// registry's retry. A replayed install (already committed) is refused.
+    pub fn from_install(
+        config: &WorkerConfig,
+        state_dir: PathBuf,
+        installed: &mut InstalledEnrollment,
+    ) -> Result<Self, RuntimeError> {
+        let (vault, device) = (installed.vault_id, installed.device_id);
+        let custody = Custody::open_existing(state_dir.join("custody"), &config.key_file)?;
+        let record = StoredRuntime {
+            vault_id: vault.0,
+            device_id: device.0,
+            database_key: installed.database_key.to_vec(),
+            device_credential: installed.device_credential.clone(),
+            key_cache: installed.key_cache.native_storage_bytes().to_vec(),
+        };
+        let bytes = Zeroizing::new(serde_json::to_vec(&record).map_err(|_| CustodyError::Invalid)?);
+        custody.store(RECORD_NAME, &runtime_aad(vault, device), &bytes)?;
+        let runtime = Self::open_existing(config, state_dir, vault, device)?;
+        // Commit last: the retained capability is released only once the sealed record opens.
+        if !installed.identity.commit_verified_handoff_activation() {
+            return Err(CustodyError::Invalid.into());
+        }
+        Ok(runtime)
+    }
+
+    /// Removes only the artifacts this vault owns in its state directory. The bridge store key
+    /// is not one of them; the bridge owns its deletion (`BridgeSupervisor::forget_store_key`).
+    pub fn cleanup_state_dir(state_dir: &Path) -> Result<(), RuntimeError> {
+        for name in [
+            "vault.sqlite",
+            "vault.sqlite-shm",
+            "vault.sqlite-wal",
+            STATE_FILE,
+            "connector-state.sqlite-shm",
+            "connector-state.sqlite-wal",
+            "connector-state.sqlite-journal",
+        ] {
+            remove_if_present(&state_dir.join(name))?;
+        }
+        for name in ["vault.sqlite.media", "SIMULATED-downloads", "custody"] {
+            remove_dir_if_present(&state_dir.join(name))?;
+        }
+        sync_directory(state_dir)?;
+        Ok(())
+    }
+
+    pub fn vault_id(&self) -> VaultId {
+        self.vault_id
+    }
+
+    pub fn device_id(&self) -> DeviceId {
+        self.device_id
+    }
+
+    /// How many times startup settlement ran and how many sync passes ran. Diagnostics and tests.
+    pub fn run_counters(&self) -> RunCounters {
+        *lock(&self.counters)
+    }
+
+    /// Accounts the bridge reported for this vault, as last mirrored locally.
+    pub async fn accounts(&self) -> Vec<ConnectorAccount> {
+        self.mirrored_accounts().unwrap_or_default()
+    }
+
+    /// The local account mirror, the inventory revoke works from. A read error is an error.
+    fn mirrored_accounts(&self) -> Result<Vec<ConnectorAccount>, RuntimeError> {
+        read_accounts(&lock(&self.state), false).map_err(state_error)
+    }
+
+    /// The bridge's state for this vault, derived from the last gate pass.
+    pub async fn status(&self, bridge: &BridgeSupervisor) -> ConnectorWorkerStatusResponse {
+        let gate = lock(&self.gate).clone();
+        let state = if !gate.roster_ok || !gate.startup_settled || !bridge.connected() {
+            ConnectorStatusState::Unavailable
+        } else if !gate.waiting.is_empty() {
+            ConnectorStatusState::WaitingForDevices
+        } else if gate.paused {
+            ConnectorStatusState::Paused
+        } else {
+            ConnectorStatusState::Ready
+        };
+        ConnectorWorkerStatusResponse {
+            state,
+            networks: bridge
+                .networks()
+                .await
+                .into_iter()
+                .map(network_descriptor_view)
+                .collect(),
+            waiting_devices: gate.waiting,
+            accounts: self.accounts().await,
+        }
+    }
+
+    /// Logs out every account through the bridge, deletes the bridge store key, then removes the
+    /// vault state. A failed logout stops before any deletion, so the caller can retry.
+    pub async fn revoke(&self, bridge: &BridgeSupervisor) -> Result<(), RuntimeError> {
+        let _work = self.work.lock().await;
+        let budget = *lock(&self.revoke_budget);
+        match timeout(budget, self.logout_unconfirmed(bridge)).await {
+            Ok(result) => result?,
+            Err(_) => return Err(RuntimeError::Bridge("logout budget exceeded".into())),
+        }
+        bridge.forget_store_key().await?;
+        Self::cleanup_state_dir(&self.state_dir)
+    }
+
+    /// Logs out, one at a time, every account without a persisted confirmation. Each confirmed
+    /// logout is recorded before the next one starts, so a retry never repeats it.
+    async fn logout_unconfirmed(&self, bridge: &BridgeSupervisor) -> Result<(), RuntimeError> {
+        let pending = read_accounts(&lock(&self.state), true).map_err(state_error)?;
+        for account in pending {
+            bridge
+                .logout(&account.network, &account.account_id)
+                .await
+                .map_err(|error| RuntimeError::Bridge(error.to_string()))?;
+            let connection = lock(&self.state);
+            connection
+                .execute(
+                    "UPDATE accounts SET confirmed = 1 WHERE network = ?1 AND account_id = ?2",
+                    params![account.network, account.account_id],
+                )
+                .map_err(state_error)?;
+        }
+        Ok(())
+    }
+
+    /// Runs one sync batch per interval until shutdown. Startup settles unfinished send attempts
+    /// once, before anything else; the capability gate runs before each batch.
+    pub async fn run(self: Arc<Self>, bridge: Arc<BridgeSupervisor>, shutdown: CancellationToken) {
+        self.settle_startup();
+        let mut ticker = tokio::time::interval(SYNC_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            if shutdown.run_until_cancelled(ticker.tick()).await.is_none() {
+                break;
+            }
+            self.pass(&bridge).await;
+        }
+    }
+
+    // No registration happens here. `Client::register_network_connector` refuses the connector's
+    // own device (ADR B1), so the enabling desktop registers the networks after `complete`
+    // (W5-D-NAT). This runtime never registers itself.
+    fn settle_startup(&self) {
+        lock(&self.counters).settlements += 1;
+        match self.client.pending_network_send_jobs() {
+            Ok(jobs) => {
+                tracing::info!(
+                    pending = jobs.len(),
+                    "network send attempts settled at startup"
+                );
+                lock(&self.gate).startup_settled = true;
+            }
+            Err(_) => {
+                tracing::error!("network send startup settlement failed; bridge stays paused")
+            }
+        }
+    }
+
+    async fn pass(&self, bridge: &BridgeSupervisor) {
+        let _work = self.work.lock().await;
+        let roster = self.roster().await;
+        let gate_paused = self.gate_update(roster.as_deref().ok());
+        // Only an affirmative full-write answer opens the gate. An empty outbox is not evidence.
+        let writable = self.write_access().await;
+        let sync_paused = match self.sync_batch().await {
+            Ok(()) => false,
+            Err(BatchError::Refused) => {
+                tracing::warn!("server refused connector writes; bridge paused");
+                true
+            }
+            Err(BatchError::Failed(error)) => {
+                tracing::warn!(error = %error, "connector sync batch failed; bridge paused");
+                true
+            }
+        };
+        let paused = gate_paused || !writable || sync_paused;
+        lock(&self.counters).passes += 1;
+        let open = {
+            let mut gate = lock(&self.gate);
+            gate.paused = paused;
+            gate.open = !paused && gate.roster_ok && gate.startup_settled;
+            gate.open
+        };
+        if open {
+            self.publish_accounts();
+        }
+        // The desired pause is written every pass. Nothing is cached here: the supervisor keeps
+        // the pause and re-applies it after a reconnect.
+        if let Err(error) = bridge.set_paused(paused).await {
+            tracing::warn!(error = %error, "bridge pause update failed");
+        }
+    }
+
+    /// Reads the server's write access for this device. Anything other than an affirmative
+    /// full-write answer, including a failed read, reads as no write access.
+    async fn write_access(&self) -> bool {
+        let response = self
+            .transport
+            .client()
+            .get(format!(
+                "{}{}",
+                self.transport.origin(),
+                routes::DEVICE_ACCOUNT_ACCESS
+            ))
+            .bearer_auth(self.credential.as_str())
+            .send()
+            .await;
+        let Ok(response) = response else {
+            return false;
+        };
+        matches!(
+            read_bounded_json::<AccountAccessResponse>(response).await,
+            Ok(AccountAccessResponse {
+                access: AccountAccessLevel::ReadWrite,
+                ..
+            })
+        )
+    }
+    /// Records the roster view and returns whether the bridge must stay paused. A failed roster
+    /// read, a failed capability read, or an unsettled startup all keep it paused (B4).
+    fn gate_update(&self, roster: Option<&[RosterDevice]>) -> bool {
+        let (roster_ok, waiting, capable) = match roster {
+            None => (false, Vec::new(), false),
+            Some(devices) => {
+                let live: Vec<DeviceId> = devices
+                    .iter()
+                    .filter(|device| !device.revoked)
+                    .map(|device| DeviceId(device.device_id))
+                    .collect();
+                match self.client.network_capability_status(&live) {
+                    Ok(status) => {
+                        let waiting = status
+                            .waiting_devices
+                            .iter()
+                            .map(|id| ConnectorWaitingDevice {
+                                id: id.0,
+                                name: devices
+                                    .iter()
+                                    .find(|device| device.device_id == id.0)
+                                    .and_then(|device| device.name.clone())
+                                    .unwrap_or_default(),
+                            })
+                            .collect();
+                        (true, waiting, status.is_ready())
+                    }
+                    Err(_) => (true, Vec::new(), false),
+                }
+            }
+        };
+        let mut gate = lock(&self.gate);
+        gate.roster_ok = roster_ok;
+        gate.waiting = waiting;
+        !capable || !gate.startup_settled
+    }
+
+    async fn roster(&self) -> Result<Vec<RosterDevice>, RuntimeError> {
+        let response = self
+            .transport
+            .client()
+            .get(format!("{}/v1/devices", self.transport.origin()))
+            .bearer_auth(self.credential.as_str())
+            .send()
+            .await
+            .map_err(|_| RuntimeError::Transport("roster".into()))?;
+        let roster: RosterResponse = read_bounded_json(response).await?;
+        Ok(roster.devices)
+    }
+
+    async fn sync_batch(&self) -> Result<(), BatchError> {
+        self.ensure_key_profile()
+            .await
+            .map_err(BatchError::Failed)?;
+        let retention =
+            worker_retention::negotiate(&self.transport, &self.client, self.credential.as_str())
+                .await
+                .map_err(|error| {
+                    BatchError::Failed(RuntimeError::Transport(match error {
+                        RetentionError::Transport => "retention negotiation".into(),
+                        RetentionError::Core => "retention client state".into(),
+                    }))
+                })?;
+        peppy_gateway_simulator::sync_http_with_transport_report(
+            &self.client,
+            &self.transport,
+            self.credential.as_str(),
+        )
+        .await
+        .map_err(classify_simulator_error)?;
+        peppy_gateway_simulator::upload_pending_worker_batch_with_transport_retention(
+            &self.client,
+            &self.transport,
+            self.credential.as_str(),
+            retention,
+        )
+        .await
+        .map_err(classify_simulator_error)?;
+        Ok(())
+    }
+
+    /// Checks the server's vault header against the local key profile before any sync.
+    async fn ensure_key_profile(&self) -> Result<(), RuntimeError> {
+        let response = self
+            .transport
+            .client()
+            .get(format!("{}/v1/vault", self.transport.origin()))
+            .bearer_auth(self.credential.as_str())
+            .send()
+            .await
+            .map_err(|_| RuntimeError::Transport("vault".into()))?;
+        let header: VaultResponse = read_bounded_json(response).await?;
+        let profile = self.client.active_key_profile()?;
+        let fingerprint = profile
+            .fingerprint()
+            .map_err(|_| RuntimeError::Transport("key profile".into()))?;
+        let matches = header.vault_id == self.vault_id.0
+            && header.device_id == self.device_id.0
+            && header.key_epoch == profile.key_epoch as u64
+            && header.profile_fingerprint == fingerprint;
+        if matches {
+            Ok(())
+        } else {
+            Err(RuntimeError::Transport("key profile mismatch".into()))
+        }
+    }
+
+    /// Persists the ack decision: the cursor and the event's media refs in one transaction.
+    /// `Ack` when committed; `Hold` when the write failed, so the event is delivered again.
+    /// Overrides the revoke logout budget. A test seam; production keeps the default.
+    #[doc(hidden)]
+    pub fn set_revoke_budget(&self, budget: Duration) {
+        *lock(&self.revoke_budget) = budget;
+    }
+
+    /// Lowers or raises the `pending_media` row cap. A test seam; production keeps the default.
+    #[doc(hidden)]
+    pub fn set_pending_media_limit(&self, limit: usize) {
+        self.media_limit.store(limit, Ordering::SeqCst);
+    }
+
+    fn acknowledge(&self, seq: u64, media: &[PendingMedia]) -> Disposition {
+        let Ok(seq) = i64::try_from(seq) else {
+            tracing::error!("bridge sequence out of range; event held");
+            return Disposition::Hold;
+        };
+        let limit = self.media_limit.load(Ordering::SeqCst);
+        match write_event(&mut lock(&self.state), seq, media, limit) {
+            Ok(0) => Disposition::Ack,
+            Ok(dropped) => {
+                tracing::warn!(dropped, "pending media past the cap was not stored");
+                lock(&self.counters).media_refs_dropped += dropped;
+                Disposition::Ack
+            }
+            Err(error) => {
+                tracing::error!(error = %error, "connector state write failed; event held");
+                Disposition::Hold
+            }
+        }
+    }
+
+    fn remember_account(&self, state: &AccountState, published: bool) {
+        let account = ConnectorAccount {
+            network: state.network.clone(),
+            account_id: state.account_id.clone(),
+            display_name: state.display_name.clone().unwrap_or_default(),
+            state: state.state,
+        };
+        if let Err(error) = write_account(&lock(&self.state), &account, published) {
+            tracing::error!(error = %error, "account mirror write failed");
+        }
+    }
+
+    /// Publishes every mirrored account state that has not been accepted yet. A state is marked
+    /// published only when its exact body was accepted, so a newer state is never marked by an
+    /// older publish.
+    fn publish_accounts(&self) {
+        let pending = match read_unpublished(&lock(&self.state)) {
+            Ok(pending) => pending,
+            Err(error) => {
+                tracing::error!(error = %error, "reading unpublished account states failed");
+                return;
+            }
+        };
+        for (body, account) in pending {
+            let state = AccountState {
+                network: account.network.clone(),
+                account_id: account.account_id.clone(),
+                state: account.state,
+                display_name: Some(account.display_name.clone()),
+            };
+            match inbound::apply_account_state(&self.client, &state, now_ms()) {
+                Ok(_) => {
+                    if let Err(error) = mark_published(&lock(&self.state), &account, &body) {
+                        tracing::error!(error = %error, "marking an account state published failed");
+                    }
+                }
+                Err(InboundError::Rejected(code)) => {
+                    tracing::warn!(code, "account state still unpublished; retried next pass");
+                }
+                Err(InboundError::Core(_)) => {
+                    tracing::error!("account state publish failed; retried next pass");
+                }
+            }
+        }
+    }
+}
+
+impl InboundSink for VaultRuntime {
+    fn acked_through(&self) -> Option<u64> {
+        lock(&self.state)
+            .query_row("SELECT acked_through FROM cursor WHERE id = 1", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|seq| u64::try_from(seq).ok())
+    }
+
+    fn event(&self, event: &Event) -> Disposition {
+        if !lock(&self.gate).open {
+            return Disposition::Hold;
+        }
+        match inbound::apply_event(&self.client, event) {
+            Ok(outcome) => self.acknowledge(event.seq, &outcome.media),
+            // Not poison: the connector's own registration has not reached its journal yet, so the
+            // produce path refuses. Acknowledging would drop the event for good; hold it instead.
+            Err(InboundError::Rejected("network connector")) => {
+                tracing::warn!(
+                    seq = event.seq,
+                    "connector registration not yet synced; event held"
+                );
+                Disposition::Hold
+            }
+            Err(InboundError::Rejected(code)) => {
+                tracing::warn!(code, seq = event.seq, "bridge event rejected; acknowledged");
+                self.acknowledge(event.seq, &[])
+            }
+            Err(InboundError::Core(_)) => Disposition::Hold,
+        }
+    }
+
+    fn account(&self, state: &AccountState) {
+        // The latest state is always mirrored. It is published now when the produce path accepts
+        // it, and otherwise on a later pass (for example once the registration has synced).
+        if !lock(&self.gate).open {
+            self.remember_account(state, false);
+            return;
+        }
+        let published = match inbound::apply_account_state(&self.client, state, now_ms()) {
+            Ok(_) => true,
+            Err(InboundError::Rejected(code)) => {
+                tracing::warn!(code, "account state not published yet");
+                false
+            }
+            Err(InboundError::Core(_)) => {
+                tracing::error!("account state write failed");
+                false
+            }
+        };
+        self.remember_account(state, published);
+    }
+}
+
+fn classify_simulator_error(error: SimulatorError) -> BatchError {
+    match error {
+        SimulatorError::Rejected(_) => BatchError::Refused,
+        other => BatchError::Failed(RuntimeError::Transport(other.to_string())),
+    }
+}
+
+/// The worker's view of one bridge network. `service.rs` reports networks through this too.
+pub(crate) fn network_descriptor_view(
+    descriptor: NetworkDescriptor,
+) -> ConnectorWorkerNetworkDescriptor {
+    ConnectorWorkerNetworkDescriptor {
+        id: descriptor.id,
+        name: descriptor.name,
+        login_flows: descriptor
+            .login_flows
+            .into_iter()
+            .map(|flow| ConnectorWorkerLoginFlow {
+                id: flow.id,
+                label: flow.label,
+                kind: match flow.kind {
+                    LoginFlowKind::Qr => ConnectorWorkerLoginFlowKind::Qr,
+                    LoginFlowKind::Code => ConnectorWorkerLoginFlowKind::Code,
+                    LoginFlowKind::Input => ConnectorWorkerLoginFlowKind::Input,
+                },
+            })
+            .collect(),
+        send_supported: descriptor.send_supported,
+    }
+}
+
+#[derive(Deserialize)]
+struct VaultResponse {
+    vault_id: Uuid,
+    device_id: Uuid,
+    key_epoch: u64,
+    profile_fingerprint: String,
+}
+
+async fn read_bounded_json<T: DeserializeOwned>(
+    response: reqwest::Response,
+) -> Result<T, RuntimeError> {
+    if !response.status().is_success() {
+        return Err(RuntimeError::Transport("status".into()));
+    }
+    let mut bytes = Vec::new();
+    let mut response = response;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| RuntimeError::Transport("body".into()))?
+    {
+        let next = bytes
+            .len()
+            .checked_add(chunk.len())
+            .ok_or_else(|| RuntimeError::Transport("body".into()))?;
+        if next > MAX_CONTROL_RESPONSE_BYTES {
+            return Err(RuntimeError::Transport("body".into()));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| RuntimeError::Transport("body".into()))
+}
+
+/// Opens the connector-local database, SQLCipher-keyed with the connector state key. The file is
+/// checked before the key is applied (see `prepare_state_file`).
+fn open_state(path: &Path, key: &[u8; 32]) -> Result<Connection, RuntimeError> {
+    prepare_state_file(path)?;
+    // SQLITE_OPEN_NOFOLLOW is not used: the bundled SQLite refuses to open a regular file with
+    // it set. The owner-only parent directory (checked above) is what closes the swap window.
+    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(state_error)?;
+    connection
+        .execute_batch(&format!("PRAGMA key = \"x'{}'\";", hex(key)))
+        .map_err(state_error)?;
+    connection
+        .execute_batch(STATE_SCHEMA)
+        .map_err(state_error)?;
+    Ok(connection)
+}
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The SQLCipher key of the connector-local state: HKDF-SHA256 (RFC 5869, zero salt, one block)
+/// of the vault database key, with info `peppy.connector.state.v1`.
+#[doc(hidden)]
+pub fn connector_state_key(database_key: &[u8]) -> Zeroizing<[u8; 32]> {
+    let hkdf = Hkdf::<Sha256>::new(None, database_key);
+    let mut okm = Zeroizing::new([0_u8; 32]);
+    hkdf.expand(STATE_KEY_INFO, okm.as_mut_slice())
+        .expect("32 bytes is a valid HKDF-SHA256 output length");
+    okm
+}
+
+/// Makes the state file private before it is opened. A new file is created owner-only without
+/// following a link. An existing file must be a regular file owned by this process, with one
+/// link and mode 0600, checked on the path and again on the opened descriptor.
+fn prepare_state_file(path: &Path) -> io::Result<()> {
+    let refused = || {
+        io::Error::new(
+            ErrorKind::PermissionDenied,
+            "connector state is not in a private directory and file",
+        )
+    };
+    let owner = process_uid();
+    let parent = path.parent().ok_or_else(refused)?;
+    // The vault directory must be ours and not a link. An owned directory that other users can
+    // read is tightened to owner-only before use; the enrollment path creates it with the default
+    // mode.
+    let directory = fs::symlink_metadata(parent)?;
+    if !directory.file_type().is_dir() || directory.uid() != owner {
+        return Err(refused());
+    }
+    if directory.mode() & 0o777 != 0o700 {
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+    }
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    if !fs::symlink_metadata(path)?.file_type().is_file() {
+        return Err(refused());
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    let private = metadata.file_type().is_file()
+        && metadata.uid() == owner
+        && metadata.nlink() == 1
+        && metadata.mode() & 0o777 == 0o600;
+    if private { Ok(()) } else { Err(refused()) }
+}
+
+/// The effective UID of this process; the state directory and file must belong to it.
+fn process_uid() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+fn state_error(_: rusqlite::Error) -> RuntimeError {
+    RuntimeError::Io(io::Error::other("connector state database"))
+}
+
+fn write_event(
+    connection: &mut Connection,
+    seq: i64,
+    media: &[PendingMedia],
+    limit: usize,
+) -> Result<u64, rusqlite::Error> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut count = if media.is_empty() {
+        0
+    } else {
+        usize::try_from(
+            transaction.query_row("SELECT COUNT(*) FROM pending_media", [], |row| {
+                row.get::<_, i64>(0)
+            })?,
+        )
+        .unwrap_or(usize::MAX)
+    };
+    let mut dropped = 0_u64;
+    for item in media {
+        let message = item.message_id.0.to_string();
+        let stored: bool = transaction.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pending_media WHERE message_id = ?1 AND slot = ?2)",
+            params![message, item.slot],
+            |row| row.get(0),
+        )?;
+        if !stored {
+            if count >= limit {
+                dropped += 1;
+                continue;
+            }
+            count += 1;
+        }
+        transaction.execute(
+            "INSERT OR REPLACE INTO pending_media (message_id, slot, media_ref) VALUES (?1, ?2, ?3)",
+            params![message, item.slot, item.media_ref],
+        )?;
+    }
+    transaction.execute(
+        "INSERT INTO cursor (id, acked_through) VALUES (1, ?1)
+         ON CONFLICT (id) DO UPDATE SET acked_through = MAX(acked_through, excluded.acked_through)",
+        params![seq],
+    )?;
+    transaction.commit()?;
+    Ok(dropped)
+}
+
+fn write_account(
+    connection: &Connection,
+    account: &ConnectorAccount,
+    published: bool,
+) -> Result<(), String> {
+    let body = serde_json::to_string(account).map_err(|error| error.to_string())?;
+    let known: bool = connection
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM accounts WHERE network = ?1 AND account_id = ?2)",
+            params![account.network, account.account_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if !known {
+        let count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM accounts", [], |row| row.get(0))
+            .map_err(|error| error.to_string())?;
+        if count >= MAX_MIRRORED_ACCOUNTS {
+            tracing::warn!("account mirror is full; account state not mirrored");
+            return Ok(());
+        }
+    }
+    // A confirmation is kept while the account stays logged out; any other state clears it.
+    let logged_out = account.state == ConnectorAccountState::LoggedOut;
+    connection
+        .execute(
+            "INSERT INTO accounts (network, account_id, body, published) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (network, account_id) DO UPDATE SET
+                body = excluded.body,
+                published = excluded.published,
+                confirmed = CASE WHEN ?5 THEN accounts.confirmed ELSE 0 END",
+            params![
+                account.network,
+                account.account_id,
+                body,
+                i64::from(published),
+                logged_out
+            ],
+        )
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+/// Unpublished account states, as `(stored body, account)`, in a stable order.
+fn read_unpublished(
+    connection: &Connection,
+) -> Result<Vec<(String, ConnectorAccount)>, rusqlite::Error> {
+    let mut statement = connection
+        .prepare("SELECT body FROM accounts WHERE published = 0 ORDER BY network, account_id")?;
+    let bodies = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(bodies
+        .into_iter()
+        .filter_map(|body| {
+            let account = serde_json::from_str(&body).ok()?;
+            Some((body, account))
+        })
+        .collect())
+}
+
+/// Marks one account state published, only if the stored body is still the one that was accepted.
+fn mark_published(
+    connection: &Connection,
+    account: &ConnectorAccount,
+    body: &str,
+) -> Result<(), rusqlite::Error> {
+    connection.execute(
+        "UPDATE accounts SET published = 1 WHERE network = ?1 AND account_id = ?2 AND body = ?3",
+        params![account.network, account.account_id, body],
+    )?;
+    Ok(())
+}
+
+/// Mirrored accounts in a stable order. With `unconfirmed_only`, accounts whose logout is already
+/// confirmed are left out.
+fn read_accounts(
+    connection: &Connection,
+    unconfirmed_only: bool,
+) -> Result<Vec<ConnectorAccount>, rusqlite::Error> {
+    let filter = if unconfirmed_only {
+        " WHERE confirmed = 0"
+    } else {
+        ""
+    };
+    let mut statement = connection.prepare(&format!(
+        "SELECT body FROM accounts{filter} ORDER BY network, account_id"
+    ))?;
+    let bodies = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(bodies
+        .iter()
+        .filter_map(|body| serde_json::from_str(body).ok())
+        .collect())
+}
+fn lock<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn remove_dir_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn sync_directory(path: &Path) -> io::Result<()> {
+    match fs::File::open(path) {
+        Ok(directory) => directory.sync_all(),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn runtime_aad(vault_id: VaultId, device_id: DeviceId) -> Vec<u8> {
+    format!("peppy-connector-runtime-v1:{}:{}", vault_id.0, device_id.0).into_bytes()
+}

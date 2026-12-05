@@ -62,8 +62,24 @@ export type AttachMediaType = "image/png" | "image/jpeg" | "image/webp";
 export type ActionResult = { "kind": "none", } | { "kind": "render", tree: UiTree, } | { "kind": "insert", text: string, } | { "kind": "attach", name: string, mediaType: AttachMediaType, bytesBase64: string, } | { "kind": "notice", tone: NoticeTone, text: string, } | { "kind": "copy", text: string, } | { "kind": "open", conversationId: string, };
 export type StopReason = "timeout" | "memory" | "trap" | "too_many_timeouts" | "invalid_output";
 export type PluginErrorCode = "not_found" | "not_enabled" | "invalid_request" | "invalid_output" | "permission_denied" | "unavailable" | "locked" | "handler_missing" | "handler_threw";
-export type PluginSurfaceRequest = { pluginId: string, surface: SurfaceRef, conversationId?: string, messageId?: string, };
-export type PluginActionRequest = { pluginId: string, surface: SurfaceRef, conversationId?: string, messageId?: string, event?: UiEvent, };
+export type PluginSurfaceRequest = { pluginId: string, surface: SurfaceRef, conversationId?: string, messageId?: string, 
+/**
+ * Renderer's `navigator.language` (1..=35 characters of `[A-Za-z0-9-]`).
+ */
+locale: string, 
+/**
+ * Renderer's resolved theme.
+ */
+theme: Theme, };
+export type PluginActionRequest = { pluginId: string, surface: SurfaceRef, conversationId?: string, messageId?: string, event?: UiEvent, 
+/**
+ * Renderer's `navigator.language` (1..=35 characters of `[A-Za-z0-9-]`).
+ */
+locale: string, 
+/**
+ * Renderer's resolved theme.
+ */
+theme: Theme, };
 export type PluginRenderResult = { "status": "ok", tree: UiTree, } | { "status": "stopped", reason: StopReason, } | { "status": "error", code: PluginErrorCode, message: string, };
 export type PluginActionResult = { "status": "ok", result: ActionResult, } | { "status": "stopped", reason: StopReason, } | { "status": "error", code: PluginErrorCode, message: string, };
 export type PluginState = "enabled" | "disabled" | "stopped" | "error" | "needs_approval";

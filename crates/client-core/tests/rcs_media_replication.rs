@@ -720,6 +720,7 @@ fn sealed_media_placeholders_replicate_to_a_second_client_without_download_autho
     wrong_producer
         .unlock(&vault.profile, &vault.header, PASSPHRASE)
         .unwrap();
+    settle_setup_capability(&wrong_producer, &vault);
     assert_eq!(server.upload(&wrong_producer), 1);
     let wrong_report = server.sync(&reopened);
     assert_eq!(wrong_report.quarantined, 1, "{wrong_report:?}");
@@ -931,6 +932,7 @@ fn assert_command_capture_admission_matrix(mms: bool) {
         sender
             .unlock(&vault.profile, &vault.header, PASSPHRASE)
             .unwrap();
+        settle_setup_capability(&sender, &vault);
         let mut server = Server::default();
         assert_eq!(server.upload(&sender), 1);
         for snapshot in [false, true] {
@@ -1127,6 +1129,7 @@ fn marked_capture_wrong_producer_states_are_rejected_directly_and_discarded_when
     wrong
         .unlock(&vault.profile, &vault.header, PASSPHRASE)
         .unwrap();
+    settle_setup_capability(&wrong, &vault);
     let mut malicious = Server::default();
     assert_eq!(malicious.upload(&wrong), 1);
     for staged in [false, true] {
@@ -1308,6 +1311,7 @@ fn sealed_media_states_wait_across_reopen_until_the_parent_arrives() {
     wrong
         .unlock(&vault.profile, &vault.header, PASSPHRASE)
         .unwrap();
+    settle_setup_capability(&wrong, &vault);
     assert_eq!(server.upload(&wrong), 1);
     server.log.extend([batch[1].clone(), batch[2].clone()]);
 

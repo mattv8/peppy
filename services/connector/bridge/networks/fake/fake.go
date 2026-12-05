@@ -10,7 +10,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"maps"
 	"slices"
@@ -46,7 +45,7 @@ var (
 	ErrLoginExists     = errors.New("fake network: login already open")
 	ErrLoginLimit      = errors.New("fake network: too many active logins")
 	ErrUnsupportedFlow = errors.New("fake network: unsupported login flow")
-	ErrUnknownAccount  = errors.New("fake network: unknown account")
+	ErrUnknownAccount  = network.ErrUnknownAccount
 	ErrMediaTooLarge   = errors.New("fake network: media exceeds the requested cap")
 	ErrBadInput        = errors.New("fake network: input rejected")
 )
@@ -80,6 +79,8 @@ type Network struct {
 	index    *sql.DB
 	accounts map[string]string // account id -> display name
 	logins   map[string]*login
+	seen     map[string]map[string]bool // account id -> conversation refs already emitted
+	emitMu   sync.Mutex                 // keeps a conversation event ahead of its first message
 }
 
 type login struct {
@@ -97,7 +98,7 @@ type session struct {
 
 // New returns a stopped fake network.
 func New(opts ...Option) *Network {
-	n := &Network{accounts: map[string]string{}, logins: map[string]*login{}}
+	n := &Network{accounts: map[string]string{}, logins: map[string]*login{}, seen: map[string]map[string]bool{}}
 	for _, opt := range opts {
 		opt(n)
 	}
@@ -260,17 +261,19 @@ func (n *Network) Send(ctx context.Context, req network.SendRequest) network.Sen
 	}
 
 	remoteID := "fake-" + req.RequestID
-	ev, err := messageEvent(req.AccountID, messagePayload{
-		Direction:       "out",
+	payload := network.MessagePayload{
 		MessageRef:      remoteID,
 		ConversationRef: req.ConversationRef,
+		Direction:       network.DirectionOutgoing,
+		SenderRef:       req.AccountID,
 		RequestID:       req.RequestID,
 		Text:            req.Text,
-	})
-	if err == nil {
-		err = st.sink.Event(ctx, ev)
+		ReplyToRef:      req.ReplyToRef,
+		SentAtMs:        nowMs(),
+		Attachments:     []network.Attachment{},
+		Placeholder:     network.PlaceholderNone,
 	}
-	if err != nil {
+	if err := n.emitMessage(ctx, st.sink, req.AccountID, payload); err != nil {
 		result.Outcome = network.SendUnknown
 		return result
 	}
@@ -317,17 +320,17 @@ func (n *Network) Inject(ctx context.Context, accountID string, msg InboundMessa
 	if !known {
 		return ErrUnknownAccount
 	}
-	ev, err := messageEvent(accountID, messagePayload{
-		Direction:       "in",
+	payload := network.MessagePayload{
 		MessageRef:      msg.MessageRef,
 		ConversationRef: msg.ConversationRef,
+		Direction:       network.DirectionIncoming,
 		SenderRef:       msg.SenderRef,
 		Text:            msg.Text,
-	})
-	if err != nil {
-		return err
+		SentAtMs:        nowMs(),
+		Attachments:     []network.Attachment{},
+		Placeholder:     network.PlaceholderNone,
 	}
-	return st.sink.Event(ctx, ev)
+	return n.emitMessage(ctx, st.sink, accountID, payload)
 }
 
 // Logout erases the account from the store and the index, and reports it logged out.
@@ -350,6 +353,7 @@ func (n *Network) Logout(ctx context.Context, accountID string) error {
 	}
 	n.mu.Lock()
 	delete(n.accounts, accountID)
+	delete(n.seen, accountID)
 	n.mu.Unlock()
 	return emitState(ctx, st.sink, accountID, name, network.AccountLoggedOut)
 }
@@ -382,6 +386,7 @@ func (n *Network) Stop(ctx context.Context) error {
 	n.sink, n.store, n.index = nil, nil, nil
 	n.logins = map[string]*login{}
 	n.accounts = map[string]string{}
+	n.seen = map[string]map[string]bool{}
 	n.mu.Unlock()
 
 	var errs []error
@@ -537,21 +542,67 @@ func emitState(ctx context.Context, sink network.EventSink, accountID, displayNa
 	return sink.AccountState(ctx, s)
 }
 
-type messagePayload struct {
-	Direction       string `json:"direction"`
-	MessageRef      string `json:"messageRef"`
-	ConversationRef string `json:"conversationRef"`
-	SenderRef       string `json:"senderRef,omitempty"`
-	RequestID       string `json:"requestId,omitempty"`
-	Text            string `json:"text"`
+// emitMessage emits the conversation event the first time the account's conversation is seen,
+// then the message event. emitMu keeps the two in order for concurrent callers.
+func (n *Network) emitMessage(ctx context.Context, sink network.EventSink, accountID string, payload network.MessagePayload) error {
+	n.emitMu.Lock()
+	defer n.emitMu.Unlock()
+	if n.markConversation(accountID, payload.ConversationRef) {
+		if err := emitConversation(ctx, sink, accountID, payload); err != nil {
+			n.unmarkConversation(accountID, payload.ConversationRef)
+			return err
+		}
+	}
+	ev, err := network.NewMessageEvent(NetworkID, accountID, payload)
+	if err != nil {
+		return err
+	}
+	return sink.Event(ctx, ev)
 }
 
-func messageEvent(accountID string, payload messagePayload) (network.Event, error) {
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return network.Event{}, err
+// markConversation records the conversation as emitted and reports whether it was new.
+func (n *Network) markConversation(accountID, conversationRef string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	convs := n.seen[accountID]
+	if convs == nil {
+		convs = map[string]bool{}
+		n.seen[accountID] = convs
 	}
-	return network.NewEvent(NetworkID, accountID, network.EventMessage, raw)
+	if convs[conversationRef] {
+		return false
+	}
+	convs[conversationRef] = true
+	return true
+}
+
+func (n *Network) unmarkConversation(accountID, conversationRef string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	delete(n.seen[accountID], conversationRef)
+}
+
+// emitConversation reports a direct conversation named after its ref. The sender of an inbound
+// message is its only participant; an outgoing message has none.
+func emitConversation(ctx context.Context, sink network.EventSink, accountID string, msg network.MessagePayload) error {
+	conv := network.ConversationPayload{
+		ConversationRef: msg.ConversationRef,
+		Type:            network.ConversationDirect,
+		Title:           msg.ConversationRef,
+		UpdatedAtMs:     msg.SentAtMs,
+	}
+	if msg.Direction == network.DirectionIncoming {
+		conv.Participants = []network.Participant{{Ref: msg.SenderRef}}
+	}
+	ev, err := network.NewConversationEvent(NetworkID, accountID, conv)
+	if err != nil {
+		return err
+	}
+	return sink.Event(ctx, ev)
+}
+
+func nowMs() int64 {
+	return time.Now().UnixMilli()
 }
 
 func firstStep(loginID string, kind network.LoginFlowKind) (network.LoginStep, error) {

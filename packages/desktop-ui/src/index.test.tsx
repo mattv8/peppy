@@ -1729,3 +1729,15 @@ describe("contact recipient discovery", () => {
     expect(screen.getAllByRole("option")).toHaveLength(1);
   });
 });
+
+describe("Composer toolbar action slot", () => {
+  it("draws supplied toolbar actions after Add attachment and never sends", () => {
+    const onSend = vi.fn();
+    render(<Composer attachments={[]} draft="" sendSupported onDraftChange={() => {}} onSend={onSend} onAddAttachment={() => {}} toolbarActionsSlot={<button type="button" data-composer-action="com.example.notes/template" aria-label="Template (Notes)">T</button>} />);
+    const toolbar = document.getElementById("composer-toolbar");
+    const buttons = Array.from(toolbar?.querySelectorAll("button") ?? []);
+    expect(buttons.map(button => button.getAttribute("aria-label"))[0]).toBe("Add attachment");
+    expect(buttons.map(button => button.getAttribute("aria-label"))[1]).toBe("Template (Notes)");
+    expect(onSend).not.toHaveBeenCalled();
+  });
+});

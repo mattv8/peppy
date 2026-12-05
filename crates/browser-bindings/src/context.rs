@@ -178,6 +178,11 @@ mod tests {
             "unlock",
             json!({"profile": profile, "header": header, "passphrase": "passphrase"}),
         );
+        crate::test_support::settle_setup_capability(
+            core.client().unwrap(),
+            &profile,
+            "passphrase",
+        );
         (root, core, device)
     }
 

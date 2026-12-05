@@ -4,11 +4,21 @@
 use super::apply::{self};
 use super::payload::NetworkRecordsCapability;
 use super::store::LOCAL_CURSOR;
-use crate::{Client, Ctx, DeviceId, EnvelopePurpose, Error, PrivatePayload, enqueue, to_i64};
+use crate::{
+    Client, Ctx, DeviceId, EnvelopePurpose, Error, PrivatePayload, enqueue_without_sealing, to_i64,
+};
 use rusqlite::{Connection, params};
 
 /// Enqueues this device's `network_records_capability` for the active epoch unless it is already
 /// published. Idempotent and cheap: one existence check when published.
+///
+/// The enqueue never seals (C-budget): the caller's single bounded seal batch publishes it, so a
+/// locked backlog is not sealed twice on the first unlock. The enqueue and the local capability row
+/// commit in one transaction, so a crash leaves either both or neither, and a retry never duplicates.
+/// Metadata key of the capability envelope enqueued but not yet sealed. The post-recovery seal
+/// reserves its first slot (CORE-FIX-3).
+pub(crate) const OWED_KEY: &str = "network_capability_owed";
+
 pub(crate) fn ensure_published(conn: &Connection, ctx: &Ctx) -> Result<(), Error> {
     let Some(epoch) = ctx
         .active_epoch
@@ -25,9 +35,12 @@ pub(crate) fn ensure_published(conn: &Connection, ctx: &Ctx) -> Result<(), Error
         return Ok(());
     }
     let payload = PrivatePayload::NetworkRecordsCapability(NetworkRecordsCapability { version: 1 });
-    let (_, sequence) = enqueue(conn, ctx, EnvelopePurpose::Event, None, None, &payload)?;
+    let tx = conn.unchecked_transaction()?;
+    let (envelope_id, sequence) =
+        enqueue_without_sealing(&tx, ctx, EnvelopePurpose::Event, None, None, &payload)?;
+    crate::set_meta(&tx, OWED_KEY, &envelope_id.to_string())?;
     apply::record(
-        conn,
+        &tx,
         &payload,
         ctx.device_id,
         to_i64(sequence)?,
@@ -35,6 +48,7 @@ pub(crate) fn ensure_published(conn: &Connection, ctx: &Ctx) -> Result<(), Error
         epoch,
         false,
     )?;
+    tx.commit()?;
     Ok(())
 }
 

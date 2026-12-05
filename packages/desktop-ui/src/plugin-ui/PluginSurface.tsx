@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useRef, useState, type ReactElement } from "react";
 import type { ActionResult, PluginActionRequest, PluginActionResult, PluginRenderResult, PluginSurfaceRequest, StopReason, SurfaceKind, UiEvent, UiTree } from "@peppy/generated/plugins";
+
+/** Calls omit locale and theme: the desktop store adds the renderer's context (contracts-plugins.md §9). */
+type SurfaceCall = Omit<PluginSurfaceRequest, "locale" | "theme">;
+type ActionCall = Omit<PluginActionRequest, "locale" | "theme">;
 import { frameIds } from "./domId";
 import { PluginFrame, type PluginFrameStatus } from "./PluginFrame";
 import { PluginTree } from "./PluginTree";
@@ -20,8 +24,10 @@ export type PluginSurfaceProps = {
   conversationId?: string;
   messageId?: string;
   compact?: boolean;
-  request(request: PluginSurfaceRequest): Promise<PluginRenderResult | StaleOutcome>;
-  act(request: PluginActionRequest): Promise<PluginActionResult | StaleOutcome>;
+  /** `settings` draws only the heading row and body; the settings card owns the section (see PluginFrame). */
+  variant?: "surface" | "settings";
+  request(request: SurfaceCall): Promise<PluginRenderResult | StaleOutcome>;
+  act(request: ActionCall): Promise<PluginActionResult | StaleOutcome>;
   /** Restarts the plugin natively. The surface requests it again only after this resolves. Rejects with `code: "stale"` when the session changed. */
   reload(pluginId: string): Promise<unknown>;
   openExternal?(url: string): void;
@@ -42,7 +48,7 @@ const reloadFailureCode = (error: unknown): string => (typeof error === "object"
 
 /** Loads a plugin surface through the injected bridge calls and draws it inside a `PluginFrame`. */
 export function PluginSurface(props: PluginSurfaceProps): ReactElement {
-  const { plugin, surface, surfaceId, title, conversationId, messageId, compact, request, act, reload, openExternal, onOpenSettings, onRemove, onClose, onActionResult } = props;
+  const { plugin, surface, surfaceId, title, conversationId, messageId, compact, variant, request, act, reload, openExternal, onOpenSettings, onRemove, onClose, onActionResult } = props;
   const ids = frameIds(plugin.id, surface, surfaceId);
   const [view, setView] = useState<View>(IDLE);
   /** Bumped to request the surface again without changing its identity (after a reload or a stale action). */
@@ -111,7 +117,8 @@ export function PluginSurface(props: PluginSurfaceProps): ReactElement {
         return;
       }
       if (result.status === "ok") {
-        snapshot.onActionResult?.(result.result);
+        // Read the latest callback: a slow result must reach the props current when it arrives.
+        latest.current.onActionResult?.(result.result);
         return;
       }
       setView(viewFromAction(result));
@@ -129,6 +136,7 @@ export function PluginSurface(props: PluginSurfaceProps): ReactElement {
       surfaceId={surfaceId}
       title={title}
       compact={compact}
+      variant={variant}
       status={view.status}
       stopReason={view.reason}
       errorCode={view.code}

@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 mod transport;
+pub mod worker_retention;
 pub use transport::{HttpTransport, http_client, private_http_transport};
 
 #[derive(Debug, Error)]

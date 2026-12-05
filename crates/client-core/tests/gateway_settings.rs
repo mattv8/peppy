@@ -22,6 +22,9 @@ fn roll_back_migrations_after_version_25(conn: &rusqlite::Connection) {
          DROP INDEX IF EXISTS messages_latest_mms_context;
          DROP INDEX IF EXISTS messages_effective_latest_mms;
          DROP INDEX IF EXISTS messages_effective_latest_mms_context;
+         DROP TRIGGER IF EXISTS network_messages_search_insert;
+         DROP TRIGGER IF EXISTS network_messages_search_update;
+         DROP TRIGGER IF EXISTS network_messages_search_delete;
          DROP TABLE IF EXISTS local_search_fts;
          DELETE FROM metadata WHERE k IN ('search_remaining','search_generation','search_backfill_highwater','search_backfill_watermark');
          DROP TABLE mms_backfill_remote_capacity;

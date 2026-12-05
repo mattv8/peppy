@@ -83,9 +83,47 @@ impl Lease {
     }
 }
 
+/// Most conversation ids one instance may hold as disclosed.
+pub(crate) const MAX_DISCLOSED_CONVERSATIONS: usize = 10_000;
+
+/// Conversation ids the host has disclosed to one instance. An `open` result may name only these.
+/// At the cap the least recently disclosed id is evicted.
+#[derive(Default)]
+pub(crate) struct Disclosed {
+    sequence: u64,
+    ids: HashMap<String, u64>,
+}
+
+impl Disclosed {
+    pub(crate) fn insert(&mut self, conversation_id: &str) {
+        self.sequence += 1;
+        self.ids.insert(conversation_id.to_owned(), self.sequence);
+        if self.ids.len() > MAX_DISCLOSED_CONVERSATIONS {
+            let oldest = self
+                .ids
+                .iter()
+                .min_by_key(|(_, sequence)| **sequence)
+                .map(|(id, _)| id.clone());
+            if let Some(oldest) = oldest {
+                self.ids.remove(&oldest);
+            }
+        }
+    }
+
+    pub(crate) fn contains(&self, conversation_id: &str) -> bool {
+        self.ids.contains_key(conversation_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.ids.len()
+    }
+}
+
 struct Instance {
     spec: InstanceSpec,
     lease: Arc<Lease>,
+    disclosed: Disclosed,
 }
 
 #[derive(Default)]
@@ -168,7 +206,14 @@ impl Broker {
         table.next_instance += 1;
         let instance = table.next_instance;
         let lease = Arc::new(Lease::new(table.generation));
-        table.instances.insert(instance, Instance { spec, lease });
+        table.instances.insert(
+            instance,
+            Instance {
+                spec,
+                lease,
+                disclosed: Disclosed::default(),
+            },
+        );
         Some(instance)
     }
 
@@ -178,6 +223,29 @@ impl Broker {
         if let Some(entry) = table.instances.remove(&instance) {
             entry.lease.cancel();
         }
+    }
+
+    /// Records that the host disclosed `conversation_id` to `instance`.
+    pub(crate) fn disclose(&self, instance: u64, conversation_id: &str) {
+        self.disclose_all(instance, std::iter::once(conversation_id));
+    }
+
+    pub(crate) fn disclose_all<'a>(&self, instance: u64, ids: impl IntoIterator<Item = &'a str>) {
+        let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = table.instances.get_mut(&instance) {
+            for id in ids {
+                entry.disclosed.insert(id);
+            }
+        }
+    }
+
+    /// Whether `conversation_id` was disclosed to `instance`. Unknown instances disclose nothing.
+    pub(crate) fn discloses(&self, instance: u64, conversation_id: &str) -> bool {
+        let table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+        table
+            .instances
+            .get(&instance)
+            .is_some_and(|entry| entry.disclosed.contains(conversation_id))
     }
 
     /// Fences every instance: lock, sign-out, binding change and revocation call this. Each lease
@@ -248,18 +316,28 @@ impl Broker {
                 let args: ConversationsListArgs = parse(args)?;
                 let limit = bounded(args.limit, DEFAULT_CONVERSATION_LIMIT, 1, 100)?;
                 guard(active, deadline)?;
-                to_value(self.data.conversations(limit, args.cursor.as_deref())?)
+                let page = self.data.conversations(limit, args.cursor.as_deref())?;
+                self.disclose_all(ctx.instance, page.items.iter().map(|item| item.id.as_str()));
+                to_value(page)
             }
             "messages.page" => {
                 let args: MessagesPageArgs = parse(args)?;
                 permissions::check_messages(&active.permissions, ctx, &args.conversation_id)?;
                 let limit = bounded(args.limit, DEFAULT_MESSAGE_LIMIT, 1, 100)?;
                 guard(active, deadline)?;
-                to_value(self.data.messages_page(
+                let page = self.data.messages_page(
                     &args.conversation_id,
                     args.before.as_deref(),
                     limit,
-                )?)
+                )?;
+                // Only the conversations of the messages actually returned are disclosed.
+                self.disclose_all(
+                    ctx.instance,
+                    page.items
+                        .iter()
+                        .map(|item| item.as_plugin().conversation_id.as_str()),
+                );
+                to_value(page.into_wire())
             }
             "contacts.search" => {
                 permissions::require(&active.permissions, Permission::ContactsRead)?;
@@ -424,7 +502,7 @@ mod tests {
     use super::super::fetch::test_support::FnResolver;
     use super::super::fetch::Resolution;
     use super::*;
-    use peppy_plugin_api::{MessagesPageResult, SurfaceKind, SurfaceRef};
+    use peppy_plugin_api::{SurfaceKind, SurfaceRef};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -593,6 +671,29 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_history_page_discloses_no_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let broker = Arc::new(Broker::new(Arc::new(FixtureDataSource::default())));
+        let instance = broker
+            .register(InstanceSpec {
+                identity: identity(),
+                permissions: vec![Permission::MessagesReadAll],
+                origins: Vec::new(),
+                storage: storage(dir.path()),
+            })
+            .unwrap();
+        let page = broker
+            .call(
+                &ctx(instance, 0, None),
+                "messages.page",
+                serde_json::json!({ "conversationId": "conv-empty", "limit": 10 }),
+            )
+            .unwrap();
+        assert_eq!(page["items"], serde_json::json!([]));
+        assert!(!broker.discloses(instance, "conv-empty"));
+    }
+
+    #[test]
     fn lock_or_sign_out_fences_every_instance() {
         let (broker, instance, _dir) = broker_with(
             &[Permission::ConversationsList],
@@ -667,13 +768,7 @@ mod tests {
         let (broker, instance, _dir) = broker_with(
             &[Permission::MessagesReadOpen],
             &[],
-            FixtureDataSource {
-                messages: vec![MessagesPageResult {
-                    items: Vec::new(),
-                    next_before: None,
-                }],
-                ..Default::default()
-            },
+            FixtureDataSource::default(),
         );
         let open = ctx(instance, 0, Some("c1"));
         assert!(broker

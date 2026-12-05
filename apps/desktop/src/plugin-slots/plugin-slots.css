@@ -1,0 +1,108 @@
+#plugin-view {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+}
+
+.composer-action-anchor {
+  position: relative;
+  display: inline-flex;
+}
+
+.composer-action-popover {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0; /* set inline from the trigger's position */
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  width: min(360px, calc(100vw - 16px));
+  max-height: 360px;
+  overflow: hidden;
+  background: var(--peppy-surface-panel);
+  border: 1px solid var(--peppy-border);
+  border-radius: var(--peppy-radius-md);
+  box-shadow: var(--peppy-shadow-floating);
+}
+
+.rail-plugin-overflow-menu {
+  position: fixed;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  min-width: 200px;
+  max-width: min(280px, calc(100vw - 16px));
+  padding: 4px;
+  background: var(--peppy-surface-panel);
+  border: 1px solid var(--peppy-border-strong);
+  border-radius: var(--peppy-radius-md);
+  box-shadow: var(--peppy-shadow-floating);
+}
+
+.rail-plugin-overflow-menu [role=menuitem] {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  padding: 6px 8px;
+  font-size: 13px;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-radius: 4px;
+  color: inherit;
+}
+
+.rail-plugin-overflow-menu [role=menuitem]:hover,
+.rail-plugin-overflow-menu [role=menuitem]:focus-visible {
+  background: var(--peppy-surface-hover);
+}
+
+.rail-plugin-overflow-menu [role=menuitem]:focus-visible,
+.composer-plugin-actions-menu [role=menuitem]:focus-visible {
+  outline: 2px solid var(--peppy-focus-ring);
+  outline-offset: 1px;
+}
+
+.composer-plugin-actions-menu {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  min-width: 200px;
+  max-width: min(280px, calc(100vw - 16px));
+  padding: 4px;
+  background: var(--peppy-surface-panel);
+  border: 1px solid var(--peppy-border-strong);
+  border-radius: var(--peppy-radius-md);
+  box-shadow: var(--peppy-shadow-floating);
+}
+
+.composer-plugin-actions-menu [role=menuitem] {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  padding: 6px 8px;
+  font-size: 13px;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-radius: 4px;
+  color: inherit;
+}
+
+.composer-plugin-actions-menu [role=menuitem]:hover,
+.composer-plugin-actions-menu [role=menuitem]:focus-visible {
+  background: var(--peppy-surface-hover);
+}
+
+.composer-plugin-actions-menu .message-actions-group-label { padding: 6px 8px 2px; }
+
+
+@media (prefers-reduced-motion: reduce) {
+  .message-action-spinner { animation: none; }
+}

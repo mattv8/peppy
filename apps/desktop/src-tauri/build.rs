@@ -172,6 +172,14 @@ const COMMANDS: &[&str] = &[
     "set_diagnostics_enabled",
     "clear_diagnostics_log",
     "export_diagnostics_log",
+    "plugins_list",
+    "plugin_pick_package",
+    "plugin_install",
+    "plugin_set_enabled",
+    "plugin_reload",
+    "plugin_remove",
+    "plugin_render",
+    "plugin_action",
 ];
 
 fn main() {

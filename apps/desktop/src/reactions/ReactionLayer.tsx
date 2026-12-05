@@ -1,8 +1,12 @@
 import { UPDATE_PAUSED_DESCRIPTION } from "@peppy/desktop-ui";
 import { createPortal } from "react-dom";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type RefObject } from "react";
-import { Clock, Info, Reply, SmilePlus, TriangleAlert, WifiOff, detectPlatform } from "@peppy/desktop-ui";
+import { Clock, Ellipsis, Info, Reply, SmilePlus, TriangleAlert, WifiOff, detectPlatform } from "@peppy/desktop-ui";
 import type { MessageView, ReactionRoute, ReactionSubmitView, ReactionSupport } from "@peppy/desktop-ui/bridge-contracts";
+import type { PluginSummary } from "@peppy/generated/plugins";
+import { messageActionGroups } from "../plugin-slots/pluginSlots";
+import type { PluginSurfaceCalls } from "../plugin-slots/PluginViewPane";
+import { MessageActions } from "./MessageActions";
 import { ALREADY_REACTION_COPY, pickAnnouncement, withFirstEmojiNote } from "./announcements";
 import { QUICK_REACTIONS } from "./emoji";
 import { ReactionCapture } from "./ReactionCapture";
@@ -159,17 +163,30 @@ export type MessageReactionLayerProps = {
   onReply(message: MessageView): void;
   /** False when the conversation is read-only (a group the user left, or a composer that cannot send). Hides Reply. */
   canReply?: boolean;
+  /** Turned-on plugins and their message actions. Absent or with no contributing plugin, the bar has no More actions button. */
+  pluginActions?: MessagePluginActions;
+};
+
+/** What More actions needs from App. Only the clicked message is ever sent to a plugin. */
+export type MessagePluginActions = {
+  plugins: PluginSummary[];
+  calls: PluginSurfaceCalls;
+  conversationId?: string;
+  onOpenConversation(conversationId: string): void;
+  /** Opens the plugin's Settings section. */
+  onOpenSettings(pluginId: string): void;
+  onRemove(pluginId: string): void;
 };
 
 /** Roving slots in quick mode: Reply (0, when shown), then the quick emoji, then More (last). */
 const REPLY_SLOT = 0;
-const ROVING_BUTTONS = "button[data-reaction-reply], button[data-reaction-quick], button[data-reaction-more]";
+const ROVING_BUTTONS = "button[data-reaction-reply], button[data-reaction-quick], button[data-reaction-more], button[data-reaction-actions]";
 
 /**
  * The single reaction bar, portaled to the body and positioned from the target bubble. It is outside `#message-list`,
  * so opening it never changes row layout or fires log announcements.
  */
-export function MessageReactionLayer({ reaction, barRef, messages, reactionSupport, routeOffline, writesPaused = false, nameOf, announce, openPicker, isInFlight, onSubmit, onReply, canReply = true }: MessageReactionLayerProps) {
+export function MessageReactionLayer({ reaction, barRef, messages, reactionSupport, routeOffline, writesPaused = false, nameOf, announce, openPicker, isInFlight, onSubmit, onReply, canReply = true, pluginActions }: MessageReactionLayerProps) {
   const target = reaction.target;
   const message = target ? messages.get(target.messageId) : undefined;
   const [mode, setMode] = useState<"quick" | "capture">("quick");
@@ -177,6 +194,7 @@ export function MessageReactionLayer({ reaction, barRef, messages, reactionSuppo
   const [quickCount, setQuickCount] = useState<number>(QUICK_REACTIONS.length);
   const [compactReply, setCompactReply] = useState(false);
   const [rovingIndex, setRovingIndex] = useState<number>();
+  const [actionsOpen, setActionsOpen] = useState(false);
   const returnFocus = useRef<HTMLElement | null>(null);
   const focusMoreAfterBack = useRef(false);
   const focusedKeyboardOpen = useRef("");
@@ -204,6 +222,7 @@ export function MessageReactionLayer({ reaction, barRef, messages, reactionSuppo
     setMode("quick");
     setPlacement(null);
     setRovingIndex(undefined);
+    setActionsOpen(false);
     returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   }, [targetKey]);
 
@@ -379,6 +398,8 @@ export function MessageReactionLayer({ reaction, barRef, messages, reactionSuppo
   const compact = quickCount < QUICK_REACTIONS.length;
   const busy = isInFlight(message.id);
   const moreIndex = quick.length + firstQuick;
+  const actionsIndex = moreIndex + 1;
+  const actionGroups = pluginActions ? messageActionGroups(pluginActions.plugins) : [];
 
   return createPortal(<div id="message-reaction-layer" data-reaction-layer style={{ left: placement.left, top: placement.top }}>
     <div
@@ -451,6 +472,38 @@ export function MessageReactionLayer({ reaction, barRef, messages, reactionSuppo
           onFocus={() => setRovingIndex(moreIndex)}
           onClick={() => { if (!writesPaused) setMode("capture"); }}
         ><SmilePlus size={18} aria-hidden /></button>
+        {pluginActions && actionGroups.length > 0 && <>
+          <span data-reaction-divider aria-hidden />
+          <button
+            type="button"
+            data-reaction-actions
+            aria-label="More actions"
+            title="More actions"
+            aria-haspopup="menu"
+            aria-expanded={actionsOpen}
+            aria-controls="message-actions-menu"
+            aria-disabled={writesPaused || undefined}
+            tabIndex={actionsIndex === tabStop ? 0 : -1}
+            onFocus={() => setRovingIndex(actionsIndex)}
+            onClick={() => { if (!writesPaused) setActionsOpen(open => !open); }}
+          ><Ellipsis size={18} aria-hidden /></button>
+          {actionsOpen && <MessageActions
+            groups={actionGroups}
+            plugins={pluginActions.plugins}
+            messageId={message.id}
+            conversationId={pluginActions.conversationId}
+            calls={pluginActions.calls}
+            onOpenConversation={pluginActions.onOpenConversation}
+            onMenuClose={() => {
+              setActionsOpen(false);
+              requestAnimationFrame(() => barRef.current?.querySelector<HTMLElement>("[data-reaction-actions]")?.focus());
+            }}
+            onClose={() => close(true)}
+            onOpenSettings={pluginActions.onOpenSettings}
+            onRemove={pluginActions.onRemove}
+            announce={announce}
+          />}
+        </>}
       </>}
     </div>
   </div>, document.body);

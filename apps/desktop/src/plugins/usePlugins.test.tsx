@@ -38,7 +38,7 @@ const summary = (id: string): PluginSummary => ({
 describe("usePlugins", () => {
   it("loads the plugin list from the bridge", async () => {
     useBridge({ plugins_list: vi.fn(async () => [summary("a.one")]) });
-    const { result } = renderHook(() => usePlugins());
+    const { result } = renderHook(() => usePlugins({ sessionKey: "session-1" }));
     await waitFor(() => expect(result.current.plugins.map(plugin => plugin.id)).toEqual(["a.one"]));
     expect(result.current.supported).toBe(true);
   });
@@ -64,6 +64,17 @@ describe("usePlugins", () => {
     account = "second";
     rerender({ sessionKey: "session-b" });
     await waitFor(() => expect(result.current.plugins.map(plugin => plugin.id)).toEqual(["second.plugin"]));
+  });
+
+  it("does not list plugins before a session exists", async () => {
+    const plugins_list = vi.fn(async () => [summary("a.one")]);
+    useBridge({ plugins_list });
+    const { result } = renderHook(() => usePlugins());
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(plugins_list).not.toHaveBeenCalled();
+    expect(result.current.plugins).toEqual([]);
   });
 
   it("exposes the bridge actions as stable functions", async () => {

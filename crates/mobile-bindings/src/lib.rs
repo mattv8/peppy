@@ -5779,6 +5779,7 @@ mod tests {
                 )
                 .unwrap();
         }
+        settle_setup_capability(&desktop, &material.profile_json, "test passphrase");
         let draft = desktop.create_compose_draft(None).unwrap();
         let route =
             serde_json::json!({"gateway_device_id": gateway_id, "subscription_id": "sim-1"})
@@ -5890,6 +5891,57 @@ mod tests {
             .to_owned()
     }
 
+    /// Acknowledges only this device's setup capability envelope (`network_records_capability`,
+    /// published by unlock) for fixtures whose subject is not device negotiation. Identity is the
+    /// authenticated kind of the sealed envelope decrypted with the fixture profile.
+    fn settle_setup_capability(client: &NativeClient, profile_json: &str, passphrase: &str) {
+        use peppy_crypto::{
+            EncryptedEnvelope, KeyProfile, KeyPurpose, decrypt, derive_purpose_key, derive_root_key,
+        };
+
+        let profile: KeyProfile = serde_json::from_str(profile_json).unwrap();
+        let root = derive_root_key(passphrase, &profile).unwrap();
+        let event = derive_purpose_key(&root, &profile, KeyPurpose::Event).unwrap();
+        let command = derive_purpose_key(&root, &profile, KeyPurpose::Command).unwrap();
+        with_client(&client.client, |core| {
+            let setup: Vec<_> = core
+                .pending_outbox()?
+                .into_iter()
+                .filter(|envelope| {
+                    if envelope.key_epoch != profile.key_epoch
+                        || envelope.vault_id.0 != profile.vault_id
+                    {
+                        return false;
+                    }
+                    let key = match envelope.purpose {
+                        peppy_client_core::EnvelopePurpose::Event => &event,
+                        peppy_client_core::EnvelopePurpose::Command => &command,
+                    };
+                    let (nonce, ciphertext) = envelope.ciphertext.split_at(24);
+                    let encrypted = EncryptedEnvelope {
+                        nonce: nonce.try_into().unwrap(),
+                        ciphertext: ciphertext.to_vec(),
+                    };
+                    let Ok(plaintext) = decrypt(key, &envelope.aad_bytes().unwrap(), &encrypted)
+                    else {
+                        return false;
+                    };
+                    serde_json::from_slice::<serde_json::Value>(&plaintext)
+                        .is_ok_and(|value| value["kind"] == "network_records_capability")
+                })
+                .collect();
+            assert!(
+                setup.len() <= 1,
+                "expected at most one setup capability envelope: {setup:?}"
+            );
+            for envelope in setup {
+                core.ack_outbox(envelope.envelope_id)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
     #[test]
     fn bounded_outbox_batch_seals_captures_beyond_implicit_unlock_batch() {
         const CAPTURES: usize = MAX_SEAL_BATCH + 44;
@@ -5928,6 +5980,8 @@ mod tests {
             draining.pending_outbox_json().unwrap().len(),
             MAX_SEAL_BATCH
         );
+        // The capability occupies one slot of the implicit batch; the captures are counted below.
+        settle_setup_capability(&draining, &material.profile_json, "test passphrase");
 
         // Repeated bounded batches expose every capture without another unlock.
         let mut seen = std::collections::HashMap::new();
@@ -6029,6 +6083,7 @@ mod tests {
                 )
                 .unwrap();
         }
+        settle_setup_capability(&desktop, &material.profile_json, "test passphrase");
         // The already-active verified epoch is an idempotent native cutover;
         // an unverified/unlocked higher epoch is rejected by the shared core.
         desktop.activate_verified_epoch(1).unwrap();

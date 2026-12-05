@@ -789,11 +789,13 @@ describe("plugin native bridge commands", () => {
 
   it("invokes each plugin command with its exact argument object", async () => {
     const surface = { kind: "view", id: "notes" } as const;
-    const renderRequest: PluginSurfaceRequest = { pluginId: "com.example.notes", surface };
+    const renderRequest: PluginSurfaceRequest = { pluginId: "com.example.notes", surface, locale: "en-US", theme: "light" };
     const actionRequest: PluginActionRequest = {
       pluginId: "com.example.notes",
       surface,
       event: { type: "click", id: "save" },
+      locale: "en-US",
+      theme: "light",
     };
     invokeMock.mockResolvedValue(undefined);
 

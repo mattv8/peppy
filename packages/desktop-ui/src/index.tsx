@@ -85,6 +85,8 @@ export {
 import "./styles.css";
 import "./avatar-palette.generated.css";
 export { Pencil, Send, Eye, EyeOff, RefreshCw, SmilePlus } from "lucide-react";
+// ux.md §0 plugin and connector icons.
+export { Database, Globe, List, MessageSquareText, Puzzle, Settings } from "lucide-react";
 export { ContactAvatar } from "./ContactAvatar";
 export {
   AVATAR_PALETTE_SIZE,
@@ -182,7 +184,9 @@ export type PanelStatus = { tone: StatusTone; summary: string; details: ReactNod
 export type NavigationView = "conversations" | "notifications" | "settings" | "contacts";
 export type NavigationTarget = NavigationView | `plugin:${string}`;
 export type NavigationItem = { id: string; label: string; icon: ReactNode; badge?: number };
-export type NavigationExtraItem = Omit<NavigationItem, "id"> & { id: `plugin:${string}` };
+/** The More button for plugin views that do not fit the navigation. Only this id is non-plugin. */
+export type NavigationOverflowTarget = "plugin-overflow";
+export type NavigationExtraItem = Omit<NavigationItem, "id"> & { id: `plugin:${string}` | NavigationOverflowTarget };
 export type NavigationPosition = "side-rail" | "title-bar";
 export type PopoutMode = "bubble" | "window";
 
@@ -1284,6 +1288,7 @@ export function Composer({
   onRemoveAttachment,
   unavailableReason,
   gatewaySlot,
+  toolbarActionsSlot,
   inlineStatusSlot,
   statusTrailingSlot,
   statusLabels,
@@ -1319,6 +1324,8 @@ export function Composer({
   onRemoveAttachment?(id: string): void;
   unavailableReason?: string;
   gatewaySlot?: ReactNode;
+  /** Plugin composer action buttons, drawn after Add attachment. They never send. */
+  toolbarActionsSlot?: ReactNode;
   inlineStatusSlot?: ReactNode;
   statusTrailingSlot?: ReactNode;
   statusLabels?: InlineStatusLabels;
@@ -1548,6 +1555,7 @@ export function Composer({
         >
           <Paperclip size={16} aria-hidden />
         </button>
+        {toolbarActionsSlot}
         {gatewaySlot}
         {(inlineStatusSlot || mergedStatusItems.length > 0 || statusTrailingSlot) && <div id="composer-inline-status">{inlineStatusSlot}{mergedStatusItems.length > 0 && <InlineStatus items={mergedStatusItems} idPrefix="composer-status" labels={statusLabels} />}{statusTrailingSlot}</div>}
         <div id="composer-toolbar-spacer" className="composer-toolbar-spacer" aria-hidden="true" />
@@ -1588,7 +1596,7 @@ export function NavButtons({
 }: {
   orientation: "rail" | "titlebar";
   activeView: NavigationTarget;
-  onView(view: NavigationTarget): void;
+  onView(view: NavigationTarget | NavigationOverflowTarget): void;
   onToggleList?(): void;
   listCollapsed?: boolean;
   threadListId?: string;
@@ -1653,7 +1661,7 @@ export function Panel({
 }: {
   children?: ReactNode;
   activeView: NavigationTarget;
-  onView(view: NavigationTarget): void;
+  onView(view: NavigationTarget | NavigationOverflowTarget): void;
   status?: PanelStatus;
   onToggleList?(): void;
   listCollapsed?: boolean;
