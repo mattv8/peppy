@@ -290,8 +290,10 @@ pub const MAX_SNAPSHOT_RECORDS: u64 = 1_000_000;
 pub const RECOVERY_RECORD_BUDGET: u64 = 100_000;
 /// Entries per verified snapshot manifest page.
 pub const MAX_SNAPSHOT_MANIFEST_PAGE: usize = 5_000;
-/// Maximum read acknowledgements committed in one transaction.
+/// Maximum read acknowledgements in a mark-all batch.
 pub const READ_STATE_BATCH_SIZE: usize = MAX_SEAL_BATCH;
+/// Maximum visible messages accepted in one atomic seen request.
+pub const MAX_SEEN_BATCH_SIZE: usize = 1000;
 /// Input bytes per snapshot page (typed records count their canonical JSON).
 pub const MAX_SNAPSHOT_PAGE_BYTES: usize = 8 * 1024 * 1024;
 /// Records accepted by one atomic raw replay ingest.
@@ -8258,7 +8260,21 @@ impl Client {
 
     /// Marks requested unread messages seen and queues one encrypted `ReadState` for each change.
     pub fn mark_read_batch(&self, message_ids: &[MessageId]) -> Result<u64, Error> {
-        if message_ids.len() > READ_STATE_BATCH_SIZE {
+        self.mark_read_batch_inner(message_ids, false)
+    }
+
+    /// Atomically marks visible messages seen, refusing the entire batch if any ID is absent.
+    pub fn mark_seen_batch(&self, message_ids: &[MessageId]) -> Result<u64, Error> {
+        self.mark_read_batch_inner(message_ids, true)
+    }
+
+    fn mark_read_batch_inner(&self, message_ids: &[MessageId], strict: bool) -> Result<u64, Error> {
+        let limit = if strict {
+            MAX_SEEN_BATCH_SIZE
+        } else {
+            READ_STATE_BATCH_SIZE
+        };
+        if message_ids.len() > limit {
             return Err(Error::InvalidRequest(
                 "read-state batch exceeds the maximum size",
             ));
@@ -8273,17 +8289,19 @@ impl Client {
         let mut requested = HashSet::with_capacity(message_ids.len());
         let mut unread = Vec::with_capacity(message_ids.len());
         for &message_id in message_ids {
-            if requested.insert(message_id)
-                && tx
+            if requested.insert(message_id) {
+                let seen = tx
                     .query_row(
                         "SELECT seen FROM messages WHERE id=?",
                         params![message_id.to_string()],
                         |row| row.get::<_, bool>(0),
                     )
-                    .optional()?
-                    == Some(false)
-            {
-                unread.push(message_id);
+                    .optional()?;
+                match seen {
+                    Some(false) => unread.push(message_id),
+                    None if strict => return Err(Error::NotFound),
+                    _ => {}
+                }
             }
         }
         for message_id in &unread {

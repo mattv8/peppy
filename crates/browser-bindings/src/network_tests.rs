@@ -157,6 +157,210 @@ fn network_conversation_ids_are_recognised_and_nothing_else_is() {
 }
 
 #[test]
+fn carrier_seen_batch_rejects_missing_id_without_partial_read() {
+    let mut fx = fixture();
+    let client = fx.core.client().unwrap();
+    let carrier = client.unread_message_batches().unwrap()[0][0];
+    let outbox = client.pending_outbox_count().unwrap();
+    let result = dispatch(
+        &mut fx.core,
+        json!({"command":"mark_seen","args":{"visibleMessageIds":[carrier.to_string(), MessageId::new().to_string()]}}),
+    );
+    assert_eq!(result["ok"], false);
+    assert_eq!(result["error"]["code"], "not-found");
+    assert_eq!(
+        fx.core.client().unwrap().unread_count(fx.carrier).unwrap(),
+        1
+    );
+    assert_eq!(
+        fx.core.client().unwrap().pending_outbox_count().unwrap(),
+        outbox
+    );
+    let result = dispatch(
+        &mut fx.core,
+        json!({"command":"mark_seen","args":{"visibleMessageIds":[]}}),
+    );
+    assert_eq!(result["ok"], true, "{result}");
+    let result = dispatch(
+        &mut fx.core,
+        json!({"command":"mark_seen","args":{"visibleMessageIds":vec![carrier.to_string(); peppy_client_core::MAX_SEEN_BATCH_SIZE + 1]}}),
+    );
+    assert_eq!(result["ok"], false, "{result}");
+    assert_eq!(
+        fx.core.client().unwrap().unread_count(fx.carrier).unwrap(),
+        1
+    );
+    let result = dispatch(
+        &mut fx.core,
+        json!({"command":"mark_seen","args":{"visibleMessageIds":vec![carrier.to_string(); peppy_client_core::MAX_SEEN_BATCH_SIZE]}}),
+    );
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(
+        fx.core.client().unwrap().unread_count(fx.carrier).unwrap(),
+        0
+    );
+    assert!(fx.core.client().unwrap().pending_outbox_count().unwrap() > outbox);
+}
+
+#[test]
+fn network_seen_and_mark_all_use_watermarks_without_mutating_mixed_batches() {
+    let mut fx = fixture();
+    let batches = dispatch(
+        &mut fx.core,
+        json!({"command":"unread_message_batches","args":{}}),
+    );
+    let batches = batches["value"].as_array().unwrap();
+    let carrier = batches[0][0].as_str().unwrap().to_owned();
+    assert!(
+        batches
+            .iter()
+            .any(|batch| batch == &json!([fx.newer.to_string()]))
+    );
+    let mixed = dispatch(
+        &mut fx.core,
+        json!({"command":"mark_seen","args":{"visibleMessageIds":[carrier, fx.newer.to_string()]}}),
+    );
+    assert_eq!(mixed["ok"], false);
+    assert_eq!(
+        fx.core.client().unwrap().unread_count(fx.carrier).unwrap(),
+        1
+    );
+    let seen = dispatch(
+        &mut fx.core,
+        json!({"command":"mark_seen","args":{"visibleMessageIds":[fx.newer.to_string(),fx.older.to_string()]}}),
+    );
+    assert_eq!(seen["ok"], true, "{seen}");
+    let network = fx.core.client().unwrap().network_conversations().unwrap();
+    assert_eq!(
+        network
+            .iter()
+            .find(|row| row.conversation_id == fx.network)
+            .unwrap()
+            .unread_count,
+        0
+    );
+    let result = dispatch(
+        &mut fx.core,
+        json!({"command":"mark_read_batch","args":{"messageIds":[fx.newer.to_string()]}}),
+    );
+    assert_eq!(result["value"], "0");
+}
+
+#[test]
+fn mark_all_excludes_archived_and_spam_networks() {
+    for folder in [
+        peppy_client_core::ConversationFolder::Archived,
+        peppy_client_core::ConversationFolder::Spam,
+    ] {
+        let mut fx = fixture();
+        fx.core
+            .client()
+            .unwrap()
+            .set_conversation_folder(fx.network, folder)
+            .unwrap();
+        let batches = dispatch(
+            &mut fx.core,
+            json!({"command":"unread_message_batches","args":{}}),
+        );
+        let batches = batches["value"].as_array().unwrap().clone();
+        assert!(
+            !batches
+                .iter()
+                .any(|batch| batch == &json!([fx.newer.to_string()]))
+        );
+        for batch in batches {
+            let result = dispatch(
+                &mut fx.core,
+                json!({"command":"mark_read_batch","args":{"messageIds":batch}}),
+            );
+            assert_eq!(result["ok"], true, "{result}");
+        }
+        assert_eq!(
+            fx.core.client().unwrap().unread_count(fx.carrier).unwrap(),
+            0
+        );
+        let network = fx.core.client().unwrap().network_conversations().unwrap();
+        assert_eq!(
+            network
+                .iter()
+                .find(|row| row.conversation_id == fx.network)
+                .unwrap()
+                .unread_count,
+            2
+        );
+    }
+}
+
+#[test]
+fn network_batches_reject_other_threads_and_advance_only_once() {
+    let mut fx = fixture();
+    let conversation = NetworkConversation {
+        conversation_id: network_conversation_id("whatsapp", "acct-1", "chat-2"),
+        network: "whatsapp".into(),
+        account_id: "acct-1".into(),
+        remote_ref: "chat-2".into(),
+        kind: NetworkConversationKind::Direct,
+        title: "Bob".into(),
+        participants: Vec::new(),
+        ephemeral_timer_s: None,
+        updated_at_ms: 20,
+    };
+    let other = network_message(&conversation, "m3", "other", 20);
+    let tied = network_message(&conversation, "m4", "tied", 20);
+    {
+        let mut seed = NetworkSeed::register(
+            fx.core.client().unwrap(),
+            DeviceId::new(),
+            vec!["whatsapp".into()],
+        )
+        .unwrap();
+        seed.conversation(conversation).unwrap();
+        seed.message(other.clone()).unwrap();
+        seed.message(tied.clone()).unwrap();
+    }
+    for command in ["mark_seen", "mark_read_batch"] {
+        let args = if command == "mark_seen" {
+            json!({"visibleMessageIds":[fx.newer.to_string(), other.message_id.to_string()]})
+        } else {
+            json!({"messageIds":[fx.newer.to_string(), other.message_id.to_string()]})
+        };
+        let result = dispatch(&mut fx.core, json!({"command":command,"args":args}));
+        assert_eq!(result["ok"], false, "{result}");
+    }
+    let result = dispatch(
+        &mut fx.core,
+        json!({"command":"mark_read_batch","args":{"messageIds":[fx.newer.to_string()]}}),
+    );
+    assert_eq!(result["value"], "1");
+    let result = dispatch(
+        &mut fx.core,
+        json!({"command":"mark_read_batch","args":{"messageIds":[fx.older.to_string()]}}),
+    );
+    assert_eq!(result["value"], "0");
+    let rows = fx.core.client().unwrap().network_conversations().unwrap();
+    assert_eq!(
+        rows.iter()
+            .find(|row| row.conversation_id == other.conversation_id)
+            .unwrap()
+            .unread_count,
+        2
+    );
+    let result = dispatch(
+        &mut fx.core,
+        json!({"command":"mark_seen","args":{"visibleMessageIds":[other.message_id.to_string(), tied.message_id.to_string()]}}),
+    );
+    assert_eq!(result["ok"], true, "{result}");
+    let rows = fx.core.client().unwrap().network_conversations().unwrap();
+    assert_eq!(
+        rows.iter()
+            .find(|row| row.conversation_id == other.conversation_id)
+            .unwrap()
+            .unread_count,
+        0
+    );
+}
+
+#[test]
 fn snapshot_lists_network_conversations_with_their_source_and_loads_only_the_active_one() {
     let mut fx = fixture();
     let network = fx.network.to_string();
