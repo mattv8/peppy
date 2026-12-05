@@ -6,7 +6,7 @@ sideload builds opt in with `-PpeppyGoogleMessagesLink=true`.
 
 ## Pins
 
-- libgm: `go.mau.fi/mautrix-gmessages v0.2610.1-0.20261103213626-d9140a5e807e`
+- libgm: `go.mau.fi/mautrix-gmessages v0.2611.0`
 - gomobile and gobind: `golang.org/x/mobile v0.0.0-20261011034528-197770444867`
 - private patch SHA-256: recorded in `upstream-safety.patch.sha256`; verify with `shasum -a 256 -c upstream-safety.patch.sha256`
 

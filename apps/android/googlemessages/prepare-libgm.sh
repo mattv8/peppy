@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-module='go.mau.fi/mautrix-gmessages@v0.2610.1-0.20261103213626-d9140a5e807e'
+module='go.mau.fi/mautrix-gmessages@v0.2611.0'
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 destination="$root/build/third_party/mautrix-gmessages"
 download=$(go mod download -json "$module")
