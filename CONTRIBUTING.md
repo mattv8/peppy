@@ -242,6 +242,63 @@ From WSL, the same commands invoke PowerShell against the current Windows checko
 
 Windows native pnpm installs win32 dependencies into the shared NTFS checkout's `node_modules`. Reinstall dependencies before returning to Linux-side pnpm work in that checkout.
 
+## Desktop plugins
+
+Code locations:
+
+- `crates/plugin-api`: contracts, validators and the generator for `packages/generated/src/plugins.ts`.
+- `crates/plugin-package`: archive reading, staging, tree hashing and the registry.
+- `crates/plugin-runtime`: the sandbox. Its guest is a Boa build for `wasm32-wasip1` (`crates/plugin-runtime/guest`).
+- `apps/desktop/src-tauri/src/plugins/`: bridge commands, DTOs and the data source.
+- `apps/desktop/src/plugins/` and `apps/desktop/src/settings/PluginsSettings.tsx`: the renderer side.
+- `packages/plugin-sdk`: the author kit (`peppy-plugin` CLI, harness and types). See its [README](packages/plugin-sdk/README.md).
+
+Prerequisites. Add the guest target, and fetch the guest's locked dependencies once:
+
+```sh
+rustup target add wasm32-wasip1
+just plugin-guest-fetch
+```
+
+Tests. `crates/plugin-runtime/tests/load_external.rs` loads `packages/plugin-sdk/examples/hello` and renders each surface. Its external-package test is ignored by default. It loads a ZIP built by the companion repository `https://github.com/mattv8/peppy-plugins`, and runs only when `PEPPY_PLUGIN_ZIP` names it:
+
+```sh
+PEPPY_PLUGIN_ZIP=/path/to/whatsapp.zip cargo test -p peppy-plugin-runtime --test load_external --locked -- --include-ignored
+```
+
+Contract generation. `just contracts-check` runs `generate-plugin-contracts --check`, which fails when the Rust contracts and the generated TypeScript differ.
+
+## Network connectors
+
+Code locations:
+
+- `services/connector/`: the Rust worker (`peppy-connector`), its internal HTTP API and its tests. `tests/e2e_fake_network.rs` is the end-to-end test.
+- `services/connector/bridge/`: the Go host (`peppy-connector-bridge`), its socket protocol, store and network registry. The fake network lives here.
+- `crates/client-core/src/networks/`: the network record tables, apply path and send ledger.
+- `infra/compose/compose.connector.yml` and `compose.connector-build.yml`; `infra/docker/connector.Dockerfile` and `test-connector-image.sh`.
+
+Checks:
+
+```sh
+just connector-bridge-test         # go test -race, go vet, gofmt and the licence check in services/connector/bridge
+just connector-image               # docker build of peppy-connector:local
+just connector-image-test          # checks both binaries, UIDs, volume modes and a worker restart
+```
+
+Fake-network end to end. The test runs the real Go bridge built with the `peppy_fakecontrol` tag, against the integration database. Run it from the repository root, and build the bridge to a path outside the repository:
+
+```sh
+(cd services/connector/bridge && go build -tags peppy_fakecontrol -o "$TMPDIR/connector-bridge" ./cmd/peppy-connector-bridge)
+source infra/compose/test-env.sh && peppy_test_infra_up
+PEPPY_CONNECTOR_BRIDGE_BIN="$TMPDIR/connector-bridge" cargo test -p peppy-connector --test e2e_fake_network --locked
+```
+
+Without `PEPPY_CONNECTOR_BRIDGE_BIN` the test skips with a message.
+
+The `peppy_fakecontrol` tag is test-only. It enables a control hook that injects fake inbound messages, and only when `PEPPY_CONNECTOR_FAKE_CONTROL` is set. The default build ignores it. Never add the tag to a release build or a published image.
+
+Third-party networks, such as WhatsApp, live in the companion repository `https://github.com/mattv8/peppy-plugins`, not here. Its bridge must keep the licence rules in `services/connector/bridge/check-licenses.sh`, and Peppy's own bridge must not link any GPL or AGPL module.
+
 ## Checks and audits
 
 Run the full local CI-equivalent suite on macOS with full Xcode, Docker Compose, Python 3.11+, the pinned Rust/Node/pnpm tools, `shellcheck`, `gitleaks`, `git-cliff`, `cargo-deny` 0.20.2, `cargo-audit` 0.22.2, an `.env` created by `dev-setup`, Android SDK license consent, and Android builder prerequisites:
@@ -263,6 +320,8 @@ just desktop-test
 just android-test
 just ios-test
 just ffi-smoke
+just connector-bridge-test
+just connector-image-test
 just audit-dependencies
 just audit-secrets
 ```
@@ -288,6 +347,8 @@ Declare shared Rust versions and paths in the root `[workspace.dependencies]` an
 The generated vault shared secret stays on clients. Enrollment supports manual proof of that secret and explicitly approved encrypted key transfer. The QR secret never reaches the server; the owner verifies the phone's authenticated claim before approval. React receives sanitized view models, not passwords, database keys or device credentials. Browser secret entry uses a dedicated bridge-owned form and worker; it is not equivalent to native OS secret isolation. SMS/MMS carrier transport is plaintext outside the application boundary. Keep transport acknowledgement, local durable receipt, application state, carrier submission, and delivery evidence separate. Do not automatically resend a carrier attempt with an uncertain outcome. Public attachment copies are explicit plaintext derivatives, separate from encrypted originals.
 
 The optional same-server MCP worker uses a published image through `infra/compose/compose.mcp.yml`; use `infra/compose/compose.mcp-build.yml` after it for local builds. It has no public port. Keep its state and control volumes private; the API receives only a read-only control-token mount, while the worker alone receives the storage key and writable state. Do not replace those volumes with laptop-agent storage, pass worker secrets through environment variables, or use a worker URL supplied by a client. The runtime must initialize control and storage material safely in an owned empty volume, never overwrite existing key material, and fail closed when a durable binding is incomplete. `just contracts-check` verifies the generated MCP contract. `infra/docker/test-mcp-image.sh` verifies an already-built worker image with fresh disposable volumes, a read-only non-root startup, and a restart without exposing secret values; it does not start user services.
+
+The optional connector worker (`infra/compose/compose.connector.yml`) runs the network bridge as a separate process with no published port and no egress except through the bridge container. The worker is `peppy-connector` (Rust), which holds the vault device, the bridge store key and the only server connection. `peppy-connector-bridge` (Go) is the only process with network egress, and keeps its store encrypted with a key that the Rust worker holds. The two talk over a Unix socket that checks the peer UID and uses a per-connection boot token. Enabling the connector lets the worker decrypt the whole vault, so the desktop asks for confirmation first. Revoking the connector logs out each account and deletes the store key; wipe the bridge store before you enable it again. Pin `PEPPY_CONNECTOR_IMAGE` by digest. See [services/connector/README.md](services/connector/README.md) for the volumes, UIDs and limits.
 
 Native clients enroll through first-run setup, the single Connect your phone QR, or shared-secret admission. Credential-file onboarding and the reversed computer-join flow are removed; credential serialization remains internal to protected storage. Snapshot history cannot execute carrier work. The Android shell remains companion-first: do not request the default-SMS role, `WRITE_SMS`, hidden APIs, or unverified RCS access. Do not claim store or carrier readiness from simulator or native-build results. Health routes must not disclose configuration, credentials, or dependency diagnostics. See [backup and restore guidance](.agents/ops/backup-restore.md) before backup, restore, key rotation, revocation, or recovery work. Do not use `docker compose down -v` as a recovery shortcut.
 
