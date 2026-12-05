@@ -1442,7 +1442,8 @@ peppy.register({
 
     #[test]
     fn transition_hooks_are_wired_in_session() {
-        let session = include_str!("../session.rs");
+        // Windows checkouts may convert line endings, so the body search below works on LF text.
+        let session = include_str!("../session.rs").replace("\r\n", "\n");
         let lib = include_str!("../lib.rs");
         for (name, body) in [
             ("cancel_session", "fn cancel_session(&self)"),
