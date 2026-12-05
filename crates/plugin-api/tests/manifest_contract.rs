@@ -177,6 +177,54 @@ fn a_manifest_with_no_contributions_is_invalid() {
 }
 
 #[test]
+fn conversation_tab_networks_are_unique_valid_and_bounded() {
+    let tab = |networks: Value| {
+        contributes(json!({
+            "conversationTabs": [{"id": "info", "title": "Info", "networks": networks}]
+        }))
+    };
+    assert!(accepts(tab(json!(["whatsapp", "phone"]))));
+    assert!(accepts(tab(json!([
+        "a", "b", "c", "d", "e", "f", "g", "h"
+    ]))));
+    assert!(accepts(tab(json!(["a".repeat(32)]))));
+    assert!(!accepts(tab(json!([]))));
+    assert!(!accepts(tab(json!(["phone", "phone"]))));
+    assert!(!accepts(tab(json!(["Bad"]))));
+    assert!(!accepts(tab(json!(["a".repeat(33)]))));
+    assert!(!accepts(tab(Value::Null)));
+    assert!(!accepts(tab(json!([
+        "a", "b", "c", "d", "e", "f", "g", "h", "i"
+    ]))));
+}
+
+#[test]
+fn shared_invalid_network_contribution_fixtures_are_rejected() {
+    let fixtures: Value = serde_json::from_str(include_str!(
+        "../../../packages/contracts/fixtures/plugin-invalid.json"
+    ))
+    .unwrap();
+    let names = [
+        "manifest-null-tab-networks",
+        "manifest-view-networks",
+        "manifest-message-action-networks",
+    ];
+    for name in names {
+        let case = fixtures["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["name"] == name)
+            .expect("fixture");
+        let parsed = serde_json::from_value::<PluginManifest>(case["value"].clone());
+        assert!(
+            !parsed.is_ok_and(|manifest| validate_manifest(&manifest).is_ok()),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn views_allow_three_entries_with_titles_of_32_characters() {
     assert!(accepts(contributes(json!({"views": ids("v", 3)}))));
     assert!(!accepts(contributes(json!({"views": ids("v", 4)}))));

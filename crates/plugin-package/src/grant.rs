@@ -25,7 +25,8 @@ type HmacSha256 = Hmac<Sha256>;
 pub struct Grant {
     pub permissions: Vec<Permission>,
     pub origins: Vec<String>,
-    /// Contribution keys `<kind>:<id>`, sorted.
+    /// Sorted `<kind>:<id>` keys. Tabs also have `conversationTabs:<id>:networks:<ids>`,
+    /// with sorted comma-separated ids, or `*` when unrestricted.
     pub contributions: Vec<String>,
 }
 
@@ -195,7 +196,8 @@ impl Authenticator {
     }
 }
 
-/// Keys such as `views:inbox` and `settings:settings`, sorted.
+/// Sorted `<kind>:<id>` keys, plus `conversationTabs:<id>:networks:<ids>` for each
+/// tab. Network ids are sorted and comma-separated; `*` means unrestricted.
 pub fn contribution_keys(contributes: &Contributions) -> Vec<String> {
     let mut keys = Vec::new();
     if let Some(views) = &contributes.views {
@@ -211,6 +213,17 @@ pub fn contribution_keys(contributes: &Contributions) -> Vec<String> {
             "conversationTabs",
             tabs.iter().map(|item| item.id.as_str()),
         );
+        for tab in tabs {
+            let networks = tab.networks.as_ref().map_or_else(
+                || "*".to_string(),
+                |networks| {
+                    let mut networks = networks.clone();
+                    networks.sort();
+                    networks.join(",")
+                },
+            );
+            keys.push(format!("conversationTabs:{}:networks:{networks}", tab.id));
+        }
     }
     if let Some(actions) = &contributes.message_actions {
         push_keys(
@@ -277,8 +290,45 @@ pub fn parse_index(bytes: &[u8], path: &std::path::Path) -> Result<Index> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Authenticator, Grant, Record, SCHEMA_VERSION, permission_delta};
+    use super::{
+        Authenticator, Grant, Record, SCHEMA_VERSION, contribution_keys, permission_delta,
+    };
     use peppy_plugin_api::Permission;
+
+    #[test]
+    fn tab_networks_are_authenticated_in_canonical_order() {
+        let tabs = |networks: serde_json::Value| {
+            serde_json::from_value(serde_json::json!({
+                "conversationTabs": [{"id": "info", "title": "Info", "networks": networks}]
+            }))
+            .unwrap()
+        };
+        let left = contribution_keys(&tabs(serde_json::json!(["phone", "whatsapp"])));
+        let right = contribution_keys(&tabs(serde_json::json!(["whatsapp", "phone"])));
+        let changed = contribution_keys(&tabs(serde_json::json!(["whatsapp"])));
+        assert_eq!(left, right);
+        assert_ne!(left, changed);
+        let unrestricted = contribution_keys(
+            &serde_json::from_value(serde_json::json!({
+                "conversationTabs": [{"id": "info", "title": "Info"}]
+            }))
+            .unwrap(),
+        );
+        let old = Grant {
+            contributions: changed,
+            ..Grant::default()
+        };
+        let new = Grant {
+            contributions: unrestricted,
+            ..Grant::default()
+        };
+        assert!(
+            !permission_delta(Some(&old), &new)
+                .0
+                .contributions
+                .is_empty()
+        );
+    }
 
     fn grant(permissions: Vec<Permission>, origins: Vec<&str>, contributions: Vec<&str>) -> Grant {
         Grant {

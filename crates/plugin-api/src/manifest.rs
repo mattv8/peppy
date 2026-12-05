@@ -59,6 +59,19 @@ pub struct Contribution {
 pub struct ConversationTabContribution {
     pub id: String,
     pub title: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_networks",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional)]
+    pub networks: Option<Vec<String>>,
+}
+
+fn deserialize_networks<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::<String>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -207,6 +220,14 @@ pub fn validate_manifest(manifest: &PluginManifest) -> Result<(), String> {
             require(contrib_id(&tab.id), "invalid conversation tab id")?;
             require(text(&tab.title, 1, 24), "invalid conversation tab title")?;
             require(ids.insert(tab.id.as_str()), "duplicate conversation tab id")?;
+            if let Some(networks) = &tab.networks {
+                require((1..=8).contains(&networks.len()), "invalid network count")?;
+                let mut unique = HashSet::new();
+                for network in networks {
+                    require(contrib_id(network), "invalid network id")?;
+                    require(unique.insert(network), "duplicate network id")?;
+                }
+            }
         }
         total += tabs.len();
     }

@@ -48,7 +48,9 @@ pub struct PluginSummary {
 }
 
 /// Permissions, origins or contribution keys that a new or updated plugin adds or removes.
-/// Contribution keys are `<kind>:<id>`, such as `views:inbox`.
+/// Keys are `<kind>:<id>`. Conversation tabs also have a
+/// `conversationTabs:<id>:networks:<ids>` key, with ids sorted and comma-separated,
+/// or `conversationTabs:<id>:networks:*` when unrestricted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PermissionDelta {

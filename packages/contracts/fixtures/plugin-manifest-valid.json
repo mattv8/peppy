@@ -12,7 +12,7 @@
   "origins": ["https://api.example.com"],
   "contributes": {
     "views": [{ "id": "inbox", "title": "Inbox", "icon": "inbox" }],
-    "conversationTabs": [{ "id": "notes", "title": "Notes" }],
+    "conversationTabs": [{ "id": "notes", "title": "Notes", "networks": ["whatsapp", "phone"] }],
     "messageActions": [{ "id": "translate", "title": "Translate" }],
     "composerActions": [{ "id": "templates", "title": "Templates", "icon": "file-text" }],
     "settings": { "title": "Conversation notes" }

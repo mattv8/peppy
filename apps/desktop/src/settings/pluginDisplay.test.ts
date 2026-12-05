@@ -35,6 +35,23 @@ describe("egressLevel", () => {
 });
 
 describe("grantLists", () => {
+  it("describes restricted conversation kinds and marks network changes", () => {
+    const source = { permissions: [], origins: [], contributes: { conversationTabs: [{ id: "info", title: "Chat info", networks: ["whatsapp"] }] } };
+    expect(grantLists(source, { permissions: [], origins: [], contributions: ["conversationTabs:info:networks:whatsapp"] }).adds[0])
+      .toMatchObject({ title: "A tab in WhatsApp conversations: Chat info", isNew: true });
+    source.contributes.conversationTabs[0].networks = ["phone", "whatsapp", "signal"];
+    expect(grantLists(source).adds[0].title).toBe("A tab in text, WhatsApp, and Signal conversations: Chat info");
+    source.contributes.conversationTabs[0].networks = ["constructor", "text", "google-chat"];
+    expect(grantLists(source).adds[0].title).toBe("A tab in Constructor, Text (text), and Google chat conversations: Chat info");
+    source.contributes.conversationTabs[0].networks = ["phone", "text"];
+    expect(grantLists(source).adds[0].title).toBe("A tab in text and Text (text) conversations: Chat info");
+  });
+  it("distinguishes unknown network names when normalization loses hyphens", () => {
+    const source = { permissions: [], origins: [], contributes: { conversationTabs: [{ id: "info", title: "Info", networks: ["google-chat", "google--chat", "google-chat-"] }] } };
+    expect(grantLists(source).adds[0].title).toBe("A tab in Google chat, Google chat (google--chat), and Google chat (google-chat-) conversations: Info");
+    source.contributes.conversationTabs[0].networks = ["google-chat"];
+    expect(grantLists(source).adds[0].title).toBe("A tab in Google chat conversations: Info");
+  });
   it("orders reads, origins and additions and marks only the new ones", () => {
     const lists = grantLists(
       {
@@ -47,7 +64,7 @@ describe("grantLists", () => {
     expect(lists.reads.map(({ key, isNew }) => [key, isNew])).toEqual([["messages:read:open", true], ["storage", false]]);
     expect(lists.origins.map(({ title }) => title)).toEqual(["https://api.notes.example"]);
     expect(lists.adds.map(({ title, isNew }) => [title, isNew])).toEqual([
-      ["A tab in conversations: Notes", false],
+      ["A tab in all conversations: Notes", false],
       ["A view in the navigation: All notes", true],
       ["A section in Settings", false],
     ]);

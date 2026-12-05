@@ -69,8 +69,8 @@ export function pluginNavigation(plugins: PluginSummary[]): { items: PluginViewE
   return { items: entries.slice(0, PLUGIN_VIEW_LIMIT), overflow: entries.slice(PLUGIN_VIEW_LIMIT) };
 }
 
-export function pluginTabEntries(plugins: PluginSummary[]): PluginTabEntry[] {
-  return entriesFor(plugins, plugin => plugin.contributes.conversationTabs, (plugin, tab) => ({
+export function pluginTabEntries(plugins: PluginSummary[], network: string | undefined): PluginTabEntry[] {
+  return entriesFor(plugins, plugin => plugin.contributes.conversationTabs?.filter(tab => !tab.networks || (network !== undefined && tab.networks.includes(network))), (plugin, tab) => ({
     id: `plugin:${plugin.id}:${tab.id}`,
     domId: pluginTabStem(plugin.id, tab.id),
     pluginId: plugin.id,

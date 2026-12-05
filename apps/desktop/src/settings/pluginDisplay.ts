@@ -2,6 +2,7 @@ import type { ComponentType } from "react";
 import { Database, Globe, Image as ImageIcon, List, MessageSquare, MessageSquareText, Settings, Users, errorCode } from "@peppy/desktop-ui";
 import { pluginIcon } from "@peppy/desktop-ui/plugin-ui";
 import type { Contributions, Permission, PermissionDelta } from "@peppy/generated/plugins";
+import { networkNamesText } from "../connectors/connectorDisplay";
 
 export type GrantIcon = ComponentType<{ size?: number; strokeWidth?: number; "aria-hidden"?: boolean }>;
 
@@ -41,6 +42,18 @@ const READ_ROWS: Record<string, { icon: GrantIcon; title: string; detail: string
 
 const READ_ORDER = ["conversations:list", "messages:read:open", "messages:read:all", "contacts:read", "media:read", "messageActions", "storage"] as const;
 
+const NETWORK_LABELS = new Map([["whatsapp", "WhatsApp"], ["phone", "text"]]);
+
+function conversationKinds(networks: string[]): string {
+  return networkNamesText(networks.map(network => {
+    const known = NETWORK_LABELS.get(network);
+    if (known) return known;
+    const readable = network.replace(/[-_]+/g, " ").trim();
+    const name = readable.charAt(0).toUpperCase() + readable.slice(1);
+    return /--|-$/.test(network) || [...NETWORK_LABELS.values()].some(label => label.toLowerCase() === name.toLowerCase()) ? `${name} (${network})` : name;
+  }));
+}
+
 /** Reads for the egress notice: every read grant except saved data, plus any message action. */
 const readsMessagesOrContacts = (source: GrantSource): boolean =>
   source.permissions.some(permission => permission !== "storage") || (source.contributes.messageActions?.length ?? 0) > 0;
@@ -69,7 +82,7 @@ export function grantLists(source: GrantSource, added?: PermissionDelta): { read
   const origins = source.origins.map(origin => ({ key: origin, icon: Globe, title: origin, isNew: added?.origins.includes(origin) ?? false, origin: true as const }));
   const adds: GrantRow[] = [];
   const contributes = source.contributes;
-  for (const tab of contributes.conversationTabs ?? []) adds.push({ key: `conversationTabs:${tab.id}`, icon: MessageSquare, title: `A tab in conversations: ${tab.title}`, isNew: added?.contributions.includes(`conversationTabs:${tab.id}`) ?? false });
+  for (const tab of contributes.conversationTabs ?? []) adds.push({ key: `conversationTabs:${tab.id}`, icon: MessageSquare, title: `A tab in ${tab.networks ? conversationKinds(tab.networks) : "all"} conversations: ${tab.title}`, isNew: added?.contributions.some(key => key === `conversationTabs:${tab.id}` || key.startsWith(`conversationTabs:${tab.id}:networks:`)) ?? false });
   for (const action of contributes.messageActions ?? []) adds.push({ key: `messageActions:${action.id}`, icon: MessageSquare, title: `An action on messages: ${action.title}`, isNew: added?.contributions.includes(`messageActions:${action.id}`) ?? false });
   for (const action of contributes.composerActions ?? []) adds.push({ key: `composerActions:${action.id}`, icon: pluginIcon(action.icon), title: `A button in the message box: ${action.title}`, isNew: added?.contributions.includes(`composerActions:${action.id}`) ?? false });
   for (const view of contributes.views ?? []) adds.push({ key: `views:${view.id}`, icon: pluginIcon(view.icon), title: `A view in the navigation: ${view.title}`, isNew: added?.contributions.includes(`views:${view.id}`) ?? false });
