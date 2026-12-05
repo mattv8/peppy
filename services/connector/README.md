@@ -52,6 +52,12 @@ Compose checks neither provenance nor digest syntax: verify both references your
 use mutable tags. Core selection never uses the bridge or legacy variable. Compose requires
 an explicit nonempty core reference, including when using the local build overlay.
 
+The worker is published as the signed community image
+`hub.docker.visnovsky.us/library/peppy-connector`, with an immutable `sha-<commit>` tag,
+`edge`, and stable version tags. The WhatsApp image and desktop plugin come from the
+`whatsapp-v*` releases of [mattv8/peppy-plugins](https://github.com/mattv8/peppy-plugins/releases).
+Pin the WhatsApp image by digest using the release notes.
+
 Migrating from `PEPPY_CONNECTOR_IMAGE`: set the core to the independently verified Peppy core
 image, and set the bridge to the previously used image after verifying it. The legacy variable
 is accepted only as a bridge fallback when the new bridge variable is unset or empty. Without the

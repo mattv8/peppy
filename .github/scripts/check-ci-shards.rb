@@ -9,7 +9,7 @@ require 'yaml'
 
 ROOT = File.expand_path('..', __dir__)
 VALIDATION_JOBS = %w[changes source-audit workflow-security version release-tooling release-macos-tooling development-tools rust integration-build integration frontend desktop desktop-windows-build desktop-windows-check desktop-windows desktop-updater android google-messages-go connector-bridge swift-bindings container-image development-artifacts].freeze
-PUBLICATION_JOBS = %w[publish-prerelease publish-prerelease-android publish-production-server publish-production-relay publish-production-mcp notify-hosted-production stable-release].freeze
+PUBLICATION_JOBS = %w[publish-prerelease publish-prerelease-android publish-production-server publish-production-relay publish-production-mcp publish-production-connector notify-hosted-production stable-release].freeze
 FULL_MATRIX = [{ 'os' => 'ubuntu-24.04', 'index' => 1, 'count' => 1 }, { 'os' => 'macos-15', 'index' => 1, 'count' => 1 }].freeze
 LINUX_MATRIX = [{ 'os' => 'ubuntu-24.04', 'index' => 1, 'count' => 1 }].freeze
 FULL_OS_MATRIX = %w[ubuntu-24.04 macos-15 windows-2025].freeze
