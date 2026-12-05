@@ -20,4 +20,4 @@ pub use package::{
 };
 pub use paths::check_entry_name;
 pub use read::{read_folder, read_zip};
-pub use store::{InstalledEntry, InstalledPlugin, PluginStore};
+pub use store::{GrantFreshness, InstalledEntry, InstalledPlugin, PluginStore};

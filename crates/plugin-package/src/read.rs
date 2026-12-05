@@ -35,6 +35,13 @@ pub(crate) fn read_folder_observed(
     before_open: &mut dyn FnMut(&str),
 ) -> Result<Vec<PackageFile>> {
     let base = Dir::open_ambient_dir(root, ambient_authority())?;
+    read_open_folder(base, before_open)
+}
+
+pub(crate) fn read_open_folder(
+    base: Dir,
+    before_open: &mut dyn FnMut(&str),
+) -> Result<Vec<PackageFile>> {
     let mut files = Vec::new();
     let mut unpacked: u64 = 0;
     let mut visited = 0usize;
@@ -86,6 +93,45 @@ pub(crate) fn read_folder_observed(
         }
     }
     Ok(files)
+}
+
+/// Opens each known component separately so no intermediate link can redirect a read.
+pub(crate) fn open_dir_chain(root: &Path, components: &[&str]) -> std::io::Result<Dir> {
+    let mut dir = Dir::open_ambient_dir(root, ambient_authority())?;
+    for component in components {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        no_follow(&mut options, true);
+        dir = Dir::from_std_file(dir.open_with(component, &options)?.into_std());
+    }
+    Ok(dir)
+}
+
+pub(crate) fn read_bounded_entry(dir: &Dir, name: &str, max_bytes: u64) -> Result<Vec<u8>> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    no_follow(&mut options, false);
+    let file = dir.open_with(name, &options)?.into_std();
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(invalid(format!("{name:?} is not a regular file")));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 {
+            return Err(invalid(format!("{name:?} is hard-linked")));
+        }
+    }
+    if metadata.len() > max_bytes {
+        return Err(limit(format!("{name:?} exceeds its size limit")));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(limit(format!("{name:?} exceeds its size limit")));
+    }
+    Ok(bytes)
 }
 
 /// Opens one entry of `dir` without following a link at the final component. A link, or a

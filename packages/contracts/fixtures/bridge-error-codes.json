@@ -152,6 +152,7 @@
   "origin-binding",
   "owner_required",
   "platform-gate",
+  "plugin-approval-declined",
   "plugin-downgrade",
   "plugin-invalid-package",
   "plugin-limit",

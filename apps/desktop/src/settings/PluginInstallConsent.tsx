@@ -80,6 +80,10 @@ export function PluginInstallConsent({ preview, install, installedIconDataUrl, o
     try {
       onInstalled(await install(preview.previewId));
     } catch (failure) {
+      if (errorCode(failure) === "plugin-approval-declined") {
+        onCancel();
+        return;
+      }
       if (errorCode(failure) === "plugin-preview-expired") setExpired(true);
       setError(pluginErrorText(failure, `Couldn't ${verb} ${name}. Try again.`));
     } finally {

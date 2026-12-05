@@ -28,6 +28,27 @@ pub const MAX_ENVELOPE_BYTES: usize = 4 * QUOTA_BYTES + 64 * 1024;
 const STORAGE_INFO: &[u8] = b"peppy.plugins.storage.v1\0";
 const GRANT_INFO: &[u8] = b"peppy.plugins.grant.v1\0";
 
+/// The native app root and keyring service share the configured application identifier.
+/// Distinct app roots sharing one keyring service are unsupported and are not serialized here;
+/// rollback of the whole app root or OS keychain is outside the plugin-directory threat model.
+pub(crate) fn host_lock_path(plugins_root: &Path) -> io::Result<PathBuf> {
+    let parent = plugins_root
+        .parent()
+        .ok_or_else(|| io::Error::other("plugin root has no parent"))?;
+    std::fs::create_dir_all(parent)?;
+    Ok(parent.canonicalize()?.join("plugins-host.lock"))
+}
+
+pub(crate) fn acquire_host_lock(path: &Path) -> io::Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    file.try_lock().map_err(io::Error::from)?;
+    Ok(file)
+}
+
 /// Derives the per-plugin, per-binding storage key from the host root secret (HKDF-SHA256).
 pub fn derive_storage_key(
     root: &[u8; 32],

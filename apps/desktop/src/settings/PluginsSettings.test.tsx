@@ -259,6 +259,17 @@ describe("PluginsSettings", () => {
     expect(document.getElementById("plugin-install-warning")).toHaveTextContent("This plugin can send what it reads to the internet");
   });
 
+  it("closes consent without an alert when native approval is declined", async () => {
+    const install = vi.fn(async () => Promise.reject(Object.assign(new Error("cancelled"), { code: "plugin-approval-declined" })));
+    renderCard(fakePlugins({ pick: vi.fn(async () => preview()), install }));
+    chooseFrom("folder");
+    await waitFor(() => expect(dialogTitle()).toBe("Add Table tools?"));
+    fireEvent.click(document.getElementById("plugin-install-check") as HTMLElement);
+    fireEvent.click(document.getElementById("plugin-install-confirm") as HTMLElement);
+    await waitFor(() => expect(document.getElementById("plugin-install-consent")).not.toBeInTheDocument());
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
   it("offers Choose again after the preview expired", async () => {
     const pick = vi.fn(async () => preview());
     const install = vi.fn(async () => Promise.reject(Object.assign(new Error("expired"), { code: "plugin-preview-expired" })));

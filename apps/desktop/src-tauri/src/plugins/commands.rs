@@ -164,6 +164,7 @@ pub async fn plugin_pick_package(
 #[tauri::command]
 pub async fn plugin_install(
     window: WebviewWindow,
+    app: AppHandle,
     state: State<'_, AppState>,
     preview_id: String,
 ) -> BridgeResult<PluginSummary> {
@@ -172,7 +173,12 @@ pub async fn plugin_install(
     let session = state.require_session_admitted(&operation).await?;
     let host = Arc::clone(&state.plugins);
     let activation = activation(&state, session);
-    blocking(move || host.install(&activation, &preview_id)).await
+    let ticket = {
+        let host = Arc::clone(&host);
+        blocking(move || host.prepare_install(&activation, &preview_id)).await?
+    };
+    let approval = ticket.confirm(&app).await?;
+    blocking(move || host.commit_install(approval)).await
 }
 
 #[tauri::command]

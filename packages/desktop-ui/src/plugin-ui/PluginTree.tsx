@@ -17,7 +17,7 @@ export type PluginTreeProps = {
 type FormValue = string | boolean;
 type FormState = { values: Record<string, FormValue>; setValue(id: string, value: FormValue): void };
 type FormNode = Extract<UiNode, { type: "form" }>;
-type RenderContext = { scope: string; boundaryIds: Map<UiNode, string>; onEvent?(event: UiEvent): void; openExternal?(url: string): void };
+type RenderContext = { scope: string; onEvent?(event: UiEvent): void; openExternal?(url: string): void };
 
 const FormContext = createContext<FormState | null>(null);
 
@@ -28,31 +28,9 @@ const toneAttribute = (tone: Tone | undefined): string => tone ?? "neutral";
 const gapStyle = (gap: Gap | undefined): CSSProperties => ({ "--plugin-gap": `${GAP_PX[gap ?? "medium"]}px` }) as CSSProperties;
 const hasOwn = (record: Record<string, string>, key: string): boolean => Object.hasOwn(record, key);
 
-/**
- * DOM ids for list and table boundaries. A list with an `actionId` takes it (the validator makes it unique to one list);
- * otherwise, and for every table, the id is the boundary's position among the tree's lists or tables, because the contract gives them no id.
- */
-function boundaryIds(root: UiNode, scope: string): Map<UiNode, string> {
-  const ids = new Map<UiNode, string>();
-  let lists = 0;
-  let tables = 0;
-  const visit = (node: UiNode): void => {
-    if (node.type === "list") {
-      const action = node.items.find(item => item.actionId !== undefined)?.actionId;
-      ids.set(node, action !== undefined ? `${scope}-list-${action}` : `${scope}-list-${++lists}`);
-    } else if (node.type === "table") {
-      ids.set(node, `${scope}-table-${++tables}`);
-    }
-    if (node.type === "stack" || node.type === "row" || node.type === "form") node.children.forEach(visit);
-  };
-  visit(root);
-  return ids;
-}
-
 /** Renders a validated UiTree with desktop-ui tokens. Plugin text is always React text, never markup. */
 export function PluginTree({ tree, scope, onEvent, openExternal }: PluginTreeProps): ReactElement {
-  const boundaryIdMap = useMemo(() => boundaryIds(tree.root, scope), [tree.root, scope]);
-  return <div className="plugin-ui-tree" data-plugin-tree="">{renderNode(tree.root, { scope, boundaryIds: boundaryIdMap, onEvent, openExternal })}</div>;
+  return <div className="plugin-ui-tree" data-plugin-tree="">{renderNode(tree.root, { scope, onEvent, openExternal })}</div>;
 }
 
 function renderNode(node: UiNode, ctx: RenderContext): ReactElement | null {
@@ -81,14 +59,21 @@ function renderNode(node: UiNode, ctx: RenderContext): ReactElement | null {
           {node.text}
         </p>
       );
-    case "list":
+    case "list": {
+      const action = node.items.map(item => item.actionId).filter((id): id is string => id !== undefined).sort()[0];
+      const occurrences = new Map<string, number>();
       return (
-        <ul className="plugin-ui-list" id={ctx.boundaryIds.get(node)} data-plugin-list="">
-          {node.items.map((item, index) => <li key={`${index}:${item.id}`} data-plugin-list-item={item.id}>{renderListItem(item, ctx)}</li>)}
+        <ul className="plugin-ui-list" id={action === undefined ? undefined : `${ctx.scope}-list:${encodeURIComponent(action)}`} data-plugin-list="">
+          {node.items.map(item => {
+            const occurrence = occurrences.get(item.id) ?? 0;
+            occurrences.set(item.id, occurrence + 1);
+            return <li key={JSON.stringify([item.id, occurrence])} data-plugin-list-item={item.id}>{renderListItem(item, ctx)}</li>;
+          })}
         </ul>
       );
+    }
     case "table":
-      return <PluginTable id={ctx.boundaryIds.get(node)} columns={node.columns} rows={node.rows} />;
+      return <PluginTable columns={node.columns} rows={node.rows} />;
     case "keyValue":
       return <dl className="plugin-ui-kv">{node.items.map((item, index) => <div key={index}><dt>{item.label}</dt><dd>{item.value}</dd></div>)}</dl>;
     case "badge":
@@ -154,18 +139,18 @@ function renderListItem(item: Extract<UiNode, { type: "list" }>["items"][number]
   );
 }
 
-function PluginTable({ id, columns, rows }: { id?: string; columns: Extract<UiNode, { type: "table" }>["columns"]; rows: Extract<UiNode, { type: "table" }>["rows"] }): ReactElement {
+function PluginTable({ columns, rows }: { columns: Extract<UiNode, { type: "table" }>["columns"]; rows: Extract<UiNode, { type: "table" }>["rows"] }): ReactElement {
   return (
     <div className="plugin-ui-table-wrap">
-      <table className="plugin-ui-table" id={id} data-plugin-table="">
+      <table className="plugin-ui-table" data-plugin-table="">
         <thead>
           <tr>
             {columns.map(column => <th key={column.id} scope="col" data-align={column.align ?? "start"}>{column.label}</th>)}
           </tr>
         </thead>
         <tbody>
-          {rows.map((row, rowIndex) => (
-            <tr key={`${rowIndex}:${row.id}`}>
+          {rows.map(row => (
+            <tr key={row.id} data-plugin-table-row={row.id}>
               {columns.map(column => <td key={column.id} data-align={column.align ?? "start"}>{hasOwn(row.cells, column.id) ? row.cells[column.id] : ""}</td>)}
             </tr>
           ))}

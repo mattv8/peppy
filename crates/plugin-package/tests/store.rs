@@ -128,6 +128,93 @@ fn install_round_trips_through_list_and_load() {
 }
 
 #[test]
+fn stale_preview_does_not_retire_after_disable() {
+    let fx = Fixture::new();
+    let mut store = fx.store("binding-a");
+    let mut other = fx.store("binding-a");
+    let folder = fx.folder("baseline", &manifest("1.0.0", &["storage"], &[]));
+    let first = store.preview_folder(&folder).unwrap();
+    store.install(&first.preview_id).unwrap();
+    let preview = store.preview_folder(&folder).unwrap();
+    other.set_enabled("com.example.notes", false).unwrap();
+    let mut called = false;
+    assert!(
+        store
+            .install_with(&preview.preview_id, || called = true)
+            .is_err()
+    );
+    assert!(!called);
+}
+
+#[test]
+fn identical_install_does_not_retire() {
+    let fx = Fixture::new();
+    let mut store = fx.store("binding-a");
+    let folder = fx.folder("same", &manifest("1.0.0", &["storage"], &[]));
+    let first = store.preview_folder(&folder).unwrap();
+    store.install(&first.preview_id).unwrap();
+    let preview = store.preview_folder(&folder).unwrap();
+    let mut called = false;
+    store
+        .install_with(&preview.preview_id, || called = true)
+        .unwrap();
+    assert!(!called);
+}
+
+#[test]
+fn mutation_calls_before_write() {
+    let fx = Fixture::new();
+    let mut store = fx.store("binding-a");
+    let folder = fx.folder("new-callback", &manifest("1.0.0", &["storage"], &[]));
+    let preview = store.preview_folder(&folder).unwrap();
+    let mut called = false;
+    store
+        .install_with(&preview.preview_id, || called = true)
+        .unwrap();
+    assert!(called);
+}
+
+#[test]
+fn missing_target_does_not_call_mutation_callbacks() {
+    let fx = Fixture::new();
+    let mut store = fx.store("binding-a");
+    let mut called = false;
+    assert!(
+        store
+            .set_enabled_with("com.example.missing", false, || called = true)
+            .is_err()
+    );
+    assert!(!called);
+    assert!(
+        store
+            .remove_with("com.example.missing", || called = true)
+            .is_err()
+    );
+    assert!(!called);
+}
+
+#[test]
+fn identical_reinstall_does_not_recreate_preview_baseline() {
+    let fx = Fixture::new();
+    let mut store = fx.store("binding-a");
+    let mut other = fx.store("binding-a");
+    let folder = fx.folder("reinstall", &manifest("1.0.0", &["storage"], &[]));
+    let first = store.preview_folder(&folder).unwrap();
+    store.install(&first.preview_id).unwrap();
+    let stale = store.preview_folder(&folder).unwrap();
+    other.remove("com.example.notes").unwrap();
+    let replacement = other.preview_folder(&folder).unwrap();
+    other.install(&replacement.preview_id).unwrap();
+    let mut called = false;
+    assert!(
+        store
+            .install_with(&stale.preview_id, || called = true)
+            .is_err()
+    );
+    assert!(!called);
+}
+
+#[test]
 fn preview_ids_are_single_use() {
     let fx = Fixture::new();
     let mut store = fx.store("binding-a");

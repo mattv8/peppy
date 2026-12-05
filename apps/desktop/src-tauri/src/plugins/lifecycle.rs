@@ -20,9 +20,12 @@ use peppy_plugin_api::{
     PluginRenderResult, PluginState, PluginSummary, RenderContext, StopReason, SurfaceKind,
     UiEvent,
 };
-use peppy_plugin_package::{InstalledEntry, PackageError, PackageFile, PluginStore};
+use peppy_plugin_package::{
+    GrantFreshness, InstalledEntry, PackageError, PackageFile, PluginStore,
+};
 use peppy_plugin_runtime::{PluginSandbox, RuntimeFailure, SandboxSpec};
-use std::collections::BTreeMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use zeroize::Zeroizing;
@@ -32,6 +35,38 @@ const GENERATION: u64 = 0;
 /// The only message a renderer receives for a failed plugin call. Plugin and validator text stay
 /// on the native side.
 const FAILED_MESSAGE: &str = "The plugin could not complete this request.";
+
+struct ProtectedGrants {
+    secrets: Arc<dyn SecretStore>,
+    binding: String,
+}
+
+impl ProtectedGrants {
+    fn account(&self, id: &str) -> String {
+        let mut hash = Sha256::new();
+        hash.update(b"peppy.plugin.freshness.v1\0");
+        hash.update((self.binding.len() as u64).to_be_bytes());
+        hash.update(self.binding.as_bytes());
+        hash.update(id.as_bytes());
+        let digest = hash.finalize();
+        format!("plugins.grant.v1.{digest:x}")
+    }
+}
+
+impl GrantFreshness for ProtectedGrants {
+    fn get(&self, id: &str) -> std::io::Result<Option<Vec<u8>>> {
+        self.secrets
+            .get(&self.account(id))
+            .map(|value| value.map(|bytes| bytes.to_vec()))
+            .map_err(|_| std::io::Error::other("protected grant unavailable"))
+    }
+
+    fn set(&self, id: &str, value: &[u8]) -> std::io::Result<()> {
+        self.secrets
+            .set(&self.account(id), value)
+            .map_err(|_| std::io::Error::other("protected grant unavailable"))
+    }
+}
 
 /// What a command needs to bring the host up for one session.
 #[derive(Clone)]
@@ -76,6 +111,112 @@ pub(crate) enum Point {
 
 type Hook = Arc<dyn Fn(Point) + Send + Sync>;
 
+pub(crate) struct InstallTicket {
+    generation: u64,
+    preview: InstallPreview,
+}
+
+pub(crate) struct AuthorizedInstall(InstallTicket);
+
+fn safe_dialog_text(value: &str) -> String {
+    value.chars().map(|c| {
+        if c.is_control() || matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+            ' '
+        } else {
+            c
+        }
+    }).collect()
+}
+
+fn approval_message(preview: &InstallPreview) -> String {
+    use peppy_plugin_api::Permission;
+    fn permission_text(permission: &Permission) -> &'static str {
+        match permission {
+            Permission::ConversationsList => "List conversations",
+            Permission::MessagesReadOpen => "Read the open conversation",
+            Permission::MessagesReadAll => "Read all conversations",
+            Permission::ContactsRead => "Read contacts",
+            Permission::MediaRead => "Read media",
+            Permission::Storage => "Store plugin data",
+        }
+    }
+    let mut access: Vec<String> = preview
+        .added
+        .permissions
+        .iter()
+        .map(|p| permission_text(p).to_owned())
+        .collect();
+    access.extend(
+        preview
+            .added
+            .origins
+            .iter()
+            .map(|origin| format!("Connect to {}", safe_dialog_text(origin))),
+    );
+    access.extend(
+        preview
+            .added
+            .contributions
+            .iter()
+            .map(|item| format!("Add {}", safe_dialog_text(item))),
+    );
+    let mut total: Vec<String> = preview
+        .manifest
+        .permissions
+        .iter()
+        .map(|p| permission_text(p).to_owned())
+        .collect();
+    total.extend(
+        preview
+            .manifest
+            .origins
+            .iter()
+            .map(|origin| format!("Connect to {}", safe_dialog_text(origin))),
+    );
+    format!(
+        "{}\nID: {}\nVersion: {}\n\nNew access:\n{}\n\nAll data and network access after install:\n{}\n\nThis plugin is not reviewed by Peppy.",
+        safe_dialog_text(&preview.manifest.name),
+        safe_dialog_text(&preview.manifest.id),
+        safe_dialog_text(&preview.manifest.version),
+        if access.is_empty() {
+            "None".to_owned()
+        } else {
+            access.join("\n")
+        },
+        if total.is_empty() {
+            "None".to_owned()
+        } else {
+            total.join("\n")
+        },
+    )
+}
+
+impl InstallTicket {
+    pub(crate) async fn confirm(self, app: &tauri::AppHandle) -> BridgeResult<AuthorizedInstall> {
+        if !self.preview.requires_approval {
+            return self.resolve_confirmation(true);
+        }
+        let accepted = crate::dialogs::confirm(
+            app,
+            "Approve plugin access",
+            &approval_message(&self.preview),
+            "Approve",
+        )
+        .await?;
+        self.resolve_confirmation(accepted)
+    }
+
+    fn resolve_confirmation(self, accepted: bool) -> BridgeResult<AuthorizedInstall> {
+        if !accepted {
+            return Err(BridgeError::new(
+                "plugin-approval-declined",
+                "Plugin approval was cancelled.",
+            ));
+        }
+        Ok(AuthorizedInstall(self))
+    }
+}
+
 pub(crate) struct Host {
     this: Weak<Host>,
     state: Mutex<HostState>,
@@ -93,7 +234,10 @@ struct HostState {
     keys: Option<Keys>,
     broker: Option<Arc<Broker>>,
     store: Option<PluginStore>,
+    reserved_previews: BTreeSet<String>,
     slots: BTreeMap<String, Slot>,
+    /// Retained across session teardown and released only when the host is dropped.
+    host_lock: Option<(PathBuf, std::fs::File)>,
 }
 
 struct Keys {
@@ -456,22 +600,77 @@ impl Host {
         })
     }
 
+    pub(crate) fn prepare_install(
+        &self,
+        activation: &Activation,
+        preview_id: &str,
+    ) -> BridgeResult<InstallTicket> {
+        self.with_host(activation, |state| {
+            let preview = state
+                .store_ref()?
+                .pending_preview(preview_id)
+                .map_err(package_error)?;
+            let store = state.store.as_ref().ok_or_else(unavailable)?;
+            state
+                .reserved_previews
+                .retain(|id| store.pending_preview(id).is_ok());
+            if !state.reserved_previews.insert(preview_id.to_owned()) {
+                return Err(package_error(PackageError::PreviewExpired));
+            }
+            Ok(InstallTicket {
+                generation: state.generation,
+                preview,
+            })
+        })
+    }
+
+    pub(crate) fn commit_install(
+        &self,
+        approval: AuthorizedInstall,
+    ) -> BridgeResult<PluginSummary> {
+        let ticket = approval.0;
+        self.guarded(ticket.generation, |state| {
+            let session = state
+                .session
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .ok_or_else(stale_plugin)?;
+            let _authority = session
+                .try_lock_read_authority()
+                .map_err(|_| stale_plugin())?;
+            if !is_live(&session) {
+                return Err(stale_plugin());
+            }
+            let id = &ticket.preview.manifest.id;
+            let mut retired = false;
+            let store = state.store.as_mut().ok_or_else(unavailable)?;
+            let slots = &mut state.slots;
+            let broker = &state.broker;
+            let entry = store
+                .install_with(&ticket.preview.preview_id, || {
+                    retired = true;
+                    if let Some(Slot::Running(running)) = slots.remove(id) {
+                        if let Some(broker) = broker {
+                            broker.retire(running.instance);
+                        }
+                    }
+                })
+                .map_err(package_error)?;
+            if retired && entry.enabled && entry.approved {
+                state.start(&entry.manifest.id);
+            }
+            Ok(state.summary(&entry))
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn install(
         &self,
         activation: &Activation,
         preview_id: &str,
     ) -> BridgeResult<PluginSummary> {
-        self.mutate(activation, |state| {
-            let entry = state
-                .store_mut()?
-                .install(preview_id)
-                .map_err(package_error)?;
-            state.stop(&entry.manifest.id);
-            if entry.enabled && entry.approved {
-                state.start(&entry.manifest.id);
-            }
-            Ok(state.summary(&entry))
-        })
+        let ticket = self.prepare_install(activation, preview_id)?;
+        self.commit_install(ticket.resolve_confirmation(true)?)
     }
 
     pub(crate) fn set_enabled(
@@ -481,11 +680,18 @@ impl Host {
         enabled: bool,
     ) -> BridgeResult<PluginSummary> {
         self.mutate(activation, |state| {
-            state
-                .store_mut()?
-                .set_enabled(plugin_id, enabled)
+            let store = state.store.as_mut().ok_or_else(unavailable)?;
+            let slots = &mut state.slots;
+            let broker = &state.broker;
+            store
+                .set_enabled_with(plugin_id, enabled, || {
+                    if let Some(Slot::Running(running)) = slots.remove(plugin_id) {
+                        if let Some(broker) = broker {
+                            broker.retire(running.instance);
+                        }
+                    }
+                })
                 .map_err(package_error)?;
-            state.stop(plugin_id);
             let entry = state.entry(plugin_id)?;
             if entry.enabled && entry.approved {
                 state.start(plugin_id);
@@ -512,10 +718,17 @@ impl Host {
     pub(crate) fn remove(&self, activation: &Activation, plugin_id: &str) -> BridgeResult<()> {
         self.mutate(activation, |state| {
             state.entry(plugin_id)?;
-            state.stop(plugin_id);
-            state
-                .store_mut()?
-                .remove(plugin_id)
+            let store = state.store.as_mut().ok_or_else(unavailable)?;
+            let slots = &mut state.slots;
+            let broker = &state.broker;
+            store
+                .remove_with(plugin_id, || {
+                    if let Some(Slot::Running(running)) = slots.remove(plugin_id) {
+                        if let Some(broker) = broker {
+                            broker.retire(running.instance);
+                        }
+                    }
+                })
                 .map_err(package_error)?;
             let plugin_dir = state.plugin_dir(plugin_id)?;
             storage::delete_plugin_folder(&plugin_dir)
@@ -690,6 +903,16 @@ impl HostState {
         if !is_live(&activation.session) {
             return Err(BridgeError::no_session());
         }
+        let lock_path =
+            storage::host_lock_path(&activation.plugins_root).map_err(|_| unavailable())?;
+        match &self.host_lock {
+            Some((held_path, _)) if *held_path != lock_path => return Err(unavailable()),
+            Some(_) => {}
+            None => {
+                let file = storage::acquire_host_lock(&lock_path).map_err(|_| unavailable())?;
+                self.host_lock = Some((lock_path, file));
+            }
+        }
         if self.is_for(&activation.session) {
             return Ok(());
         }
@@ -703,8 +926,17 @@ impl HostState {
             .active_key_profile()
             .map_err(core_error)?;
         let grant = *storage::derive_grant_key(&root, &binding);
-        let store =
-            PluginStore::open(&activation.plugins_root, &binding, grant).map_err(package_error)?;
+        let freshness = ProtectedGrants {
+            secrets: Arc::clone(&activation.secrets),
+            binding: binding.clone(),
+        };
+        let store = PluginStore::open_protected(
+            &activation.plugins_root,
+            &binding,
+            grant,
+            Box::new(freshness),
+        )
+        .map_err(package_error)?;
         self.session = Some(Arc::downgrade(&activation.session));
         self.broker = Some(Arc::new(Broker::new(self.data_source(activation))));
         self.keys = Some(Keys {
@@ -728,6 +960,7 @@ impl HostState {
             broker.invalidate_all();
         }
         self.slots.clear();
+        self.reserved_previews.clear();
         self.store = None;
         self.keys = None;
         self.session = None;
@@ -852,10 +1085,10 @@ impl HostState {
 
     fn summary(&self, entry: &InstalledEntry) -> PluginSummary {
         let manifest = &entry.manifest;
-        let (state, stop_reason, error_message) = if !entry.enabled {
-            (PluginState::Disabled, None, None)
-        } else if !entry.approved {
+        let (state, stop_reason, error_message) = if !entry.approved {
             (PluginState::NeedsApproval, None, None)
+        } else if !entry.enabled {
+            (PluginState::Disabled, None, None)
         } else {
             match self.slots.get(&manifest.id) {
                 Some(Slot::Stopped(reason)) => (PluginState::Stopped, Some(*reason), None),
@@ -901,6 +1134,29 @@ mod tests {
     use std::thread;
 
     const PLUGIN: &str = "com.example.race";
+
+    #[test]
+    fn unapproved_placeholder_is_reported_as_needing_approval() {
+        let manifest = serde_json::from_value(serde_json::json!({
+            "id": PLUGIN, "name": "Unapproved plugin", "version": "0.0.0",
+            "apiVersion": 1, "main": "main.js", "permissions": [], "origins": [],
+            "contributes": {}
+        }))
+        .unwrap();
+        let entry = InstalledEntry {
+            manifest,
+            enabled: false,
+            approved: false,
+            tree_hash: "0".repeat(64),
+            installed_at: String::new(),
+            updated_at: String::new(),
+            icon_data_url: None,
+        };
+        assert_eq!(
+            HostState::default().summary(&entry).state,
+            PluginState::NeedsApproval
+        );
+    }
     const MAIN_JS: &str = r#"
 peppy.register({
   views: { inbox: {
@@ -952,8 +1208,74 @@ peppy.register({
         }
     }
 
+    #[test]
+    fn host_owns_root_until_drop_even_after_retirement() {
+        let h = harness();
+        let competitor = Arc::new_cyclic(Host::new);
+        let competitor_secrets = Arc::new(MemoryStore::default());
+        let competitor_activation = Activation {
+            secrets: competitor_secrets.clone(),
+            ..h.activation.clone()
+        };
+        h.host.list(&h.activation).unwrap();
+        assert_eq!(
+            competitor.list(&competitor_activation).unwrap_err().code,
+            "plugin-storage"
+        );
+        assert!(competitor_secrets
+            .get(secure_store::PLUGIN_STORAGE_ROOT_ACCOUNT)
+            .unwrap()
+            .is_none());
+        h.host.retire();
+        assert_eq!(
+            competitor.list(&competitor_activation).unwrap_err().code,
+            "plugin-storage"
+        );
+        drop(h.host);
+        competitor.list(&h.activation).unwrap();
+    }
+
+    #[test]
+    fn host_lock_io_failure_does_not_create_storage_root() {
+        let h = harness();
+        std::fs::create_dir(h.fixture.dir.path().join("plugins-host.lock")).unwrap();
+        assert_eq!(
+            h.host.list(&h.activation).unwrap_err().code,
+            "plugin-storage"
+        );
+        assert!(h
+            .activation
+            .secrets
+            .get(secure_store::PLUGIN_STORAGE_ROOT_ACCOUNT)
+            .unwrap()
+            .is_none());
+    }
+
     fn install(h: &Harness) {
         install_source(h, MAIN_JS);
+    }
+
+    #[test]
+    fn refused_mutations_leave_the_running_instance_untouched() {
+        let h = harness();
+        install(&h);
+        let instance = match h.host.lock().slots.get(PLUGIN).unwrap() {
+            Slot::Running(running) => running.instance,
+            _ => panic!("plugin is not running"),
+        };
+        let journal = h
+            .activation
+            .plugins_root
+            .join(binding_key(&h.session))
+            .join(".registry/successor.json");
+        std::fs::write(&journal, b"invalid").unwrap();
+        assert!(h.host.set_enabled(&h.activation, PLUGIN, false).is_err());
+        assert!(h.host.remove(&h.activation, PLUGIN).is_err());
+        match h.host.lock().slots.get(PLUGIN).unwrap() {
+            Slot::Running(running) => assert_eq!(running.instance, instance),
+            _ => panic!("plugin was retired"),
+        }
+        assert_eq!(std::fs::read(journal).unwrap(), b"invalid");
     }
 
     fn install_source(h: &Harness, main: &str) {
@@ -1160,6 +1482,144 @@ peppy.register({
             worker.join().unwrap()
         });
         assert_eq!(result.unwrap_err().code, "plugin-stale");
+    }
+
+    #[test]
+    fn install_tickets_are_frozen_one_use_and_generation_bound() {
+        let h = harness();
+        install(&h);
+        let package = h.fixture.dir.path().join("package");
+        h.host.remove(&h.activation, PLUGIN).unwrap();
+        let picker = h.host.picker_ticket(&h.activation).unwrap();
+        let preview = h
+            .host
+            .preview(&h.activation, picker, &package, false)
+            .unwrap();
+        let declined = h
+            .host
+            .prepare_install(&h.activation, &preview.preview_id)
+            .unwrap();
+        assert!(declined.preview.requires_approval);
+        assert_eq!(
+            declined.resolve_confirmation(false).err().unwrap().code,
+            "plugin-approval-declined"
+        );
+        assert!(h.host.list(&h.activation).unwrap().is_empty());
+        assert_eq!(
+            h.host
+                .prepare_install(&h.activation, &preview.preview_id)
+                .err()
+                .unwrap()
+                .code,
+            "plugin-preview-expired"
+        );
+
+        let preview = h
+            .host
+            .preview(&h.activation, picker, &package, false)
+            .unwrap();
+        let first = h
+            .host
+            .prepare_install(&h.activation, &preview.preview_id)
+            .unwrap();
+        assert_eq!(
+            h.host
+                .prepare_install(&h.activation, &preview.preview_id)
+                .err()
+                .unwrap()
+                .code,
+            "plugin-preview-expired"
+        );
+        h.host
+            .commit_install(first.resolve_confirmation(true).unwrap())
+            .unwrap();
+
+        let picker = h.host.picker_ticket(&h.activation).unwrap();
+        let same = h
+            .host
+            .preview(&h.activation, picker, &package, false)
+            .unwrap();
+        let no_growth = h
+            .host
+            .prepare_install(&h.activation, &same.preview_id)
+            .unwrap();
+        assert!(!no_growth.preview.requires_approval);
+        h.host
+            .commit_install(no_growth.resolve_confirmation(true).unwrap())
+            .unwrap();
+
+        let picker = h.host.picker_ticket(&h.activation).unwrap();
+        let stale = h
+            .host
+            .preview(&h.activation, picker, &package, false)
+            .unwrap();
+        let ticket = h
+            .host
+            .prepare_install(&h.activation, &stale.preview_id)
+            .unwrap();
+        h.host.retire();
+        assert_eq!(
+            h.host
+                .commit_install(ticket.resolve_confirmation(true).unwrap())
+                .unwrap_err()
+                .code,
+            "plugin-stale"
+        );
+    }
+
+    #[test]
+    fn approval_text_removes_control_and_direction_overrides() {
+        assert_eq!(safe_dialog_text("name\n\u{202e}suffix"), "name  suffix");
+    }
+
+    #[test]
+    fn install_does_not_mutate_when_session_authority_is_busy() {
+        let h = harness();
+        install(&h);
+        let package = h.fixture.dir.path().join("package");
+        let picker = h.host.picker_ticket(&h.activation).unwrap();
+        let preview = h
+            .host
+            .preview(&h.activation, picker, &package, false)
+            .unwrap();
+        let ticket = h
+            .host
+            .prepare_install(&h.activation, &preview.preview_id)
+            .unwrap();
+        let guard = h.session.try_lock_read_authority().unwrap();
+        assert_eq!(
+            h.host
+                .commit_install(ticket.resolve_confirmation(true).unwrap())
+                .unwrap_err()
+                .code,
+            "plugin-stale"
+        );
+        drop(guard);
+        assert_eq!(h.host.loaded_count(), 1);
+    }
+
+    #[test]
+    fn install_ticket_is_refused_after_session_cancellation() {
+        let h = harness();
+        install(&h);
+        let package = h.fixture.dir.path().join("package");
+        let picker = h.host.picker_ticket(&h.activation).unwrap();
+        let preview = h
+            .host
+            .preview(&h.activation, picker, &package, false)
+            .unwrap();
+        let ticket = h
+            .host
+            .prepare_install(&h.activation, &preview.preview_id)
+            .unwrap();
+        h.session.cancel_session();
+        assert_eq!(
+            h.host
+                .commit_install(ticket.resolve_confirmation(true).unwrap())
+                .unwrap_err()
+                .code,
+            "plugin-stale"
+        );
     }
 
     #[test]
