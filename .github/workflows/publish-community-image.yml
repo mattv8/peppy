@@ -48,6 +48,9 @@ permissions:
 
 jobs:
   publish:
+    concurrency:
+      group: community-image-${{ inputs.image }}-${{ inputs.sha }}
+      cancel-in-progress: false
     outputs:
       digest: ${{ steps.publish.outputs.digest }}
     # A workflow dispatch is accepted only for the protected stable-release

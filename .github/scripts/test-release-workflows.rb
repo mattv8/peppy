@@ -414,6 +414,7 @@ publish_job_names = %w[
   publish-production-server
   publish-production-relay
   publish-production-mcp
+  publish-production-connector
   stable-release
 ]
 
@@ -491,7 +492,8 @@ successful_results = {
   'publish-prerelease' => 'success',
   'publish-production-server' => 'success',
   'publish-production-relay' => 'success',
-  'publish-production-mcp' => 'success'
+  'publish-production-mcp' => 'success',
+  'publish-production-connector' => 'success'
 }.freeze
 staging_context = {
   event: 'push', ref: 'refs/heads/staging', cancelled: false,
@@ -505,7 +507,7 @@ production_context = {
 }.freeze
 
 staging_publishers = %w[publish-prerelease publish-prerelease-android]
-production_publishers = %w[publish-production-server publish-production-relay publish-production-mcp stable-release]
+production_publishers = %w[publish-production-server publish-production-relay publish-production-mcp publish-production-connector stable-release]
 staging_publishers.each do |job_name|
   condition = publish_conditions.fetch(job_name)
   assert.call(condition_allows.call(condition, **staging_context.merge(implicit_success: true)), "#{job_name} must run for an ordinary successful staging push")
@@ -552,7 +554,7 @@ end
     assert.call(!condition_allows.call(publish_conditions.fetch(job_name), **context.merge(results: results)), "#{job_name} must require a successful version job, not #{version_result}")
   end
 end
-%w[publish-production-server publish-production-relay publish-production-mcp].each do |publisher|
+%w[publish-production-server publish-production-relay publish-production-mcp publish-production-connector].each do |publisher|
   %w[failure skipped cancelled].each do |publisher_result|
     results = successful_results.merge(publisher => publisher_result)
     assert.call(!condition_allows.call(publish_conditions.fetch('stable-release'), **production_context.merge(results: results)), "stable release must require #{publisher} success, not #{publisher_result}")
@@ -560,7 +562,7 @@ end
 end
 
 stable = ci_jobs.fetch('stable-release')
-assert.call(stable.fetch('needs').sort == %w[gate publish-production-mcp publish-production-relay publish-production-server version], 'stable release must wait for the gate and all three edge publishers')
+assert.call(stable.fetch('needs').sort == %w[gate publish-production-connector publish-production-mcp publish-production-relay publish-production-server version], 'stable release must wait for the gate and all four edge publishers')
 assert.call(ci_jobs.fetch('notify-hosted-production').fetch('needs').sort == %w[gate publish-production-mcp publish-production-relay publish-production-server], 'hosted dispatch must keep its server and relay payload contract and wait for the MCP image')
 assert.call(stable.fetch('permissions') == { 'contents' => 'write', 'actions' => 'write', 'attestations' => 'write', 'id-token' => 'write' }, 'stable release must grant its nested publisher provenance permissions and the TestFlight dispatch')
 testflight_call = load_workflow.('release.yml').fetch('jobs')['publish-testflight']
@@ -579,7 +581,7 @@ assert.call(testflight.fetch(true).fetch('workflow_call').fetch('secrets').keys.
     assert.call(definition['required'] == true && definition['type'] == 'string', "TestFlight #{event} must require string #{input}")
   end
 end
-%w[publish-android publish-play publish-server-image publish-relay-image publish-mcp-image].each do |name|
+%w[publish-android publish-play publish-server-image publish-relay-image publish-mcp-image publish-connector-image].each do |name|
   assert.call(!Array(load_workflow.call('release.yml').fetch('jobs').fetch(name)['needs']).include?('publish-testflight'), "#{name} must not wait on TestFlight")
 end
 assert.call(stable.fetch('concurrency').fetch('group') == 'stable-release', 'automatic stable release must serialize with manual release')
@@ -781,6 +783,12 @@ mcp_needs = release.fetch('jobs').fetch('publish-mcp-image').fetch('needs')
 assert.call(mcp_needs.sort == %w[artifacts prepare signing], 'stable MCP image promotion must wait for trusted artifacts')
 mcp_image = release.fetch('jobs').fetch('publish-mcp-image').fetch('with')
 assert.call(mcp_image.fetch('image') == 'hub.docker.visnovsky.us/library/peppy-mcp' && mcp_image.fetch('dockerfile') == 'infra/docker/mcp.Dockerfile' && mcp_image.fetch('context') == '.', 'stable MCP image must publish peppy-mcp from its Dockerfile at the repository root')
+connector_edge = ci_jobs.fetch('publish-production-connector')
+connector_stable = release.fetch('jobs').fetch('publish-connector-image')
+community_publish = load_workflow.call('publish-community-image.yml').fetch('jobs').fetch('publish')
+assert.call(community_publish.fetch('concurrency') == { 'group' => 'community-image-${{ inputs.image }}-${{ inputs.sha }}', 'cancel-in-progress' => false }, 'community image publication must serialize by image and SHA without cancelling in-progress jobs')
+assert.call(connector_edge == ci_jobs.fetch('publish-production-mcp').merge('with' => ci_jobs.fetch('publish-production-mcp').fetch('with').merge('image' => 'hub.docker.visnovsky.us/library/peppy-connector', 'dockerfile' => 'infra/docker/connector.Dockerfile')), 'connector edge publisher must match MCP with its own image and Dockerfile')
+assert.call(connector_stable == release.fetch('jobs').fetch('publish-mcp-image').merge('with' => mcp_image.merge('image' => 'hub.docker.visnovsky.us/library/peppy-connector', 'dockerfile' => 'infra/docker/connector.Dockerfile')), 'connector stable publisher must match MCP with its own image and Dockerfile')
 
 signing = release.fetch('jobs').fetch('signing')
 assert.call(signing.fetch('environment') == 'updates-stable', 'signing readiness must resolve protected stable environment inputs')
@@ -814,15 +822,16 @@ assert.call(release_artifacts.fetch('with').fetch('build_desktop') == "${{ needs
 assert.call(release_artifacts.fetch('with').fetch('build_ios') == "${{ needs.prepare.outputs.desktop_existing != 'true' }}", 'stable recovery must skip iOS artifacts with verified desktop reuse')
 assert.call(release_artifacts.fetch('with').fetch('build_android') == "${{ needs.prepare.outputs.android_skip != 'true' && needs.prepare.outputs.android_existing != 'true' }}", 'stable recovery must build only missing eligible Android artifacts')
 assert.call(release.fetch('jobs').fetch('publish').fetch('if').include?("needs.prepare.outputs.desktop_existing != 'true'"), 'desktop publisher must skip verified existing desktop releases')
-%w[publish-server-image publish-relay-image publish-mcp-image].each do |job_name|
+%w[publish-server-image publish-relay-image publish-mcp-image publish-connector-image].each do |job_name|
   assert.call(release.fetch('jobs').fetch(job_name).fetch('if').include?("needs.prepare.outputs.desktop_existing != 'true'"), "#{job_name} must skip during desktop recovery")
 end
 assert.call(!ci_jobs.fetch('stable-release').fetch('if').include?('head_released'), 'outer CI must not suppress a same-SHA component recovery')
 
 publish_needs = release.fetch('jobs').fetch('publish').fetch('needs')
-assert.call(publish_needs.sort == %w[artifacts prepare publish-mcp-image publish-relay-image publish-server-image signing], 'stable publish must wait for trusted artifacts and all image publishers')
+assert.call(publish_needs.sort == %w[artifacts prepare publish-connector-image publish-mcp-image publish-relay-image publish-server-image signing], 'stable publish must wait for trusted artifacts and all image publishers')
+assert.call(release.fetch('jobs').fetch('publish').fetch('if').include?("needs.publish-connector-image.result == 'success'"), 'desktop publication must require connector promotion success')
 assert.call(release.fetch('jobs').fetch('publish').fetch('if').include?('!cancelled()'), 'release publishing must not begin after cancellation')
-%w[publish-server-image publish-relay-image publish-mcp-image].each do |job_name|
+%w[publish-server-image publish-relay-image publish-mcp-image publish-connector-image].each do |job_name|
   assert.call(release.fetch('jobs').fetch(job_name).fetch('if').include?('!cancelled()'), "#{job_name} must not begin after cancellation")
 end
 
