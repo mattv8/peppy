@@ -10,6 +10,7 @@ use crate::limits::{
 };
 use crate::package::PackageFile;
 use crate::paths::check_entry_name;
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions};
 use std::fs::File;
@@ -68,7 +69,11 @@ pub(crate) fn read_open_folder(
             }
             if file_type.is_dir() {
                 check_entry_name(&relative)?;
-                let child = Dir::from_std_file(open_entry(&dir, &name, &relative, true)?);
+                let child = dir.open_dir_nofollow(&name).map_err(|error| {
+                    invalid(format!(
+                        "{relative:?} cannot be opened as a plain entry: {error}"
+                    ))
+                })?;
                 pending.push((child, relative));
             } else if file_type.is_file() {
                 let relative = check_entry_name(&relative)?;
@@ -99,19 +104,13 @@ pub(crate) fn read_open_folder(
 pub(crate) fn open_dir_chain(root: &Path, components: &[&str]) -> std::io::Result<Dir> {
     let mut dir = Dir::open_ambient_dir(root, ambient_authority())?;
     for component in components {
-        let mut options = OpenOptions::new();
-        options.read(true);
-        no_follow(&mut options, true);
-        dir = Dir::from_std_file(dir.open_with(component, &options)?.into_std());
+        dir = dir.open_dir_nofollow(component)?;
     }
     Ok(dir)
 }
 
 pub(crate) fn read_bounded_entry(dir: &Dir, name: &str, max_bytes: u64) -> Result<Vec<u8>> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    no_follow(&mut options, false);
-    let file = dir.open_with(name, &options)?.into_std();
+    let file = open_file(dir, name)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(invalid(format!("{name:?} is not a regular file")));
@@ -134,23 +133,25 @@ pub(crate) fn read_bounded_entry(dir: &Dir, name: &str, max_bytes: u64) -> Resul
     Ok(bytes)
 }
 
-/// Opens one entry of `dir` without following a link at the final component. A link, or a
-/// directory that is not one, fails to open rather than resolving outside the package.
-fn open_entry(dir: &Dir, name: &str, relative: &str, directory: bool) -> Result<File> {
+fn open_file(dir: &Dir, name: &str) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
-    no_follow(&mut options, directory);
-    dir.open_with(name, &options)
-        .map(|file| file.into_std())
-        .map_err(|error| {
-            invalid(format!(
-                "{relative:?} cannot be opened as a plain entry: {error}"
-            ))
-        })
+    options.follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        // Avoid blocking if a file is swapped for a FIFO before opening.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    dir.open_with(name, &options).map(|file| file.into_std())
 }
 
 fn read_regular_file(dir: &Dir, name: &str, relative: &str) -> Result<Vec<u8>> {
-    let file = open_entry(dir, name, relative, false)?;
+    let file = open_file(dir, name).map_err(|error| {
+        invalid(format!(
+            "{relative:?} cannot be opened as a plain entry: {error}"
+        ))
+    })?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(invalid(format!("{relative:?} is not a regular file")));
@@ -172,22 +173,6 @@ fn read_regular_file(dir: &Dir, name: &str, relative: &str) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
-
-#[cfg(unix)]
-fn no_follow(options: &mut OpenOptions, directory: bool) {
-    use cap_std::fs::OpenOptionsExt;
-    // O_NONBLOCK keeps a file swapped for a FIFO between listing and open from blocking;
-    // the opened handle is then rejected because it is not a regular file.
-    let kind_flag = if directory {
-        libc::O_DIRECTORY
-    } else {
-        libc::O_NONBLOCK
-    };
-    options.custom_flags(libc::O_NOFOLLOW | kind_flag);
-}
-
-#[cfg(not(unix))]
-fn no_follow(_options: &mut OpenOptions, _directory: bool) {}
 
 /// Reads the regular files of a ZIP archive held in memory. Directory entries are validated and
 /// skipped. Encrypted, symbolic-link, non-regular and non-deflate entries are refused before any

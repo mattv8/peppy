@@ -1063,9 +1063,9 @@ fn new_preview_id() -> String {
 
 #[cfg(test)]
 mod commit_tests {
-    use super::{GrantFreshness, PluginStore};
+    use super::{GrantFreshness, JOURNAL_FILE, PluginStore};
     #[cfg(unix)]
-    use super::{JOURNAL_FILE, MAX_INDEX_BYTES, MAX_JOURNAL_BYTES, MAX_POINTER_BYTES};
+    use super::{MAX_INDEX_BYTES, MAX_JOURNAL_BYTES, MAX_POINTER_BYTES};
     use crate::clock::Clock;
     use crate::commit::{FAIL_AT, Step};
     use serde_json::json;
