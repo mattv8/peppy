@@ -121,6 +121,7 @@ export interface PeppySurfaceHandlers {
 /** Handlers for message actions. A render result opens a popover whose events call `action` on the same message action. */
 export interface PeppyMessageActionHandlers {
   run(ctx: RenderContext): ActionResult;
+  action?(ctx: RenderContext, event: UiEvent): ActionResult;
 }
 
 /** The argument to `peppy.register`. Ids must equal the manifest's contributions. */

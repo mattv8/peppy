@@ -239,6 +239,7 @@ connector-bridge-test:
 audit-dependencies:
     cargo deny check licenses bans sources
     cargo deny check advisories
+    cargo deny --manifest-path crates/plugin-runtime/guest/Cargo.toml --config deny.toml check licenses bans sources advisories
     python3 infra/audit/check-vendored.py
 
 audit-secrets:

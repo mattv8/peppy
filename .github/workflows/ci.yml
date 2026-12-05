@@ -261,6 +261,7 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # The integration job runs all workspace tests, including library tests.
+      - run: cargo run --locked -p peppy-plugin-api --bin generate-plugin-contracts -- --check
       - run: cargo run --locked -p peppy-desktop-api --bin generate-search-contracts -- --check
       - run: cargo run --locked -p peppy-desktop-api --bin generate-draft-contracts -- --check
       - run: cargo run --locked -p peppy-desktop-api --bin generate-conversation-contracts -- --check
@@ -349,6 +350,9 @@ jobs:
           node-version-file: .node-version
       - run: npm install --global corepack@0.36.0
       - run: corepack enable && pnpm install --frozen-lockfile
+      - run: pnpm --filter @peppy/plugin-sdk build
+      - run: pnpm --filter @peppy/plugin-sdk typecheck
+      - run: pnpm --filter @peppy/plugin-sdk test
       - run: node --test apps/desktop/scripts/generate-tray-icons.test.mjs
       - run: pnpm --filter @peppy/browser-runtime typecheck
       - run: pnpm --filter @peppy/browser-runtime test

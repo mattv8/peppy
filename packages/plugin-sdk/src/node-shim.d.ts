@@ -40,21 +40,43 @@ declare const process: {
 };
 
 declare module "node:fs" {
+  export const constants: { O_RDONLY: number; O_NOFOLLOW: number; O_NONBLOCK: number };
   export interface FileStats {
     size: number;
+    nlink: number;
+    dev: number;
+    ino: number;
+    mtimeMs: number;
+    ctimeMs: number;
+    mode: number;
     isSymbolicLink(): boolean;
     isDirectory(): boolean;
     isFile(): boolean;
   }
   export function readdirSync(path: string): string[];
+  export function opendirSync(path: string): { readSync(): { name: string } | null; closeSync(): void };
+  export function openSync(path: string, flags: number): number;
+  export function closeSync(fd: number): void;
+  export function fstatSync(fd: number): FileStats;
+  export function readSync(fd: number, buffer: Uint8Array, offset: number, length: number, position: number | null): number;
+  export function renameSync(oldPath: string, newPath: string): void;
+  export function linkSync(existingPath: string, newPath: string): void;
+  export function symlinkSync(target: string, path: string): void;
   export function lstatSync(path: string): FileStats;
+  export function realpathSync(path: string): string;
+  export function chmodSync(path: string, mode: number): void;
   export function readFileSync(path: string | URL, encoding: "utf8"): string;
   export function readFileSync(path: string | URL): Buffer;
-  export function writeFileSync(path: string | URL, data: string | Uint8Array): void;
+  export function writeFileSync(path: string | URL, data: string | Uint8Array, options?: { mode?: number }): void;
   export function mkdirSync(path: string, options?: { recursive?: boolean }): string | undefined;
   export function mkdtempSync(prefix: string): string;
   export function rmSync(path: string, options?: { recursive?: boolean; force?: boolean }): void;
   export function existsSync(path: string): boolean;
+}
+
+declare class TextDecoder {
+  constructor(label?: string, options?: { fatal?: boolean; ignoreBOM?: boolean });
+  decode(input?: Uint8Array): string;
 }
 
 declare module "node:path" {
@@ -62,6 +84,7 @@ declare module "node:path" {
   export function resolve(...paths: string[]): string;
   export function relative(from: string, to: string): string;
   export function dirname(path: string): string;
+  export function basename(path: string): string;
   export function isAbsolute(path: string): boolean;
 }
 

@@ -95,6 +95,7 @@ const PLUGIN_ID = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])
 const CONTRIBUTION_ID = /^[a-z][a-z0-9-]{0,31}$/;
 const NODE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/;
+const MAX_SEMVER_NUMBER = 18446744073709551615n;
 const ORIGIN = /^https:\/\/([a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*)(:[1-9][0-9]{0,4})?$/;
 const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const WINDOWS_RESERVED = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
@@ -197,8 +198,17 @@ function checkArray(report: Report, value: unknown, path: string, min: number, m
 }
 
 function hasImageExtension(path: string): boolean {
-  const lower = path.toLowerCase();
-  return IMAGE_SOURCES.some((extension) => lower.endsWith(extension));
+  return hasExactImageExtension(path.toLowerCase());
+}
+
+function hasExactImageExtension(path: string): boolean {
+  return IMAGE_SOURCES.some((extension) => path.endsWith(extension));
+}
+
+function isSemver(value: string): boolean {
+  const match = SEMVER.exec(value);
+  if (!match || match.slice(1, 4).some((part) => BigInt(part) > MAX_SEMVER_NUMBER)) return false;
+  return !match[4] || match[4].slice(1).split(".").every((part) => !/^0\d+$/.test(part));
 }
 
 export type ImageMime = "image/png" | "image/jpeg" | "image/webp";
@@ -298,7 +308,9 @@ export function validateManifest(value: unknown): string[] {
 
   checkString(report, value.id, "manifest.id", { min: 3, max: 100, pattern: PLUGIN_ID, patternMessage: "must be reverse-DNS with at least two labels" });
   checkString(report, value.name, "manifest.name", { min: 1, max: 48 });
-  checkString(report, value.version, "manifest.version", { max: 64, pattern: SEMVER, patternMessage: "must be semver without build metadata" });
+  if (checkString(report, value.version, "manifest.version", { min: 1, max: LIMITS.text }) && !isSemver(value.version)) {
+    report.add("manifest.version", "must be semver without build metadata");
+  }
   if (value.apiVersion !== undefined && value.apiVersion !== 1) {
     report.add("manifest.apiVersion", "must be 1");
   }
@@ -319,7 +331,7 @@ export function validateManifest(value: unknown): string[] {
     const reason = checkRelativePath(value.icon);
     if (reason) {
       report.add("manifest.icon", reason);
-    } else if (!hasImageExtension(value.icon)) {
+    } else if (!hasExactImageExtension(value.icon)) {
       report.add("manifest.icon", "must be a .png, .jpg, .jpeg or .webp file");
     }
   }
@@ -712,7 +724,7 @@ function checkNode(report: Report, node: unknown, path: string, depth: number, s
           report.add(`${path}.src`, "must be a .png, .jpg, .jpeg or .webp file in the package");
         }
       }
-      checkOptionalString(report, node.alt, `${path}.alt`, { max: 280 });
+      checkString(report, node.alt, `${path}.alt`, { max: 280 });
       checkOptionalInteger(report, node.width, `${path}.width`, 1, 640);
       checkOptionalInteger(report, node.height, `${path}.height`, 1, 640);
       return;
@@ -747,7 +759,10 @@ export function validateActionResult(value: unknown): string[] {
     case "attach": {
       checkKeys(report, value, ["kind", "name", "mediaType", "bytesBase64"], "result");
       checkString(report, value.name, "result.name", { min: 1, max: 255, pattern: /^[^/\\]+$/, patternMessage: "must be a file name, not a path" });
-      checkOptionalEnum(report, value.mediaType, ATTACH_MEDIA_TYPES, "result.mediaType");
+      if (typeof value.name === "string" && (Buffer.byteLength(value.name, "utf8") > 255 || value.name === "." || value.name === "..")) {
+        report.add("result.name", "must be a plain basename of at most 255 bytes");
+      }
+      if (!isOneOf(ATTACH_MEDIA_TYPES, value.mediaType)) report.add("result.mediaType", "must be a supported media type");
       const maxEncoded = Math.ceil(LIMITS.mediaBytes / 3) * 4;
       if (checkString(report, value.bytesBase64, "result.bytesBase64", { max: maxEncoded, pattern: BASE64, patternMessage: "must be base64" })) {
         if (Buffer.from(value.bytesBase64 as string, "base64").length > LIMITS.mediaBytes) {
@@ -758,7 +773,7 @@ export function validateActionResult(value: unknown): string[] {
     }
     case "notice":
       checkKeys(report, value, ["kind", "tone", "text"], "result");
-      checkOptionalEnum(report, value.tone, NOTICE_TONES, "result.tone");
+      if (!isOneOf(NOTICE_TONES, value.tone)) report.add("result.tone", "must be a supported tone");
       checkString(report, value.text, "result.text", { min: 1, max: 280 });
       break;
     case "copy":
@@ -767,7 +782,9 @@ export function validateActionResult(value: unknown): string[] {
       break;
     case "open":
       checkKeys(report, value, ["kind", "conversationId"], "result");
-      checkString(report, value.conversationId, "result.conversationId", { min: 1, max: LIMITS.text });
+      if (typeof value.conversationId !== "string" || value.conversationId.length === 0 || Buffer.byteLength(value.conversationId, "utf8") > 255) {
+        report.add("result.conversationId", "must be a nonempty string of at most 255 bytes");
+      }
       break;
     default:
       report.add("result.kind", "is not a known result kind");

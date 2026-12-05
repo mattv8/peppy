@@ -1,4 +1,4 @@
-import { lstatSync, readdirSync, readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readSync } from "node:fs";
 import { join } from "node:path";
 import { createHarness } from "./harness.js";
 import { createZip } from "./zip.js";
@@ -10,6 +10,7 @@ export interface PackageFile {
   readonly path: string;
   readonly absolutePath: string;
   readonly size: number;
+  readonly bytes: Buffer;
 }
 
 export interface PackageCheck {
@@ -31,7 +32,7 @@ function foldName(path: string): string {
 
 /** Reads the file's first bytes and checks the image magic numbers. */
 function isImage(file: PackageFile): boolean {
-  return imageMime(readFileSync(file.absolutePath)) !== undefined;
+  return imageMime(file.bytes) !== undefined;
 }
 
 /** Lists the regular files under `root`, rejecting links and special files. */
@@ -39,56 +40,98 @@ export function collectFiles(root: string): { files: PackageFile[]; issues: stri
   const files: PackageFile[] = [];
   const issues: string[] = [];
 
-  const walk = (directory: string, prefix: string): void => {
-    let entries: string[];
+  try {
+    if (lstatSync(root).isSymbolicLink()) {
+      return { files, issues: [".: symbolic links are not allowed"] };
+    }
+  } catch (error) {
+    return { files, issues: [`.: cannot read the folder (${error instanceof Error ? error.message.split(",")[0] : "unknown error"})`] };
+  }
+  const pending = [{ directory: root, prefix: "" }];
+  let scanned = 0;
+  let unpacked = 0;
+  while (pending.length > 0) {
+    const { directory, prefix } = pending.pop()!;
     try {
-      entries = readdirSync(directory).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      const dir = opendirSync(directory);
+      try {
+        let entry: { name: string } | null;
+        while ((entry = dir.readSync()) !== null) {
+          const name = entry.name;
+          if (++scanned > 2000) {
+            issues.push("package: exceeds the 2000 entry scan limit");
+            return { files, issues };
+          }
+          if (SKIPPED_NAMES.has(name)) continue;
+          const absolutePath = join(directory, name);
+          const path = prefix === "" ? name : `${prefix}/${name}`;
+          const stats = lstatSync(absolutePath);
+          if (stats.isSymbolicLink()) {
+            issues.push(`${path}: symbolic links are not allowed`);
+          } else if (stats.isDirectory()) {
+            pending.push({ directory: absolutePath, prefix: path });
+          } else if (stats.isFile()) {
+            if (files.length >= LIMITS.fileCount) {
+              issues.push("package: file count exceeds the limit");
+              return { files, issues };
+            }
+            const fd = openSync(absolutePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+            try {
+              const opened = fstatSync(fd);
+              if (!opened.isFile() || opened.dev !== stats.dev || opened.ino !== stats.ino) {
+                issues.push(`${path}: file changed while opening`);
+                continue;
+              }
+              if (opened.nlink !== 1) {
+                issues.push(`${path}: hard links are not allowed`);
+                continue;
+              }
+              if (opened.size > LIMITS.fileBytes || unpacked + opened.size > LIMITS.unpackedBytes) {
+                issues.push(`${path}: package size limit exceeded`);
+                continue;
+              }
+              const buffer = Buffer.alloc(opened.size + 1);
+              let length = 0;
+              while (length < buffer.length) {
+                const count = readSync(fd, buffer, length, buffer.length - length, null);
+                if (count === 0) break;
+                length += count;
+              }
+              const after = fstatSync(fd);
+              if (length !== opened.size || after.size !== opened.size || after.mtimeMs !== opened.mtimeMs || after.ctimeMs !== opened.ctimeMs || after.nlink !== 1) {
+                issues.push(`${path}: file changed while reading`);
+                continue;
+              }
+              unpacked += length;
+              files.push({ path, absolutePath, size: length, bytes: buffer.subarray(0, length) });
+            } finally {
+              closeSync(fd);
+            }
+          } else {
+            issues.push(`${path}: only regular files are allowed`);
+          }
+        }
+      } finally {
+        dir.closeSync();
+      }
     } catch (error) {
       issues.push(`${prefix || "."}: cannot read the folder (${error instanceof Error ? error.message.split(",")[0] : "unknown error"})`);
-      return;
     }
-    for (const name of entries) {
-      if (SKIPPED_NAMES.has(name)) {
-        continue;
-      }
-      const absolutePath = join(directory, name);
-      const path = prefix === "" ? name : `${prefix}/${name}`;
-      const stats = lstatSync(absolutePath);
-      if (stats.isSymbolicLink()) {
-        issues.push(`${path}: symbolic links are not allowed`);
-      } else if (stats.isDirectory()) {
-        walk(absolutePath, path);
-      } else if (stats.isFile()) {
-        files.push({ path, absolutePath, size: stats.size });
-      } else {
-        issues.push(`${path}: only regular files are allowed`);
-      }
-    }
-  };
-
-  walk(root, "");
+  }
+  files.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
   return { files, issues };
 }
 
 /**
  * Checks a plugin folder the way `check` and `pack` need: the manifest, the package limits,
  * the names and assets, and that main.js loads and registers exactly the manifest's handlers.
+ * Executes plugin source in Node: trusted source only, not a sandbox.
  */
 export function checkPackage(root: string): PackageCheck {
   const { files, issues } = collectFiles(root);
   const byPath = new Map(files.map((file) => [file.path, file]));
 
-  if (files.length > LIMITS.fileCount) {
-    issues.push(`package: ${files.length} files exceeds the limit of ${LIMITS.fileCount}`);
-  }
-  const unpacked = files.reduce((total, file) => total + file.size, 0);
-  if (unpacked > LIMITS.unpackedBytes) {
-    issues.push("package: unpacked size exceeds 40 MiB");
-  }
   for (const file of files) {
-    if (file.size > LIMITS.fileBytes) {
-      issues.push(`${file.path}: larger than 4 MiB`);
-    }
     const reason = checkRelativePath(file.path);
     if (reason) {
       issues.push(`${file.path}: name ${reason}`);
@@ -121,7 +164,7 @@ export function checkPackage(root: string): PackageCheck {
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(manifestFile.absolutePath, "utf8"));
+    parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(manifestFile.bytes));
   } catch (error) {
     issues.push(`peppy-plugin.json: ${error instanceof Error ? error.message : String(error)}`);
     return { issues, files };
@@ -165,7 +208,13 @@ export function checkPackage(root: string): PackageCheck {
   }
 
   try {
-    createHarness({ manifest, source: readFileSync(main.absolutePath, "utf8") });
+    let source: string;
+    try {
+      source = new TextDecoder("utf-8", { fatal: true }).decode(main.bytes);
+    } catch {
+      throw new Error("source must be valid UTF-8");
+    }
+    createHarness({ manifest, source });
   } catch (error) {
     issues.push(`${manifest.main}: ${error instanceof Error ? error.message : String(error)}`);
     return { issues, manifest, files };
@@ -174,7 +223,7 @@ export function checkPackage(root: string): PackageCheck {
   if (issues.length > 0) {
     return { issues, manifest, files };
   }
-  const zip = createZip(files.map((file) => ({ name: file.path, data: readFileSync(file.absolutePath) })));
+  const zip = createZip(files.map((file) => ({ name: file.path, data: file.bytes })));
   if (zip.length > LIMITS.packedBytes) {
     issues.push("package: packed size exceeds 20 MiB");
     return { issues, manifest, files };

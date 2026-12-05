@@ -21,7 +21,43 @@ function treeOf(root: unknown): unknown {
   return { version: 1, root };
 }
 
+describe("runtime output boundaries", () => {
+  it("requires image alt but permits empty alt", () => {
+    expect(validateUiTree(treeOf({ type: "image", src: "a.png" }))).not.toEqual([]);
+    expect(validateUiTree(treeOf({ type: "image", src: "a.png", alt: "" }))).toEqual([]);
+  });
+
+  it("requires action fields and enforces byte-sized identifiers and basenames", () => {
+    for (const result of [
+      { kind: "notice", text: "ok" },
+      { kind: "attach", name: "x", bytesBase64: "" },
+      ...[".", "..", "é".repeat(128)].map((name) => ({ kind: "attach", name, mediaType: "image/png", bytesBase64: "" })),
+      { kind: "open", conversationId: "é".repeat(128) },
+    ]) expect(validateActionResult(result)).not.toEqual([]);
+    expect(validateActionResult({ kind: "open", conversationId: "é".repeat(127) })).toEqual([]);
+  });
+});
+
 describe("validateManifest", () => {
+  it("accepts Rust semver boundaries and rejects invalid core and prerelease numbers", () => {
+    for (const version of [
+      "18446744073709551615.0.0",
+      "0.18446744073709551615.0",
+      "0.0.18446744073709551615",
+      `1.0.0-${"a".repeat(3994)}`,
+      "1.2.3-0.01a.18446744073709551616",
+    ]) expect(validateManifest(withManifest({ version })), version).toEqual([]);
+    for (const version of [
+      "18446744073709551616.0.0", "0.18446744073709551616.0", "0.0.18446744073709551616",
+      "1.2.3-01", "1.2.3-a.00", "01.2.3", "1.2.3+build", `1.0.0-${"a".repeat(3995)}`,
+    ]) expect(validateManifest(withManifest({ version })), version.slice(0, 40)).not.toEqual([]);
+  });
+
+  it("requires lower-case extensions on manifest icons", () => {
+    expect(validateManifest(withManifest({ icon: "assets/icon.png" }))).toEqual([]);
+    expect(validateManifest(withManifest({ icon: "assets/icon.PNG" }))).not.toEqual([]);
+  });
+
   it("rejects shared invalid network contribution fixtures", () => {
     const fixtures = JSON.parse(readFileSync(new URL("../../contracts/fixtures/plugin-invalid.json", import.meta.url), "utf8")) as { cases: { name: string; value: unknown }[] };
     for (const name of ["manifest-null-tab-networks", "manifest-view-networks", "manifest-message-action-networks"]) {
