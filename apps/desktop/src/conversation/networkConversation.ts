@@ -31,9 +31,20 @@ const ACCOUNT_STATUS: Record<NetworkAccountStateView, string> = {
   paused: "Paused",
 };
 
-/** The route badge text. Undefined when the connector has not reported a state. */
+/** Status text, or undefined when the connector has not reported a state. */
 export function networkAccountStatus(state: NetworkAccountStateView | undefined): string | undefined {
   return state ? ACCOUNT_STATUS[state] : undefined;
+}
+
+export function networkRouteDetail(state: NetworkAccountStateView | undefined, label: string): string | undefined {
+  switch (state) {
+    case "connected": return "Replies go through this account.";
+    case "connecting": return `Reconnecting to ${label}. You can reply once it's connected.`;
+    case "paused": return "Paused while this account is read-only. You can't reply until it's back on.";
+    case "bad_credentials": return `${label} signed this account out. New messages won't sync until you sign in again.`;
+    case "logged_out": return "This account is signed out. Its conversations stay in Peppy but don't update until you sign in again.";
+    default: return undefined;
+  }
 }
 
 const SEND_BLOCK: Record<Exclude<NetworkAccountStateView, "connected">, (label: string) => string> = {
