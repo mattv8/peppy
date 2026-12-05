@@ -1166,7 +1166,9 @@ mod tests {
                     Ok(vec![refused])
                 })
             } else {
-                Box::pin(async move { Ok(vec![refused]) })
+                // The fast lookup fails at once, so the timing below measures only the lookup path,
+                // not a refused connection, which Windows takes about two seconds to report.
+                Box::pin(async { Err(unavailable()) })
             }
         });
         let (broker, instance, _dir) = fetching_broker(
