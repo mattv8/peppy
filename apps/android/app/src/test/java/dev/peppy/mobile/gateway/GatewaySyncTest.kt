@@ -199,6 +199,8 @@ class GatewaySyncTest : GatewayTestBase() {
         elapsedMs = elapsedMs,
     )
 
+    private val capabilityEnvelopesPerDevice = 1
+
     private fun uploads() = requests.count { it.first == "POST /v1/events" }
 
     @Test
@@ -761,7 +763,7 @@ class GatewaySyncTest : GatewayTestBase() {
         client.captureIncoming(NativeIncomingSms(null, "+15550009001", "first", "cancel-batch-1", false))
         client.captureIncoming(NativeIncomingSms(null, "+15550009002", "second", "cancel-batch-2", false))
         val smsEnvelopes = client.pendingOutboxJsonBatch(10uL)
-        assertEquals(2, smsEnvelopes.size)
+        assertEquals(2 + capabilityEnvelopesPerDevice, smsEnvelopes.size)
         smsEnvelopes.forEach(::assertLocalEvent)
         val smsEnvelopeIds = envelopeIds(smsEnvelopes)
         val (command, wire) = desktopCommandEnvelope(SimRoutes.routeId(3), "must remain pending")
@@ -813,7 +815,7 @@ class GatewaySyncTest : GatewayTestBase() {
         client.captureIncoming(NativeIncomingSms(null, "+15550009003", "first", "cancel-post-1", false))
         client.captureIncoming(NativeIncomingSms(null, "+15550009004", "second", "cancel-post-2", false))
         val smsEnvelopes = client.pendingOutboxJsonBatch(10uL)
-        assertEquals(2, smsEnvelopes.size)
+        assertEquals(2 + capabilityEnvelopesPerDevice, smsEnvelopes.size)
         smsEnvelopes.forEach(::assertLocalEvent)
         val smsEnvelopeIds = envelopeIds(smsEnvelopes)
         val (command, wire) = desktopCommandEnvelope(SimRoutes.routeId(3), "must not dispatch")
@@ -1135,6 +1137,7 @@ class GatewaySyncTest : GatewayTestBase() {
     @Test
     fun passReportsProgressOnlyWhenItReceivedOrAppliedWork() {
         val client = live()
+        assertNull(sync(client).run().failure) // Drain the initial capability publication.
         SyncDiagnostics.withTestConfiguration(true, { 1L }, { 1L }, {}) {
             assertFalse(sync(client).run().progress)
         }
@@ -1403,7 +1406,7 @@ class GatewaySyncTest : GatewayTestBase() {
         eventsStatus = 503
         val result = sync(client).run()
         assertNotNull("transient failure is reported for retry", result.failure)
-        assertEquals(1, uploads())
+        assertEquals(1 + capabilityEnvelopesPerDevice, uploads())
         assertTrue(client.pendingOutboxJsonBatch(10uL).isEmpty())
     }
 
@@ -1805,7 +1808,7 @@ class GatewaySyncTest : GatewayTestBase() {
 
         assertNull(second.failure)
         assertEquals(2, mediaPasses)
-        assertEquals(GatewaySync.OUTBOX_BATCH * 2 + 1, uploads())
+        assertEquals(GatewaySync.OUTBOX_BATCH * 2 + 1 + capabilityEnvelopesPerDevice, uploads())
         assertTrue(client.pendingOutboxJsonBatch(1_000uL).isEmpty())
     }
 
@@ -1958,7 +1961,7 @@ class GatewaySyncTest : GatewayTestBase() {
         assertNull(result.failure)
         assertFalse(result.more)
         assertEquals("invalid_envelope", state.outboxRejection)
-        assertEquals(1, client.pendingOutboxJsonBatch(10uL).size)
+        assertEquals(1 + capabilityEnvelopesPerDevice, client.pendingOutboxJsonBatch(10uL).size)
         requests.clear()
         sync(client, carrier).run()
         assertEquals("no retry loop", 0, uploads())
@@ -1975,13 +1978,13 @@ class GatewaySyncTest : GatewayTestBase() {
         assertNull(state.outboxRejection)
         assertEquals("http_403", state.softRejection?.code)
         assertEquals("http_403", NativeGateway.status(context).softRejection?.code)
-        assertEquals(1, client.pendingOutboxJsonBatch(10uL).size)
+        assertEquals(1 + capabilityEnvelopesPerDevice, client.pendingOutboxJsonBatch(10uL).size)
         assertEquals("one POST per pass while soft-rejected", 1, uploads())
 
         requests.clear()
         uploadResponse = LoopbackHttpServer.Response(200, """{"cursor":"9","duplicate":false}""")
         sync(client).run()
-        assertEquals("the next pass retries the head envelope once", 1, uploads())
+        assertEquals("the next pass retries the head and uploads the remaining envelope", 1 + capabilityEnvelopesPerDevice, uploads())
         assertNull(state.softRejection)
         assertTrue(client.pendingOutboxJsonBatch(10uL).isEmpty())
     }
@@ -1994,7 +1997,7 @@ class GatewaySyncTest : GatewayTestBase() {
 
         sync(client).run()
         assertNotNull(state.softRejection)
-        assertEquals(1, client.pendingOutboxJsonBatch(10uL).size)
+        assertEquals(1 + capabilityEnvelopesPerDevice, client.pendingOutboxJsonBatch(10uL).size)
 
         val emptyOutboxClient = object : NativeClientInterface by client {
             override fun pendingOutboxJsonBatch(maxEvents: ULong) = emptyList<String>()
@@ -2002,7 +2005,7 @@ class GatewaySyncTest : GatewayTestBase() {
         sync(emptyOutboxClient).run()
 
         assertNull(state.softRejection)
-        assertEquals("nothing was acked", 1, client.pendingOutboxJsonBatch(10uL).size)
+        assertEquals("nothing was acked", 1 + capabilityEnvelopesPerDevice, client.pendingOutboxJsonBatch(10uL).size)
     }
 
     @Test
@@ -2059,7 +2062,7 @@ class GatewaySyncTest : GatewayTestBase() {
         assertNull(state.outboxRejection)
         assertNull(state.softRejection)
         assertEquals("one POST per pass while paused", 1, uploads())
-        assertEquals("envelope stays pending, unacked", 1, client.pendingOutboxJsonBatch(10uL).size)
+        assertEquals("envelopes stay pending, unacked", 1 + capabilityEnvelopesPerDevice, client.pendingOutboxJsonBatch(10uL).size)
     }
 
     @Test
@@ -2135,7 +2138,7 @@ class GatewaySyncTest : GatewayTestBase() {
         attempt()
         assertEquals("http_422", state.outboxRejection)
         assertNull(state.softRejection)
-        assertEquals("never acked", 1, client.pendingOutboxJsonBatch(10uL).size)
+        assertEquals("never acked", 1 + capabilityEnvelopesPerDevice, client.pendingOutboxJsonBatch(10uL).size)
     }
 
     @Test
@@ -2164,7 +2167,7 @@ class GatewaySyncTest : GatewayTestBase() {
             assertNull(sync(client).run().failure)
         }
         assertTrue(client.pendingOutboxJsonBatch(10uL).isEmpty())
-        assertEquals(1, traces.count { traceEvent(it) == SyncTraceEvent.OUTBOX_ACK.code })
+        assertEquals(1 + capabilityEnvelopesPerDevice, traces.count { traceEvent(it) == SyncTraceEvent.OUTBOX_ACK.code })
     }
 
     @Test fun diagnosticsAckIsAbsentForTransientUpload() {
