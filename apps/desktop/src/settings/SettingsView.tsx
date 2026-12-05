@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState, useCallback, useMemo } from "react";
+import { useEffect, useRef, useState, useCallback, useMemo, type ReactNode } from "react";
 import { type BillingManageableIn, type BillingProvider, type NotificationQuickReplySettings } from "@peppy/desktop-ui/bridge-contracts";
 import { Lock, LockOpen, type NavigationPosition, type PopoutMode, type AttachmentLayout, detectPlatform, TonePicker } from "@peppy/desktop-ui";
 import { bridge, type DesktopSnapshot, type AppFilter, type NotificationCheck, type NotificationPreferences, type NotificationPersistence, type NotificationPersistenceSettings, type DesktopBridge, type AppLockStatus } from "../bridge/bridge";
 import { NotificationSettings } from "../notifications/NotificationSettings";
 import { DevicesSettings } from "./DevicesSettings";
-import { settingsSections, type SettingsSection } from "./settingsSections";
+import { pluginSettingsSections, pluginsWithSettings, settingsSections, type SettingsSection } from "./settingsSections";
+import { PluginSettingsSection, PluginsSettings, type PluginSettingsRequest, type PluginsApi } from "./PluginsSettings";
 import { McpConnectHelp } from "./McpConnectHelp";
 import { AttachmentStorageSettingsHost, HostedAccountSettings } from "./HostedAccountSettings";
 import { FeedbackSettings } from "./FeedbackSettings";
@@ -21,6 +22,10 @@ import { peppyCopy } from "../generated/peppyCopy";
 import { CORAL_ACCENT_INDEX, accentSwatchColor } from "../shell/accent-color";
 import { ReactionSettings } from "../reactions";
 import { FALLBACK_ERROR, errorCode, errorText } from "../bridge/bridgeErrors";
+
+
+/** Sections a caller can open: built-in ids, Plugins, or one plugin's settings section (`plugin-<domId>`). */
+export type RequestedSettingsSection = "notifications" | "notification-apps" | "devices" | "updates" | "plugins" | `plugin-${string}`;
 
 type SettingsAction = "origin" | "unlock" | "account";
 
@@ -48,6 +53,31 @@ function startupBackgroundHint(platform: ReturnType<typeof detectPlatform>, noLi
   if (platform === "linux") return peppyCopy.startup_background_hint_system_tray;
   if (platform === "macos") return peppyCopy.startup_background_hint_menu_bar;
   return peppyCopy.startup_background_hint_notification_area;
+}
+
+/** Options for the narrow-window select. Plugin settings sit in one optgroup between Plugins and Advanced. */
+function sectionOptions(sections: SettingsSection[]) {
+  const nodes: ReactNode[] = [];
+  let pluginGroup: SettingsSection[] = [];
+  const flush = () => {
+    if (pluginGroup.length === 0) return;
+    nodes.push(<optgroup key={`plugin-settings-${pluginGroup[0].id}`} label="Plugin settings">{pluginGroup.map(sectionOption)}</optgroup>);
+    pluginGroup = [];
+  };
+  for (const section of sections) {
+    if (section.pluginId) {
+      pluginGroup.push(section);
+      continue;
+    }
+    flush();
+    nodes.push(sectionOption(section));
+  }
+  flush();
+  return nodes;
+}
+
+function sectionOption(section: SettingsSection) {
+  return <option key={section.id} value={section.id}>{section.label}</option>;
 }
 
 export function SettingsView({
@@ -110,7 +140,12 @@ export function SettingsView({
   onAccountDeleted,
   onDeletionCanceled,
   extraSections,
+  pluginRequest,
+  onPluginRequestHandled,
+  plugins,
 }: {
+  /** The one plugin store, owned by App, so the rail, tabs and this card always agree. */
+  plugins: PluginsApi;
   /** Changes each time "Free up space" asks for the storage card; 0 when nothing was requested. */
   storageRequest?: number;
   mode: "hosted" | "self-hosted";
@@ -166,12 +201,16 @@ export function SettingsView({
   onTypingShare(enabled: boolean): void;
   /** Undefined when the host lacks any diagnostics method; the section is then absent. */
   diagnostics?: DiagnosticsBridge;
-  requestedSection?: "notifications" | "notification-apps" | "devices" | "updates";
+  requestedSection?: RequestedSettingsSection;
   onRequestedSectionConsumed?(): void;
   onAddDevice?(): void;
   onAccountDeleted(result: { outcome: "deleted" | "pending"; provider: BillingProvider; executeAfter?: string | null; cancellable?: boolean }): void;
   onDeletionCanceled(): void;
   extraSections?: SettingsSection[];
+  /** From a plugin frame menu: opens that plugin's details (or remove) in Settings → Plugins. A new object each request. */
+  pluginRequest?: PluginSettingsRequest;
+  /** Called once a request has been delivered to this card, so the owner does not replay it on the next mount. */
+  onPluginRequestHandled?(nonce: number): void;
 }) {
   const platform = detectPlatform();
   const [startupStatus, setStartupStatus] = useState<{ state: "on" | "off" | "approval_needed" | "unavailable"; background: boolean }>();
@@ -239,12 +278,21 @@ export function SettingsView({
   useEffect(() => {
     if (storageRequest > 0) document.getElementById(hasAccount ? "settings-account-billing" : "settings-server")?.scrollIntoView?.({ block: "start" });
   }, [storageRequest, hasAccount]);
+  const pluginsLocked = encryption !== "unlocked" || Boolean(appLock?.locked);
+  const [pluginRequestState, setPluginRequest] = useState<PluginSettingsRequest>();
+  useEffect(() => {
+    if (!pluginRequest) return;
+    setPluginRequest(pluginRequest);
+    onPluginRequestHandled?.(pluginRequest.nonce);
+  }, [pluginRequest, onPluginRequestHandled]);
+  const pluginSettings = plugins.supported && !pluginsLocked ? pluginSettingsSections(plugins.plugins) : [];
   const sections = settingsSections({
     startupSupported: Boolean(desktop?.startupSupported),
     showUpdates, browserHost, hasAccount,
     hasTypingShare: typingShare !== undefined,
     hasDiagnostics: Boolean(diagnostics),
-    extraSections,
+    hasPlugins: plugins.supported,
+    extraSections: [...pluginSettings, ...(extraSections ?? [])],
   });
   const sectionElementId = (id: string) => {
     if (id === "notifications") return "notification-settings";
@@ -284,6 +332,13 @@ export function SettingsView({
       window.setTimeout(() => {
         const addDevice = document.getElementById("devices-add-device") as HTMLButtonElement | null;
         (addDevice && !addDevice.disabled ? addDevice : document.getElementById("settings-devices-title"))?.focus({ preventScroll: true });
+      }, 0);
+    } else if (requestedSection === "plugins" || requestedSection.startsWith("plugin-")) {
+      // Plugins focuses its heading; a plugin section focuses its frame title, which is the surface's heading.
+      window.setTimeout(() => {
+        const section = document.getElementById(sectionElementId(requestedSection));
+        const target = requestedSection === "plugins" ? document.getElementById("settings-plugins-title") : section?.querySelector<HTMLElement>("[data-plugin-frame-title]");
+        target?.focus({ preventScroll: true });
       }, 0);
     }
     onRequestedSectionConsumed?.();
@@ -330,12 +385,12 @@ export function SettingsView({
         <label className="settings-category-selector">
           <span className="visually-hidden">Settings category</span>
           <select value={activeSection} onChange={(event) => selectSection(event.target.value)}>
-            {sections.map((section) => <option key={section.id} value={section.id}>{section.label}</option>)}
+            {sectionOptions(sections)}
           </select>
         </label>
         <div id="settings-category-links" className="settings-category-links">
           {sections.map((section) => (
-            <a key={section.id} href={`#${sectionElementId(section.id)}`} aria-current={activeSection === section.id ? "location" : undefined} onClick={(event) => { event.preventDefault(); selectSection(section.id); }}>
+            <a key={section.id} href={`#${sectionElementId(section.id)}`} className={section.pluginId ? "settings-category-sublink" : undefined} data-plugin-settings-link={section.pluginId} aria-current={activeSection === section.id ? "location" : undefined} onClick={(event) => { event.preventDefault(); selectSection(section.id); }}>
               {section.label}
             </a>
           ))}
@@ -561,6 +616,15 @@ export function SettingsView({
         </> : <HostedAccountSettings sessionScopeId={sessionScopeId} onAccountDeleted={onAccountDeleted} onDeletionCanceled={onDeletionCanceled} />}
       </section>}
       {typingShare !== undefined && <RcsFeaturesSettings typingShare={{ enabled: typingShare, onChange: onTypingShare, error: typingShareError }} />}
+      <PluginsSettings plugins={plugins} locked={pluginsLocked} pluginRequest={pluginRequestState} />
+      {plugins.supported && !pluginsLocked && pluginsWithSettings(plugins.plugins).map((plugin) => (
+        <PluginSettingsSection
+          key={plugin.id}
+          plugin={plugin}
+          plugins={plugins}
+          onRemove={(pluginId) => setPluginRequest((current) => ({ pluginId, mode: "remove", nonce: (current?.nonce ?? 0) + 1 }))}
+        />
+      ))}
       <AdvancedSettings sessionKey={sessionScopeId ?? "unavailable"} unlocked={encryption === "unlocked"} serverOffline={serverOffline} browserHost={browserHost} onOpenDevices={() => { selectSection("devices"); window.setTimeout(() => document.getElementById("mcp-custody-review")?.focus(), 0); }} />
       {diagnostics && <DiagnosticsSettings bridge={diagnostics} />}
       <PrivacySettings browserHost={browserHost} bridge={bridge} />

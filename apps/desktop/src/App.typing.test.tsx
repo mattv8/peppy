@@ -72,16 +72,19 @@ describe("typing sharing", () => {
     bridge.send_typing = sendTyping;
   });
 
-  it("lists RCS Features directly before Advanced and Diagnostics last when the setting is available", async () => {
+  it("lists RCS Features, then Plugins and plugin settings, before Advanced and Diagnostics last when the setting is available", async () => {
     render(<App />);
     await screen.findByRole("textbox", { name: "Message" });
     openSettings();
 
+    // ux.md §1: Plugins and each plugin's settings sub-link sit between RCS Features and Advanced.
     const navigation = screen.getByRole("navigation", { name: "Settings categories" });
-    const links = within(navigation).getAllByRole("link");
-    expect(links.at(-3)).toHaveTextContent("RCS Features");
-    expect(links.at(-2)).toHaveTextContent("Advanced");
-    expect(links.at(-1)).toHaveTextContent("Diagnostics");
+    const labels = within(navigation).getAllByRole("link").map((link) => link.textContent);
+    const rcs = labels.indexOf("RCS Features");
+    expect(labels[rcs + 1]).toBe("Plugins");
+    expect(labels.indexOf("Advanced")).toBeGreaterThan(rcs + 1);
+    expect(labels.at(-2)).toBe("Advanced");
+    expect(labels.at(-1)).toBe("Diagnostics");
     const rcsSection = document.getElementById("settings-rcs-features")!;
     expect(rcsSection).toBeInTheDocument();
     const advancedSection = document.getElementById("settings-advanced")!;

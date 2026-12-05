@@ -1244,6 +1244,21 @@ pub struct MediaPage {
     pub items: Vec<MediaPageItem>,
     pub next_cursor: Option<MediaCursor>,
 }
+/// The summary columns of one conversation, as [`Client::conversation_page`] returns them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConversationSummary {
+    pub conversation_id: ConversationId,
+    pub unread_count: u64,
+}
+/// One page of conversation summaries and the number of conversations in the whole list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConversationPage {
+    pub items: Vec<ConversationSummary>,
+    pub total: u64,
+}
+/// One row per conversation with a message: its unread count and newest activity. This is the
+/// grouping `list_conversations` and `conversation_page` share.
+const NEWEST_CONVERSATIONS_SQL: &str = "SELECT effective_conversation_id AS conversation_id,SUM(seen=0) AS unread,MAX(sort_at_ms) AS sort_at_ms FROM messages m WHERE NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed') GROUP BY effective_conversation_id";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Conversation {
     pub conversation_id: ConversationId,
@@ -7808,6 +7823,69 @@ impl Client {
             .collect()
     }
 
+    /// One page of [`Client::list_conversations`] order, with the total count. Bounded: the page
+    /// returns at most `limit` rows, and it runs no per-row read (no folder, reaction or message
+    /// lookup) for rows outside the page. Not bounded: the sort key comes from one grouped
+    /// aggregate over every message (`NEWEST_CONVERSATIONS_SQL`, a full scan of the covering
+    /// `messages_effective_sort` index), and the page runs that aggregate twice, for the count and
+    /// for the rows. The cost therefore scales with the number of messages, not with the page.
+    /// A bounded keyset page needs a per-conversation activity column or table; none exists yet.
+    pub fn conversation_page(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> Result<ConversationPage, Error> {
+        if limit == 0 {
+            return Err(Error::InvalidRequest("conversation page size"));
+        }
+        let offset = i64::try_from(offset).unwrap_or(i64::MAX);
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let s = self.lock()?;
+        let total: i64 = s.conn.query_row(
+            &format!("WITH newest AS ({NEWEST_CONVERSATIONS_SQL}) SELECT COUNT(*) FROM newest"),
+            [],
+            |row| row.get(0),
+        )?;
+        let mut query = s.conn.prepare(&format!(
+            "WITH newest AS ({NEWEST_CONVERSATIONS_SQL}) SELECT c.conversation_id,c.unread FROM newest c ORDER BY c.sort_at_ms DESC,(SELECT MAX(n.local_order) FROM messages n WHERE n.effective_conversation_id=c.conversation_id AND n.sort_at_ms=c.sort_at_ms AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=n.id AND x.state='confirmed')) DESC,c.conversation_id DESC LIMIT ?1 OFFSET ?2"
+        ))?;
+        let rows = query
+            .query_map(params![limit, offset], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let items = rows
+            .into_iter()
+            .map(|(id, unread)| {
+                Ok(ConversationSummary {
+                    conversation_id: parse(&id)?,
+                    unread_count: u64::try_from(unread).map_err(|_| Error::Database)?,
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        Ok(ConversationPage {
+            items,
+            total: u64::try_from(total).map_err(|_| Error::Database)?,
+        })
+    }
+
+    /// Whether an attachment is part of any message, in any conversation. One indexed lookup on
+    /// `message_attachments.attachment_id`; orphans and contact photos are not message media.
+    pub fn attachment_belongs_to_any_message(
+        &self,
+        attachment_id: AttachmentId,
+    ) -> Result<bool, Error> {
+        let store = self.lock()?;
+        store
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM message_attachments ma JOIN messages m ON m.id=ma.message_id WHERE ma.attachment_id=?1)",
+                params![attachment_id.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(Error::from)
+    }
+
     pub fn messages(&self, conversation_id: ConversationId) -> Result<Vec<Message>, Error> {
         let s = self.lock()?;
         let mut query = s.conn.prepare(MESSAGE_FULL_SELECT)?;
@@ -8945,7 +9023,7 @@ impl Client {
     /// `MAX_SEAL_BATCH`). Returns how many were sealed; call until it returns 0.
     pub fn seal_pending_batch(&self, limit: usize) -> Result<usize, Error> {
         let mut guard = self.lock()?;
-        seal_store_batch(&mut guard, limit)
+        seal_store_batch(&mut guard, limit, None)
     }
 
     /// Starts a staged snapshot generation pinned to the server's fixed `high_water` cursor and
@@ -13248,7 +13326,7 @@ fn run_post_recovery_seal(s: &mut Store) -> Result<(), Error> {
         let (conn, ctx) = s.parts();
         networks::capability::ensure_published(conn, &ctx)?;
     }
-    seal_with_store(s)?;
+    seal_post_recovery(s)?;
     s.conn.execute(
         "DELETE FROM metadata WHERE k=?",
         params![POST_RECOVERY_SEAL_KEY],
@@ -16398,13 +16476,17 @@ fn parse_authenticated_payload(
 }
 
 fn seal_with_store(store: &mut Store) -> Result<(), Error> {
-    seal_store_batch(store, MAX_SEAL_BATCH).map(|_| ())
+    seal_store_batch(store, MAX_SEAL_BATCH, None).map(|_| ())
 }
 
 fn exists(conn: &Connection, query: &str) -> Result<bool, Error> {
     Ok(conn.query_row(&format!("SELECT EXISTS({query})"), [], |row| row.get(0))?)
 }
-fn seal_store_batch(store: &mut Store, limit: usize) -> Result<usize, Error> {
+fn seal_store_batch(
+    store: &mut Store,
+    limit: usize,
+    reserved: Option<&str>,
+) -> Result<usize, Error> {
     let (conn, ctx) = store.parts();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if limit > 0
@@ -16415,14 +16497,42 @@ fn seal_store_batch(store: &mut Store, limit: usize) -> Result<usize, Error> {
     {
         contacts::repair_held_photo_names(&tx, &ctx, 50)?;
     }
-    let sealed = seal_pending(&tx, &ctx, limit)?;
+    // The reserved envelope (the owed capability) is sealed first, inside the same budget.
+    let reserved_sealed = match reserved {
+        Some(envelope) => seal_pending_matching(&tx, &ctx, 1, Some(envelope))?,
+        None => 0,
+    };
+    let sealed = reserved_sealed + seal_pending(&tx, &ctx, limit.saturating_sub(reserved_sealed))?;
     tx.commit()?;
     Ok(sealed)
+}
+
+/// The post-recovery seal: one `MAX_SEAL_BATCH` budget, of which the owed capability record takes
+/// the first slot when it is unsealed (CORE-FIX-3). The owed marker is removed after the seal.
+fn seal_post_recovery(store: &mut Store) -> Result<(), Error> {
+    let owed = get_meta(&store.conn, networks::capability::OWED_KEY)?;
+    seal_store_batch(store, MAX_SEAL_BATCH, owed.as_deref())?;
+    store.conn.execute(
+        "DELETE FROM metadata WHERE k=?",
+        params![networks::capability::OWED_KEY],
+    )?;
+    Ok(())
 }
 
 /// Encrypts up to `limit` sealable unsealed outbox rows (static priority, then producer sequence) exactly once under the
 /// active epoch. Rows held for media uploads are skipped. Returns the number sealed.
 fn seal_pending(conn: &Connection, ctx: &Ctx, limit: usize) -> Result<usize, Error> {
+    seal_pending_matching(conn, ctx, limit, None)
+}
+
+/// `seal_pending`, optionally restricted to one envelope. The restriction lets the post-recovery
+/// seal reserve a slot for the owed capability record (CORE-FIX-3).
+fn seal_pending_matching(
+    conn: &Connection,
+    ctx: &Ctx,
+    limit: usize,
+    envelope: Option<&str>,
+) -> Result<usize, Error> {
     let Some(epoch) = ctx.active_epoch else {
         return Ok(0);
     };
@@ -16431,6 +16541,15 @@ fn seal_pending(conn: &Connection, ctx: &Ctx, limit: usize) -> Result<usize, Err
     };
     let mut count = 0;
     let mut after = (i64::MIN, 0_i64);
+    // The unrestricted statement is the documented constant; the restriction adds one parameter.
+    let sql = match envelope {
+        None => SEAL_PENDING_SQL.to_owned(),
+        Some(_) => SEAL_PENDING_SQL.replacen(
+            "ORDER BY priority,seq",
+            "AND envelope_id=?4 ORDER BY priority,seq",
+            1,
+        ),
+    };
     type Row = (
         i64,
         i64,
@@ -16444,9 +16563,17 @@ fn seal_pending(conn: &Connection, ctx: &Ctx, limit: usize) -> Result<usize, Err
     );
     while count < limit {
         let rows: Vec<Row> = {
-            let mut query = conn.prepare(SEAL_PENDING_SQL)?;
+            let mut query = conn.prepare(&sql)?;
+            let mut arguments = vec![
+                rusqlite::types::Value::Integer(after.0),
+                rusqlite::types::Value::Integer(after.0),
+                rusqlite::types::Value::Integer(after.1),
+            ];
+            if let Some(envelope) = envelope {
+                arguments.push(rusqlite::types::Value::Text(envelope.to_owned()));
+            }
             query
-                .query_map(params![after.0, after.0, after.1], |r| {
+                .query_map(rusqlite::params_from_iter(arguments), |r| {
                     Ok((
                         r.get(0)?,
                         r.get(1)?,

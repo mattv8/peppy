@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { PluginSummary } from "@peppy/generated/plugins";
+import type { PluginActionRequest, PluginSummary, PluginSurfaceRequest } from "@peppy/generated/plugins";
 import { createPluginStore, type PluginBridge } from "./pluginStore";
 
 const summary = (id: string, overrides: Partial<PluginSummary> = {}): PluginSummary => ({
@@ -166,5 +166,21 @@ describe("createPluginStore", () => {
     await store.refresh();
     expect(listener).toHaveBeenCalled();
     unsubscribe();
+  });
+});
+
+describe("createPluginStore request context", () => {
+  it("sends the renderer's locale and theme with every render and action call", async () => {
+    vi.stubGlobal("navigator", { language: "de-DE" });
+    document.documentElement.classList.add("theme-dark");
+    const plugin_render = vi.fn(async (_request: PluginSurfaceRequest) => ({ status: "stopped" as const, reason: "timeout" as const }));
+    const plugin_action = vi.fn(async (_request: PluginActionRequest) => ({ status: "stopped" as const, reason: "timeout" as const }));
+    const store = createPluginStore(() => ({ plugin_render, plugin_action }));
+    await store.render({ pluginId: "a.one", surface: { kind: "view", id: "inbox" } });
+    await store.action({ pluginId: "a.one", surface: { kind: "view", id: "inbox" }, event: { type: "click", id: "go" } });
+    expect(plugin_render.mock.calls[0][0]).toMatchObject({ locale: "de-DE", theme: "dark" });
+    expect(plugin_action.mock.calls[0][0]).toMatchObject({ locale: "de-DE", theme: "dark" });
+    document.documentElement.className = "";
+    vi.unstubAllGlobals();
   });
 });

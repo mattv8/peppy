@@ -235,6 +235,7 @@ pub struct AppState {
     media_read_budget: Arc<MediaReadBudget>,
     update_safety: update_safety::SafetyGate,
     updates: updates::UpdateManager,
+    plugins: Arc<plugins::lifecycle::Host>,
 }
 
 /// Commands a composer window may call (mirrors `capabilities/composer.json`).
@@ -743,6 +744,7 @@ impl AppState {
             media_read_budget: Arc::new(MediaReadBudget::new(MAX_CONCURRENT_MEDIA_READS)),
             update_safety: update_safety::SafetyGate::default(),
             updates: updates::UpdateManager::new(env!("CARGO_PKG_VERSION").into()),
+            plugins: Arc::new_cyclic(plugins::lifecycle::Host::new),
         };
         if let Err(error) = enrollment::computer::recover_computer_install_rollback(&state) {
             eprintln!(
@@ -880,6 +882,7 @@ impl AppState {
             let mut current = self.session.lock().await;
             if let Some(existing) = current.as_ref() {
                 if existing.binding == binding && existing.is_revoked() {
+                    self.plugins.retire();
                     return Err(BridgeError::new(
                         "revoked",
                         "This device credential has been revoked.",
@@ -967,7 +970,10 @@ impl AppState {
             .filter(|session| !session.cancel.is_cancelled())
     }
 
+    /// Every session retirement and binding change revokes session-derived capabilities. Plugin
+    /// sandboxes are session-derived too, so they are torn down here.
     fn revoke_media_capabilities(&self) {
+        self.plugins.retire();
         if let Ok(mut capabilities) = self.media_capabilities.lock() {
             capabilities.clear();
         }
@@ -2235,6 +2241,7 @@ fn start_app_lock_check(app: tauri::AppHandle) {
                         .store(true, Ordering::Release);
                     state.app_lock_enabled.store(true, Ordering::Release);
                     state.app_locked.store(true, Ordering::Release);
+                    state.plugins.retire();
                 }
                 Err(_) => {
                     state
@@ -2242,6 +2249,7 @@ fn start_app_lock_check(app: tauri::AppHandle) {
                         .store(false, Ordering::Release);
                     state.app_lock_enabled.store(false, Ordering::Release);
                     state.app_locked.store(true, Ordering::Release);
+                    state.plugins.retire();
                 }
             }
         }
@@ -8100,6 +8108,14 @@ pub fn run() {
             mcp::mcp_authorization,
             mcp::mcp_approve_authorization,
             mcp::mcp_deny_authorization,
+            plugins::commands::plugins_list,
+            plugins::commands::plugin_pick_package,
+            plugins::commands::plugin_install,
+            plugins::commands::plugin_set_enabled,
+            plugins::commands::plugin_reload,
+            plugins::commands::plugin_remove,
+            plugins::commands::plugin_render,
+            plugins::commands::plugin_action,
         );
         handler(invoke)
     });

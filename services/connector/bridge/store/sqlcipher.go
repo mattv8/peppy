@@ -30,8 +30,9 @@ type keyedConnector struct {
 
 // Connect opens the file with the raw key in the DSN, which the driver applies
 // before any other statement. Executing PRAGMA key after Open did not reopen reliably.
+// Foreign keys are enforced on every connection; network device stores rely on them.
 func (c *keyedConnector) Connect(context.Context) (driver.Conn, error) {
-	conn, err := c.drv.Open(c.path + "?_pragma_key=" + url.QueryEscape(keyLiteral(c.key)))
+	conn, err := c.drv.Open(c.path + "?_pragma_key=" + url.QueryEscape(keyLiteral(c.key)) + "&_foreign_keys=1")
 	if err != nil {
 		return nil, err
 	}

@@ -116,6 +116,10 @@ pub struct PluginSurfaceRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub message_id: Option<String>,
+    /// Renderer's `navigator.language` (1..=35 characters of `[A-Za-z0-9-]`).
+    pub locale: String,
+    /// Renderer's resolved theme.
+    pub theme: Theme,
 }
 
 /// `PluginSurfaceRequest` plus an optional event. A message action `run` carries no event.
@@ -133,6 +137,10 @@ pub struct PluginActionRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub event: Option<UiEvent>,
+    /// Renderer's `navigator.language` (1..=35 characters of `[A-Za-z0-9-]`).
+    pub locale: String,
+    /// Renderer's resolved theme.
+    pub theme: Theme,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -165,4 +173,55 @@ pub enum PluginActionResult {
         code: PluginErrorCode,
         message: String,
     },
+}
+
+#[cfg(test)]
+mod request_context_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn surface() -> serde_json::Value {
+        json!({ "kind": "view", "id": "inbox" })
+    }
+
+    #[test]
+    fn surface_request_requires_locale_and_theme() {
+        let without = json!({ "pluginId": "com.example.notes", "surface": surface() });
+        assert!(serde_json::from_value::<PluginSurfaceRequest>(without).is_err());
+        let with = json!({
+            "pluginId": "com.example.notes",
+            "surface": surface(),
+            "locale": "en-US",
+            "theme": "dark",
+        });
+        let parsed: PluginSurfaceRequest = serde_json::from_value(with).unwrap();
+        assert_eq!(parsed.locale, "en-US");
+        assert_eq!(parsed.theme, Theme::Dark);
+    }
+
+    #[test]
+    fn action_request_requires_locale_and_theme() {
+        let without = json!({ "pluginId": "com.example.notes", "surface": surface() });
+        assert!(serde_json::from_value::<PluginActionRequest>(without).is_err());
+        let with = json!({
+            "pluginId": "com.example.notes",
+            "surface": surface(),
+            "locale": "fr",
+            "theme": "light",
+        });
+        let parsed: PluginActionRequest = serde_json::from_value(with).unwrap();
+        assert_eq!(parsed.locale, "fr");
+        assert_eq!(parsed.theme, Theme::Light);
+    }
+
+    #[test]
+    fn theme_accepts_only_light_or_dark() {
+        let bad = json!({
+            "pluginId": "com.example.notes",
+            "surface": surface(),
+            "locale": "en",
+            "theme": "system",
+        });
+        assert!(serde_json::from_value::<PluginSurfaceRequest>(bad).is_err());
+    }
 }

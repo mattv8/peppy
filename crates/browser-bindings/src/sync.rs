@@ -1413,6 +1413,7 @@ mod tests {
         )
         .unwrap();
         client.unlock(&profile, &header, "passphrase").unwrap();
+        crate::test_support::settle_setup_capability(&client, &profile, "passphrase");
         let mut core = BrowserCore::new(root.path().to_owned());
         core.client = Some(client);
         let client = core.client.as_ref().unwrap();
@@ -1838,6 +1839,11 @@ mod tests {
                 json!({"profile": profile, "header": header, "passphrase": "passphrase"})
             )["ok"],
             true
+        );
+        crate::test_support::settle_setup_capability(
+            core.client().unwrap(),
+            &profile,
+            "passphrase",
         );
         assert_eq!(
             response(

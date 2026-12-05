@@ -296,3 +296,32 @@ fn two_stores_on_one_binding_serialize_their_installs() {
     assert_eq!(listed.len(), 10);
     assert!(listed.iter().all(|entry| entry.approved));
 }
+
+#[test]
+fn a_modified_installed_file_is_never_an_unchanged_reinstall() {
+    let env = Env::new();
+    let mut store = env.store("binding-a");
+    let tree = env.install(&mut store, "orig", NOTES, "1.0.0", &["storage"]);
+
+    // Edit the installed main.js in place. The registry record and pointer still authenticate.
+    let installed = env
+        .binding_dir("binding-a")
+        .join(NOTES)
+        .join("versions")
+        .join(&tree)
+        .join("main.js");
+    fs::write(&installed, b"peppy.register({ tampered: true });").expect("tamper");
+
+    // Reinstalling the original package must not report "unchanged" over the tampered files.
+    let original = env.folder("again", NOTES, "1.0.0", &["storage"]);
+    let preview = store.preview_folder(&original).expect("preview");
+    assert_eq!(preview.kind, InstallKind::New);
+    assert!(preview.requires_approval);
+    assert!(!store.list().expect("list")[0].approved);
+    assert_code(store.load(NOTES), "plugin-invalid-package");
+
+    // Approving the reinstall restores the installed tree.
+    store.install(&preview.preview_id).expect("reinstall");
+    assert!(store.list().expect("list")[0].approved);
+    assert_eq!(store.load(NOTES).expect("load").tree_hash, tree);
+}

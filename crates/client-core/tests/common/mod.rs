@@ -209,7 +209,54 @@ pub fn unlocked(config: &ClientConfig, vault: &Vault) -> Client {
         .unlock(&vault.profile, &vault.header, PASSPHRASE)
         .unwrap();
     connect(&client);
+    settle_setup_capability(&client, vault);
     client
+}
+
+/// Acknowledges only this device's setup capability envelope (`network_records_capability`,
+/// published once per key epoch by unlock) so legacy fixtures that count their own records see
+/// only those records. It is opt-in: `unlocked()` calls it, and explicit `.unlock` callers call it
+/// when the capability is not the subject of their test. Identity is the authenticated kind of
+/// the sealed envelope, decrypted with the fixture vault, never its position or count.
+/// `Server::upload` and `Server::sync` stay unfiltered.
+pub fn settle_setup_capability(client: &Client, vault: &Vault) {
+    use peppy_crypto::{EncryptedEnvelope, KeyPurpose, decrypt, derive_purpose_key};
+
+    let root = derive_root_key(PASSPHRASE, &vault.profile).unwrap();
+    let setup: Vec<_> = client
+        .pending_outbox()
+        .unwrap()
+        .into_iter()
+        .filter(|envelope| {
+            if envelope.key_epoch != vault.profile.key_epoch
+                || envelope.vault_id.0 != vault.profile.vault_id
+            {
+                return false;
+            }
+            let purpose = match envelope.purpose {
+                EnvelopePurpose::Event => KeyPurpose::Event,
+                EnvelopePurpose::Command => KeyPurpose::Command,
+            };
+            let key = derive_purpose_key(&root, &vault.profile, purpose).unwrap();
+            let (nonce, ciphertext) = envelope.ciphertext.split_at(24);
+            let encrypted = EncryptedEnvelope {
+                nonce: nonce.try_into().unwrap(),
+                ciphertext: ciphertext.to_vec(),
+            };
+            let Ok(plaintext) = decrypt(&key, &envelope.aad_bytes().unwrap(), &encrypted) else {
+                return false;
+            };
+            serde_json::from_slice::<serde_json::Value>(&plaintext)
+                .is_ok_and(|value| value["kind"] == "network_records_capability")
+        })
+        .collect();
+    assert!(
+        setup.len() <= 1,
+        "expected at most one setup capability envelope: {setup:?}"
+    );
+    for envelope in setup {
+        client.ack_outbox(envelope.envelope_id).unwrap();
+    }
 }
 /// The host handshake with the mock `Server`, which stores compaction headers unchanged and
 /// whose whole roster fences snapshots (`compaction_supported` and `compaction_active`).

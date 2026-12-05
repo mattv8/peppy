@@ -1181,6 +1181,22 @@ mod tests {
     }
 
     #[test]
+    fn account_state_accepts_a_reply_to_the_logout_that_caused_it() {
+        let text = r#"{"v":1,"id":"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f","replyTo":"1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d","type":"account_state","body":{"network":"whatsapp","accountId":"acct1","state":"logged_out"}}"#;
+        let frame = decode(text.as_bytes()).unwrap();
+        assert_eq!(
+            frame.reply_to,
+            Some(Uuid::parse_str("1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d").unwrap())
+        );
+        assert!(matches!(
+            frame.body,
+            Body::AccountState(ref state) if state.state == ConnectorAccountState::LoggedOut
+        ));
+        let encoded = encode(&frame).unwrap();
+        assert_eq!(decode(&encoded[4..]).unwrap(), frame);
+    }
+
+    #[test]
     fn encode_writes_empty_lists_as_arrays_and_rechecks_outbound_bytes() {
         let frame = sample_frame(Body::HelloOk(HelloOk {
             bridge_version: "0.1.0".into(),

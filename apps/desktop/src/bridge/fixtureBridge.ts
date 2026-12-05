@@ -30,6 +30,14 @@ import type {
   WebhookView,
   DiagnosticsExportResult,
   DiagnosticsState,
+  InstallPreview,
+  PluginActionRequest,
+  PluginActionResult,
+  PluginRenderResult,
+  PluginSummary,
+  PluginSurfaceRequest,
+  UiNode,
+  UiTree,
 } from "@peppy/desktop-ui/bridge-contracts";
 import type { DesktopBridge } from "./bridge";
 import { canonicalRecipientAddress } from "@peppy/desktop-ui";
@@ -139,7 +147,7 @@ export function mergeFixtureConversation(from: string, to: string): () => void {
   };
 }
 
-const fixtureSnapshot: DesktopSnapshot = { writesPaused: false, version: "1", mode: "fixture", connection: { state: "connected", origin: "https://push.example.com" }, encryption: { state: "unlocked" }, gateways: [{ id: "gateway-pixel8", name: "Pixel 8", simId: "sim-1", online: true, simulated: true, supportsSms: true, supportsMms: true, availability: "unknown", settingUp: false, wakeRoute: false, mmsContentVersion: 2, mmsMaxBytes: 300 * 1024, mmsLimitSource: "fallback", mmsMaxRecipients: 20 }], conversations: ([{ id: "conv-aurora", name: "Aurora Chen", preview: "Can you send over the estimate?", unread: 2, messages: fixtureMessages }, { id: "conv-river", name: "River Park", preview: "Attachment received", unread: 0, participants: ["River Park", "Mina Torres"], messages: [{ id: "message-river-1", revision: "1", sender: "other", body: "Attachment received", timestamp: "1788348060000", transport: "mms", subject: "Estimate", attachments: [{ id: "attachment-river-1", name: "estimate.pdf", mediaType: "application/pdf", byteSize: 182000, state: "ready", transfer: "download", retryable: true }] }] }, { id: "conv-short-code", name: "5556", preview: "Short code", unread: 0, messages: [] }, { id: "conv-unresolved-number", name: "+18015551234", preview: "Unresolved number", unread: 0, participants: ["+18015551234"], messages: [] }, { id: "conv-group-numbers", name: "+18015551234, +15555550199", preview: "Group conversation", unread: 0, participants: ["+18015551234", "+15555550199"], messages: [] }] satisfies FixtureConversationInput[]).map(fixtureConversation), activeConversationId: "conv-aurora", draft: undefined, head: { enabled: true, capability: "supported" }, deviceRole: "owner", pendingCount: 1, quarantineCount: 0, notifications: [{ target: { sourceDeviceId: "gateway-pixel8", notificationKey: "chat-42", lifetime: "1" }, packageName: "com.example.chat", appName: "Chat", appIconPngBase64: fixtureChatNotificationIcon, title: "Morgan", text: "Are we still meeting after lunch?", postedAt: Date.now() - 120000, dismissible: true, seen: false, dismissalPending: false }, { target: { sourceDeviceId: "gateway-pixel8", notificationKey: "chat-43", lifetime: "1" }, packageName: "com.example.chat", appName: "Chat", appIconPngBase64: fixtureChatNotificationIcon, title: "Verification", text: "Your verification code is 839201.", oneTimeCode: "839201", postedAt: Date.now() - 180000, dismissible: true, seen: false, dismissalPending: false }, { target: { sourceDeviceId: "gateway-pixel8", notificationKey: "mail-7", lifetime: "1" }, packageName: "com.example.mail", appName: "Mail", appIconPngBase64: fixtureMailNotificationIcon, title: "Project update", text: "A detailed update is ready for your review.", postedAt: Date.now() - 3600000, dismissible: true, seen: false, dismissalPending: false }], appFilters: [], notificationPreferences: { messageBanners: true, mirroredBanners: true, preview: "full", muteWithHeads: true }, notificationDismissalBlocks: [] };
+const fixtureSnapshot: DesktopSnapshot = { writesPaused: false, version: "1", mode: "fixture", sessionScopeId: "fixture-session", connection: { state: "connected", origin: "https://push.example.com" }, encryption: { state: "unlocked" }, gateways: [{ id: "gateway-pixel8", name: "Pixel 8", simId: "sim-1", online: true, simulated: true, supportsSms: true, supportsMms: true, availability: "unknown", settingUp: false, wakeRoute: false, mmsContentVersion: 2, mmsMaxBytes: 300 * 1024, mmsLimitSource: "fallback", mmsMaxRecipients: 20 }], conversations: ([{ id: "conv-aurora", name: "Aurora Chen", preview: "Can you send over the estimate?", unread: 2, messages: fixtureMessages }, { id: "conv-river", name: "River Park", preview: "Attachment received", unread: 0, participants: ["River Park", "Mina Torres"], messages: [{ id: "message-river-1", revision: "1", sender: "other", body: "Attachment received", timestamp: "1788348060000", transport: "mms", subject: "Estimate", attachments: [{ id: "attachment-river-1", name: "estimate.pdf", mediaType: "application/pdf", byteSize: 182000, state: "ready", transfer: "download", retryable: true }] }] }, { id: "conv-short-code", name: "5556", preview: "Short code", unread: 0, messages: [] }, { id: "conv-unresolved-number", name: "+18015551234", preview: "Unresolved number", unread: 0, participants: ["+18015551234"], messages: [] }, { id: "conv-group-numbers", name: "+18015551234, +15555550199", preview: "Group conversation", unread: 0, participants: ["+18015551234", "+15555550199"], messages: [] }] satisfies FixtureConversationInput[]).map(fixtureConversation), activeConversationId: "conv-aurora", draft: undefined, head: { enabled: true, capability: "supported" }, deviceRole: "owner", pendingCount: 1, quarantineCount: 0, notifications: [{ target: { sourceDeviceId: "gateway-pixel8", notificationKey: "chat-42", lifetime: "1" }, packageName: "com.example.chat", appName: "Chat", appIconPngBase64: fixtureChatNotificationIcon, title: "Morgan", text: "Are we still meeting after lunch?", postedAt: Date.now() - 120000, dismissible: true, seen: false, dismissalPending: false }, { target: { sourceDeviceId: "gateway-pixel8", notificationKey: "chat-43", lifetime: "1" }, packageName: "com.example.chat", appName: "Chat", appIconPngBase64: fixtureChatNotificationIcon, title: "Verification", text: "Your verification code is 839201.", oneTimeCode: "839201", postedAt: Date.now() - 180000, dismissible: true, seen: false, dismissalPending: false }, { target: { sourceDeviceId: "gateway-pixel8", notificationKey: "mail-7", lifetime: "1" }, packageName: "com.example.mail", appName: "Mail", appIconPngBase64: fixtureMailNotificationIcon, title: "Project update", text: "A detailed update is ready for your review.", postedAt: Date.now() - 3600000, dismissible: true, seen: false, dismissalPending: false }], appFilters: [], notificationPreferences: { messageBanners: true, mirroredBanners: true, preview: "full", muteWithHeads: true }, notificationDismissalBlocks: [] };
 fixtureSnapshot.notifications.push(
   { target: { sourceDeviceId: "gateway-pixel8", notificationKey: "slack-1", lifetime: "1" }, packageName: "com.slack", appName: "Slack", title: "Design", text: "Alex mentioned you in #product.", postedAt: Date.now() - 900000, dismissible: true, seen: false, dismissalPending: false },
   { target: { sourceDeviceId: "gateway-work", notificationKey: "calendar-1", lifetime: "1" }, packageName: "com.google.android.calendar", appName: "Calendar", title: "Planning session", text: "Starts tomorrow at 9:00 AM.", postedAt: Date.now() - 26 * 60 * 60 * 1000, dismissible: true, seen: true, dismissalPending: false },
@@ -489,6 +497,185 @@ export function resetFixtureDiagnosticsForTests(): void {
 }
 let fixtureNotificationPersistence: NotificationPersistence = { seconds: 5 };
 let fixtureNotificationQuickReply = false;
+// Sample plugins for fixture mode: one of each surface, one stopped, one off, one that needs approval (ux.md §13 item 6).
+const FIXTURE_PLUGIN_TIME = "2026-11-03T12:00:00Z";
+const fixturePluginHash = (digit: string) => digit.repeat(64);
+const fixturePlugin = (overrides: Partial<PluginSummary> & Pick<PluginSummary, "id" | "name" | "version">): PluginSummary => ({
+  state: "enabled",
+  permissions: [],
+  origins: [],
+  contributes: {},
+  installedAt: FIXTURE_PLUGIN_TIME,
+  updatedAt: FIXTURE_PLUGIN_TIME,
+  treeHash: fixturePluginHash("0"),
+  ...overrides,
+});
+const fixturePlugins: PluginSummary[] = [
+  fixturePlugin({
+    id: "com.example.notes",
+    name: "Conversation notes",
+    version: "1.2.0",
+    author: "Example Labs",
+    description: "Keep private notes and reply templates for each conversation.",
+    permissions: ["conversations:list", "messages:read:open", "storage"],
+    origins: ["https://api.notes.example"],
+    contributes: {
+      views: [{ id: "inbox", title: "All notes", icon: "notebook-pen" }],
+      conversationTabs: [{ id: "notes", title: "Notes" }],
+      composerActions: [{ id: "templates", title: "Templates", icon: "file-text" }],
+      settings: { title: "Conversation notes" },
+    },
+    treeHash: fixturePluginHash("1"),
+  }),
+  fixturePlugin({
+    id: "com.example.translate",
+    name: "Translate",
+    version: "0.5.0",
+    description: "Translate a message into your language.",
+    origins: ["https://translate.example"],
+    contributes: { messageActions: [{ id: "translate", title: "Translate", icon: "languages" }] },
+    treeHash: fixturePluginHash("2"),
+  }),
+  fixturePlugin({
+    id: "pro.peppy.whatsapp",
+    name: "WhatsApp",
+    version: "1.0.0",
+    description: "See your WhatsApp conversations in one place, and chat details beside each one.",
+    permissions: ["conversations:list", "messages:read:all"],
+    contributes: { views: [{ id: "whatsapp", title: "WhatsApp", icon: "message-circle" }] },
+    treeHash: fixturePluginHash("3"),
+  }),
+  fixturePlugin({
+    id: "org.sample.digest",
+    name: "Weekly digest",
+    version: "2.0.1",
+    author: "Sample Org",
+    state: "stopped",
+    stopReason: "timeout",
+    permissions: ["messages:read:all"],
+    contributes: { views: [{ id: "digest", title: "Digest", icon: "calendar" }] },
+    treeHash: fixturePluginHash("4"),
+  }),
+  fixturePlugin({
+    id: "org.sample.quickreplies",
+    name: "Quick replies",
+    version: "0.9.0",
+    description: "Short answers you can add to a message with one click.",
+    state: "disabled",
+    treeHash: fixturePluginHash("5"),
+  }),
+  fixturePlugin({
+    id: "org.sample.contacts",
+    name: "Contact import",
+    version: "0.3.0",
+    description: "Imports contacts from a CSV file.",
+    state: "needs_approval",
+    permissions: ["contacts:read"],
+    treeHash: fixturePluginHash("6"),
+  }),
+];
+const clonePlugin = (plugin: PluginSummary): PluginSummary => structuredClone(plugin);
+
+const fixturePluginPackage = (plugin: PluginSummary, kind: InstallPreview["kind"], overrides: Partial<InstallPreview> = {}): InstallPreview => ({
+  previewId: "",
+  kind,
+  manifest: { id: plugin.id, name: plugin.name, version: plugin.version, apiVersion: 1, author: plugin.author, description: plugin.description, main: "main.js", permissions: plugin.permissions, origins: plugin.origins, contributes: plugin.contributes },
+  fileCount: 4,
+  byteSize: 48_000,
+  treeHash: plugin.treeHash,
+  added: { permissions: [], origins: [], contributions: [] },
+  removed: { permissions: [], origins: [], contributions: [] },
+  requiresApproval: kind === "new",
+  warnings: ["unsigned"],
+  ...overrides,
+});
+const fixtureNewTables = fixturePlugin({ id: "org.sample.tables", name: "Table tools", version: "1.0.0", author: "Sample Org", description: "Sort and total tables that appear in messages.", permissions: ["messages:read:open"], contributes: { views: [{ id: "tables", title: "Tables" }] }, treeHash: fixturePluginHash("7") });
+const fixtureNotesUpdate = fixturePlugin({ ...fixturePlugins[0], version: "1.3.0", permissions: [...fixturePlugins[0].permissions, "media:read"], treeHash: fixturePluginHash("8") });
+/** A package chosen as a ZIP file; folder picks never return it. */
+const fixtureZipPackage = fixturePluginPackage(fixturePlugin({ id: "org.sample.archive", name: "Archive tools", version: "0.4.0", author: "Sample Org", description: "Browse and export archived conversations.", permissions: ["conversations:list"], treeHash: fixturePluginHash("9") }), "new", { fileCount: 6 });
+const fixturePickCycle = [
+  (): InstallPreview => fixturePluginPackage(fixtureNewTables, "new"),
+  (): InstallPreview => fixturePluginPackage(fixtureNotesUpdate, "update", {
+    requiresApproval: true,
+    current: { version: fixturePlugins[0].version, permissions: fixturePlugins[0].permissions, origins: fixturePlugins[0].origins, contributes: fixturePlugins[0].contributes },
+    added: { permissions: ["media:read"], origins: [], contributions: [] },
+  }),
+  (): InstallPreview => fixturePluginPackage(fixturePlugins[0], "same", { current: { version: fixturePlugins[0].version, permissions: fixturePlugins[0].permissions, origins: fixturePlugins[0].origins, contributes: fixturePlugins[0].contributes } }),
+];
+let fixturePickIndex = 0;
+const fixturePendingPreviews = new Map<string, InstallPreview>();
+let fixturePreviewSequence = 0;
+
+const fixtureTree = (root: UiNode): UiTree => ({ version: 1, root });
+const fixtureFindPlugin = (id: string): PluginSummary => {
+  const plugin = fixturePlugins.find(candidate => candidate.id === id);
+  if (!plugin) throw fixtureError("plugin-not-found", "Plugin not found.");
+  return plugin;
+};
+
+function fixturePluginRender(request: PluginSurfaceRequest): PluginRenderResult {
+  const plugin = fixturePlugins.find(candidate => candidate.id === request.pluginId);
+  if (!plugin) return { status: "error", code: "not_found", message: "" };
+  if (plugin.state === "disabled" || plugin.state === "needs_approval") return { status: "error", code: "not_enabled", message: "" };
+  if (plugin.state === "stopped") return { status: "stopped", reason: plugin.stopReason ?? "timeout" };
+  const key = `${request.surface.kind}:${request.surface.id}`;
+  switch (`${plugin.id}|${key}`) {
+    case "com.example.notes|view:inbox":
+      return { status: "ok", tree: fixtureTree({ type: "stack", gap: "medium", children: [
+        { type: "heading", level: 2, text: "All notes" },
+        { type: "text", text: "14 notes saved in your conversations.", muted: true },
+        { type: "list", items: [{ id: "note-pickup", title: "Pickup times", subtitle: "Aurora", trailing: "Today" }, { id: "note-gate", title: "Gate code", subtitle: "Sam", trailing: "Mon" }] },
+        { type: "button", id: "new-note", label: "New note", variant: "primary" },
+      ] }) };
+    case "com.example.notes|conversationTab:notes":
+      return { status: "ok", tree: fixtureTree({ type: "stack", children: [
+        { type: "heading", level: 3, text: "Notes for this conversation" },
+        { type: "textInput", id: "note-body", label: "Note", value: "Ask about the invoice on Friday.", multiline: true },
+        { type: "button", id: "save-note", label: "Save note", variant: "primary" },
+      ] }) };
+    case "com.example.notes|composerAction:templates":
+      return { status: "ok", tree: fixtureTree({ type: "stack", children: [
+        { type: "heading", level: 3, text: "Templates" },
+        { type: "list", items: [{ id: "template-thanks", title: "Thanks, I'll reply later", subtitle: "Adds text to your message", actionId: "insert-template" }, { id: "template-call", title: "Can we talk later today?", subtitle: "Adds text to your message", actionId: "insert-template" }] },
+      ] }) };
+    case "com.example.notes|settings:settings":
+      return { status: "ok", tree: fixtureTree({ type: "stack", gap: "small", children: [
+        { type: "switch", id: "show-count", label: "Show note count on the Notes tab", checked: true },
+        { type: "select", id: "sort", label: "Sort notes", value: "newest", options: [{ value: "newest", label: "Newest first" }, { value: "oldest", label: "Oldest first" }] },
+        { type: "text", text: "Notes stay on this computer. 14 notes saved.", muted: true },
+      ] }) };
+    case "pro.peppy.whatsapp|view:whatsapp":
+      return { status: "ok", tree: fixtureTree({ type: "text", text: "Your WhatsApp conversations appear in Conversations." }) };
+    case "org.sample.digest|view:digest":
+      return { status: "ok", tree: fixtureTree({ type: "text", text: "Digest" }) };
+    default:
+      return { status: "error", code: "not_found", message: "" };
+  }
+}
+
+function fixturePluginAction(request: PluginActionRequest): PluginActionResult {
+  const key = `${request.pluginId}|${request.surface.kind}:${request.surface.id}`;
+  const itemId = request.event?.type === "click" ? request.event.itemId : undefined;
+  if (key === "com.example.notes|composerAction:templates" && itemId === "template-thanks") return { status: "ok", result: { kind: "insert", text: "Thanks, I'll reply later." } };
+  if (key === "com.example.notes|composerAction:templates" && itemId === "template-call") return { status: "ok", result: { kind: "insert", text: "Can we talk later today?" } };
+  if (key === "com.example.notes|conversationTab:notes") return { status: "ok", result: { kind: "notice", tone: "info", text: "Note saved." } };
+  if (key === "com.example.translate|messageAction:translate") return { status: "ok", result: { kind: "render", tree: fixtureTree({ type: "stack", children: [{ type: "heading", level: 2, text: "Translation" }, { type: "text", text: "Your message in English, as a fixture translation." }] }) } };
+  return { status: "ok", result: { kind: "none" } };
+}
+
+function fixturePluginInstall(previewId: string): PluginSummary {
+  const preview = fixturePendingPreviews.get(previewId);
+  if (!preview) throw fixtureError("plugin-preview-expired", "This preview expired.");
+  fixturePendingPreviews.delete(previewId);
+  const { manifest } = preview;
+  const index = fixturePlugins.findIndex(plugin => plugin.id === manifest.id);
+  if (preview.kind === "same") return clonePlugin(fixturePlugins[index]);
+  const installed = fixturePlugin({ id: manifest.id, name: manifest.name, version: manifest.version, author: manifest.author, description: manifest.description, permissions: manifest.permissions, origins: manifest.origins, contributes: manifest.contributes, treeHash: preview.treeHash, state: index === -1 ? "enabled" : fixturePlugins[index].state });
+  if (index === -1) fixturePlugins.push(installed);
+  else fixturePlugins[index] = { ...fixturePlugins[index], ...installed, installedAt: fixturePlugins[index].installedAt };
+  return clonePlugin(installed);
+}
+
 export const fixtureBridge: DesktopBridge = {
   load_state: async (conversationId, historyFromMessageId, options) => {
     const redirectedTo = conversationId ? fixtureRedirects.get(conversationId) : undefined;
@@ -903,14 +1090,35 @@ export const fixtureBridge: DesktopBridge = {
   enrollment_computer_status: async () => ({ stage: "computer_waiting", qrPayload: "fixture-computer-qr", awaitingOwner: true, computerClaimant: true }),
   enrollment_confirm_computer: async () => ({ stage: "computer_finishing", awaitingOwner: false, computerClaimant: true }),
   enrollment_cancel_computer: async () => undefined,
-  plugins_list: async () => [],
-  plugin_pick_package: async () => { throw fixtureError("unsupported", "Plugins need the desktop app."); },
-  plugin_install: async () => { throw fixtureError("unsupported", "Plugins need the desktop app."); },
-  plugin_set_enabled: async () => { throw fixtureError("unsupported", "Plugins need the desktop app."); },
-  plugin_reload: async () => { throw fixtureError("unsupported", "Plugins need the desktop app."); },
-  plugin_remove: async () => { throw fixtureError("unsupported", "Plugins need the desktop app."); },
-  plugin_render: async () => { throw fixtureError("unsupported", "Plugins need the desktop app."); },
-  plugin_action: async () => { throw fixtureError("unsupported", "Plugins need the desktop app."); },
+  plugins_list: async () => fixturePlugins.map(clonePlugin),
+  plugin_pick_package: async source => {
+    const preview = source === "zip" ? structuredClone(fixtureZipPackage) : fixturePickCycle[fixturePickIndex++ % fixturePickCycle.length]();
+    const previewId = `fixture-plugin-preview-${++fixturePreviewSequence}`;
+    const withId = { ...preview, previewId };
+    fixturePendingPreviews.set(previewId, withId);
+    return structuredClone(withId);
+  },
+  plugin_install: async previewId => fixturePluginInstall(previewId),
+  plugin_set_enabled: async (id, enabled) => {
+    const plugin = fixtureFindPlugin(id);
+    if (plugin.state !== "needs_approval") plugin.state = enabled ? (plugin.state === "disabled" ? "enabled" : plugin.state) : "disabled";
+    return clonePlugin(plugin);
+  },
+  plugin_reload: async id => {
+    const plugin = fixtureFindPlugin(id);
+    if (plugin.state === "stopped") {
+      plugin.state = "enabled";
+      delete plugin.stopReason;
+    }
+    return clonePlugin(plugin);
+  },
+  plugin_remove: async id => {
+    const index = fixturePlugins.findIndex(plugin => plugin.id === id);
+    if (index < 0) throw fixtureError("plugin-not-found", "Plugin not found.");
+    fixturePlugins.splice(index, 1);
+  },
+  plugin_render: async request => fixturePluginRender(request),
+  plugin_action: async request => fixturePluginAction(request),
 
 
 };

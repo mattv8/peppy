@@ -46,6 +46,7 @@ fn legacy_unlocked(config: &ClientConfig, vault: &Vault) -> Client {
     client
         .unlock(&vault.profile, &vault.header, PASSPHRASE)
         .unwrap();
+    settle_setup_capability(&client, vault);
     client
 }
 

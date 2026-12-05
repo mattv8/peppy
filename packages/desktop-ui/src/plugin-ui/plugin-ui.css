@@ -584,3 +584,25 @@ button.plugin-ui-list-item:hover {
     box-shadow: none;
   }
 }
+
+/* Focus rings for the frame's controls. The title keeps no ring: it takes focus only when a surface opens. */
+.plugin-frame button:focus-visible,
+.plugin-frame-menu [role="menuitem"]:focus-visible {
+  outline: 2px solid var(--peppy-focus-ring);
+  outline-offset: 1px;
+}
+
+.plugin-settings-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.plugin-settings-heading .plugin-frame-title {
+  font-size: 14px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .plugin-frame .busy-indicator-icon { animation: none; }
+}

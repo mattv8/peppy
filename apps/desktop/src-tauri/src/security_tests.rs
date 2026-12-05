@@ -374,6 +374,7 @@ fn app_acl_restricts_composer_windows_to_conversation_operations() {
     let live_typing = include_str!("live_typing.rs");
     let emoji_picker = include_str!("emoji_picker.rs");
     let diagnostics = include_str!("diagnostics.rs");
+    let plugin_commands = include_str!("plugins/commands.rs");
     for command in &commands {
         assert!(
             registered.contains(&format!("enrollment::{command},"))
@@ -396,6 +397,7 @@ fn app_acl_restricts_composer_windows_to_conversation_operations() {
                     live_typing,
                     emoji_picker,
                     diagnostics,
+                    plugin_commands,
                 ]
                 .iter()
                 .any(|source| {
@@ -2771,4 +2773,116 @@ async fn refused_records_page_marks_the_window_and_defers_the_repair() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refused_manifest_page_marks_the_window_and_defers_the_repair() {
     refused_append_marks_the_window_and_defers_the_repair(crate::sync::AppendKind::Manifest).await;
+}
+
+/// Every plugin bridge command, as `build.rs` declares it.
+const PLUGIN_COMMANDS: [&str; 8] = [
+    "plugins_list",
+    "plugin_pick_package",
+    "plugin_install",
+    "plugin_set_enabled",
+    "plugin_reload",
+    "plugin_remove",
+    "plugin_render",
+    "plugin_action",
+];
+
+#[test]
+fn plugin_commands_refuse_non_main_windows_before_touching_state() {
+    let source = include_str!("plugins/commands.rs");
+    for command in PLUGIN_COMMANDS {
+        let signature = source
+            .split(&format!("pub async fn {command}("))
+            .nth(1)
+            .unwrap_or_else(|| panic!("{command} is not a command in plugins/commands.rs"));
+        let body = &signature[signature.find(") -> ").unwrap()..];
+        let body = body.split("\n}\n").next().unwrap();
+        let guard = body
+            .find("crate::require_main(window.label())?;")
+            .unwrap_or_else(|| panic!("{command} lacks the main-window guard"));
+        let first_state = body.find("state").unwrap_or(usize::MAX);
+        assert!(
+            guard < first_state,
+            "{command} touches state before the window guard"
+        );
+    }
+}
+
+#[test]
+fn plugin_commands_are_declared_registered_and_main_window_only() {
+    let commands = declared_commands();
+    let registered = include_str!("lib.rs");
+    let main = permissions(include_str!("../capabilities/default.json"));
+    let composer = permissions(include_str!("../capabilities/composer.json"));
+    let media = permissions(include_str!("../capabilities/media.json"));
+    for command in PLUGIN_COMMANDS {
+        assert!(
+            commands.contains(&command.to_owned()),
+            "{command} is not declared"
+        );
+        assert!(
+            registered.contains(&format!("plugins::commands::{command},")),
+            "{command} is not registered"
+        );
+        assert!(main.contains(&allow(command)), "main lacks {command}");
+        assert!(
+            !composer.contains(&allow(command)),
+            "composer can call {command}"
+        );
+        assert!(!media.contains(&allow(command)), "media can call {command}");
+    }
+}
+
+#[test]
+fn plugin_commands_are_not_on_the_locked_allowlist() {
+    let lib = include_str!("lib.rs");
+    let start = lib
+        .find("let allowed = matches!(")
+        .expect("locked allowlist");
+    let end = start + lib[start..].find(");").expect("allowlist end");
+    let allowlist = &lib[start..end];
+    for command in PLUGIN_COMMANDS {
+        assert!(
+            !allowlist.contains(&format!("\"{command}\"")),
+            "{command} is callable while locked"
+        );
+    }
+}
+
+#[tokio::test]
+async fn plugin_commands_are_refused_while_app_locked() {
+    let fixture = fixture_at("http://127.0.0.1:9");
+    let state = AppState::new(
+        fixture.dir.path().to_path_buf(),
+        Arc::new(MemoryStore::default()),
+        noop(),
+    );
+    state.app_locked.store(true, Ordering::Release);
+    let error = crate::plugins::commands::admit(&state)
+        .err()
+        .expect("locked");
+    assert_eq!(error.code, "app-locked");
+    state.app_locked.store(false, Ordering::Release);
+    assert!(crate::plugins::commands::admit(&state).is_ok());
+}
+
+#[test]
+fn plugin_commands_are_unsupported_in_app_store_builds() {
+    use crate::distribution::Distribution;
+    use crate::plugins::commands::check_admission;
+    let error = check_admission(false, Distribution::AppStore)
+        .expect_err("App Store builds refuse plugins");
+    assert_eq!(error.code, "unsupported");
+    assert!(check_admission(false, Distribution::Direct).is_ok());
+}
+
+/// Plugin message values reach the host only as `PluginSafeMessage`, so a raw `PluginMessage` does
+/// not type-check at the data-source boundary. The signatures are checked at compile time: a change
+/// to either one fails to build here. See the doc comment on `PluginSafeMessage`.
+#[test]
+fn plugin_message_boundary_carries_only_the_redacting_newtype() {
+    use crate::plugins::{PluginDataSource, PluginSafeMessage};
+    use peppy_plugin_api::HostError;
+    let _message: fn(&dyn PluginDataSource, &str, &str) -> Result<PluginSafeMessage, HostError> =
+        |data, conversation, message| data.message(conversation, message);
 }

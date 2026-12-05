@@ -432,6 +432,38 @@
     "args": []
   },
   {
+    "command": "plugin_action",
+    "args": ["request"]
+  },
+  {
+    "command": "plugin_install",
+    "args": ["previewId"]
+  },
+  {
+    "command": "plugin_pick_package",
+    "args": ["source"]
+  },
+  {
+    "command": "plugin_reload",
+    "args": ["id"]
+  },
+  {
+    "command": "plugin_remove",
+    "args": ["id"]
+  },
+  {
+    "command": "plugin_render",
+    "args": ["request"]
+  },
+  {
+    "command": "plugin_set_enabled",
+    "args": ["enabled", "id"]
+  },
+  {
+    "command": "plugins_list",
+    "args": []
+  },
+  {
     "command": "popout_conversation",
     "args": ["conversationId"]
   },

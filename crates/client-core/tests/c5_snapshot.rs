@@ -559,9 +559,12 @@ fn inconsistent_snapshots_fail_closed_and_missing_keys_wait() {
         .unwrap();
     assert_eq!(target.pending_outbox().unwrap().len(), MAX_SEAL_BATCH);
     assert_eq!(target.seal_pending_batch(10).unwrap(), 10);
+    // The first unlock owes this device's capability record, and it takes one slot of the
+    // implicit batch, so one more capture is left for the explicit batches.
+    let captures_in_first_batch = MAX_SEAL_BATCH - 1;
     assert_eq!(
         target.seal_pending_batch(usize::MAX).unwrap(),
-        300 - MAX_SEAL_BATCH - 10
+        300 - captures_in_first_batch - 10
     );
     assert_eq!(target.seal_pending_batch(10).unwrap(), 0);
     let applied = target.apply_pending(usize::MAX).unwrap();
@@ -1017,6 +1020,7 @@ fn rolled_back_own_outbox_is_quarantined_and_reconcilable() {
     unsealed
         .unlock(&vault.profile, &vault.header, PASSPHRASE)
         .unwrap();
+    settle_setup_capability(&unsealed, &vault);
     assert!(unsealed.pending_outbox().unwrap().is_empty());
     assert_eq!(unsealed.seal_pending_batch(10).unwrap(), 0);
 

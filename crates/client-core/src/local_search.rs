@@ -1,6 +1,9 @@
+use crate::networks::store::{
+    NetworkMessageView, NetworkWindowAnchor, is_network_conversation, network_message_window,
+};
 use crate::{
-    Client, Error, MESSAGE_IDS_SELECT, Message, MessageId, Store, message_row, messages_from_rows,
-    parse,
+    Client, ConversationId, Error, MESSAGE_IDS_SELECT, Message, MessageId, Store, message_row,
+    messages_from_rows, parse,
 };
 use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
@@ -75,6 +78,8 @@ pub struct LocalSearchPage {
     pub next_cursor: Option<String>,
     pub index_state: SearchIndexState,
     pub has_more: SearchHasMore,
+    /// Network conversations that the items belong to (hits of carrier conversations add nothing).
+    pub network_sources: Vec<NetworkConversationSource>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchIndexProgress {
@@ -105,8 +110,18 @@ pub enum MessageWindowRequest {
 pub struct MessageWindow {
     pub conversation_id: String,
     pub messages: Vec<Message>,
+    /// Messages of a network conversation (its `messages` stays empty).
+    pub network_messages: Vec<NetworkMessageView>,
     pub has_older: bool,
     pub has_newer: bool,
+}
+
+/// The network conversation a hit belongs to. Carrier conversations have no entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkConversationSource {
+    pub conversation_id: String,
+    pub network: String,
+    pub account_id: String,
 }
 
 impl Client {
@@ -218,7 +233,7 @@ fn search(
         return Err(Error::InvalidRequest("search request"));
     }
     let kind = request.kind.unwrap_or(SearchKind::All);
-    let generation = search_generation(&store.conn)?;
+    let generation = effective_search_generation(&store.conn)?;
     let cursor = match request.cursor.as_deref() {
         Some(cursor) => Some(
             decode_cursor(cursor)
@@ -237,6 +252,7 @@ fn search(
         return Ok(LocalSearchPage {
             query: String::new(),
             items: vec![],
+            network_sources: vec![],
             next_cursor: None,
             index_state,
             has_more: SearchHasMore {
@@ -288,13 +304,54 @@ fn search(
     } else {
         next_key.map(|key| encode_cursor(query, kind, generation, &key))
     };
+    let network_sources = network_sources(store, &items)?;
     Ok(LocalSearchPage {
         query: query.to_owned(),
         items,
+        network_sources,
         next_cursor,
         index_state,
         has_more,
     })
+}
+
+/// The network source of every hit's conversation that is a network conversation, once each.
+fn network_sources(
+    store: &Store,
+    items: &[LocalSearchHit],
+) -> Result<Vec<NetworkConversationSource>, Error> {
+    let mut sources = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for item in items {
+        let conversation_id = match item {
+            LocalSearchHit::Conversation {
+                conversation_id, ..
+            }
+            | LocalSearchHit::Message {
+                conversation_id, ..
+            } => conversation_id,
+            LocalSearchHit::Contact { .. } => continue,
+        };
+        if !seen.insert(conversation_id.clone()) {
+            continue;
+        }
+        let source = store
+            .conn
+            .query_row(
+                "SELECT network,account_id FROM network_conversations WHERE conversation_id=?",
+                [conversation_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        if let Some((network, account_id)) = source {
+            sources.push(NetworkConversationSource {
+                conversation_id: conversation_id.clone(),
+                network,
+                account_id,
+            });
+        }
+    }
+    Ok(sources)
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SearchCursor {
@@ -391,6 +448,30 @@ fn set_metadata_i64(conn: &rusqlite::Connection, key: &str, value: i64) -> Resul
     Ok(())
 }
 
+/// The generation a search cursor is bound to. Network conversation titles and sort times are
+/// not indexed, so a rename or reorder changes this digest: an older cursor is then refused as
+/// stale instead of paging from a position that no longer exists.
+fn effective_search_generation(conn: &rusqlite::Connection) -> Result<i64, Error> {
+    use std::hash::{Hash, Hasher};
+    let mut statement = conn.prepare(
+        "SELECT conversation_id,title,updated_at_ms,network,account_id FROM network_conversations ORDER BY conversation_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+        ))
+    })?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for row in rows {
+        row?.hash(&mut hasher);
+    }
+    Ok(search_generation(conn)?.wrapping_add(hasher.finish() as i64))
+}
+
 pub(crate) fn search_generation(conn: &rusqlite::Connection) -> Result<i64, Error> {
     metadata_i64(conn, "search_generation")
 }
@@ -410,36 +491,88 @@ fn message_hits(
     if literal.is_empty() {
         return Ok(vec![]);
     }
-    let (score, timestamp, local_order, id) = cursor
+    let (score, timestamp, source, local_order, id) = cursor
         .map(|value| parse_message_cursor(&value.key))
         .transpose()?
-        .unwrap_or((f64::NEG_INFINITY, i64::MAX, i64::MAX, String::new()));
-    store.conn.prepare("WITH scores AS (SELECT rowid,bm25(local_search_fts) AS score FROM local_search_fts WHERE local_search_fts MATCH ?1 LIMIT -1), page AS MATERIALIZED (SELECT m.local_order,m.id,m.sort_at_ms,s.score FROM scores s JOIN messages m INDEXED BY messages_search_metadata ON m.local_order=s.rowid WHERE NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed') AND (s.score>?2 OR (s.score=?2 AND (m.sort_at_ms<?3 OR (m.sort_at_ms=?3 AND (m.local_order<?4 OR (m.local_order=?4 AND m.id>?5)))))) ORDER BY s.score,m.sort_at_ms DESC,m.local_order DESC,m.id LIMIT ?6) SELECT page.id,m.effective_conversation_id,COALESCE(json_extract(m.payload,'$.subject'),''),COALESCE(json_extract(m.payload,'$.body'),''),page.sort_at_ms,page.local_order,page.score FROM page JOIN messages m ON m.local_order=page.local_order ORDER BY page.score,page.sort_at_ms DESC,page.local_order DESC,page.id")?
-        .query_map(params![literal, score, timestamp, local_order, id, limit as i64], |row| {
-            let message_id: String = row.get(0)?;
-            let timestamp: i64 = row.get(4)?;
-            let local_order: i64 = row.get(5)?;
-            let score: f64 = row.get(6)?;
-            let title: String = row.get(2)?;
-            Ok((LocalSearchHit::Message { message_id: message_id.clone(), conversation_id: row.get(1)?, title: if title.is_empty() { "Message".into() } else { title }, snippet: row.get::<_, String>(3)?.chars().take(160).collect(), timestamp: timestamp.to_string() }, format!("{:016x}|{timestamp}|{local_order}|{message_id}", score.to_bits())))
-        })?
-        .collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        .unwrap_or((f64::NEG_INFINITY, i64::MAX, -1, i64::MAX, String::new()));
+    store
+        .conn
+        .prepare(MESSAGE_HITS_SQL)?
+        .query_map(
+            params![
+                literal,
+                score,
+                timestamp,
+                source,
+                local_order,
+                id,
+                limit as i64
+            ],
+            |row| {
+                let message_id: String = row.get(0)?;
+                let timestamp: i64 = row.get(4)?;
+                let source: i64 = row.get(5)?;
+                let local_order: i64 = row.get(6)?;
+                let score: f64 = row.get(7)?;
+                let title: String = row.get(2)?;
+                Ok((
+                    LocalSearchHit::Message {
+                        message_id: message_id.clone(),
+                        conversation_id: row.get(1)?,
+                        title: if title.is_empty() {
+                            "Message".into()
+                        } else {
+                            title
+                        },
+                        snippet: row.get::<_, String>(3)?.chars().take(160).collect(),
+                        timestamp: timestamp.to_string(),
+                    },
+                    format!(
+                        "{:016x}|{timestamp}|{source}|{local_order}|{message_id}",
+                        score.to_bits()
+                    ),
+                ))
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(Into::into)
 }
-fn parse_message_cursor(value: &str) -> Result<(f64, i64, i64, String), Error> {
-    let mut fields = value.splitn(4, '|');
+/// Carrier messages (source 0) and network messages (source 1) share one ranked stream. Network
+/// rows carry negative FTS rowids (`-local_order`), so the two joins never match each other's rows.
+const MESSAGE_HITS_SQL: &str = "WITH scores AS (SELECT rowid,bm25(local_search_fts) AS score FROM local_search_fts WHERE local_search_fts MATCH ?1 LIMIT -1),
+ candidates AS (
+  SELECT m.id AS message_id,m.effective_conversation_id AS conversation_id,COALESCE(json_extract(m.payload,'$.subject'),'') AS title,COALESCE(json_extract(m.payload,'$.body'),'') AS body,m.sort_at_ms AS sort_at_ms,m.local_order AS local_order,s.score AS score,0 AS source
+  FROM scores s JOIN messages m INDEXED BY messages_search_metadata ON m.local_order=s.rowid
+  WHERE NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed')
+  UNION ALL
+  SELECT n.message_id,n.conversation_id,COALESCE(n.sender_name,''),n.body,n.sent_at_ms,n.local_order,s.score,1
+  FROM scores s JOIN network_messages n ON n.local_order=-s.rowid
+  WHERE n.deleted=0
+ ),
+ page AS MATERIALIZED (
+  SELECT * FROM candidates c
+  WHERE (c.score>?2 OR (c.score=?2 AND (c.sort_at_ms<?3 OR (c.sort_at_ms=?3 AND (c.source>?4 OR (c.source=?4 AND (c.local_order<?5 OR (c.local_order=?5 AND c.message_id>?6))))))))
+  ORDER BY c.score,c.sort_at_ms DESC,c.source,c.local_order DESC,c.message_id LIMIT ?7
+ )
+ SELECT page.message_id,page.conversation_id,page.title,page.body,page.sort_at_ms,page.source,page.local_order,page.score FROM page ORDER BY page.score,page.sort_at_ms DESC,page.source,page.local_order DESC,page.message_id";
+fn parse_message_cursor(value: &str) -> Result<(f64, i64, i64, i64, String), Error> {
+    let mut fields = value.splitn(5, '|');
     let score = fields
         .next()
         .and_then(|value| u64::from_str_radix(value, 16).ok())
         .map(f64::from_bits);
     let timestamp: Option<i64> = fields.next().and_then(|value| value.parse().ok());
+    let source: Option<i64> = fields.next().and_then(|value| value.parse().ok());
     let local_order: Option<i64> = fields.next().and_then(|value| value.parse().ok());
     let id = fields
         .next()
         .filter(|value| !value.is_empty())
         .map(str::to_owned);
-    match (score, timestamp, local_order, id) {
-        (Some(score), Some(timestamp), Some(local_order), Some(id)) if score.is_finite() => {
-            Ok((score, timestamp, local_order, id))
+    match (score, timestamp, source, local_order, id) {
+        (Some(score), Some(timestamp), Some(source), Some(local_order), Some(id))
+            if score.is_finite() && matches!(source, 0 | 1) =>
+        {
+            Ok((score, timestamp, source, local_order, id))
         }
         _ => Err(Error::InvalidRequest("search cursor")),
     }
@@ -535,6 +668,27 @@ fn conversation_hits(
                 }
             })
             .or_insert(candidate);
+    }
+    let mut network = store.conn.prepare(
+        "SELECT c.conversation_id,c.title,c.network,COALESCE((SELECT MAX(m.sent_at_ms) FROM network_messages m WHERE m.conversation_id=c.conversation_id),c.updated_at_ms) FROM network_conversations c",
+    )?;
+    let network_rows = network
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (conversation_id, title, network, latest) in network_rows {
+        let Some(rank) = text_rank(&title, query) else {
+            continue;
+        };
+        matches
+            .entry(conversation_id)
+            .or_insert((rank, latest, title, network));
     }
     let mut matches = matches.into_iter().collect::<Vec<_>>();
     matches.sort_by(|left, right| {
@@ -917,6 +1071,29 @@ fn message_window(store: &Store, request: MessageWindowRequest) -> Result<Messag
     if store.keys.is_empty() {
         return Err(Error::KeysUnavailable);
     }
+    let conversation = match &request {
+        MessageWindowRequest::Around {
+            conversation_id, ..
+        }
+        | MessageWindowRequest::Older {
+            conversation_id, ..
+        }
+        | MessageWindowRequest::Newer {
+            conversation_id, ..
+        }
+        | MessageWindowRequest::Refresh {
+            conversation_id, ..
+        } => conversation_id,
+    };
+    let network_conversation = match conversation.parse::<ConversationId>() {
+        Ok(conversation) => {
+            is_network_conversation(&store.conn, conversation)?.then_some(conversation)
+        }
+        Err(_) => None,
+    };
+    if let Some(conversation) = network_conversation {
+        return network_message_window_for(store, conversation, request);
+    }
     if let MessageWindowRequest::Refresh {
         conversation_id,
         mut message_ids,
@@ -951,6 +1128,7 @@ fn message_window(store: &Store, request: MessageWindowRequest) -> Result<Messag
         return Ok(MessageWindow {
             conversation_id,
             messages,
+            network_messages: Vec::new(),
             has_older,
             has_newer,
         });
@@ -1018,6 +1196,7 @@ fn message_window(store: &Store, request: MessageWindowRequest) -> Result<Messag
     Ok(MessageWindow {
         conversation_id,
         messages,
+        network_messages: Vec::new(),
         has_older,
         has_newer,
     })
@@ -1080,6 +1259,49 @@ fn load_messages(
         .collect::<Result<Vec<_>, _>>()?;
     store.project_reactions_all(&mut messages)?;
     Ok(messages)
+}
+
+/// The network branch of `load_message_window`: the same anchors as the carrier window, read from
+/// the network message table.
+fn network_message_window_for(
+    store: &Store,
+    conversation: ConversationId,
+    request: MessageWindowRequest,
+) -> Result<MessageWindow, Error> {
+    let parse_message = |id: &str| {
+        id.parse::<MessageId>()
+            .map_err(|_| Error::InvalidRequest("message id"))
+    };
+    let anchor = match request {
+        MessageWindowRequest::Around { message_id, .. } => {
+            NetworkWindowAnchor::Around(parse_message(&message_id)?)
+        }
+        MessageWindowRequest::Older { message_id, .. } => {
+            NetworkWindowAnchor::Older(parse_message(&message_id)?)
+        }
+        MessageWindowRequest::Newer { message_id, .. } => {
+            NetworkWindowAnchor::Newer(parse_message(&message_id)?)
+        }
+        MessageWindowRequest::Refresh { message_ids, .. } => {
+            if message_ids.len() > HISTORY_REFRESH_LIMIT {
+                return Err(Error::InvalidRequest("history refresh size"));
+            }
+            NetworkWindowAnchor::Refresh(
+                message_ids
+                    .iter()
+                    .map(|id| parse_message(id))
+                    .collect::<Result<_, _>>()?,
+            )
+        }
+    };
+    let window = network_message_window(&store.conn, conversation, anchor)?;
+    Ok(MessageWindow {
+        conversation_id: conversation.to_string(),
+        messages: Vec::new(),
+        network_messages: window.messages,
+        has_older: window.has_older,
+        has_newer: window.has_newer,
+    })
 }
 
 #[cfg(test)]
