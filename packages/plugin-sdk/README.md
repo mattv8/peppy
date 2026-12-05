@@ -97,12 +97,14 @@ Each id matches `^[a-z][a-z0-9-]{0,31}$` and is unique within its kind. Icon nam
 | `messages:read:open` | `messages.page` for the conversation the person has open, while a plugin surface for it is showing. |
 | `messages:read:all` | `messages.page` for any conversation. Shows a warning at install. |
 | `contacts:read` | `contacts.search`. Shows a warning at install. |
-| `media:read` | `media.read` for raster attachments up to 5 MiB. Shows a warning at install. |
+| `media:read` | `media.read` for raster attachments up to 1 MiB decoded. Shows a warning at install. |
 | `storage` | `peppy.storage` (encrypted per plugin, 5 MiB total, values up to 64 KiB). |
 
 `origins` lets `peppy.fetch` call those hosts over HTTPS. Install shows a network warning, because a plugin can send what it reads to a declared address.
 
 Plugins cannot send messages, reactions, drafts or read receipts. Clicking a message action passes that one message without any read permission. One-time codes and mirrored phone-notification content are never given to plugins.
+
+Where a one-time code appears in a message body, every copy of it is replaced with `[code hidden]` before any plugin sees the message: in `messages.page`, in a message action's context and in a render context. Nothing else in the body changes.
 
 ## Surfaces and handlers
 
@@ -130,7 +132,7 @@ peppy.register({
 
 ### Context
 
-`ctx` is `{ surface, conversationId?, messageId?, message?, locale, theme }`. `theme` is `"light"` or `"dark"`.
+`ctx` is `{ surface, conversationId?, messageId?, message?, locale, theme }`. `locale` is the renderer's `navigator.language` (1–35 characters of letters, digits and `-`). `theme` is `"light"` or `"dark"`, the app's resolved theme. `message` is present only for a message action.
 
 ### Events
 
@@ -144,8 +146,8 @@ peppy.register({
 |---|---|
 | `{ kind: "none" }` | Nothing to do. |
 | `{ kind: "render", tree }` | Show a tree in a message action popover. |
-| `{ kind: "insert", text }` | Composer action only. Adds text to the composer. Never sends. |
-| `{ kind: "attach", name, mediaType, bytesBase64 }` | Composer action only. Adds an image (≤ 5 MiB decoded). |
+| `{ kind: "insert", text }` | Composer action only. Adds text to the composer. Never sends. Works in network conversations too. |
+| `{ kind: "attach", name, mediaType, bytesBase64 }` | Composer action only. Adds an image (PNG, JPEG or WebP, ≤ 1 MiB decoded). Refused in network conversations. |
 | `{ kind: "notice", tone, text }` | A short message (`info`, `warning` or `error`, ≤ 280 characters). |
 | `{ kind: "copy", text }` | Copies text with the native clipboard. |
 | `{ kind: "open", conversationId }` | Opens a conversation. Only an id the plugin received from the host is honoured. |
@@ -157,6 +159,8 @@ A tree is `{ version: 1, root }`. Build nodes with `ui` from `@peppy/plugin-sdk/
 Nodes: `stack`, `row`, `heading` (level 2 or 3), `text`, `list`, `table`, `keyValue`, `badge`, `button`, `link` (https only), `textInput`, `select`, `switch`, `form`, `divider`, `empty` and `image` (a package path, which the app turns into an inline `data:` URL).
 
 Text is always text. There is no HTML and no way to draw outside the host frame.
+
+The host frame already shows the plugin name and the surface title, so do not repeat that title as the first heading; start with the content or a short muted line instead.
 
 ```js
 peppy.ui.tree(
@@ -177,8 +181,8 @@ Ids (`button`, `textInput`, `select`, `switch`, `form`) match `^[A-Za-z0-9_-]{1,
 | Method | Permission | Arguments | Returns |
 |---|---|---|---|
 | `context.current` | none | `{}` | `{ surface, conversationId?, messageId? }` |
-| `conversations.list` | `conversations:list` | `{ limit?: 1–100 (default 50), cursor? }` | `{ items, nextCursor? }` |
-| `messages.page` | `messages:read:all`, or `messages:read:open` for the open conversation | `{ conversationId, before?, limit?: 1–100 (default 50) }` | `{ items (newest last), nextBefore? }` |
+| `conversations.list` | `conversations:list` | `{ limit?: 1–100 (default 50), cursor? }` | `{ items, nextCursor? }`. Network conversations carry `source` (`kind`, `network`, `accountId`, `label`). Carrier ones have none. |
+| `messages.page` | `messages:read:all`, or `messages:read:open` for the open conversation | `{ conversationId, before?, limit?: 1–100 (default 50) }` | `{ items (newest last), nextBefore? }`. Messages in network conversations carry `source`. |
 | `contacts.search` | `contacts:read` | `{ query: 1–100 characters, limit?: 1–50 (default 20) }` | `{ items }` |
 | `media.read` | `media:read` | `{ attachmentId }` | `{ attachmentId, mediaType, byteSize, bytesBase64 }` |
 | `storage.get` | `storage` | `{ key }` | `{ value }` |
@@ -206,6 +210,7 @@ Error codes: `permission_denied`, `invalid_args`, `not_found`, `stale`, `limit_e
 | One `render` or `action` call | 2 s wall time |
 | `action` or `run` result | 1.5 MiB serialized |
 | `attach` bytes and `media.read` | 1 MiB decoded |
+| Image in a tree | ≤ 512 KiB after the app turns it into a `data:` URL; the whole tree ≤ 4 MiB after that rewrite |
 | Labels and titles | 120 characters |
 | Memory per plugin | 64 MiB |
 | Storage | 5 MiB per plugin; each value ≤ 64 KiB; keys match `^[A-Za-z0-9._:-]{1,128}$` |
@@ -262,8 +267,8 @@ See `test/hello.test.ts` for tests that use the fake host.
 
 1. Open **Settings → Plugins** and choose **Add plugin**.
 2. Pick the plugin folder or its ZIP.
-3. Read the install warnings. The warning "unsigned" always appears: packages are not signed. Network and read warnings appear when the manifest asks for them.
-4. Approve the permissions. Updates that add permissions or origins ask again. A lower version is refused.
+3. Read the review. It lists what the plugin can read, what it can connect to and what it adds. Packages are not signed.
+4. Approve it. A new plugin always needs approval. An update that adds permissions or origins asks again. A lower version is refused.
 
 Plugins are unavailable in the browser app and in the Mac App Store build.
 
@@ -281,7 +286,7 @@ Refresh the copy after the contracts change:
 pnpm --filter @peppy/plugin-sdk sync-types
 ```
 
-The test `src/types.test.ts` fails if the copy drifts from the generated file.
+The test `test/types.test.ts` checks the copy against the generated file.
 
 ## Development
 
