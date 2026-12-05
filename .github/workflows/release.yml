@@ -305,8 +305,8 @@ jobs:
       PEPPY_ANDROID_KEY_ALIAS: ${{ secrets.PEPPY_ANDROID_KEY_ALIAS }}
       PEPPY_ANDROID_KEY_PASSWORD: ${{ secrets.PEPPY_ANDROID_KEY_PASSWORD }}
   publish:
-    if: ${{ !cancelled() && !inputs.dry_run && needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true' && needs.prepare.outputs.desktop_existing != 'true' && needs.signing.result == 'success' && needs.signing.outputs.ready == 'true' && needs.artifacts.result == 'success' && needs.publish-server-image.result == 'success' && needs.publish-relay-image.result == 'success' && needs.publish-mcp-image.result == 'success' }}
-    needs: [prepare, signing, artifacts, publish-server-image, publish-relay-image, publish-mcp-image]
+    if: ${{ !cancelled() && !inputs.dry_run && needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true' && needs.prepare.outputs.desktop_existing != 'true' && needs.signing.result == 'success' && needs.signing.outputs.ready == 'true' && needs.artifacts.result == 'success' && needs.publish-server-image.result == 'success' && needs.publish-relay-image.result == 'success' && needs.publish-mcp-image.result == 'success' && needs.publish-connector-image.result == 'success' }}
+    needs: [prepare, signing, artifacts, publish-server-image, publish-relay-image, publish-mcp-image, publish-connector-image]
     permissions:
       contents: write
       attestations: write
@@ -451,6 +451,18 @@ jobs:
       image: hub.docker.visnovsky.us/library/peppy-mcp
       context: .
       dockerfile: infra/docker/mcp.Dockerfile
+      tag: ${{ needs.prepare.outputs.version }}
+      environment: production
+      sha: ${{ needs.prepare.outputs.sha }}
+    secrets: inherit
+  publish-connector-image:
+    if: ${{ !cancelled() && !inputs.dry_run && needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true' && needs.prepare.outputs.desktop_existing != 'true' && needs.signing.result == 'success' && needs.signing.outputs.ready == 'true' && needs.artifacts.result == 'success' }}
+    needs: [prepare, signing, artifacts]
+    uses: ./.github/workflows/publish-community-image.yml
+    with:
+      image: hub.docker.visnovsky.us/library/peppy-connector
+      context: .
+      dockerfile: infra/docker/connector.Dockerfile
       tag: ${{ needs.prepare.outputs.version }}
       environment: production
       sha: ${{ needs.prepare.outputs.sha }}

@@ -43,6 +43,12 @@ docker compose -f docker-compose.yml -f infra/compose/compose.connector.yml up -
 (`registry/name@sha256:…`). Compose does not check that the value is a digest, so review the value
 yourself. Do not use a `latest` or other mutable tag.
 
+The worker is published as the signed community image
+`hub.docker.visnovsky.us/library/peppy-connector`, with an immutable `sha-<commit>` tag,
+`edge`, and stable version tags. The WhatsApp image and desktop plugin come from the
+`whatsapp-v*` releases of [mattv8/peppy-plugins](https://github.com/mattv8/peppy-plugins/releases).
+Pin the WhatsApp image by digest using the release notes.
+
 To build the image locally, add the build overlay. It tags the image `peppy-connector:local`:
 
 ```sh
