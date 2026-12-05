@@ -1269,7 +1269,7 @@ button.message-reply-context:focus-visible { outline: 2px solid var(--peppy-focu
   min-height: 0;
   display: grid;
   width: 100%;
-  max-width: 900px;
+  max-width: 1160px;
   padding: 16px;
   gap: 16px;
   color: var(--peppy-text-primary);
