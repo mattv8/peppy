@@ -11,6 +11,7 @@ import {
   installOverlayScrollbars,
   isRecipientPosition,
   NavButtons,
+  NavigationExtraItem,
   Panel,
   RecipientPanel,
   RecipientChipInput,
@@ -22,6 +23,23 @@ import {
 } from "./index";
 
 const people = [{ id: "conv-a", name: "Aurora", preview: "Hi", unread: 0 }];
+
+it("navigates to an extra rail item between notifications and settings", () => {
+  const onView = vi.fn();
+  render(<Panel activeView="conversations" onView={onView} extraItems={[{ id: "plugin:example/view", label: "Example", icon: "E" }]} />);
+  const buttons = within(screen.getByRole("navigation")).getAllByRole("button");
+  expect(buttons.map(button => button.getAttribute("data-rail-item"))).toEqual([
+    "conversations", "contacts", "notifications", "plugin:example/view", "settings",
+  ]);
+  fireEvent.click(screen.getByRole("button", { name: "Example" }));
+  expect(onView).toHaveBeenCalledWith("plugin:example/view");
+});
+
+it("requires extra rail item ids to be plugin targets", () => {
+  // @ts-expect-error extra rail items need a plugin: id
+  const item: NavigationExtraItem = { id: "example", label: "Example", icon: null };
+  expect(item.label).toBe("Example");
+});
 
 function TestComposer({ draft, onDraftChange }: { draft: string; onDraftChange(value: string): void }) {
   return <Composer attachments={[]} draft={draft} sendSupported onDraftChange={onDraftChange} onSend={() => {}} />;
@@ -336,6 +354,18 @@ describe("ConversationList interactions", () => {
     expect(onPopout).toHaveBeenCalledOnce();
     expect(onPopout).toHaveBeenCalledWith("conv-c");
     expect(onSelect).toHaveBeenCalledOnce();
+  });
+
+  it("marks a network row with its network and offers no popout", () => {
+    const network = { id: "wa-family", name: "Rivera family", preview: "Dad: Who's bringing dessert?", unread: 0, source: { kind: "network" as const, network: "whatsapp", accountId: "acct-1", label: "WhatsApp" } };
+    const { container } = render(<ConversationList conversations={[...threads, network]} selectedId="" onSelect={() => {}} onPopout={() => {}} />);
+    const marker = container.querySelector<HTMLElement>('[data-conversation-row="wa-family"] .conversation-network-marker');
+    expect(marker).toHaveAttribute("data-network-marker", "whatsapp");
+    expect(marker).toHaveAttribute("role", "img");
+    expect(marker).toHaveAttribute("aria-label", "WhatsApp");
+    expect(container.querySelector('[data-conversation-row="wa-family"] [data-popout-conversation-id]')).toBeNull();
+    expect(container.querySelector('[data-conversation-row="conv-a"] [data-popout-conversation-id]')).not.toBeNull();
+    expect(container.querySelector('[data-conversation-row="conv-a"] .conversation-network-marker')).toBeNull();
   });
 
   it("labels popout actions for the selected popout mode", () => {
@@ -1709,5 +1739,17 @@ describe("contact recipient discovery", () => {
     expect(await screen.findAllByRole("option")).toHaveLength(1);
     await act(async () => resolveOld(sol));
     expect(screen.getAllByRole("option")).toHaveLength(1);
+  });
+});
+
+describe("Composer toolbar action slot", () => {
+  it("draws supplied toolbar actions after Add attachment and never sends", () => {
+    const onSend = vi.fn();
+    render(<Composer attachments={[]} draft="" sendSupported onDraftChange={() => {}} onSend={onSend} onAddAttachment={() => {}} toolbarActionsSlot={<button type="button" data-composer-action="com.example.notes/template" aria-label="Template (Notes)">T</button>} />);
+    const toolbar = document.getElementById("composer-toolbar");
+    const buttons = Array.from(toolbar?.querySelectorAll("button") ?? []);
+    expect(buttons.map(button => button.getAttribute("aria-label"))[0]).toBe("Add attachment");
+    expect(buttons.map(button => button.getAttribute("aria-label"))[1]).toBe("Template (Notes)");
+    expect(onSend).not.toHaveBeenCalled();
   });
 });

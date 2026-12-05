@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "root": {
+    "type": "stack",
+    "gap": "medium",
+    "children": [
+      { "type": "heading", "level": 2, "text": "Notes" },
+      { "type": "text", "text": "Line one\nLine two", "tone": "neutral", "muted": true, "monospace": false },
+      { "type": "keyValue", "items": [{ "label": "Account", "value": "Work" }] },
+      {
+        "type": "row",
+        "align": "between",
+        "wrap": true,
+        "children": [
+          { "type": "badge", "text": "New", "tone": "info" },
+          { "type": "button", "id": "save", "label": "Save", "variant": "primary" }
+        ]
+      },
+      {
+        "type": "list",
+        "items": [
+          { "id": "a", "title": "Alpha", "subtitle": "Sub", "trailing": "3", "badge": { "text": "1", "tone": "success" }, "actionId": "open" }
+        ]
+      },
+      {
+        "type": "table",
+        "columns": [{ "id": "name", "label": "Name" }, { "id": "count", "label": "Count", "align": "end" }],
+        "rows": [{ "id": "r1", "cells": { "name": "A", "count": "2" } }]
+      },
+      {
+        "type": "form",
+        "id": "f",
+        "submitLabel": "Send",
+        "children": [
+          { "type": "textInput", "id": "note", "label": "Note", "multiline": true, "maxLength": 500 },
+          { "type": "select", "id": "kind", "label": "Kind", "options": [{ "value": "a", "label": "A" }], "value": "a" },
+          { "type": "switch", "id": "pin", "label": "Pin", "checked": false, "description": "Keep on top" }
+        ]
+      },
+      { "type": "link", "url": "https://example.com/help", "label": "Help" },
+      { "type": "image", "src": "assets/chart.png", "alt": "Chart", "width": 320, "height": 200 },
+      { "type": "divider" },
+      { "type": "empty", "title": "Nothing here", "text": "Try again" }
+    ]
+  }
+}

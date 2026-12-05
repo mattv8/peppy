@@ -30,8 +30,21 @@ import type {
   WebhookView,
   DiagnosticsExportResult,
   DiagnosticsState,
+  InstallPreview,
+  PluginActionRequest,
+  PluginActionResult,
+  PluginRenderResult,
+  PluginSummary,
+  PluginSurfaceRequest,
+  UiNode,
+  UiTree,
 } from "@peppy/desktop-ui/bridge-contracts";
 import type { DesktopBridge } from "./bridge";
+import type { ConnectorAccount, ConnectorLoginFlow, ConnectorsStatusView, LoginField, LoginStep } from "@peppy/desktop-ui/bridge-contracts";
+import { currentFixtureScenario } from "./fixtureScenarios";
+import { FIXTURE_PLUGIN_ICONS } from "./fixturePluginIcons";
+import { FIXTURE_TRANSLATIONS } from "./fixtureTranslations";
+import { FIXTURE_WHATSAPP_CHAT_INFO_TREES, FIXTURE_WHATSAPP_NO_CONVERSATION_TREE, FIXTURE_WHATSAPP_NOT_WHATSAPP_TREE, FIXTURE_WHATSAPP_VIEW_TREE } from "./fixturePluginContent";
 import { canonicalRecipientAddress } from "@peppy/desktop-ui";
 import { fixtureRcsMediaMessages } from "./rcsMediaFixtures";
 import { quoteExcerpt } from "../replies/excerpt";
@@ -139,7 +152,7 @@ export function mergeFixtureConversation(from: string, to: string): () => void {
   };
 }
 
-const fixtureSnapshot: DesktopSnapshot = { writesPaused: false, version: "1", mode: "fixture", connection: { state: "connected", origin: "https://push.example.com" }, encryption: { state: "unlocked" }, gateways: [{ id: "gateway-pixel8", name: "Pixel 8", simId: "sim-1", online: true, simulated: true, supportsSms: true, supportsMms: true, availability: "unknown", settingUp: false, wakeRoute: false, mmsContentVersion: 2, mmsMaxBytes: 300 * 1024, mmsLimitSource: "fallback", mmsMaxRecipients: 20 }], conversations: ([{ id: "conv-aurora", name: "Aurora Chen", preview: "Can you send over the estimate?", unread: 2, messages: fixtureMessages }, { id: "conv-river", name: "River Park", preview: "Attachment received", unread: 0, participants: ["River Park", "Mina Torres"], messages: [{ id: "message-river-1", revision: "1", sender: "other", body: "Attachment received", timestamp: "1788348060000", transport: "mms", subject: "Estimate", attachments: [{ id: "attachment-river-1", name: "estimate.pdf", mediaType: "application/pdf", byteSize: 182000, state: "ready", transfer: "download", retryable: true }] }] }, { id: "conv-short-code", name: "5556", preview: "Short code", unread: 0, messages: [] }, { id: "conv-unresolved-number", name: "+18015551234", preview: "Unresolved number", unread: 0, participants: ["+18015551234"], messages: [] }, { id: "conv-group-numbers", name: "+18015551234, +15555550199", preview: "Group conversation", unread: 0, participants: ["+18015551234", "+15555550199"], messages: [] }] satisfies FixtureConversationInput[]).map(fixtureConversation), activeConversationId: "conv-aurora", draft: undefined, head: { enabled: true, capability: "supported" }, deviceRole: "owner", pendingCount: 1, quarantineCount: 0, notifications: [{ target: { sourceDeviceId: "gateway-pixel8", notificationKey: "chat-42", lifetime: "1" }, packageName: "com.example.chat", appName: "Chat", appIconPngBase64: fixtureChatNotificationIcon, title: "Morgan", text: "Are we still meeting after lunch?", postedAt: Date.now() - 120000, dismissible: true, seen: false, dismissalPending: false }, { target: { sourceDeviceId: "gateway-pixel8", notificationKey: "chat-43", lifetime: "1" }, packageName: "com.example.chat", appName: "Chat", appIconPngBase64: fixtureChatNotificationIcon, title: "Verification", text: "Your verification code is 839201.", oneTimeCode: "839201", postedAt: Date.now() - 180000, dismissible: true, seen: false, dismissalPending: false }, { target: { sourceDeviceId: "gateway-pixel8", notificationKey: "mail-7", lifetime: "1" }, packageName: "com.example.mail", appName: "Mail", appIconPngBase64: fixtureMailNotificationIcon, title: "Project update", text: "A detailed update is ready for your review.", postedAt: Date.now() - 3600000, dismissible: true, seen: false, dismissalPending: false }], appFilters: [], notificationPreferences: { messageBanners: true, mirroredBanners: true, preview: "full", muteWithHeads: true }, notificationDismissalBlocks: [] };
+const fixtureSnapshot: DesktopSnapshot = { writesPaused: false, version: "1", mode: "fixture", sessionScopeId: "fixture-session", connection: { state: "connected", origin: "https://push.example.com" }, encryption: { state: "unlocked" }, gateways: [{ id: "gateway-pixel8", name: "Pixel 8", simId: "sim-1", online: true, simulated: true, supportsSms: true, supportsMms: true, availability: "unknown", settingUp: false, wakeRoute: false, mmsContentVersion: 2, mmsMaxBytes: 300 * 1024, mmsLimitSource: "fallback", mmsMaxRecipients: 20 }], conversations: ([{ id: "conv-aurora", name: "Aurora Chen", preview: "Can you send over the estimate?", unread: 2, messages: fixtureMessages }, { id: "conv-river", name: "River Park", preview: "Attachment received", unread: 0, participants: ["River Park", "Mina Torres"], messages: [{ id: "message-river-1", revision: "1", sender: "other", body: "Attachment received", timestamp: "1788348060000", transport: "mms", subject: "Estimate", attachments: [{ id: "attachment-river-1", name: "estimate.pdf", mediaType: "application/pdf", byteSize: 182000, state: "ready", transfer: "download", retryable: true }] }] }, { id: "conv-short-code", name: "5556", preview: "Short code", unread: 0, messages: [] }, { id: "conv-unresolved-number", name: "+18015551234", preview: "Unresolved number", unread: 0, participants: ["+18015551234"], messages: [] }, { id: "conv-group-numbers", name: "+18015551234, +15555550199", preview: "Group conversation", unread: 0, participants: ["+18015551234", "+15555550199"], messages: [] }] satisfies FixtureConversationInput[]).map(fixtureConversation), activeConversationId: "conv-aurora", draft: undefined, head: { enabled: true, capability: "supported" }, deviceRole: "owner", pendingCount: 1, quarantineCount: 0, notifications: [{ target: { sourceDeviceId: "gateway-pixel8", notificationKey: "chat-42", lifetime: "1" }, packageName: "com.example.chat", appName: "Chat", appIconPngBase64: fixtureChatNotificationIcon, title: "Morgan", text: "Are we still meeting after lunch?", postedAt: Date.now() - 120000, dismissible: true, seen: false, dismissalPending: false }, { target: { sourceDeviceId: "gateway-pixel8", notificationKey: "chat-43", lifetime: "1" }, packageName: "com.example.chat", appName: "Chat", appIconPngBase64: fixtureChatNotificationIcon, title: "Verification", text: "Your verification code is 839201.", oneTimeCode: "839201", postedAt: Date.now() - 180000, dismissible: true, seen: false, dismissalPending: false }, { target: { sourceDeviceId: "gateway-pixel8", notificationKey: "mail-7", lifetime: "1" }, packageName: "com.example.mail", appName: "Mail", appIconPngBase64: fixtureMailNotificationIcon, title: "Project update", text: "A detailed update is ready for your review.", postedAt: Date.now() - 3600000, dismissible: true, seen: false, dismissalPending: false }], appFilters: [], notificationPreferences: { messageBanners: true, mirroredBanners: true, preview: "full", muteWithHeads: true }, notificationDismissalBlocks: [] };
 fixtureSnapshot.notifications.push(
   { target: { sourceDeviceId: "gateway-pixel8", notificationKey: "slack-1", lifetime: "1" }, packageName: "com.slack", appName: "Slack", title: "Design", text: "Alex mentioned you in #product.", postedAt: Date.now() - 900000, dismissible: true, seen: false, dismissalPending: false },
   { target: { sourceDeviceId: "gateway-work", notificationKey: "calendar-1", lifetime: "1" }, packageName: "com.google.android.calendar", appName: "Calendar", title: "Planning session", text: "Starts tomorrow at 9:00 AM.", postedAt: Date.now() - 26 * 60 * 60 * 1000, dismissible: true, seen: true, dismissalPending: false },
@@ -489,6 +502,370 @@ export function resetFixtureDiagnosticsForTests(): void {
 }
 let fixtureNotificationPersistence: NotificationPersistence = { seconds: 5 };
 let fixtureNotificationQuickReply = false;
+// Connected apps (ux.md §7–§8): a ready WhatsApp connector with one connected and one bad-credentials account.
+const fixtureWhatsAppNetwork = { id: "whatsapp", name: "WhatsApp", sendSupported: false };
+const fixtureConnectorDeviceId = "11111111-2222-4333-8444-555555555555";
+const FIXTURE_WAITING_DEVICES = [
+  { id: "22222222-3333-4444-8555-666666666661", name: "Pixel 8" },
+  { id: "22222222-3333-4444-8555-666666666662", name: "Peppy MCP" },
+];
+/** Sign-in flows the fixture offers only for `?signin=choose`; the public status DTO has none yet. */
+const FIXTURE_WHATSAPP_FLOWS: ConnectorLoginFlow[] = [
+  { id: "qr", kind: "qr", label: "Scan a QR code" },
+  { id: "code", kind: "code", label: "Use a pairing code" },
+  { id: "input", kind: "input", label: "Phone and password" },
+];
+let fixtureConnectorAccounts: ConnectorAccount[] = [
+  { network: "whatsapp", accountId: "wa-alex", displayName: "Alex Rivera", state: "connected" },
+  { network: "whatsapp", accountId: "wa-rivera-bakery", displayName: "Rivera Bakery", state: "bad_credentials" },
+];
+let fixtureConnector: { enabled: boolean; registered: boolean } | undefined;
+/** The consent-error and not-configured scenarios start with the connector off, so Turn on is what fails. Set on first use, not at import. */
+const fixtureConnectorState = () => {
+  if (!fixtureConnector) {
+    const { connector } = currentFixtureScenario();
+    const enabled = connector !== "consent-error" && connector !== "not-configured";
+    fixtureConnector = { enabled, registered: enabled };
+  }
+  return fixtureConnector;
+};
+const fixtureConnectorStatus = (): ConnectorsStatusView => {
+  const scenario = currentFixtureScenario().connector;
+  const { enabled, registered } = fixtureConnectorState();
+  return {
+    available: scenario !== "not-configured",
+    workerReachable: true,
+    enabled,
+    ...(enabled ? { deviceId: fixtureConnectorDeviceId } : {}),
+    networks: [{ ...fixtureWhatsAppNetwork, loginFlows: currentFixtureScenario().signin === "choose" ? FIXTURE_WHATSAPP_FLOWS : [] }],
+    status: scenario === "waiting" ? "waiting_for_devices" : scenario === "readonly" ? "paused" : "ready",
+    waitingDevices: scenario === "waiting" ? FIXTURE_WAITING_DEVICES : [],
+    registered,
+  };
+};
+
+type FixtureLoginStep = { atMs: number; step: LoginStep };
+type FixtureLogin = { network: string; startedAt: number; cancelled: boolean; awaitingInput: boolean; steps: FixtureLoginStep[] };
+const fixtureLogins = new Map<string, FixtureLogin>();
+let fixtureLoginCount = 0;
+/** Which script a start plays: `?signin=` forces one; `choose` follows the flow picked; otherwise QR. */
+const fixtureLoginKind = (flow: string): "qr" | "code" | "input" | "failed" => {
+  const { signin } = currentFixtureScenario();
+  if (signin && signin !== "choose") return signin;
+  return flow === "code" || flow === "input" ? flow : "qr";
+};
+const FIXTURE_INPUT_FIELDS: LoginField[] = [{ id: "phone", label: "Phone number", kind: "phone", maxLength: 20, secret: false }];
+/** Each step becomes visible at its `atMs` after the start; after a user-input step, the timing starts at the input. */
+const fixtureLoginScript = (kind: "qr" | "code" | "input" | "failed", loginNumber: number): FixtureLoginStep[] => {
+  const expiresAt = new Date(Date.now() + 60_000).toISOString();
+  const finish: FixtureLoginStep[] = [
+    { atMs: 1_500, step: { type: "wait" } },
+    { atMs: 3_000, step: { type: "complete", accountId: `wa-morgan-${loginNumber}`, displayName: "Morgan Lee" } },
+  ];
+  switch (kind) {
+    case "code": return [{ atMs: 0, step: { type: "display_code", code: "ABCD1234", expiresAt } }, ...finish];
+    case "input": return [{ atMs: 0, step: { type: "user_input", fields: FIXTURE_INPUT_FIELDS, submitLabel: "Continue" } }, ...finish];
+    case "failed": return [{ atMs: 0, step: { type: "failed", code: "expired" } }];
+    case "qr": return [{ atMs: 0, step: { type: "display_qr", data: `fixture-whatsapp-login-${loginNumber}`, expiresAt } }, ...finish];
+  }
+};
+
+const fixtureMessageTime = (minutes: number) => String(1788434000000 + minutes * 60_000);
+/** WhatsApp conversations for fixture mode: a direct chat with a reaction and a reply, and a group with placeholders. */
+export const fixtureWhatsAppConversations: ConversationView[] = [
+  fixtureConversation({
+    id: "conv-wa-ana",
+    name: "Ana Ruiz",
+    preview: "Perfect, I'll bring the flour.",
+    unread: 2,
+    source: { kind: "network", network: "whatsapp", accountId: "wa-alex", label: "WhatsApp", accountState: "connected", accountLabel: "Alex Rivera" },
+    messages: [
+      { id: "message-wa-ana-1", revision: "1", sender: "other", body: "Are we still on for Saturday?", timestamp: fixtureMessageTime(0), attachments: [], network: "whatsapp" },
+      { id: "message-wa-ana-2", revision: "1", sender: "self", body: "Yes! Same place as last time.", timestamp: fixtureMessageTime(2), attachments: [], network: "whatsapp" },
+      { id: "message-wa-ana-3", revision: "1", sender: "other", body: "Can you bring the flour this time?", timestamp: fixtureMessageTime(4), attachments: [], network: "whatsapp", reactions: [{ emoji: "👍", actors: [{ self: true }] }] },
+      { id: "message-wa-ana-4", revision: "1", sender: "other", body: "Perfect, I'll bring the flour.", timestamp: fixtureMessageTime(6), attachments: [], network: "whatsapp", replyTo: { messageId: "message-wa-ana-2", sender: "self", excerpt: "Yes! Same place as last time.", available: true } },
+    ],
+  }),
+  fixtureConversation({
+    id: "conv-wa-weekend",
+    name: "Weekend plans",
+    preview: "I can bring them.",
+    unread: 5,
+    participants: ["Ben Okafor", "Mina Torres"],
+    source: { kind: "network", network: "whatsapp", accountId: "wa-alex", label: "WhatsApp", accountState: "connected", accountLabel: "Alex Rivera" },
+    messages: [
+      { id: "message-wa-group-1", revision: "1", sender: "other", senderAddress: "wa-ben", senderName: "Ben Okafor", body: "Who has the folding chairs?", timestamp: fixtureMessageTime(10), attachments: [], network: "whatsapp" },
+      { id: "message-wa-group-2", revision: "1", sender: "other", senderAddress: "wa-mina", senderName: "Mina Torres", body: "", timestamp: fixtureMessageTime(12), attachments: [], network: "whatsapp", networkPlaceholder: "disappearing" },
+      { id: "message-wa-group-3", revision: "1", sender: "other", senderAddress: "wa-mina", senderName: "Mina Torres", body: "", timestamp: fixtureMessageTime(13), attachments: [], network: "whatsapp", networkPlaceholder: "view_once" },
+      { id: "message-wa-group-4", revision: "1", sender: "self", body: "I can bring them.", timestamp: fixtureMessageTime(15), attachments: [], network: "whatsapp", replyTo: { messageId: "message-wa-group-1", sender: "other", senderAddress: "wa-ben", senderName: "Ben Okafor", excerpt: "Who has the folding chairs?", available: true } },
+    ],
+  }),
+  fixtureConversation({
+    id: "conv-wa-bakery",
+    name: "Bakery orders",
+    preview: "Thanks, see you Monday.",
+    unread: 0,
+    source: { kind: "network", network: "whatsapp", accountId: "wa-rivera-bakery", label: "WhatsApp", accountState: "logged_out", accountLabel: "Rivera Bakery" },
+    messages: [
+      { id: "message-wa-bakery-1", revision: "1", sender: "other", body: "Can you confirm Monday's order?", timestamp: fixtureMessageTime(20), attachments: [], network: "whatsapp" },
+      { id: "message-wa-bakery-2", revision: "1", sender: "self", body: "Thanks, see you Monday.", timestamp: fixtureMessageTime(22), attachments: [], network: "whatsapp" },
+    ],
+  }),
+];
+
+// Merged after the carrier conversations; the UI orders the list by activity, as it does for carrier rows.
+/** Puts each WhatsApp row after an anchor carrier row, so the inbox reads in native order (Ana second). */
+const placeAfter = (anchorId: string, conversation: ConversationView) => {
+  const index = fixtureSnapshot.conversations.findIndex(item => item.id === anchorId);
+  fixtureSnapshot.conversations.splice(index + 1, 0, conversation);
+};
+const [fixtureWhatsAppAna, fixtureWhatsAppWeekend, fixtureWhatsAppBakery] = fixtureWhatsAppConversations;
+placeAfter("conv-aurora", fixtureWhatsAppAna!);
+placeAfter("conv-group-numbers", fixtureWhatsAppWeekend!);
+placeAfter("conv-rcs-media", fixtureWhatsAppBakery!);
+
+// Sample plugins for fixture mode: one of each surface, one stopped, one off, one that needs approval (ux.md §13 item 6).
+const FIXTURE_PLUGIN_TIME = "2026-11-03T12:00:00Z";
+const fixturePluginHash = (digit: string) => digit.repeat(64);
+const fixturePlugin = (overrides: Partial<PluginSummary> & Pick<PluginSummary, "id" | "name" | "version">): PluginSummary => ({
+  state: "enabled",
+  permissions: [],
+  origins: [],
+  contributes: {},
+  installedAt: FIXTURE_PLUGIN_TIME,
+  updatedAt: FIXTURE_PLUGIN_TIME,
+  treeHash: fixturePluginHash("0"),
+  ...overrides,
+});
+const fixturePlugins: PluginSummary[] = [
+  fixturePlugin({
+    id: "com.example.notes",
+    name: "Conversation notes",
+    version: "1.2.0",
+    author: "Example Labs",
+    iconDataUrl: FIXTURE_PLUGIN_ICONS.notes,
+    description: "Keep private notes and reply templates for each conversation.",
+    permissions: ["conversations:list", "messages:read:open", "storage"],
+    origins: ["https://api.notes.example"],
+    contributes: {
+      views: [{ id: "inbox", title: "All notes", icon: "notebook-pen" }],
+      conversationTabs: [{ id: "notes", title: "Notes" }],
+      composerActions: [{ id: "templates", title: "Templates", icon: "file-text" }],
+      settings: { title: "Conversation notes" },
+    },
+    treeHash: fixturePluginHash("1"),
+  }),
+  fixturePlugin({
+    id: "com.example.translate",
+    name: "Translate",
+    version: "0.5.0",
+    description: "Translate a message into your language.",
+    iconDataUrl: FIXTURE_PLUGIN_ICONS.translate,
+    origins: ["https://translate.example"],
+    contributes: { messageActions: [{ id: "translate", title: "Translate", icon: "languages" }] },
+    treeHash: fixturePluginHash("2"),
+  }),
+  fixturePlugin({
+    id: "pro.peppy.whatsapp",
+    name: "WhatsApp",
+    version: "0.1.0",
+    author: "Peppy",
+    description: "Lists your WhatsApp conversations and shows chat info for them.",
+    iconDataUrl: FIXTURE_PLUGIN_ICONS.whatsapp,
+    permissions: ["conversations:list", "messages:read:open"],
+    contributes: {
+      views: [{ id: "whatsapp", title: "WhatsApp", icon: "message-circle" }],
+      conversationTabs: [{ id: "chat-info", title: "Chat info" }],
+    },
+    treeHash: fixturePluginHash("3"),
+  }),
+  fixturePlugin({
+    id: "org.sample.digest",
+    name: "Weekly digest",
+    version: "2.0.1",
+    author: "Sample Org",
+    iconDataUrl: FIXTURE_PLUGIN_ICONS.digest,
+    state: "stopped",
+    stopReason: "timeout",
+    permissions: ["messages:read:all"],
+    contributes: { views: [{ id: "digest", title: "Digest", icon: "calendar" }] },
+    treeHash: fixturePluginHash("4"),
+  }),
+  fixturePlugin({
+    id: "org.sample.quickreplies",
+    name: "Quick replies",
+    version: "0.9.0",
+    description: "Short answers you can add to a message with one click.",
+    iconDataUrl: FIXTURE_PLUGIN_ICONS.quickReplies,
+    state: "disabled",
+    treeHash: fixturePluginHash("5"),
+  }),
+  fixturePlugin({
+    id: "org.sample.contacts",
+    name: "Contact import",
+    version: "0.3.0",
+    description: "Imports contacts from a CSV file.",
+    iconDataUrl: FIXTURE_PLUGIN_ICONS.contacts,
+    state: "needs_approval",
+    permissions: ["contacts:read"],
+    treeHash: fixturePluginHash("6"),
+  }),
+];
+const clonePlugin = (plugin: PluginSummary): PluginSummary => structuredClone(plugin);
+
+const fixturePluginPackage = (plugin: PluginSummary, kind: InstallPreview["kind"], overrides: Partial<InstallPreview> = {}): InstallPreview => ({
+  previewId: "",
+  kind,
+  manifest: { id: plugin.id, name: plugin.name, version: plugin.version, apiVersion: 1, author: plugin.author, description: plugin.description, main: "main.js", permissions: plugin.permissions, origins: plugin.origins, contributes: plugin.contributes },
+  fileCount: 4,
+  byteSize: 48_000,
+  treeHash: plugin.treeHash,
+  added: { permissions: [], origins: [], contributions: [] },
+  removed: { permissions: [], origins: [], contributions: [] },
+  requiresApproval: kind === "new",
+  warnings: ["unsigned"],
+  ...overrides,
+});
+const fixtureNewTables = fixturePlugin({ id: "org.sample.tables", name: "Table tools", version: "1.0.0", author: "Sample Org", description: "Sort and total tables that appear in messages.", permissions: ["messages:read:open"], contributes: { views: [{ id: "tables", title: "Tables" }] }, treeHash: fixturePluginHash("7") });
+const fixtureNotesUpdate = fixturePlugin({ ...fixturePlugins[0], version: "1.3.0", permissions: [...fixturePlugins[0].permissions, "media:read"], treeHash: fixturePluginHash("8") });
+/** A package chosen as a ZIP file; folder picks never return it. */
+const fixtureZipPackage = fixturePluginPackage(fixturePlugin({ id: "org.sample.archive", name: "Archive tools", version: "0.4.0", author: "Sample Org", description: "Browse and export archived conversations.", permissions: ["conversations:list"], treeHash: fixturePluginHash("9") }), "new", { fileCount: 6 });
+const fixturePickCycle = [
+  (): InstallPreview => fixturePluginPackage(fixtureNewTables, "new"),
+  (): InstallPreview => fixturePluginPackage(fixtureNotesUpdate, "update", {
+    requiresApproval: true,
+    current: { version: fixturePlugins[0].version, permissions: fixturePlugins[0].permissions, origins: fixturePlugins[0].origins, contributes: fixturePlugins[0].contributes },
+    added: { permissions: ["media:read"], origins: [], contributions: [] },
+  }),
+  (): InstallPreview => fixturePluginPackage(fixturePlugins[0], "same", { current: { version: fixturePlugins[0].version, permissions: fixturePlugins[0].permissions, origins: fixturePlugins[0].origins, contributes: fixturePlugins[0].contributes } }),
+];
+let fixturePickIndex = 0;
+const fixturePendingPreviews = new Map<string, InstallPreview>();
+let fixturePreviewSequence = 0;
+
+const fixtureTree = (root: UiNode): UiTree => ({ version: 1, root });
+const fixtureFindPlugin = (id: string): PluginSummary => {
+  const plugin = fixturePlugins.find(candidate => candidate.id === id);
+  if (!plugin) throw fixtureError("plugin-not-found", "Plugin not found.");
+  return plugin;
+};
+
+type FixturePluginFailure = Exclude<PluginRenderResult, { status: "ok" }>;
+/** The plugins that the `?plugins=` scenarios break. */
+const FIXTURE_BROKEN_PLUGIN_IDS: ReadonlySet<string> = new Set(["com.example.notes", "com.example.translate"]);
+/** The failure a `?plugins=` scenario gives a render or action call, or undefined when the call should work. */
+function fixturePluginScenarioFailure(pluginId: string): FixturePluginFailure | undefined {
+  const { plugins } = currentFixtureScenario();
+  if (!plugins || !FIXTURE_BROKEN_PLUGIN_IDS.has(pluginId)) return undefined;
+  if (plugins === "stopped") return { status: "stopped", reason: "timeout" };
+  return { status: "error", code: "handler_threw", message: "The plugin stopped with an error." };
+}
+
+/** Chat info as the WhatsApp companion draws it: the trees were captured from its main.js. */
+function fixtureWhatsAppChatInfoTree(conversationId: string | undefined): UiTree {
+  if (conversationId === undefined) return FIXTURE_WHATSAPP_NO_CONVERSATION_TREE;
+  return FIXTURE_WHATSAPP_CHAT_INFO_TREES[conversationId] ?? FIXTURE_WHATSAPP_NOT_WHATSAPP_TREE;
+}
+
+function fixturePluginRender(request: PluginSurfaceRequest): PluginRenderResult {
+  const plugin = fixturePlugins.find(candidate => candidate.id === request.pluginId);
+  if (!plugin) return { status: "error", code: "not_found", message: "" };
+  if (plugin.state === "disabled" || plugin.state === "needs_approval") return { status: "error", code: "not_enabled", message: "" };
+  if (plugin.state === "stopped") return { status: "stopped", reason: plugin.stopReason ?? "timeout" };
+  const scenarioFailure = fixturePluginScenarioFailure(plugin.id);
+  if (scenarioFailure) return scenarioFailure;
+  const key = `${request.surface.kind}:${request.surface.id}`;
+  switch (`${plugin.id}|${key}`) {
+    case "com.example.notes|view:inbox":
+      return { status: "ok", tree: fixtureTree({ type: "stack", gap: "medium", children: [
+        { type: "heading", level: 2, text: "All notes" },
+        { type: "text", text: "14 notes saved in your conversations.", muted: true },
+        { type: "list", items: [{ id: "note-pickup", title: "Pickup times", subtitle: "Aurora", trailing: "Today" }, { id: "note-gate", title: "Gate code", subtitle: "Sam", trailing: "Mon" }] },
+        { type: "button", id: "new-note", label: "New note", variant: "primary" },
+      ] }) };
+    case "com.example.notes|conversationTab:notes":
+      return { status: "ok", tree: fixtureTree({ type: "stack", children: [
+        { type: "textInput", id: "note-body", label: "New note", value: "Allergic to peanuts. Prefers texts after 5pm.", placeholder: "Only you can see notes.", multiline: true },
+        { type: "row", gap: "small", children: [
+          { type: "button", id: "save-note", label: "Save note", variant: "primary" },
+          { type: "button", id: "clear-note", label: "Clear", variant: "secondary" },
+        ] },
+        { type: "divider" },
+        { type: "heading", level: 3, text: "Saved notes" },
+        { type: "list", items: [{ id: "note-birthday", title: "Birthday is March 14", subtitle: "Added Nov 2" }, { id: "note-lucia", title: "Works at Lucia's on weekends", subtitle: "Added Oct 19" }] },
+      ] }) };
+    case "com.example.notes|composerAction:templates":
+      return { status: "ok", tree: fixtureTree({ type: "stack", children: [
+        { type: "list", items: [
+          { id: "template-running-late", title: "Running late", subtitle: "I'm running about 10 minutes late, sorry!", actionId: "insert-template" },
+          { id: "template-address", title: "Address", subtitle: "Lucia's, 418 Harbor Street, Suite 2", actionId: "insert-template" },
+          { id: "template-call", title: "Call later", subtitle: "Can't talk right now. I'll call you after 6.", actionId: "insert-template" },
+        ] },
+        { type: "text", text: "Choosing a template adds it to your message. You still press Send.", muted: true },
+      ] }) };
+    case "com.example.notes|settings:settings":
+      return { status: "ok", tree: fixtureTree({ type: "stack", gap: "small", children: [
+        { type: "switch", id: "show-count", label: "Show note count on the Notes tab", checked: true },
+        { type: "select", id: "sort", label: "Sort notes", value: "newest", options: [{ value: "newest", label: "Newest first" }, { value: "oldest", label: "Oldest first" }] },
+        { type: "text", text: "Notes stay on this computer. 14 notes saved.", muted: true },
+      ] }) };
+    case "pro.peppy.whatsapp|view:whatsapp":
+      return { status: "ok", tree: structuredClone(FIXTURE_WHATSAPP_VIEW_TREE) };
+    case "pro.peppy.whatsapp|conversationTab:chat-info":
+      return { status: "ok", tree: structuredClone(fixtureWhatsAppChatInfoTree(request.conversationId)) };
+    case "org.sample.digest|view:digest":
+      return { status: "ok", tree: fixtureTree({ type: "text", text: "Digest" }) };
+    default:
+      return { status: "error", code: "not_found", message: "" };
+  }
+}
+
+/** The translate action shows the message it was opened on: its body, its language pair and a fixture translation. */
+function fixtureTranslateResult(messageId: string | undefined, copy: boolean): PluginActionResult {
+  const translation = messageId === undefined ? undefined : FIXTURE_TRANSLATIONS[messageId];
+  const body = fixtureSnapshot.conversations.flatMap(conversation => conversation.messages).find(message => message.id === messageId)?.body;
+  if (!translation || body === undefined) return { status: "ok", result: { kind: "notice", tone: "info", text: "This message can't be translated in the fixture." } };
+  if (copy) return { status: "ok", result: { kind: "copy", text: translation.text } };
+  return { status: "ok", result: { kind: "render", tree: fixtureTree({ type: "stack", children: [
+    { type: "text", text: `${translation.from} to ${translation.to}`, muted: true },
+    { type: "text", text: body, muted: true },
+    { type: "text", text: translation.text },
+    { type: "row", children: [{ type: "button", id: "copy", label: "Copy", variant: "secondary" }] },
+  ] }) } };
+}
+
+function fixturePluginAction(request: PluginActionRequest): PluginActionResult {
+  const failure = fixturePluginScenarioFailure(request.pluginId);
+  if (failure) return failure;
+  const key = `${request.pluginId}|${request.surface.kind}:${request.surface.id}`;
+  const click = request.event?.type === "click" ? request.event : undefined;
+  const itemId = click?.itemId;
+  if (key === "com.example.notes|composerAction:templates" && itemId === "template-running-late") return { status: "ok", result: { kind: "insert", text: "I'm running about 10 minutes late, sorry!" } };
+  if (key === "com.example.notes|composerAction:templates" && itemId === "template-address") return { status: "ok", result: { kind: "insert", text: "Lucia's, 418 Harbor Street, Suite 2" } };
+  if (key === "com.example.notes|composerAction:templates" && itemId === "template-call") return { status: "ok", result: { kind: "insert", text: "Can't talk right now. I'll call you after 6." } };
+  if (key === "com.example.notes|conversationTab:notes") return { status: "ok", result: { kind: "notice", tone: "info", text: "Note saved." } };
+  if (key === "com.example.translate|messageAction:translate") return fixtureTranslateResult(request.messageId, click?.id === "copy");
+  // The WhatsApp view opens a conversation the way the companion does: only one it still lists as WhatsApp.
+  if (key === "pro.peppy.whatsapp|view:whatsapp" && click?.id === "open-conversation" && itemId !== undefined) {
+    if (fixtureWhatsAppConversations.some(conversation => conversation.id === itemId)) return { status: "ok", result: { kind: "open", conversationId: itemId } };
+    return { status: "ok", result: { kind: "notice", tone: "warning", text: "That WhatsApp conversation is no longer available." } };
+  }
+  return { status: "ok", result: { kind: "none" } };
+}
+
+function fixturePluginInstall(previewId: string): PluginSummary {
+  const preview = fixturePendingPreviews.get(previewId);
+  if (!preview) throw fixtureError("plugin-preview-expired", "This preview expired.");
+  fixturePendingPreviews.delete(previewId);
+  const { manifest } = preview;
+  const index = fixturePlugins.findIndex(plugin => plugin.id === manifest.id);
+  if (preview.kind === "same") return clonePlugin(fixturePlugins[index]);
+  const installed = fixturePlugin({ id: manifest.id, name: manifest.name, version: manifest.version, author: manifest.author, description: manifest.description, permissions: manifest.permissions, origins: manifest.origins, contributes: manifest.contributes, treeHash: preview.treeHash, state: index === -1 ? "enabled" : fixturePlugins[index].state });
+  if (index === -1) fixturePlugins.push(installed);
+  else fixturePlugins[index] = { ...fixturePlugins[index], ...installed, installedAt: fixturePlugins[index].installedAt };
+  return clonePlugin(installed);
+}
+
 export const fixtureBridge: DesktopBridge = {
   load_state: async (conversationId, historyFromMessageId, options) => {
     const redirectedTo = conversationId ? fixtureRedirects.get(conversationId) : undefined;
@@ -753,7 +1130,7 @@ export const fixtureBridge: DesktopBridge = {
   subscribe_lifecycle_finished: () => () => undefined,
   acknowledge_lifecycle: async () => undefined,
   window: async () => undefined,
-  list_devices: async () => ({ currentDeviceId: "device-desktop", devices: fixtureDevices.map(device => ({ ...device })) }),
+  list_devices: async () => ({ currentDeviceId: "device-desktop", devices: fixtureDevices.map(device => ({ ...device, ...(currentFixtureScenario().connector === "not-owner" && device.id === "device-desktop" ? { role: "device" } : {}) })) }),
   rename_device: async (deviceId, name) => {
     const device = fixtureDevices.find(item => item.id === deviceId);
     if (!device) throw fixtureError("device_not_found", "This device is no longer enrolled.");
@@ -903,6 +1280,82 @@ export const fixtureBridge: DesktopBridge = {
   enrollment_computer_status: async () => ({ stage: "computer_waiting", qrPayload: "fixture-computer-qr", awaitingOwner: true, computerClaimant: true }),
   enrollment_confirm_computer: async () => ({ stage: "computer_finishing", awaitingOwner: false, computerClaimant: true }),
   enrollment_cancel_computer: async () => undefined,
+  plugins_list: async () => fixturePlugins.map(clonePlugin),
+  plugin_pick_package: async source => {
+    const preview = source === "zip" ? structuredClone(fixtureZipPackage) : fixturePickCycle[fixturePickIndex++ % fixturePickCycle.length]();
+    const previewId = `fixture-plugin-preview-${++fixturePreviewSequence}`;
+    const withId = { ...preview, previewId };
+    fixturePendingPreviews.set(previewId, withId);
+    return structuredClone(withId);
+  },
+  plugin_install: async previewId => fixturePluginInstall(previewId),
+  plugin_set_enabled: async (id, enabled) => {
+    const plugin = fixtureFindPlugin(id);
+    if (plugin.state !== "needs_approval") plugin.state = enabled ? (plugin.state === "disabled" ? "enabled" : plugin.state) : "disabled";
+    return clonePlugin(plugin);
+  },
+  plugin_reload: async id => {
+    const plugin = fixtureFindPlugin(id);
+    if (plugin.state === "stopped") {
+      plugin.state = "enabled";
+      delete plugin.stopReason;
+    }
+    return clonePlugin(plugin);
+  },
+  plugin_remove: async id => {
+    const index = fixturePlugins.findIndex(plugin => plugin.id === id);
+    if (index < 0) throw fixtureError("plugin-not-found", "Plugin not found.");
+    fixturePlugins.splice(index, 1);
+  },
+  plugin_render: async request => fixturePluginRender(request),
+  plugin_action: async request => fixturePluginAction(request),
+  connectors_status: async () => {
+    if (currentFixtureScenario().connector === "load-error") throw fixtureError("connector-unavailable", "Connected apps can't be checked right now.");
+    return fixtureConnectorStatus();
+  },
+  connector_enable: async () => {
+    if (currentFixtureScenario().connector === "consent-error") throw fixtureError("connector-enable-failed", "Connected apps couldn't be turned on.");
+    Object.assign(fixtureConnectorState(), { enabled: true, registered: true });
+    return fixtureConnectorStatus();
+  },
+  connector_disable: async () => { Object.assign(fixtureConnectorState(), { enabled: false, registered: false }); return fixtureConnectorStatus(); },
+  connector_login_start: async ({ network, flow }) => {
+    if (network !== fixtureWhatsAppNetwork.id) throw fixtureError("connector-unknown-network", "That network isn't available.");
+    if ([...fixtureLogins.values()].some(login => !login.cancelled)) throw fixtureError("login_active", "A sign-in is already open.");
+    fixtureLoginCount += 1;
+    const loginId = `fixture-login-${fixtureLoginCount}`;
+    const steps = fixtureLoginScript(fixtureLoginKind(flow), fixtureLoginCount);
+    fixtureLogins.set(loginId, { network, startedAt: Date.now(), cancelled: false, awaitingInput: steps.some(entry => entry.step.type === "user_input"), steps });
+    return { loginId };
+  },
+  connector_login_input: async ({ loginId }) => {
+    const login = fixtureLogins.get(loginId);
+    if (!login) throw fixtureError("login-not-found", "This sign-in has ended.");
+    login.awaitingInput = false;
+    login.startedAt = Date.now();
+  },
+  connector_login_cancel: async ({ loginId }) => { const login = fixtureLogins.get(loginId); if (login) login.cancelled = true; },
+  connector_login_steps: async ({ loginId, after }) => {
+    const login = fixtureLogins.get(loginId);
+    if (!login) throw fixtureError("login-not-found", "This sign-in has ended.");
+    await new Promise(resolve => setTimeout(resolve, 250));
+    if (login.cancelled) return { steps: [{ seq: login.steps.length + 1, step: { type: "cancelled" } }] };
+    const elapsed = Date.now() - login.startedAt;
+    const numbered = login.steps.map((entry, index) => ({ seq: index + 1, ...entry })).filter(entry => entry.seq > after && entry.atMs <= elapsed);
+    // While the person owes input, only the input step itself is released.
+    const ready = login.awaitingInput ? numbered.filter(entry => entry.step.type === "user_input") : numbered;
+    for (const entry of ready) {
+      if (entry.step.type !== "complete") continue;
+      const { accountId, displayName } = entry.step;
+      fixtureConnectorAccounts = [...fixtureConnectorAccounts.filter(account => account.accountId !== accountId), { network: login.network, accountId, displayName, state: "connected" }];
+    }
+    return { steps: ready.map(({ seq, step }) => ({ seq, step })) };
+  },
+  connector_accounts: async () => ({ accounts: fixtureConnectorAccounts.map(account => ({ ...account })) }),
+  connector_logout: async ({ accountId }) => {
+    if (currentFixtureScenario().connector === "logout-error") throw fixtureError("connector-logout-failed", "Couldn't sign out.");
+    fixtureConnectorAccounts = fixtureConnectorAccounts.map(account => account.accountId === accountId ? { ...account, state: "logged_out" } : account);
+  },
 
 
 };

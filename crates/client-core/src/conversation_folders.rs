@@ -96,7 +96,7 @@ impl Client {
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let archived_through_ms: Option<i64> = tx.query_row(
-            "SELECT MAX(sort_at_ms) FROM messages WHERE effective_conversation_id=?",
+            "SELECT MAX(t) FROM (SELECT sort_at_ms AS t FROM messages WHERE effective_conversation_id=?1 UNION ALL SELECT sent_at_ms FROM network_messages WHERE conversation_id=?1)",
             [conversation_id.to_string()],
             |row| row.get(0),
         )?;
@@ -889,8 +889,10 @@ mod tests {
     #[test]
     fn decoder_upgrade_scans_only_required_statuses() {
         for (marker, expected_total, applied_status) in [
-            (Some("14"), 1, "applied"),
-            (Some("13"), 1, "applied"),
+            // Revision 16 needs applied rows, so any stored marker below 16 scans them too.
+            (Some("15"), 2, "quarantined"),
+            (Some("14"), 2, "quarantined"),
+            (Some("13"), 2, "quarantined"),
             (Some("12"), 2, "quarantined"),
             (None, 2, "quarantined"),
             (Some("garbage"), 2, "quarantined"),
@@ -1251,8 +1253,9 @@ mod tests {
         source
             .set_conversation_folder(conversation, ConversationFolder::Inbox)
             .unwrap();
-        let folders = source.pending_outbox().unwrap();
+        let folders = source.pending_outbox_without_capability().unwrap();
         assert_eq!(folders.len(), 3);
+        let winning_sequence = folders[2].producer_sequence.0;
         for (cursor, envelope) in folders.iter().skip(1).enumerate() {
             target.ingest(envelope, Cursor(cursor as u64 + 1)).unwrap();
         }
@@ -1320,9 +1323,14 @@ mod tests {
         recovered
             .set_conversation_folder(conversation, ConversationFolder::Spam)
             .unwrap();
-        let next = recovered.pending_outbox().unwrap().pop().unwrap();
+        let next = recovered
+            .pending_outbox_without_capability()
+            .unwrap()
+            .pop()
+            .unwrap();
         assert!(next.compaction.unwrap().supersedes.iter().any(|reference| {
-            reference.producer_device_id == source_device_id && reference.producer_sequence.0 == 3
+            reference.producer_device_id == source_device_id
+                && reference.producer_sequence.0 == winning_sequence
         }));
         let store = recovered.lock().unwrap();
         let revision: i64 = store

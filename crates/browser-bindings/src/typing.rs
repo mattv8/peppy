@@ -530,7 +530,12 @@ mod tests {
         let (_sender_directory, mut sender) =
             unlocked_core_with_material(vault, sender_device, profile.clone(), header.clone());
         let (_gateway_directory, mut gateway) =
-            unlocked_core_with_material(vault, gateway_device, profile, header);
+            unlocked_core_with_material(vault, gateway_device, profile.clone(), header);
+        crate::test_support::settle_setup_capability(
+            gateway.client().unwrap(),
+            &profile,
+            "test passphrase",
+        );
         let conversation = ConversationId::new();
         assert_eq!(
             deliver_fresh_status(

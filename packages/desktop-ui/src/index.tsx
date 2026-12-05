@@ -1,4 +1,5 @@
 import { UPDATE_PAUSED_DESCRIPTION } from "./updatePausedCopy";
+import { NetworkGlyph } from "./network-icons";
 import type { ClipboardEvent, KeyboardEvent, PointerEvent, ReactElement, ReactNode, Ref } from "react";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import {
@@ -84,7 +85,10 @@ export {
 } from "./phone";
 import "./styles.css";
 import "./avatar-palette.generated.css";
-export { Pencil, Send, Eye, EyeOff, RefreshCw, SmilePlus } from "lucide-react";
+export { CircleCheck, Eye, EyeOff, Pencil, RefreshCw, Send, SmilePlus, Timer } from "lucide-react";
+export { NetworkGlyph } from "./network-icons";
+// ux.md §0 plugin and connector icons.
+export { Database, Globe, List, MessageSquareText, Puzzle, Settings } from "lucide-react";
 export { ContactAvatar } from "./ContactAvatar";
 export {
   AVATAR_PALETTE_SIZE,
@@ -163,6 +167,8 @@ export {
 export type Conversation = {
   id: string;
   name: string;
+  /** Set for a network conversation (synced by a connector); absent for carrier conversations. */
+  source?: { kind: "network"; network: string; accountId: string; label: string };
   /** Display-only identity, seeded from raw addresses. */
   avatar?: AvatarIdentity;
   preview: string;
@@ -180,6 +186,11 @@ export type Conversation = {
 export type StatusTone = "neutral" | "ok" | "warning" | "error";
 export type PanelStatus = { tone: StatusTone; summary: string; details: ReactNode };
 export type NavigationView = "conversations" | "notifications" | "settings" | "contacts";
+export type NavigationTarget = NavigationView | `plugin:${string}`;
+export type NavigationItem = { id: string; label: string; icon: ReactNode; badge?: number };
+/** The More button for plugin views that do not fit the navigation. Only this id is non-plugin. */
+export type NavigationOverflowTarget = "plugin-overflow";
+export type NavigationExtraItem = Omit<NavigationItem, "id"> & { id: `plugin:${string}` | NavigationOverflowTarget };
 export type NavigationPosition = "side-rail" | "title-bar";
 export type PopoutMode = "bubble" | "window";
 
@@ -1132,6 +1143,8 @@ export function ConversationList({
             const canPin = !c.draftOnly && folder !== "spam";
             const canUnpin = Boolean(onTogglePin && canPin && c.pinned);
             const hasTrailingPinAction = Boolean(onTogglePin && canPin && !c.pinned);
+            // Network conversations have no popout (ux.md §9 feature matrix: floating heads are not offered).
+            const canPopout = Boolean(onPopout) && !c.source;
             return <li key={c.id}>
               <div className={`conversation-row ${selectedId === c.id ? "selected" : ""}`} data-conversation-row={c.id}>
                 {canUnpin && <button
@@ -1149,7 +1162,7 @@ export function ConversationList({
                 <button data-conversation-id={c.id} className="conversation-select" aria-current={selectedId === c.id ? "location" : undefined} onClick={() => onSelect(c.id)}>
                   <ContactAvatar {...(c.avatar ?? conversationAvatar({ id: c.id, name: c.name }))} size={36} className="avatar" />
                   <span className="conversation-copy">
-                    <b title={c.name} className={isDeleteConfirmation ? "sr-only" : undefined}>{canUnpin ? <span className="conversation-pin-marker-placeholder" aria-hidden /> : c.pinned && !c.draftOnly && <span className="conversation-pin-marker" role="img" aria-label="Pinned" title="Pinned"><Pin size={12} aria-hidden /></span>}{c.name}</b>
+                    <b title={c.name} className={isDeleteConfirmation ? "sr-only" : undefined}>{canUnpin ? <span className="conversation-pin-marker-placeholder" aria-hidden /> : c.pinned && !c.draftOnly && <span className="conversation-pin-marker" role="img" aria-label="Pinned" title="Pinned"><Pin size={12} aria-hidden /></span>}{c.source && <span className="conversation-network-marker" data-network-marker={c.source.network} role="img" aria-label={c.source.label} title={c.source.label}><NetworkGlyph network={c.source.network} /></span>}{c.name}</b>
                     {isDeleteConfirmation ? (
                       <small id={deleteWarningId ?? `delete-draft-warning-${c.id}`} className="conversation-delete-warning" role="status">Deleting this draft permanently removes its text and attachments.</small>
                     ) : <small>{c.preview}</small>}
@@ -1160,7 +1173,7 @@ export function ConversationList({
                     </span>
                   )}
                 </button>
-                {((c.recipientlessDraft && c.draftOnly && onDelete) || onPopout || hasTrailingPinAction || (onRequestFolderChange && !c.draftOnly)) && <div data-conversation-actions data-pending-pin={isPinPending || undefined}>
+                {((c.recipientlessDraft && c.draftOnly && onDelete) || canPopout || hasTrailingPinAction || (onRequestFolderChange && !c.draftOnly)) && <div data-conversation-actions data-pending-pin={isPinPending || undefined}>
                   {hasTrailingPinAction && <button
                     type="button"
                     className={`conversation-pin ${isPinPending ? "pending" : ""}`}
@@ -1224,7 +1237,7 @@ export function ConversationList({
                   >
                     {deletingId === c.id ? <Loader size={15} aria-hidden /> : <Trash2 size={16} aria-hidden />}
                   </button>}
-                  {onPopout && <button type="button" className="conversation-popout" data-popout-conversation-id={c.id} aria-label={popoutMode === "bubble" ? "Open as chat bubble" : "Open in new window"} title={`Open ${c.name} ${popoutMode === "bubble" ? "as chat bubble" : "in new window"}`} onClick={() => onPopout(c.id)}><ExternalLink size={15} aria-hidden /></button>}
+                  {canPopout && <button type="button" className="conversation-popout" data-popout-conversation-id={c.id} aria-label={popoutMode === "bubble" ? "Open as chat bubble" : "Open in new window"} title={`Open ${c.name} ${popoutMode === "bubble" ? "as chat bubble" : "in new window"}`} onClick={() => onPopout?.(c.id)}><ExternalLink size={15} aria-hidden /></button>}
                 </div>}
               </div>
             </li>;
@@ -1278,9 +1291,11 @@ export function Composer({
   onSend,
   status,
   onAddAttachment,
+  attachTitle = "Add attachment",
   onRemoveAttachment,
   unavailableReason,
   gatewaySlot,
+  toolbarActionsSlot,
   inlineStatusSlot,
   statusTrailingSlot,
   statusLabels,
@@ -1313,9 +1328,13 @@ export function Composer({
   onSend(): void;
   status?: string;
   onAddAttachment?(): void;
+  /** Attach button title; say why it is off when the conversation takes no attachments. */
+  attachTitle?: string;
   onRemoveAttachment?(id: string): void;
   unavailableReason?: string;
   gatewaySlot?: ReactNode;
+  /** Plugin composer action buttons, drawn after Add attachment. They never send. */
+  toolbarActionsSlot?: ReactNode;
   inlineStatusSlot?: ReactNode;
   statusTrailingSlot?: ReactNode;
   statusLabels?: InlineStatusLabels;
@@ -1539,12 +1558,13 @@ export function Composer({
         <button
           type="button"
           aria-label="Add attachment"
-          title="Add attachment"
+          title={attachTitle}
           onClick={onAddAttachment}
           disabled={!onAddAttachment}
         >
           <Paperclip size={16} aria-hidden />
         </button>
+        {toolbarActionsSlot}
         {gatewaySlot}
         {(inlineStatusSlot || mergedStatusItems.length > 0 || statusTrailingSlot) && <div id="composer-inline-status">{inlineStatusSlot}{mergedStatusItems.length > 0 && <InlineStatus items={mergedStatusItems} idPrefix="composer-status" labels={statusLabels} />}{statusTrailingSlot}</div>}
         <div id="composer-toolbar-spacer" className="composer-toolbar-spacer" aria-hidden="true" />
@@ -1581,15 +1601,17 @@ export function NavButtons({
   threadListId,
   notificationUnread = 0,
   contactsPending = 0,
+  extraItems = [],
 }: {
   orientation: "rail" | "titlebar";
-  activeView: NavigationView;
-  onView(view: NavigationView): void;
+  activeView: NavigationTarget;
+  onView(view: NavigationTarget | NavigationOverflowTarget): void;
   onToggleList?(): void;
   listCollapsed?: boolean;
   threadListId?: string;
   notificationUnread?: number;
   contactsPending?: number;
+  extraItems?: NavigationExtraItem[];
 }): ReactElement {
   const iconSize = orientation === "rail" ? 20 : 16;
   return <nav id={orientation === "titlebar" ? "titlebar-navigation" : undefined} aria-label="Main navigation" data-orientation={orientation}>
@@ -1618,6 +1640,10 @@ export function NavButtons({
       <Bell size={iconSize} strokeWidth={1.75} aria-hidden />
       {notificationUnread > 0 && <span className="rail-notif-badge" aria-hidden>{notificationUnread > 99 ? "99+" : notificationUnread}</span>}
     </button>
+    {extraItems.map(item => <button key={item.id} data-rail-item={item.id} aria-label={item.label} title={item.label} aria-current={activeView === item.id ? "page" : undefined} onClick={() => onView(item.id)}>
+      {item.icon}
+      {item.badge !== undefined && item.badge > 0 && <span className="rail-notif-badge" aria-hidden>{item.badge > 99 ? "99+" : item.badge}</span>}
+    </button>)}
     <button
       data-rail-item="settings"
       aria-label="Settings"
@@ -1640,16 +1666,18 @@ export function Panel({
   threadListId,
   notificationUnread = 0,
   contactsPending = 0,
+  extraItems,
 }: {
   children?: ReactNode;
-  activeView: NavigationView;
-  onView(view: NavigationView): void;
+  activeView: NavigationTarget;
+  onView(view: NavigationTarget | NavigationOverflowTarget): void;
   status?: PanelStatus;
   onToggleList?(): void;
   listCollapsed?: boolean;
   threadListId?: string;
   notificationUnread?: number;
   contactsPending?: number;
+  extraItems?: NavigationExtraItem[];
 }) {
   return (
     <aside id="desktop-rail" aria-label="Navigation rail">
@@ -1662,6 +1690,7 @@ export function Panel({
         threadListId={threadListId}
         notificationUnread={notificationUnread}
         contactsPending={contactsPending}
+        extraItems={extraItems}
       />
       <div className="rail-spacer" />
       {status && <StatusPopover tone={status.tone} summary={status.summary}>{status.details}</StatusPopover>}

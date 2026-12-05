@@ -41,12 +41,13 @@ fn pending_outbox_returns_oldest_unacknowledged_envelopes_with_identical_retries
         first_read, retry,
         "retry must preserve the original wire bytes"
     );
+    let first_sequence = first_read[0].producer_sequence.0;
     assert_eq!(
         first_read
             .iter()
             .map(|envelope| envelope.producer_sequence.0)
             .collect::<Vec<_>>(),
-        vec![1, 2, 3]
+        (first_sequence..first_sequence + 3).collect::<Vec<_>>()
     );
     assert_eq!(
         client.pending_outbox_batch(2).unwrap(),

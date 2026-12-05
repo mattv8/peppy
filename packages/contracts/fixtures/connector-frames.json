@@ -1,0 +1,478 @@
+{
+  "valid": [
+    {
+      "name": "hello_minimal",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"hello\",\"body\":{\"token\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\",\"storeKey\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"}}"
+    },
+    {
+      "name": "hello_with_networks_and_ack",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"hello\",\"body\":{\"token\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\",\"storeKey\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\",\"networks\":[\"whatsapp\",\"fake-net\"],\"ackedThrough\":\"123456789012345678\"}}"
+    },
+    {
+      "name": "hello_ok_with_flows",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"replyTo\":\"1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d\",\"type\":\"hello_ok\",\"body\":{\"bridgeVersion\":\"0.1.0\",\"networks\":[{\"id\":\"fake-net\",\"name\":\"Fake network\",\"loginFlows\":[{\"id\":\"qr\",\"label\":\"QR code\",\"kind\":\"qr\"},{\"id\":\"code\",\"label\":\"Pairing code\",\"kind\":\"code\"},{\"id\":\"phone_input\",\"label\":\"Phone\",\"kind\":\"input\"}],\"sendSupported\":true}]}}"
+    },
+    {
+      "name": "login_start_qr",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"login_start\",\"body\":{\"loginId\":\"1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d\",\"network\":\"whatsapp\",\"flow\":\"qr\"}}"
+    },
+    {
+      "name": "login_input_fields",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"login_input\",\"body\":{\"loginId\":\"1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d\",\"fields\":{\"phone\":\"+15550100\",\"code\":\"123456\"}}}"
+    },
+    {
+      "name": "login_cancel",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"login_cancel\",\"body\":{\"loginId\":\"1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d\"}}"
+    },
+    {
+      "name": "login_step_display_qr",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"replyTo\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"login_step\",\"body\":{\"loginId\":\"1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d\",\"stepSeq\":1,\"step\":{\"type\":\"display_qr\",\"data\":\"2@qr-payload\",\"expiresAt\":\"2026-12-04T10:00:20Z\"}}}"
+    },
+    {
+      "name": "login_step_display_code",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"login_step\",\"body\":{\"loginId\":\"1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d\",\"stepSeq\":2,\"step\":{\"type\":\"display_code\",\"code\":\"ABCD-EFGH\"}}}"
+    },
+    {
+      "name": "login_step_display_code_expires",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"login_step\",\"body\":{\"loginId\":\"1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d\",\"stepSeq\":3,\"step\":{\"type\":\"display_code\",\"code\":\"ABCD-EFGH\",\"expiresAt\":\"2026-12-04T10:01:00Z\"}}}"
+    },
+    {
+      "name": "login_step_user_input",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"login_step\",\"body\":{\"loginId\":\"1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d\",\"stepSeq\":4,\"step\":{\"type\":\"user_input\",\"fields\":[{\"id\":\"phone\",\"label\":\"Phone number\",\"kind\":\"phone\",\"placeholder\":\"+1 555 0100\",\"maxLength\":32,\"secret\":false}],\"submitLabel\":\"Continue\"}}}"
+    },
+    {
+      "name": "login_step_wait_message",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"login_step\",\"body\":{\"loginId\":\"1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d\",\"stepSeq\":5,\"step\":{\"type\":\"wait\",\"message\":\"Waiting for your phone\"}}}"
+    },
+    {
+      "name": "login_step_wait_empty",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"login_step\",\"body\":{\"loginId\":\"1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d\",\"stepSeq\":6,\"step\":{\"type\":\"wait\"}}}"
+    },
+    {
+      "name": "login_step_complete",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"login_step\",\"body\":{\"loginId\":\"1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d\",\"stepSeq\":7,\"step\":{\"type\":\"complete\",\"accountId\":\"acct-1\",\"displayName\":\"Alex\"}}}"
+    },
+    {
+      "name": "login_step_failed",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"login_step\",\"body\":{\"loginId\":\"1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d\",\"stepSeq\":8,\"step\":{\"type\":\"failed\",\"code\":\"timeout\"}}}"
+    },
+    {
+      "name": "login_step_failed_message",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"login_step\",\"body\":{\"loginId\":\"1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d\",\"stepSeq\":9,\"step\":{\"type\":\"failed\",\"code\":\"rejected\",\"message\":\"Code expired\"}}}"
+    },
+    {
+      "name": "login_step_cancelled",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"login_step\",\"body\":{\"loginId\":\"1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d\",\"stepSeq\":10,\"step\":{\"type\":\"cancelled\"}}}"
+    },
+    {
+      "name": "account_state_connected",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"account_state\",\"body\":{\"network\":\"fake-net\",\"accountId\":\"acct-1\",\"state\":\"connected\"}}"
+    },
+    {
+      "name": "account_state_display_name",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"account_state\",\"body\":{\"network\":\"whatsapp\",\"accountId\":\"acct-2\",\"state\":\"bad_credentials\",\"displayName\":\"Alex\"}}"
+    },
+    {
+      "name": "account_state_logout_confirmation",
+      "json": "{\"v\":1,\"id\":\"1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d\",\"replyTo\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"account_state\",\"body\":{\"network\":\"fake-net\",\"accountId\":\"acct-1\",\"state\":\"logged_out\"}}"
+    },
+    {
+      "name": "event_message",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"event\",\"body\":{\"seq\":\"42\",\"network\":\"fake-net\",\"accountId\":\"acct-1\",\"kind\":\"message\",\"payload\":{\"remoteRef\":\"chat-9\",\"body\":\"hi\"}}}"
+    },
+    {
+      "name": "event_read_seq_zero",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"event\",\"body\":{\"seq\":\"0\",\"network\":\"fake-net\",\"accountId\":\"acct-1\",\"kind\":\"read\",\"payload\":{}}}"
+    },
+    {
+      "name": "ack_max_seq",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"ack\",\"body\":{\"seq\":\"18446744073709551615\"}}"
+    },
+    {
+      "name": "media_fetch",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"media_fetch\",\"body\":{\"fetchId\":\"2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e\",\"network\":\"fake-net\",\"accountId\":\"acct-1\",\"mediaRef\":\"media/ref-1\",\"maxBytes\":33554432}}"
+    },
+    {
+      "name": "media_chunk_last",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"media_chunk\",\"body\":{\"fetchId\":\"2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e\",\"offset\":0,\"dataBase64\":\"aGVsbG8=\",\"last\":true}}"
+    },
+    {
+      "name": "media_chunk_empty_last",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"media_chunk\",\"body\":{\"fetchId\":\"2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e\",\"offset\":5,\"dataBase64\":\"\",\"last\":true}}"
+    },
+    {
+      "name": "media_error",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"media_error\",\"body\":{\"fetchId\":\"2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e\",\"code\":\"expired\"}}"
+    },
+    {
+      "name": "media_cancel",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"media_cancel\",\"body\":{\"fetchId\":\"2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e\"}}"
+    },
+    {
+      "name": "send_text",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"send\",\"body\":{\"requestId\":\"2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e\",\"network\":\"fake-net\",\"accountId\":\"acct-1\",\"conversationRef\":\"chat-9\",\"text\":\"hello\"}}"
+    },
+    {
+      "name": "send_with_reply",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"send\",\"body\":{\"requestId\":\"2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e\",\"network\":\"fake-net\",\"accountId\":\"acct-1\",\"conversationRef\":\"chat-9\",\"text\":\"reply\",\"replyToRef\":\"msg-3\"}}"
+    },
+    {
+      "name": "send_result_sent",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"send_result\",\"body\":{\"requestId\":\"2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e\",\"outcome\":\"sent\",\"remoteId\":\"3EB0ABCDEF\"}}"
+    },
+    {
+      "name": "send_result_failed",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"send_result\",\"body\":{\"requestId\":\"2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e\",\"outcome\":\"failed\",\"errorCode\":\"rate_limited\"}}"
+    },
+    {
+      "name": "send_result_unknown",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"send_result\",\"body\":{\"requestId\":\"2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e\",\"outcome\":\"unknown\"}}"
+    },
+    {
+      "name": "logout",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"logout\",\"body\":{\"network\":\"fake-net\",\"accountId\":\"acct-1\"}}"
+    },
+    {
+      "name": "pause",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"pause\",\"body\":{}}"
+    },
+    {
+      "name": "resume",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"resume\",\"body\":{}}"
+    },
+    {
+      "name": "error_frame",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"replyTo\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"error\",\"body\":{\"code\":\"unsupported\",\"message\":\"unknown frame type\"}}"
+    },
+    {
+      "name": "string_valid_surrogate_pair",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"account_state\",\"body\":{\"network\":\"fake-net\",\"accountId\":\"acct\\ud83d\\ude00\",\"state\":\"connected\"}}"
+    },
+    {
+      "name": "hello_ok_empty_networks",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"hello_ok\",\"body\":{\"bridgeVersion\":\"0.1.0\",\"networks\":[]}}"
+    },
+    {
+      "name": "hello_ok_empty_login_flows",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"hello_ok\",\"body\":{\"bridgeVersion\":\"0.1.0\",\"networks\":[{\"id\":\"fake-net\",\"name\":\"Fake\",\"loginFlows\":[],\"sendSupported\":false}]}}"
+    }
+  ],
+  "invalid": [
+    {
+      "name": "envelope_unknown_field",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"pause\",\"body\":{},\"extra\":1}",
+      "reason": "the envelope admits only v, id, replyTo, type and body"
+    },
+    {
+      "name": "envelope_duplicate_key",
+      "json": "{\"v\":1,\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"pause\",\"body\":{}}",
+      "reason": "duplicate envelope keys are refused, not last-wins"
+    },
+    {
+      "name": "body_duplicate_key",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"ack\",\"body\":{\"seq\":\"1\",\"seq\":\"2\"}}",
+      "reason": "duplicate keys are refused at every depth"
+    },
+    {
+      "name": "version_two",
+      "json": "{\"v\":2,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"pause\",\"body\":{}}",
+      "reason": "the protocol version is exactly 1"
+    },
+    {
+      "name": "version_missing",
+      "json": "{\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"pause\",\"body\":{}}",
+      "reason": "v is required"
+    },
+    {
+      "name": "id_uppercase",
+      "json": "{\"v\":1,\"id\":\"0F8D3C2E-5B7A-4C1D-9E2F-3A4B5C6D7E8F\",\"type\":\"pause\",\"body\":{}}",
+      "reason": "UUIDs must be canonical lowercase hyphenated"
+    },
+    {
+      "name": "id_braced",
+      "json": "{\"v\":1,\"id\":\"{0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f}\",\"type\":\"pause\",\"body\":{}}",
+      "reason": "braced UUID form is not canonical"
+    },
+    {
+      "name": "id_simple_no_hyphens",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e5b7a4c1d9e2f3a4b5c6d7e8f\",\"type\":\"pause\",\"body\":{}}",
+      "reason": "simple UUID form is not canonical"
+    },
+    {
+      "name": "reply_to_uppercase",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"replyTo\":\"1A2B3C4D-5E6F-4A7B-8C9D-0E1F2A3B4C5D\",\"type\":\"pause\",\"body\":{}}",
+      "reason": "replyTo must be canonical"
+    },
+    {
+      "name": "reply_to_not_uuid",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"replyTo\":\"abc\",\"type\":\"pause\",\"body\":{}}",
+      "reason": "replyTo must be a UUID"
+    },
+    {
+      "name": "type_unknown",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"bogus\",\"body\":{}}",
+      "reason": "unknown type yields error unsupported, not acceptance"
+    },
+    {
+      "name": "body_unknown_field_pause",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"pause\",\"body\":{\"x\":1}}",
+      "reason": "pause takes an empty body"
+    },
+    {
+      "name": "body_unknown_field_hello",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"hello\",\"body\":{\"token\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\",\"storeKey\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\",\"extra\":true}}",
+      "reason": "unknown body field refused"
+    },
+    {
+      "name": "hello_token_31_bytes",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"hello\",\"body\":{\"token\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHg==\",\"storeKey\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"}}",
+      "reason": "token must decode to exactly 32 bytes"
+    },
+    {
+      "name": "hello_store_key_not_base64",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"hello\",\"body\":{\"token\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\",\"storeKey\":\"!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\"}}",
+      "reason": "storeKey must be base64"
+    },
+    {
+      "name": "hello_networks_seventeen",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"hello\",\"body\":{\"token\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\",\"storeKey\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\",\"networks\":[\"n0\",\"n1\",\"n2\",\"n3\",\"n4\",\"n5\",\"n6\",\"n7\",\"n8\",\"n9\",\"n10\",\"n11\",\"n12\",\"n13\",\"n14\",\"n15\",\"n16\"]}}",
+      "reason": "at most 16 networks"
+    },
+    {
+      "name": "network_id_uppercase",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"login_start\",\"body\":{\"loginId\":\"1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d\",\"network\":\"WhatsApp\",\"flow\":\"qr\"}}",
+      "reason": "network ids match ^[a-z0-9-]{1,32}$"
+    },
+    {
+      "name": "login_input_key_uppercase",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"login_input\",\"body\":{\"loginId\":\"1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d\",\"fields\":{\"Phone\":\"+1\"}}}",
+      "reason": "field ids match ^[a-z0-9_]{1,32}$"
+    },
+    {
+      "name": "login_input_value_257_chars",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"login_input\",\"body\":{\"loginId\":\"1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d\",\"fields\":{\"phone\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}}",
+      "reason": "values are at most 256 characters"
+    },
+    {
+      "name": "login_input_nine_fields",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"login_input\",\"body\":{\"loginId\":\"1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d\",\"fields\":{\"f0\":\"x\",\"f1\":\"x\",\"f2\":\"x\",\"f3\":\"x\",\"f4\":\"x\",\"f5\":\"x\",\"f6\":\"x\",\"f7\":\"x\",\"f8\":\"x\"}}}",
+      "reason": "at most 8 fields"
+    },
+    {
+      "name": "login_step_unknown_type",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"login_step\",\"body\":{\"loginId\":\"1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d\",\"stepSeq\":1,\"step\":{\"type\":\"bogus\"}}}",
+      "reason": "unknown login step kind refused"
+    },
+    {
+      "name": "login_step_user_input_max_length_zero",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"login_step\",\"body\":{\"loginId\":\"1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d\",\"stepSeq\":1,\"step\":{\"type\":\"user_input\",\"fields\":[{\"id\":\"phone\",\"label\":\"Phone\",\"kind\":\"phone\",\"maxLength\":0,\"secret\":false}],\"submitLabel\":\"Go\"}}}",
+      "reason": "maxLength is 1 to 256"
+    },
+    {
+      "name": "login_step_display_qr_empty_data",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"login_step\",\"body\":{\"loginId\":\"1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d\",\"stepSeq\":1,\"step\":{\"type\":\"display_qr\",\"data\":\"\",\"expiresAt\":\"2026-12-04T10:00:20Z\"}}}",
+      "reason": "QR data must be non-empty"
+    },
+    {
+      "name": "login_step_missing_seq",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"login_step\",\"body\":{\"loginId\":\"1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d\",\"step\":{\"type\":\"wait\"}}}",
+      "reason": "stepSeq is required"
+    },
+    {
+      "name": "hello_ok_missing_send_supported",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"hello_ok\",\"body\":{\"bridgeVersion\":\"0.1.0\",\"networks\":[{\"id\":\"fake-net\",\"name\":\"Fake\",\"loginFlows\":[]}]}}",
+      "reason": "sendSupported is required on every network descriptor"
+    },
+    {
+      "name": "hello_ok_flow_kind_sms",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"hello_ok\",\"body\":{\"bridgeVersion\":\"0.1.0\",\"networks\":[{\"id\":\"fake-net\",\"name\":\"Fake\",\"loginFlows\":[{\"id\":\"sms\",\"label\":\"SMS\",\"kind\":\"sms\"}]}]}}",
+      "reason": "flow kind is qr, code or input"
+    },
+    {
+      "name": "account_state_invalid_state",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"account_state\",\"body\":{\"network\":\"fake-net\",\"accountId\":\"acct-1\",\"state\":\"online\"}}",
+      "reason": "state is one of five values"
+    },
+    {
+      "name": "event_seq_leading_zero",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"event\",\"body\":{\"seq\":\"01\",\"network\":\"fake-net\",\"accountId\":\"a\",\"kind\":\"message\",\"payload\":{}}}",
+      "reason": "seq is canonical decimal"
+    },
+    {
+      "name": "event_seq_number",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"event\",\"body\":{\"seq\":1,\"network\":\"fake-net\",\"accountId\":\"a\",\"kind\":\"message\",\"payload\":{}}}",
+      "reason": "seq is a string"
+    },
+    {
+      "name": "event_seq_overflow",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"event\",\"body\":{\"seq\":\"18446744073709551616\",\"network\":\"fake-net\",\"accountId\":\"a\",\"kind\":\"message\",\"payload\":{}}}",
+      "reason": "seq must fit u64"
+    },
+    {
+      "name": "event_payload_array",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"event\",\"body\":{\"seq\":\"1\",\"network\":\"fake-net\",\"accountId\":\"a\",\"kind\":\"message\",\"payload\":[]}}",
+      "reason": "payload must be an object"
+    },
+    {
+      "name": "media_fetch_max_bytes_zero",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"media_fetch\",\"body\":{\"fetchId\":\"2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e\",\"network\":\"fake-net\",\"accountId\":\"a\",\"mediaRef\":\"m\",\"maxBytes\":0}}",
+      "reason": "maxBytes is 1 to 32 MiB"
+    },
+    {
+      "name": "media_fetch_max_bytes_over",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"media_fetch\",\"body\":{\"fetchId\":\"2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e\",\"network\":\"fake-net\",\"accountId\":\"a\",\"mediaRef\":\"m\",\"maxBytes\":33554433}}",
+      "reason": "maxBytes above 32 MiB refused"
+    },
+    {
+      "name": "media_error_code_uppercase",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"media_error\",\"body\":{\"fetchId\":\"2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e\",\"code\":\"Timeout\"}}",
+      "reason": "codes match ^[a-z0-9_]{1,64}$"
+    },
+    {
+      "name": "media_chunk_bad_base64",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"media_chunk\",\"body\":{\"fetchId\":\"2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e\",\"offset\":0,\"dataBase64\":\"%%%\",\"last\":true}}",
+      "reason": "dataBase64 must be base64"
+    },
+    {
+      "name": "media_chunk_offset_over_limit",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"media_chunk\",\"body\":{\"fetchId\":\"2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e\",\"offset\":33554433,\"dataBase64\":\"\",\"last\":true}}",
+      "reason": "offset above the 32 MiB total refused"
+    },
+    {
+      "name": "send_text_empty",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"send\",\"body\":{\"requestId\":\"2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e\",\"network\":\"fake-net\",\"accountId\":\"a\",\"conversationRef\":\"c\",\"text\":\"\"}}",
+      "reason": "text is 1 to 4096 characters"
+    },
+    {
+      "name": "send_text_4097_chars",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"send\",\"body\":{\"requestId\":\"2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e\",\"network\":\"fake-net\",\"accountId\":\"a\",\"conversationRef\":\"c\",\"text\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}",
+      "reason": "text above 4096 characters refused"
+    },
+    {
+      "name": "send_request_id_not_uuid",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"send\",\"body\":{\"requestId\":\"req-1\",\"network\":\"fake-net\",\"accountId\":\"a\",\"conversationRef\":\"c\",\"text\":\"x\"}}",
+      "reason": "requestId must be a canonical UUID"
+    },
+    {
+      "name": "send_result_outcome_not_sent",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"send_result\",\"body\":{\"requestId\":\"2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e\",\"outcome\":\"not_sent\"}}",
+      "reason": "frame outcome is sent, failed or unknown"
+    },
+    {
+      "name": "send_result_remote_id_empty",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"send_result\",\"body\":{\"requestId\":\"2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e\",\"outcome\":\"sent\",\"remoteId\":\"\"}}",
+      "reason": "remoteId, when present, is non-empty"
+    },
+    {
+      "name": "malformed_json",
+      "json": "{",
+      "reason": "not JSON"
+    },
+    {
+      "name": "trailing_data",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"pause\",\"body\":{}} x",
+      "reason": "trailing bytes after the JSON value"
+    },
+    {
+      "name": "body_not_object",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"pause\",\"body\":[]}",
+      "reason": "body must be an object"
+    },
+    {
+      "name": "body_missing",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"pause\"}",
+      "reason": "body is required"
+    },
+    {
+      "name": "nul_in_account_id",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"account_state\",\"body\":{\"network\":\"fake-net\",\"accountId\":\"acct\\u00001\",\"state\":\"connected\"}}",
+      "reason": "text must not contain NUL"
+    },
+    {
+      "name": "body_key_wrong_case",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"ack\",\"body\":{\"Seq\":\"1\"}}",
+      "reason": "keys match exactly, case included"
+    },
+    {
+      "name": "login_step_cancelled_extra_field",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"login_step\",\"body\":{\"loginId\":\"1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d\",\"stepSeq\":1,\"step\":{\"type\":\"cancelled\",\"message\":\"x\"}}}",
+      "reason": "cancelled has no other keys"
+    },
+    {
+      "name": "login_step_key_from_other_variant",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"login_step\",\"body\":{\"loginId\":\"1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d\",\"stepSeq\":1,\"step\":{\"type\":\"display_qr\",\"data\":\"d\",\"expiresAt\":\"2026-12-04T10:00:20Z\",\"code\":\"x\"}}}",
+      "reason": "a key belonging to another variant is unknown here"
+    },
+    {
+      "name": "string_lone_high_surrogate",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"account_state\",\"body\":{\"network\":\"fake-net\",\"accountId\":\"acct\\ud800\",\"state\":\"connected\"}}",
+      "reason": "a lone high surrogate escape is refused"
+    },
+    {
+      "name": "string_lone_low_surrogate",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"account_state\",\"body\":{\"network\":\"fake-net\",\"accountId\":\"acct\\udc00\",\"state\":\"connected\"}}",
+      "reason": "a lone low surrogate escape is refused"
+    },
+    {
+      "name": "nesting_depth_300",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"event\",\"body\":{\"seq\":\"1\",\"network\":\"fake-net\",\"accountId\":\"a\",\"kind\":\"message\",\"payload\":{\"deep\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}}}",
+      "reason": "nesting beyond the 128-level JSON limit is refused"
+    },
+    {
+      "name": "envelope_positional_array",
+      "json": "[1,\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",null,\"pause\",{}]",
+      "reason": "the envelope must be an object, not a positional array"
+    },
+    {
+      "name": "body_positional_array_ack",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"ack\",\"body\":[\"1\"]}",
+      "reason": "a body array is not read by position"
+    },
+    {
+      "name": "body_positional_array_hello_ok_network",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"hello_ok\",\"body\":{\"bridgeVersion\":\"0.1.0\",\"networks\":[[\"fake-net\",\"Fake\",[]]]}}",
+      "reason": "a nested network must be an object"
+    },
+    {
+      "name": "body_positional_array_login_flow",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"hello_ok\",\"body\":{\"bridgeVersion\":\"0.1.0\",\"networks\":[{\"id\":\"fake-net\",\"name\":\"Fake\",\"loginFlows\":[[\"qr\",\"QR\",\"qr\"]]}]}}",
+      "reason": "a nested login flow must be an object"
+    },
+    {
+      "name": "login_step_positional_user_input_field",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"login_step\",\"body\":{\"loginId\":\"1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d\",\"stepSeq\":1,\"step\":{\"type\":\"user_input\",\"fields\":[[\"phone\",\"Phone\",\"phone\",null,32,false]],\"submitLabel\":\"Go\"}}}",
+      "reason": "a nested user_input field must be an object"
+    },
+    {
+      "name": "body_array_unknown_type",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"bogus\",\"body\":[]}",
+      "reason": "a non-object body is malformed even with an unknown type"
+    },
+    {
+      "name": "media_chunk_at_32mib_with_data",
+      "json": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"media_chunk\",\"body\":{\"fetchId\":\"2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e\",\"offset\":33554432,\"dataBase64\":\"aGVsbG8=\",\"last\":true}}",
+      "reason": "data past the 32 MiB object size is refused"
+    }
+  ],
+  "generated": [
+    {
+      "name": "event_payload_at_512kib_as_written",
+      "template": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"event\",\"body\":{\"seq\":\"1\",\"network\":\"fake-net\",\"accountId\":\"a\",\"kind\":\"message\",\"payload\":{\"x\":\"FILL\"}}}",
+      "fill": {
+        "unit": "\\u00e9",
+        "count": 87380
+      },
+      "expect": "valid"
+    },
+    {
+      "name": "event_payload_512kib_plus_one_as_written",
+      "template": "{\"v\":1,\"id\":\"0f8d3c2e-5b7a-4c1d-9e2f-3a4b5c6d7e8f\",\"type\":\"event\",\"body\":{\"seq\":\"1\",\"network\":\"fake-net\",\"accountId\":\"a\",\"kind\":\"message\",\"payload\":{\"x\":\"aFILL\"}}}",
+      "fill": {
+        "unit": "\\u00e9",
+        "count": 87380
+      },
+      "expect": "invalid",
+      "reason": "payload measured as written is one byte over 512 KiB"
+    }
+  ]
+}

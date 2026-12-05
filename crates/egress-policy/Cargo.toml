@@ -1,0 +1,17 @@
+[package]
+name = "peppy-egress-policy"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+license.workspace = true
+
+[features]
+# Permits loopback destinations for test harnesses only. Never enable in production builds.
+test-support = []
+
+[dependencies]
+reqwest = { workspace = true, features = ["rustls-tls"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net"] }
+url.workspace = true

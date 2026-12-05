@@ -204,6 +204,8 @@ describe("App conversation folders", () => {
 
   it("counts only inbox unread messages for Mark all read", async () => {
     const [inbox, archived, spam] = snapshot.conversations;
+    withFolder("conv-wa-ana", "inbox", 0);
+    withFolder("conv-wa-weekend", "inbox", 0);
     withFolder(inbox.id, "inbox", 2);
     withFolder(archived.id, "archived", 3);
     withFolder(spam.id, "spam", 5);
@@ -215,6 +217,8 @@ describe("App conversation folders", () => {
 
   it("disables Mark all read when only archived and spam conversations are unread", async () => {
     const [inbox, archived, spam] = snapshot.conversations;
+    withFolder("conv-wa-ana", "inbox", 0);
+    withFolder("conv-wa-weekend", "inbox", 0);
     withFolder(inbox.id, "inbox", 0);
     withFolder(archived.id, "archived", 3);
     withFolder(spam.id, "spam", 5);

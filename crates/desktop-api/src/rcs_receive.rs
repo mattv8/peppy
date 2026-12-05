@@ -37,6 +37,7 @@ fn reply_to_view(
             MessageSender::Other
         },
         sender_address: summary.sender_address.clone(),
+        sender_name: None,
         excerpt: summary.excerpt.clone(),
         available: summary.available,
     }))

@@ -826,7 +826,7 @@ mod tests {
                 .requested,
             vec![id]
         );
-        assert_eq!(client.pending_outbox().unwrap().len(), 2);
+        assert_eq!(client.pending_outbox_without_capability().unwrap().len(), 2);
     }
 
     #[test]
@@ -880,7 +880,12 @@ mod tests {
             client.attachment_info(id).unwrap().state,
             AttachmentState::PendingUpload
         );
-        assert!(client.pending_outbox().unwrap().is_empty());
+        assert!(
+            client
+                .pending_outbox_without_capability()
+                .unwrap()
+                .is_empty()
+        );
         client
             .lock()
             .unwrap()
@@ -894,7 +899,7 @@ mod tests {
             client.attachment_info(id).unwrap().state,
             AttachmentState::Uploaded
         );
-        assert_eq!(client.pending_outbox().unwrap().len(), 1);
+        assert_eq!(client.pending_outbox_without_capability().unwrap().len(), 1);
     }
 
     fn original() -> DeferredOriginal {

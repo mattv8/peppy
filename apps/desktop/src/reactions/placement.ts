@@ -35,6 +35,11 @@ const EDGE = 4;
 /** Covering fallback switches below when the bubble is this close to the list top. */
 const PARTLY_SCROLLED = 8;
 
+/** Clamp a surface's left edge to the viewport, retaining an eight-pixel margin. */
+export function surfaceLeft(wanted: number, width: number, viewportWidth: number): number {
+  return Math.max(SIDE_INSET, Math.min(wanted, viewportWidth - SIDE_INSET - width));
+}
+
 /** Returns null when the bubble is out of view or no safe edge fits for a hover bar. */
 export function placeReactionBar(input: ReactionPlacementInput): ReactionPlacement | null {
   const { anchor, list, composerTop, viewport, width, height, outgoing } = input;

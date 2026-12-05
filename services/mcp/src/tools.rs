@@ -1030,7 +1030,7 @@ mod tests {
         .unwrap();
         assert_eq!(text["isError"], true);
         assert_eq!(tool_error_code(&text), "invalid_arguments");
-        assert_eq!(runtime.client().pending_outbox_count().unwrap(), 0);
+        assert_eq!(runtime.client().pending_outbox_count().unwrap(), 1);
 
         let incoming = runtime
             .client()
@@ -1083,7 +1083,7 @@ mod tests {
         let repeated = call_tool(&runtime, &request).await.unwrap();
         assert_eq!(tool_error_code(&repeated), "no_gateway");
         assert_eq!(file_inventory(directory.path()), before);
-        assert_eq!(runtime.client().pending_outbox_count().unwrap(), 0);
+        assert_eq!(runtime.client().pending_outbox_count().unwrap(), 1);
     }
 
     #[tokio::test]
@@ -1116,7 +1116,7 @@ mod tests {
         assert!(task.await.unwrap_err().is_cancelled());
         drop(connection);
         assert_eq!(file_inventory(directory.path()), before);
-        assert_eq!(runtime.client().pending_outbox_count().unwrap(), 0);
+        assert_eq!(runtime.client().pending_outbox_count().unwrap(), 1);
     }
 
     #[tokio::test]

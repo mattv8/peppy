@@ -1,0 +1,52 @@
+[package]
+name = "peppy-connector"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+license.workspace = true
+
+[dependencies]
+axum.workspace = true
+base64.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+libc = "0.2.189"
+libsodium-rs.workspace = true
+peppy-client-core.workspace = true
+peppy-desktop-api.workspace = true
+peppy-domain.workspace = true
+peppy-egress-policy.workspace = true
+peppy-gateway-simulator = { path = "../gateway-simulator", version = "0.1.0" }
+peppy-hosted-api.workspace = true
+peppy-hosted-client = { path = "../../crates/hosted-client", version = "0.1.0" }
+peppy-worker-custody.workspace = true
+reqwest = { workspace = true, features = ["json", "rustls-tls"] }
+# Connector-local state (ack cursor, pending media refs); same build as client-core.
+rusqlite = { version = "=0.32.1", features = ["bundled-sqlcipher"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "signal", "sync", "time"] }
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+url.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[features]
+# Test seams for the media pipeline and the runtime. Enabled for this crate's own tests.
+test-support = ["peppy-gateway-simulator/test-support"]
+
+[dev-dependencies]
+peppy-connector = { path = ".", features = ["test-support"] }
+# Paused-clock tests for login long polls and socket deadlines.
+tokio = { workspace = true, features = ["fs", "io-util", "net", "sync", "test-util", "time"] }
+peppy-crypto.workspace = true
+peppy-server = { path = "../server", version = "0.1.0" }
+reqwest = { workspace = true, features = ["json", "rustls-tls"] }
+sqlx = { workspace = true, features = ["uuid"] }
+tempfile.workspace = true

@@ -1,0 +1,48 @@
+{
+  "name": "@peppy/plugin-sdk",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Authoring kit for Peppy desktop plugins: types, node builders, a test harness and the peppy-plugin CLI.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "peppy-plugin": "./bin/peppy-plugin.mjs"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./ui": {
+      "types": "./dist/ui.d.ts",
+      "default": "./dist/ui.js"
+    },
+    "./harness": {
+      "types": "./dist/harness.d.ts",
+      "default": "./dist/harness.js"
+    },
+    "./types": {
+      "types": "./types/peppy.d.ts"
+    }
+  },
+  "files": [
+    "bin",
+    "dist",
+    "types",
+    "examples",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepack": "pnpm run build",
+    "sync-types": "node scripts/sync-types.mjs",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}

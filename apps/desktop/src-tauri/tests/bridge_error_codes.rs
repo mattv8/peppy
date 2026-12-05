@@ -342,6 +342,8 @@ fn bridge_error_codes_match_fixture() {
         ("sync.rs", "SNAPSHOT_TOO_LARGE_CODE", 1),
         // The webhook mapper forwards an entry from WEBHOOK_ERRORS.
         ("mcp.rs", "known", 1),
+        // The connector mapper forwards an entry from CONNECTOR_ERRORS.
+        ("connectors.rs", "known", 1),
         // The claim mapper uses its bounded known-code mapping or fallback.
         (
             "enrollment.rs",
@@ -376,6 +378,20 @@ fn bridge_error_codes_match_fixture() {
     let mcp = read_source(src.join("mcp.rs"));
     let mapping = mcp
         .split_once("const WEBHOOK_ERRORS:")
+        .unwrap()
+        .1
+        .split_once("];")
+        .unwrap()
+        .0;
+    for (tail, _) in mapping.match_indices('(') {
+        let rest = mapping[tail + 1..].trim_start();
+        if let Some(rest) = rest.strip_prefix('"') {
+            codes.insert(rest.split_once('"').unwrap().0.to_owned());
+        }
+    }
+    let connectors = read_source(src.join("connectors.rs"));
+    let mapping = connectors
+        .split_once("const CONNECTOR_ERRORS:")
         .unwrap()
         .1
         .split_once("];")

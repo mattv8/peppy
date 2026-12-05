@@ -1,0 +1,124 @@
+{
+  "cases": [
+    {
+      "name": "manifest-no-contributions",
+      "target": "manifest",
+      "reason": "A manifest with no contributions is invalid.",
+      "value": { "id": "com.example.notes", "name": "Notes", "version": "1.0.0", "apiVersion": 1, "main": "main.js", "permissions": [], "origins": [], "contributes": {} }
+    },
+    {
+      "name": "manifest-unknown-field",
+      "target": "manifest",
+      "reason": "Unknown fields are rejected.",
+      "value": { "id": "com.example.notes", "name": "Notes", "version": "1.0.0", "apiVersion": 1, "main": "main.js", "permissions": [], "origins": [], "contributes": { "views": [{ "id": "notes", "title": "Notes" }] }, "unexpected": true }
+    },
+    {
+      "name": "manifest-single-label-id",
+      "target": "manifest",
+      "reason": "The id needs at least two labels.",
+      "value": { "id": "notes", "name": "Notes", "version": "1.0.0", "apiVersion": 1, "main": "main.js", "permissions": [], "origins": [], "contributes": { "views": [{ "id": "notes", "title": "Notes" }] } }
+    },
+    {
+      "name": "manifest-build-metadata",
+      "target": "manifest",
+      "reason": "Versions carry no build metadata.",
+      "value": { "id": "com.example.notes", "name": "Notes", "version": "1.0.0+build.7", "apiVersion": 1, "main": "main.js", "permissions": [], "origins": [], "contributes": { "views": [{ "id": "notes", "title": "Notes" }] } }
+    },
+    {
+      "name": "manifest-main-traversal",
+      "target": "manifest",
+      "reason": "main must stay inside the package.",
+      "value": { "id": "com.example.notes", "name": "Notes", "version": "1.0.0", "apiVersion": 1, "main": "../main.js", "permissions": [], "origins": [], "contributes": { "views": [{ "id": "notes", "title": "Notes" }] } }
+    },
+    {
+      "name": "manifest-icon-gif",
+      "target": "manifest",
+      "reason": "Icons are png, jpg, jpeg or webp.",
+      "value": { "id": "com.example.notes", "name": "Notes", "version": "1.0.0", "apiVersion": 1, "main": "main.js", "icon": "icon.gif", "permissions": [], "origins": [], "contributes": { "views": [{ "id": "notes", "title": "Notes" }] } }
+    },
+    {
+      "name": "manifest-duplicate-permission",
+      "target": "manifest",
+      "reason": "Permissions are unique.",
+      "value": { "id": "com.example.notes", "name": "Notes", "version": "1.0.0", "apiVersion": 1, "main": "main.js", "permissions": ["storage", "storage"], "origins": [], "contributes": { "views": [{ "id": "notes", "title": "Notes" }] } }
+    },
+    {
+      "name": "manifest-origin-ip-literal",
+      "target": "manifest",
+      "reason": "Origins never use IP literals.",
+      "value": { "id": "com.example.notes", "name": "Notes", "version": "1.0.0", "apiVersion": 1, "main": "main.js", "permissions": [], "origins": ["https://192.168.0.1"], "contributes": { "views": [{ "id": "notes", "title": "Notes" }] } }
+    },
+    {
+      "name": "manifest-origin-with-path",
+      "target": "manifest",
+      "reason": "Origins have no path.",
+      "value": { "id": "com.example.notes", "name": "Notes", "version": "1.0.0", "apiVersion": 1, "main": "main.js", "permissions": [], "origins": ["https://api.example.com/v1"], "contributes": { "views": [{ "id": "notes", "title": "Notes" }] } }
+    },
+    {
+      "name": "manifest-view-title-too-long",
+      "target": "manifest",
+      "reason": "View titles are at most 32 characters.",
+      "value": { "id": "com.example.notes", "name": "Notes", "version": "1.0.0", "apiVersion": 1, "main": "main.js", "permissions": [], "origins": [], "contributes": { "views": [{ "id": "notes", "title": "A view title that is far too long to show" }] } }
+    },
+    {
+      "name": "manifest-unknown-icon",
+      "target": "manifest",
+      "reason": "Icons come from the fixed allowlist.",
+      "value": { "id": "com.example.notes", "name": "Notes", "version": "1.0.0", "apiVersion": 1, "main": "main.js", "permissions": [], "origins": [], "contributes": { "views": [{ "id": "notes", "title": "Notes", "icon": "skull" }] } }
+    },
+    {
+      "name": "tree-nested-form",
+      "target": "tree",
+      "reason": "A form cannot nest inside another form.",
+      "value": { "version": 1, "root": { "type": "form", "id": "outer", "submitLabel": "Send", "children": [ { "type": "form", "id": "inner", "submitLabel": "Send", "children": [] } ] } }
+    },
+    {
+      "name": "tree-duplicate-node-id",
+      "target": "tree",
+      "reason": "Node ids are unique within one tree.",
+      "value": { "version": 1, "root": { "type": "stack", "children": [ { "type": "button", "id": "go", "label": "Go" }, { "type": "button", "id": "go", "label": "Again" } ] } }
+    },
+    {
+      "name": "tree-http-link",
+      "target": "tree",
+      "reason": "Links are https only.",
+      "value": { "version": 1, "root": { "type": "link", "url": "http://example.com/", "label": "Help" } }
+    },
+    {
+      "name": "tree-control-character",
+      "target": "tree",
+      "reason": "Only text bodies allow newlines and tabs; other control characters are never allowed.",
+      "value": { "version": 1, "root": { "type": "heading", "level": 2, "text": "Bad\u0007" } }
+    },
+    {
+      "name": "tree-heading-level-one",
+      "target": "tree",
+      "reason": "Headings are level 2 or 3.",
+      "value": { "version": 1, "root": { "type": "heading", "level": 1, "text": "Title" } }
+    },
+    {
+      "name": "tree-unknown-node-type",
+      "target": "tree",
+      "reason": "Only documented node types exist.",
+      "value": { "version": 1, "root": { "type": "iframe", "src": "https://example.com/" } }
+    },
+    {
+      "name": "tree-select-without-options",
+      "target": "tree",
+      "reason": "A select needs one to 100 options.",
+      "value": { "version": 1, "root": { "type": "select", "id": "kind", "label": "Kind", "options": [] } }
+    },
+    {
+      "name": "tree-table-cell-without-column",
+      "target": "tree",
+      "reason": "Cells must belong to a declared column.",
+      "value": { "version": 1, "root": { "type": "table", "columns": [{ "id": "name", "label": "Name" }], "rows": [{ "id": "r1", "cells": { "other": "x" } }] } }
+    },
+    {
+      "name": "tree-image-gif",
+      "target": "tree",
+      "reason": "Images are package-relative png, jpg, jpeg or webp files.",
+      "value": { "version": 1, "root": { "type": "image", "src": "assets/anim.gif", "alt": "Animation" } }
+    }
+  ]
+}

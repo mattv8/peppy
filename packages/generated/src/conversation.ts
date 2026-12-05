@@ -26,6 +26,8 @@ members: Array<string>, state: GroupState,
  * Decimal `u64`; the composer echoes it back as `expectedMemberRevision`.
  */
 memberRevision: string, canCreate: boolean, createNeedsConfirmation: boolean, notices: Array<GroupNoticeView>, };
+export type NetworkAccountStateView = "connected" | "connecting" | "logged_out" | "bad_credentials" | "paused";
+export type ConversationSource = { "kind": "network", network: string, accountId: string, label: string, accountState?: NetworkAccountStateView, accountLabel?: string, };
 export type ConversationView = { id: string, name: string, preview: string, unread: number, messages: Array<MessageView>, hasOlderMessages?: boolean, 
 /**
  * Native-provided reply addressees, excluding a confirmed self address.
@@ -60,5 +62,9 @@ reactionSupport?: ReactionSupport,
 /**
  * Gateway the reaction route uses; the UI reads its presence for the offline gate.
  */
-reactionGatewayId?: string, };
+reactionGatewayId?: string, 
+/**
+ * Network the conversation belongs to; absent for carrier (phone-number) conversations.
+ */
+source?: ConversationSource, };
 export type HistoryPage = { conversationId: string, messages: Array<MessageView>, hasMore: boolean, };

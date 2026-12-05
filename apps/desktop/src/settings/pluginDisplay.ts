@@ -1,0 +1,82 @@
+import type { ComponentType } from "react";
+import { Database, Globe, Image as ImageIcon, List, MessageSquare, MessageSquareText, Settings, Users, errorCode } from "@peppy/desktop-ui";
+import { pluginIcon } from "@peppy/desktop-ui/plugin-ui";
+import type { Contributions, Permission, PermissionDelta } from "@peppy/generated/plugins";
+
+export type GrantIcon = ComponentType<{ size?: number; strokeWidth?: number; "aria-hidden"?: boolean }>;
+
+/** One line in a consent or details list. `isNew` is set only when an update adds it. */
+export type GrantRow = { key: string; icon: GrantIcon; title: string; detail?: string; isNew: boolean; origin?: true };
+
+export type GrantSource = { permissions: Permission[]; origins: string[]; contributes: Contributions };
+
+export type Egress = "sends" | "connects" | "local" | "none";
+
+/** Copy for a plugin that is stopped without a runtime reason, or that failed to load. */
+export const LOAD_FAILURE_COPY = "It couldn't start.";
+
+const PICK_ERROR_COPY: Record<string, string> = {
+  "plugin-invalid-package": "This isn't a Peppy plugin. Choose a folder or ZIP file with a peppy-plugin.json file in it.",
+  "plugin-limit": "This plugin is too large. Plugins can be up to 20 MB as a ZIP and 40 MB unpacked, with up to 500 files.",
+  "plugin-preview-expired": "This preview expired. Choose the plugin again.",
+  "plugin-downgrade": "A newer version of this plugin is already added. Peppy can't replace it with an older one.",
+  locked: "Unlock Peppy to add plugins.",
+  "app-locked": "Unlock Peppy to add plugins.",
+};
+
+/** Host copy for a bridge error. Raw messages from the bridge are never shown. */
+export function pluginErrorText(error: unknown, fallback: string): string {
+  const code = errorCode(error);
+  return code !== undefined && Object.hasOwn(PICK_ERROR_COPY, code) ? PICK_ERROR_COPY[code] : fallback;
+}
+
+const READ_ROWS: Record<string, { icon: GrantIcon; title: string; detail: string }> = {
+  "conversations:list": { icon: List, title: "Your conversation list", detail: "Names, unread counts and when each was last active. Not message text." },
+  "messages:read:open": { icon: MessageSquareText, title: "The conversation you have open", detail: "Only while one of its views is showing for that conversation." },
+  "messages:read:all": { icon: MessageSquareText, title: "All your messages", detail: "Every conversation, including older messages." },
+  "contacts:read": { icon: Users, title: "Your contacts", detail: "Names and phone numbers from your synced contact books." },
+  "media:read": { icon: ImageIcon, title: "Photos in your messages", detail: "Images up to 1 MB in conversations it can read." },
+  storage: { icon: Database, title: "Its own saved data on this computer", detail: "Up to 5 MB, encrypted. Deleted when you remove the plugin." },
+};
+
+const READ_ORDER = ["conversations:list", "messages:read:open", "messages:read:all", "contacts:read", "media:read", "messageActions", "storage"] as const;
+
+/** Reads for the egress notice: every read grant except saved data, plus any message action. */
+const readsMessagesOrContacts = (source: GrantSource): boolean =>
+  source.permissions.some(permission => permission !== "storage") || (source.contributes.messageActions?.length ?? 0) > 0;
+
+export function egressLevel(source: GrantSource): Egress {
+  const reads = readsMessagesOrContacts(source);
+  const connects = source.origins.length > 0;
+  if (reads && connects) return "sends";
+  if (connects) return "connects";
+  return reads ? "local" : "none";
+}
+
+/** The rows for "It can read", "It can connect to" and "It adds", in the order of ux.md §3.3. */
+export function grantLists(source: GrantSource, added?: PermissionDelta): { reads: GrantRow[]; origins: GrantRow[]; adds: GrantRow[] } {
+  const newPermission = (permission: string) => added?.permissions.includes(permission as Permission) ?? false;
+  const reads: GrantRow[] = [];
+  for (const key of READ_ORDER) {
+    if (key === "messageActions") {
+      const first = source.contributes.messageActions?.[0];
+      if (first) reads.push({ key, icon: MessageSquare, title: `A message when you use ${first.title} on it`, detail: "Only that one message.", isNew: added?.contributions.includes("messageActions:" + first.id) ?? false });
+    } else if (source.permissions.includes(key)) {
+      const row = READ_ROWS[key];
+      reads.push({ key, ...row, isNew: newPermission(key) });
+    }
+  }
+  const origins = source.origins.map(origin => ({ key: origin, icon: Globe, title: origin, isNew: added?.origins.includes(origin) ?? false, origin: true as const }));
+  const adds: GrantRow[] = [];
+  const contributes = source.contributes;
+  for (const tab of contributes.conversationTabs ?? []) adds.push({ key: `conversationTabs:${tab.id}`, icon: MessageSquare, title: `A tab in conversations: ${tab.title}`, isNew: added?.contributions.includes(`conversationTabs:${tab.id}`) ?? false });
+  for (const action of contributes.messageActions ?? []) adds.push({ key: `messageActions:${action.id}`, icon: MessageSquare, title: `An action on messages: ${action.title}`, isNew: added?.contributions.includes(`messageActions:${action.id}`) ?? false });
+  for (const action of contributes.composerActions ?? []) adds.push({ key: `composerActions:${action.id}`, icon: pluginIcon(action.icon), title: `A button in the message box: ${action.title}`, isNew: added?.contributions.includes(`composerActions:${action.id}`) ?? false });
+  for (const view of contributes.views ?? []) adds.push({ key: `views:${view.id}`, icon: pluginIcon(view.icon), title: `A view in the navigation: ${view.title}`, isNew: added?.contributions.includes(`views:${view.id}`) ?? false });
+  if (contributes.settings) adds.push({ key: "settings:settings", icon: Settings, title: "A section in Settings", isNew: added?.contributions.includes("settings:settings") ?? false });
+  return { reads, origins, adds };
+}
+
+/** Plugin icons arrive as data URLs; anything else is not drawn (the Puzzle piece is used instead). */
+export const pluginIconSrc = (value: string | undefined): string | undefined =>
+  value !== undefined && /^data:image\/(?:png|jpeg|webp);base64,/.test(value) ? value : undefined;

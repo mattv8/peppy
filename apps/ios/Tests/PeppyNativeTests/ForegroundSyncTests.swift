@@ -4,6 +4,12 @@ import PeppyBindings
 import Testing
 @testable import PeppyNative
 
+/// Journal entries after `messages` SMS from `devices` devices: each device adds its capability record (ADR A4).
+/// Journal cursors, snapshot counts and manifest positions in these tests are measured in these entries.
+private func journalEntries(_ messages: Int, devices: Int = 2) -> Int {
+    messages + devices * capabilityEnvelopesPerDevice
+}
+
 /// Bounded foreground sync against the server contract, with real core clients on both ends.
 @Suite struct ForegroundSyncTests {
     let passphrase = "io synthetic vault passphrase"
@@ -61,19 +67,19 @@ import Testing
         let captured = try capture(producer, "hello from the producer")
 
         let sent = try await sync(producer, server)
-        #expect(sent.uploaded == 1)
-        #expect(sent.duplicates == 1, "the producer's own echo is a duplicate")
+        #expect(sent.uploaded == 1 + capabilityEnvelopesPerDevice, "the producer's capability record uploads with its message")
+        #expect(sent.duplicates == 1 + capabilityEnvelopesPerDevice, "the producer's own echo is a duplicate")
         #expect(try producer.pendingOutboxJson().isEmpty)
-        #expect(sent.receiveCursor == "1")
+        #expect(sent.receiveCursor == String(1 + capabilityEnvelopesPerDevice))
 
         let receiver = try openUnlockedClient(server, passphrase: passphrase)
         let received = try await sync(receiver, server)
-        #expect(received.journaled == 1 && received.applied == 1 && received.complete)
+        #expect(received.journaled == 1 + capabilityEnvelopesPerDevice && received.applied == 1 + capabilityEnvelopesPerDevice && received.complete)
         let messages = try receiver.messages(conversationId: captured.conversationId)
         #expect(messages.map(\.body) == ["hello from the producer"])
 
         let again = try await sync(receiver, server)
-        #expect(again.journaled == 0 && again.applied == 0 && again.receiveCursor == "1")
+        #expect(again.journaled == 0 && again.applied == 0 && again.receiveCursor == String(journalEntries(1)))
         try producer.dispose()
         try receiver.dispose()
     }
@@ -90,8 +96,8 @@ import Testing
         budget.pageLimit = 2
         let report = try await sync(fresh, server, budget: budget)
         #expect(server.paths.contains("GET /v1/snapshot"))
-        #expect(report.snapshotPublished && report.snapshotRecords == 5 && report.snapshotRemaining == 0)
-        #expect(report.applied == 5 && report.receiveCursor == "5" && report.complete)
+        #expect(report.snapshotPublished && report.snapshotRecords == journalEntries(5) && report.snapshotRemaining == 0)
+        #expect(report.applied == journalEntries(5, devices: 1) && report.receiveCursor == String(journalEntries(5)) && report.complete)
         #expect(try fresh.listConversations().count == 1)
         try producer.dispose()
         try fresh.dispose()
@@ -115,7 +121,7 @@ import Testing
             client: fresh, server: serverClient(server), vaultId: server.vaultId, budget: budget, clock: clock.now
         ).run()
         let paths = Array(server.paths.dropFirst(mark))
-        #expect(report.snapshotPublished && report.complete && report.snapshotRecords == 30)
+        #expect(report.snapshotPublished && report.complete && report.snapshotRecords == journalEntries(30))
         #expect(report.requests == paths.count, "every request is counted, including snapshot pages")
         #expect(
             paths.filter { !$0.contains("/v1/snapshot/records") }.count <= budget.maxRequests,
@@ -148,7 +154,7 @@ import Testing
             client: fresh, server: serverClient(server), vaultId: server.vaultId, budget: budget, clock: TestClock().now
         ).run()
         let paths = Array(server.paths.dropFirst(mark))
-        #expect(resumed.snapshotPublished && resumed.complete && resumed.receiveCursor == "4")
+        #expect(resumed.snapshotPublished && resumed.complete && resumed.receiveCursor == String(journalEntries(4)))
         #expect(paths.filter { $0 == "GET /v1/snapshot" }.count == 1, "the only cut request is the capability probe")
         try producer.dispose()
         try fresh.dispose()
@@ -186,9 +192,11 @@ import Testing
         budget.maxUploads = 1
         let first = try await sync(client, server, budget: budget)
         #expect(first.uploaded == 1 && !first.complete)
-        #expect(try client.pendingOutboxJson().count == 1)
+        #expect(try client.pendingOutboxJson().count == 2, "the capability record went first; both messages still wait")
         let second = try await sync(client, server, budget: budget)
-        #expect(second.uploaded == 1 && second.complete)
+        #expect(second.uploaded == 1 && !second.complete)
+        let third = try await sync(client, server, budget: budget)
+        #expect(third.uploaded == 1 && third.complete)
         try client.dispose()
     }
 
@@ -199,13 +207,13 @@ import Testing
 
         server.mutate { $0.override = { _ in HTTPResponse(status: 200, url: URL(string: "https://evil.example.test/v1/events"), body: Data("{\"cursor\":\"1\"}".utf8)) } }
         await #expect(throws: ClientError.originMismatch) { try await sync(client, server) }
-        #expect(try client.pendingOutboxJson().count == 1)
+        #expect(try client.pendingOutboxJson().count == 1 + capabilityEnvelopesPerDevice)
 
         let refusing = RefusingTransport()
         await #expect(throws: ClientError.redirectRefused) {
             try await ForegroundSync(client: client, server: serverClient(server, transport: refusing), vaultId: server.vaultId).run()
         }
-        #expect(try client.pendingOutboxJson().count == 1)
+        #expect(try client.pendingOutboxJson().count == 1 + capabilityEnvelopesPerDevice)
         try client.dispose()
     }
 
@@ -219,7 +227,7 @@ import Testing
         }
         await #expect(throws: CancellationError.self) { try await task.value }
         #expect(server.paths.isEmpty)
-        #expect(try client.pendingOutboxJson().count == 1)
+        #expect(try client.pendingOutboxJson().count == 1 + capabilityEnvelopesPerDevice)
         try client.dispose()
     }
 
@@ -253,9 +261,9 @@ import Testing
         let report = try await sync(client, server)
         #expect(report.uploadRefused == .server(status: 422, code: "invalid_envelope"))
         #expect(report.uploaded == 0 && !report.complete)
-        #expect(report.journaled == 1 && report.applied == 1)
+        #expect(report.journaled == 1 + capabilityEnvelopesPerDevice && report.applied == 1 + capabilityEnvelopesPerDevice)
         #expect(try client.messages(conversationId: captured.conversationId).map(\.body) == ["from the producer"])
-        #expect(try client.pendingOutboxJson().count == 1, "refused work is kept, not acknowledged")
+        #expect(try client.pendingOutboxJson().count == 1 + capabilityEnvelopesPerDevice, "refused work is kept, not acknowledged")
         let pass = try uploadPass(server, since: mark)
         #expect(pass.paths[(pass.upload + 1)...].contains("GET /v1/events"), "receive ran after the refusal")
         try producer.dispose()
@@ -278,7 +286,7 @@ import Testing
             #expect(report.uploadRefused == .server(status: status, code: code))
             #expect(report.uploaded == 0 && !report.complete)
             #expect(try client.messages(conversationId: captured.conversationId).map(\.body) == ["from the producer"])
-            #expect(try client.pendingOutboxJson().count == 1, "refused work is kept, not acknowledged")
+            #expect(try client.pendingOutboxJson().count == 1 + capabilityEnvelopesPerDevice, "refused work is kept, not acknowledged")
             let pass = try uploadPass(server, since: mark)
             #expect(pass.paths[(pass.upload + 1)...].contains("GET /v1/events"), "receive ran after a \(status) refusal")
         }
@@ -287,7 +295,7 @@ import Testing
             answerUploads(server, status, body)
             let mark = server.paths.count
             await #expect(throws: fatal) { try await sync(client, server) }
-            #expect(try client.pendingOutboxJson().count == 1)
+            #expect(try client.pendingOutboxJson().count == 1 + capabilityEnvelopesPerDevice)
             let pass = try uploadPass(server, since: mark)
             #expect(pass.upload == pass.paths.count - 1, "a fatal \(status) upload stops the pass before receive")
         }
@@ -312,7 +320,7 @@ import Testing
         let report = try await sync(client, server)
         let readiness = try NativeContactsCoordinator.object(client.contactSyncReadinessJson())
         #expect(readiness["server_supported"] as? Bool == false, "a coded probe denial fails closed as unsupported")
-        #expect(report.uploaded == 1)
+        #expect(report.uploaded == 1 + capabilityEnvelopesPerDevice)
         #expect(try client.messages(conversationId: captured.conversationId).map(\.body) == ["from the producer"])
         let pass = Array(server.paths.dropFirst(mark))
         #expect(pass.first == "POST /v1/compaction/capability")
@@ -350,7 +358,7 @@ import Testing
             paths.filter { !$0.contains("/v1/snapshot/records") }.count == 9,
             "ordinary requests (probe, cuts, replay) stop at maxRequests; snapshot pages are time-bounded"
         )
-        #expect(report.snapshotPublished && report.receiveCursor == "3")
+        #expect(report.snapshotPublished && report.receiveCursor == String(journalEntries(3)))
         try producer.dispose()
         try fresh.dispose()
     }
@@ -368,10 +376,10 @@ import Testing
         // Nothing is left after the drain, so the pass must report complete.
         let first = try await sync(fresh, server, budget: budget)
         #expect(first.snapshotPublished && first.snapshotRemaining == 0 && first.complete)
-        #expect(first.receiveCursor == "5")
+        #expect(first.receiveCursor == String(journalEntries(5)))
 
         let last = try await sync(fresh, server)
-        #expect(last.snapshotRemaining == 0 && last.complete && last.receiveCursor == "5")
+        #expect(last.snapshotRemaining == 0 && last.complete && last.receiveCursor == String(journalEntries(5)))
         try producer.dispose()
         try fresh.dispose()
     }
@@ -415,17 +423,17 @@ import Testing
         let expiring = TestClock(stepSeconds: 30)
         let mark = server.paths.count
         let partial = try await sync(fresh, server, clock: expiring.now)
-        #expect(!partial.complete && partial.snapshotPublished && partial.snapshotRemaining == 5)
+        #expect(!partial.complete && partial.snapshotPublished && partial.snapshotRemaining == journalEntries(5))
         #expect(
             Array(server.paths.dropFirst(mark)) == [
-                "POST /v1/compaction/capability", "GET /v1/snapshot", "GET /v1/events",
+                "POST /v1/compaction/capability", "GET /v1/snapshot", "POST /v1/events", "GET /v1/events",
                 "GET /v1/snapshot", "GET /v1/snapshot/records",
             ],
             "no live replay request follows the published, undrained generation"
         )
 
         let resumed = try await sync(fresh, server)
-        #expect(resumed.snapshotRemaining == 0 && resumed.complete && resumed.receiveCursor == "5")
+        #expect(resumed.snapshotRemaining == 0 && resumed.complete && resumed.receiveCursor == String(journalEntries(5)))
         try producer.dispose()
         try fresh.dispose()
     }
@@ -445,7 +453,7 @@ import Testing
         // The probe's cut read and the single replay answer that asked for a snapshot. No cut is begun,
         // no page is fetched, and the 409 is not retried.
         #expect(
-            Array(server.paths.dropFirst(mark)) == ["POST /v1/compaction/capability", "GET /v1/snapshot", "GET /v1/events"],
+            Array(server.paths.dropFirst(mark)) == ["POST /v1/compaction/capability", "GET /v1/snapshot", "POST /v1/events", "GET /v1/events"],
             "a background pass never starts a snapshot import"
         )
         #expect(!report.complete && !report.snapshotPublished)
@@ -473,7 +481,7 @@ import Testing
         } }
         let legacy = try await sync(legacyClient, legacyServer)
         #expect(legacy.complete)
-        #expect(legacyServer.paths == ["POST /v1/compaction/capability", "GET /v1/events"])
+        #expect(legacyServer.paths == ["POST /v1/compaction/capability", "POST /v1/events", "GET /v1/events"])
 
         let unauthorizedServer = try FakeServer(passphrase: passphrase)
         let unauthorizedClient = try openUnlockedClient(unauthorizedServer, passphrase: passphrase)
@@ -517,7 +525,7 @@ import Testing
         _ = try await sync(holder, server)
         for index in held..<5 { _ = try capture(producer, "history \(index)") }
         _ = try await sync(producer, server)
-        server.mutate { $0.replayFloor = 5 }
+        server.mutate { $0.replayFloor = UInt64($0.log.count) }
         try producer.dispose()
         return (holder, first.conversationId)
     }
@@ -537,11 +545,11 @@ import Testing
         let report = try await sync(holder, server)
 
         let manifest = queries(server, "/v1/snapshot/manifest")
-        #expect(manifest.count == 1 && manifest[0]["after"] == "0" && manifest[0]["high_water"] == "5" && manifest[0]["limit"] == "5000")
+        #expect(manifest.count == 1 && manifest[0]["after"] == "0" && manifest[0]["high_water"] == String(journalEntries(5)) && manifest[0]["limit"] == "5000")
         let records = queries(server, "/v1/snapshot/records")
-        #expect(records.count == 1 && records[0]["after"] == "3" && records[0]["limit"] == "2", "only records 4 and 5 are downloaded")
+        #expect(records.count == 1 && records[0]["after"] == String(journalEntries(3)) && records[0]["limit"] == "2", "only the two records the holder lacks are downloaded")
         #expect(report.snapshotPublished && report.snapshotRecords == 2 && report.snapshotRemaining == 0)
-        #expect(report.receiveCursor == "5" && report.complete)
+        #expect(report.receiveCursor == String(journalEntries(5)) && report.complete)
         #expect(try holder.messages(conversationId: conversationId).map(\.body).sorted() == (0..<5).map { "history \($0)" }.sorted())
         try holder.dispose()
     }
@@ -556,7 +564,7 @@ import Testing
             "POST /v1/compaction/capability", "GET /v1/snapshot", "GET /v1/events",
             "GET /v1/snapshot", "GET /v1/snapshot/records", "GET /v1/events",
         ])
-        #expect(report.snapshotPublished && report.snapshotRecords == 5 && report.receiveCursor == "5" && report.complete)
+        #expect(report.snapshotPublished && report.snapshotRecords == journalEntries(5) && report.receiveCursor == String(journalEntries(5)) && report.complete)
         #expect(try holder.messages(conversationId: conversationId).count == 5)
         try holder.dispose()
     }
@@ -580,7 +588,7 @@ import Testing
             "GET /v1/snapshot", "GET /v1/snapshot/manifest", "GET /v1/snapshot/records", "GET /v1/events",
         ], "the resync answer restarts once from a fresh cut, then the manifest completes")
         #expect(queries(server, "/v1/snapshot/manifest").map { $0["after"] } == ["0", "0"])
-        #expect(report.snapshotPublished && report.snapshotRecords == 2 && report.receiveCursor == "5" && report.complete)
+        #expect(report.snapshotPublished && report.snapshotRecords == 2 && report.receiveCursor == String(journalEntries(5)) && report.complete)
         try holder.dispose()
     }
 
@@ -594,7 +602,7 @@ import Testing
         let partial = try await sync(holder, server, budget: budget, clock: deadlineClock.now)
         #expect(!partial.complete && !partial.snapshotPublished)
         let staged = try #require(try holder.snapshotProgress())
-        #expect(staged.manifest && staged.receivedRecords == 3 && staged.lastCursor == "3")
+        #expect(staged.manifest && staged.receivedRecords == journalEntries(3) && staged.lastCursor == String(journalEntries(3)))
 
         budget.maxRequests = 24
         let mark = server.paths.count
@@ -603,8 +611,8 @@ import Testing
             "POST /v1/compaction/capability", "GET /v1/snapshot", "GET /v1/snapshot/manifest",
             "GET /v1/snapshot/records", "GET /v1/events",
         ], "the staged generation continues with the manifest, not a new cut")
-        #expect(queries(server, "/v1/snapshot/manifest").last?["after"] == "3")
-        #expect(resumed.snapshotPublished && resumed.snapshotRecords == 2 && resumed.receiveCursor == "5" && resumed.complete)
+        #expect(queries(server, "/v1/snapshot/manifest").last?["after"] == String(journalEntries(3)))
+        #expect(resumed.snapshotPublished && resumed.snapshotRecords == 2 && resumed.receiveCursor == String(journalEntries(5)) && resumed.complete)
         #expect(try holder.messages(conversationId: conversationId).count == 5)
         try holder.dispose()
     }
@@ -628,7 +636,7 @@ import Testing
             "GET /v1/snapshot", "GET /v1/snapshot/records", "GET /v1/events",
         ])
         #expect(queries(server, "/v1/snapshot/records").last?["after"] == "0", "the restart is a full import")
-        #expect(resumed.snapshotPublished && resumed.snapshotRecords == 5 && resumed.receiveCursor == "5" && resumed.complete)
+        #expect(resumed.snapshotPublished && resumed.snapshotRecords == journalEntries(5) && resumed.receiveCursor == String(journalEntries(5)) && resumed.complete)
         #expect(try holder.messages(conversationId: conversationId).count == 5)
         try holder.dispose()
     }
@@ -686,7 +694,7 @@ import Testing
             "GET /v1/snapshot", "GET /v1/snapshot/records",
             "GET /v1/snapshot", "GET /v1/snapshot/records", "GET /v1/events",
         ], "the fallback full import is restarted once by a later resync answer, as a resync always is")
-        #expect(resumed.snapshotPublished && resumed.snapshotRecords == 5 && resumed.receiveCursor == "5" && resumed.complete)
+        #expect(resumed.snapshotPublished && resumed.snapshotRecords == journalEntries(5) && resumed.receiveCursor == String(journalEntries(5)) && resumed.complete)
         #expect(try holder.messages(conversationId: conversationId).count == 5)
         try holder.dispose()
     }
@@ -704,19 +712,22 @@ import Testing
 
     @Test func aMissingRunThatEndsAtThePageBoundaryContinuesOnTheNextManifestPage() async throws {
         let server = try FakeServer(passphrase: passphrase)
-        offerManifest(server, pageSize: 3) // the fake clamps each page to three entries, as the server clamps to its maximum
+        let pageSize = 3
+        offerManifest(server, pageSize: pageSize) // the fake clamps each page to pageSize entries, as the server clamps to its maximum
         let (holder, conversationId) = try await staleHolder(server, held: 2)
+        let holderCursor = journalEntries(2)
+        let journalTail = journalEntries(5)
         let mark = server.paths.count
         let report = try await sync(holder, server)
 
         #expect(Array(server.paths.dropFirst(mark)) == [
             "POST /v1/compaction/capability", "GET /v1/snapshot", "GET /v1/events",
-            "GET /v1/snapshot", "GET /v1/snapshot/manifest", "GET /v1/snapshot/records",
+            "GET /v1/snapshot", "GET /v1/snapshot/manifest", "GET /v1/snapshot/manifest", "GET /v1/snapshot/records",
             "GET /v1/snapshot/manifest", "GET /v1/snapshot/records", "GET /v1/events",
         ])
-        #expect(queries(server, "/v1/snapshot/manifest").map { $0["after"] } == ["0", "3"])
-        #expect(queries(server, "/v1/snapshot/records").map { [$0["after"], $0["limit"]] } == [["2", "1"], ["3", "2"]])
-        #expect(report.snapshotPublished && report.snapshotRecords == 3 && report.receiveCursor == "5" && report.complete)
+        #expect(queries(server, "/v1/snapshot/manifest").map { $0["after"] } == ["0", String(pageSize), String(2 * pageSize)])
+        #expect(queries(server, "/v1/snapshot/records").map { [$0["after"], $0["limit"]] } == [[String(holderCursor), String(2 * pageSize - holderCursor)], [String(2 * pageSize), String(journalTail - 2 * pageSize)]])
+        #expect(report.snapshotPublished && report.snapshotRecords == 3 && report.receiveCursor == String(journalEntries(5)) && report.complete)
         #expect(try holder.messages(conversationId: conversationId).map(\.body).sorted() == (0..<5).map { "history \($0)" }.sorted())
         try holder.dispose()
     }
@@ -740,10 +751,10 @@ import Testing
 
         #expect(Array(server.paths.dropFirst(mark)) == [
             "POST /v1/compaction/capability", "GET /v1/snapshot", "GET /v1/snapshot/records",
-            "GET /v1/snapshot/records", "GET /v1/snapshot/records", "GET /v1/snapshot/records", "GET /v1/events",
+            "GET /v1/snapshot/records", "GET /v1/snapshot/records", "GET /v1/snapshot/records", "GET /v1/snapshot/records", "GET /v1/snapshot/records", "GET /v1/events",
         ])
         #expect(queries(server, "/v1/snapshot/manifest").isEmpty)
-        #expect(resumed.snapshotPublished && resumed.snapshotRecords == 4 && resumed.receiveCursor == "5" && resumed.complete)
+        #expect(resumed.snapshotPublished && resumed.snapshotRecords == journalEntries(4) && resumed.receiveCursor == String(journalEntries(5)) && resumed.complete)
         #expect(try holder.messages(conversationId: conversationId).count == 5)
         try holder.dispose()
     }

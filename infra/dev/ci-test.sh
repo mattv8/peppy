@@ -102,6 +102,8 @@ run_integration_tests() {
         }
         trap cleanup_integration EXIT
         peppy_test_infra_up
+        rustup target add wasm32-wasip1
+        cargo fetch --locked --manifest-path crates/plugin-runtime/guest/Cargo.toml
         cargo test --workspace --locked
         cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml -- --ignored
         peppy_test_infra_down

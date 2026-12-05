@@ -4,7 +4,7 @@ set -Eeuo pipefail
 
 JOBS=(
   changes source-audit workflow-security version release-tooling release-macos-tooling development-tools rust integration-build integration frontend desktop desktop-windows-build desktop-windows-check desktop-windows desktop-updater android
-  google-messages-go swift-bindings container-image development-artifacts
+  google-messages-go connector-bridge swift-bindings container-image development-artifacts
 )
 
 prefix_for() {

@@ -2,6 +2,8 @@
  * UI-only native boundary. These DTOs intentionally contain no credentials,
  * cryptographic material, root or device keys, device tokens, or raw filesystem paths.
  * Renderer-visible invitation and webhook secrets are explicit, narrowly scoped exceptions.
+ * Connector sign-in QR data and pairing codes are a second narrow exception: they reach only the
+ * sign-in modal, are held in memory until it closes, and are never logged.
  */
 import type {
   HistorySearchAttemptInput,
@@ -24,6 +26,13 @@ import type { AccountAccessResult } from "@peppy/generated/account-access";
 import type { NotificationDismissalBlock } from "@peppy/generated/notification-dismissal";
 export type { NotificationDismissalBlock, NotificationDismissalBlockReason } from "@peppy/generated/notification-dismissal";
 import type { RcsStatusSnapshot } from "@peppy/generated/rcs-status";
+import type { InstallPreview, PluginActionRequest, PluginActionResult, PluginRenderResult, PluginSummary, PluginSurfaceRequest } from "@peppy/generated/plugins";
+import type { ConnectorAccountList, ConnectorNetwork, ConnectorStatus, LoginSteps } from "@peppy/generated/connectors";
+export type { ConnectorAccount, ConnectorAccountList, ConnectorAccountState, ConnectorLoginFlow, ConnectorNetwork, ConnectorStatusState, ConnectorWaitingDevice, LoginField, LoginFieldKind, LoginStep, LoginStepEntry, LoginSteps } from "@peppy/generated/connectors";
+export type ConnectorNetworkView = ConnectorNetwork;
+/** The public `GET /v1/connectors` DTO plus whether this computer's connector registration is current. */
+export type ConnectorsStatusView = Omit<ConnectorStatus, "networks"> & { networks: ConnectorNetworkView[]; registered: boolean };
+export type { ActionResult, InstallPreview, InstallWarning, PermissionDelta, PluginActionRequest, PluginActionResult, PluginConversation, PluginMedia, PluginMessage, PluginRenderResult, PluginState, PluginSummary, PluginSurfaceRequest, RenderContext, UiEvent, UiNode, UiTree } from "@peppy/generated/plugins";
 import type { GatewayPresence, GatewayView } from "@peppy/generated/gateway";
 export type { GatewayAvailability, GatewayPresence, GatewayView } from "@peppy/generated/gateway";
 import type { AttachmentView, AttachmentState, DraftAttachmentState, MediaMetadataView, MessageStatus, MessageView, RcsAttachmentState, RcsSendStatus, ReactionActorView, ReactionRoute, MessageReactionView, OwnReactionRequestView, SendCancellationView, SendRecoveryKind, SendRecoveryView } from "@peppy/generated/message";
@@ -441,5 +450,25 @@ export interface DesktopBridge {
   enrollment_confirm_computer(): Promise<ComputerClaimantView>;
   enrollment_cancel_computer(): Promise<ComputerClaimantView | void>;
   retryRcsMediaDownload(messageId: string, attachmentIndex: number): Promise<void>;
+  /** Desktop plugins: native only. Browser and Mac App Store builds omit these methods. */
+  plugins_list?(): Promise<PluginSummary[]>;
+  /** Resolves `null` when the person cancels the native picker. */
+  plugin_pick_package?(source: "folder" | "zip"): Promise<InstallPreview | null>;
+  plugin_install?(previewId: string): Promise<PluginSummary>;
+  plugin_set_enabled?(id: string, enabled: boolean): Promise<PluginSummary>;
+  plugin_reload?(id: string): Promise<PluginSummary>;
+  plugin_remove?(id: string): Promise<void>;
+  plugin_render?(request: PluginSurfaceRequest): Promise<PluginRenderResult>;
+  plugin_action?(request: PluginActionRequest): Promise<PluginActionResult>;
+  /** Connected apps: native only and owner-only. Browser and Mac App Store builds omit these methods. */
+  connectors_status?(): Promise<ConnectorsStatusView>;
+  connector_enable?(): Promise<ConnectorsStatusView>;
+  connector_disable?(): Promise<ConnectorsStatusView>;
+  connector_login_start?(input: { network: string; flow: string }): Promise<{ loginId: string }>;
+  connector_login_input?(input: { loginId: string; fields: Record<string, string> }): Promise<void>;
+  connector_login_cancel?(input: { loginId: string }): Promise<void>;
+  connector_login_steps?(input: { loginId: string; after: number }): Promise<LoginSteps>;
+  connector_accounts?(): Promise<ConnectorAccountList>;
+  connector_logout?(input: { network: string; accountId: string }): Promise<void>;
 
 }

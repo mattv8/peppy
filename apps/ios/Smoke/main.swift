@@ -29,7 +29,8 @@ let captured = try client.captureIncoming(sms: NativeIncomingSms(
 ))
 precondition(!captured.duplicate)
 let pendingOutbox = try client.pendingOutboxJson()
-precondition(pendingOutbox.count == 1)
+// The first unlock also queues this device's network records capability, beside the SMS.
+precondition(pendingOutbox.count == 2)
 try client.dispose()
 
 let reopened = try openNativeClient(config: config)

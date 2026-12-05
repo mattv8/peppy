@@ -76,6 +76,42 @@
     "args": ["origin"]
   },
   {
+    "command": "connector_accounts",
+    "args": []
+  },
+  {
+    "command": "connector_disable",
+    "args": []
+  },
+  {
+    "command": "connector_enable",
+    "args": []
+  },
+  {
+    "command": "connector_login_cancel",
+    "args": ["loginId"]
+  },
+  {
+    "command": "connector_login_input",
+    "args": ["fields", "loginId"]
+  },
+  {
+    "command": "connector_login_start",
+    "args": ["flow", "network"]
+  },
+  {
+    "command": "connector_login_steps",
+    "args": ["after", "loginId"]
+  },
+  {
+    "command": "connector_logout",
+    "args": ["accountId", "network"]
+  },
+  {
+    "command": "connectors_status",
+    "args": []
+  },
+  {
     "command": "copy_attachment_image",
     "args": ["id"]
   },
@@ -429,6 +465,38 @@
   },
   {
     "command": "pick_contact_photo",
+    "args": []
+  },
+  {
+    "command": "plugin_action",
+    "args": ["request"]
+  },
+  {
+    "command": "plugin_install",
+    "args": ["previewId"]
+  },
+  {
+    "command": "plugin_pick_package",
+    "args": ["source"]
+  },
+  {
+    "command": "plugin_reload",
+    "args": ["id"]
+  },
+  {
+    "command": "plugin_remove",
+    "args": ["id"]
+  },
+  {
+    "command": "plugin_render",
+    "args": ["request"]
+  },
+  {
+    "command": "plugin_set_enabled",
+    "args": ["enabled", "id"]
+  },
+  {
+    "command": "plugins_list",
     "args": []
   },
   {

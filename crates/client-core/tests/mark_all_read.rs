@@ -209,6 +209,7 @@ fn defers_read_state_sealing_until_keys_are_unlocked() {
     client
         .unlock(&vault.profile, &vault.header, PASSPHRASE)
         .unwrap();
+    settle_setup_capability(&client, &vault);
     assert_eq!(client.pending_outbox().unwrap().len(), 4);
 }
 

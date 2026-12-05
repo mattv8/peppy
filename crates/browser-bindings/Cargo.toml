@@ -31,6 +31,7 @@ time = { version = "0.3", features = ["parsing"] }
 rusqlite = { version = "=0.32.1", features = ["bundled-sqlcipher-vendored-openssl"] }
 
 [dev-dependencies]
+peppy-client-core = { workspace = true, features = ["test-support"] }
 rusqlite = { version = "=0.32.1", features = ["bundled-sqlcipher-vendored-openssl"] }
 tempfile.workspace = true
 image = { version = "0.25", default-features = false, features = ["png"] }

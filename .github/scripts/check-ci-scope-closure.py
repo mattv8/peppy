@@ -47,7 +47,7 @@ OUTPUT_TRIGGERS: dict[str, frozenset[str]] = {
     "android": frozenset({"rust_shared", "rust_mobile", ANDROID_OUTPUT}),
     "swift_bindings": frozenset({"rust_shared", "rust_mobile", "ios", "android_bindings"}),
     "container_image": frozenset(
-        {"rust_shared", "rust_desktop", "rust_browser", "rust_server", "server", "web"}
+        {"rust_shared", "rust_desktop", "rust_browser", "rust_server", "connector", "server", "web"}
     ),
 }
 

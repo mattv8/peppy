@@ -47,6 +47,7 @@ mod heads_runtime;
 mod activation_session_tests;
 #[cfg(test)]
 mod command_registry_tests;
+mod connectors;
 #[cfg(test)]
 mod draft_command_tests;
 mod hosted;
@@ -66,6 +67,7 @@ mod notification_persistence;
 mod notifications;
 mod one_time_code;
 mod origin;
+mod plugins;
 mod purchases;
 #[cfg(test)]
 mod rcs_snapshot_tests;
@@ -234,6 +236,7 @@ pub struct AppState {
     media_read_budget: Arc<MediaReadBudget>,
     update_safety: update_safety::SafetyGate,
     updates: updates::UpdateManager,
+    plugins: Arc<plugins::lifecycle::Host>,
 }
 
 /// Commands a composer window may call (mirrors `capabilities/composer.json`).
@@ -742,6 +745,7 @@ impl AppState {
             media_read_budget: Arc::new(MediaReadBudget::new(MAX_CONCURRENT_MEDIA_READS)),
             update_safety: update_safety::SafetyGate::default(),
             updates: updates::UpdateManager::new(env!("CARGO_PKG_VERSION").into()),
+            plugins: Arc::new_cyclic(plugins::lifecycle::Host::new),
         };
         if let Err(error) = enrollment::computer::recover_computer_install_rollback(&state) {
             eprintln!(
@@ -879,6 +883,7 @@ impl AppState {
             let mut current = self.session.lock().await;
             if let Some(existing) = current.as_ref() {
                 if existing.binding == binding && existing.is_revoked() {
+                    self.plugins.retire();
                     return Err(BridgeError::new(
                         "revoked",
                         "This device credential has been revoked.",
@@ -966,7 +971,10 @@ impl AppState {
             .filter(|session| !session.cancel.is_cancelled())
     }
 
+    /// Every session retirement and binding change revokes session-derived capabilities. Plugin
+    /// sandboxes are session-derived too, so they are torn down here.
     fn revoke_media_capabilities(&self) {
+        self.plugins.retire();
         if let Ok(mut capabilities) = self.media_capabilities.lock() {
             capabilities.clear();
         }
@@ -2234,6 +2242,8 @@ fn start_app_lock_check(app: tauri::AppHandle) {
                         .store(true, Ordering::Release);
                     state.app_lock_enabled.store(true, Ordering::Release);
                     state.app_locked.store(true, Ordering::Release);
+                    state.plugins.retire();
+                    clear_network_drafts_on_lock(&state).await;
                 }
                 Err(_) => {
                     state
@@ -2241,6 +2251,8 @@ fn start_app_lock_check(app: tauri::AppHandle) {
                         .store(false, Ordering::Release);
                     state.app_lock_enabled.store(false, Ordering::Release);
                     state.app_locked.store(true, Ordering::Release);
+                    state.plugins.retire();
+                    clear_network_drafts_on_lock(&state).await;
                 }
             }
         }
@@ -2279,6 +2291,14 @@ fn retry_app_lock_check(
     }
     start_app_lock_check(app.clone());
     Ok(cached_app_lock_status(&app.state::<AppState>()))
+}
+
+/// Network drafts are in-memory only; an app lock drops them so no draft text survives a lock.
+async fn clear_network_drafts_on_lock(state: &AppState) {
+    let session = state.session.lock().await.clone();
+    if let Some(session) = session {
+        session.clear_network_drafts();
+    }
 }
 
 #[tauri::command]
@@ -2473,9 +2493,10 @@ async fn save_draft_for_window(
         }
     }
     let requested_conversation = input.conversation_id.clone();
+    let admitted = session.network_draft_generation();
     let result = blocking({
         let session = session.clone();
-        move || session.save_draft(&input)
+        move || session.save_draft_as_of(&input, admitted)
     })
     .await;
     if let Ok(draft) = &result {
@@ -2927,6 +2948,26 @@ async fn send_draft_for_window(
     session: Arc<Session>,
     input: DraftInput,
 ) -> BridgeResult<SendResultView> {
+    // A network draft is in memory and sends as a network request. The carrier preflight (phone or
+    // SIM, persisted draft) does not apply, so it is skipped.
+    if let Some(conversation) = session.network_draft_target(&input.conversation_id)? {
+        if label != tray::MAIN {
+            let scoped = effective_composer_conversation(
+                state,
+                label,
+                &session,
+                Some(input.conversation_id.as_str()),
+            )?;
+            if scoped.is_some_and(|scoped| scoped != conversation) {
+                return Err(BridgeError::new(
+                    "invalid-draft",
+                    "The draft does not belong to this conversation.",
+                ));
+            }
+        }
+        let admitted = session.network_draft_generation();
+        return blocking(move || session.send_draft_as_of(&input, admitted)).await;
+    }
     use diagnostics::drafts::{record, Reason, Stage};
     let trace = diagnostics::drafts::new_send_trace();
     record(trace, Stage::Preflight, Reason::Started, None);
@@ -3556,6 +3597,25 @@ fn unix_timestamp() -> u64 {
 
 /// Loads the cleared row that an accepted send retained so every matching composer converges on
 /// the host draft. Returns nothing for rejected sends and unreadable rows: the send already stands.
+/// The `send_draft` wrapper's view of the cleared draft. A network send's draft lives in memory and
+/// was never a carrier draft, so it does no carrier lookup.
+fn cleared_draft_after_send_for_conversation(
+    session: &Session,
+    draft_id: &str,
+    conversation_id: &str,
+    accepted: bool,
+) -> Option<DraftView> {
+    if session
+        .network_draft_target(conversation_id)
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return None;
+    }
+    cleared_draft_after_accepted_send(session, draft_id, accepted)
+}
+
 fn cleared_draft_after_accepted_send(
     session: &Session,
     draft_id: &str,
@@ -3591,8 +3651,11 @@ async fn send_draft(
     let cleared = blocking({
         let session = session.clone();
         move || {
-            Ok(cleared_draft_after_accepted_send(
-                &session, &draft_id, accepted,
+            Ok(cleared_draft_after_send_for_conversation(
+                &session,
+                &draft_id,
+                &conversation_id,
+                accepted,
             ))
         }
     })
@@ -4079,6 +4142,7 @@ async fn list_devices(state: State<'_, AppState>) -> BridgeResult<devices::Devic
 async fn revoke_device(state: State<'_, AppState>, device_id: String) -> BridgeResult<()> {
     let operation = admit_update_operation(&state)?;
     let session = state.require_session_admitted(&operation).await?;
+    connectors::refuse_connector_device(&session, &device_id).await?;
     devices::revoke(&session, &device_id).await
 }
 
@@ -8099,6 +8163,23 @@ pub fn run() {
             mcp::mcp_authorization,
             mcp::mcp_approve_authorization,
             mcp::mcp_deny_authorization,
+            connectors::connectors_status,
+            connectors::connector_enable,
+            connectors::connector_disable,
+            connectors::connector_login_start,
+            connectors::connector_login_input,
+            connectors::connector_login_cancel,
+            connectors::connector_login_steps,
+            connectors::connector_accounts,
+            connectors::connector_logout,
+            plugins::commands::plugins_list,
+            plugins::commands::plugin_pick_package,
+            plugins::commands::plugin_install,
+            plugins::commands::plugin_set_enabled,
+            plugins::commands::plugin_reload,
+            plugins::commands::plugin_remove,
+            plugins::commands::plugin_render,
+            plugins::commands::plugin_action,
         );
         handler(invoke)
     });

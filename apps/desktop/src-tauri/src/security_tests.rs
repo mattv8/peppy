@@ -4,7 +4,7 @@ use crate::{
     secure_store::{MemoryStore, SecretStore},
     session::Session,
     sync::{self, classify, next_backoff, Failure, MediaOutcome, STABLE_CONNECTION},
-    tests::{fixture_at, gateway, input, noop, open, routed, Fixture, PHRASE},
+    tests::{fixture_at, gateway, input, noop, open, queued_since, routed, Fixture, PHRASE},
     AppState, PreparedPublicCopy,
 };
 use axum::{
@@ -368,12 +368,14 @@ fn app_acl_restricts_composer_windows_to_conversation_operations() {
     let enrollment = include_str!("enrollment.rs");
     let computer_enrollment = include_str!("enrollment/computer.rs");
     let mcp = include_str!("mcp.rs");
+    let connectors = include_str!("connectors.rs");
     let history_search = include_str!("search_history.rs");
     let notification_activation = include_str!("notification_activation.rs");
     let notification_quick_reply = include_str!("notification_activation/quick_reply.rs");
     let live_typing = include_str!("live_typing.rs");
     let emoji_picker = include_str!("emoji_picker.rs");
     let diagnostics = include_str!("diagnostics.rs");
+    let plugin_commands = include_str!("plugins/commands.rs");
     for command in &commands {
         assert!(
             registered.contains(&format!("enrollment::{command},"))
@@ -390,12 +392,14 @@ fn app_acl_restricts_composer_windows_to_conversation_operations() {
                     enrollment,
                     computer_enrollment,
                     mcp,
+                    connectors,
                     history_search,
                     notification_activation,
                     notification_quick_reply,
                     live_typing,
                     emoji_picker,
                     diagnostics,
+                    plugin_commands,
                 ]
                 .iter()
                 .any(|source| {
@@ -717,6 +721,119 @@ fn mcp_management_commands_are_main_window_only() {
             .unwrap();
         assert!(definition.contains("crate::require_main(window.label())?;"));
     }
+}
+
+const CONNECTOR_COMMANDS: &[&str] = &[
+    "connectors_status",
+    "connector_enable",
+    "connector_disable",
+    "connector_login_start",
+    "connector_login_input",
+    "connector_login_cancel",
+    "connector_login_steps",
+    "connector_accounts",
+    "connector_logout",
+];
+
+#[test]
+fn connector_commands_are_declared_registered_and_main_window_only() {
+    let commands = declared_commands();
+    let registered = include_str!("lib.rs");
+    let connectors = include_str!("connectors.rs");
+    let main = permissions(include_str!("../capabilities/default.json"));
+    let composer = permissions(include_str!("../capabilities/composer.json"));
+    let media = permissions(include_str!("../capabilities/media.json"));
+
+    for command in CONNECTOR_COMMANDS {
+        assert!(
+            commands.contains(&command.to_string()),
+            "{command} is not declared"
+        );
+        assert!(
+            registered.contains(&format!("connectors::{command},")),
+            "{command} is not registered"
+        );
+        assert!(main.contains(&allow(command)), "main lacks {command}");
+        assert!(
+            !composer.contains(&allow(command)),
+            "composer can call {command}"
+        );
+        assert!(!media.contains(&allow(command)), "media can call {command}");
+        let definition = connectors
+            .split(&format!("pub async fn {command}("))
+            .nth(1)
+            .unwrap_or_else(|| panic!("{command} has no definition"))
+            .split("\n}")
+            .next()
+            .unwrap();
+        assert!(
+            definition.contains("crate::require_main(window.label())?;"),
+            "{command} is not main-window gated"
+        );
+    }
+}
+
+#[test]
+fn connector_commands_are_not_on_the_locked_allowlist() {
+    let lib = include_str!("lib.rs");
+    let start = lib
+        .find("let allowed = matches!(")
+        .expect("locked allowlist");
+    let end = start + lib[start..].find(");").expect("allowlist end");
+    let allowlist = &lib[start..end];
+    for command in CONNECTOR_COMMANDS {
+        assert!(
+            !allowlist.contains(&format!("\"{command}\"")),
+            "{command} is callable while locked"
+        );
+    }
+}
+
+#[test]
+fn devices_revoke_refuses_the_connector_device() {
+    let lib = include_str!("lib.rs");
+    let definition = lib
+        .split("async fn revoke_device(")
+        .nth(1)
+        .unwrap()
+        .split("\n}")
+        .next()
+        .unwrap();
+    let refusal = definition
+        .find("connectors::refuse_connector_device(")
+        .expect("revoke_device checks the connector device");
+    let revoke = definition
+        .find("devices::revoke(")
+        .expect("revoke_device revokes");
+    assert!(
+        refusal < revoke,
+        "the connector refusal must precede the revoke"
+    );
+}
+
+#[test]
+fn connector_errors_keep_known_codes_and_hide_unknown_detail() {
+    use crate::connectors::connector_error;
+    use crate::net::NetError;
+    for code in [
+        "connector_in_use",
+        "login_active",
+        "login_not_found",
+        "login_input_invalid",
+        "owner_required",
+    ] {
+        let error = connector_error(NetError::Status {
+            status: 409,
+            code: Some(code.into()),
+        });
+        assert_eq!(error.code, code);
+        assert!(!error.message.contains(code));
+    }
+    let unknown = connector_error(NetError::Status {
+        status: 500,
+        code: Some("connector_worker_secret_detail".into()),
+    });
+    assert_eq!(unknown.code, "server-rejected");
 }
 
 #[test]
@@ -2257,19 +2374,23 @@ async fn transient_media_errors_are_retried_and_not_cached() {
     let reply = Arc::new(AtomicU16::new(503));
     let reserves = Arc::new(AtomicUsize::new(0));
     let (r, n) = (reply.clone(), reserves.clone());
-    let router = Router::new().route(
-        "/v1/attachments/reserve",
-        post(move || {
-            let (r, n) = (r.clone(), n.clone());
-            async move {
-                n.fetch_add(1, Ordering::SeqCst);
-                (
-                    StatusCode::from_u16(r.load(Ordering::SeqCst)).unwrap(),
-                    Json(json!({"code":"busy"})),
-                )
-            }
-        }),
-    );
+    let router = Router::new()
+        .route(
+            "/v1/attachments/reserve",
+            post(move || {
+                let (r, n) = (r.clone(), n.clone());
+                async move {
+                    n.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::from_u16(r.load(Ordering::SeqCst)).unwrap(),
+                        Json(json!({"code":"busy"})),
+                    )
+                }
+            }),
+        )
+        // The device's capability record is the first queued event (ADR A4); accept it so the outbox
+        // reaches the attachment upload.
+        .route("/v1/events", post(|| async { StatusCode::OK }));
     let origin = serve(router).await;
     let f = fixture_at(&origin);
     let session = Arc::new(open(&f, &f.binding, &[]));
@@ -2649,6 +2770,7 @@ fn send_rejects_a_draft_from_another_conversation_without_mutation() {
         s.gateways = vec![gateway(&gateway_id, true, false)];
         s.gateways_known = true;
     });
+    let before = session.client.pending_outbox().unwrap();
     let victim = session
         .save_draft(&input("draft-new", "", "secret", &["+15555550100"], "0"))
         .unwrap();
@@ -2679,7 +2801,7 @@ fn send_rejects_a_draft_from_another_conversation_without_mutation() {
     assert_eq!(stored.text, "secret");
     assert!(stored.route.is_none(), "route not persisted");
     assert!(
-        session.client.pending_outbox_batch(10).unwrap().is_empty(),
+        queued_since(&session.client, &before).is_empty(),
         "nothing queued"
     );
     // The legitimate send for the matching conversation still works.
@@ -2766,4 +2888,116 @@ async fn refused_records_page_marks_the_window_and_defers_the_repair() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refused_manifest_page_marks_the_window_and_defers_the_repair() {
     refused_append_marks_the_window_and_defers_the_repair(crate::sync::AppendKind::Manifest).await;
+}
+
+/// Every plugin bridge command, as `build.rs` declares it.
+const PLUGIN_COMMANDS: [&str; 8] = [
+    "plugins_list",
+    "plugin_pick_package",
+    "plugin_install",
+    "plugin_set_enabled",
+    "plugin_reload",
+    "plugin_remove",
+    "plugin_render",
+    "plugin_action",
+];
+
+#[test]
+fn plugin_commands_refuse_non_main_windows_before_touching_state() {
+    let source = include_str!("plugins/commands.rs");
+    for command in PLUGIN_COMMANDS {
+        let signature = source
+            .split(&format!("pub async fn {command}("))
+            .nth(1)
+            .unwrap_or_else(|| panic!("{command} is not a command in plugins/commands.rs"));
+        let body = &signature[signature.find(") -> ").unwrap()..];
+        let body = body.split("\n}\n").next().unwrap();
+        let guard = body
+            .find("crate::require_main(window.label())?;")
+            .unwrap_or_else(|| panic!("{command} lacks the main-window guard"));
+        let first_state = body.find("state").unwrap_or(usize::MAX);
+        assert!(
+            guard < first_state,
+            "{command} touches state before the window guard"
+        );
+    }
+}
+
+#[test]
+fn plugin_commands_are_declared_registered_and_main_window_only() {
+    let commands = declared_commands();
+    let registered = include_str!("lib.rs");
+    let main = permissions(include_str!("../capabilities/default.json"));
+    let composer = permissions(include_str!("../capabilities/composer.json"));
+    let media = permissions(include_str!("../capabilities/media.json"));
+    for command in PLUGIN_COMMANDS {
+        assert!(
+            commands.contains(&command.to_owned()),
+            "{command} is not declared"
+        );
+        assert!(
+            registered.contains(&format!("plugins::commands::{command},")),
+            "{command} is not registered"
+        );
+        assert!(main.contains(&allow(command)), "main lacks {command}");
+        assert!(
+            !composer.contains(&allow(command)),
+            "composer can call {command}"
+        );
+        assert!(!media.contains(&allow(command)), "media can call {command}");
+    }
+}
+
+#[test]
+fn plugin_commands_are_not_on_the_locked_allowlist() {
+    let lib = include_str!("lib.rs");
+    let start = lib
+        .find("let allowed = matches!(")
+        .expect("locked allowlist");
+    let end = start + lib[start..].find(");").expect("allowlist end");
+    let allowlist = &lib[start..end];
+    for command in PLUGIN_COMMANDS {
+        assert!(
+            !allowlist.contains(&format!("\"{command}\"")),
+            "{command} is callable while locked"
+        );
+    }
+}
+
+#[tokio::test]
+async fn plugin_commands_are_refused_while_app_locked() {
+    let fixture = fixture_at("http://127.0.0.1:9");
+    let state = AppState::new(
+        fixture.dir.path().to_path_buf(),
+        Arc::new(MemoryStore::default()),
+        noop(),
+    );
+    state.app_locked.store(true, Ordering::Release);
+    let error = crate::plugins::commands::admit(&state)
+        .err()
+        .expect("locked");
+    assert_eq!(error.code, "app-locked");
+    state.app_locked.store(false, Ordering::Release);
+    assert!(crate::plugins::commands::admit(&state).is_ok());
+}
+
+#[test]
+fn plugin_commands_are_unsupported_in_app_store_builds() {
+    use crate::distribution::Distribution;
+    use crate::plugins::commands::check_admission;
+    let error = check_admission(false, Distribution::AppStore)
+        .expect_err("App Store builds refuse plugins");
+    assert_eq!(error.code, "unsupported");
+    assert!(check_admission(false, Distribution::Direct).is_ok());
+}
+
+/// Plugin message values reach the host only as `PluginSafeMessage`, so a raw `PluginMessage` does
+/// not type-check at the data-source boundary. The signatures are checked at compile time: a change
+/// to either one fails to build here. See the doc comment on `PluginSafeMessage`.
+#[test]
+fn plugin_message_boundary_carries_only_the_redacting_newtype() {
+    use crate::plugins::{PluginDataSource, PluginSafeMessage};
+    use peppy_plugin_api::HostError;
+    let _message: fn(&dyn PluginDataSource, &str, &str) -> Result<PluginSafeMessage, HostError> =
+        |data, conversation, message| data.message(conversation, message);
 }

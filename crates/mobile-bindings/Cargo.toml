@@ -28,6 +28,7 @@ zeroize.workspace = true
 cli = ["uniffi/cli"]
 
 [dev-dependencies]
+peppy-client-core = { workspace = true, features = ["test-support"] }
 rusqlite = { version = "=0.32.1", features = ["bundled-sqlcipher"] }
 
 [[bin]]

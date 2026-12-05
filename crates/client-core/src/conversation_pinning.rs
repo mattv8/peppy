@@ -36,7 +36,102 @@ pub(super) fn apply(
     Ok(())
 }
 
+/// The canonical conversation ids whose merged identity is `id`: `id` itself unless it was merged
+/// away, plus every source merged into it. Written as an `IN` list so the primary key of
+/// `conversation_pins` and `conversation_folders` and the merge target index serve the lookup.
+/// It selects exactly the rows `COALESCE(merge target, row id) = id` selects.
+pub(crate) fn canonical_members_sql(id: &str) -> String {
+    format!(
+        "SELECT {id} WHERE NOT EXISTS(SELECT 1 FROM conversation_merges m WHERE m.source_id={id}) \
+         UNION ALL SELECT source_id FROM conversation_merges WHERE target_id={id}"
+    )
+}
+
+/// The batched pin-and-folder read for `count` ids, bound as `?1..?count`. Each output row is
+/// `(id, pinned, folder)`.
+pub(crate) fn pin_states_sql(count: usize) -> String {
+    let values = (1..=count)
+        .map(|index| format!("(?{index})"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let latest = "COALESCE((SELECT MAX(sort_at_ms) FROM messages WHERE effective_conversation_id=ids.id),(SELECT MAX(sent_at_ms) FROM network_messages WHERE conversation_id=ids.id))";
+    let members = canonical_members_sql("ids.id");
+    format!(
+        "WITH ids(id) AS (VALUES {values}) SELECT ids.id,COALESCE((SELECT p.pinned FROM conversation_pins p WHERE p.conversation_id IN ({members}) ORDER BY p.logical_revision DESC,p.writer_device_id DESC,p.source_sequence DESC,p.conversation_id DESC LIMIT 1),0),{} FROM ids LEFT JOIN conversation_folders f ON f.conversation_id=(SELECT f2.conversation_id FROM conversation_folders f2 WHERE f2.conversation_id IN ({members}) ORDER BY f2.logical_revision DESC,f2.writer_device_id DESC,f2.source_sequence DESC,f2.conversation_id DESC LIMIT 1)",
+        conversation_folders::effective_folder_sql(latest),
+    )
+}
+
 impl Client {
+    /// The synced pin flag and effective folder of a conversation, for a carrier or a network
+    /// conversation id. Unknown ids read as unpinned in the inbox. The pin winner and the folder
+    /// rule match the conversation list.
+    pub fn conversation_pin_state(
+        &self,
+        conversation_id: ConversationId,
+    ) -> Result<(bool, ConversationFolder), Error> {
+        let guard = self.lock()?;
+        let conn = &guard.conn;
+        let id = conversation_id.to_string();
+        let pinned: bool = conn.query_row(
+            "SELECT COALESCE((SELECT p.pinned FROM conversation_pins p WHERE COALESCE((SELECT target_id FROM conversation_merges WHERE source_id=p.conversation_id),p.conversation_id)=?1 ORDER BY p.logical_revision DESC,p.writer_device_id DESC,p.source_sequence DESC,p.conversation_id DESC LIMIT 1),0)",
+            [&id],
+            |row| row.get(0),
+        )?;
+        let latest = "COALESCE((SELECT MAX(sort_at_ms) FROM messages WHERE effective_conversation_id=?1),(SELECT MAX(sent_at_ms) FROM network_messages WHERE conversation_id=?1))";
+        let folder: String = conn.query_row(
+            &format!(
+                "SELECT {} FROM (SELECT 1) LEFT JOIN conversation_folders f ON f.conversation_id=({})",
+                conversation_folders::effective_folder_sql(latest),
+                conversation_folders::winner_sql("?1")
+            ),
+            [&id],
+            |row| row.get(0),
+        )?;
+        Ok((pinned, ConversationFolder::from_db(&folder)?))
+    }
+
+    /// `conversation_pin_state` for many ids in one query. The result has one entry per input id,
+    /// in input order. Carrier and network ids both work; unknown ids read as unpinned, inbox.
+    pub fn conversation_pin_states(
+        &self,
+        conversation_ids: &[ConversationId],
+    ) -> Result<Vec<(ConversationId, bool, ConversationFolder)>, Error> {
+        if conversation_ids.len() > super::networks::store::MAX_CONVERSATION_BATCH {
+            return Err(Error::InvalidRequest("conversation batch"));
+        }
+        if conversation_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let guard = self.lock()?;
+        let ids: Vec<String> = conversation_ids.iter().map(ToString::to_string).collect();
+        let sql = pin_states_sql(ids.len());
+        let mut statement = guard.conn.prepare(&sql)?;
+        let rows = statement.query_map(rusqlite::params_from_iter(ids.iter()), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, bool>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut states = std::collections::HashMap::new();
+        for row in rows {
+            let (id, pinned, folder) = row?;
+            let id: ConversationId = id.parse().map_err(|_| Error::Database)?;
+            states.insert(id, (pinned, ConversationFolder::from_db(&folder)?));
+        }
+        conversation_ids
+            .iter()
+            .map(|id| {
+                let (pinned, folder) = states
+                    .get(id)
+                    .copied()
+                    .unwrap_or((false, ConversationFolder::Inbox));
+                Ok((*id, pinned, folder))
+            })
+            .collect()
+    }
+
     pub fn set_conversation_pinned(
         &self,
         conversation_id: ConversationId,
@@ -53,7 +148,7 @@ impl Client {
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM messages WHERE effective_conversation_id=?)",
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE effective_conversation_id=?1) OR EXISTS(SELECT 1 FROM network_conversations WHERE conversation_id=?1)",
             [conversation_id.to_string()],
             |row| row.get(0),
         )?;
@@ -383,8 +478,9 @@ mod tests {
         source.set_conversation_pinned(conversation, true).unwrap();
         source.activate_epoch(2).unwrap();
         source.set_conversation_pinned(conversation, false).unwrap();
-        let pins = source.pending_outbox().unwrap();
+        let pins = source.pending_outbox_without_capability().unwrap();
         assert_eq!(pins.len(), 3);
+        let winning_sequence = pins[2].producer_sequence.0;
         for (cursor, envelope) in pins.iter().skip(1).enumerate() {
             target.ingest(envelope, Cursor(cursor as u64 + 1)).unwrap();
         }
@@ -452,9 +548,14 @@ mod tests {
         recovered
             .set_conversation_pinned(conversation, true)
             .unwrap();
-        let next = recovered.pending_outbox().unwrap().pop().unwrap();
+        let next = recovered
+            .pending_outbox_without_capability()
+            .unwrap()
+            .pop()
+            .unwrap();
         assert!(next.compaction.unwrap().supersedes.iter().any(|reference| {
-            reference.producer_device_id == source_device_id && reference.producer_sequence.0 == 3
+            reference.producer_device_id == source_device_id
+                && reference.producer_sequence.0 == winning_sequence
         }));
         let store = recovered.lock().unwrap();
         let revision: i64 = store
@@ -466,5 +567,50 @@ mod tests {
             )
             .unwrap();
         assert_eq!(revision, 3);
+    }
+}
+
+#[cfg(test)]
+mod pin_state_plan_tests {
+    use super::*;
+
+    #[test]
+    fn batched_pin_states_use_the_pin_index_not_a_scan() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let vault_id = VaultId::new();
+        let profile = KeyProfile::new(vault_id.0, 1).unwrap();
+        let root = peppy_crypto::derive_root_key("correct horse battery staple", &profile).unwrap();
+        let header = peppy_crypto::create_vault_check_header(&root, profile.clone()).unwrap();
+        let config = ClientConfig {
+            database_path: dir.path().join("plan.db"),
+            vault_id,
+            device_id: DeviceId::new(),
+        };
+        let client = Client::open(config, DatabaseKey::new(&[9; 32]).unwrap()).unwrap();
+        client
+            .unlock(&profile, &header, "correct horse battery staple")
+            .unwrap();
+        let guard = client.lock().unwrap();
+        let sql = format!("EXPLAIN QUERY PLAN {}", pin_states_sql(2));
+        let mut statement = guard.conn.prepare(&sql).unwrap();
+        let details: Vec<String> = statement
+            .query_map(
+                rusqlite::params_from_iter(["a".to_owned(), "b".to_owned()].iter()),
+                |row| row.get::<_, String>(3),
+            )
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        // The pin table is reached through its alias `p` in the plan, so match both names.
+        let pin_scans: Vec<_> = details
+            .iter()
+            .filter(|detail| {
+                detail.starts_with("SCAN p") || detail.starts_with("SCAN conversation_pins")
+            })
+            .collect();
+        assert!(
+            pin_scans.is_empty(),
+            "pin table is scanned per id: {details:?}"
+        );
     }
 }

@@ -1482,7 +1482,7 @@ mod tests {
         );
         // The book metadata and names-only revision publish, but the intended full-photo
         // revision remains held rather than being rewritten photo-less.
-        assert_eq!(client.pending_outbox().unwrap().len(), 2);
+        assert_eq!(client.pending_outbox_without_capability().unwrap().len(), 2);
         let unavailable = state(&client)["unavailable"].clone();
         assert_eq!(unavailable.as_array().unwrap().len(), 1);
         assert_eq!(unavailable[0]["local_attachment_id"], id.to_string());
@@ -1510,7 +1510,7 @@ mod tests {
         assert!(held_plain_mentions(&client, id));
         // The names-only revision still publishes; the reclaimed photo's full revision never
         // seals or creates a registration for its released remote object.
-        assert_eq!(client.pending_outbox().unwrap().len(), 2);
+        assert_eq!(client.pending_outbox_without_capability().unwrap().len(), 2);
         assert_eq!(state(&client)["unavailable"][0]["reason"], "reclaimed");
         assert_eq!(state(&client)["registrations"], json!([]));
     }
@@ -1664,7 +1664,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        for envelope in sender.pending_outbox().unwrap() {
+        for envelope in sender.pending_outbox_without_capability().unwrap() {
             *cursor += 1;
             receiver.ingest(&envelope, crate::Cursor(*cursor)).unwrap();
             sender.ack_outbox(envelope.envelope_id).unwrap();
@@ -1764,7 +1764,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        for envelope in sender.pending_outbox().unwrap() {
+        for envelope in sender.pending_outbox_without_capability().unwrap() {
             cursor += 1;
             receiver.ingest(&envelope, crate::Cursor(cursor)).unwrap();
             sender.ack_outbox(envelope.envelope_id).unwrap();

@@ -3,7 +3,7 @@ use std::env;
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
-const UP: [&str; 37] = [
+const UP: [&str; 38] = [
     include_str!("../migrations/0001_foundation.sql"),
     include_str!("../migrations/0002_messaging.sql"),
     include_str!("../migrations/0003_pairing_proofs.sql"),
@@ -41,9 +41,10 @@ const UP: [&str; 37] = [
     include_str!("../migrations/0035_device_cursor_reports.sql"),
     include_str!("../migrations/0036_mcp_grant_fence.sql"),
     include_str!("../migrations/0037_mcp_oauth_provisional.sql"),
+    include_str!("../migrations/0038_connectors.sql"),
 ];
 
-const DOWN: [&str; 37] = [
+const DOWN: [&str; 38] = [
     include_str!("../migrations/down/0001_foundation.down.sql"),
     include_str!("../migrations/down/0002_messaging.down.sql"),
     include_str!("../migrations/down/0003_pairing_proofs.down.sql"),
@@ -81,6 +82,7 @@ const DOWN: [&str; 37] = [
     include_str!("../migrations/down/0035_device_cursor_reports.down.sql"),
     include_str!("../migrations/down/0036_mcp_grant_fence.down.sql"),
     include_str!("../migrations/down/0037_mcp_oauth_provisional.down.sql"),
+    include_str!("../migrations/down/0038_connectors.down.sql"),
 ];
 
 #[tokio::test]
@@ -268,6 +270,10 @@ async fn assert_latest_schema(database: &mut PgConnection) {
     assert!(index_exists(database, "draft_terminals_change_seq").await);
     assert!(index_exists(database, "encrypted_records_origin_tag_unique").await);
     assert!(index_exists(database, "compacted_records_origin_tag_unique").await);
+    assert!(table_exists(database, "connector_devices").await);
+    assert!(table_exists(database, "connector_operations").await);
+    assert!(index_exists(database, "connector_operations_live_owner_idx").await);
+    assert!(table_exists(database, "connector_cleanup_jobs").await);
     assert!(table_exists(database, "membership_versions").await);
     assert!(function_exists(database, "membership_version_invalidate").await);
     assert!(index_exists(database, "live_tickets_expiry_reap_idx").await);

@@ -23,6 +23,8 @@ pub mod group;
 pub use group::*;
 pub mod images;
 pub mod mms_plan;
+pub mod networks;
+pub use networks::{ConversationSource, NetworkAccountStateView, NetworkPlaceholderView};
 pub mod notification_activation;
 pub use notification_activation::*;
 pub mod notification_dismissal;
@@ -57,10 +59,13 @@ mod conversation_contract_goldens {
 
     fn message() -> MessageView {
         MessageView {
+            network: None,
+            network_placeholder: None,
             id: "m".into(),
             revision: "1".into(),
             sender: MessageSender::Other,
             sender_address: None,
+            sender_name: None,
             body: "hello".into(),
             one_time_code: None,
             timestamp: "2".into(),
@@ -84,6 +89,7 @@ mod conversation_contract_goldens {
 
     fn minimal() -> ConversationView {
         ConversationView {
+            source: None,
             id: "c".into(),
             name: "Chat".into(),
             preview: "".into(),
@@ -113,6 +119,7 @@ mod conversation_contract_goldens {
             r#"{"id":"c","name":"Chat","preview":"","unread":0,"messages":[],"recipientlessDraft":false,"draftOnly":true,"pinned":false,"folder":"inbox","canUnblock":false}"#
         );
         let full = ConversationView {
+            source: None,
             preview: "hello".into(),
             unread: 2,
             messages: vec![message()],
@@ -188,6 +195,7 @@ mod conversation_contract_goldens {
             (ReactionSupportDto::None, "none"),
         ] {
             let view = ConversationView {
+                source: None,
                 reaction_support: Some(value),
                 ..minimal()
             };
@@ -717,6 +725,10 @@ pub struct ConversationView {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub reaction_gateway_id: Option<String>,
+    /// Network the conversation belongs to; absent for carrier (phone-number) conversations.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source: Option<ConversationSource>,
 }
 
 #[derive(Serialize, ts_rs::TS)]
@@ -861,6 +873,10 @@ pub struct MessageView {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub sender_address: Option<String>,
+    /// The incoming sender's display name, set only for a network message that carried one. Carrier messages never set it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub sender_name: Option<String>,
     pub body: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -915,6 +931,14 @@ pub struct MessageView {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub reply_to: Option<MessageReplyView>,
+    /// Network the message belongs to; absent for carrier messages. Carrier `transport` stays unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub network: Option<String>,
+    /// Why a network message has no content (placeholder); absent for ordinary content and carrier messages.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub network_placeholder: Option<NetworkPlaceholderView>,
 }
 
 /// The reply target shown above a reply. `excerpt` is absent for a media-only target.
@@ -926,6 +950,10 @@ pub struct MessageReplyView {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub sender_address: Option<String>,
+    /// The quoted incoming sender's display name, for a network reply. Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub sender_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub excerpt: Option<String>,
@@ -1407,6 +1435,8 @@ pub fn counterpart(message: &Message) -> String {
 
 pub fn message_view(message: &Message, attachments: Vec<AttachmentView>) -> MessageView {
     MessageView {
+        network: None,
+        network_placeholder: None,
         id: message.payload.record.message_id.to_string(),
         revision: message.payload.record.source_sequence.0.to_string(),
         sender: if message.payload.direction == Direction::Outgoing {
@@ -1417,6 +1447,7 @@ pub fn message_view(message: &Message, attachments: Vec<AttachmentView>) -> Mess
         sender_address: (message.payload.direction == Direction::Incoming)
             .then(|| message.payload.sender_address.clone())
             .flatten(),
+        sender_name: None,
         body: message.payload.body.clone(),
         one_time_code: (message.payload.direction == Direction::Incoming)
             .then(|| peppy_client_core::one_time_code::detect(&message.payload.body))
@@ -1748,6 +1779,7 @@ mod tests {
     #[test]
     fn conversation_view_serializes_its_durable_conversation_state() {
         let view = ConversationView {
+            source: None,
             id: "conversation".into(),
             name: "Conversation".into(),
             preview: "Preview".into(),
@@ -2095,6 +2127,8 @@ mod tests {
         assert_eq!(with_status_time["statusAt"], "1725363180000");
 
         let without_status_time = MessageView {
+            network: None,
+            network_placeholder: None,
             status_at: None,
             ..view
         };
@@ -2293,10 +2327,13 @@ mod message_wire_tests {
 
     fn message(sender: MessageSender) -> MessageView {
         MessageView {
+            network: None,
+            network_placeholder: None,
             id: "message-1".into(),
             revision: "7".into(),
             sender,
             sender_address: None,
+            sender_name: None,
             body: String::new(),
             one_time_code: None,
             timestamp: String::new(),
@@ -2702,6 +2739,8 @@ mod message_wire_tests {
         );
 
         let full = MessageView {
+            network: None,
+            network_placeholder: None,
             sender_address: Some("+15555550100".into()),
             one_time_code: Some("123456".into()),
             status: Some(MessageStatus::Read),
@@ -2800,10 +2839,13 @@ mod message_wire_tests {
     #[test]
     fn reply_json_adds_only_reply_to() {
         let available = MessageView {
+            network: None,
+            network_placeholder: None,
             reply_to: Some(MessageReplyView {
                 message_id: "target-1".into(),
                 sender: MessageSender::SelfSent,
                 sender_address: None,
+                sender_name: None,
                 excerpt: Some("Original text".into()),
                 available: true,
             }),
@@ -2819,10 +2861,13 @@ mod message_wire_tests {
         );
 
         let unavailable = MessageView {
+            network: None,
+            network_placeholder: None,
             reply_to: Some(MessageReplyView {
                 message_id: "missing-1".into(),
                 sender: MessageSender::Other,
                 sender_address: Some("+15555550100".into()),
+                sender_name: None,
                 excerpt: None,
                 available: false,
             }),
@@ -2863,6 +2908,8 @@ mod message_wire_tests {
             (MessageStatus::Read, "read"),
         ] {
             let view = MessageView {
+                network: None,
+                network_placeholder: None,
                 status: Some(status),
                 ..message(MessageSender::Other)
             };
@@ -2879,6 +2926,8 @@ mod message_wire_tests {
             (GroupHint::CreateNotRcs, "create_not_rcs"),
         ] {
             let view = MessageView {
+                network: None,
+                network_placeholder: None,
                 group_hint: Some(group_hint),
                 ..message(MessageSender::Other)
             };
@@ -2893,6 +2942,8 @@ mod message_wire_tests {
             (MessageTransport::Rcs, "rcs"),
         ] {
             let view = MessageView {
+                network: None,
+                network_placeholder: None,
                 transport: Some(transport),
                 ..message(MessageSender::Other)
             };
@@ -2906,6 +2957,8 @@ mod message_wire_tests {
             (ReactionRouteDto::Text, "text"),
         ] {
             let view = MessageView {
+                network: None,
+                network_placeholder: None,
                 reactable: Some(reactable),
                 ..message(MessageSender::Other)
             };

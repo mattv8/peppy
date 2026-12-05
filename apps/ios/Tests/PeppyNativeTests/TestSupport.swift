@@ -343,6 +343,10 @@ func temporaryDirectory() -> URL {
     return url
 }
 
+/// Each device publishes one `network_records_capability` record when its keys install (ADR A4). The record
+/// is journaled and uploaded beside the SMS these tests send, so counts and cursors include it per device.
+let capabilityEnvelopesPerDevice = 1
+
 /// Opens and unlocks a real SQLCipher core client for the fake server's vault.
 func openUnlockedClient(_ server: FakeServer, passphrase: String, deviceId: String = UUID().uuidString.lowercased()) throws -> NativeClient {
     let client = try openNativeClient(config: NativeOpenConfig(

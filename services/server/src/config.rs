@@ -26,6 +26,9 @@ pub struct Config {
     /// Fixed private MCP worker endpoint and its separate control-token file.
     pub mcp_worker_url: Option<Url>,
     pub mcp_worker_token_file: Option<PathBuf>,
+    /// Fixed private connector worker endpoint and its separate control-token file (0400).
+    pub connector_worker_url: Option<Url>,
+    pub connector_worker_token_file: Option<PathBuf>,
     pub web_client: Option<WebClientConfig>,
     /// Trusted browser live origin derived from the web-client configuration.
     pub web_live_trusted_origin: Option<Origin>,
@@ -94,6 +97,10 @@ pub enum ConfigError {
     IncompleteS3,
     #[error("PEPPY_MCP_WORKER_URL and PEPPY_MCP_WORKER_TOKEN_FILE must be configured together")]
     IncompleteMcpWorker,
+    #[error(
+        "PEPPY_CONNECTOR_WORKER_URL and PEPPY_CONNECTOR_WORKER_TOKEN_FILE must be configured together"
+    )]
+    IncompleteConnectorWorker,
     #[error("S3_INTERNAL_ENDPOINT must be an origin without a path, query, or fragment")]
     S3EndpointMustBeOrigin,
     #[error("{name} contains characters unsafe for the SeaweedFS JSON configuration")]
@@ -107,7 +114,9 @@ impl Config {
         Self::from_get(|name| env::var(name).ok())
     }
 
-    fn from_get(get: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+    /// Parses the configuration from `get`, which returns a variable's value by name.
+    /// Embedding servers use it to hide variables they don't support before parsing.
+    pub fn from_get(get: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
         let bind_addr = get("BIND_ADDR").unwrap_or_else(|| "127.0.0.1:8080".into());
         let bind_addr = bind_addr
             .parse::<SocketAddr>()
@@ -189,6 +198,40 @@ impl Config {
                 (Some(url), Some(PathBuf::from(token_file)))
             }
             _ => return Err(ConfigError::IncompleteMcpWorker),
+        };
+        let (connector_worker_url, connector_worker_token_file) = match (
+            get("PEPPY_CONNECTOR_WORKER_URL").filter(|value| !value.is_empty()),
+            get("PEPPY_CONNECTOR_WORKER_TOKEN_FILE").filter(|value| !value.is_empty()),
+        ) {
+            (None, None) => (None, None),
+            (Some(url), Some(token_file)) => {
+                let url = url.parse::<Url>().map_err(|source| ConfigError::Invalid {
+                    name: "PEPPY_CONNECTOR_WORKER_URL",
+                    message: source.to_string(),
+                })?;
+                if !matches!(url.scheme(), "http" | "https")
+                    || url.path() != "/"
+                    || url.query().is_some()
+                    || url.fragment().is_some()
+                {
+                    return Err(ConfigError::Invalid {
+                        name: "PEPPY_CONNECTOR_WORKER_URL",
+                        message: "must be an HTTP(S) origin".into(),
+                    });
+                }
+                let internal_host =
+                    get("PEPPY_CONNECTOR_WORKER_INTERNAL_HOST").filter(|value| !value.is_empty());
+                if production
+                    && url.scheme() != "https"
+                    && !is_private_worker_host(&url, internal_host.as_deref())
+                {
+                    return Err(ConfigError::InsecureProductionUrl {
+                        name: "PEPPY_CONNECTOR_WORKER_URL",
+                    });
+                }
+                (Some(url), Some(PathBuf::from(token_file)))
+            }
+            _ => return Err(ConfigError::IncompleteConnectorWorker),
         };
         let web_client = web_client_config(&get, public_api_url.as_ref())?;
         let web_live_trusted_origin = web_client
@@ -289,6 +332,8 @@ impl Config {
             relay_url,
             mcp_worker_url,
             mcp_worker_token_file,
+            connector_worker_url,
+            connector_worker_token_file,
             web_client,
             web_live_trusted_origin,
         })
@@ -418,6 +463,23 @@ fn public_url(
         return Err(ConfigError::InsecureProductionUrl { name });
     }
     Ok(Some(url))
+}
+
+/// Worker hosts that may use plaintext HTTP even in production: loopback, whose traffic never
+/// leaves the machine, and the one internal service name the operator declares in
+/// `PEPPY_CONNECTOR_WORKER_INTERNAL_HOST` (the compose overlay sets `connector`, on an internal-only
+/// network). Hostname shape alone proves nothing about locality, so every other origin must use
+/// HTTPS there, and the control token is never sent in clear across a network.
+fn is_private_worker_host(url: &Url, internal_host: Option<&str>) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        Some(url::Host::Domain(domain)) => {
+            domain.eq_ignore_ascii_case("localhost")
+                || internal_host.is_some_and(|host| domain.eq_ignore_ascii_case(host))
+        }
+        None => false,
+    }
 }
 
 /// Relay paths are optional operator-configured prefixes, but credentials and
@@ -563,6 +625,130 @@ mod tests {
             .unwrap();
             assert!(config.web_live_trusted_origin.is_none());
         }
+    }
+
+    #[test]
+    fn connector_worker_is_absent_unless_fully_configured() {
+        let config = Config::from_get(base).unwrap();
+        assert!(config.connector_worker_url.is_none());
+        assert!(config.connector_worker_token_file.is_none());
+        let error = Config::from_get(|name| match name {
+            "PEPPY_CONNECTOR_WORKER_URL" => Some("http://127.0.0.1:9100/".into()),
+            _ => base(name),
+        })
+        .unwrap_err();
+        assert!(matches!(error, ConfigError::IncompleteConnectorWorker));
+    }
+
+    #[test]
+    fn connector_worker_url_must_be_an_origin() {
+        for value in [
+            "ftp://127.0.0.1:9100/",
+            "http://127.0.0.1:9100/internal",
+            "http://127.0.0.1:9100/?token=x",
+        ] {
+            let error = Config::from_get(|name| match name {
+                "PEPPY_CONNECTOR_WORKER_URL" => Some(value.into()),
+                "PEPPY_CONNECTOR_WORKER_TOKEN_FILE" => Some("/run/secrets/connector".into()),
+                _ => base(name),
+            })
+            .unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    ConfigError::Invalid {
+                        name: "PEPPY_CONNECTOR_WORKER_URL",
+                        ..
+                    }
+                ),
+                "{value}"
+            );
+        }
+        let config = Config::from_get(|name| match name {
+            "PEPPY_CONNECTOR_WORKER_URL" => Some("http://127.0.0.1:9100/".into()),
+            "PEPPY_CONNECTOR_WORKER_TOKEN_FILE" => Some("/run/secrets/connector".into()),
+            _ => base(name),
+        })
+        .unwrap();
+        assert_eq!(
+            config.connector_worker_url.unwrap().as_str(),
+            "http://127.0.0.1:9100/"
+        );
+        assert_eq!(
+            config.connector_worker_token_file,
+            Some(PathBuf::from("/run/secrets/connector"))
+        );
+    }
+
+    #[test]
+    fn connector_worker_origin_requires_https_in_production_except_loopback() {
+        let with_worker = |url: &'static str| {
+            move |name: &str| match name {
+                "PEPPY_ENV" => Some("production".into()),
+                "PUBLIC_API_URL" => Some("https://example.test".into()),
+                "PEPPY_CONNECTOR_WORKER_URL" => Some(url.into()),
+                "PEPPY_CONNECTOR_WORKER_TOKEN_FILE" => Some("/run/secrets/connector".into()),
+                _ => base(name),
+            }
+        };
+        let error = Config::from_get(with_worker("http://192.0.2.1/")).unwrap_err();
+        assert!(matches!(
+            error,
+            ConfigError::InsecureProductionUrl {
+                name: "PEPPY_CONNECTOR_WORKER_URL"
+            }
+        ));
+        let config = Config::from_get(with_worker("https://192.0.2.1/")).unwrap();
+        assert!(config.connector_worker_url.is_some());
+        let config = Config::from_get(with_worker("http://127.0.0.1:9100/")).unwrap();
+        assert!(config.connector_worker_url.is_some());
+        let config = Config::from_get(with_worker("http://localhost:9100/")).unwrap();
+        assert!(config.connector_worker_url.is_some());
+        let config = Config::from_get(with_worker("http://[::1]:9100/")).unwrap();
+        assert!(config.connector_worker_url.is_some());
+        // Hostname shape proves nothing about locality: a bare name may resolve anywhere through a
+        // search domain, so it is refused unless the operator names it as the internal host.
+        for routable in [
+            "http://connector:8092/",
+            "http://untrusted:8092/",
+            "http://connector.example.test:8092/",
+            "http://connector.:8092/",
+        ] {
+            let error = Config::from_get(with_worker(routable)).unwrap_err();
+            assert!(
+                matches!(error, ConfigError::InsecureProductionUrl { .. }),
+                "{routable}"
+            );
+        }
+        let with_internal_host = |url: &'static str| {
+            move |name: &str| match name {
+                "PEPPY_CONNECTOR_WORKER_INTERNAL_HOST" => Some("connector".into()),
+                _ => with_worker(url)(name),
+            }
+        };
+        let config = Config::from_get(with_internal_host("http://connector:8092/")).unwrap();
+        assert!(config.connector_worker_url.is_some());
+        for other in [
+            "http://untrusted:8092/",
+            "http://connector.example.test:8092/",
+        ] {
+            let error = Config::from_get(with_internal_host(other)).unwrap_err();
+            assert!(
+                matches!(error, ConfigError::InsecureProductionUrl { .. }),
+                "{other}"
+            );
+        }
+    }
+
+    #[test]
+    fn connector_worker_origin_may_be_plaintext_outside_production() {
+        let config = Config::from_get(|name| match name {
+            "PEPPY_CONNECTOR_WORKER_URL" => Some("http://192.0.2.1/".into()),
+            "PEPPY_CONNECTOR_WORKER_TOKEN_FILE" => Some("/run/secrets/connector".into()),
+            _ => base(name),
+        })
+        .unwrap();
+        assert!(config.connector_worker_url.is_some());
     }
 
     #[test]

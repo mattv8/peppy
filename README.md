@@ -29,6 +29,8 @@ https://github.com/user-attachments/assets/1799b04c-8ae9-4061-bc6e-419248b7bb96
 - **Keep conversations close.** On macOS and Windows, the desktop app sits in the menu bar or system tray and shows your unread count. You can pin up to eight floating conversations.
 - **Connect AI clients and automations.** On a server that runs the optional MCP worker, you can give each AI client its own read and send permissions and add signed webhooks for incoming SMS and MMS.
 - **Share a server.** On a self-hosted server, the administrator can invite other people to create their own separate vaults.
+- **Add plugins on the desktop.** Plugins can add a view, conversation tab, message actions, composer buttons and a settings section. They run in a sandbox, can't send messages, and read only what you grant. Experimental.
+- **Chat in WhatsApp from the same inbox.** Through a connector you host yourself, WhatsApp chats appear beside your texts. Experimental; see [services/connector/README.md](services/connector/README.md).
 
 ## How it works
 
@@ -78,6 +80,8 @@ Android releases are numbered separately from desktop releases.
 On a self-hosted server, you can also join from any device by entering the server address and your Vault key phrase.
 
 On Android, texting needs SMS permission and mirroring needs notification access. Peppy does not ask to become your default messaging app.
+
+Plugins are available only in the desktop app. They are not in the browser app or the Mac App Store build. Network chats are read-only in the browser and do not appear in the phone apps.
 
 [Full guide →](https://peppy.pro/docs/connect-phone)
 
@@ -136,6 +140,8 @@ The Compose file needs only a `.env` beside it.
 4. Open the address in a browser, or enter it in a desktop or mobile app, and finish setup.
 
 To check a running server, request `/healthz` for the process and `/readyz` for the database, migrations, and attachment storage.
+
+To link WhatsApp chats through a connector you host yourself (experimental), add the connector overlay. See [services/connector/README.md](services/connector/README.md).
 
 To build from source instead, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
@@ -229,13 +235,16 @@ Peppy runs on a single node. It is not a high-availability deployment.
 - During hosted setup on a phone, you can save the Vault key phrase to your password manager. That copy is protected only by the password manager, so anyone who can open it can read the vault.
 - A public image link publishes a separate, unencrypted copy of that image. The link has its own expiry and can be revoked.
 - Turning on MCP lets the server hold keys for that vault. Webhooks send message text to the address you choose.
+- Turning on the connector lets the connector worker decrypt the whole vault. Peppy asks you to confirm before it connects. Connect only apps you trust, and only on a server you control.
+- Plugins run in a sandbox. They can't send messages, reactions or read receipts. They never see one-time codes, which appear to them as `[code hidden]`.
+- Plugin packages are not signed. Peppy asks you to approve a new plugin before it runs, and asks again when an update adds permissions or origins.
 - Peppy does not claim forward secrecy, and it has not had an external security audit.
 
 [Full guide →](https://peppy.pro/docs/security)
 
 ## Status
 
-Peppy is in active development. MMS is experimental, pictures and files over RCS are still in progress, and carrier behavior varies by phone and network.
+Peppy is in active development. MMS is experimental, pictures and files over RCS are still in progress, and carrier behavior varies by phone and network. Connectors (WhatsApp through a self-hosted worker) and desktop plugins are experimental. The hosted service does not support connectors in this release.
 
 ## Contributing
 
