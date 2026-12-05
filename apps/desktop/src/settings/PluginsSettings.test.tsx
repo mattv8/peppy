@@ -1,4 +1,5 @@
 import "@testing-library/jest-dom/vitest";
+import { readFileSync } from "node:fs";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { InstallPreview, PluginSummary } from "@peppy/generated/plugins";
@@ -77,6 +78,33 @@ const chooseFrom = (source: "folder" | "zip") => {
 };
 const status = () => document.getElementById("plugins-status")?.textContent ?? "";
 const dialogTitle = () => document.querySelector("dialog[open] h2")?.textContent ?? "";
+
+it("distinguishes approval from disabled plugin rows", () => {
+  renderCard(fakePlugins({ plugins: [contacts, quick] }));
+  expect(document.getElementById("plugin-row-org_sample_contacts")).toHaveAttribute("data-plugin-state", "approval");
+  expect(document.getElementById("plugin-row-org_sample_quickreplies")).toHaveAttribute("data-plugin-state", "disabled");
+});
+
+it("keeps inactive row badges and warning text outside dimmed elements", () => {
+  const style = document.createElement("style");
+  const pluginStyles = readFileSync("src/settings/plugins.css", "utf8");
+  style.textContent = (pluginStyles.match(/[^{}]+\{[^{}]*opacity\s*:[^{}]*\}/g) ?? []).join("\n");
+  document.head.append(style);
+  try {
+    renderCard(fakePlugins({ plugins: [contacts, quick] }));
+    const dimmed = (element: Element) => Array.from(style.sheet?.cssRules ?? []).some(rule =>
+      rule instanceof CSSStyleRule && Number(rule.style.opacity) < 1 && element.matches(rule.selectorText),
+    );
+    for (const element of document.querySelectorAll("[data-plugin-badge], [data-plugin-status], [data-plugin-description]")) {
+      for (let ancestor: Element | null = element; ancestor; ancestor = ancestor.parentElement) {
+        expect(dimmed(ancestor)).toBe(false);
+      }
+    }
+    expect(dimmed(document.querySelector('[data-plugin-state="approval"] [data-plugin-name]')!)).toBe(true);
+  } finally {
+    style.remove();
+  }
+});
 
 afterEach(() => {
   cleanup();

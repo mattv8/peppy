@@ -60,7 +60,7 @@ function PluginRow({ plugin, busy, rowError, onToggle, onReload, onDetails, onAd
   const iconSrc = pluginIconSrc(plugin.iconDataUrl);
   const statusId = `plugin-status-${dom}`;
   return (
-    <li id={`plugin-row-${dom}`} className="plugin-row" data-plugin-row={plugin.id} data-plugin-state={stopped ? "stopped" : on ? "enabled" : "disabled"} aria-busy={busy || undefined}>
+    <li id={`plugin-row-${dom}`} className="plugin-row" data-plugin-row={plugin.id} data-plugin-state={stopped ? "stopped" : approval ? "approval" : on ? "enabled" : "disabled"} aria-busy={busy || undefined}>
       {iconSrc ? (
         <img className="plugin-icon" src={iconSrc} width={28} height={28} alt="" />
       ) : (
