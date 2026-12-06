@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use uuid::Uuid;
 
+pub mod plugin_reviews;
+
 /// Rolling inactivity lifetime for hosted account sessions.
 pub const SESSION_LIFETIME_SECONDS: u32 = 2_592_000;
 
