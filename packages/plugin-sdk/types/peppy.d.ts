@@ -89,6 +89,7 @@ export type PermissionDelta = { permissions: Array<Permission>, origins: Array<s
 export type InstallWarning = "unsigned" | "network_access" | "reads_all_messages" | "reads_open_conversation" | "reads_contacts" | "reads_media";
 export type InstallKind = "new" | "update" | "same";
 export type InstallCurrent = { version: string, permissions: Array<Permission>, origins: Array<string>, contributes: Contributions, };
+export type InstallLink = { url: string, tag: string, };
 export type InstallPreview = { 
 /**
  * Random, single use, expires 10 minutes after creation.
@@ -101,12 +102,40 @@ requiresApproval: boolean,
 /**
  * Always includes `unsigned`.
  */
-warnings: Array<InstallWarning>, };
+warnings: Array<InstallWarning>, 
+/**
+ * The release a link preview came from.
+ */
+link?: InstallLink, 
+/**
+ * `Some(true)` only when the verified tree is identical to the installed one and only the
+ * recorded source changes: a record-only commit that leaves the installed files as they are.
+ * Absent otherwise.
+ */
+sourceChangeOnly?: boolean, };
+export type PluginSource = { "kind": "file" } | { "kind": "link", 
+/**
+ * Canonical form: `https://github.com/<owner>/<repo>#<package>` (no `.git`).
+ */
+url: string, 
+/**
+ * The per-plugin "Check for updates" switch. Default true.
+ */
+checkUpdates: boolean, 
+/**
+ * RFC 3339; absent until the first successful check.
+ */
+lastCheckedAt?: string, };
+export type PluginUpdate = { version: string, tag: string, };
 export type PluginSummary = { id: string, name: string, version: string, author?: string, description?: string, homepage?: string, iconDataUrl?: string, state: PluginState, stopReason?: StopReason, errorMessage?: string, permissions: Array<Permission>, origins: Array<string>, contributes: Contributions, installedAt: string, updatedAt: string, 
 /**
  * 64 lowercase hex characters: SHA-256 over sorted path and content.
  */
-treeHash: string, };
+treeHash: string, source: PluginSource, 
+/**
+ * None when checks are off or nothing newer is known.
+ */
+updateAvailable?: PluginUpdate, };
 
 
 // ---------------------------------------------------------------------------
