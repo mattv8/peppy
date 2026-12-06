@@ -667,7 +667,7 @@ const fixturePlugins: PluginSummary[] = [
   }),
   fixturePlugin({
     id: "pro.peppy.whatsapp",
-    name: "WhatsApp",
+    name: "Chats from WhatsApp",
     version: "0.1.0",
     author: "Peppy",
     description: "Lists your WhatsApp conversations and shows chat info for them.",
