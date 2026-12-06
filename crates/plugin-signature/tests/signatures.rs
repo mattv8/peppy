@@ -4,8 +4,23 @@ use sha2::{Digest, Sha256};
 
 // Generated and verified independently with OpenSSL dgst -sha256 -sign/-verify.
 const KEY: &str = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE2yWWMrSwd/iBd1jH+8QkEbZLwbEq\nKpj5fI2Xfp/XHm3X/cbqfvfiTo1aZSUXbPfK4b9C1LVgW8Pn8XWvbnpVqg==\n-----END PUBLIC KEY-----\n";
+const COMPRESSED_KEY: &str = "-----BEGIN PUBLIC KEY-----\nMDkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDIgAC2yWWMrSwd/iBd1jH+8QkEbZLwbEq\nKpj5fI2Xfp/XHm0=\n-----END PUBLIC KEY-----\n";
 const SIGNATURE: &str = "MEUCICKkC0mpKLTyh84gZnUKNf0jBa9yPwnWhq0pATv3YzE2AiEA1WEbAsJJykP7QwcT5IqxeaC9gCHSlkYZv0MyBbBI4S0=";
 const ZIP: &[u8] = include_bytes!("vector.zip");
+
+#[test]
+fn compressed_spki_canonicalizes_to_uncompressed_spki() {
+    let key = PublisherKey::from_pem(COMPRESSED_KEY).unwrap();
+    assert_eq!(key.canonical_pem().unwrap(), KEY);
+    assert_eq!(
+        key.fingerprint(),
+        "f5a6e6976f008dc53d96d3ccd163dff8edad82f557948d4a4e492de1d0b9bf59"
+    );
+    assert!(
+        key.verify_digest(&Sha256::digest(ZIP).into(), SIGNATURE)
+            .is_ok()
+    );
+}
 
 #[test]
 fn verifies_openssl_signature_over_exact_zip_digest() {
