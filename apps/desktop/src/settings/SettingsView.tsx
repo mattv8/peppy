@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useCallback, useMemo, type ReactNode } from "react";
 import { type BillingManageableIn, type BillingProvider, type NotificationQuickReplySettings } from "@peppy/desktop-ui/bridge-contracts";
 import { Lock, LockOpen, type NavigationPosition, type PopoutMode, type AttachmentLayout, detectPlatform, TonePicker } from "@peppy/desktop-ui";
-import { bridge, fixtureBridge, type DesktopSnapshot, type AppFilter, type NotificationCheck, type NotificationPreferences, type NotificationPersistence, type NotificationPersistenceSettings, type DesktopBridge, type AppLockStatus } from "../bridge/bridge";
+import { bridge, type DesktopSnapshot, type AppFilter, type NotificationCheck, type NotificationPreferences, type NotificationPersistence, type NotificationPersistenceSettings, type DesktopBridge, type AppLockStatus } from "../bridge/bridge";
 import { NotificationSettings } from "../notifications/NotificationSettings";
 import { DevicesSettings } from "./DevicesSettings";
 import { pluginSettingsSections, pluginsWithSettings, settingsSections, type SettingsSection } from "./settingsSections";
@@ -292,7 +292,7 @@ export function SettingsView({
     onPluginRequestHandled?.(pluginRequest.nonce);
   }, [pluginRequest, onPluginRequestHandled]);
   const pluginSettings = plugins.supported && !pluginsLocked ? pluginSettingsSections(plugins.plugins) : [];
-  const connectedAppsDistributionAllowed = nativeUpdateHost ? updateDistribution === "direct" : import.meta.env.DEV && bridge === fixtureBridge;
+  const connectedAppsDistributionAllowed = nativeUpdateHost ? updateDistribution === "direct" : import.meta.env.DEV;
   const connectedAppsVisible = !browserHost && mode === "self-hosted" && connectedAppsDistributionAllowed && typeof bridge.connectors_status === "function";
   const sections = settingsSections({
     startupSupported: Boolean(desktop?.startupSupported),
