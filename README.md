@@ -252,4 +252,4 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) for development workflows, checks, and s
 
 ## License
 
-Peppy is licensed under [Apache-2.0](Cargo.toml), as declared in the workspace manifest.
+Peppy is licensed under the [Apache License 2.0](LICENSE).
