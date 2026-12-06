@@ -122,6 +122,9 @@ describe("ConnectedAppsSettings", () => {
     const { container } = renderCard();
     await waitFor(() => expect(container.querySelector("#connected-network-add-whatsapp")).not.toBeNull());
     fireEvent.click(container.querySelector("#connected-network-add-whatsapp")!);
+    expect(container.querySelector("#connector-signin-body")).toHaveAttribute("data-signin-step", "notice");
+    expect(start).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
     expect(screen.getByRole("radio", { name: /Scan a QR code/ })).toBeInTheDocument();
     expect(screen.getByRole("radio", { name: /Use a pairing code/ })).toBeInTheDocument();
     expect(start).not.toHaveBeenCalled();

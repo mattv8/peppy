@@ -1,5 +1,13 @@
 import type { ConnectorAccountState, ConnectorLoginFlow, ConnectorsStatusView } from "@peppy/desktop-ui/bridge-contracts";
 
+export function linkRiskNotice(networkId: string): { title: string; body: string } | undefined {
+  if (networkId !== "whatsapp") return undefined;
+  return {
+    title: "Your WhatsApp account could be banned",
+    body: "This connector is an unofficial WhatsApp client that WhatsApp has not approved. WhatsApp says that linking an account to an unofficial app violates its Terms of Service, and that it may restrict the account or ban it temporarily or permanently. Peppy can't restore a restricted or banned account.",
+  };
+}
+
 /** The Settings → Connected apps card states (ux.md §7.3). */
 export type ConnectorCardState = "loading" | "load-error" | "not-configured" | "locked" | "not-owner" | "off" | "waiting" | "starting" | "readonly" | "ready";
 
