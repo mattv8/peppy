@@ -847,9 +847,19 @@ fn network_media_is_uploaded_then_published_as_available() {
     let info = connector
         .prepare_attachment_from_bytes(b"hello", "image/png", "pic.png")
         .unwrap();
+    assert!(
+        !connector
+            .network_attachment_exists(info.attachment_id)
+            .unwrap()
+    );
     connector
         .link_network_media(inbound.message_id, 0, info.attachment_id)
         .unwrap();
+    assert!(
+        connector
+            .network_attachment_exists(info.attachment_id)
+            .unwrap()
+    );
     let pending = |client: &Client| {
         client
             .pending_uploads()

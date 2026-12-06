@@ -2175,6 +2175,7 @@ fn cached_photo(
     id: peppy_client_core::AttachmentId,
     photos: &PhotoCache,
 ) -> Option<HeadPhoto> {
+    session.check_attachment_distribution(id).ok()?;
     let epoch = {
         let cache = photos.lock().unwrap_or_else(|poison| poison.into_inner());
         if let Some(photo) = cache.entries.get(&id) {

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useCallback, useMemo, type ReactNode } from "react";
 import { type BillingManageableIn, type BillingProvider, type NotificationQuickReplySettings } from "@peppy/desktop-ui/bridge-contracts";
 import { Lock, LockOpen, type NavigationPosition, type PopoutMode, type AttachmentLayout, detectPlatform, TonePicker } from "@peppy/desktop-ui";
-import { bridge, type DesktopSnapshot, type AppFilter, type NotificationCheck, type NotificationPreferences, type NotificationPersistence, type NotificationPersistenceSettings, type DesktopBridge, type AppLockStatus } from "../bridge/bridge";
+import { bridge, fixtureBridge, type DesktopSnapshot, type AppFilter, type NotificationCheck, type NotificationPreferences, type NotificationPersistence, type NotificationPersistenceSettings, type DesktopBridge, type AppLockStatus } from "../bridge/bridge";
 import { NotificationSettings } from "../notifications/NotificationSettings";
 import { DevicesSettings } from "./DevicesSettings";
 import { pluginSettingsSections, pluginsWithSettings, settingsSections, type SettingsSection } from "./settingsSections";
@@ -292,8 +292,8 @@ export function SettingsView({
     onPluginRequestHandled?.(pluginRequest.nonce);
   }, [pluginRequest, onPluginRequestHandled]);
   const pluginSettings = plugins.supported && !pluginsLocked ? pluginSettingsSections(plugins.plugins) : [];
-  /** Connected apps is native, self-hosted only (ux.md §7.1). */
-  const connectedAppsVisible = !browserHost && mode === "self-hosted" && typeof bridge.connectors_status === "function";
+  const connectedAppsDistributionAllowed = nativeUpdateHost ? updateDistribution === "direct" : import.meta.env.DEV && bridge === fixtureBridge;
+  const connectedAppsVisible = !browserHost && mode === "self-hosted" && connectedAppsDistributionAllowed && typeof bridge.connectors_status === "function";
   const sections = settingsSections({
     startupSupported: Boolean(desktop?.startupSupported),
     showUpdates, browserHost, hasAccount,
@@ -345,7 +345,9 @@ export function SettingsView({
 
   useEffect(() => {
     if (!requestedSection) return;
-    selectSection(requestedSection);
+    if (requestedSection === "connected-apps" && nativeUpdateHost && mode === "self-hosted" &&
+        typeof bridge.connectors_status === "function" && updateDistribution === undefined) return;
+    selectSection(requestedSection === "connected-apps" && !connectedAppsVisible ? "server" : requestedSection);
     if (requestedSection === "devices") {
       window.setTimeout(() => {
         const addDevice = document.getElementById("devices-add-device") as HTMLButtonElement | null;
@@ -362,7 +364,7 @@ export function SettingsView({
       }, 0);
     }
     onRequestedSectionConsumed?.();
-  }, [onRequestedSectionConsumed, requestedSection, selectSection]);
+  }, [onRequestedSectionConsumed, requestedSection, selectSection, nativeUpdateHost, mode, updateDistribution, connectedAppsVisible]);
 
   useEffect(() => {
     const root = settingsContentRef.current;

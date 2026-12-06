@@ -637,6 +637,26 @@ pub(crate) fn numbered_placeholders(count: usize) -> String {
 }
 
 impl Client {
+    /// Positive non-network provenance for a local preparation or a carrier, draft, or contact use.
+    pub fn attachment_allowed_without_networks(
+        &self,
+        attachment_id: AttachmentId,
+    ) -> Result<bool, Error> {
+        let guard = self.lock()?;
+        guard.conn.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM network_attachment_refs WHERE attachment_id=?1 UNION ALL SELECT 1 FROM network_media_local WHERE prepared_attachment_id=?1)
+             AND (EXISTS(SELECT 1 FROM attachments WHERE attachment_id=?1 AND state='pending_upload' AND remote_object_id IS NULL)
+             OR EXISTS(SELECT 1 FROM message_attachments WHERE attachment_id=?1)
+             OR EXISTS(SELECT 1 FROM message_media_meta WHERE thumbnail_attachment_id=?1)
+             OR EXISTS(SELECT 1 FROM mms_acquisition_parts WHERE attachment_id=?1 OR thumbnail_attachment_id=?1)
+             OR EXISTS(SELECT 1 FROM compose_drafts d, json_each(d.attachment_ids) a WHERE a.value=?1)
+             OR EXISTS(SELECT 1 FROM draft_media_references WHERE attachment_id=?1)
+             OR EXISTS(SELECT 1 FROM contact_photo_references WHERE attachment_id=?1 AND (retain_until IS NULL OR retain_until>CAST(strftime('%s','now') AS INTEGER))))",
+            [attachment_id.to_string()],
+            |row| row.get(0),
+        ).map_err(Into::into)
+    }
+
     /// Whether a network conversation with this id is stored. A primary-key lookup.
     pub fn network_conversation_exists(
         &self,

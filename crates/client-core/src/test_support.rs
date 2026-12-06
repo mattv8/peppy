@@ -1,7 +1,7 @@
 use crate::networks::payload::{
     NetworkAccountState, NetworkAccountStatus, NetworkAttachment, NetworkAttachmentState,
     NetworkConnectorRegistered, NetworkConversation, NetworkDirection, NetworkMessage,
-    NetworkPlaceholder, NetworkReactions, network_message_id,
+    NetworkMessageUpdate, NetworkPlaceholder, NetworkReactions, network_message_id,
 };
 use crate::{
     Client, ConversationFolder, Ctx, Cursor, DeviceId, Envelope, EnvelopeId, EnvelopePurpose,
@@ -24,6 +24,20 @@ impl Drop for StoreLockForTest<'_> {
 }
 
 impl Client {
+    /// Test-only inspection of network media references and prepared slots.
+    #[doc(hidden)]
+    pub fn network_attachment_exists(
+        &self,
+        attachment_id: peppy_domain::AttachmentId,
+    ) -> Result<bool, Error> {
+        let guard = self.lock()?;
+        guard.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM network_attachment_refs WHERE attachment_id=?1 UNION ALL SELECT 1 FROM network_media_local WHERE prepared_attachment_id=?1)",
+            [attachment_id.to_string()],
+            |row| row.get(0),
+        ).map_err(Into::into)
+    }
+
     #[doc(hidden)]
     pub fn route_rcs_provider_row_at(
         &self,
@@ -115,6 +129,11 @@ impl<'a> NetworkSeed<'a> {
         self.journal_as_connector(&PrivatePayload::NetworkMessage(message))
     }
 
+    /// Journals a network message update produced by the connector.
+    pub fn message_update(&mut self, update: NetworkMessageUpdate) -> Result<(), Error> {
+        self.journal_as_connector(&PrivatePayload::NetworkMessageUpdate(update))
+    }
+
     /// Journals an account state of `network`/`account_id` produced by the connector, observed now.
     pub fn account_state(
         &mut self,
@@ -187,6 +206,32 @@ impl<'a> NetworkSeed<'a> {
         };
         self.message(message)?;
         Ok(info.attachment_id)
+    }
+
+    /// Exercises the receiving replica's verified-download installation path.
+    pub fn downloaded_attachment(
+        &mut self,
+        conversation: &NetworkConversation,
+        message_remote_id: &str,
+        media_type: &str,
+        bytes: &[u8],
+    ) -> Result<peppy_domain::AttachmentId, Error> {
+        let id = self.available_attachment(conversation, message_remote_id, media_type, bytes)?;
+        let download = {
+            let guard = self.client.lock()?;
+            let download = guard.media_dir.join("tmp").join(Uuid::new_v4().to_string());
+            std::fs::copy(crate::media::cipher_path(&guard.media_dir, id), &download)
+                .map_err(|_| Error::Storage)?;
+            guard.conn.execute(
+                "UPDATE attachments SET state='pending_download' WHERE attachment_id=?",
+                [id.to_string()],
+            )?;
+            download
+        };
+        let result = self.client.install_downloaded_attachment(id, &download);
+        let _ = std::fs::remove_file(download);
+        result?;
+        Ok(id)
     }
 
     /// Journals a reaction set for a message produced by the connector.

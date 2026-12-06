@@ -708,6 +708,12 @@ fn a_seeded_network_attachment_opens_through_the_native_open_path() {
     let attachment = seed
         .available_attachment(&conv, "m1", "image/jpeg", bytes)
         .unwrap();
+    assert!(client.network_attachment_exists(attachment).unwrap());
+    assert!(
+        !client
+            .network_attachment_exists(peppy_client_core::AttachmentId::new())
+            .unwrap()
+    );
 
     let page = client
         .network_messages_page(conv.conversation_id, None, 10)

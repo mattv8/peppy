@@ -129,9 +129,22 @@ pub struct NetworkConversationSource {
 
 impl Client {
     pub fn search_local(&self, request: LocalSearchRequest) -> Result<LocalSearchPage, Error> {
+        self.search_local_with_networks(request, true)
+    }
+
+    pub fn search_local_with_networks(
+        &self,
+        request: LocalSearchRequest,
+        include_networks: bool,
+    ) -> Result<LocalSearchPage, Error> {
         let mut store = self.lock()?;
         let resolution_refresh_incomplete = crate::contact_resolution::refresh(&mut store.conn)?;
-        search(&store, request, resolution_refresh_incomplete)
+        search(
+            &store,
+            request,
+            resolution_refresh_incomplete,
+            include_networks,
+        )
     }
     /// The only standalone indexing operation; it indexes at most 100 rows.
     pub fn advance_search_index(
@@ -226,6 +239,7 @@ fn search(
     store: &Store,
     request: LocalSearchRequest,
     resolution_refresh_incomplete: bool,
+    include_networks: bool,
 ) -> Result<LocalSearchPage, Error> {
     if store.keys.is_empty() {
         return Err(Error::KeysUnavailable);
@@ -236,14 +250,23 @@ fn search(
         return Err(Error::InvalidRequest("search request"));
     }
     let kind = request.kind.unwrap_or(SearchKind::All);
-    let generation = effective_search_generation(&store.conn)?;
+    let generation = if include_networks {
+        effective_search_generation(&store.conn)?
+    } else {
+        search_generation(&store.conn)?
+    };
     let cursor = match request.cursor.as_deref() {
         Some(cursor) => Some(
-            decode_cursor(cursor)
-                .filter(|value| {
-                    value.query == query && value.kind == kind && value.generation == generation
-                })
-                .ok_or(Error::InvalidRequest("search cursor"))?,
+            (if include_networks {
+                Some(cursor)
+            } else {
+                cursor.strip_prefix("carrier:")
+            })
+            .and_then(decode_cursor)
+            .filter(|value| {
+                value.query == query && value.kind == kind && value.generation == generation
+            })
+            .ok_or(Error::InvalidRequest("search cursor"))?,
         ),
         None => None,
     };
@@ -273,7 +296,7 @@ fn search(
         contact: false,
     };
     if matches!(kind, SearchKind::All | SearchKind::Message) {
-        let hits = message_hits(store, query, limit + 1, cursor.as_ref())?;
+        let hits = message_hits(store, query, limit + 1, cursor.as_ref(), include_networks)?;
         has_more.message = hits.len() > limit;
         for (hit, key) in hits.into_iter().take(limit) {
             next_key = Some(key);
@@ -287,6 +310,7 @@ fn search(
             limit + 1,
             cursor.as_ref(),
             resolution_refresh_incomplete,
+            include_networks,
         )?;
         has_more.conversation = hits.len() > limit;
         for (hit, key) in hits.into_iter().take(limit) {
@@ -305,9 +329,20 @@ fn search(
     let next_cursor = if kind == SearchKind::All || !has_more_for(kind, &has_more) {
         None
     } else {
-        next_key.map(|key| encode_cursor(query, kind, generation, &key))
+        next_key.map(|key| {
+            let cursor = encode_cursor(query, kind, generation, &key);
+            if include_networks {
+                cursor
+            } else {
+                format!("carrier:{cursor}")
+            }
+        })
     };
-    let network_sources = network_sources(store, &items)?;
+    let network_sources = if include_networks {
+        network_sources(store, &items)?
+    } else {
+        Vec::new()
+    };
     Ok(LocalSearchPage {
         query: query.to_owned(),
         items,
@@ -489,6 +524,7 @@ fn message_hits(
     query: &str,
     limit: usize,
     cursor: Option<&SearchCursor>,
+    include_networks: bool,
 ) -> Result<Vec<(LocalSearchHit, String)>, Error> {
     let literal = query
         .split_whitespace()
@@ -514,7 +550,8 @@ fn message_hits(
                 source,
                 local_order,
                 id,
-                limit as i64
+                limit as i64,
+                include_networks
             ],
             |row| {
                 let message_id: String = row.get(0)?;
@@ -555,7 +592,7 @@ const MESSAGE_HITS_SQL: &str = "WITH scores AS (SELECT rowid,bm25(local_search_f
   UNION ALL
   SELECT n.message_id,n.conversation_id,COALESCE(n.sender_name,''),n.body,n.sent_at_ms,n.local_order,s.score,1
   FROM scores s JOIN network_messages n ON n.local_order=-s.rowid
-  WHERE n.deleted=0
+  WHERE n.deleted=0 AND ?8
  ),
  page AS MATERIALIZED (
   SELECT * FROM candidates c
@@ -615,6 +652,7 @@ fn conversation_hits(
     limit: usize,
     cursor: Option<&SearchCursor>,
     resolution_refresh_incomplete: bool,
+    include_networks: bool,
 ) -> Result<Vec<(LocalSearchHit, String)>, Error> {
     let phone_digits = phone_query_digits(query);
     let mut statement = store.conn.prepare(
@@ -678,10 +716,10 @@ fn conversation_hits(
             .or_insert(candidate);
     }
     let mut network = store.conn.prepare(
-        "SELECT c.conversation_id,c.title,c.network,COALESCE((SELECT MAX(m.sent_at_ms) FROM network_messages m WHERE m.conversation_id=c.conversation_id),c.updated_at_ms) FROM network_conversations c",
+        "SELECT c.conversation_id,c.title,c.network,COALESCE((SELECT MAX(m.sent_at_ms) FROM network_messages m WHERE m.conversation_id=c.conversation_id),c.updated_at_ms) FROM network_conversations c WHERE ?1",
     )?;
     let network_rows = network
-        .query_map([], |row| {
+        .query_map([include_networks], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,

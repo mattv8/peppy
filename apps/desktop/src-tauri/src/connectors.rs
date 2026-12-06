@@ -113,8 +113,19 @@ struct ConnectorCommand<'a> {
     _operation: crate::update_safety::OperationGuard,
 }
 
+fn check_distribution(distribution: crate::distribution::Distribution) -> BridgeResult<()> {
+    if distribution == crate::distribution::Distribution::AppStore {
+        return Err(BridgeError::new(
+            "unsupported",
+            "Connected apps are not available in this build.",
+        ));
+    }
+    Ok(())
+}
+
 impl<'a> ConnectorCommand<'a> {
     fn admit(state: &'a AppState) -> BridgeResult<Self> {
+        check_distribution(crate::distribution::Distribution::detect())?;
         Ok(Self {
             state,
             _operation: crate::admit_update_operation(state)?,
@@ -402,6 +413,7 @@ pub async fn connector_enable(
     hosted: State<'_, HostedState>,
 ) -> BridgeResult<ConnectorsStatusView> {
     crate::require_main(window.label())?;
+    check_distribution(crate::distribution::Distribution::detect())?;
     // The session identity is captured before the prompt. The consent dialog runs before this
     // command holds its operation guard, because the dialog takes the same guard.
     let captured = state.require_session().await?;
@@ -848,6 +860,14 @@ pub async fn connector_logout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connector_commands_reject_app_store_distribution() {
+        assert!(check_distribution(crate::distribution::Distribution::Direct).is_ok());
+        let error = check_distribution(crate::distribution::Distribution::AppStore)
+            .expect_err("App Store must reject connector commands");
+        assert_eq!(error.code, "unsupported");
+    }
 
     fn status(code: &str) -> NetError {
         NetError::Status {

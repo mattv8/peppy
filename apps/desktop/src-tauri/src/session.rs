@@ -567,6 +567,7 @@ struct NetworkDraft {
 }
 
 pub struct Session {
+    pub(crate) distribution: crate::distribution::Distribution,
     read_authority_gate: Mutex<()>,
     /// Tears the bound plugin host down at this session's transitions (`plugins::lifecycle`).
     pub(crate) plugin_fence: crate::plugins::lifecycle::Fence,
@@ -1062,6 +1063,7 @@ pub(crate) fn open_session_with_progress(
         ..NetStatus::default()
     };
     Ok(Session {
+        distribution: crate::distribution::Distribution::detect(),
         read_authority_gate: Mutex::new(()),
         plugin_fence: Default::default(),
         generation: uuid::Uuid::new_v4().to_string(),
@@ -1127,6 +1129,74 @@ pub(crate) fn open_session_with_progress(
 }
 
 impl Session {
+    pub(crate) fn networks_shown(&self) -> bool {
+        self.distribution != crate::distribution::Distribution::AppStore
+    }
+
+    fn require_networks(&self) -> BridgeResult<()> {
+        if !self.networks_shown() {
+            return Err(BridgeError::new(
+                "unsupported",
+                "Connected apps are not available in this build.",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_attachment_distribution(&self, id: AttachmentId) -> BridgeResult<()> {
+        if !self.networks_shown()
+            && !self
+                .client
+                .attachment_allowed_without_networks(id)
+                .map_err(core_error)?
+        {
+            self.require_networks()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_draft_media_distribution(
+        &self,
+        input: &DraftInput,
+        include_stored: bool,
+    ) -> BridgeResult<()> {
+        if self.networks_shown() {
+            return Ok(());
+        }
+        for id in &input.attachment_ids {
+            let id = AttachmentId::from_str(id).map_err(|_| {
+                BridgeError::new("invalid-attachment", "The attachment ID is invalid.")
+            })?;
+            self.check_attachment_distribution(id)?;
+        }
+        if include_stored {
+            if let Ok(id) = DraftId::from_str(&input.id) {
+                if let Some(draft) = self.client.compose_draft(id).map_err(core_error)? {
+                    for id in draft.attachment_ids {
+                        self.check_attachment_distribution(id)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_message_distribution(&self, id: &str) -> BridgeResult<()> {
+        if !self.networks_shown() {
+            if let Ok(id) = MessageId::from_str(id) {
+                if self
+                    .client
+                    .network_message_conversation(id)
+                    .map_err(core_error)?
+                    .is_some()
+                {
+                    self.require_networks()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn draft_push_lock(&self, draft_id: DraftId) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = self
             .draft_push_locks
@@ -1694,6 +1764,7 @@ impl Session {
     /// `save_draft` for a save admitted at `admitted` (see `network_draft_generation`). A network
     /// save admitted before a lock or retire is refused instead of repopulating the drafts.
     pub fn save_draft_as_of(&self, input: &DraftInput, admitted: u64) -> BridgeResult<DraftView> {
+        self.check_draft_media_distribution(input, false)?;
         if let Some(conversation) = self.network_draft_target(&input.conversation_id)? {
             return self.save_network_draft(conversation, input, admitted);
         }
@@ -1748,12 +1819,13 @@ impl Session {
                 let Ok(info) = self.client.attachment_info(*id) else {
                     return missing_draft_attachment_view(*id, states.get(id).copied());
                 };
-                let preview = self
-                    .previews
-                    .lock()
-                    .ok()
-                    .and_then(|cache| cache.get(id))
-                    .flatten();
+                let preview = self.check_attachment_distribution(*id).ok().and_then(|()| {
+                    self.previews
+                        .lock()
+                        .ok()
+                        .and_then(|cache| cache.get(id))
+                        .flatten()
+                });
                 let mut view = dto::attachment_view(&info, errors.get(id).cloned(), preview);
                 view.draft_state = states.get(id).copied().map(draft_attachment_state_label);
                 view
@@ -1774,11 +1846,41 @@ impl Session {
         Ok(())
     }
 
-    /// Whether `conversation` is a network conversation of this vault.
-    fn is_network_conversation(&self, conversation: ConversationId) -> BridgeResult<bool> {
-        self.client
+    /// Admits a network conversation; returns false for the carrier branch.
+    fn admit_network_conversation(&self, conversation: ConversationId) -> BridgeResult<bool> {
+        let is_network = self
+            .client
             .network_conversation_exists(conversation)
+            .map_err(core_error)?;
+        if is_network {
+            self.require_networks()?;
+        }
+        Ok(is_network)
+    }
+
+    pub(crate) fn set_visible_conversation_pinned(
+        &self,
+        id: ConversationId,
+        pinned: bool,
+    ) -> BridgeResult<()> {
+        self.admit_network_conversation(id)?;
+        self.client
+            .set_conversation_pinned(id, pinned)
             .map_err(core_error)
+    }
+
+    pub(crate) fn set_visible_conversation_folder(
+        &self,
+        id: ConversationId,
+        folder: ConversationFolder,
+    ) -> BridgeResult<()> {
+        self.admit_network_conversation(id)?;
+        if self.networks_shown() {
+            self.client.set_conversation_folder(id, folder)
+        } else {
+            self.client.set_carrier_conversation_folder(id, folder)
+        }
+        .map_err(core_error)
     }
 
     /// The network conversation named by `conversation_id`, when it is one.
@@ -1790,7 +1892,7 @@ impl Session {
             return Ok(None);
         };
         Ok(self
-            .is_network_conversation(conversation)?
+            .admit_network_conversation(conversation)?
             .then_some(conversation))
     }
 
@@ -1935,6 +2037,7 @@ impl Session {
         input: &DraftInput,
         admitted: u64,
     ) -> BridgeResult<peppy_desktop_api::SendResultView> {
+        self.check_draft_media_distribution(input, true)?;
         if let Some(conversation) = self.network_draft_target(&input.conversation_id)? {
             return self.send_network_draft(conversation, input, admitted);
         }
@@ -1987,6 +2090,7 @@ impl Session {
         conversation_id: ConversationId,
         message_id: MessageId,
     ) -> BridgeResult<bool> {
+        self.require_networks()?;
         let advanced = self
             .client
             .set_network_read_watermark(conversation_id, message_id)
@@ -2021,6 +2125,9 @@ impl Session {
     /// Each unread network conversation in the inbox, with its newest message: the watermarks that
     /// mark-all moves. Spam and archived conversations stay unread, as carrier mark-all does.
     fn network_read_targets(&self) -> BridgeResult<Vec<(ConversationId, MessageId)>> {
+        if !self.networks_shown() {
+            return Ok(Vec::new());
+        }
         let unread: Vec<ConversationId> = self
             .client
             .network_conversations()
@@ -2286,6 +2393,7 @@ impl Session {
         let Some(thread) = threads.iter().next().copied() else {
             return Ok(None);
         };
+        self.require_networks()?;
         if carrier || threads.len() != 1 {
             return Err(batch_refused());
         }
@@ -2329,7 +2437,7 @@ impl Session {
         // A network thread is marked by one watermark at its newest message of the batch. The main
         // window passes no conversation, so the ids themselves name the thread.
         let network_thread = match conversation {
-            Some(conversation) if !self.is_network_conversation(conversation)? => None,
+            Some(conversation) if !self.admit_network_conversation(conversation)? => None,
             _ => self.network_batch(&parsed)?,
         };
         if let Some((thread, newest)) = network_thread {
@@ -2342,7 +2450,7 @@ impl Session {
             return Ok(());
         }
         if let Some(conversation) = conversation {
-            if self.is_network_conversation(conversation)? {
+            if self.admit_network_conversation(conversation)? {
                 return Err(window_context_refused());
             }
             if !self
@@ -2604,6 +2712,7 @@ impl Session {
 
         let id = AttachmentId::from_str(id)
             .map_err(|_| BridgeError::new("invalid-attachment", "The attachment ID is invalid."))?;
+        self.check_attachment_distribution(id)?;
         let info = self.client.attachment_info(id).map_err(core_error)?;
         if !info.state.is_local() || info.plaintext_bytes > max_bytes {
             return Ok(None);
@@ -2630,6 +2739,7 @@ impl Session {
     pub fn save_attachment(&self, id: &str, destination: &Path) -> BridgeResult<()> {
         let id = AttachmentId::from_str(id)
             .map_err(|_| BridgeError::new("invalid-attachment", "The attachment ID is invalid."))?;
+        self.check_attachment_distribution(id)?;
         let info = self.client.attachment_info(id).map_err(core_error)?;
         if !info.state.is_local() {
             return Err(BridgeError::new(
@@ -2721,6 +2831,12 @@ impl Session {
         hydration: &mut DeferredHydration,
         eligible: bool,
     ) -> Option<String> {
+        if self
+            .check_attachment_distribution(source.attachment_id)
+            .is_err()
+        {
+            return None;
+        }
         let mut cache = self
             .previews
             .lock()
@@ -3012,7 +3128,7 @@ impl Session {
             .map_err(|_| BridgeError::new("invalid-request", "The conversation ID is invalid."))?;
         let anchor = MessageId::from_str(before_message_id)
             .map_err(|_| BridgeError::new("invalid-request", "The message ID is invalid."))?;
-        if self.is_network_conversation(conversation)? {
+        if self.admit_network_conversation(conversation)? {
             let window = peppy_desktop_api::networks::network_message_window(
                 &self.client,
                 MessageWindowRequest::Older {
@@ -3046,7 +3162,7 @@ impl Session {
     ) -> BridgeResult<peppy_desktop_api::MessageWindowView<dto::MessageView>> {
         let request: MessageWindowRequest = input.into();
         if let Ok(conversation) = ConversationId::from_str(window_conversation(&request)) {
-            if self.is_network_conversation(conversation)? {
+            if self.admit_network_conversation(conversation)? {
                 return peppy_desktop_api::networks::network_message_window(&self.client, request)
                     .map_err(core_error);
             }
@@ -3078,7 +3194,7 @@ impl Session {
                 "The media page size is invalid.",
             ));
         }
-        if self.is_network_conversation(conversation)? {
+        if self.admit_network_conversation(conversation)? {
             return self.network_media_page(conversation, cursor, limit);
         }
         let page = self
@@ -3286,7 +3402,7 @@ impl Session {
                 "The media page size is invalid.",
             ));
         }
-        if self.is_network_conversation(conversation)? {
+        if self.admit_network_conversation(conversation)? {
             let message = message.ok_or_else(|| {
                 BridgeError::new("not-found", "The requested stored item was not found.")
             })?;
@@ -3318,7 +3434,7 @@ impl Session {
                 "The media page size is invalid.",
             ));
         }
-        if self.is_network_conversation(conversation)? {
+        if self.admit_network_conversation(conversation)? {
             return self.network_media_newer(conversation, cursor, limit);
         }
         let page = self
@@ -3369,18 +3485,53 @@ impl Session {
     fn snapshot_projected(
         &self,
         history_from_message_id: Option<&str>,
-        head: Head,
+        mut head: Head,
         origin: Option<String>,
         notification_preferences: NotificationPreferences,
         metadata_only: bool,
         scope: SnapshotScope<'_>,
     ) -> BridgeResult<(Snapshot, DeferredHydration)> {
-        let requested = match scope {
+        let mut requested = match scope {
             SnapshotScope::All(requested) => requested,
             SnapshotScope::Conversation(requested) => Some(requested),
         };
+        if !self.networks_shown() {
+            if let Some(id) = requested.and_then(|id| ConversationId::from_str(id).ok()) {
+                if self
+                    .client
+                    .network_conversation_exists(id)
+                    .map_err(core_error)?
+                {
+                    if matches!(scope, SnapshotScope::Conversation(_)) {
+                        self.require_networks()?;
+                    }
+                    // A stale main-window selection must not prevent the inbox from loading.
+                    requested = None;
+                }
+            }
+            if let Some(pinned) = head.pinned_conversation_ids.as_mut() {
+                let mut visible = Vec::with_capacity(pinned.len());
+                for id in pinned.drain(..) {
+                    let network = match ConversationId::from_str(&id) {
+                        Ok(id) => self
+                            .client
+                            .network_conversation_exists(id)
+                            .map_err(core_error)?,
+                        Err(_) => false,
+                    };
+                    if !network {
+                        visible.push(id);
+                    }
+                }
+                *pinned = visible;
+            }
+        }
         let conversations = self.client.list_conversations().map_err(core_error)?;
-        let network = self.client.network_conversations().map_err(core_error)?;
+        let network = if self.networks_shown() {
+            self.client.network_conversations().map_err(core_error)?
+        } else {
+            Vec::new()
+        };
         let network_ids: HashSet<ConversationId> =
             network.iter().map(|view| view.conversation_id).collect();
         let drafts = self.client.compose_drafts().map_err(core_error)?;

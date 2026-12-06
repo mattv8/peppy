@@ -7,6 +7,12 @@ import { fixtureWhatsAppConversations } from "./bridge/fixtureBridge";
 import type { MessageView } from "@peppy/generated/message";
 import type { ConversationView } from "@peppy/generated/conversation";
 
+vi.mock("./updates/updates", async importOriginal => ({
+  ...await importOriginal<typeof import("./updates/updates")>(),
+  isTauriUpdateHost: () => true,
+  useUpdateDistribution: () => "direct",
+}));
+
 let snapshot: DesktopSnapshot;
 
 async function openNetworkConversation(conversationId: string, hostKind: "native" | "browser" = "native", options: { hasOlderMessages?: boolean; transform?: (conversation: ConversationView) => ConversationView } = {}) {

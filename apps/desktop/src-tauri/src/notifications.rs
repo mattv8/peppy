@@ -761,7 +761,9 @@ fn drain_with_candidate_delivery(
         let mut summary = Vec::new();
         let mut recent = Vec::new();
         for candidate in candidates {
-            if now.saturating_sub(candidate.created_at) > STALE_CANDIDATE_MS {
+            if !session.networks_shown() && candidate.kind == NETWORK_MESSAGE_KIND {
+                acknowledge.push(candidate.id);
+            } else if now.saturating_sub(candidate.created_at) > STALE_CANDIDATE_MS {
                 summary.push(candidate);
             } else {
                 recent.push(candidate);
@@ -902,6 +904,40 @@ fn drain_with_candidate_delivery(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn app_store_drain_does_not_post_seeded_network_banners() {
+        use crate::tests::network_session::{conversation, incoming, network_session};
+        use peppy_client_core::{DeviceId, NetworkSeed};
+
+        let (fixture, mut session) = network_session();
+        session.distribution = crate::distribution::Distribution::AppStore;
+        let network = conversation("banner-store", "Private network", 1);
+        let mut seed =
+            NetworkSeed::register(&session.client, DeviceId::new(), vec!["whatsapp".into()])
+                .unwrap();
+        seed.conversation(network.clone()).unwrap();
+        seed.message(incoming(&network, "m1", "private body", now_ms()))
+            .unwrap();
+        assert!(session
+            .client
+            .pending_banner_candidates(100)
+            .unwrap()
+            .iter()
+            .any(|candidate| candidate.kind == "network_message"));
+        let settings = super::NotificationSettings::load(fixture.dir.path());
+        let mut posted = 0;
+        super::drain_with_presentations(
+            &session,
+            &settings,
+            || false,
+            |_| {
+                posted += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(posted, 0);
+    }
     use super::*;
     use std::cell::RefCell;
 
