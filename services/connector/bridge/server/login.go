@@ -12,9 +12,12 @@ import (
 )
 
 var (
-	errUnknownLogin = errors.New("unknown login")
-	errForeignLogin = errors.New("login was started by another network")
+	errUnknownLogin   = network.ErrUnknownLogin
+	errForeignLogin   = network.ErrWrongNetwork
+	errPromotionLimit = errors.New("login promotion attempt limit reached")
 )
+
+const maxPromotionAttempts = 4
 
 // login is one open sign-in. step is the last stepSeq sent for it. calls serializes the input
 // and cancel calls the host makes into the network for this login.
@@ -25,6 +28,7 @@ type login struct {
 	started           chan struct{}
 	pendingMu         sync.Mutex
 	pendingClosed     bool
+	promotionAttempts map[string]struct{} // guarded by pendingMu
 	admissionRevision uint64
 }
 
@@ -40,6 +44,36 @@ func (s loginAccountStore) OpenAccount(ctx context.Context, networkID, accountID
 	}
 	defer s.session.accountWork.finish(key)
 	return s.AccountStore.OpenAccount(ctx, networkID, accountID)
+}
+
+func (s loginAccountStore) LeaseAccount(ctx context.Context, networkID, accountID string) (network.DatabaseLease, error) {
+	key := accountKey{network: networkID, id: accountID}
+	if !s.session.accountWork.admit(key) {
+		return network.DatabaseLease{}, errAccountFenced
+	}
+	defer s.session.accountWork.finish(key)
+	store, ok := s.AccountStore.(network.KeyedAccountStore)
+	if !ok {
+		return network.DatabaseLease{}, errors.New("store does not support database leases")
+	}
+	return store.LeaseAccount(ctx, networkID, accountID)
+}
+
+func (s loginAccountStore) LeasePending(ctx context.Context, networkID, loginID string) (network.DatabaseLease, error) {
+	open, err := s.pendingLogin(networkID, loginID)
+	if err != nil {
+		return network.DatabaseLease{}, err
+	}
+	open.pendingMu.Lock()
+	defer open.pendingMu.Unlock()
+	if open.pendingClosed || s.session.ctx.Err() != nil {
+		return network.DatabaseLease{}, errUnknownLogin
+	}
+	store, ok := s.AccountStore.(network.KeyedAccountStore)
+	if !ok {
+		return network.DatabaseLease{}, errors.New("store does not support database leases")
+	}
+	return store.LeasePending(ctx, networkID, loginID)
 }
 
 func (s loginAccountStore) pendingLogin(networkID, loginID string) (*login, error) {
@@ -98,6 +132,14 @@ func (s loginAccountStore) PromotePending(ctx context.Context, networkID, loginI
 			open.pendingMu.Unlock()
 			return err
 		}
+		if open.promotionAttempts == nil {
+			open.promotionAttempts = make(map[string]struct{})
+		}
+		if _, exists := open.promotionAttempts[accountID]; !exists && len(open.promotionAttempts) >= maxPromotionAttempts {
+			open.pendingMu.Unlock()
+			return errPromotionLimit
+		}
+		open.promotionAttempts[accountID] = struct{}{}
 		admitted, wait := s.session.accountWork.admitRelinkOrWait(key, open.admissionRevision)
 		if admitted {
 			defer open.pendingMu.Unlock()
@@ -153,26 +195,10 @@ func (s *session) startLogin(replyTo protocol.WireUUID, body protocol.LoginStart
 	}
 	loginID := string(body.LoginID)
 	open := &login{network: body.Network, started: make(chan struct{})}
-	s.stepMu.Lock()
-	if _, exists := s.usedLogins[loginID]; exists {
-		s.stepMu.Unlock()
-		s.replyError(replyTo, "duplicate_login")
+	if code := s.reserveLogin(loginID, open); code != "" {
+		s.replyError(replyTo, code)
 		return
 	}
-	if len(s.usedLogins) >= protocol.MaxReplayIDs {
-		s.stepMu.Unlock()
-		s.replyError(replyTo, "login_limit")
-		return
-	}
-	if len(s.logins) >= protocol.MaxActiveLogins {
-		s.stepMu.Unlock()
-		s.replyError(replyTo, "login_limit")
-		return
-	}
-	open.admissionRevision, _ = s.accountWork.snapshot()
-	s.logins[loginID] = open
-	s.usedLogins[loginID] = struct{}{}
-	s.stepMu.Unlock()
 
 	go func() {
 		defer close(open.started)
@@ -181,6 +207,28 @@ func (s *session) startLogin(replyTo protocol.WireUUID, body protocol.LoginStart
 			_ = s.LoginStep(s.ctx, loginID, network.Failed{Code: "start_failed"})
 		}
 	}()
+}
+
+// reserveLogin records a new open login. It returns the refusal code, or "" when the login is admitted.
+// A closing session admits nothing.
+func (s *session) reserveLogin(loginID string, open *login) string {
+	s.admitMu.Lock()
+	defer s.admitMu.Unlock()
+	s.stepMu.Lock()
+	defer s.stepMu.Unlock()
+	_, exists := s.usedLogins[loginID]
+	switch {
+	case s.closing:
+		return "busy"
+	case exists:
+		return "duplicate_login"
+	case len(s.usedLogins) >= protocol.MaxReplayIDs, len(s.logins) >= protocol.MaxActiveLogins:
+		return "login_limit"
+	}
+	open.admissionRevision, _ = s.accountWork.snapshot()
+	s.logins[loginID] = open
+	s.usedLogins[loginID] = struct{}{}
+	return ""
 }
 
 // loginInput forwards user-entered values to an open login. Inputs and cancels for one login run
@@ -192,7 +240,7 @@ func (s *session) loginInput(replyTo protocol.WireUUID, body protocol.LoginInput
 		s.replyError(replyTo, "not_found")
 		return
 	}
-	if !acquire(s.loginCalls) {
+	if !s.admitCall(s.loginCalls) {
 		s.replyError(replyTo, "busy")
 		return
 	}
@@ -223,7 +271,7 @@ func (s *session) cancelLogin(replyTo protocol.WireUUID, body protocol.LoginCanc
 		s.replyError(replyTo, "not_found")
 		return
 	}
-	if !acquire(s.loginCalls) {
+	if !s.admitCall(s.loginCalls) {
 		s.replyError(replyTo, "busy")
 		return
 	}
@@ -265,6 +313,7 @@ func (s *session) loginStep(ctx context.Context, loginID string, step network.Lo
 	if !ok {
 		return errUnknownLogin
 	}
+	var terminalErr error
 	if complete, ok := wire.(protocol.Complete); ok {
 		key := accountKey{network: open.network, id: complete.AccountID}
 		for {
@@ -275,9 +324,13 @@ func (s *session) loginStep(ctx context.Context, loginID string, step network.Lo
 			select {
 			case <-wait:
 			case <-ctx.Done():
-				return ctx.Err()
+				terminalErr = ctx.Err()
+				wire = protocol.Failed{Type: "failed", Code: "login_stale"}
+				goto cleanup
 			case <-s.ctx.Done():
-				return errSessionClosed
+				terminalErr = errSessionClosed
+				wire = protocol.Failed{Type: "failed", Code: "login_stale"}
+				goto cleanup
 			}
 		}
 		if !s.accountWork.admitRelink(key, open.admissionRevision) {
@@ -286,20 +339,32 @@ func (s *session) loginStep(ctx context.Context, loginID string, step network.Lo
 			defer s.accountWork.finish(key)
 		}
 	}
+cleanup:
 	if isTerminalStep(wire) {
+		defer delete(s.logins, loginID)
 		open.pendingMu.Lock()
 		open.pendingClosed = true
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout+databaseCloseBudget)
+		deadline, _ := cleanupCtx.Deadline()
+		cleanupCtx = network.WithCloseDeadline(cleanupCtx, deadline)
 		err := s.stores.Accounts.DeletePending(cleanupCtx, open.network, loginID)
-		if err == nil {
-			err = cleanupCtx.Err()
+		complete, confirmed := wire.(protocol.Complete)
+		kept := ""
+		if confirmed {
+			kept = complete.AccountID
 		}
+		err = errors.Join(err, s.rollbackPromotions(cleanupCtx, loginID, open, kept))
 		cancel()
 		open.pendingMu.Unlock()
 		if err != nil {
+			log.Printf("bridge: login cleanup_failed")
 			s.stop()
 			return err
 		}
+	}
+	if terminalErr != nil {
+		log.Printf("bridge: login terminal_publish_failed")
+		return terminalErr
 	}
 	frame := protocol.Frame{
 		ID: newWireID(),
@@ -309,17 +374,42 @@ func (s *session) loginStep(ctx context.Context, loginID string, step network.Lo
 			Step:    wire,
 		},
 	}
-	if err := s.enqueue(ctx, frame); err != nil {
-		return err
-	}
 	if complete, ok := wire.(protocol.Complete); ok {
 		s.accountWork.completeLogin(accountKey{network: open.network, id: complete.AccountID}, open.admissionRevision)
 	}
-	open.step++
+	publishCtx := ctx
 	if isTerminalStep(wire) {
-		delete(s.logins, loginID)
+		var cancel context.CancelFunc
+		publishCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+		defer cancel()
 	}
+	if err := s.enqueue(publishCtx, frame); err != nil {
+		if isTerminalStep(wire) {
+			log.Printf("bridge: login terminal_publish_failed")
+		}
+		return err
+	}
+	open.step++
 	return nil
+}
+
+type promotionRollbackStore interface {
+	RollbackPromotion(context.Context, string, string, string) error
+}
+
+// rollbackPromotions is called with pendingMu held; stores without promotion ownership are no-ops.
+func (s *session) rollbackPromotions(ctx context.Context, loginID string, open *login, kept string) error {
+	store, ok := s.stores.Accounts.(promotionRollbackStore)
+	if !ok {
+		return nil
+	}
+	var err error
+	for account := range open.promotionAttempts {
+		if account != kept {
+			err = errors.Join(err, store.RollbackPromotion(ctx, open.network, loginID, account))
+		}
+	}
+	return err
 }
 
 // openLogin returns the open login and its network, or nil when no such login is open.

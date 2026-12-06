@@ -114,6 +114,10 @@ func (s *accountStore) OpenPending(ctx context.Context, network, loginID string)
 // PromotePending re-keys the pending database to the account key and renames it into
 // place. It refuses to replace an existing account store; delete the account first.
 func (s *accountStore) PromotePending(ctx context.Context, network, loginID, accountID string) error {
+	return s.promotePending(ctx, network, loginID, accountID, nil)
+}
+
+func (s *accountStore) promotePending(ctx context.Context, network, loginID, accountID string, renamed func() error) error {
 	if err := checkIDs(network, loginID, accountID); err != nil {
 		return err
 	}
@@ -159,6 +163,11 @@ func (s *accountStore) PromotePending(ctx context.Context, network, loginID, acc
 	}
 	if err := os.Rename(pendingPath, accountPath); err != nil {
 		return err
+	}
+	if renamed != nil {
+		if err := renamed(); err != nil {
+			return err
+		}
 	}
 	if err := removeFiles(pendingPath, "-wal", "-shm", "-journal"); err != nil {
 		return err

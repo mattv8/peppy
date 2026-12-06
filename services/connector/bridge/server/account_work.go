@@ -1,11 +1,12 @@
 package server
 
 import (
-	"errors"
 	"sync"
+
+	"github.com/mattv8/peppy/services/connector/bridge/network"
 )
 
-var errAccountFenced = errors.New("account is fenced")
+var errAccountFenced = network.ErrAccountFenced
 
 type accountKey struct {
 	network string

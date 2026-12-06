@@ -87,6 +87,69 @@ pass core and bridge image references as the first and second arguments respecti
 Without the overlay, the server does not advertise connectors. The server enables them only when
 `PEPPY_CONNECTOR_WORKER_URL` is set, which the overlay sets to `http://connector:8092/`.
 
+## Network plugins
+
+Network plugins are optional. Put plugin packages and `plugins.json` in one folder on the Docker
+host, for example `/srv/peppy/plugins`, and set `PEPPY_CONNECTOR_PLUGIN_HOST_DIR` to it before you
+run `up -d`. The value must be an absolute path or start with `./`; a bare name is read as a named
+volume. Compose mounts that folder read-only at `/opt/peppy-connector/plugins` in
+`connector-bridge`. If the variable is unset, the mount is an empty volume and no plugins load.
+Compose sets `PEPPY_CONNECTOR_PLUGIN_DIR` for the bridge. The bridge defaults
+`PEPPY_CONNECTOR_PLUGINS_FILE` to `<plugin dir>/plugins.json`, so you set neither.
+
+`plugins.json` is schema 1. Unknown fields are rejected, the file lists at most 16 plugins, and
+plugin ids and networks must be unique. Each entry is one of two kinds:
+
+- `file` entry: `{ "file": "<package>.zip", "sha256": "<64 hex>" }`. The package must hash to
+  `sha256`. It does not update. To change it, replace the file and its hash.
+- `url` entry:
+  `{ "id": "pro.peppy.whatsapp", "url": "https://github.com/mattv8/peppy-plugins#whatsapp", "network": "whatsapp", "publisherKey": "keys/peppy-plugins.pub" }`.
+  The URL form is `https://github.com/<owner>/<repo>#<package>`. The bridge fetches signed releases
+  from `url` and verifies them with `publisherKey`, a PEM `PUBLIC KEY` for ECDSA P-256. The
+  package's `id` must match. `network` is required and names the network the plugin serves. The
+  first install binds the plugin to that network. Optional fields are `updates` (`auto`, the default,
+  or `off`) and `version`, which pins the first install.
+
+Ids and networks must be unique across entries. To change a plugin's network later, remove its state
+folder, `/var/lib/peppy-connector-bridge/plugins/<id>/`. Until then the bridge leaves the plugin out.
+
+Paths in `file` and `publisherKey` are relative to the plugin folder. They must not contain `..` or
+be symlinks. Files must be readable by UID 10002, the bridge user, and its directories must be
+traversable by that user. For example, `chmod -R a+rX <plugin folder>`.
+
+Plugin updates stay within the major version first installed. A failed update rolls back to the last
+version that ran well, when there is one. To move to a new major version, set `version` to a release
+of that major and restart the bridge. With `updates` set to `off`, the bridge never fetches a newer
+release, not even to recover at startup when the installed version fails to start; it keeps retrying
+the installed version.
+
+Residual risk: the bridge state volume holds the anti-rollback record, so keep it private. After the
+first install, remove or raise a `version` pin.
+
+| Setting | Where | Meaning |
+| --- | --- | --- |
+| `PEPPY_CONNECTOR_PLUGIN_HOST_DIR` | Host environment, read by Compose | Host folder: an absolute path, for example `/srv/peppy/plugins`, or one starting with `./`. Compose mounts it read-only at the path below. |
+| `PEPPY_CONNECTOR_PLUGIN_DIR` | Bridge, fixed in the overlay | `/opt/peppy-connector/plugins`, the folder inside the bridge. |
+| `PEPPY_CONNECTOR_PLUGINS_FILE` | Bridge | Path to `plugins.json`. Default `<plugin dir>/plugins.json`. |
+| `PEPPY_CONNECTOR_BRIDGE_MEMORY` | Host environment, read by Compose | Memory limit for the bridge container, default `1536m`. |
+| `PEPPY_CONNECTOR_BRIDGE_PIDS` | Host environment, read by Compose | Process limit for the bridge container, default `1024`. Plugins share a limit of 512 processes and threads between them, so keep this setting well above 512. |
+
+The bridge keeps each plugin's files under `/var/lib/peppy-connector-bridge/plugins/<id>/` in the
+`connector-bridge-state` volume: downloaded packages, update state, a fresh extraction for each
+launch, account databases, and a temporary home. Each plugin executes from a sealed in-memory copy
+of its verified program, so `/tmp` (`noexec`) does not affect it. A kernel or security policy that
+refuses executable memfds, such as `vm.memfd_noexec=2`, makes plugin launch fail closed. The error
+names that setting.
+
+Landlock is required. Plugins run only where the Linux Landlock filesystem fence can be applied: Linux
+5.13 or newer, with `landlock` in the kernel's active LSM list. Docker's default seccomp profile
+allows it. Without the fence, the bridge logs `plugin fence unavailable: …` at boot and leaves every
+plugin out. The fence is required because plugins share the bridge's user, and it keeps them from the
+bridge's sockets and secrets. A seccomp filter adds a second guard: it blocks file-mode and ownership
+changes by path, path-based truncation, and signals to other processes.
+
+With no plugins file, the bridge behaves as before and registers only the built-in fake network.
+
 ## Services
 
 | Service | UID:GID | Networks | Role |
@@ -106,7 +169,7 @@ Container limits in the overlay:
 | --- | --- | --- |
 | `connector-state-init` | 64 MiB | 32 |
 | `connector` | 512 MiB | 256 |
-| `connector-bridge` | 512 MiB | 256 |
+| `connector-bridge` | 1536 MiB (`PEPPY_CONNECTOR_BRIDGE_MEMORY`) | 1024 (`PEPPY_CONNECTOR_BRIDGE_PIDS`) |
 
 ## Volumes and permissions
 
@@ -117,6 +180,7 @@ Container limits in the overlay:
 | `connector-socket` | `/run/peppy-connector/bridge` | 10002:10100, 0750 | Holds `bridge.sock` (0660). |
 | `connector-token` | `/run/peppy-connector/runtime` | 10001:10100, 0750 | The worker writes `boot-token` (0440) per connection, then removes it. The bridge reads it. |
 | `connector-bridge-state` | `/var/lib/peppy-connector-bridge` | 10002, 0700 | Bridge encrypted store. Only the bridge has access. |
+| `connector-plugins` | `/opt/peppy-connector/plugins` | root, 0755 (empty); or your host folder | Plugin packages and `plugins.json`. Read-only in the bridge. |
 
 The initializer uses the core image as root with both state volumes and all shared volumes
 mounted; trust it with their contents. The shared group `10100` lets the two containers use the socket and the token directory. Each
@@ -149,6 +213,7 @@ Bridge (`connector-bridge`):
 | `PEPPY_CONNECTOR_TOKEN_DIR` | `/run/peppy-connector/runtime` | Directory it reads `boot-token` from. |
 | `PEPPY_CONNECTOR_PEER_UID` | `10001` | UID the worker must run as. |
 | `PEPPY_CONNECTOR_STATE_DIR` | `/var/lib/peppy-connector-bridge` | Encrypted store directory. |
+| `PEPPY_CONNECTOR_PLUGIN_DIR` | `/opt/peppy-connector/plugins` | Read-only plugin folder in the bridge. See [Network plugins](#network-plugins). |
 
 Server (`api`):
 

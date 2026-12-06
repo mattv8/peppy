@@ -20,7 +20,7 @@ func (s *session) startSend(replyTo protocol.WireUUID, body protocol.Send) {
 		})
 		return
 	}
-	if !acquire(s.sendSlots) {
+	if !s.admitCall(s.sendSlots) {
 		s.sendOutcome(replyTo, protocol.SendResult{
 			RequestID: body.RequestID,
 			Outcome:   "failed",
@@ -96,7 +96,7 @@ func (s *session) logout(replyTo protocol.WireUUID, body protocol.Logout) {
 		s.replyError(replyTo, "unknown_network")
 		return
 	}
-	if !acquire(s.logoutCalls) {
+	if !s.admitCall(s.logoutCalls) {
 		s.replyError(replyTo, "busy")
 		return
 	}
@@ -112,7 +112,13 @@ func (s *session) logout(replyTo protocol.WireUUID, body protocol.Logout) {
 	s.logouts.Add(1)
 	go func() {
 		defer s.logouts.Done()
-		defer release(s.logoutCalls)
+		var confirmationReady chan struct{}
+		defer func() {
+			release(s.logoutCalls)
+			if confirmationReady != nil {
+				close(confirmationReady)
+			}
+		}()
 		finalized := false
 		defer func() {
 			if !finalized {
@@ -155,12 +161,20 @@ func (s *session) logout(replyTo protocol.WireUUID, body protocol.Logout) {
 		purgeErr := s.stores.Host.PurgeAccount(purgeCtx, body.Network, body.AccountID)
 		storeErr := s.stores.Accounts.DeleteAccount(purgeCtx, body.Network, body.AccountID)
 		if purgeErr != nil || storeErr != nil {
-			log.Printf("bridge: logout incomplete on %s", body.Network)
+			category := "purge_failed"
+			if errors.Is(purgeErr, network.ErrCloseUnconfirmed) || errors.Is(storeErr, network.ErrCloseUnconfirmed) {
+				category = "close_unconfirmed"
+			}
+			log.Printf("bridge: logout %s on %s", category, body.Network)
 			fail()
 			return
 		}
 		s.accountWork.markLogoutSuccess(key)
-		s.logoutConfirmed(replyTo, body)
+		confirmationReady = make(chan struct{})
+		s.logoutConfirmed(replyTo, body, confirmationReady)
+		if s.afterLogoutConfirmation != nil {
+			s.afterLogoutConfirmation()
+		}
 		s.accountWork.finishLogout(key, true)
 		finalized = true
 	}()
@@ -168,8 +182,8 @@ func (s *session) logout(replyTo protocol.WireUUID, body protocol.Logout) {
 
 // logoutConfirmed replies to the logout frame with the account's logged_out state. It is sent only
 // after the purge and the store deletion have both succeeded.
-func (s *session) logoutConfirmed(replyTo protocol.WireUUID, body protocol.Logout) {
-	_ = s.enqueue(s.ctx, protocol.Frame{
+func (s *session) logoutConfirmed(replyTo protocol.WireUUID, body protocol.Logout, ready <-chan struct{}) {
+	_ = s.enqueueWhenReady(s.ctx, protocol.Frame{
 		ID:      newWireID(),
 		ReplyTo: &replyTo,
 		Body: protocol.AccountState{
@@ -177,7 +191,7 @@ func (s *session) logoutConfirmed(replyTo protocol.WireUUID, body protocol.Logou
 			AccountID: body.AccountID,
 			State:     "logged_out",
 		},
-	})
+	}, ready)
 }
 
 func stringPtr(value string) *string {

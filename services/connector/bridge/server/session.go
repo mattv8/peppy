@@ -18,19 +18,26 @@ const (
 	deliverBatch   = 64
 	startupTimeout = 10 * time.Second
 	// cleanupTimeout bounds the network calls made when a connection ends.
-	cleanupTimeout = 5 * time.Second
 	// maxLoginCalls caps the login input and cancel calls in flight on one connection.
 	maxLoginCalls = 4
 	// maxLogoutCalls caps the logouts in flight on one connection.
 	maxLogoutCalls = 2
 	// maxSendsInFlight caps the send attempts running on one connection.
 	maxSendsInFlight = 8
-	// logoutWaitTimeout bounds how long a disconnect waits for running logout erasures.
-	logoutWaitTimeout = 10 * time.Second
 )
 
+// These bounds are variables so tests can shorten them.
 var (
-	errSessionClosed  = errors.New("session closed")
+	cleanupTimeout      = 5 * time.Second
+	databaseCloseBudget = network.DatabaseCloseBudget
+)
+
+// quietGrace is how long a session stays unquiet after its networks have started, so a session that
+// has just joined is not switched out at once. Tests shorten it.
+var quietGrace = 30 * time.Second
+
+var (
+	errSessionClosed  = network.ErrSessionClosed
 	errReplayedFrame  = errors.New("frame id was already seen")
 	errDirection      = errors.New("frame type is not accepted from this peer")
 	errUnmatchedReply = errors.New("replyTo matches no frame")
@@ -72,22 +79,32 @@ func (h *ackHistory) seq(id protocol.WireUUID) (uint64, bool) {
 type outbound struct {
 	encoded   []byte
 	sensitive bool
+	ready     <-chan struct{}
 }
 
 // session is one authenticated connection. Every outbound frame is encoded by the code that
 // produces it and queued on outbox; a single writer goroutine writes them in order. Events are
 // delivered from the host store by deliverLoop, so redelivery after reconnect is the same path.
 type session struct {
-	srv          *Server
-	conn         net.Conn
-	stores       Stores
-	networks     map[string]Network
-	ctx          context.Context
-	cancel       context.CancelFunc
-	outbox       chan outbound
-	observeWrite func(encoded []byte, sensitive bool)
-	notify       chan struct{}
-	ackedThrough uint64
+	srv                     *Server
+	conn                    net.Conn
+	stores                  Stores
+	networks                map[string]Network
+	ctx                     context.Context
+	cancel                  context.CancelFunc
+	outbox                  chan outbound
+	observeWrite            func(encoded []byte, sensitive bool)
+	notify                  chan struct{}
+	ackedThrough            uint64
+	afterLogoutConfirmation func() // test hook, called after confirmation is queued
+
+	// admitMu gates admission against EndSessionIfQuiet. Work is admitted only while closing is false,
+	// and the quiet check runs under this lock, so each call is either counted as in flight or refused.
+	// Lock order: admitMu, then stepMu, then mu.
+	admitMu sync.Mutex
+	closing bool
+	// readyAt is when startNetworks finished, guarded by admitMu. It is zero until then.
+	readyAt time.Time
 
 	outboxMu      sync.Mutex
 	outboxStopped bool
@@ -190,6 +207,9 @@ func (s *session) run() (fatal error) {
 		}
 		return nil
 	}
+	s.admitMu.Lock()
+	s.readyAt = time.Now()
+	s.admitMu.Unlock()
 	go s.deliverLoop(cursor)
 	if err := s.reportInFlightSends(); err != nil {
 		log.Printf("bridge: reporting in-flight sends failed")
@@ -495,6 +515,10 @@ func (s *session) wake() {
 
 // enqueue encodes a frame, which validates it, and queues the bytes for the writer.
 func (s *session) enqueue(ctx context.Context, frame protocol.Frame) error {
+	return s.enqueueWhenReady(ctx, frame, nil)
+}
+
+func (s *session) enqueueWhenReady(ctx context.Context, frame protocol.Frame, ready <-chan struct{}) error {
 	s.outboxMu.Lock()
 	if s.outboxStopped {
 		s.outboxMu.Unlock()
@@ -510,7 +534,7 @@ func (s *session) enqueue(ctx context.Context, frame protocol.Frame) error {
 	}
 	_, media := frame.Body.(protocol.MediaChunk)
 	select {
-	case s.outbox <- outbound{encoded: encoded, sensitive: media}:
+	case s.outbox <- outbound{encoded: encoded, sensitive: media, ready: ready}:
 		return nil
 	case <-ctx.Done():
 		s.clearOutbound(outbound{encoded: encoded, sensitive: media})
@@ -536,6 +560,14 @@ func (s *session) writeLoop() {
 		case <-s.ctx.Done():
 			return
 		case out := <-s.outbox:
+			if out.ready != nil {
+				select {
+				case <-out.ready:
+				case <-s.ctx.Done():
+					s.clearOutbound(out)
+					return
+				}
+			}
 			err := s.write(out.encoded)
 			s.clearOutbound(out)
 			if err != nil {
@@ -581,7 +613,27 @@ func (s *session) cleanup() {
 		_ = module.Stop(ctx)
 	}
 	s.waitLogouts()
+	s.cleanupOpenLogins()
 	closeStores(s.stores)
+}
+
+// cleanupOpenLogins rolls back promotions whose logins never reached a terminal step.
+func (s *session) cleanupOpenLogins() {
+	s.stepMu.Lock()
+	defer s.stepMu.Unlock()
+	for id, open := range s.logins {
+		open.pendingMu.Lock()
+		open.pendingClosed = true
+		if len(open.promotionAttempts) != 0 {
+			ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout+databaseCloseBudget)
+			if err := s.rollbackPromotions(ctx, id, open, ""); err != nil {
+				log.Printf("bridge: login rollback_failed")
+			}
+			cancel()
+		}
+		open.pendingMu.Unlock()
+		delete(s.logins, id)
+	}
 }
 
 func (s *session) cleanupOutbox() {
@@ -606,7 +658,9 @@ func (s *session) waitLogouts() {
 		s.logouts.Wait()
 		close(done)
 	}()
-	timer := time.NewTimer(logoutWaitTimeout)
+	// Logout may wait cleanupTimeout for account work, then cleanupTimeout for purge RPCs,
+	// followed by databaseCloseBudget for process exit before unlinking.
+	timer := time.NewTimer(2*cleanupTimeout + databaseCloseBudget)
 	defer timer.Stop()
 	select {
 	case <-done:
@@ -653,6 +707,90 @@ func (s *session) AccountState(ctx context.Context, state network.AccountState) 
 	}
 	defer s.accountWork.finish(key)
 	return s.enqueue(ctx, protocol.Frame{ID: newWireID(), Body: accountStateOf(state)})
+}
+
+// admitCall takes one slot of slots for a send, login or logout call. It refuses the call when the
+// session is closing or every slot is taken. Callers must not hold admitMu.
+func (s *session) admitCall(slots chan struct{}) bool {
+	s.admitMu.Lock()
+	defer s.admitMu.Unlock()
+	return !s.closing && acquire(slots)
+}
+
+// closeIfQuiet marks the session closing when it is quiet and past its grace. It reports whether it did.
+// The check and the mark happen under admitMu, so no call is admitted between them.
+func (s *session) closeIfQuiet() bool {
+	s.admitMu.Lock()
+	defer s.admitMu.Unlock()
+	if s.closing || s.readyAt.IsZero() || time.Since(s.readyAt) < quietGrace || !s.idle() {
+		return false
+	}
+	s.closing = true
+	return true
+}
+
+// endIfQuiet ends the session when closeIfQuiet succeeds.
+func (s *session) endIfQuiet() bool {
+	if !s.closeIfQuiet() {
+		return false
+	}
+	s.stop()
+	return true
+}
+
+// idle reports whether no send, login, logout or media work is in flight, and no login is open.
+// Callers must hold admitMu, or accept that admission may race the answer.
+func (s *session) idle() bool {
+	if len(s.sendSlots) > 0 || len(s.loginCalls) > 0 || len(s.logoutCalls) > 0 {
+		return false
+	}
+	s.stepMu.Lock()
+	openLogins := len(s.logins)
+	s.stepMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return openLogins == 0 && len(s.fetches) == 0
+}
+
+func (s *Server) setActive(sess *session) {
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	s.active = sess
+}
+
+func (s *Server) activeSession() *session {
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	return s.active
+}
+
+// EndSession ends the active worker session, if any, as a lost connection would. It returns false when
+// no session is active. The worker reconnects on its own.
+func (s *Server) EndSession() bool {
+	sess := s.activeSession()
+	if sess == nil {
+		return false
+	}
+	sess.stop()
+	return true
+}
+
+// EndSessionIfQuiet ends the active session only if it is quiet, atomically with admission: no send,
+// login, logout or media call can be admitted between the check and the end. It returns false when no
+// session is active, the session is still starting, or work is in flight.
+func (s *Server) EndSessionIfQuiet() bool {
+	sess := s.activeSession()
+	if sess == nil {
+		return false
+	}
+	return sess.endIfQuiet()
+}
+
+// Quiet reports whether no session is active, or the active session has no send, login, logout or media
+// work in flight.
+func (s *Server) Quiet() bool {
+	sess := s.activeSession()
+	return sess == nil || sess.idle()
 }
 
 func newWireID() protocol.WireUUID {

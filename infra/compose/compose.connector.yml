@@ -92,11 +92,15 @@ services:
     image: ${PEPPY_CONNECTOR_BRIDGE_IMAGE:-${PEPPY_CONNECTOR_IMAGE:-}}
     entrypoint: ["/usr/local/bin/peppy-connector-bridge"]
     user: "10002:10100"
+    # init reaps the plugin child processes; stop_grace_period gives them time to exit on stop.
+    init: true
+    stop_grace_period: 15s
     environment:
       PEPPY_CONNECTOR_SOCKET_DIR: /run/peppy-connector/bridge
       PEPPY_CONNECTOR_TOKEN_DIR: /run/peppy-connector/runtime
       PEPPY_CONNECTOR_PEER_UID: "10001"
       PEPPY_CONNECTOR_STATE_DIR: /var/lib/peppy-connector-bridge
+      PEPPY_CONNECTOR_PLUGIN_DIR: /opt/peppy-connector/plugins
     depends_on:
       connector-state-init:
         condition: service_completed_successfully
@@ -104,14 +108,17 @@ services:
       - connector-bridge-state:/var/lib/peppy-connector-bridge
       - connector-socket:/run/peppy-connector/bridge
       - connector-token:/run/peppy-connector/runtime:ro
+      # Host folder (absolute path) or, when unset, an empty named volume with no plugins.
+      - ${PEPPY_CONNECTOR_PLUGIN_HOST_DIR:-connector-plugins}:/opt/peppy-connector/plugins:ro
     read_only: true
     tmpfs:
       - /tmp
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
-    mem_limit: 512m
-    pids_limit: 256
+    # Plugins run as child processes of the bridge, inside these limits.
+    mem_limit: ${PEPPY_CONNECTOR_BRIDGE_MEMORY:-1536m}
+    pids_limit: ${PEPPY_CONNECTOR_BRIDGE_PIDS:-1024}
     # The bridge removes a stale bridge.sock before listening, so the socket exists once it is up.
     # Only `up --wait` reads this; connector and api do not depend on it.
     healthcheck:
@@ -149,3 +156,4 @@ volumes:
   connector-control:
   connector-socket:
   connector-token:
+  connector-plugins:

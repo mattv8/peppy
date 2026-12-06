@@ -8,7 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"sort"
+	"sync"
 	"syscall"
 	"time"
 
@@ -32,6 +32,10 @@ type Config struct {
 	PeerUID       uint32
 	BridgeVersion string
 	Networks      []Network
+	// NetworkList, when non-nil, supplies the networks for each new worker session. It is called once per
+	// session before hello_ok is built; Networks is then ignored. Ids must be unique; a list that fails
+	// validation refuses that session (logged) and the worker reconnects.
+	NetworkList func() []Network
 	// OpenStores opens the host stores with the key from hello. It is called once per connection
 	// and takes ownership of storeKey, which it must zeroize when it is done with it.
 	OpenStores func(storeKey []byte) (Stores, error)
@@ -50,9 +54,11 @@ type Server struct {
 	cfg        Config
 	listener   *net.UnixListener
 	networks   map[string]Network
-	order      []string
 	replay     *idSet
 	usedTokens *digestSet
+	// activeMu guards active, the session being served, or nil.
+	activeMu sync.Mutex
+	active   *session
 	// observeWrite is a test hook. It sees each media chunk frame after the writer has finished
 	// with its buffer, and the buffer is already zeroed.
 	observeWrite func(encoded []byte, sensitive bool)
@@ -71,7 +77,7 @@ func New(cfg Config) (*Server, error) {
 	if cfg.BridgeVersion == "" {
 		return nil, errors.New("bridge version is required")
 	}
-	networks, order, err := indexNetworks(cfg.Networks)
+	networks, err := indexNetworks(cfg.Networks)
 	if err != nil {
 		return nil, err
 	}
@@ -95,7 +101,6 @@ func New(cfg Config) (*Server, error) {
 		cfg:        cfg,
 		listener:   listener,
 		networks:   networks,
-		order:      order,
 		replay:     newIDSet(protocol.MaxReplayIDs),
 		usedTokens: newDigestSet(usedTokenLimit),
 	}, nil
@@ -136,21 +141,17 @@ func (s *Server) Close() error {
 	return s.listener.Close()
 }
 
-func indexNetworks(list []Network) (map[string]Network, []string, error) {
+// indexNetworks maps each network's id to the network, refusing a duplicate id.
+func indexNetworks(list []Network) (map[string]Network, error) {
 	networks := make(map[string]Network, len(list))
 	for _, network := range list {
 		id := network.Descriptor().ID
 		if _, dup := networks[id]; dup {
-			return nil, nil, fmt.Errorf("network %q registered twice", id)
+			return nil, fmt.Errorf("network %q registered twice", id)
 		}
 		networks[id] = network
 	}
-	order := make([]string, 0, len(networks))
-	for id := range networks {
-		order = append(order, id)
-	}
-	sort.Strings(order)
-	return networks, order, nil
+	return networks, nil
 }
 
 // checkSocketDir requires a real directory, mode 0750, owned by root or by this process.
