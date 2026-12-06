@@ -7,6 +7,11 @@ afterEach(cleanup);
 
 const handlers = () => ({ onReload: vi.fn(), onOpenSettings: vi.fn(), onRemove: vi.fn() });
 
+it.each(["settings", "surface"] as const)("describes Peppy authorship in the %s badge", variant => {
+  const { container } = render(<PluginFrame pluginId="peppy" pluginName="Chats" pluginAuthor="Peppy" surface="settings" surfaceId="settings" title="Chats" status="ready" variant={variant} {...handlers()} />);
+  expect(container.querySelector("[data-plugin-frame-badge]")).toHaveAttribute("title", "Listed author: Peppy");
+});
+
 describe("PluginFrame settings variant", () => {
   it("draws a heading row with the settings title id, icon and menu, and leaves the hooks to the card", () => {
     const { container } = render(
