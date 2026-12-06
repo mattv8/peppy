@@ -553,7 +553,10 @@ class ComposeDevelopmentTests(unittest.TestCase):
         self.assertEqual(
             {volume["target"]: volume.get("read_only", False) for volume in services["connector-bridge"]["volumes"]},
             {"/var/lib/peppy-connector-bridge": False, "/run/peppy-connector/bridge": False,
-             "/run/peppy-connector/runtime": True},
+             "/run/peppy-connector/runtime": True, "/opt/peppy-connector/plugins": True},
+        )
+        self.assertEqual(
+            services["connector-bridge"]["environment"]["PEPPY_CONNECTOR_PLUGIN_DIR"], "/opt/peppy-connector/plugins"
         )
         self.assertEqual(set(services["connector"]["networks"]), {"connector-api"})
         self.assertEqual(set(services["connector-bridge"]["networks"]), {"connector-egress"})
