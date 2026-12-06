@@ -68,12 +68,13 @@ var (
 
 // running is the process the loop runs, with the release and adapter it serves.
 type running struct {
-	proc        Proc
-	ad          *remote.Network
-	rel         Release
-	ticket      uint64 // identifies this run; fixed at start
-	upAt        time.Time
-	intentional bool // ended by the supervisor; its exit is not a crash
+	proc          Proc
+	ad            *remote.Network
+	rel           Release
+	ticket        uint64 // identifies this run; fixed at start
+	upAt          time.Time
+	intentional   bool // ended by the supervisor; its exit is not a crash
+	startReported bool // the refused start was already reported
 }
 
 // reservation is an Acquire claim on the current adapter for one session ticket.
@@ -627,6 +628,10 @@ func (s *Supervisor) startFailed(ad *remote.Network, ticket uint64) {
 	if run == nil || run.ticket != ticket || run.ad != ad {
 		return
 	}
+	if run.startReported {
+		return
+	}
+	run.startReported = true
 	s.failed(run.rel, fmt.Errorf("start: %w", ErrPluginFailed))
 }
 
@@ -645,12 +650,17 @@ func (s *Supervisor) exited(run *running) {
 	if s.run != run || run.intentional {
 		return
 	}
+	refused := run.ad.StartRefused(run.proc)
+	if refused && !run.startReported {
+		run.startReported = true
+		s.failed(run.rel, fmt.Errorf("start: %w", ErrPluginFailed))
+	}
 	s.setRun(nil)
 	if time.Since(run.upAt) >= stableAfter {
 		s.attempt = 0
 	}
 	s.logf("plugin %s %s: process exited", run.rel.PluginID, run.rel.Version)
-	if f := s.opts.OnExit; f != nil {
+	if f := s.opts.OnExit; f != nil && !refused {
 		f(run.rel)
 	}
 	if s.switchNow() {
@@ -961,10 +971,11 @@ func (s *Supervisor) prepareDirs() error {
 // sessionNetwork is the network one worker session uses. Start and Stop mark and end the session
 // ticket gen; every other call goes to the adapter it was built for.
 type sessionNetwork struct {
-	s   *Supervisor
-	ad  *remote.Network
-	r   Release
-	gen uint64
+	s                      *Supervisor
+	ad                     *remote.Network
+	r                      Release
+	gen                    uint64
+	beforeStartFailurePost func() // test seam
 }
 
 var _ network.Network = (*sessionNetwork)(nil)
@@ -990,6 +1001,9 @@ func (w *sessionNetwork) Start(ctx context.Context, sink network.EventSink, stor
 			}
 		})
 	case errors.Is(err, remote.ErrStartRefused) && pre && !prevLive && ctx.Err() == nil:
+		if w.beforeStartFailurePost != nil {
+			w.beforeStartFailurePost()
+		}
 		s.post(func() { s.startFailed(w.ad, ticket) })
 	default:
 		s.post(func() { s.replaceRetired(w.ad) })

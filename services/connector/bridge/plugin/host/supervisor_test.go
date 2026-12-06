@@ -823,7 +823,10 @@ func TestSupervisorStartFailureIsPluginFailure(t *testing.T) {
 	if !errors.Is(h.lastError(), ErrPluginFailed) {
 		t.Fatalf("start failure = %v, want a plugin failure", h.lastError())
 	}
-	h.waitFor("the process exit", func() bool { return h.eventCount("exit 1.0.0") == 1 })
+	h.waitFor("the process exit", func() bool { return h.proc(0).ended() })
+	if h.eventCount("exit 1.0.0") != 0 {
+		t.Fatal("a refused start must not also report an exit")
+	}
 	time.Sleep(100 * time.Millisecond)
 	if h.procCount() != 1 {
 		t.Fatalf("procs = %d: an ineligible release must not relaunch", h.procCount())
@@ -831,6 +834,44 @@ func TestSupervisorStartFailureIsPluginFailure(t *testing.T) {
 	h.sup.Stage(h.release("1.1.0"))
 	_ = n.Stop(ctx)
 	h.waitFor("the staged release at the boundary", func() bool { return h.eventCount("running 1.1.0") == 1 })
+}
+
+func TestSupervisorStartRefusalExitBeforeFailurePost(t *testing.T) {
+	ctx := context.Background()
+	h := newSupHarness(t, 10*time.Millisecond)
+	h.setMarkBad(true)
+	if err := h.sup.Boot(ctx, h.release("1.0.0")); err != nil {
+		t.Fatal(err)
+	}
+	h.setFailStarts(1)
+	w := h.sup.Network().(*sessionNetwork)
+	entered, release := make(chan struct{}), make(chan struct{})
+	w.beforeStartFailurePost = func() {
+		close(entered)
+		<-release
+	}
+	done := make(chan struct{})
+	go func() {
+		_ = w.Start(ctx, nil, nil)
+		close(done)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("start refusal did not reach the post gate")
+	}
+	h.waitFor("exit path reporting refusal", func() bool { return h.eventCount("failed 1.0.0") == 1 })
+	if h.eventCount("exit 1.0.0") != 0 {
+		close(release)
+		t.Fatal("refusal was also counted as an exit")
+	}
+	close(release)
+	<-done
+	h.sup.call(func() {})
+	if h.eventCount("failed 1.0.0") != 1 {
+		t.Fatal("refusal was reported more than once")
+	}
 }
 
 // An ineligible release stays down after a crash; a staged release applies at once with no session.

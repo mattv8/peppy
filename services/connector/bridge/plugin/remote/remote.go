@@ -86,6 +86,7 @@ type Network struct {
 	// attaching is a replacement that is being started. It is a holder, and it is admitted for
 	// callbacks once its session is set.
 	attaching *process
+	refused   *process // most recent process whose start was explicitly refused
 	inFlight  int
 }
 
@@ -348,11 +349,15 @@ func (n *Network) Start(ctx context.Context, sink network.EventSink, store netwo
 	}
 	if err := n.start(ctx, c); err != nil {
 		n.note("start", err)
-		n.retire(c)
 		var remote *wire.RemoteError
 		if errors.As(err, &remote) {
+			n.mu.Lock()
+			n.refused = c
+			n.mu.Unlock()
+			n.retire(c)
 			return fmt.Errorf("%w: plugin_error", ErrStartRefused)
 		}
+		n.retire(c)
 		return nil
 	}
 	if err := n.syncPause(ctx, c, false); err != nil {
@@ -360,6 +365,13 @@ func (n *Network) Start(ctx context.Context, sink network.EventSink, store netwo
 		n.retire(c)
 	}
 	return nil
+}
+
+// StartRefused reports whether p is the process whose start was most recently refused.
+func (n *Network) StartRefused(p Process) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.refused != nil && n.refused.proc == p
 }
 
 // Stop ends the session. A started process is retired before Stop returns, so nothing can start it
