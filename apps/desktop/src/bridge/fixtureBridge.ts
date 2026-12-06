@@ -43,6 +43,7 @@ import type { DesktopBridge } from "./bridge";
 import type { ConnectorAccount, ConnectorLoginFlow, ConnectorsStatusView, LoginField, LoginStep } from "@peppy/desktop-ui/bridge-contracts";
 import { currentFixtureScenario } from "./fixtureScenarios";
 import { FIXTURE_PLUGIN_ICONS } from "./fixturePluginIcons";
+import type { InstallLink, PluginSource } from "@peppy/generated/plugins";
 import { FIXTURE_TRANSLATIONS } from "./fixtureTranslations";
 import { FIXTURE_WHATSAPP_CHAT_INFO_TREES, FIXTURE_WHATSAPP_NO_CONVERSATION_TREE, FIXTURE_WHATSAPP_NOT_WHATSAPP_TREE, FIXTURE_WHATSAPP_VIEW_TREE } from "./fixturePluginContent";
 import { canonicalRecipientAddress } from "@peppy/desktop-ui";
@@ -368,6 +369,11 @@ const fixtureSearch = (input: LocalSearchRequest): LocalSearchPage => {
 };
 /** Listeners the app refreshes from. The fixture publishes after each reaction change, as the core does. */
 const fixtureChangeListeners = new Set<() => void>();
+const fixturePluginsChangedListeners = new Set<() => void>();
+/** Fires the `peppy://plugins-changed` listeners, as a background update check does. */
+export function emitFixturePluginsChangedForTests(): void {
+  for (const listener of fixturePluginsChangedListeners) listener();
+}
 const publishFixtureChange = () => { fixtureChangeListeners.forEach(listener => listener()); };
 
 const fixtureMessageWindow = (input: MessageWindowRequest): MessageWindow => {
@@ -624,14 +630,20 @@ placeAfter("conv-aurora", fixtureWhatsAppAna!);
 placeAfter("conv-group-numbers", fixtureWhatsAppWeekend!);
 placeAfter("conv-rcs-media", fixtureWhatsAppBakery!);
 
+/** The WhatsApp plugin's GitHub link, in the canonical form the native side stores. */
+const FIXTURE_WHATSAPP_LINK_URL = "https://github.com/mattv8/peppy-plugins#whatsapp";
 // Sample plugins for fixture mode: one of each surface, one stopped, one off, one that needs approval (ux.md §13 item 6).
 const FIXTURE_PLUGIN_TIME = "2026-11-03T12:00:00Z";
 const fixturePluginHash = (digit: string) => digit.repeat(64);
+/** Tree hashes for the WhatsApp releases the links resolve to: the newer version, and the one that adds an origin. Each is distinct from the installed tree. */
+const FIXTURE_WHATSAPP_RELEASE_TREE = fixturePluginHash("b");
+const FIXTURE_WHATSAPP_CONSENT_TREE = fixturePluginHash("c");
 const fixturePlugin = (overrides: Partial<PluginSummary> & Pick<PluginSummary, "id" | "name" | "version">): PluginSummary => ({
   state: "enabled",
   permissions: [],
   origins: [],
   contributes: {},
+  source: { kind: "file" },
   installedAt: FIXTURE_PLUGIN_TIME,
   updatedAt: FIXTURE_PLUGIN_TIME,
   treeHash: fixturePluginHash("0"),
@@ -677,6 +689,8 @@ const fixturePlugins: PluginSummary[] = [
       views: [{ id: "whatsapp", title: "WhatsApp", icon: "message-circle" }],
       conversationTabs: [{ id: "chat-info", title: "Chat info", networks: ["whatsapp"] }],
     },
+    source: { kind: "link", url: FIXTURE_WHATSAPP_LINK_URL, checkUpdates: true },
+    updateAvailable: { version: "0.3.0", tag: "whatsapp-v0.3.0" },
     treeHash: fixturePluginHash("3"),
   }),
   fixturePlugin({
@@ -711,6 +725,8 @@ const fixturePlugins: PluginSummary[] = [
     treeHash: fixturePluginHash("6"),
   }),
 ];
+/** The WhatsApp plugin as the fixture first lists it: the release that `#whatsapp` and `#slow` resolve to. */
+const fixtureWhatsAppRelease: PluginSummary = { ...structuredClone(fixturePlugins.find(plugin => plugin.id === "pro.peppy.whatsapp")!), treeHash: FIXTURE_WHATSAPP_RELEASE_TREE };
 const clonePlugin = (plugin: PluginSummary): PluginSummary => structuredClone(plugin);
 
 const fixturePluginPackage = (plugin: PluginSummary, kind: InstallPreview["kind"], overrides: Partial<InstallPreview> = {}): InstallPreview => ({
@@ -860,10 +876,132 @@ function fixturePluginInstall(previewId: string): PluginSummary {
   const { manifest } = preview;
   const index = fixturePlugins.findIndex(plugin => plugin.id === manifest.id);
   if (preview.kind === "same") return clonePlugin(fixturePlugins[index]);
-  const installed = fixturePlugin({ id: manifest.id, name: manifest.name, version: manifest.version, author: manifest.author, description: manifest.description, permissions: manifest.permissions, origins: manifest.origins, contributes: manifest.contributes, treeHash: preview.treeHash, state: index === -1 ? "enabled" : fixturePlugins[index].state });
-  if (index === -1) fixturePlugins.push(installed);
-  else fixturePlugins[index] = { ...fixturePlugins[index], ...installed, installedAt: fixturePlugins[index].installedAt };
-  return clonePlugin(installed);
+  const prior = index === -1 ? undefined : fixturePlugins[index];
+  // A link preview records its link; a folder or ZIP install keeps the link that was there.
+  const source: PluginSource = preview.link
+    ? { kind: "link", url: preview.link.url, checkUpdates: prior?.source.kind === "link" ? prior.source.checkUpdates : true }
+    : prior?.source ?? { kind: "file" };
+  const installed = fixturePlugin({ id: manifest.id, name: manifest.name, version: manifest.version, author: manifest.author, description: manifest.description, permissions: manifest.permissions, origins: manifest.origins, contributes: manifest.contributes, treeHash: preview.treeHash, state: prior === undefined ? "enabled" : prior.state, source });
+  if (prior === undefined) {
+    fixturePlugins.push(installed);
+    return clonePlugin(installed);
+  }
+  const next = { ...prior, ...installed, installedAt: prior.installedAt };
+  delete next.updateAvailable;
+  fixturePlugins[fixturePlugins.indexOf(prior)] = next;
+  return clonePlugin(next);
+}
+
+/** Stores a preview for `plugin_install` and returns the copy the renderer receives. */
+function fixtureStorePreview(preview: InstallPreview): InstallPreview {
+  const previewId = `fixture-plugin-preview-${++fixturePreviewSequence}`;
+  const withId = { ...preview, previewId };
+  fixturePendingPreviews.set(previewId, withId);
+  return structuredClone(withId);
+}
+
+/** Link downloads in flight, by request id. Cancelling one ends its wait with `false`. */
+const fixtureDownloads = new Map<string, () => void>();
+let fixtureSlowLinkMs = 1_500;
+/** Sets how long `#slow` links and plugin updates take to answer; tests shorten it, or cancel them. */
+export function setFixtureSlowLinkDelayForTests(ms: number): void {
+  fixtureSlowLinkMs = ms;
+}
+/** Waits `ms` unless `plugin_cancel_download` ends the wait first. Resolves `false` when cancelled. */
+const fixtureDownloadWait = (requestId: string, ms: number): Promise<boolean> =>
+  new Promise(resolve => {
+    const timer = setTimeout(() => {
+      fixtureDownloads.delete(requestId);
+      resolve(true);
+    }, ms);
+    fixtureDownloads.set(requestId, () => {
+      clearTimeout(timer);
+      fixtureDownloads.delete(requestId);
+      resolve(false);
+    });
+  });
+
+/** Link fragments that stand for a failed release, each with the native error it gives. */
+const FIXTURE_LINK_FAILURES: Readonly<Record<string, string>> = {
+  missing: "plugin-release-not-found",
+  noasset: "plugin-release-asset-missing",
+  badsum: "plugin-checksum-mismatch",
+  huge: "plugin-limit",
+  offline: "plugin-download-failed",
+  ratelimited: "plugin-rate-limited",
+};
+const FIXTURE_LINK_PATTERN = /^https:\/\/github\.com\/[^/#]+\/[^/#]+#([a-z][a-z0-9-]*)$/;
+
+/**
+ * A preview for a release from a link, measured against the installed plugin with the same id (none: a new install).
+ * Kind and approval follow from three facts, each checked on its own: the tree, the version and the recorded source.
+ * Granted access is compared separately, so a same-version release that adds access is never a source-only change.
+ */
+function fixtureReleasePreview(release: PluginSummary, link: InstallLink): InstallPreview {
+  const installed = fixturePlugins.find(plugin => plugin.id === release.id);
+  if (installed === undefined) return fixturePluginPackage(release, "new", { link });
+  const current = { version: installed.version, permissions: installed.permissions, origins: installed.origins, contributes: installed.contributes };
+  const sameVersion = release.version === installed.version;
+  const sameTree = release.treeHash === installed.treeHash;
+  const sourceChanged = installed.source.kind !== "link" || installed.source.url !== link.url;
+  if (sameVersion && sameTree && !sourceChanged) return fixturePluginPackage(release, "same", { link, current });
+  const added = {
+    permissions: release.permissions.filter(permission => !installed.permissions.includes(permission)),
+    origins: release.origins.filter(origin => !installed.origins.includes(origin)),
+    contributions: [],
+  };
+  const addsAccess = added.permissions.length + added.origins.length > 0;
+  // A source-only change keeps the files and the version. Any other change to the files, the version or the source needs approval.
+  const sourceChangeOnly = sameVersion && sameTree && sourceChanged && !addsAccess;
+  const requiresApproval = addsAccess || sourceChanged || (sameVersion && !sameTree);
+  return fixturePluginPackage(release, "update", { link, current, added, requiresApproval, sourceChangeOnly });
+}
+
+/** The one origin `#whatsapp-more` adds, so its release asks for consent. */
+const FIXTURE_CONSENT_ORIGIN = "https://api.example.com";
+/**
+ * Resolves a pasted link. `#whatsapp` (and `#slow`, which waits first) is the WhatsApp release; `#whatsapp-more` is a
+ * release with the same version and a different tree that adds an origin. Any other owner and repository resolves the
+ * same release from that source, so pasting another repository's link is a source change. The others fail as listed above.
+ */
+async function fixtureResolveLink(url: string, requestId: string): Promise<InstallPreview | null> {
+  const name = FIXTURE_LINK_PATTERN.exec(url)?.[1];
+  if (name === undefined) throw fixtureError("plugin-link-invalid", "This isn't a plugin link.");
+  if (!(await fixtureDownloadWait(requestId, name === "slow" ? fixtureSlowLinkMs : 0))) return null;
+  const failure = FIXTURE_LINK_FAILURES[name];
+  if (failure !== undefined) throw fixtureError(failure, "The fixture link failed.");
+  if (name === "whatsapp" || name === "slow" || name === "whatsapp-more") {
+    // The release is the WhatsApp plugin as it first shipped in the fixture, so it resolves after a remove.
+    const base = fixtureWhatsAppRelease;
+    const newest: PluginSummary = { ...base, version: base.updateAvailable?.version ?? base.version };
+    const release: PluginSummary = name === "whatsapp-more"
+      ? { ...newest, origins: [...newest.origins, FIXTURE_CONSENT_ORIGIN], treeHash: FIXTURE_WHATSAPP_CONSENT_TREE }
+      : newest;
+    return fixtureStorePreview(fixtureReleasePreview(release, { url, tag: base.updateAvailable?.tag ?? `whatsapp-v${release.version}` }));
+  }
+  throw fixtureError("plugin-release-not-found", "This repository has no release of this plugin.");
+}
+
+/** The link a plugin was added from. Update calls fail for plugins added from a folder or ZIP file. */
+function fixtureLinkSource(id: string): Extract<PluginSource, { kind: "link" }> {
+  const { source } = fixtureFindPlugin(id);
+  if (source.kind !== "link") throw fixtureError("plugin-not-link", "This plugin wasn't added from a link.");
+  return source;
+}
+
+/**
+ * The newest release of a link plugin, measured against the installed one by tree and version. A release with the
+ * installed tree is `same`; the release that is offered is the newer WhatsApp tree.
+ */
+async function fixtureFetchUpdate(id: string, requestId: string): Promise<InstallPreview | null> {
+  const source = fixtureLinkSource(id);
+  if (!(await fixtureDownloadWait(requestId, fixtureSlowLinkMs))) return null;
+  const plugin = fixtureFindPlugin(id);
+  const release: PluginSummary = plugin.updateAvailable
+    ? { ...plugin, version: plugin.updateAvailable.version, treeHash: FIXTURE_WHATSAPP_RELEASE_TREE }
+    : plugin;
+  const tag = plugin.updateAvailable?.tag ?? `${source.url.split("#")[1]}-v${plugin.version}`;
+  return fixtureStorePreview(fixtureReleasePreview(release, { url: source.url, tag }));
 }
 
 export const fixtureBridge: DesktopBridge = {
@@ -1283,10 +1421,7 @@ export const fixtureBridge: DesktopBridge = {
   plugins_list: async () => fixturePlugins.map(clonePlugin),
   plugin_pick_package: async source => {
     const preview = source === "zip" ? structuredClone(fixtureZipPackage) : fixturePickCycle[fixturePickIndex++ % fixturePickCycle.length]();
-    const previewId = `fixture-plugin-preview-${++fixturePreviewSequence}`;
-    const withId = { ...preview, previewId };
-    fixturePendingPreviews.set(previewId, withId);
-    return structuredClone(withId);
+    return fixtureStorePreview(preview);
   },
   plugin_install: async previewId => fixturePluginInstall(previewId),
   plugin_set_enabled: async (id, enabled) => {
@@ -1309,6 +1444,30 @@ export const fixtureBridge: DesktopBridge = {
   },
   plugin_render: async request => fixturePluginRender(request),
   plugin_action: async request => fixturePluginAction(request),
+  plugin_resolve_link: (url, requestId) => fixtureResolveLink(url, requestId),
+  plugin_fetch_update: (id, requestId) => fixtureFetchUpdate(id, requestId),
+  plugin_cancel_download: async requestId => {
+    fixtureDownloads.get(requestId)?.();
+  },
+  plugin_check_updates: async id => {
+    const source = fixtureLinkSource(id);
+    if (source.checkUpdates) source.lastCheckedAt = new Date().toISOString();
+    return clonePlugin(fixtureFindPlugin(id));
+  },
+  plugin_set_update_checks: async (id, enabled) => {
+    const plugin = fixtureFindPlugin(id);
+    const source = fixtureLinkSource(id);
+    source.checkUpdates = enabled;
+    if (enabled) source.lastCheckedAt = new Date().toISOString();
+    else delete plugin.updateAvailable;
+    return clonePlugin(plugin);
+  },
+  subscribe_plugins_changed: listener => {
+    fixturePluginsChangedListeners.add(listener);
+    return () => {
+      fixturePluginsChangedListeners.delete(listener);
+    };
+  },
   connectors_status: async () => {
     if (currentFixtureScenario().connector === "load-error") throw fixtureError("connector-unavailable", "Connected apps can't be checked right now.");
     return fixtureConnectorStatus();

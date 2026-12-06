@@ -7669,6 +7669,7 @@ pub fn run() {
                 window_placement::restore_initial(&main);
             }
             let state = app.state::<AppState>();
+            state.plugins.bind_app(app.handle().clone());
             let handle = app.handle().clone();
             // Tauri emit takes internal locks and can invoke native listeners synchronously.
             // Keep it off the decoder recovery callback, which holds the core Store lock.
@@ -8277,6 +8278,11 @@ pub fn run() {
             plugins::commands::plugins_list,
             plugins::commands::plugin_pick_package,
             plugins::commands::plugin_install,
+            plugins::commands::plugin_resolve_link,
+            plugins::commands::plugin_fetch_update,
+            plugins::commands::plugin_cancel_download,
+            plugins::commands::plugin_check_updates,
+            plugins::commands::plugin_set_update_checks,
             plugins::commands::plugin_set_enabled,
             plugins::commands::plugin_reload,
             plugins::commands::plugin_remove,

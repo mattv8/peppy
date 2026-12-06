@@ -20,6 +20,7 @@ const plugin = (id: string, name: string, actions: string[]): PluginSummary => (
   installedAt: "2026-12-04T00:00:00.000Z",
   updatedAt: "2026-12-04T00:00:00.000Z",
   treeHash: "e".repeat(64),
+  source: { kind: "file" },
 });
 
 function setup(plugins: PluginSummary[]) {

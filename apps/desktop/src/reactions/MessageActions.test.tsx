@@ -19,6 +19,7 @@ const notes: PluginSummary = {
   installedAt: "2026-12-04T00:00:00.000Z",
   updatedAt: "2026-12-04T00:00:00.000Z",
   treeHash: "c".repeat(64),
+  source: { kind: "file" },
 };
 
 function setup(action: () => Promise<PluginActionResult | { status: "stale" }>) {

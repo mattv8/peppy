@@ -18,17 +18,33 @@ export const LOAD_FAILURE_COPY = "It couldn't start.";
 
 const PICK_ERROR_COPY: Record<string, string> = {
   "plugin-invalid-package": "This isn't a Peppy plugin. Choose a folder or ZIP file with a peppy-plugin.json file in it.",
-  "plugin-limit": "This plugin is too large. Plugins can be up to 20 MB as a ZIP and 40 MB unpacked, with up to 500 files.",
+  "plugin-invalid-package:link": "This release isn't a Peppy plugin. It has no peppy-plugin.json file.",
+  "plugin-limit": "This plugin is too large. A plugin ZIP can be up to 128 MB, and the files Peppy uses up to 40 MB, with up to 500 files.",
   "plugin-preview-expired": "This preview expired. Choose the plugin again.",
   "plugin-downgrade": "A newer version of this plugin is already added. Peppy can't replace it with an older one.",
+  "plugin-link-invalid": "This isn't a plugin link. Use https://github.com/owner/repo#plugin.",
+  "plugin-repo-not-found": "Peppy couldn't find this repository. Check the link, and that the repository is public.",
+  "plugin-release-not-found": "This repository has no release of this plugin. Check the name after #.",
+  "plugin-release-asset-missing": "The newest release doesn't include the plugin's ZIP file. Ask the plugin's author to fix the release.",
+  "plugin-checksum-mismatch": "The download didn't match the checksum in the release, so Peppy didn't use it. Try again later, or tell the plugin's author.",
+  "plugin-download-failed": "Couldn't reach GitHub. Check your connection and try again.",
+  "plugin-rate-limited": "GitHub is limiting requests from this network. Try again in an hour.",
+  "plugin-id-mismatch": "The newest release is a different plugin, so Peppy kept the version you have. Tell the plugin's author.",
+  "plugin-version-mismatch": "The newest release's version doesn't match its tag, so Peppy kept the version you have. Tell the plugin's author.",
   locked: "Unlock Peppy to add plugins.",
   "app-locked": "Unlock Peppy to add plugins.",
 };
 
-/** Host copy for a bridge error. Raw messages from the bridge are never shown. */
-export function pluginErrorText(error: unknown, fallback: string): string {
+/**
+ * Host copy for a bridge error. Raw messages from the bridge are never shown.
+ * With `context: "link"`, a `<code>:link` variant wins over the plain code when one exists.
+ */
+export function pluginErrorText(error: unknown, fallback: string, context?: "link"): string {
   const code = errorCode(error);
-  return code !== undefined && Object.hasOwn(PICK_ERROR_COPY, code) ? PICK_ERROR_COPY[code] : fallback;
+  if (code === undefined) return fallback;
+  const linkKey = `${code}:link`;
+  if (context === "link" && Object.hasOwn(PICK_ERROR_COPY, linkKey)) return PICK_ERROR_COPY[linkKey];
+  return Object.hasOwn(PICK_ERROR_COPY, code) ? PICK_ERROR_COPY[code] : fallback;
 }
 
 const READ_ROWS: Record<string, { icon: GrantIcon; title: string; detail: string }> = {

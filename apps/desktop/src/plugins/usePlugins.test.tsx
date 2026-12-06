@@ -33,6 +33,7 @@ const summary = (id: string): PluginSummary => ({
   installedAt: "2026-12-04T00:00:00.000Z",
   updatedAt: "2026-12-04T00:00:00.000Z",
   treeHash: "b".repeat(64),
+  source: { kind: "file" },
 });
 
 describe("usePlugins", () => {
@@ -84,5 +85,50 @@ describe("usePlugins", () => {
     rerender();
     expect(result.current.pick).toBe(first);
     await expect(result.current.pick("folder")).resolves.toBeNull();
+  });
+
+  it("hides the link and update actions on a host without them", () => {
+    useBridge({ plugins_list: async () => [] });
+    const { result } = renderHook(() => usePlugins({ sessionKey: "session-1" }));
+    expect(result.current.resolveLink).toBeUndefined();
+    expect(result.current.fetchUpdate).toBeUndefined();
+    expect(result.current.checkUpdates).toBeUndefined();
+    expect(result.current.setUpdateChecks).toBeUndefined();
+  });
+
+  it("exposes the link and update actions when the host has them", () => {
+    useBridge({ plugins_list: async () => [], plugin_resolve_link: vi.fn(async () => null), plugin_fetch_update: vi.fn(async () => null), plugin_check_updates: vi.fn(), plugin_set_update_checks: vi.fn() });
+    const { result } = renderHook(() => usePlugins({ sessionKey: "session-1" }));
+    expect(result.current.resolveLink).toEqual(expect.any(Function));
+    expect(result.current.fetchUpdate).toEqual(expect.any(Function));
+    expect(result.current.checkUpdates).toEqual(expect.any(Function));
+    expect(result.current.setUpdateChecks).toEqual(expect.any(Function));
+  });
+
+  it("refreshes the list when the plugins-changed event fires, and unsubscribes on unmount", async () => {
+    let fire: () => void = () => undefined;
+    const unsubscribe = vi.fn();
+    const plugins_list = vi.fn(async () => [summary("a.one")]);
+    useBridge({
+      plugins_list,
+      subscribe_plugins_changed: listener => {
+        fire = listener;
+        return unsubscribe;
+      },
+    });
+    const { result, unmount } = renderHook(() => usePlugins({ sessionKey: "session-1" }));
+    await waitFor(() => expect(result.current.plugins.map(plugin => plugin.id)).toEqual(["a.one"]));
+    const callsBefore = plugins_list.mock.calls.length;
+    act(() => fire());
+    await waitFor(() => expect(plugins_list.mock.calls.length).toBe(callsBefore + 1));
+    unmount();
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not subscribe to plugin changes before a session exists", () => {
+    const subscribe_plugins_changed = vi.fn(() => () => undefined);
+    useBridge({ plugins_list: async () => [], subscribe_plugins_changed });
+    renderHook(() => usePlugins());
+    expect(subscribe_plugins_changed).not.toHaveBeenCalled();
   });
 });

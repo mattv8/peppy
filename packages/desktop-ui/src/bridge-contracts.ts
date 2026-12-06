@@ -460,6 +460,14 @@ export interface DesktopBridge {
   plugin_remove?(id: string): Promise<void>;
   plugin_render?(request: PluginSurfaceRequest): Promise<PluginRenderResult>;
   plugin_action?(request: PluginActionRequest): Promise<PluginActionResult>;
+  /** Plugin links and updates: native only. Downloads resolve `null` when cancelled; `requestId` is a renderer UUID. */
+  plugin_resolve_link?(url: string, requestId: string): Promise<InstallPreview | null>;
+  plugin_fetch_update?(id: string, requestId: string): Promise<InstallPreview | null>;
+  plugin_cancel_download?(requestId: string): Promise<void>;
+  plugin_check_updates?(id: string): Promise<PluginSummary>;
+  plugin_set_update_checks?(id: string, enabled: boolean): Promise<PluginSummary>;
+  /** Fires when a background update check changes a plugin. The returned function unsubscribes. */
+  subscribe_plugins_changed?(listener: () => void): () => void;
   /** Connected apps: native only and owner-only. Browser and Mac App Store builds omit these methods. */
   connectors_status?(): Promise<ConnectorsStatusView>;
   connector_enable?(): Promise<ConnectorsStatusView>;

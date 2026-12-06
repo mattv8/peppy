@@ -59,6 +59,8 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<crate::link::PluginLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mac: Option<String>,
 }
 
@@ -86,6 +88,7 @@ impl Record {
             updated_at,
             record_version,
             install_id: None,
+            link: None,
             mac: None,
         }
     }
@@ -364,6 +367,7 @@ mod tests {
             updated_at: "1970-01-01T00:00:00.000Z".into(),
             record_version: 1,
             install_id: None,
+            link: None,
             mac: None,
         }
     }
@@ -403,5 +407,52 @@ mod tests {
         edited.enabled = false;
         assert!(!Authenticator::new([1; 32], "binding-a").record_is_authentic(&edited));
         assert!(!Authenticator::new([1; 32], "binding-a").record_is_authentic(&sample_record()));
+    }
+
+    #[test]
+    fn old_record_shape_verifies_and_link_tampering_fails() {
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct OldRecord<'a> {
+            schema: u32,
+            plugin_id: &'a str,
+            version: &'a str,
+            tree_hash: &'a str,
+            permissions: &'a [Permission],
+            origins: &'a [String],
+            contributions: &'a [String],
+            enabled: bool,
+            installed_at: &'a str,
+            updated_at: &'a str,
+            record_version: u64,
+        }
+        let record = sample_record();
+        let old = OldRecord {
+            schema: record.schema,
+            plugin_id: &record.plugin_id,
+            version: &record.version,
+            tree_hash: &record.tree_hash,
+            permissions: &record.permissions,
+            origins: &record.origins,
+            contributions: &record.contributions,
+            enabled: record.enabled,
+            installed_at: &record.installed_at,
+            updated_at: &record.updated_at,
+            record_version: record.record_version,
+        };
+        let auth = Authenticator::new([1; 32], "binding-a");
+        let mut value = serde_json::to_value(&old).unwrap();
+        value["mac"] = auth.tag(super::RECORD_DOMAIN, &old).into();
+        let restored: Record = serde_json::from_value(value).unwrap();
+        assert!(auth.record_is_authentic(&restored));
+        let mut linked = restored;
+        linked.link = Some(crate::PluginLink {
+            url: "https://github.com/a/b#c".into(),
+            check_updates: true,
+        });
+        let mut sealed = auth.seal_record(&linked);
+        assert!(auth.record_is_authentic(&sealed));
+        sealed.link.as_mut().unwrap().url = "https://github.com/a/other#c".into();
+        assert!(!auth.record_is_authentic(&sealed));
     }
 }

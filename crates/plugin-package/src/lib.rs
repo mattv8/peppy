@@ -8,6 +8,7 @@ mod commit;
 mod error;
 mod grant;
 pub mod limits;
+mod link;
 mod package;
 mod paths;
 mod read;
@@ -15,9 +16,10 @@ mod store;
 
 pub use clock::{Clock, SystemClock, iso_utc};
 pub use error::{PackageError, Result};
+pub use link::{GitHubLink, PluginLink, parse_github_link};
 pub use package::{
     PackageFile, ValidatedPackage, icon_data_url, image_mime, tree_hash, validate_files,
 };
 pub use paths::check_entry_name;
 pub use read::{read_folder, read_zip};
-pub use store::{GrantFreshness, InstalledEntry, InstalledPlugin, PluginStore};
+pub use store::{GrantFreshness, InstallSource, InstalledEntry, InstalledPlugin, PluginStore};

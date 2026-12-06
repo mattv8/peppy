@@ -8,26 +8,37 @@
 //! returns and again after the image rewrite.
 use super::assets;
 use super::broker::{Broker, Identity, InstanceSpec};
+use super::commands::check_admission;
 use super::data_source::{PluginDataSource, SessionDataSource};
 use super::dto::PluginSafeMessage;
+use super::links::{self, LinkClient, LinkError, ResolvedRelease, Staged};
 use super::storage::{self, PluginStorage};
+use super::updates::{self, Available, UpdateState};
+use crate::distribution::Distribution;
 use crate::error::{core_error, BridgeError, BridgeResult};
 use crate::secure_store::{self, SecretStore};
 use crate::session::Session;
+use crate::sync::blocking;
 use peppy_client_core::KeyProfile;
 use peppy_plugin_api::{
     ActionResult, CallContext, HostDispatcher, InstallPreview, PluginActionResult, PluginErrorCode,
     PluginRenderResult, PluginState, PluginSummary, RenderContext, StopReason, SurfaceKind,
     UiEvent,
 };
+use peppy_plugin_api::{InstallKind, InstallLink, PluginSource, PluginUpdate};
 use peppy_plugin_package::{
-    GrantFreshness, InstalledEntry, PackageError, PackageFile, PluginStore,
+    iso_utc, GitHubLink, GrantFreshness, InstallSource, InstalledEntry, PackageError, PackageFile,
+    PluginLink, PluginStore,
 };
 use peppy_plugin_runtime::{PluginSandbox, RuntimeFailure, SandboxSpec};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::Emitter;
+use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 /// Every call uses this generation: each broker epoch starts at 0.
@@ -35,6 +46,15 @@ const GENERATION: u64 = 0;
 /// The only message a renderer receives for a failed plugin call. Plugin and validator text stay
 /// on the native side.
 const FAILED_MESSAGE: &str = "The plugin could not complete this request.";
+/// The event that tells the renderer plugin summaries changed. It has no payload.
+pub(crate) const CHANGED_EVENT: &str = "peppy://plugins-changed";
+/// Longest request id the renderer may send for a link download.
+const MAX_REQUEST_ID_CHARS: usize = 64;
+/// Most link requests in flight at once, across every plugin.
+const MAX_ACTIVE_DOWNLOADS: usize = 4;
+/// Cancels remembered for requests that had not reserved their id yet, and how long each lasts.
+const EARLY_CANCEL_LIMIT: usize = 16;
+const EARLY_CANCEL_MS: u64 = 60_000;
 
 struct ProtectedGrants {
     secrets: Arc<dyn SecretStore>,
@@ -114,6 +134,11 @@ type Hook = Arc<dyn Fn(Point) + Send + Sync>;
 pub(crate) struct InstallTicket {
     generation: u64,
     preview: InstallPreview,
+    /// The installed canonical source when the ticket was made, or `None` for a folder or ZIP or a
+    /// new install. The approval shows it, and the commit refuses a different one.
+    source_before: Option<String>,
+    /// Whether the source the install records keeps update checks on.
+    source_checks: bool,
 }
 
 pub(crate) struct AuthorizedInstall(InstallTicket);
@@ -128,7 +153,7 @@ fn safe_dialog_text(value: &str) -> String {
     }).collect()
 }
 
-fn approval_message(preview: &InstallPreview) -> String {
+fn approval_message(preview: &InstallPreview, change: Option<&SourceChange>) -> String {
     use peppy_plugin_api::Permission;
     fn permission_text(permission: &Permission) -> &'static str {
         match permission {
@@ -173,11 +198,13 @@ fn approval_message(preview: &InstallPreview) -> String {
             .iter()
             .map(|origin| format!("Connect to {}", safe_dialog_text(origin))),
     );
+    let source = change.map(source_change_text).unwrap_or_default();
     format!(
-        "{}\nID: {}\nVersion: {}\n\nNew access:\n{}\n\nAll data and network access after install:\n{}\n\nThis plugin is not reviewed by Peppy.",
+        "{}\nID: {}\nVersion: {}{}\n\nNew access:\n{}\n\nAll data and network access after install:\n{}\n\nThis plugin is not reviewed by Peppy.",
         safe_dialog_text(&preview.manifest.name),
         safe_dialog_text(&preview.manifest.id),
         safe_dialog_text(&preview.manifest.version),
+        source,
         if access.is_empty() {
             "None".to_owned()
         } else {
@@ -199,11 +226,28 @@ impl InstallTicket {
         let accepted = crate::dialogs::confirm(
             app,
             "Approve plugin access",
-            &approval_message(&self.preview),
+            &approval_message(&self.preview, self.source_change().as_ref()),
             "Approve",
         )
         .await?;
         self.resolve_confirmation(accepted)
+    }
+
+    /// The source switch the approval must show: the installed source (or a folder or ZIP) changes
+    /// to a different link for an installed plugin.
+    fn source_change(&self) -> Option<SourceChange> {
+        let link = self.preview.link.as_ref()?;
+        if self.preview.kind == InstallKind::New
+            || self.source_before.as_deref() == Some(link.url.as_str())
+        {
+            return None;
+        }
+        Some(SourceChange {
+            from: self.source_before.clone(),
+            to: link.url.clone(),
+            record_only: self.preview.source_change_only == Some(true),
+            checks_on: self.source_checks,
+        })
     }
 
     fn resolve_confirmation(self, accepted: bool) -> BridgeResult<AuthorizedInstall> {
@@ -221,6 +265,10 @@ pub(crate) struct Host {
     this: Weak<Host>,
     state: Mutex<HostState>,
     hook: Mutex<Option<Hook>>,
+    /// The GitHub client. Absent only when its HTTP client cannot be built.
+    links: Mutex<Option<LinkClient>>,
+    /// Emits `peppy://plugins-changed`. Bound once the app is set up.
+    app: Mutex<Option<tauri::AppHandle>>,
 }
 
 #[derive(Default)]
@@ -238,6 +286,20 @@ struct HostState {
     slots: BTreeMap<String, Slot>,
     /// Retained across session teardown and released only when the host is dropped.
     host_lock: Option<(PathBuf, std::fs::File)>,
+    /// Update checks of the bound session. `None` while no session is bound.
+    updates: Option<UpdateState>,
+    /// The link each pending link preview would record, by preview id.
+    preview_links: BTreeMap<String, InstallLink>,
+    /// Ends the background schedule when the session ends.
+    schedule: Option<CancellationToken>,
+    /// Link requests in flight, by request id. Ending the session cancels them all.
+    downloads: BTreeMap<String, Registration>,
+    /// Automatic checks in flight, by plugin id. A source change or opt-out cancels one.
+    automatic: BTreeMap<String, Automatic>,
+    /// Cancels that arrived before their request reserved its id.
+    early_cancels: VecDeque<EarlyCancel>,
+    /// Numbers registrations, so an owner removes only its own.
+    next_serial: u64,
 }
 
 struct Keys {
@@ -334,6 +396,265 @@ fn stale_action() -> PluginActionResult {
     }
 }
 
+/// A link request that holds a download slot. Dropping it frees the slot, but only the
+/// registration it made: a later request that reused the id is not disturbed.
+pub(crate) struct Download {
+    host: Arc<Host>,
+    request_id: String,
+    serial: u64,
+    /// The generation the reservation was made under. Every ticket of the request uses it.
+    generation: u64,
+    token: CancellationToken,
+}
+
+impl Drop for Download {
+    fn drop(&mut self) {
+        let mut state = self.host.lock();
+        let owned = state
+            .downloads
+            .get(&self.request_id)
+            .is_some_and(|registration| registration.serial == self.serial);
+        if owned {
+            state.downloads.remove(&self.request_id);
+        }
+    }
+}
+
+/// The download registry's entry for one reserved id.
+struct Registration {
+    serial: u64,
+    token: CancellationToken,
+}
+
+/// An automatic check in flight. Its token is a child of the session's schedule token.
+struct Automatic {
+    serial: u64,
+    token: CancellationToken,
+}
+
+/// A cancel that arrived before its request reserved its id.
+struct EarlyCancel {
+    id: String,
+    generation: u64,
+    at_ms: u64,
+}
+
+impl HostState {
+    /// Cancels the automatic check of `plugin_id`, if one is in flight.
+    fn cancel_automatic(&mut self, plugin_id: &str) {
+        if let Some(automatic) = self.automatic.remove(plugin_id) {
+            automatic.token.cancel();
+        }
+    }
+
+    /// Remembers a cancel for a request that has not reserved its id. The list is bounded and
+    /// expires: the oldest entry goes first.
+    fn remember_early_cancel(&mut self, request_id: &str, generation: u64, now_ms: u64) {
+        self.early_cancels.retain(|cancel| {
+            now_ms.saturating_sub(cancel.at_ms) < EARLY_CANCEL_MS
+                && !(cancel.id == request_id && cancel.generation == generation)
+        });
+        self.early_cancels.push_back(EarlyCancel {
+            id: request_id.to_owned(),
+            generation,
+            at_ms: now_ms,
+        });
+        while self.early_cancels.len() > EARLY_CANCEL_LIMIT {
+            self.early_cancels.pop_front();
+        }
+    }
+
+    /// Takes a remembered cancel for `request_id` in `generation`, when it has not expired.
+    fn take_early_cancel(&mut self, request_id: &str, generation: u64, now_ms: u64) -> bool {
+        self.early_cancels
+            .retain(|cancel| now_ms.saturating_sub(cancel.at_ms) < EARLY_CANCEL_MS);
+        match self
+            .early_cancels
+            .iter()
+            .position(|cancel| cancel.id == request_id && cancel.generation == generation)
+        {
+            Some(index) => {
+                self.early_cancels.remove(index);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// A resolved release on its way to a preview.
+struct Resolved {
+    ticket: u64,
+    release: ResolvedRelease,
+    link: GitHubLink,
+    /// The installed plugin an update is for; `None` for a new install.
+    update_of: Option<String>,
+    /// For an update, the installed plugin's canonical source when the update started.
+    expected_source: Option<String>,
+    token: CancellationToken,
+}
+
+/// An installed link plugin, read under one ticket.
+#[derive(Clone)]
+struct LinkTarget {
+    id: String,
+    url: String,
+    link: GitHubLink,
+    /// The newer release the cache offers, when checks are on.
+    offered: Option<PluginUpdate>,
+}
+
+/// A source switch that the native approval shows. `from` is the installed canonical source, or
+/// `None` for a folder or ZIP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SourceChange {
+    from: Option<String>,
+    to: String,
+    /// The installed files stay the same; only the recorded source changes.
+    record_only: bool,
+    /// The source keeps update checks on, so the approval may promise them.
+    checks_on: bool,
+}
+
+/// Completes `work` unless `token` is cancelled first. `None` means cancelled.
+async fn cancellable<T>(token: &CancellationToken, work: impl Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = token.cancelled() => None,
+        value = work => Some(value),
+    }
+}
+
+/// Attaches a link to a preview. A different link, or a folder or ZIP source, for an installed id
+/// is a source switch: it is an update that needs approval, so the approval shows the switch.
+fn mark_link(store: &PluginStore, preview: &mut InstallPreview, link: InstallLink) {
+    let previous = store
+        .link(&preview.manifest.id)
+        .ok()
+        .flatten()
+        .map(|previous| previous.url);
+    let switches =
+        preview.kind != InstallKind::New && previous.as_deref() != Some(link.url.as_str());
+    // The store reports `same` only for an identical tree, so a switch from `same` changes nothing
+    // but the recorded source.
+    let record_only = switches && preview.kind == InstallKind::Same;
+    if switches {
+        preview.kind = InstallKind::Update;
+        preview.requires_approval = true;
+    }
+    preview.source_change_only = record_only.then_some(true);
+    preview.link = Some(link);
+}
+
+/// The newer release a cached check offers for a link, while its checks are on and the check was
+/// made against this source. The offer must name this link's package and be newer than what is
+/// installed.
+fn offered_update(
+    cache: Option<&UpdateState>,
+    plugin_id: &str,
+    installed: &str,
+    link: &PluginLink,
+) -> Option<PluginUpdate> {
+    if !link.check_updates {
+        return None;
+    }
+    let available = cache?.check_for(plugin_id, &link.url)?.available.as_ref()?;
+    let package = links::parse(&link.url).ok()?.package;
+    let matches_link = available.tag == format!("{package}-v{}", available.version);
+    (matches_link && updates::is_newer(&available.version, installed)).then(|| PluginUpdate {
+        version: available.version.clone(),
+        tag: available.tag.clone(),
+    })
+}
+
+/// The source an install records. A link is recorded with the check setting it replaces (on by
+/// default); a folder or ZIP keeps an existing link and records a file source for a new plugin.
+fn install_source(preview: &InstallPreview, previous: Option<&PluginLink>) -> InstallSource {
+    match (&preview.link, previous) {
+        (Some(link), previous) => InstallSource::Link(PluginLink {
+            url: link.url.clone(),
+            check_updates: previous.is_none_or(|previous| previous.check_updates),
+        }),
+        (None, Some(_)) => InstallSource::Keep,
+        (None, None) => InstallSource::Keep,
+    }
+}
+
+/// The approval text for a source switch.
+fn source_change_text(change: &SourceChange) -> String {
+    let to = safe_dialog_text(&change.to);
+    let from = match &change.from {
+        Some(url) => safe_dialog_text(url),
+        None => "a folder or ZIP file".to_owned(),
+    };
+    let effect = if change.record_only {
+        "The installed files stay the same."
+    } else {
+        "This replaces the installed files with the release's files."
+    };
+    // Promise checks only when they stay on.
+    let future = if change.checks_on {
+        format!("Future updates will come from {to}.")
+    } else {
+        format!("Future updates will come from {to}, but update checks for this plugin stay off.")
+    };
+    format!("\n\nSource change:\nFrom {from}\nTo {to}\n{effect} {future}")
+}
+
+fn validate_request_id(request_id: &str) -> BridgeResult<()> {
+    if request_id.is_empty() || request_id.chars().count() > MAX_REQUEST_ID_CHARS {
+        Err(invalid_request())
+    } else {
+        Ok(())
+    }
+}
+
+fn invalid_request() -> BridgeError {
+    BridgeError::new("invalid-request", "The plugin request is invalid.")
+}
+
+fn not_link() -> BridgeError {
+    BridgeError::new(
+        "plugin-not-link",
+        "This plugin was not added from a GitHub link.",
+    )
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+/// Background checks run only in builds that have plugins: never in App Store builds. Tests
+/// drive the checks directly, so they never start the schedule.
+fn background_checks_allowed() -> bool {
+    !cfg!(test) && check_admission(false, Distribution::detect()).is_ok()
+}
+
+/// Checks the due link plugins now, then every `CHECK_INTERVAL_MS`, until the session ends.
+fn start_schedule(host: Weak<Host>, generation: u64, cancel: CancellationToken) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let Some(host) = host.upgrade() else {
+                return;
+            };
+            if cancel.is_cancelled() {
+                return;
+            }
+            host.run_background_checks(generation).await;
+            drop(host);
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                () = tokio::time::sleep(Duration::from_millis(updates::CHECK_INTERVAL_MS)) => {}
+            }
+        }
+    });
+}
+
 fn binding_key(session: &Session) -> String {
     format!("{}.{}", session.binding.vault_id, session.binding.device_id)
 }
@@ -411,6 +732,8 @@ impl Host {
             this: this.clone(),
             state: Mutex::new(HostState::default()),
             hook: Mutex::new(None),
+            links: Mutex::new(LinkClient::new().ok()),
+            app: Mutex::new(None),
         }
     }
 
@@ -606,10 +929,16 @@ impl Host {
         preview_id: &str,
     ) -> BridgeResult<InstallTicket> {
         self.with_host(activation, |state| {
-            let preview = state
+            let mut preview = state
                 .store_ref()?
                 .pending_preview(preview_id)
                 .map_err(package_error)?;
+            if let Some(link) = state.preview_links.get(preview_id).cloned() {
+                mark_link(state.store_ref()?, &mut preview, link);
+            }
+            let previous = state.store_ref()?.link(&preview.manifest.id).ok().flatten();
+            let source_checks = previous.as_ref().is_none_or(|link| link.check_updates);
+            let source_before = previous.map(|link| link.url);
             let store = state.store.as_ref().ok_or_else(unavailable)?;
             state
                 .reserved_previews
@@ -620,6 +949,8 @@ impl Host {
             Ok(InstallTicket {
                 generation: state.generation,
                 preview,
+                source_before,
+                source_checks,
             })
         })
     }
@@ -644,10 +975,21 @@ impl Host {
             let id = &ticket.preview.manifest.id;
             let mut retired = false;
             let store = state.store.as_mut().ok_or_else(unavailable)?;
+            // The source the approval named must still be the installed one.
+            let previous = store.link(id).ok().flatten();
+            if previous.as_ref().map(|link| link.url.clone()) != ticket.source_before {
+                return Err(stale_plugin());
+            }
+            let switched = ticket.preview.link.as_ref().is_some_and(|link| {
+                previous
+                    .as_ref()
+                    .is_none_or(|previous| previous.url != link.url)
+            });
+            let source = install_source(&ticket.preview, previous.as_ref());
             let slots = &mut state.slots;
             let broker = &state.broker;
             let entry = store
-                .install_with(&ticket.preview.preview_id, || {
+                .install_with_source(&ticket.preview.preview_id, source, || {
                     retired = true;
                     if let Some(Slot::Running(running)) = slots.remove(id) {
                         if let Some(broker) = broker {
@@ -656,6 +998,14 @@ impl Host {
                     }
                 })
                 .map_err(package_error)?;
+            if switched {
+                state.cancel_automatic(id);
+                // The cache of the previous source is never used again.
+                if let Some(cache) = state.updates.as_mut() {
+                    cache.forget(id);
+                    let _ = cache.save();
+                }
+            }
             if retired && entry.enabled && entry.approved {
                 state.start(&entry.manifest.id);
             }
@@ -718,6 +1068,7 @@ impl Host {
     pub(crate) fn remove(&self, activation: &Activation, plugin_id: &str) -> BridgeResult<()> {
         self.mutate(activation, |state| {
             state.entry(plugin_id)?;
+            state.cancel_automatic(plugin_id);
             let store = state.store.as_mut().ok_or_else(unavailable)?;
             let slots = &mut state.slots;
             let broker = &state.broker;
@@ -730,10 +1081,659 @@ impl Host {
                     }
                 })
                 .map_err(package_error)?;
+            if let Some(updates) = state.updates.as_mut() {
+                updates.forget(plugin_id);
+                let _ = updates.save();
+            }
             let plugin_dir = state.plugin_dir(plugin_id)?;
             storage::delete_plugin_folder(&plugin_dir)
                 .map_err(|_| BridgeError::new("plugin-storage", "Plugin storage is unavailable."))
         })
+    }
+
+    pub(crate) fn bind_app(&self, app: tauri::AppHandle) {
+        *self.app.lock().unwrap_or_else(PoisonError::into_inner) = Some(app);
+    }
+
+    /// Tells the renderer that plugin summaries changed. Never called with the state lock held.
+    fn notify_changed(&self) {
+        let app = self
+            .app
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(app) = app {
+            let _ = app.emit_to(crate::tray::MAIN, CHANGED_EVENT, ());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_link_client(&self, client: LinkClient) {
+        *self.links.lock().unwrap_or_else(PoisonError::into_inner) = Some(client);
+    }
+
+    fn link_client(&self) -> BridgeResult<LinkClient> {
+        self.links
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| LinkError::DownloadFailed.into())
+    }
+
+    /// Runs `op` on a blocking thread with its own handle to the host, as the commands do.
+    async fn off_thread<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&Host) -> BridgeResult<T> + Send + 'static,
+    ) -> BridgeResult<T> {
+        let host = self.this.upgrade().ok_or_else(unavailable)?;
+        blocking(move || op(&host)).await
+    }
+
+    /// Binds the session and reserves `request_id` for its generation in one step. A duplicate
+    /// active id, a full host and an invalid id are refused. A cancel that arrived first cancels
+    /// the reservation before any request starts.
+    fn reserve_download(
+        &self,
+        activation: &Activation,
+        request_id: &str,
+    ) -> BridgeResult<Download> {
+        validate_request_id(request_id)?;
+        let host = self.this.upgrade().ok_or_else(unavailable)?;
+        let request_id = request_id.to_owned();
+        self.with_host(activation, |state| {
+            if state.downloads.contains_key(&request_id) {
+                return Err(invalid_request());
+            }
+            if state.downloads.len() >= MAX_ACTIVE_DOWNLOADS {
+                return Err(BridgeError::new(
+                    "plugin-busy",
+                    "Peppy is already getting several plugins. Try again in a moment.",
+                ));
+            }
+            let generation = state.generation;
+            let token = CancellationToken::new();
+            if state.take_early_cancel(&request_id, generation, now_ms()) {
+                token.cancel();
+            }
+            state.next_serial += 1;
+            let serial = state.next_serial;
+            state.downloads.insert(
+                request_id.clone(),
+                Registration {
+                    serial,
+                    token: token.clone(),
+                },
+            );
+            Ok(Download {
+                host,
+                request_id,
+                serial,
+                generation,
+                token,
+            })
+        })
+    }
+
+    async fn reserve_on_thread(
+        &self,
+        activation: &Activation,
+        request_id: &str,
+    ) -> BridgeResult<Download> {
+        let (act, id) = (activation.clone(), request_id.to_owned());
+        self.off_thread(move |host| host.reserve_download(&act, &id))
+            .await
+    }
+
+    /// Cancels a link request. A request that has not reserved its id yet is remembered briefly,
+    /// so an immediate Cancel still stops it. Unknown and invalid ids are ignored.
+    pub(crate) fn cancel_download(
+        &self,
+        activation: &Activation,
+        request_id: &str,
+    ) -> BridgeResult<()> {
+        self.with_host(activation, |state| {
+            if validate_request_id(request_id).is_err() {
+                return Ok(());
+            }
+            if let Some(registration) = state.downloads.get(request_id) {
+                registration.token.cancel();
+                return Ok(());
+            }
+            let generation = state.generation;
+            state.remember_early_cancel(request_id, generation, now_ms());
+            Ok(())
+        })
+    }
+
+    /// The folder link downloads are staged in: the bound binding's folder.
+    fn download_dir(&self, activation: &Activation) -> BridgeResult<PathBuf> {
+        self.with_host(activation, |state| {
+            let dir = state.binding_dir()?;
+            std::fs::create_dir_all(&dir).map_err(|_| unavailable())?;
+            Ok(dir)
+        })
+    }
+
+    async fn dir_on_thread(&self, activation: &Activation) -> BridgeResult<PathBuf> {
+        let act = activation.clone();
+        self.off_thread(move |host| host.download_dir(&act)).await
+    }
+
+    /// The session's ticket and the link target of an installed plugin, read on a blocking thread.
+    async fn link_ticket(
+        &self,
+        activation: &Activation,
+        plugin_id: &str,
+    ) -> BridgeResult<(u64, LinkTarget)> {
+        let (act, id) = (activation.clone(), plugin_id.to_owned());
+        self.off_thread(move |host| {
+            let ticket = host.picker_ticket(&act)?;
+            let target = host.link_target(ticket, &id)?;
+            Ok((ticket, target))
+        })
+        .await
+    }
+
+    /// Resolves a GitHub link to its newest release and previews it. `None` when cancelled.
+    pub(crate) async fn resolve_link(
+        &self,
+        activation: &Activation,
+        url: &str,
+        request_id: &str,
+    ) -> BridgeResult<Option<InstallPreview>> {
+        let link = links::parse(url)?;
+        let client = self.link_client()?;
+        let download = self.reserve_on_thread(activation, request_id).await?;
+        let dir = self.dir_on_thread(activation).await?;
+        let Some(release) = cancellable(&download.token, client.resolve(&link, None))
+            .await
+            .transpose()?
+        else {
+            return Ok(None);
+        };
+        let resolved = Resolved {
+            ticket: download.generation,
+            release,
+            link,
+            update_of: None,
+            expected_source: None,
+            token: download.token.clone(),
+        };
+        self.preview_release(&download, &client, &dir, resolved)
+            .await
+    }
+
+    /// Downloads an installed link plugin's offered release, or its newest one, as an update.
+    /// The installed source is fenced: a switch while downloading refuses the preview. `None` when
+    /// cancelled.
+    pub(crate) async fn fetch_update(
+        &self,
+        activation: &Activation,
+        plugin_id: &str,
+        request_id: &str,
+    ) -> BridgeResult<Option<InstallPreview>> {
+        let client = self.link_client()?;
+        let download = self.reserve_on_thread(activation, request_id).await?;
+        let ticket = download.generation;
+        let id = plugin_id.to_owned();
+        let target = self
+            .off_thread(move |host| host.link_target(ticket, &id))
+            .await?;
+        let dir = self.dir_on_thread(activation).await?;
+        let pinned = target.offered.as_ref().map(|offer| offer.version.clone());
+        let Some(release) = cancellable(
+            &download.token,
+            client.resolve(&target.link, pinned.as_deref()),
+        )
+        .await
+        .transpose()?
+        else {
+            return Ok(None);
+        };
+        let resolved = Resolved {
+            ticket,
+            release,
+            link: target.link,
+            update_of: Some(plugin_id.to_owned()),
+            expected_source: Some(target.url),
+            token: download.token.clone(),
+        };
+        self.preview_release(&download, &client, &dir, resolved)
+            .await
+    }
+
+    /// **Check now**: asks GitHub for the newest release and returns any error to the caller.
+    pub(crate) async fn check_updates(
+        &self,
+        activation: &Activation,
+        plugin_id: &str,
+    ) -> BridgeResult<PluginSummary> {
+        let (ticket, target) = self.link_ticket(activation, plugin_id).await?;
+        let cancel = self
+            .off_thread(move |host| host.schedule_token(ticket))
+            .await?;
+        let Some((summary, changed)) = self.check_link(ticket, &target, &cancel, false).await?
+        else {
+            return Err(stale_plugin());
+        };
+        if changed {
+            self.notify_changed();
+        }
+        Ok(summary)
+    }
+
+    /// Turns a link's update checks on or off. Off clears the offer. On starts one background check
+    /// that the session's teardown also cancels.
+    pub(crate) fn set_update_checks(
+        &self,
+        activation: &Activation,
+        plugin_id: &str,
+        enabled: bool,
+    ) -> BridgeResult<PluginSummary> {
+        let ticket = self.picker_ticket(activation)?;
+        let summary = self.guarded(ticket, |state| {
+            let entry = state.entry(plugin_id)?;
+            if entry.link.is_none() {
+                return Err(not_link());
+            }
+            state
+                .store_mut()?
+                .set_check_updates(plugin_id, enabled)
+                .map_err(package_error)?;
+            if !enabled {
+                state.cancel_automatic(plugin_id);
+                if let Some(cache) = state.updates.as_mut() {
+                    if cache.clear_available(plugin_id) {
+                        let _ = cache.save();
+                    }
+                }
+            }
+            let entry = state.entry(plugin_id)?;
+            Ok(state.summary(&entry))
+        })?;
+        if enabled {
+            self.spawn_check(ticket, plugin_id.to_owned());
+        }
+        Ok(summary)
+    }
+
+    /// Runs one check of a link plugin that the person just turned on, in the background.
+    fn spawn_check(&self, ticket: u64, plugin_id: String) {
+        let Some(host) = self.this.upgrade() else {
+            return;
+        };
+        tauri::async_runtime::spawn(async move {
+            if host.run_toggled_check(ticket, plugin_id).await {
+                host.notify_changed();
+            }
+        });
+    }
+
+    /// The toggle-on check. It reads the target under `ticket`, then runs one automatic check that
+    /// re-validates the opt-in and the source before any request. Returns whether the cache changed.
+    async fn run_toggled_check(&self, ticket: u64, plugin_id: String) -> bool {
+        let Ok(target) = self
+            .off_thread(move |host| host.link_target(ticket, &plugin_id))
+            .await
+        else {
+            return false;
+        };
+        Self::log_automatic(&self.automatic_check(ticket, &target).await)
+    }
+
+    /// Logs a failed automatic check by its code. Routine outcomes (cancellation, stale results)
+    /// are silent. Returns whether the cache changed.
+    fn log_automatic(result: &BridgeResult<Option<(PluginSummary, bool)>>) -> bool {
+        match result {
+            Ok(Some((_, changed))) => *changed,
+            Ok(None) => false,
+            Err(error) if error.code == "plugin-stale" => false,
+            Err(error) => {
+                eprintln!("peppy: plugin update check failed: {}", error.code);
+                false
+            }
+        }
+    }
+
+    /// One automatic check of `target`, for the session `generation` names. The check runs under
+    /// its own token, a child of the session's schedule token. Turning the opt-in off, changing the
+    /// source, or ending the session cancels it. The opt-in and the source are re-read from the
+    /// sealed record immediately before the request.
+    async fn automatic_check(
+        &self,
+        generation: u64,
+        target: &LinkTarget,
+    ) -> BridgeResult<Option<(PluginSummary, bool)>> {
+        let id = target.id.clone();
+        let Ok(Some((serial, cancel))) = self
+            .off_thread(move |host| Ok(host.begin_automatic(generation, &id)))
+            .await
+        else {
+            return Ok(None);
+        };
+        let (id, url) = (target.id.clone(), target.url.clone());
+        let allowed = self
+            .off_thread(move |host| Ok(host.automatic_allowed(generation, &id, &url)))
+            .await
+            .unwrap_or(false);
+        let result = if allowed {
+            self.check_link(generation, target, &cancel, true).await
+        } else {
+            Ok(None)
+        };
+        let id = target.id.clone();
+        let _ = self
+            .off_thread(move |host| {
+                host.end_automatic(&id, serial);
+                Ok(())
+            })
+            .await;
+        result
+    }
+
+    /// Registers an automatic check under a child of the session's schedule token. `None` when the
+    /// session is not the bound one or has no schedule.
+    fn begin_automatic(
+        &self,
+        generation: u64,
+        plugin_id: &str,
+    ) -> Option<(u64, CancellationToken)> {
+        let mut state = self.lock();
+        if state.generation != generation || !state.session_is_live() {
+            return None;
+        }
+        let token = state.schedule.as_ref()?.child_token();
+        state.next_serial += 1;
+        let serial = state.next_serial;
+        if let Some(previous) = state.automatic.insert(
+            plugin_id.to_owned(),
+            Automatic {
+                serial,
+                token: token.clone(),
+            },
+        ) {
+            previous.token.cancel();
+        }
+        Some((serial, token))
+    }
+
+    /// Forgets an automatic check's registration, if it is still the registered one.
+    fn end_automatic(&self, plugin_id: &str, serial: u64) {
+        let mut state = self.lock();
+        if state
+            .automatic
+            .get(plugin_id)
+            .is_some_and(|automatic| automatic.serial == serial)
+        {
+            state.automatic.remove(plugin_id);
+        }
+    }
+
+    /// Whether `plugin_id` still has automatic checks on, from `url`, in `generation`. Read from the
+    /// sealed record, immediately before any request.
+    fn automatic_allowed(&self, generation: u64, plugin_id: &str, url: &str) -> bool {
+        let state = self.lock();
+        state.generation == generation
+            && state.session_is_live()
+            && state
+                .store
+                .as_ref()
+                .and_then(|store| store.link(plugin_id).ok().flatten())
+                .is_some_and(|link| link.check_updates && link.url == url)
+    }
+
+    /// One scheduled pass: checks every due link plugin, unless teardown stops it first. Each
+    /// target is re-validated before its request. Failures only log.
+    async fn run_background_checks(&self, generation: u64) {
+        let Ok(Some(cancel)) = self
+            .off_thread(move |host| Ok(host.schedule_token_for(generation)))
+            .await
+        else {
+            return;
+        };
+        let now = now_ms();
+        let targets = self
+            .off_thread(move |host| Ok(host.due_checks(generation, now)))
+            .await
+            .unwrap_or_default();
+        let mut changed = false;
+        for target in &targets {
+            if cancel.is_cancelled() {
+                break;
+            }
+            changed |= Self::log_automatic(&self.automatic_check(generation, target).await);
+        }
+        if changed {
+            self.notify_changed();
+        }
+    }
+
+    /// Downloads a resolved release into a staged file, previews it, and removes the file. `None`
+    /// when the request is cancelled.
+    async fn preview_release(
+        &self,
+        download: &Download,
+        client: &LinkClient,
+        dir: &Path,
+        resolved: Resolved,
+    ) -> BridgeResult<Option<InstallPreview>> {
+        let staged = Staged::new(dir);
+        if !client
+            .download(&resolved.release, staged.path(), &download.token)
+            .await?
+        {
+            return Ok(None);
+        }
+        let path = staged.path().to_path_buf();
+        let host = self.this.upgrade().ok_or_else(unavailable)?;
+        blocking(move || host.link_preview(resolved, &path)).await
+    }
+
+    /// Previews a staged release and attaches its link. It never writes the sealed record: a source
+    /// change is marked for native approval and recorded by the commit. The request token is checked
+    /// before the preview is staged, so a cancelled request stages nothing. For an update, the id and
+    /// version must match the installed plugin, and its source must still be the one the update
+    /// started from.
+    fn link_preview(
+        &self,
+        resolved: Resolved,
+        path: &Path,
+    ) -> BridgeResult<Option<InstallPreview>> {
+        let Resolved {
+            ticket,
+            release,
+            link,
+            update_of,
+            expected_source,
+            token,
+        } = resolved;
+        self.guarded(ticket, |state| {
+            let store = state.store.as_mut().ok_or_else(unavailable)?;
+            if let (Some(id), Some(expected)) = (&update_of, &expected_source) {
+                let current = store.link(id).ok().flatten().map(|link| link.url);
+                if current.as_deref() != Some(expected.as_str()) {
+                    return Err(stale_plugin());
+                }
+            }
+            if token.is_cancelled() {
+                return Ok(None);
+            }
+            let mut preview = store.preview_zip(path).map_err(package_error)?;
+            let id = preview.manifest.id.clone();
+            if update_of.as_ref().is_some_and(|expected| *expected != id) {
+                return Err(BridgeError::new(
+                    "plugin-id-mismatch",
+                    "The newest release is for a different plugin.",
+                ));
+            }
+            if preview.manifest.version != release.version {
+                return Err(match update_of {
+                    Some(_) => BridgeError::new(
+                        "plugin-version-mismatch",
+                        "The release's version does not match its tag.",
+                    ),
+                    None => BridgeError::new(
+                        "plugin-invalid-package",
+                        "The plugin package is not valid.",
+                    ),
+                });
+            }
+            let install = InstallLink {
+                url: link.canonical(),
+                tag: release.tag.clone(),
+            };
+            // A preview never writes the sealed record. A source change, including a same-tree
+            // file-to-link change, is marked for native approval and recorded by the commit.
+            mark_link(store, &mut preview, install.clone());
+            state
+                .preview_links
+                .retain(|pending, _| store.pending_preview(pending).is_ok());
+            state
+                .preview_links
+                .insert(preview.preview_id.clone(), install);
+            if update_of.is_some() && preview.kind == InstallKind::Same {
+                if let Some(cache) = state.updates.as_mut() {
+                    if cache.clear_available(&id) {
+                        let _ = cache.save();
+                    }
+                }
+            }
+            Ok(Some(preview))
+        })
+    }
+
+    /// The installed link plugin's target. Refuses a plugin that was not added from a link.
+    fn link_target(&self, ticket: u64, plugin_id: &str) -> BridgeResult<LinkTarget> {
+        self.guarded(ticket, |state| {
+            let entry = state.entry(plugin_id)?;
+            let Some(link) = entry.link.clone() else {
+                return Err(not_link());
+            };
+            let parsed = links::parse(&link.url)?;
+            let offered = offered_update(
+                state.updates.as_ref(),
+                plugin_id,
+                &entry.manifest.version,
+                &link,
+            );
+            Ok(LinkTarget {
+                id: plugin_id.to_owned(),
+                url: link.url,
+                link: parsed,
+                offered,
+            })
+        })
+    }
+
+    /// The session's schedule token, for the bound session.
+    fn schedule_token(&self, ticket: u64) -> BridgeResult<CancellationToken> {
+        self.guarded(ticket, |state| {
+            state.schedule.clone().ok_or_else(unavailable)
+        })
+    }
+
+    /// Asks GitHub for the newest release of a link plugin and records the result. Returns `None`
+    /// when `cancel` ends first, so nothing is recorded or requested after teardown. A failed
+    /// check leaves the cache alone. Returns the summary and whether the cache changed.
+    async fn check_link(
+        &self,
+        ticket: u64,
+        target: &LinkTarget,
+        cancel: &CancellationToken,
+        automatic: bool,
+    ) -> BridgeResult<Option<(PluginSummary, bool)>> {
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let client = self.link_client()?;
+        let Some(release) = cancellable(cancel, client.resolve(&target.link, None)).await else {
+            return Ok(None);
+        };
+        let host = self.this.upgrade().ok_or_else(unavailable)?;
+        let (target, cancel, now) = (target.clone(), cancel.clone(), now_ms());
+        blocking(move || host.record_check(ticket, &target, release, now, &cancel, automatic)).await
+    }
+
+    fn record_check(
+        &self,
+        ticket: u64,
+        target: &LinkTarget,
+        release: Result<ResolvedRelease, LinkError>,
+        now_ms: u64,
+        cancel: &CancellationToken,
+        automatic: bool,
+    ) -> BridgeResult<Option<(PluginSummary, bool)>> {
+        self.guarded(ticket, |state| {
+            let release = release?;
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            let entry = state.entry(&target.id)?;
+            if entry.link.as_ref().map(|link| link.url.as_str()) != Some(target.url.as_str()) {
+                return Err(stale_plugin());
+            }
+            if automatic && !entry.link.as_ref().is_some_and(|link| link.check_updates) {
+                return Ok(None);
+            }
+            let available =
+                updates::is_newer(&release.version, &entry.manifest.version).then(|| Available {
+                    version: release.version.clone(),
+                    tag: release.tag.clone(),
+                });
+            let cache = state.updates.as_mut().ok_or_else(unavailable)?;
+            let before = cache.check_for(&target.id, &target.url).cloned();
+            cache.record(&target.id, &target.url, iso_utc(now_ms), available);
+            let changed = cache.check_for(&target.id, &target.url) != before.as_ref();
+            let _ = cache.save();
+            Ok(Some((state.summary(&entry), changed)))
+        })
+    }
+
+    /// The link plugins whose check is due at `now_ms`, for the session `generation` names. Each
+    /// check is read against the source the plugin's sealed link names.
+    fn due_checks(&self, generation: u64, now_ms: u64) -> Vec<LinkTarget> {
+        let state = self.lock();
+        if state.generation != generation || !state.session_is_live() {
+            return Vec::new();
+        }
+        let (Some(store), Some(cache)) = (state.store.as_ref(), state.updates.as_ref()) else {
+            return Vec::new();
+        };
+        let Ok(entries) = store.list() else {
+            return Vec::new();
+        };
+        entries
+            .into_iter()
+            .filter_map(|entry| {
+                let link = entry.link?;
+                if !link.check_updates {
+                    return None;
+                }
+                let id = entry.manifest.id;
+                let last = cache
+                    .check_for(&id, &link.url)
+                    .and_then(|check| updates::parse_timestamp(&check.last_checked_at));
+                if !updates::is_due(last, now_ms) {
+                    return None;
+                }
+                let parsed = links::parse(&link.url).ok()?;
+                Some(LinkTarget {
+                    id,
+                    url: link.url,
+                    link: parsed,
+                    offered: None,
+                })
+            })
+            .collect()
+    }
+
+    /// The schedule token of `generation`, while that session is bound.
+    fn schedule_token_for(&self, generation: u64) -> Option<CancellationToken> {
+        let state = self.lock();
+        if state.generation != generation || !state.session_is_live() {
+            return None;
+        }
+        state.schedule.clone()
     }
 
     /// Runs `render` for one call. Nothing is published unless the admission is still current
@@ -945,7 +1945,25 @@ impl HostState {
             root,
             profile,
         });
+        let installed: BTreeMap<String, String> = store
+            .list()
+            .map(|entries| {
+                entries
+                    .into_iter()
+                    .filter_map(|entry| Some((entry.manifest.id, entry.link?.url)))
+                    .collect()
+            })
+            .unwrap_or_default();
         self.store = Some(store);
+        self.updates = Some(UpdateState::load(
+            self.binding_dir()?.join(updates::FILE_NAME),
+            &installed,
+        ));
+        let cancel = CancellationToken::new();
+        if background_checks_allowed() {
+            start_schedule(this.clone(), self.generation, cancel.clone());
+        }
+        self.schedule = Some(cancel);
         for plugin_id in self.enabled_ids()? {
             self.start(&plugin_id);
         }
@@ -961,9 +1979,25 @@ impl HostState {
         }
         self.slots.clear();
         self.reserved_previews.clear();
+        self.preview_links.clear();
         self.store = None;
         self.keys = None;
         self.session = None;
+        self.updates = None;
+        if let Some(schedule) = self.schedule.take() {
+            schedule.cancel();
+        }
+        for (_, registration) in std::mem::take(&mut self.downloads) {
+            registration.token.cancel();
+        }
+        self.early_cancels.clear();
+        self.automatic.clear();
+    }
+
+    /// The folder of the bound binding. Link downloads and the update cache live here.
+    fn binding_dir(&self) -> BridgeResult<PathBuf> {
+        let keys = self.keys.as_ref().ok_or_else(unavailable)?;
+        Ok(keys.plugins_root.join(&keys.binding))
     }
 
     fn store_ref(&self) -> BridgeResult<&PluginStore> {
@@ -1100,6 +2134,7 @@ impl HostState {
                 _ => (PluginState::Enabled, None, None),
             }
         };
+        let (source, update_available) = self.link_view(entry);
         PluginSummary {
             id: manifest.id.clone(),
             name: manifest.name.clone(),
@@ -1117,7 +2152,33 @@ impl HostState {
             installed_at: entry.installed_at.clone(),
             updated_at: entry.updated_at.clone(),
             tree_hash: entry.tree_hash.clone(),
+            source,
+            update_available,
         }
+    }
+
+    /// Where an installed plugin came from, and the newer release its link offers. The link comes
+    /// from the verified listing. A file plugin has no link and no offer, and an offer is hidden
+    /// while checks are off.
+    fn link_view(&self, entry: &InstalledEntry) -> (PluginSource, Option<PluginUpdate>) {
+        let Some(link) = entry.link.as_ref() else {
+            return (PluginSource::File, None);
+        };
+        let id = &entry.manifest.id;
+        let last_checked_at = self
+            .updates
+            .as_ref()
+            .and_then(|cache| cache.check_for(id, &link.url))
+            .map(|check| check.last_checked_at.clone());
+        let update = offered_update(self.updates.as_ref(), id, &entry.manifest.version, link);
+        (
+            PluginSource::Link {
+                url: link.url.clone(),
+                check_updates: link.check_updates,
+                last_checked_at,
+            },
+            update,
+        )
     }
 }
 
@@ -1126,10 +2187,14 @@ mod tests {
     use super::super::broker::{Disclosed, Identity, MAX_DISCLOSED_CONVERSATIONS};
     use super::super::data_source::test_support::FixtureDataSource;
     use super::super::dto::PluginSafeMessage;
+    use super::super::links::tests::{
+        plugin_zip, plugin_zip_with_main, release_routes, serve, Reply, PLUGIN_MAIN,
+    };
     use super::*;
     use crate::secure_store::MemoryStore;
     use crate::tests::{fixture_at, open, unlock, Fixture};
     use peppy_plugin_api::{CallContext, HostErrorCode, SurfaceKind, SurfaceRef, Theme, UiEvent};
+    use std::sync::atomic::{AtomicUsize, Ordering as Order};
     use std::sync::Barrier;
     use std::thread;
 
@@ -1151,6 +2216,7 @@ mod tests {
             installed_at: String::new(),
             updated_at: String::new(),
             icon_data_url: None,
+            link: None,
         };
         assert_eq!(
             HostState::default().summary(&entry).state,
@@ -1920,5 +2986,1440 @@ peppy.register({
             );
         }
         assert!(lib.contains("plugins: Arc::new_cyclic"));
+    }
+
+    // GitHub links. The loopback stand-in serves `o/r` (and `p/r`) with package `race`.
+
+    const LINK: &str = "https://github.com/o/r#race";
+    const CANONICAL: &str = "https://github.com/o/r#race";
+    const OTHER_LINK: &str = "https://github.com/p/r#race";
+
+    fn zip_at(version: &str) -> Vec<u8> {
+        plugin_zip(PLUGIN, version)
+    }
+
+    fn client_for(base: &str) -> LinkClient {
+        LinkClient::for_test(base, &["127.0.0.1"])
+    }
+
+    /// A stand-in whose `o/r` has the given `(tag, zip)` releases.
+    async fn github(releases: Vec<(&'static str, Vec<u8>)>) -> String {
+        serve(move |base| release_routes(base, "o", &releases)).await
+    }
+
+    /// Installs a plugin ZIP from disk, as the native picker does.
+    fn install_zip_file(h: &Harness, name: &str, bytes: &[u8]) {
+        let path = h.fixture.dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let ticket = h.host.picker_ticket(&h.activation).unwrap();
+        let preview = h.host.preview(&h.activation, ticket, &path, true).unwrap();
+        h.host.install(&h.activation, &preview.preview_id).unwrap();
+    }
+
+    /// Resolves a link and installs its preview, as the consent dialog does.
+    async fn install_from_link(h: &Harness, url: &str) -> PluginSummary {
+        let preview = h
+            .host
+            .resolve_link(&h.activation, url, "install")
+            .await
+            .unwrap()
+            .unwrap();
+        h.host.install(&h.activation, &preview.preview_id).unwrap()
+    }
+
+    fn summary_of(h: &Harness, id: &str) -> PluginSummary {
+        h.host
+            .list(&h.activation)
+            .unwrap()
+            .into_iter()
+            .find(|summary| summary.id == id)
+            .expect("plugin is installed")
+    }
+
+    fn update_checks_of(summary: &PluginSummary) -> Option<bool> {
+        match summary.source {
+            PluginSource::Link { check_updates, .. } => Some(check_updates),
+            PluginSource::File => None,
+        }
+    }
+
+    fn link_url_of(summary: &PluginSummary) -> Option<String> {
+        match &summary.source {
+            PluginSource::Link { url, .. } => Some(url.clone()),
+            PluginSource::File => None,
+        }
+    }
+
+    fn cache_path(h: &Harness) -> PathBuf {
+        h.activation
+            .plugins_root
+            .join(binding_key(&h.session))
+            .join(updates::FILE_NAME)
+    }
+
+    fn partial_download_exists(dir: &Path) -> bool {
+        std::fs::read_dir(dir).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().starts_with(".link-"))
+        })
+    }
+
+    async fn wait_until(mut condition: impl FnMut() -> bool) {
+        for _ in 0..500 {
+            if condition() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the condition was never reached");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resolve_link_previews_a_new_install_with_its_link() {
+        let h = harness();
+        h.host.set_link_client(client_for(
+            &github(vec![("race-v1.0.0", zip_at("1.0.0"))]).await,
+        ));
+        let preview = h
+            .host
+            .resolve_link(&h.activation, LINK, "req-new")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(preview.kind, InstallKind::New);
+        assert_eq!(
+            preview.link,
+            Some(InstallLink {
+                url: CANONICAL.to_owned(),
+                tag: "race-v1.0.0".to_owned(),
+            })
+        );
+        assert!(
+            h.host.list(&h.activation).unwrap().is_empty(),
+            "a preview installs nothing"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resolve_link_refuses_a_request_id_longer_than_64_characters() {
+        let h = harness();
+        let error = h
+            .host
+            .resolve_link(&h.activation, LINK, &"r".repeat(65))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "invalid-request");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_download_returns_none_and_leaves_no_file() {
+        let base = serve(|base| {
+            let mut routes = release_routes(base, "o", &[("race-v1.0.0", zip_at("1.0.0"))]);
+            routes.retain(|(path, _)| !path.starts_with("/dl/"));
+            routes.push((
+                "/dl/o/race-v1.0.0/race.zip".to_owned(),
+                Reply::stalled(vec![0u8; 1024]),
+            ));
+            routes
+        })
+        .await;
+        let h = harness();
+        h.host.set_link_client(client_for(&base));
+        let dir = h.activation.plugins_root.join(binding_key(&h.session));
+        let (host, activation) = (Arc::clone(&h.host), h.activation.clone());
+        let request =
+            tokio::spawn(async move { host.resolve_link(&activation, LINK, "req-cancel").await });
+        wait_until(|| partial_download_exists(&dir)).await;
+        h.host.cancel_download(&h.activation, "req-cancel").unwrap();
+        assert_eq!(request.await.unwrap().unwrap(), None);
+        assert!(!partial_download_exists(&dir), "no partial file is left");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_release_whose_package_version_is_not_its_tag_is_refused() {
+        let h = harness();
+        h.host.set_link_client(client_for(
+            &github(vec![("race-v1.0.0", zip_at("1.0.1"))]).await,
+        ));
+        let error = h
+            .host
+            .resolve_link(&h.activation, LINK, "req-mismatch")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "plugin-invalid-package");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_same_tree_release_from_a_link_is_a_source_change_and_the_preview_writes_nothing() {
+        let h = harness();
+        h.host.set_link_client(client_for(
+            &github(vec![("race-v1.0.0", zip_at("1.0.0"))]).await,
+        ));
+        install_zip_file(&h, "race.zip", &zip_at("1.0.0"));
+        let preview = h
+            .host
+            .resolve_link(&h.activation, LINK, "req-same")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            preview.kind,
+            InstallKind::Update,
+            "a source change, not a same"
+        );
+        assert!(preview.requires_approval);
+        assert_eq!(
+            preview.source_change_only,
+            Some(true),
+            "the tree is identical"
+        );
+        assert_eq!(
+            preview.link.map(|link| link.url).as_deref(),
+            Some(CANONICAL)
+        );
+        assert_eq!(
+            link_url_of(&summary_of(&h, PLUGIN)),
+            None,
+            "the preview records no link"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn approving_a_same_tree_source_change_records_the_link_with_checks_on() {
+        let h = harness();
+        h.host.set_link_client(client_for(
+            &github(vec![("race-v1.0.0", zip_at("1.0.0"))]).await,
+        ));
+        install_zip_file(&h, "race.zip", &zip_at("1.0.0"));
+        let preview = h
+            .host
+            .resolve_link(&h.activation, LINK, "req-approve")
+            .await
+            .unwrap()
+            .unwrap();
+        let ticket = h
+            .host
+            .prepare_install(&h.activation, &preview.preview_id)
+            .unwrap();
+        let text = approval_message(&ticket.preview, ticket.source_change().as_ref());
+        assert!(
+            text.contains(
+                "From a folder or ZIP file\nTo https://github.com/o/r#race\nThe installed files stay the same. Future updates will come from https://github.com/o/r#race."
+            ),
+            "{text}"
+        );
+        let summary = h
+            .host
+            .commit_install(ticket.resolve_confirmation(true).unwrap())
+            .unwrap();
+        assert_eq!(link_url_of(&summary).as_deref(), Some(CANONICAL));
+        assert_eq!(update_checks_of(&summary), Some(true));
+        assert!(matches!(summary.source, PluginSource::Link { .. }));
+        assert_eq!(summary.version, "1.0.0", "the package did not change");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refusing_a_same_tree_source_change_records_nothing() {
+        let h = harness();
+        h.host.set_link_client(client_for(
+            &github(vec![("race-v1.0.0", zip_at("1.0.0"))]).await,
+        ));
+        install_zip_file(&h, "race.zip", &zip_at("1.0.0"));
+        let preview = h
+            .host
+            .resolve_link(&h.activation, LINK, "req-refuse")
+            .await
+            .unwrap()
+            .unwrap();
+        let ticket = h
+            .host
+            .prepare_install(&h.activation, &preview.preview_id)
+            .unwrap();
+        assert_eq!(
+            ticket.resolve_confirmation(false).err().unwrap().code,
+            "plugin-approval-declined"
+        );
+        assert_eq!(
+            link_url_of(&summary_of(&h, PLUGIN)),
+            None,
+            "nothing was recorded"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_same_link_already_recorded_with_the_same_tree_stays_a_plain_same() {
+        let h = harness();
+        h.host.set_link_client(client_for(
+            &github(vec![("race-v1.0.0", zip_at("1.0.0"))]).await,
+        ));
+        install_from_link(&h, LINK).await;
+        let preview = h
+            .host
+            .resolve_link(&h.activation, LINK, "req-again")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(preview.kind, InstallKind::Same);
+        assert!(!preview.requires_approval);
+        assert_eq!(
+            link_url_of(&summary_of(&h, PLUGIN)).as_deref(),
+            Some(CANONICAL)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_different_link_for_an_installed_id_is_an_update_that_switches_the_source() {
+        let h = harness();
+        let base = serve(|base| {
+            let mut routes = release_routes(base, "o", &[("race-v1.0.0", zip_at("1.0.0"))]);
+            routes.extend(release_routes(
+                base,
+                "p",
+                &[("race-v1.0.0", zip_at("1.0.0"))],
+            ));
+            routes
+        })
+        .await;
+        h.host.set_link_client(client_for(&base));
+        install_from_link(&h, LINK).await;
+
+        let preview = h
+            .host
+            .resolve_link(&h.activation, OTHER_LINK, "req-switch")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(preview.kind, InstallKind::Update);
+        assert!(preview.requires_approval);
+        assert_eq!(
+            preview.link.map(|link| link.url).as_deref(),
+            Some(OTHER_LINK)
+        );
+
+        let summary = h.host.install(&h.activation, &preview.preview_id).unwrap();
+        assert_eq!(link_url_of(&summary).as_deref(), Some(OTHER_LINK));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn installing_a_link_records_it_and_keeps_the_check_setting_of_the_link_it_replaces() {
+        let h = harness();
+        h.host.set_link_client(client_for(
+            &github(vec![("race-v1.0.0", zip_at("1.0.0"))]).await,
+        ));
+        let first = install_from_link(&h, LINK).await;
+        assert_eq!(link_url_of(&first).as_deref(), Some(CANONICAL));
+        assert_eq!(update_checks_of(&first), Some(true));
+
+        h.host
+            .set_update_checks(&h.activation, PLUGIN, false)
+            .unwrap();
+        h.host.set_link_client(client_for(
+            &github(vec![
+                ("race-v1.0.0", zip_at("1.0.0")),
+                ("race-v1.0.1", zip_at("1.0.1")),
+            ])
+            .await,
+        ));
+        let updated = install_from_link(&h, LINK).await;
+        assert_eq!(updated.version, "1.0.1");
+        assert_eq!(update_checks_of(&updated), Some(false));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_zip_install_over_a_link_plugin_keeps_the_link() {
+        let h = harness();
+        h.host.set_link_client(client_for(
+            &github(vec![("race-v1.0.0", zip_at("1.0.0"))]).await,
+        ));
+        install_from_link(&h, LINK).await;
+        install_zip_file(&h, "race-1.0.1.zip", &zip_at("1.0.1"));
+        let summary = summary_of(&h, PLUGIN);
+        assert_eq!(summary.version, "1.0.1");
+        assert_eq!(link_url_of(&summary).as_deref(), Some(CANONICAL));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fetch_update_refuses_a_release_of_another_plugin() {
+        let h = harness();
+        h.host.set_link_client(client_for(
+            &github(vec![("race-v1.0.0", zip_at("1.0.0"))]).await,
+        ));
+        install_from_link(&h, LINK).await;
+        let other = plugin_zip("com.example.other", "1.0.0");
+        h.host
+            .set_link_client(client_for(&github(vec![("race-v1.0.0", other)]).await));
+        let error = h
+            .host
+            .fetch_update(&h.activation, PLUGIN, "req-id")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "plugin-id-mismatch");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fetch_update_refuses_a_version_that_is_not_its_tag() {
+        let h = harness();
+        h.host.set_link_client(client_for(
+            &github(vec![("race-v1.0.0", zip_at("1.0.0"))]).await,
+        ));
+        install_from_link(&h, LINK).await;
+        h.host.set_link_client(client_for(
+            &github(vec![("race-v1.0.0", zip_at("1.0.1"))]).await,
+        ));
+        let error = h
+            .host
+            .fetch_update(&h.activation, PLUGIN, "req-version")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "plugin-version-mismatch");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fetch_update_on_a_file_plugin_is_not_a_link() {
+        let h = harness();
+        install_zip_file(&h, "race.zip", &zip_at("1.0.0"));
+        let error = h
+            .host
+            .fetch_update(&h.activation, PLUGIN, "req-file")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "plugin-not-link");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fetch_update_of_the_installed_version_clears_a_stale_offer() {
+        let h = harness();
+        h.host.set_link_client(client_for(
+            &github(vec![("race-v1.0.0", zip_at("1.0.0"))]).await,
+        ));
+        install_from_link(&h, LINK).await;
+        {
+            let mut state = h.host.lock();
+            let updates = state.updates.as_mut().unwrap();
+            updates.record(
+                PLUGIN,
+                CANONICAL,
+                iso_utc(1_765_000_000_000),
+                Some(Available {
+                    version: "1.0.0".to_owned(),
+                    tag: "race-v1.0.0".to_owned(),
+                }),
+            );
+        }
+        let preview = h
+            .host
+            .fetch_update(&h.activation, PLUGIN, "req-same")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(preview.kind, InstallKind::Same);
+        let state = h.host.lock();
+        let check = state
+            .updates
+            .as_ref()
+            .unwrap()
+            .check_for(PLUGIN, CANONICAL)
+            .unwrap();
+        assert!(
+            check.available.is_none(),
+            "the same release clears the offer"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn check_updates_records_the_newest_release_and_keeps_the_offer() {
+        let h = harness();
+        h.host.set_link_client(client_for(
+            &github(vec![("race-v1.0.0", zip_at("1.0.0"))]).await,
+        ));
+        install_from_link(&h, LINK).await;
+        h.host.set_link_client(client_for(
+            &github(vec![
+                ("race-v1.0.0", zip_at("1.0.0")),
+                ("race-v1.0.1", zip_at("1.0.1")),
+            ])
+            .await,
+        ));
+        let summary = h.host.check_updates(&h.activation, PLUGIN).await.unwrap();
+        assert_eq!(
+            summary.update_available,
+            Some(PluginUpdate {
+                version: "1.0.1".to_owned(),
+                tag: "race-v1.0.1".to_owned(),
+            })
+        );
+        assert!(matches!(
+            summary.source,
+            PluginSource::Link {
+                last_checked_at: Some(_),
+                ..
+            }
+        ));
+
+        h.host.retire();
+        let reloaded = summary_of(&h, PLUGIN);
+        assert_eq!(reloaded.update_available, summary.update_available);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn check_updates_returns_the_link_error_and_records_nothing() {
+        let h = harness();
+        h.host.set_link_client(client_for(
+            &github(vec![("race-v1.0.0", zip_at("1.0.0"))]).await,
+        ));
+        install_from_link(&h, LINK).await;
+        h.host
+            .set_link_client(client_for(&serve(|_| Vec::new()).await));
+        let error = h
+            .host
+            .check_updates(&h.activation, PLUGIN)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "plugin-repo-not-found");
+        assert!(matches!(
+            summary_of(&h, PLUGIN).source,
+            PluginSource::Link {
+                last_checked_at: None,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn check_updates_on_a_file_plugin_is_not_a_link() {
+        let h = harness();
+        install_zip_file(&h, "race.zip", &zip_at("1.0.0"));
+        let error = h
+            .host
+            .check_updates(&h.activation, PLUGIN)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "plugin-not-link");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn turning_checks_off_clears_the_offer_and_on_runs_one_check() {
+        let h = harness();
+        h.host.set_link_client(client_for(
+            &github(vec![("race-v1.0.0", zip_at("1.0.0"))]).await,
+        ));
+        install_from_link(&h, LINK).await;
+        h.host.set_link_client(client_for(
+            &github(vec![
+                ("race-v1.0.0", zip_at("1.0.0")),
+                ("race-v1.0.1", zip_at("1.0.1")),
+            ])
+            .await,
+        ));
+        {
+            let mut state = h.host.lock();
+            state.updates.as_mut().unwrap().record(
+                PLUGIN,
+                CANONICAL,
+                iso_utc(1_000),
+                Some(Available {
+                    version: "1.0.1".to_owned(),
+                    tag: "race-v1.0.1".to_owned(),
+                }),
+            );
+        }
+        let off = h
+            .host
+            .set_update_checks(&h.activation, PLUGIN, false)
+            .unwrap();
+        assert_eq!(off.update_available, None);
+        assert_eq!(update_checks_of(&off), Some(false));
+        assert!(h
+            .host
+            .lock()
+            .updates
+            .as_ref()
+            .unwrap()
+            .check_for(PLUGIN, CANONICAL)
+            .unwrap()
+            .available
+            .is_none());
+
+        let on = h
+            .host
+            .set_update_checks(&h.activation, PLUGIN, true)
+            .unwrap();
+        assert_eq!(update_checks_of(&on), Some(true));
+        wait_until(|| summary_of(&h, PLUGIN).update_available.is_some()).await;
+        assert_eq!(
+            summary_of(&h, PLUGIN)
+                .update_available
+                .map(|update| update.version),
+            Some("1.0.1".to_owned())
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn removing_a_plugin_forgets_its_update_entry() {
+        let h = harness();
+        h.host.set_link_client(client_for(
+            &github(vec![
+                ("race-v1.0.0", zip_at("1.0.0")),
+                ("race-v1.0.1", zip_at("1.0.1")),
+            ])
+            .await,
+        ));
+        install_from_link(&h, LINK).await;
+        h.host.check_updates(&h.activation, PLUGIN).await.unwrap();
+        assert!(std::fs::read_to_string(cache_path(&h))
+            .unwrap()
+            .contains(PLUGIN));
+
+        h.host.remove(&h.activation, PLUGIN).unwrap();
+        assert!(h
+            .host
+            .lock()
+            .updates
+            .as_ref()
+            .unwrap()
+            .check_for(PLUGIN, CANONICAL)
+            .is_none());
+        assert!(!std::fs::read_to_string(cache_path(&h))
+            .unwrap()
+            .contains(PLUGIN));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_schedule_skips_plugins_checked_under_six_hours_ago() {
+        let h = harness();
+        h.host.set_link_client(client_for(
+            &github(vec![("race-v1.0.0", zip_at("1.0.0"))]).await,
+        ));
+        install_from_link(&h, LINK).await;
+        let generation = h.host.lock().generation;
+        let hour = 60 * 60 * 1000;
+        let now = 1_765_000_000_000u64;
+
+        assert_eq!(h.host.due_checks(generation, now).len(), 1, "never checked");
+        h.host.lock().updates.as_mut().unwrap().record(
+            PLUGIN,
+            CANONICAL,
+            iso_utc(now - hour),
+            None,
+        );
+        assert!(
+            h.host.due_checks(generation, now + 4 * hour).is_empty(),
+            "checked an hour before the window"
+        );
+        assert_eq!(h.host.due_checks(generation, now + 5 * hour).len(), 1);
+
+        h.host
+            .set_update_checks(&h.activation, PLUGIN, false)
+            .unwrap();
+        assert!(
+            h.host.due_checks(generation, now + 5 * hour).is_empty(),
+            "a plugin with checks off is never due"
+        );
+    }
+
+    /// `o/r`'s newest listing never finishes. Its tagged lookups and downloads still answer.
+    async fn stalled_newest() -> String {
+        serve(|base| {
+            let mut routes = release_routes(base, "o", &[("race-v1.0.0", zip_at("1.0.0"))]);
+            routes.retain(|(path, _)| !path.ends_with("per_page=100"));
+            routes.push((
+                "/repos/o/r/releases?per_page=100".to_owned(),
+                Reply::stalled(b"[".to_vec()),
+            ));
+            routes
+        })
+        .await
+    }
+
+    /// A GitHub stand-in whose `o` listings never answer. Every other request is counted.
+    async fn stalled_then_counting(stalled: Arc<AtomicUsize>, counted: Arc<AtomicUsize>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            let (stalled, counted) = (Arc::clone(&stalled), Arc::clone(&counted));
+            async move {
+                if uri.path().starts_with("/repos/o/") {
+                    stalled.fetch_add(1, Order::SeqCst);
+                    std::future::pending::<()>().await;
+                }
+                counted.fetch_add(1, Order::SeqCst);
+                axum::http::StatusCode::NOT_FOUND
+            }
+        });
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        base
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn at_most_four_link_requests_run_and_a_busy_host_refuses_a_fifth() {
+        let h = harness();
+        h.host.set_link_client(client_for(&stalled_newest().await));
+        let mut requests = Vec::new();
+        for index in 1..=4 {
+            let (host, act) = (Arc::clone(&h.host), h.activation.clone());
+            let id = format!("req-{index}");
+            requests.push(tokio::spawn(async move {
+                host.resolve_link(&act, LINK, &id).await
+            }));
+        }
+        wait_until(|| h.host.lock().downloads.len() == 4).await;
+        let error = h
+            .host
+            .resolve_link(&h.activation, LINK, "req-5")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "plugin-busy");
+        // Teardown cancels every overlapping request, and each one ends without a result.
+        h.host.retire();
+        for request in requests {
+            assert_eq!(request.await.unwrap().unwrap(), None);
+        }
+        assert!(h.host.lock().downloads.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_active_request_id_is_refused_and_a_finished_one_is_reusable() {
+        let h = harness();
+        h.host.set_link_client(client_for(&stalled_newest().await));
+        let (host, act) = (Arc::clone(&h.host), h.activation.clone());
+        let first = tokio::spawn(async move { host.resolve_link(&act, LINK, "same").await });
+        wait_until(|| h.host.lock().downloads.contains_key("same")).await;
+        let error = h
+            .host
+            .resolve_link(&h.activation, LINK, "same")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "invalid-request");
+        h.host.cancel_download(&h.activation, "same").unwrap();
+        assert_eq!(first.await.unwrap().unwrap(), None);
+        assert!(!h.host.lock().downloads.contains_key("same"));
+
+        let (host, act) = (Arc::clone(&h.host), h.activation.clone());
+        let again = tokio::spawn(async move { host.resolve_link(&act, LINK, "same").await });
+        wait_until(|| h.host.lock().downloads.contains_key("same")).await;
+        h.host.cancel_download(&h.activation, "same").unwrap();
+        assert_eq!(again.await.unwrap().unwrap(), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancel_that_arrives_before_its_request_stops_it_once() {
+        let h = harness();
+        h.host.set_link_client(client_for(
+            &github(vec![("race-v1.0.0", zip_at("1.0.0"))]).await,
+        ));
+        h.host.cancel_download(&h.activation, "early").unwrap();
+        assert_eq!(
+            h.host
+                .resolve_link(&h.activation, LINK, "early")
+                .await
+                .unwrap(),
+            None
+        );
+        // The remembered cancel was used up by that request.
+        assert!(h
+            .host
+            .resolve_link(&h.activation, LINK, "early")
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn early_cancels_are_bounded_generation_scoped_and_expire() {
+        let h = harness();
+        let mut state = h.host.lock();
+        state.remember_early_cancel("gone", 0, 0);
+        assert!(
+            !state.take_early_cancel("gone", 0, EARLY_CANCEL_MS),
+            "expired after 60 s"
+        );
+        state.remember_early_cancel("kept", 0, 0);
+        assert!(
+            !state.take_early_cancel("kept", 1, 1),
+            "another generation is not cancelled"
+        );
+        for index in 0..=EARLY_CANCEL_LIMIT {
+            state.remember_early_cancel(&format!("id-{index}"), 0, 1);
+        }
+        assert!(
+            !state.take_early_cancel("id-0", 0, 1),
+            "the oldest entry was dropped"
+        );
+        assert!(state.take_early_cancel(&format!("id-{EARLY_CANCEL_LIMIT}"), 0, 1));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn teardown_stops_a_scheduled_pass_before_its_next_target() {
+        let (stalled, counted) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let normal = serve(|base| {
+            let mut routes = release_routes(base, "o", &[("race-v1.0.0", zip_at("1.0.0"))]);
+            routes.extend(release_routes(
+                base,
+                "p",
+                &[("race-v1.0.0", zip_at("1.0.0"))],
+            ));
+            routes
+        })
+        .await;
+        let h = harness();
+        h.host.set_link_client(client_for(&normal));
+        // `alpha` sorts first, so the pass reaches its stalled lookup before `race`.
+        install_zip_file_as_link(&h, "com.example.alpha", LINK).await;
+        h.host.set_link_client(client_for(&normal));
+        install_from_link(&h, OTHER_LINK).await;
+
+        h.host.set_link_client(client_for(
+            &stalled_then_counting(Arc::clone(&stalled), Arc::clone(&counted)).await,
+        ));
+        let generation = h.host.lock().generation;
+        let host = Arc::clone(&h.host);
+        let pass = tokio::spawn(async move { host.run_background_checks(generation).await });
+        wait_until(|| stalled.load(Order::SeqCst) == 1).await;
+        h.host.retire();
+        tokio::time::timeout(Duration::from_secs(5), pass)
+            .await
+            .expect("the pass ends with the session")
+            .unwrap();
+        assert_eq!(
+            counted.load(Order::SeqCst),
+            0,
+            "the next target was never requested"
+        );
+    }
+
+    /// Installs `id` (`alpha`) from `url`, with the zip of that id at that repository.
+    async fn install_zip_file_as_link(h: &Harness, id: &str, url: &str) {
+        let base =
+            serve(|base| release_routes(base, "o", &[("race-v1.0.0", plugin_zip(id, "1.0.0"))]))
+                .await;
+        h.host.set_link_client(client_for(&base));
+        install_from_link(h, url).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn switching_repositories_never_reuses_the_old_cache_even_after_reopen() {
+        let h = harness();
+        let base = serve(|base| {
+            let mut routes = release_routes(
+                base,
+                "o",
+                &[
+                    ("race-v1.0.0", zip_at("1.0.0")),
+                    ("race-v1.0.1", zip_at("1.0.1")),
+                ],
+            );
+            routes.extend(release_routes(
+                base,
+                "p",
+                &[("race-v1.0.0", zip_at("1.0.0"))],
+            ));
+            routes
+        })
+        .await;
+        // A starts at 1.0.0, then its repository publishes 1.0.1.
+        h.host.set_link_client(client_for(
+            &github(vec![("race-v1.0.0", zip_at("1.0.0"))]).await,
+        ));
+        install_from_link(&h, LINK).await;
+        h.host.set_link_client(client_for(&base));
+        h.host.check_updates(&h.activation, PLUGIN).await.unwrap();
+        assert!(
+            summary_of(&h, PLUGIN).update_available.is_some(),
+            "A offers 1.0.1"
+        );
+
+        let preview = h
+            .host
+            .resolve_link(&h.activation, OTHER_LINK, "switch")
+            .await
+            .unwrap()
+            .unwrap();
+        h.host.install(&h.activation, &preview.preview_id).unwrap();
+        for reopened in [false, true] {
+            if reopened {
+                h.host.retire();
+            }
+            let summary = summary_of(&h, PLUGIN);
+            assert_eq!(link_url_of(&summary).as_deref(), Some(OTHER_LINK));
+            assert_eq!(summary.update_available, None, "B does not offer A's 1.0.1");
+            assert!(
+                matches!(
+                    summary.source,
+                    PluginSource::Link {
+                        last_checked_at: None,
+                        ..
+                    }
+                ),
+                "A's check does not stand for B"
+            );
+            let generation = h.host.lock().generation;
+            assert_eq!(h.host.due_checks(generation, now_ms()).len(), 1, "B is due");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_update_started_from_one_source_is_refused_after_the_source_switched() {
+        let h = harness();
+        let base = serve(|base| {
+            let mut routes = release_routes(base, "o", &[("race-v1.0.0", zip_at("1.0.0"))]);
+            routes.extend(release_routes(
+                base,
+                "p",
+                &[("race-v1.0.0", zip_at("1.0.0"))],
+            ));
+            routes
+        })
+        .await;
+        h.host.set_link_client(client_for(&base));
+        install_from_link(&h, LINK).await;
+        let preview = h
+            .host
+            .resolve_link(&h.activation, OTHER_LINK, "switch")
+            .await
+            .unwrap()
+            .unwrap();
+        h.host.install(&h.activation, &preview.preview_id).unwrap();
+
+        let path = h.fixture.dir.path().join("late.zip");
+        std::fs::write(&path, zip_at("1.0.1")).unwrap();
+        let resolved = Resolved {
+            ticket: h.host.picker_ticket(&h.activation).unwrap(),
+            release: ResolvedRelease {
+                tag: "race-v1.0.1".to_owned(),
+                version: "1.0.1".to_owned(),
+                zip_url: String::new(),
+                sha256_url: None,
+            },
+            link: links::parse(LINK).unwrap(),
+            update_of: Some(PLUGIN.to_owned()),
+            expected_source: Some(CANONICAL.to_owned()),
+            token: CancellationToken::new(),
+        };
+        assert_eq!(
+            h.host.link_preview(resolved, &path).unwrap_err().code,
+            "plugin-stale"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_request_records_no_link_for_a_file_plugin() {
+        let h = harness();
+        install_zip_file(&h, "race.zip", &zip_at("1.0.0"));
+        let path = h.fixture.dir.path().join("same.zip");
+        std::fs::write(&path, zip_at("1.0.0")).unwrap();
+        let token = CancellationToken::new();
+        token.cancel();
+        let resolved = Resolved {
+            ticket: h.host.picker_ticket(&h.activation).unwrap(),
+            release: ResolvedRelease {
+                tag: "race-v1.0.0".to_owned(),
+                version: "1.0.0".to_owned(),
+                zip_url: String::new(),
+                sha256_url: None,
+            },
+            link: links::parse(LINK).unwrap(),
+            update_of: None,
+            expected_source: None,
+            token,
+        };
+        assert_eq!(h.host.link_preview(resolved, &path).unwrap(), None);
+        assert_eq!(
+            link_url_of(&summary_of(&h, PLUGIN)),
+            None,
+            "no link was recorded"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_source_switch_approval_names_both_sources_and_refusing_changes_nothing() {
+        let h = harness();
+        let base = serve(|base| {
+            let mut routes = release_routes(base, "o", &[("race-v1.0.0", zip_at("1.0.0"))]);
+            routes.extend(release_routes(
+                base,
+                "p",
+                &[("race-v1.0.0", zip_at("1.0.0"))],
+            ));
+            routes
+        })
+        .await;
+        h.host.set_link_client(client_for(&base));
+        install_from_link(&h, LINK).await;
+        let preview = h
+            .host
+            .resolve_link(&h.activation, OTHER_LINK, "switch")
+            .await
+            .unwrap()
+            .unwrap();
+        let ticket = h
+            .host
+            .prepare_install(&h.activation, &preview.preview_id)
+            .unwrap();
+        assert!(
+            ticket.preview.requires_approval,
+            "a switch needs approval even at the same version"
+        );
+        let change = ticket.source_change();
+        assert_eq!(
+            change,
+            Some(SourceChange {
+                from: Some(CANONICAL.to_owned()),
+                to: OTHER_LINK.to_owned(),
+                record_only: true,
+                checks_on: true,
+            })
+        );
+        let text = approval_message(&ticket.preview, change.as_ref());
+        assert!(
+            text.contains(
+                "Source change:\nFrom https://github.com/o/r#race\nTo https://github.com/p/r#race"
+            ),
+            "{text}"
+        );
+        assert_eq!(
+            ticket.resolve_confirmation(false).err().unwrap().code,
+            "plugin-approval-declined"
+        );
+        assert_eq!(
+            link_url_of(&summary_of(&h, PLUGIN)).as_deref(),
+            Some(CANONICAL),
+            "a refused switch changes nothing"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_folder_or_zip_plugin_moving_to_a_link_names_the_folder_source() {
+        let h = harness();
+        install_zip_file(&h, "race.zip", &zip_at("1.0.0"));
+        h.host.set_link_client(client_for(
+            &github(vec![("race-v1.0.1", zip_at("1.0.1"))]).await,
+        ));
+        let preview = h
+            .host
+            .resolve_link(&h.activation, LINK, "moved")
+            .await
+            .unwrap()
+            .unwrap();
+        let ticket = h
+            .host
+            .prepare_install(&h.activation, &preview.preview_id)
+            .unwrap();
+        let text = approval_message(&ticket.preview, ticket.source_change().as_ref());
+        assert!(
+            text.contains("From a folder or ZIP file\nTo https://github.com/o/r#race"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_prerelease_installed_from_disk_is_offered_the_stable_release_after_it() {
+        let h = harness();
+        h.host.set_link_client(client_for(
+            &github(vec![("race-v1.0.0", zip_at("1.0.0"))]).await,
+        ));
+        install_from_link(&h, LINK).await;
+        install_zip_file(&h, "beta.zip", &zip_at("2.0.0-beta.1"));
+        assert_eq!(
+            link_url_of(&summary_of(&h, PLUGIN)).as_deref(),
+            Some(CANONICAL),
+            "a file update keeps the link"
+        );
+
+        h.host.set_link_client(client_for(
+            &github(vec![
+                ("race-v1.0.0", zip_at("1.0.0")),
+                ("race-v2.0.0", zip_at("2.0.0")),
+            ])
+            .await,
+        ));
+        let summary = h.host.check_updates(&h.activation, PLUGIN).await.unwrap();
+        assert_eq!(
+            summary.update_available.map(|update| update.version),
+            Some("2.0.0".to_owned())
+        );
+        h.host.retire();
+        assert_eq!(
+            summary_of(&h, PLUGIN)
+                .update_available
+                .map(|update| update.version),
+            Some("2.0.0".to_owned()),
+            "the offer survives a reopen"
+        );
+    }
+
+    /// A GitHub stand-in: `o` listings wait on `gate` and then answer 404 (counting `stalled`); `q`
+    /// requests are counted.
+    async fn gated_and_counting(
+        gate: Arc<tokio::sync::Notify>,
+        stalled: Arc<AtomicUsize>,
+        counted: Arc<AtomicUsize>,
+    ) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            let (gate, stalled, counted) = (
+                Arc::clone(&gate),
+                Arc::clone(&stalled),
+                Arc::clone(&counted),
+            );
+            async move {
+                if uri.path().starts_with("/repos/o/") {
+                    stalled.fetch_add(1, Order::SeqCst);
+                    gate.notified().await;
+                } else if uri.path().starts_with("/repos/q/") {
+                    counted.fetch_add(1, Order::SeqCst);
+                }
+                axum::http::StatusCode::NOT_FOUND
+            }
+        });
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        base
+    }
+
+    /// `alpha` (from `o`) sorts before `race` (from `q`), so a scheduled pass waits on `alpha` first.
+    /// Returns the normal stand-in, which also serves `p`.
+    async fn alpha_and_race_from_q(h: &Harness) -> String {
+        let normal = serve(|base| {
+            let mut routes = release_routes(
+                base,
+                "o",
+                &[("race-v1.0.0", plugin_zip("com.example.alpha", "1.0.0"))],
+            );
+            routes.extend(release_routes(
+                base,
+                "q",
+                &[("race-v1.0.0", zip_at("1.0.0"))],
+            ));
+            routes.extend(release_routes(
+                base,
+                "p",
+                &[("race-v1.0.0", zip_at("1.0.0"))],
+            ));
+            routes
+        })
+        .await;
+        h.host.set_link_client(client_for(&normal));
+        install_from_link(h, LINK).await;
+        install_from_link(h, "https://github.com/q/r#race").await;
+        normal
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_queued_toggle_on_check_sends_nothing_once_the_opt_in_is_off() {
+        let h = harness();
+        alpha_and_race_from_q(&h).await;
+        let counted = Arc::new(AtomicUsize::new(0));
+        let base = gated_and_counting(
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::clone(&counted),
+        )
+        .await;
+        h.host.set_link_client(client_for(&base));
+        h.host
+            .set_update_checks(&h.activation, PLUGIN, false)
+            .unwrap();
+        let ticket = h.host.picker_ticket(&h.activation).unwrap();
+        assert!(!h.host.run_toggled_check(ticket, PLUGIN.to_owned()).await);
+        assert_eq!(
+            counted.load(Order::SeqCst),
+            0,
+            "no request for a plugin turned off"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_source_changed_while_a_scheduled_pass_waits_is_never_requested_at_the_old_repository(
+    ) {
+        let h = harness();
+        let normal = alpha_and_race_from_q(&h).await;
+        let (gate, stalled, counted) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let gated = gated_and_counting(
+            Arc::clone(&gate),
+            Arc::clone(&stalled),
+            Arc::clone(&counted),
+        )
+        .await;
+        h.host.set_link_client(client_for(&gated));
+        let generation = h.host.lock().generation;
+        let host = Arc::clone(&h.host);
+        let pass = tokio::spawn(async move { host.run_background_checks(generation).await });
+        wait_until(|| stalled.load(Order::SeqCst) == 1).await;
+
+        // While the pass waits on `alpha`, race moves from q to p.
+        h.host.set_link_client(client_for(&normal));
+        install_from_link(&h, OTHER_LINK).await;
+        h.host.set_link_client(client_for(&gated));
+        gate.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), pass)
+            .await
+            .expect("the pass ends")
+            .unwrap();
+        assert_eq!(
+            counted.load(Order::SeqCst),
+            0,
+            "the old repository was never requested"
+        );
+        assert_eq!(
+            link_url_of(&summary_of(&h, PLUGIN)).as_deref(),
+            Some(OTHER_LINK)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_automatic_result_cannot_record_after_opt_out_even_if_not_cancelled() {
+        let h = harness();
+        h.host.set_link_client(client_for(
+            &github(vec![("race-v1.0.0", zip_at("1.0.0"))]).await,
+        ));
+        install_from_link(&h, LINK).await;
+        let ticket = h.host.picker_ticket(&h.activation).unwrap();
+        let target = h.host.link_target(ticket, PLUGIN).unwrap();
+        h.host
+            .set_update_checks(&h.activation, PLUGIN, false)
+            .unwrap();
+        let release = ResolvedRelease {
+            tag: "race-v2.0.0".to_owned(),
+            version: "2.0.0".to_owned(),
+            zip_url: String::new(),
+            sha256_url: None,
+        };
+        assert!(h
+            .host
+            .record_check(
+                ticket,
+                &target,
+                Ok(release),
+                0,
+                &CancellationToken::new(),
+                true
+            )
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn overlapping_automatic_checks_stop_when_checks_are_turned_off() {
+        let h = harness();
+        let normal = github(vec![("race-v1.0.0", zip_at("1.0.0"))]).await;
+        h.host.set_link_client(client_for(&normal));
+        install_from_link(&h, LINK).await;
+        let (gate, stalled, counted) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let gated = gated_and_counting(gate, Arc::clone(&stalled), counted).await;
+        h.host.set_link_client(client_for(&gated));
+        let generation = h.host.lock().generation;
+        let host = Arc::clone(&h.host);
+        let pass = tokio::spawn(async move { host.run_background_checks(generation).await });
+        wait_until(|| stalled.load(Order::SeqCst) == 1).await;
+        let host = Arc::clone(&h.host);
+        let toggle =
+            tokio::spawn(
+                async move { host.run_toggled_check(generation, PLUGIN.to_owned()).await },
+            );
+        wait_until(|| stalled.load(Order::SeqCst) == 2).await;
+        h.host
+            .set_update_checks(&h.activation, PLUGIN, false)
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            pass.await.unwrap();
+            assert!(!toggle.await.unwrap());
+        })
+        .await
+        .expect("both checks stop without opening the gate");
+        let summary = summary_of(&h, PLUGIN);
+        assert!(matches!(
+            summary.source,
+            PluginSource::Link {
+                last_checked_at: None,
+                ..
+            }
+        ));
+        assert!(summary.update_available.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn overlapping_automatic_checks_stop_when_the_source_changes() {
+        let h = harness();
+        let normal = serve(|base| {
+            let mut routes = release_routes(base, "o", &[("race-v1.0.0", zip_at("1.0.0"))]);
+            routes.extend(release_routes(
+                base,
+                "p",
+                &[("race-v1.0.0", zip_at("1.0.0"))],
+            ));
+            routes
+        })
+        .await;
+        h.host.set_link_client(client_for(&normal));
+        install_from_link(&h, LINK).await;
+        let (gate, stalled, counted) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let gated = gated_and_counting(gate, Arc::clone(&stalled), counted).await;
+        h.host.set_link_client(client_for(&gated));
+        let generation = h.host.lock().generation;
+        let old_target = h.host.link_target(generation, PLUGIN).unwrap();
+        let host = Arc::clone(&h.host);
+        let pass = tokio::spawn(async move { host.run_background_checks(generation).await });
+        wait_until(|| stalled.load(Order::SeqCst) == 1).await;
+        let host = Arc::clone(&h.host);
+        let toggle =
+            tokio::spawn(
+                async move { host.run_toggled_check(generation, PLUGIN.to_owned()).await },
+            );
+        wait_until(|| stalled.load(Order::SeqCst) == 2).await;
+        h.host.set_link_client(client_for(&normal));
+        install_from_link(&h, OTHER_LINK).await;
+        h.host.set_link_client(client_for(&gated));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            pass.await.unwrap();
+            assert!(!toggle.await.unwrap());
+        })
+        .await
+        .expect("both old-source checks stop without opening the gate");
+        assert!(h
+            .host
+            .automatic_check(generation, &old_target)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(stalled.load(Order::SeqCst), 2);
+        assert_eq!(
+            link_url_of(&summary_of(&h, PLUGIN)).as_deref(),
+            Some(OTHER_LINK)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn turning_checks_off_stops_a_check_already_in_flight() {
+        let h = harness();
+        alpha_and_race_from_q(&h).await;
+        let (gate, stalled, counted) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let gated = gated_and_counting(
+            Arc::clone(&gate),
+            Arc::clone(&stalled),
+            Arc::clone(&counted),
+        )
+        .await;
+        h.host.set_link_client(client_for(&gated));
+        let generation = h.host.lock().generation;
+        let host = Arc::clone(&h.host);
+        let pass = tokio::spawn(async move { host.run_background_checks(generation).await });
+        wait_until(|| stalled.load(Order::SeqCst) == 1).await;
+
+        // Turning `alpha` off ends its waiting request without the gate opening. The pass then goes
+        // on to `race`, which is still on.
+        h.host
+            .set_update_checks(&h.activation, "com.example.alpha", false)
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), pass)
+            .await
+            .expect("the pass ends without the gate")
+            .unwrap();
+        assert_eq!(
+            counted.load(Order::SeqCst),
+            1,
+            "race, still on, was checked"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_same_version_release_with_different_code_is_a_replacement_not_a_record_change() {
+        let h = harness();
+        install_zip_file(&h, "race.zip", &zip_at("1.0.0"));
+        let changed_main = PLUGIN_MAIN.replace("Inbox", "Changed");
+        let base = serve(|base| {
+            release_routes(
+                base,
+                "o",
+                &[(
+                    "race-v1.0.0",
+                    plugin_zip_with_main(PLUGIN, "1.0.0", &changed_main),
+                )],
+            )
+        })
+        .await;
+        h.host.set_link_client(client_for(&base));
+        let preview = h
+            .host
+            .resolve_link(&h.activation, LINK, "req-replace")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(preview.source_change_only, None, "the tree differs");
+        assert!(preview.requires_approval);
+        let ticket = h
+            .host
+            .prepare_install(&h.activation, &preview.preview_id)
+            .unwrap();
+        let text = approval_message(&ticket.preview, ticket.source_change().as_ref());
+        assert!(
+            text.contains(
+                "This replaces the installed files with the release's files. Future updates will come from https://github.com/o/r#race."
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("stay the same"), "{text}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_record_only_change_under_an_opted_out_link_does_not_promise_checks() {
+        let h = harness();
+        let base = serve(|base| {
+            let mut routes = release_routes(
+                base,
+                "o",
+                &[("race-v1.0.0", plugin_zip("com.example.alpha", "1.0.0"))],
+            );
+            routes.extend(release_routes(
+                base,
+                "p",
+                &[("race-v1.0.0", plugin_zip("com.example.alpha", "1.0.0"))],
+            ));
+            routes
+        })
+        .await;
+        h.host.set_link_client(client_for(&base));
+        install_from_link(&h, LINK).await;
+        h.host
+            .set_update_checks(&h.activation, "com.example.alpha", false)
+            .unwrap();
+        let preview = h
+            .host
+            .resolve_link(&h.activation, OTHER_LINK, "req-off")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(preview.source_change_only, Some(true));
+        let ticket = h
+            .host
+            .prepare_install(&h.activation, &preview.preview_id)
+            .unwrap();
+        let text = approval_message(&ticket.preview, ticket.source_change().as_ref());
+        assert!(
+            text.contains(
+                "The installed files stay the same. Future updates will come from https://github.com/p/r#race, but update checks for this plugin stay off."
+            ),
+            "{text}"
+        );
     }
 }

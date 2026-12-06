@@ -23,9 +23,12 @@ use crate::grant::{
     Authenticator, Grant, INDEX_FILE, Index, POINTER_FILE, Pointer, Record, is_tree_hash,
     parse_index, permission_delta,
 };
-use crate::limits::{MAX_PACKED_BYTES, MAX_PENDING_PREVIEWS, PREVIEW_TTL_MILLIS};
+use crate::limits::{MAX_PENDING_PREVIEWS, PREVIEW_TTL_MILLIS};
+use crate::link::{PluginLink, parse_github_link};
 use crate::package::{PackageFile, ValidatedPackage, icon_data_url, validate_files};
-use crate::read::{open_dir_chain, read_bounded_entry, read_folder, read_open_folder, read_zip};
+use crate::read::{
+    open_dir_chain, read_bounded_entry, read_folder, read_open_folder, read_zip, read_zip_reader,
+};
 use peppy_plugin_api::{
     InstallCurrent, InstallKind, InstallPreview, InstallWarning, Permission, PluginManifest,
 };
@@ -33,7 +36,7 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 /// Independently protected current record MACs. Empty bytes are a durable removal tombstone.
@@ -80,6 +83,16 @@ pub struct InstalledEntry {
     /// `false` when the record or its pointer fails authentication, or the installed files no
     /// longer match the grant. Such a plugin needs approval again and is never loaded.
     pub approved: bool,
+    /// Authenticated source, absent for unapproved entries and file sources.
+    pub link: Option<PluginLink>,
+}
+
+/// Source decision committed with an installation.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum InstallSource {
+    #[default]
+    Keep,
+    Link(PluginLink),
 }
 
 /// An installed plugin's files, re-verified against its approved tree hash.
@@ -184,11 +197,8 @@ impl PluginStore {
 
     /// Reads and checks a ZIP package file and returns a single-use preview.
     pub fn preview_zip(&mut self, archive: &Path) -> Result<InstallPreview> {
-        let mut bytes = Vec::new();
-        File::open(archive)?
-            .take(MAX_PACKED_BYTES + 1)
-            .read_to_end(&mut bytes)?;
-        self.preview_zip_bytes(&bytes)
+        let package = validate_files(read_zip_reader(File::open(archive)?)?)?;
+        self.stage_preview(package)
     }
 
     /// Checks ZIP bytes and returns a single-use preview.
@@ -220,6 +230,20 @@ impl PluginStore {
         preview_id: &str,
         before_write: impl FnOnce(),
     ) -> Result<InstalledEntry> {
+        self.install_with_source(preview_id, InstallSource::Keep, before_write)
+    }
+
+    /// Installs code and its source in one authenticated successor transaction.
+    pub fn install_with_source(
+        &mut self,
+        preview_id: &str,
+        source: InstallSource,
+        before_write: impl FnOnce(),
+    ) -> Result<InstalledEntry> {
+        let source = match source {
+            InstallSource::Link(link) => InstallSource::Link(canonical_link(link)?),
+            other => other,
+        };
         let now = self.clock.now_millis();
         self.purge_expired(now);
         let pending = self
@@ -245,8 +269,31 @@ impl PluginStore {
         if current != baseline || self.clock.now_millis() >= expires_at {
             return Err(PackageError::PreviewExpired);
         }
+        let previous_link = installed
+            .as_ref()
+            .and_then(|(record, _)| record.link.clone());
+        let link = match source {
+            InstallSource::Keep => previous_link.clone(),
+            InstallSource::Link(link) => Some(link),
+        };
         if let Some((record, manifest)) = &installed {
             if record.tree_hash == package.tree_hash {
+                if record.link != link {
+                    let mut updated = record.clone();
+                    updated.link = link;
+                    updated.record_version = updated
+                        .record_version
+                        .checked_add(1)
+                        .ok_or_else(|| invalid("record version exhausted"))?;
+                    before_write();
+                    self.commit_record(&id, &updated, &mut index)?;
+                    return Ok(entry_of(
+                        &updated,
+                        manifest.clone(),
+                        icon_data_url(&package),
+                        true,
+                    ));
+                }
                 return Ok(entry_of(
                     record,
                     manifest.clone(),
@@ -277,6 +324,7 @@ impl PluginStore {
             stamp,
             record_version,
         );
+        record.link = link;
         record.install_id = Some(new_preview_id());
         let entry = entry_of(
             &record,
@@ -324,6 +372,62 @@ impl PluginStore {
     /// Turns a plugin on or off without touching its files or grants.
     pub fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<()> {
         self.set_enabled_with(id, enabled, || {})
+    }
+
+    /// Returns the authenticated link for an approved installed plugin.
+    pub fn link(&self, id: &str) -> Result<Option<PluginLink>> {
+        check_plugin_id(id)?;
+        let _lock = lock_shared(&self.binding_dir())?;
+        let index = self.read_index()?;
+        if !index.plugins.contains_key(id) {
+            return Err(PackageError::NotFound);
+        }
+        let (record, _) = self
+            .approved_install(id, &index)
+            .ok_or(PackageError::NotApproved)?;
+        Ok(record.link)
+    }
+
+    fn change_link(
+        &mut self,
+        id: &str,
+        change: impl FnOnce(Option<PluginLink>) -> Result<Option<PluginLink>>,
+    ) -> Result<()> {
+        check_plugin_id(id)?;
+        let _lock = self.write_guard()?;
+        let mut index = self.read_index()?;
+        let (mut record, _) = self.approved_install(id, &index).ok_or_else(|| {
+            if index.plugins.contains_key(id) {
+                PackageError::NotApproved
+            } else {
+                PackageError::NotFound
+            }
+        })?;
+        record.link = change(record.link)?;
+        record.record_version = record
+            .record_version
+            .checked_add(1)
+            .ok_or_else(|| invalid("record version exhausted"))?;
+        self.commit_record(id, &record, &mut index)
+    }
+
+    fn commit_record(&self, id: &str, record: &Record, index: &mut Index) -> Result<()> {
+        let sealed = self.auth.seal_record(record);
+        self.stage_successor(id, Some(sealed.clone()))?;
+        self.anchor_record(id, &sealed)?;
+        checkpoint(Step::AnchorWritten)?;
+        index.plugins.insert(id.to_string(), sealed);
+        self.write_index(index)?;
+        self.clear_successor()
+    }
+
+    /// Changes the update-check setting for an existing link.
+    pub fn set_check_updates(&mut self, id: &str, enabled: bool) -> Result<()> {
+        self.change_link(id, |link| {
+            let mut link = link.ok_or_else(|| invalid("plugin has no link"))?;
+            link.check_updates = enabled;
+            Ok(Some(link))
+        })
     }
 
     /// Runs the callback after guarded recovery and preflight, before the requested mutation.
@@ -439,6 +543,8 @@ impl PluginStore {
             removed,
             requires_approval,
             warnings: warnings_for(&package.manifest),
+            link: None,
+            source_change_only: None,
         };
         let sequence = self.next_sequence;
         self.next_sequence += 1;
@@ -505,6 +611,7 @@ impl PluginStore {
         let sealed = self.auth.seal_record(record);
         self.stage_successor(id, Some(sealed.clone()))?;
         self.anchor_record(id, &sealed)?;
+        checkpoint(Step::AnchorWritten)?;
         index.plugins.insert(id.to_string(), sealed);
         self.write_index(index)?;
         checkpoint(Step::RecordWritten)?;
@@ -889,7 +996,15 @@ fn entry_of(
         },
         icon_data_url,
         approved,
+        link: if approved { record.link.clone() } else { None },
     }
+}
+
+fn canonical_link(link: PluginLink) -> Result<PluginLink> {
+    Ok(PluginLink {
+        url: parse_github_link(&link.url)?.canonical(),
+        check_updates: link.check_updates,
+    })
 }
 
 fn placeholder_manifest(id: &str) -> PluginManifest {
@@ -1063,9 +1178,10 @@ fn new_preview_id() -> String {
 
 #[cfg(test)]
 mod commit_tests {
-    use super::{GrantFreshness, JOURNAL_FILE, PluginStore};
+    use super::{GrantFreshness, InstallSource, JOURNAL_FILE, PluginStore};
     #[cfg(unix)]
     use super::{MAX_INDEX_BYTES, MAX_JOURNAL_BYTES, MAX_POINTER_BYTES};
+    use crate::PluginLink;
     use crate::clock::Clock;
     use crate::commit::{FAIL_AT, Step};
     use serde_json::json;
@@ -1382,7 +1498,7 @@ mod commit_tests {
             let reopened = open(root.path());
             let expected = match step {
                 Step::Staged | Step::VersionPlaced => &old.tree_hash,
-                Step::RecordWritten | Step::PointerSwitched => &new.tree_hash,
+                Step::AnchorWritten | Step::RecordWritten | Step::PointerSwitched => &new.tree_hash,
             };
             let loaded = reopened
                 .load(ID)
@@ -1492,6 +1608,7 @@ mod commit_tests {
         for step in [
             Step::Staged,
             Step::VersionPlaced,
+            Step::AnchorWritten,
             Step::RecordWritten,
             Step::PointerSwitched,
         ] {
@@ -1512,19 +1629,50 @@ mod commit_tests {
                 .preview_folder(&folder(sources.path(), "1.0.0", "old"))
                 .unwrap();
             store.install(&old.preview_id).unwrap();
+            let old_link = PluginLink {
+                url: "https://github.com/a/old#pkg".into(),
+                check_updates: false,
+            };
+            let new_link = PluginLink {
+                url: "https://github.com/a/new#pkg".into(),
+                check_updates: false,
+            };
+            let same = store
+                .preview_folder(&folder(sources.path(), "1.0.0", "old"))
+                .unwrap();
+            store
+                .install_with_source(
+                    &same.preview_id,
+                    InstallSource::Link(old_link.clone()),
+                    || {},
+                )
+                .unwrap();
             let new = store
                 .preview_folder(&folder(sources.path(), "1.1.0", "new"))
                 .unwrap();
             FAIL_AT.with(|armed| armed.set(Some(step)));
-            assert!(store.install(&new.preview_id).is_err());
+            assert!(
+                store
+                    .install_with_source(
+                        &new.preview_id,
+                        InstallSource::Link(new_link.clone()),
+                        || {}
+                    )
+                    .is_err()
+            );
             FAIL_AT.with(|armed| armed.set(None));
             drop(store);
             let reopened = open();
             let expected = match step {
                 Step::Staged | Step::VersionPlaced => &old.tree_hash,
-                Step::RecordWritten | Step::PointerSwitched => &new.tree_hash,
+                Step::AnchorWritten | Step::RecordWritten | Step::PointerSwitched => &new.tree_hash,
             };
             assert_eq!(&reopened.load(ID).unwrap().tree_hash, expected);
+            let expected_link = match step {
+                Step::Staged | Step::VersionPlaced => old_link,
+                Step::AnchorWritten | Step::RecordWritten | Step::PointerSwitched => new_link,
+            };
+            assert_eq!(reopened.list().unwrap()[0].link, Some(expected_link));
         }
     }
 

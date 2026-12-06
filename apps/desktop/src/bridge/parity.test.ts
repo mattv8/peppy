@@ -17,11 +17,12 @@ const NATIVE_ONLY_INTEGRATIONS = [
   "export_diagnostics_log", "get_diagnostics_state", "get_notification_quick_reply",
   "get_notification_sound", "hydrate_media_preview", "launch_progress",
   "notification_reply_recoveries", "open_emoji_picker", "open_external_url",
-  "open_mcp_oauth_redirect", "open_media_viewer", "plugin_action", "plugin_install",
-  "plugin_pick_package", "plugin_reload", "plugin_remove", "plugin_render",
-  "plugin_set_enabled", "plugins_list", "release_notification_reply_restore",
+  "open_mcp_oauth_redirect", "open_media_viewer", "plugin_action", "plugin_cancel_download",
+  "plugin_check_updates", "plugin_fetch_update", "plugin_install", "plugin_pick_package",
+  "plugin_reload", "plugin_remove", "plugin_render", "plugin_resolve_link", "plugin_set_enabled",
+  "plugin_set_update_checks", "plugins_list", "release_notification_reply_restore",
   "set_diagnostics_enabled", "set_notification_quick_reply", "set_notification_sound",
-  "subscribe_drafts", "subscribe_launch_progress",
+  "subscribe_drafts", "subscribe_launch_progress", "subscribe_plugins_changed",
 ];
 
 // Web enrollment and lifecycle APIs are outside the desktop bridge contract.

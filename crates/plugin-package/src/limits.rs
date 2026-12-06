@@ -1,7 +1,7 @@
 //! Package limits from spec §4 and `contracts-plugins.md` §1.
 
 /// Archive size as received (ZIP file bytes).
-pub const MAX_PACKED_BYTES: u64 = 20 * 1024 * 1024;
+pub const MAX_PACKED_BYTES: u64 = 128 * 1024 * 1024;
 /// Files in one package (directories do not count).
 pub const MAX_FILES: usize = 500;
 /// Total unpacked bytes of all files in one package.

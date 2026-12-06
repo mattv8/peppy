@@ -181,6 +181,84 @@ pub async fn plugin_install(
     blocking(move || host.commit_install(approval)).await
 }
 
+/// Resolves a GitHub link and previews its newest release. `None` when the person cancels it.
+#[tauri::command]
+pub async fn plugin_resolve_link(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    url: String,
+    request_id: String,
+) -> BridgeResult<Option<InstallPreview>> {
+    crate::require_main(window.label())?;
+    let operation = admit(&state)?;
+    let session = state.require_session_admitted(&operation).await?;
+    let host = Arc::clone(&state.plugins);
+    let activation = activation(&state, session);
+    host.resolve_link(&activation, &url, &request_id).await
+}
+
+/// Downloads a link plugin's offered (or newest) release as an update. `None` when cancelled.
+#[tauri::command]
+pub async fn plugin_fetch_update(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    id: String,
+    request_id: String,
+) -> BridgeResult<Option<InstallPreview>> {
+    crate::require_main(window.label())?;
+    let operation = admit(&state)?;
+    let session = state.require_session_admitted(&operation).await?;
+    let host = Arc::clone(&state.plugins);
+    let activation = activation(&state, session);
+    host.fetch_update(&activation, &id, &request_id).await
+}
+
+/// Cancels a link request. Unknown and finished requests are ignored.
+#[tauri::command]
+pub async fn plugin_cancel_download(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    request_id: String,
+) -> BridgeResult<()> {
+    crate::require_main(window.label())?;
+    let operation = admit(&state)?;
+    let session = state.require_session_admitted(&operation).await?;
+    let host = Arc::clone(&state.plugins);
+    let activation = activation(&state, session);
+    blocking(move || host.cancel_download(&activation, &request_id)).await
+}
+
+/// **Check now** for a link plugin. Errors are returned to the caller.
+#[tauri::command]
+pub async fn plugin_check_updates(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    id: String,
+) -> BridgeResult<PluginSummary> {
+    crate::require_main(window.label())?;
+    let operation = admit(&state)?;
+    let session = state.require_session_admitted(&operation).await?;
+    let host = Arc::clone(&state.plugins);
+    let activation = activation(&state, session);
+    host.check_updates(&activation, &id).await
+}
+
+/// Turns a link plugin's update checks on or off.
+#[tauri::command]
+pub async fn plugin_set_update_checks(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    id: String,
+    enabled: bool,
+) -> BridgeResult<PluginSummary> {
+    crate::require_main(window.label())?;
+    let operation = admit(&state)?;
+    let session = state.require_session_admitted(&operation).await?;
+    let host = Arc::clone(&state.plugins);
+    let activation = activation(&state, session);
+    blocking(move || host.set_update_checks(&activation, &id, enabled)).await
+}
+
 #[tauri::command]
 pub async fn plugin_set_enabled(
     window: WebviewWindow,

@@ -13,6 +13,7 @@ const plugin = (id: string, overrides: Partial<PluginSummary> = {}): PluginSumma
   installedAt: "2026-12-04T00:00:00.000Z",
   updatedAt: "2026-12-04T00:00:00.000Z",
   treeHash: "a".repeat(64),
+  source: { kind: "file" },
   ...overrides,
 });
 

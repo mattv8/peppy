@@ -93,6 +93,8 @@ pub enum Step {
     Staged,
     /// The new version folder is in place; the record still names the old one.
     VersionPlaced,
+    /// The protected successor has been anchored, before the index is written.
+    AnchorWritten,
     /// The new record is written; the pointer still names the old version.
     RecordWritten,
     /// The pointer names the new version.

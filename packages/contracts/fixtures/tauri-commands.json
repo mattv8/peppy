@@ -472,6 +472,18 @@
     "args": ["request"]
   },
   {
+    "command": "plugin_cancel_download",
+    "args": ["requestId"]
+  },
+  {
+    "command": "plugin_check_updates",
+    "args": ["id"]
+  },
+  {
+    "command": "plugin_fetch_update",
+    "args": ["id", "requestId"]
+  },
+  {
     "command": "plugin_install",
     "args": ["previewId"]
   },
@@ -492,7 +504,15 @@
     "args": ["request"]
   },
   {
+    "command": "plugin_resolve_link",
+    "args": ["requestId", "url"]
+  },
+  {
     "command": "plugin_set_enabled",
+    "args": ["enabled", "id"]
+  },
+  {
+    "command": "plugin_set_update_checks",
     "args": ["enabled", "id"]
   },
   {

@@ -20,6 +20,7 @@ const notes = (state: PluginSummary["state"]): PluginSummary => ({
   installedAt: "2026-12-04T00:00:00.000Z",
   updatedAt: "2026-12-04T00:00:00.000Z",
   treeHash: "d".repeat(64),
+  source: { kind: "file" },
 });
 
 let snapshot: DesktopSnapshot;

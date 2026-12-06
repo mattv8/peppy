@@ -18,6 +18,7 @@ const plugin: PluginSummary = {
   installedAt: "2026-12-04T00:00:00.000Z",
   updatedAt: "2026-12-04T00:00:00.000Z",
   treeHash: "f".repeat(64),
+  source: { kind: "file" },
 };
 
 describe("PluginViewPane", () => {

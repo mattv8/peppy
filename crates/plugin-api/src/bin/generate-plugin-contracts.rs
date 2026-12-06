@@ -85,7 +85,10 @@ fn contracts() -> String {
         InstallWarning::decl(),
         InstallKind::decl(),
         InstallCurrent::decl(),
+        InstallLink::decl(),
         InstallPreview::decl(),
+        PluginSource::decl(),
+        PluginUpdate::decl(),
         PluginSummary::decl(),
     ];
     let body: Vec<String> = declarations.into_iter().map(export).collect();
