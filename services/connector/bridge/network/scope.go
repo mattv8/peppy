@@ -52,6 +52,28 @@ type scopedStore struct {
 	inner     AccountStore
 }
 
+func (s scopedStore) LeaseAccount(ctx context.Context, network, accountID string) (DatabaseLease, error) {
+	if err := checkScope(s.networkID, network); err != nil {
+		return DatabaseLease{}, err
+	}
+	inner, ok := s.inner.(KeyedAccountStore)
+	if !ok {
+		return DatabaseLease{}, errors.New("store does not support database leases")
+	}
+	return inner.LeaseAccount(ctx, network, accountID)
+}
+
+func (s scopedStore) LeasePending(ctx context.Context, network, loginID string) (DatabaseLease, error) {
+	if err := checkScope(s.networkID, network); err != nil {
+		return DatabaseLease{}, err
+	}
+	inner, ok := s.inner.(KeyedAccountStore)
+	if !ok {
+		return DatabaseLease{}, errors.New("store does not support database leases")
+	}
+	return inner.LeasePending(ctx, network, loginID)
+}
+
 func (s scopedStore) OpenAccount(ctx context.Context, network, accountID string) (*sql.DB, error) {
 	if err := checkScope(s.networkID, network); err != nil {
 		return nil, err

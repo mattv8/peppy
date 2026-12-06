@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"sync"
 
 	sqlcipher "github.com/mutecomm/go-sqlcipher/v4"
 )
@@ -23,16 +24,37 @@ var connectionSetup = []string{
 
 // keyedConnector opens SQLCipher connections; each one is keyed before any read.
 type keyedConnector struct {
-	drv  *sqlcipher.SQLiteDriver
-	path string
-	key  []byte
+	mu          sync.RWMutex
+	drv         *sqlcipher.SQLiteDriver
+	path        string
+	key         []byte
+	existing    bool
+	closed      bool
+	connectHook func()
+	closeHook   func()
 }
 
 // Connect opens the file with the raw key in the DSN, which the driver applies
 // before any other statement. Executing PRAGMA key after Open did not reopen reliably.
 // Foreign keys are enforced on every connection; network device stores rely on them.
 func (c *keyedConnector) Connect(context.Context) (driver.Conn, error) {
-	conn, err := c.drv.Open(c.path + "?_pragma_key=" + url.QueryEscape(keyLiteral(c.key)) + "&_foreign_keys=1")
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed {
+		return nil, errors.New("store: connector closed")
+	}
+	if c.connectHook != nil {
+		c.connectHook()
+	}
+	path := c.path
+	if c.existing {
+		path = "file:" + (&url.URL{Path: path}).EscapedPath()
+	}
+	dsn := path + "?_pragma_key=" + url.QueryEscape(keyLiteral(c.key)) + "&_foreign_keys=1"
+	if c.existing {
+		dsn += "&mode=rw"
+	}
+	conn, err := c.drv.Open(dsn)
 	if err != nil {
 		return nil, err
 	}
@@ -44,6 +66,16 @@ func (c *keyedConnector) Connect(context.Context) (driver.Conn, error) {
 }
 
 func (c *keyedConnector) Driver() driver.Driver { return c.drv }
+
+func (c *keyedConnector) close() {
+	if c.closeHook != nil {
+		c.closeHook()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closed = true
+	clear(c.key)
+}
 
 // keyLiteral is SQLCipher's raw-key form for a 32-byte key; no KDF runs.
 func keyLiteral(key []byte) string {
@@ -95,8 +127,34 @@ func verifyOpen(ctx context.Context, db *sql.DB) error {
 
 // handle owns one open keyed database and the key its connector uses.
 type handle struct {
-	db  *sql.DB
-	key []byte
+	db   *sql.DB
+	conn *keyedConnector
+}
+
+// Database owns a pool and its connector key.
+type Database struct {
+	DB   *sql.DB
+	conn *keyedConnector
+	once sync.Once
+	err  error
+}
+
+// OpenDatabase opens an existing database and takes ownership of key.
+func OpenDatabase(path string, key []byte) (*Database, error) {
+	conn := &keyedConnector{drv: &sqlcipher.SQLiteDriver{}, path: path, key: key, existing: true}
+	db := sql.OpenDB(conn)
+	if err := verifyOpen(context.Background(), db); err != nil {
+		_ = db.Close()
+		conn.close()
+		return nil, err
+	}
+	return &Database{DB: db, conn: conn}, nil
+}
+
+// Close closes the pool and clears its key.
+func (d *Database) Close() error {
+	d.once.Do(func() { d.err = d.DB.Close(); d.conn.close() })
+	return d.err
 }
 
 // openKeyed opens (or creates, mode 0600) the database at path with key.
@@ -109,15 +167,15 @@ func openKeyed(ctx context.Context, path string, key []byte) (*handle, error) {
 	db := sql.OpenDB(conn)
 	if err := verifyOpen(ctx, db); err != nil {
 		_ = db.Close()
-		clear(conn.key)
+		conn.close()
 		return nil, err
 	}
-	return &handle{db: db, key: conn.key}, nil
+	return &handle{db: db, conn: conn}, nil
 }
 
 func (h *handle) close() error {
 	err := h.db.Close()
-	clear(h.key)
+	h.conn.close()
 	return err
 }
 

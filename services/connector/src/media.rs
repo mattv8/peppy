@@ -44,6 +44,8 @@ const MAX_ATTEMPTS: i64 = 5;
 /// Waits after failed attempts one to four. The fifth failure is terminal, so no six-hour wait is
 /// ever needed. A failed publish or cleanup reuses the last wait.
 const BACKOFF_MS: [i64; 4] = [60_000, 5 * 60_000, 30 * 60_000, 2 * 60 * 60_000];
+/// Allows the bounded queue to advance past inert rows without consuming retry attempts.
+const INERT_RECHECK_MS: i64 = 2 * 24 * 60 * 60 * 1000;
 /// The due rows of one state, oldest first. The `pending_media_due` index serves the filter.
 pub(crate) const DUE_ROWS_SQL: &str =
     "SELECT message_id, slot, media_ref, network, account_id, media_type, name, byte_size,
@@ -127,6 +129,26 @@ impl Row {
             .and_then(|id| Uuid::parse_str(id).ok())
             .map(AttachmentId)
     }
+
+    fn authorized(&self, runtime: &VaultRuntime) -> Result<bool, CoreError> {
+        let (Some(message), Some(slot)) = (self.message(), self.slot()) else {
+            return Ok(false);
+        };
+        runtime
+            .client
+            .network_media_authorized(message, slot, &self.network, &self.account_id)
+    }
+
+    fn pending(&self, runtime: &VaultRuntime) -> Result<bool, CoreError> {
+        let (Some(message), Some(slot)) = (self.message(), self.slot()) else {
+            return Ok(false);
+        };
+        Ok(self.authorized(runtime)?
+            && runtime
+                .client
+                .network_attachment_slot_state(message, slot)?
+                == Some(NetworkAttachmentState::Pending))
+    }
 }
 
 /// A terminal decision for a slot that no later attempt can change.
@@ -202,8 +224,11 @@ async fn fetch_row<S: MediaSource>(
     row: &Row,
     live: &impl Fn() -> bool,
 ) {
+    if !admit(runtime, row, row.pending(runtime)) {
+        return;
+    }
     let (Some(message), Some(slot)) = (row.message(), row.slot()) else {
-        return delete_row(runtime, row);
+        return;
     };
     // A link from an earlier attempt already holds the sealed bytes: resume at the upload.
     match runtime.client.network_media_link(message, slot) {
@@ -214,7 +239,8 @@ async fn fetch_row<S: MediaSource>(
         Ok(None) => {}
         Err(error) => {
             tracing::warn!(error = %error, "reading the media link failed; will retry");
-            return retry_or_fail(runtime, row);
+            defer(runtime, row, BACKOFF_MS[0]);
+            return;
         }
     }
     let cap = u64::try_from(row.byte_size)
@@ -227,8 +253,8 @@ async fn fetch_row<S: MediaSource>(
         () = cancel.cancelled() => return,
         result = source.fetch_media(&row.network, &row.account_id, &row.media_ref, cap) => result,
     };
-    // A stop that arrived with the result, even in the same poll, decides nothing.
-    if !live() {
+    // A stop or loss of authority that arrived with the result decides nothing.
+    if !live() || !admit(runtime, row, row.pending(runtime)) {
         return;
     }
     let bytes = match fetched {
@@ -305,6 +331,67 @@ async fn upload_rows(runtime: &VaultRuntime, cancel: &CancellationToken, live: &
         tracing::warn!("listing pending uploads failed");
         return;
     };
+    let rows: Vec<_> = rows
+        .into_iter()
+        .filter(|row| {
+            let pending = match row.pending(runtime) {
+                Ok(pending) => pending,
+                Err(error) => {
+                    admit(runtime, row, Err(error));
+                    return false;
+                }
+            };
+            if !pending {
+                let available = match (row.message(), row.slot(), row.owed()) {
+                    (Some(message), Some(slot), Some(owed)) => (|| -> Result<bool, CoreError> {
+                        Ok(row.authorized(runtime)?
+                            && runtime
+                                .client
+                                .network_attachment_slot_state(message, slot)?
+                                == Some(NetworkAttachmentState::Available)
+                            && runtime
+                                .client
+                                .network_media_link(message, slot)?
+                                .is_some_and(|(id, uploaded)| id == owed && uploaded))
+                    })(),
+                    _ => Ok(false),
+                };
+                if admit(runtime, row, available) {
+                    publish_if_descriptor_present(runtime, row);
+                }
+                return false;
+            }
+            let (Some(message), Some(slot), Some(owed)) = (row.message(), row.slot(), row.owed())
+            else {
+                defer_inert(runtime, row);
+                return false;
+            };
+            let linked = runtime
+                .client
+                .network_media_link(message, slot)
+                .map(|link| link.is_some_and(|(id, _)| id == owed));
+            admit(runtime, row, linked)
+        })
+        .collect();
+    if rows.is_empty() {
+        return;
+    }
+    for row in &rows {
+        if row
+            .owed()
+            .is_some_and(|id| !objects.iter().any(|object| object.attachment_id == id))
+        {
+            publish_if_descriptor_present(runtime, row);
+        }
+    }
+    if !rows.iter().any(|row| {
+        admit(runtime, row, row.pending(runtime))
+            && row
+                .owed()
+                .is_some_and(|id| objects.iter().any(|object| object.attachment_id == id))
+    }) {
+        return;
+    }
     let negotiated = tokio::select! {
         biased;
         () = cancel.cancelled() => return,
@@ -325,8 +412,10 @@ async fn upload_rows(runtime: &VaultRuntime, cancel: &CancellationToken, live: &
         if !live() {
             return;
         }
+        if !admit(runtime, row, row.pending(runtime)) {
+            continue;
+        }
         let Some(attachment_id) = row.owed() else {
-            delete_row(runtime, row);
             continue;
         };
         let Some(object) = objects
@@ -334,9 +423,21 @@ async fn upload_rows(runtime: &VaultRuntime, cancel: &CancellationToken, live: &
             .find(|item| item.attachment_id == attachment_id)
         else {
             // Not pending any more. Only a descriptor the core confirms counts as uploaded.
-            publish_if_descriptor_present(runtime, row);
             continue;
         };
+        let (Some(message), Some(slot)) = (row.message(), row.slot()) else {
+            continue;
+        };
+        if !admit(
+            runtime,
+            row,
+            runtime
+                .client
+                .network_media_link(message, slot)
+                .map(|link| link.is_some_and(|(id, _)| id == attachment_id)),
+        ) {
+            continue;
+        }
         let uploaded = tokio::select! {
             biased;
             () = cancel.cancelled() => return,
@@ -346,9 +447,9 @@ async fn upload_rows(runtime: &VaultRuntime, cancel: &CancellationToken, live: &
         let Some(uploaded) = uploaded else {
             return;
         };
-        // A stop that arrived with the upload result publishes nothing. The uploaded object stays
+        // A stop or loss of authority with the upload result publishes nothing. The object stays
         // resumable: the next pass finds it not pending and publishes it.
-        if !live() {
+        if !live() || !admit(runtime, row, row.authorized(runtime)) {
             return;
         }
         match uploaded {
@@ -395,7 +496,7 @@ fn publish_if_descriptor_present(runtime: &VaultRuntime, row: &Row) {
         Ok(_) => retry_or_fail(runtime, row),
         Err(error) => {
             tracing::warn!(error = %error, "reading the slot's upload state failed; kept for a later pass");
-            schedule(runtime, row, &row.state, row.attempts, None);
+            defer(runtime, row, BACKOFF_MS[0]);
         }
     }
 }
@@ -486,6 +587,9 @@ fn publish_rows(runtime: &VaultRuntime, live: &impl Fn() -> bool) {
         }
         match row.publish_state.as_deref().and_then(Publish::from_code) {
             Some(Publish::Available) => {
+                if !admit(runtime, &row, row.authorized(runtime)) {
+                    continue;
+                }
                 settle(
                     runtime,
                     &row,
@@ -494,6 +598,9 @@ fn publish_rows(runtime: &VaultRuntime, live: &impl Fn() -> bool) {
                 );
             }
             Some(Publish::Terminal(terminal)) => {
+                if !admit(runtime, &row, row.authorized(runtime)) {
+                    continue;
+                }
                 resume_terminal(runtime, &row, terminal, row.cleanup_pending, row.owed());
             }
             None => delete_row(runtime, &row),
@@ -591,6 +698,41 @@ fn retry_or_fail(runtime: &VaultRuntime, row: &Row) {
     schedule(runtime, row, &row.state, attempts, None);
 }
 
+/// Temporarily moves an inspected inert row out of the due batch without changing custody or retries.
+fn defer_inert(runtime: &VaultRuntime, row: &Row) {
+    defer(runtime, row, INERT_RECHECK_MS);
+}
+
+fn defer(runtime: &VaultRuntime, row: &Row, delay_ms: i64) {
+    write_state(
+        runtime,
+        "UPDATE pending_media SET next_attempt_ms=?3 WHERE message_id=?1 AND slot=?2 AND state=?4",
+        params![
+            row.message_id,
+            row.slot,
+            now_ms().saturating_add(delay_ms),
+            row.state
+        ],
+        true,
+    );
+}
+
+/// Preserve custody and attempts on a negative or indeterminate core read.
+fn admit(runtime: &VaultRuntime, row: &Row, result: Result<bool, CoreError>) -> bool {
+    match result {
+        Ok(true) => true,
+        Ok(false) => {
+            defer_inert(runtime, row);
+            false
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "reading media authority or link failed; will retry");
+            defer(runtime, row, BACKOFF_MS[0]);
+            false
+        }
+    }
+}
+
 /// Schedules the next attempt. Returns false, after logging, when the write did not commit; the row
 /// then keeps its previous state and attempt count.
 fn schedule(
@@ -639,7 +781,7 @@ fn finish(runtime: &VaultRuntime, row: &Row, terminal: Terminal) {
         Ok(SlotObject::Unlinked) => None,
         Err(error) => {
             tracing::warn!(error = %error, "reading the slot's upload state failed; decision deferred");
-            schedule(runtime, row, &row.state, row.attempts, None);
+            defer(runtime, row, BACKOFF_MS[0]);
             return;
         }
     };

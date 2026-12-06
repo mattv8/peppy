@@ -2191,7 +2191,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   /** Opens Settings at Connected apps, with that network account's sign-in when the person can manage it (UX §9). */
   const openConnectorSignin = (source: { network: string; accountId: string }) => {
     connectorSigninNonce.current += 1;
-    setConnectorSigninRequest({ network: source.network, accountId: source.accountId, nonce: connectorSigninNonce.current });
+    setConnectorSigninRequest({ request: { network: source.network, accountId: source.accountId, nonce: connectorSigninNonce.current }, scope: snapshot?.sessionScopeId });
     setSettingsSectionRequested("connected-apps");
     setActiveView("settings");
   };
@@ -2217,7 +2217,10 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     setActiveView("conversations");
   }, [pluginViewOpen, openPluginView, plugins.loading, plugins.supported]);
   const [settingsSectionRequested, setSettingsSectionRequested] = useState<RequestedSettingsSection>();
-  const [connectorSigninRequest, setConnectorSigninRequest] = useState<ConnectorSigninRequest>();
+  const [connectorSigninRequest, setConnectorSigninRequest] = useState<{ request: ConnectorSigninRequest; scope?: string }>();
+  useEffect(() => {
+    setConnectorSigninRequest(current => current && (current.scope !== snapshot?.sessionScopeId || snapshot?.encryption.state !== "unlocked" || appLock?.locked) ? undefined : current);
+  }, [snapshot?.sessionScopeId, snapshot?.encryption.state, appLock?.locked]);
   const connectorSigninNonce = useRef(0);
   const [notificationAppFilter, setNotificationAppFilter] = useState<string | null>(null);
   const notificationSearchRequestId = useRef(0);
@@ -6987,8 +6990,8 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
                onTypingShare={changeTypingShare}
                diagnostics={hasDiagnosticsBridge(bridge) ? bridge : undefined}
                 requestedSection={settingsSectionRequested}
-                connectorSigninRequest={connectorSigninRequest}
-                onConnectorSigninRequestHandled={nonce => setConnectorSigninRequest(current => current?.nonce === nonce ? undefined : current)}
+                connectorSigninRequest={connectorSigninRequest?.scope === snapshot?.sessionScopeId && snapshot?.encryption.state === "unlocked" && !appLock?.locked ? connectorSigninRequest?.request : undefined}
+                onConnectorSigninRequestHandled={nonce => setConnectorSigninRequest(current => current?.request.nonce === nonce ? undefined : current)}
                 onRequestedSectionConsumed={() => setSettingsSectionRequested(undefined)}
                 onAddDevice={snapshot?.deviceRole === "owner" ? openAddDevice : undefined}
                 onAccountDeleted={result => {

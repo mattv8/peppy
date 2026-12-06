@@ -481,6 +481,48 @@ async fn a_cleanup_whose_local_deletion_ran_finishes_at_open_and_fences_the_pair
 }
 
 #[tokio::test]
+async fn pending_cleanup_rejects_login_after_restart_and_allows_retry() {
+    use peppy_connector::http::{ConnectorService, ServiceError};
+    use peppy_connector::service::ConnectorWorker;
+    use peppy_hosted_api::connectors::ConnectorWorkerLoginStartRequest;
+
+    let root = tempfile::tempdir().unwrap();
+    let config = config(&root);
+    let registry = ConnectorRegistry::open(config.clone(), bridge(&config)).unwrap();
+    let mut manager = EnrollmentManager::new(config.clone());
+    let request = approve(&mut manager, Uuid::new_v4());
+    let (vault, device) = (request.vault_id, request.admission.device_id);
+    registry
+        .complete(&mut manager, request.clone())
+        .await
+        .unwrap();
+    let key = config.state_dir.join("bridge-store.key");
+    fs::create_dir(&key).unwrap();
+    assert!(registry.revoke(&mut manager, vault, device).await.is_err());
+    assert!(registry.complete(&mut manager, request).await.is_err());
+    drop(registry);
+
+    let peer = bridge(&config);
+    let registry = Arc::new(ConnectorRegistry::open(config.clone(), peer.clone()).unwrap());
+    registry.start(CancellationToken::new()).await;
+    let service = ConnectorWorker::new(config, peer, registry.clone());
+    let result = service
+        .login_start(ConnectorWorkerLoginStartRequest {
+            vault_id: vault,
+            device_id: device,
+            network: "whatsapp".into(),
+            flow: "qr".into(),
+        })
+        .await;
+    assert!(
+        matches!(result, Err(ServiceError::Rejected { status, .. }) if status == axum::http::StatusCode::NOT_FOUND)
+    );
+    fs::remove_dir(&key).unwrap();
+    registry.revoke(&mut manager, vault, device).await.unwrap();
+    assert!(registry.is_fenced(vault, device).await);
+}
+
+#[tokio::test]
 async fn start_and_shutdown_join_the_sync_loop() {
     let root = tempfile::tempdir().unwrap();
     let config = config(&root);

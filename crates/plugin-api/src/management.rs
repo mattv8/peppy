@@ -12,6 +12,33 @@ pub enum PluginState {
     NeedsApproval,
 }
 
+/// Where an installed plugin came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind")]
+#[serde(rename_all = "snake_case")]
+#[serde(rename_all_fields = "camelCase")]
+#[serde(deny_unknown_fields)]
+pub enum PluginSource {
+    File,
+    Link {
+        /// Canonical form: `https://github.com/<owner>/<repo>#<package>` (no `.git`).
+        url: String,
+        /// The per-plugin "Check for updates" switch. Default true.
+        check_updates: bool,
+        /// RFC 3339; absent until the first successful check.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        last_checked_at: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PluginUpdate {
+    pub version: String,
+    pub tag: String,
+}
+
 /// Installed plugin as the settings screen shows it. Carries no paths or keys.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -45,6 +72,11 @@ pub struct PluginSummary {
     pub updated_at: String,
     /// 64 lowercase hex characters: SHA-256 over sorted path and content.
     pub tree_hash: String,
+    pub source: PluginSource,
+    /// None when checks are off or nothing newer is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub update_available: Option<PluginUpdate>,
 }
 
 /// Permissions, origins or contribution keys that a new or updated plugin adds or removes.
@@ -110,4 +142,22 @@ pub struct InstallPreview {
     pub requires_approval: bool,
     /// Always includes `unsigned`.
     pub warnings: Vec<InstallWarning>,
+    /// The release a link preview came from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub link: Option<InstallLink>,
+    /// `Some(true)` only when the verified tree is identical to the installed one and only the
+    /// recorded source changes: a record-only commit that leaves the installed files as they are.
+    /// Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source_change_only: Option<bool>,
+}
+
+/// The release a link preview came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InstallLink {
+    pub url: String,
+    pub tag: String,
 }

@@ -168,6 +168,12 @@ export const tauriBridge: DesktopBridge = {
   plugin_remove: id => invoke("plugin_remove", { id }),
   plugin_render: request => invoke("plugin_render", { request }),
   plugin_action: request => invoke("plugin_action", { request }),
+  plugin_resolve_link: (url, requestId) => invoke("plugin_resolve_link", { url, requestId }),
+  plugin_fetch_update: (id, requestId) => invoke("plugin_fetch_update", { id, requestId }),
+  plugin_cancel_download: requestId => invoke("plugin_cancel_download", { requestId }),
+  plugin_check_updates: id => invoke("plugin_check_updates", { id }),
+  plugin_set_update_checks: (id, enabled) => invoke("plugin_set_update_checks", { id, enabled }),
+  subscribe_plugins_changed: listener => subscribeWindowEvent("peppy://plugins-changed", () => listener()),
   connectors_status: () => invoke("connectors_status"),
   connector_enable: () => invoke("connector_enable"),
   connector_disable: () => invoke("connector_disable"),
@@ -495,6 +501,12 @@ export const MISSING_HOST_METHOD_NAMES = [
   "plugin_remove",
   "plugin_render",
   "plugin_action",
+  "plugin_resolve_link",
+  "plugin_fetch_update",
+  "plugin_cancel_download",
+  "plugin_check_updates",
+  "plugin_set_update_checks",
+  "subscribe_plugins_changed",
   "connectors_status",
   "connector_enable",
   "connector_disable",
@@ -505,7 +517,7 @@ export const MISSING_HOST_METHOD_NAMES = [
   "connector_accounts",
   "connector_logout",
 ] as const satisfies readonly (keyof DesktopBridge)[];
-export const missingHostBridge: DesktopBridge = Object.fromEntries(MISSING_HOST_METHOD_NAMES.map(key => [key, key === "subscribe" || key === "subscribe_maximize_button_hover" || key === "subscribe_drafts" || key === "subscribe_typing" || key === "subscribe_lifecycle" || key === "subscribe_lifecycle_finished" ? (() => () => undefined) : missingHost(key)])) as unknown as DesktopBridge;
+export const missingHostBridge: DesktopBridge = Object.fromEntries(MISSING_HOST_METHOD_NAMES.map(key => [key, key === "subscribe" || key === "subscribe_maximize_button_hover" || key === "subscribe_drafts" || key === "subscribe_plugins_changed" || key === "subscribe_typing" || key === "subscribe_lifecycle" || key === "subscribe_lifecycle_finished" ? (() => () => undefined) : missingHost(key)])) as unknown as DesktopBridge;
 /** Fixtures are development/test-only and are never chosen after a native error. */
 export let bridge: DesktopBridge = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window ? tauriBridge : (import.meta.env.DEV || import.meta.env.MODE === "test" ? fixtureBridge : missingHostBridge);
 

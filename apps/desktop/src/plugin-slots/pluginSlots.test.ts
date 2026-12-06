@@ -27,6 +27,7 @@ function plugin(overrides: Partial<PluginSummary> & Pick<PluginSummary, "id">): 
     installedAt: "2026-12-01T00:00:00Z",
     updatedAt: "2026-12-01T00:00:00Z",
     treeHash: "a".repeat(64),
+    source: { kind: "file" },
     ...overrides,
   };
 }

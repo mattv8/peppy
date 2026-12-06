@@ -6,10 +6,11 @@ import (
 	"errors"
 	"log"
 
+	"github.com/mattv8/peppy/services/connector/bridge/network"
 	"github.com/mattv8/peppy/services/connector/bridge/protocol"
 )
 
-var errMediaTooLarge = errors.New("media exceeds the requested size")
+var errMediaTooLarge = network.ErrMediaTooLarge
 
 // mediaSink turns a network's byte writes into contiguous media_chunk frames. Each frame carries
 // at most protocol.MediaChunkMaxBytes decoded bytes, and the total never passes max.
@@ -52,25 +53,41 @@ func (s *session) startMedia(body protocol.MediaFetch) {
 		return
 	}
 	key := string(body.FetchID)
-	s.mu.Lock()
-	if _, dup := s.fetches[key]; dup {
-		s.mu.Unlock()
-		s.replyMediaError(body.FetchID, "duplicate_fetch")
+	ctx, cancel, code := s.reserveFetch(key, body)
+	if code != "" {
+		s.replyMediaError(body.FetchID, code)
 		return
 	}
-	if len(s.fetches) >= protocol.MaxMediaFetches {
-		s.mu.Unlock()
-		s.replyMediaError(body.FetchID, "too_many_fetches")
-		return
+	go s.runMedia(ctx, cancel, key, network, body)
+}
+
+// reserveFetch records a fetch and returns its context. It returns the refusal code instead when the
+// session is closing or the fetch is refused.
+func (s *session) reserveFetch(key string, body protocol.MediaFetch) (context.Context, context.CancelFunc, string) {
+	s.admitMu.Lock()
+	defer s.admitMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, dup := s.fetches[key]
+	account := accountKey{network: body.Network, id: body.AccountID}
+	switch {
+	case s.closing:
+		return nil, nil, "busy"
+	case dup:
+		return nil, nil, "duplicate_fetch"
+	case len(s.fetches) >= protocol.MaxMediaFetches:
+		return nil, nil, "too_many_fetches"
+	case !s.accountWork.admit(account):
+		return nil, nil, "busy"
 	}
 	ctx, cancel := context.WithCancel(s.ctx)
 	s.fetches[key] = cancel
-	s.mu.Unlock()
-	go s.runMedia(ctx, cancel, key, network, body)
+	return ctx, cancel, ""
 }
 
 // runMedia drives one fetch to its terminal frame. A cancelled fetch sends nothing more.
 func (s *session) runMedia(ctx context.Context, cancel context.CancelFunc, key string, network Network, body protocol.MediaFetch) {
+	defer s.accountWork.finish(accountKey{network: body.Network, id: body.AccountID})
 	defer func() {
 		s.mu.Lock()
 		delete(s.fetches, key)

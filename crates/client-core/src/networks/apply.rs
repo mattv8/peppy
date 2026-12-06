@@ -93,7 +93,7 @@ fn capability(
          ON CONFLICT(device_id) DO UPDATE SET version=excluded.version,key_epoch=excluded.key_epoch,\
          producer_sequence=excluded.producer_sequence \
          WHERE excluded.key_epoch > network_capabilities.key_epoch \
-         OR (excluded.key_epoch = network_capabilities.key_epoch AND excluded.producer_sequence > network_capabilities.producer_sequence)",
+         OR (excluded.key_epoch = network_capabilities.key_epoch AND excluded.version >= network_capabilities.version AND excluded.producer_sequence > network_capabilities.producer_sequence)",
         params![device, payload.version, key_epoch, sequence],
     )?;
     Ok(Outcome::Applied)
@@ -220,6 +220,14 @@ fn message(
     else {
         return Ok(Outcome::Invalid);
     };
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM network_messages WHERE message_id=?)",
+        [payload.message_id.to_string()],
+        |row| row.get(0),
+    )?;
+    if exists {
+        return Ok(Outcome::Ignored);
+    }
     let mut stored = Vec::with_capacity(payload.attachments.len());
     for attachment in &payload.attachments {
         if let Some(descriptor) = &attachment.attachment
@@ -857,6 +865,32 @@ mod tests {
     }
 
     #[test]
+    fn capability_versions_are_epoch_scoped_and_cannot_downgrade() {
+        let f = fixture();
+        let device = DeviceId::new();
+        let cap = |version| {
+            PrivatePayload::NetworkRecordsCapability(NetworkRecordsCapability { version })
+        };
+        let waiting = || {
+            f.client
+                .network_capability_status(&[device])
+                .unwrap()
+                .waiting_devices
+        };
+        assert_eq!(f.apply(cap(1), device, 1), Outcome::Applied);
+        assert_eq!(waiting(), vec![device]);
+        assert_eq!(f.apply(cap(2), device, 2), Outcome::Applied);
+        assert!(waiting().is_empty());
+        assert_eq!(f.apply(cap(1), device, 3), Outcome::Applied);
+        assert!(waiting().is_empty());
+        assert_eq!(f.apply_at(cap(1), device, 4, 2, false), Outcome::Applied);
+        assert_eq!(waiting(), vec![device]);
+        assert_eq!(f.apply_at(cap(2), device, 5, 1, false), Outcome::Applied);
+        assert_eq!(waiting(), vec![device]);
+        assert_eq!(f.apply(cap(3), device, 6), Outcome::Invalid);
+    }
+
+    #[test]
     fn records_before_their_registration_are_quarantined_and_never_authorized_retroactively() {
         let f = fixture();
         let desktop = DeviceId::new();
@@ -1123,6 +1157,65 @@ mod tests {
             Outcome::Applied
         );
         assert!(f.client.pending_banner_candidates(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn duplicate_message_does_not_store_fresh_media() {
+        let f = fixture();
+        let desktop = DeviceId::new();
+        let connector = DeviceId::new();
+        f.apply(registration(connector, &["whatsapp"], false, 1), desktop, 1);
+        let conv = conversation("chat", "Alice", 20);
+        let original = message(&conv, "m1");
+        assert_eq!(
+            f.apply(
+                PrivatePayload::NetworkMessage(original.clone()),
+                connector,
+                2
+            ),
+            Outcome::Applied
+        );
+        let mut duplicate = original;
+        duplicate.body = "replacement".into();
+        duplicate
+            .attachments
+            .push(crate::networks::payload::NetworkAttachment {
+                slot: 0,
+                attachment: Some(crate::media::MediaDescriptor {
+                    attachment_id: peppy_domain::AttachmentId::new(),
+                    remote_object_id: Uuid::new_v4().to_string(),
+                    media_type: "image/jpeg".into(),
+                    display_name: "photo.jpg".into(),
+                    plaintext_bytes: 42,
+                    ciphertext_bytes: 64,
+                    ciphertext_sha256: "ab".repeat(32),
+                    stream_version: crate::media::STREAM_VERSION,
+                    file_key: [7; 32],
+                }),
+                media_type: "image/jpeg".into(),
+                name: "photo.jpg".into(),
+                byte_size: 42,
+                state: crate::networks::payload::NetworkAttachmentState::Available,
+            });
+        assert_eq!(
+            f.apply(
+                PrivatePayload::NetworkMessage(duplicate.clone()),
+                connector,
+                3
+            ),
+            Outcome::Ignored
+        );
+        assert_eq!(f.text("SELECT body FROM network_messages"), "hi");
+        assert_eq!(f.count("SELECT COUNT(*) FROM attachments"), 0);
+        assert_eq!(f.count("SELECT COUNT(*) FROM network_attachment_refs"), 0);
+        assert!(f.client.pending_downloads().unwrap().is_empty());
+        let mut fresh = message(&conv, "m2");
+        fresh.attachments = duplicate.attachments;
+        assert_eq!(
+            f.apply(PrivatePayload::NetworkMessage(fresh), connector, 4),
+            Outcome::Applied
+        );
+        assert_eq!(f.client.pending_downloads().unwrap().len(), 1);
     }
 
     #[test]

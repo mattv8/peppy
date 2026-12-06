@@ -189,6 +189,11 @@ const COMMANDS: &[&str] = &[
     "plugin_remove",
     "plugin_render",
     "plugin_action",
+    "plugin_resolve_link",
+    "plugin_fetch_update",
+    "plugin_cancel_download",
+    "plugin_check_updates",
+    "plugin_set_update_checks",
 ];
 
 fn main() {

@@ -205,6 +205,25 @@ impl ConnectorRegistry {
         })
     }
 
+    /// Serialize login admission and its socket write with the durable revoke transition.
+    pub(crate) async fn admit_login<T, F: std::future::Future<Output = T>>(
+        &self,
+        vault_id: Uuid,
+        device_id: Uuid,
+        operation: impl FnOnce(Arc<VaultRuntime>) -> F,
+    ) -> Option<T> {
+        let state = self.state.lock().await;
+        let binding = state.record.binding?;
+        if binding.vault_id != vault_id
+            || binding.device_id != device_id
+            || binding.cleanup_pending
+            || state.bound.is_none()
+        {
+            return None;
+        }
+        Some(operation(state.bound.clone()?).await)
+    }
+
     /// Whether a pair was revoked and is refused for binding.
     pub async fn is_fenced(&self, vault_id: Uuid, device_id: Uuid) -> bool {
         is_fenced_in(&self.state.lock().await.record, vault_id, device_id)
@@ -233,6 +252,13 @@ impl ConnectorRegistry {
             && bound.vault_id().0 == vault_id
             && bound.device_id().0 == device_id
         {
+            if state
+                .record
+                .binding
+                .is_some_and(|binding| binding.cleanup_pending)
+            {
+                return Err(RuntimeError::NotFound.into());
+            }
             return Ok(bound);
         }
         if state.bound.is_some() || state.record.binding.is_some() {
@@ -405,8 +431,15 @@ impl ConnectorRegistry {
     }
 
     /// Spawns the sync loop and binds the sink. Does nothing before `start`, after `shutdown`,
-    /// without a bound runtime, or while a loop is running.
+    /// during pending cleanup, without a bound runtime, or while a loop is running.
     async fn start_run_locked(&self, state: &mut RegistryState) {
+        if state
+            .record
+            .binding
+            .is_some_and(|binding| binding.cleanup_pending)
+        {
+            return;
+        }
         let (Some(parent), None, Some(runtime)) =
             (state.stop.clone(), state.run.as_ref(), state.bound.clone())
         else {

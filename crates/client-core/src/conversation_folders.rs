@@ -85,6 +85,24 @@ impl Client {
         conversation_id: ConversationId,
         folder: ConversationFolder,
     ) -> Result<(), Error> {
+        self.set_conversation_folder_scoped(conversation_id, folder, true)
+    }
+
+    /// Set a folder only when carrier messages establish the conversation.
+    pub fn set_carrier_conversation_folder(
+        &self,
+        conversation_id: ConversationId,
+        folder: ConversationFolder,
+    ) -> Result<(), Error> {
+        self.set_conversation_folder_scoped(conversation_id, folder, false)
+    }
+
+    fn set_conversation_folder_scoped(
+        &self,
+        conversation_id: ConversationId,
+        folder: ConversationFolder,
+        include_networks: bool,
+    ) -> Result<(), Error> {
         let mut guard = self.lock()?;
         ensure_recovery_complete(&guard)?;
         let (conn, ctx) = guard.parts();
@@ -96,8 +114,8 @@ impl Client {
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let archived_through_ms: Option<i64> = tx.query_row(
-            "SELECT MAX(t) FROM (SELECT sort_at_ms AS t FROM messages WHERE effective_conversation_id=?1 UNION ALL SELECT sent_at_ms FROM network_messages WHERE conversation_id=?1)",
-            [conversation_id.to_string()],
+            "SELECT MAX(t) FROM (SELECT sort_at_ms AS t FROM messages WHERE effective_conversation_id=?1 UNION ALL SELECT sent_at_ms FROM network_messages WHERE conversation_id=?1 AND ?2)",
+            params![conversation_id.to_string(), include_networks],
             |row| row.get(0),
         )?;
         let Some(archived_through_ms) = archived_through_ms else {
@@ -268,6 +286,7 @@ mod tests {
 
         let seal_plain = |plain: Vec<u8>, sequence| {
             let mut envelope = Envelope {
+                owner_only: false,
                 protocol_version: PROTOCOL_VERSION,
                 envelope_id: EnvelopeId::new(),
                 command_id: None,
@@ -389,6 +408,7 @@ mod tests {
             .unlock(&profile, &header, "correct horse battery staple")
             .unwrap();
         let mut envelope = Envelope {
+            owner_only: false,
             protocol_version: PROTOCOL_VERSION,
             envelope_id: EnvelopeId::new(),
             command_id: None,
@@ -482,6 +502,7 @@ mod tests {
             .unlock(&profile, &header, "correct horse battery staple")
             .unwrap();
         let mut envelope = Envelope {
+            owner_only: false,
             protocol_version: PROTOCOL_VERSION,
             envelope_id: EnvelopeId::new(),
             command_id: None,
@@ -617,6 +638,7 @@ mod tests {
         let mut envelopes = Vec::new();
         for (index, mut body) in bodies.into_iter().enumerate() {
             let mut envelope = Envelope {
+                owner_only: false,
                 protocol_version: PROTOCOL_VERSION,
                 envelope_id: EnvelopeId::new(),
                 command_id: None,
@@ -918,6 +940,7 @@ mod tests {
                 .unwrap();
             for sequence in 1..=2 {
                 let mut envelope = Envelope {
+                    owner_only: false,
                     protocol_version: PROTOCOL_VERSION,
                     envelope_id: EnvelopeId::new(),
                     command_id: None,
@@ -1003,6 +1026,7 @@ mod tests {
                 .unlock(&profile, &header, "correct horse battery staple")
                 .unwrap();
             let mut envelope = Envelope {
+                owner_only: false,
                 protocol_version: PROTOCOL_VERSION,
                 envelope_id: EnvelopeId::new(),
                 command_id: None,
@@ -1128,6 +1152,7 @@ mod tests {
             .conversation_id;
 
         let mut envelope = Envelope {
+            owner_only: false,
             protocol_version: PROTOCOL_VERSION,
             envelope_id: EnvelopeId::new(),
             command_id: None,

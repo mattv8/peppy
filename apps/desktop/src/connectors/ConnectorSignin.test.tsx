@@ -5,11 +5,49 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import QRCode from "qrcode";
 import { bridge } from "../bridge/bridge";
 import { ConnectorSignin } from "./ConnectorSignin";
+import { linkRiskNotice } from "./connectorDisplay";
 
 // The QR encoder is stubbed: the tests assert the data it is given and the accessible label, never canvas pixels.
 vi.mock("qrcode", () => ({ default: { toCanvas: vi.fn(() => Promise.resolve()) } }));
 
-const network = { id: "whatsapp", name: "WhatsApp" };
+const network = { id: "fake", name: "WhatsApp" };
+
+it("requires acceptance before starting WhatsApp sign-in", async () => {
+  const start = vi.spyOn(bridge, "connector_login_start").mockImplementation(() => new Promise(() => {}));
+  const { container } = render(<ConnectorSignin network={{ id: "whatsapp", name: "WhatsApp" }} opener={createRef<HTMLElement>()} onSignedIn={vi.fn()} onClose={vi.fn()} />);
+  expect(container.querySelector('[data-signin-step="notice"]')).not.toBeNull();
+  expect(document.getElementById("connector-signin-notice-text")).toHaveTextContent(linkRiskNotice("whatsapp")!.body);
+  expect(start).not.toHaveBeenCalled();
+  expect(document.getElementById("connector-signin-title")).toHaveFocus();
+  expect(document.getElementById("connector-signin")).toHaveAttribute("aria-describedby", "connector-signin-notice-title connector-signin-notice-text");
+  act(() => (document.getElementById("connector-signin-notice-continue") as HTMLButtonElement).click());
+  expect(document.getElementById("connector-signin-title")).toHaveFocus();
+  expect(start).toHaveBeenCalledTimes(1);
+});
+
+it("does not start or cancel when dismissing a reauthentication notice", () => {
+  const start = vi.spyOn(bridge, "connector_login_start");
+  const cancel = vi.spyOn(bridge, "connector_login_cancel");
+  const onClose = vi.fn();
+  const account = { accountId: "a", network: "whatsapp", displayName: "Alice", state: "bad_credentials" } as NonNullable<React.ComponentProps<typeof ConnectorSignin>["reauthAccount"]>;
+  render(<ConnectorSignin network={{ id: "whatsapp", name: "WhatsApp" }} reauthAccount={account} opener={createRef<HTMLElement>()} onSignedIn={vi.fn()} onClose={onClose} />);
+  expect(document.getElementById("connector-signin-body")).toHaveAttribute("data-signin-step", "notice");
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(onClose).toHaveBeenCalledOnce();
+  expect(start).not.toHaveBeenCalled();
+  expect(cancel).not.toHaveBeenCalled();
+});
+
+it("does not repeat the notice when retrying a failed sign-in", async () => {
+  const start = vi.spyOn(bridge, "connector_login_start").mockRejectedValue(new Error("failed"));
+  render(<ConnectorSignin network={{ id: "whatsapp", name: "WhatsApp" }} opener={createRef<HTMLElement>()} onSignedIn={vi.fn()} onClose={vi.fn()} />);
+  fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+  await flush();
+  fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+  await flush();
+  expect(start).toHaveBeenCalledTimes(2);
+  expect(document.getElementById("connector-signin-body")).toHaveAttribute("data-signin-step", "failed");
+});
 
 /** A relay response the test releases by hand, so the poll loop never races real time. */
 function deferred<T>() {
@@ -43,6 +81,19 @@ afterEach(() => {
 });
 
 describe("ConnectorSignin", () => {
+  it("does not cancel a late start against a replacement session after unmount", async () => {
+    const started = deferred<{ loginId: string }>();
+    vi.spyOn(bridge, "connector_login_start").mockImplementation(() => started.promise);
+    const cancel = vi.spyOn(bridge, "connector_login_cancel").mockResolvedValue(undefined);
+    let current = true;
+    const view = render(<ConnectorSignin network={network} opener={createRef<HTMLElement>()} onSignedIn={vi.fn()} onClose={vi.fn()} isCurrent={() => current} />);
+    fireEvent.click(view.getByRole("button", { name: "Cancel" }));
+    current = false;
+    view.unmount();
+    started.resolve({ loginId: "login-late" });
+    await flush();
+    expect(cancel).not.toHaveBeenCalled();
+  });
   it("draws the QR step on a canvas and completes when the relay reports the account", async () => {
     const expiresAt = new Date(Date.now() + 60_000).toISOString();
     const completion = deferred<{ steps: { seq: number; step: { type: "complete"; accountId: string; displayName: string } }[] }>();
@@ -92,6 +143,7 @@ describe("ConnectorSignin", () => {
     const { container, getByRole } = render(
       <ConnectorSignin network={{ id: "whatsapp", name: "WhatsApp", loginFlows: flows }} opener={createRef<HTMLElement | null>() as { current: HTMLElement | null }} onSignedIn={vi.fn()} onClose={vi.fn()} />,
     );
+    fireEvent.click(getByRole("button", { name: "Continue" }));
     await flush();
 
     expect(container.querySelector("#connector-signin-body")).toHaveAttribute("data-signin-step", "choose");
@@ -110,9 +162,9 @@ describe("ConnectorSignin", () => {
     { flows: [{ id: "code", kind: "code" as const, label: "Phone" }], expected: "code" },
   ])("starts $expected directly when no choice is needed", async ({ flows, expected }) => {
     const start = vi.spyOn(bridge, "connector_login_start").mockImplementation(() => deferred<{ loginId: string }>().promise);
-    render(<ConnectorSignin network={{ id: "whatsapp", name: "WhatsApp", loginFlows: flows }} opener={createRef<HTMLElement | null>() as { current: HTMLElement | null }} onSignedIn={vi.fn()} onClose={vi.fn()} />);
+    render(<ConnectorSignin network={{ id: "fake", name: "WhatsApp", loginFlows: flows }} opener={createRef<HTMLElement | null>() as { current: HTMLElement | null }} onSignedIn={vi.fn()} onClose={vi.fn()} />);
     await flush();
-    expect(start).toHaveBeenCalledWith({ network: "whatsapp", flow: expected });
+    expect(start).toHaveBeenCalledWith({ network: "fake", flow: expected });
     expect(screen.queryByRole("group", { name: "How do you want to sign in?" })).not.toBeInTheDocument();
   });
 
@@ -125,6 +177,7 @@ describe("ConnectorSignin", () => {
     const { container } = render(
       <ConnectorSignin network={{ id: "whatsapp", name: "WhatsApp", loginFlows: flows }} opener={createRef<HTMLElement | null>() as { current: HTMLElement | null }} onSignedIn={vi.fn()} onClose={vi.fn()} />,
     );
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
     await flush();
 
     const list = container.querySelector("#connector-signin-flow-options");

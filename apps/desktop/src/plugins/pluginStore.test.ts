@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { PluginActionRequest, PluginSummary, PluginSurfaceRequest } from "@peppy/generated/plugins";
+import type { InstallPreview, PluginActionRequest, PluginSummary, PluginSurfaceRequest } from "@peppy/generated/plugins";
 import { createPluginStore, type PluginBridge } from "./pluginStore";
 
 const summary = (id: string, overrides: Partial<PluginSummary> = {}): PluginSummary => ({
@@ -13,6 +13,7 @@ const summary = (id: string, overrides: Partial<PluginSummary> = {}): PluginSumm
   installedAt: "2026-12-04T00:00:00.000Z",
   updatedAt: "2026-12-04T00:00:00.000Z",
   treeHash: "a".repeat(64),
+  source: { kind: "file" },
   ...overrides,
 });
 
@@ -192,5 +193,179 @@ describe("createPluginStore request context", () => {
     expect(plugin_action.mock.calls[0][0]).toMatchObject({ locale: "de-DE", theme: "dark" });
     document.documentElement.className = "";
     vi.unstubAllGlobals();
+  });
+});
+
+describe("createPluginStore links and updates", () => {
+  const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+  const linkSummary = (id: string, overrides: Partial<PluginSummary> = {}): PluginSummary => ({
+    ...summary(id),
+    source: { kind: "link", url: "https://github.com/mattv8/peppy-plugins#whatsapp", checkUpdates: true },
+    ...overrides,
+  });
+
+  it("cancels a link download with the request id it sent, and resolves null", async () => {
+    const download = deferred<InstallPreview | null>();
+    const plugin_resolve_link = vi.fn((_url: string, _requestId: string) => download.promise);
+    const plugin_cancel_download = vi.fn(async (_requestId: string) => undefined);
+    const store = createPluginStore(() => ({ plugin_resolve_link, plugin_cancel_download }));
+    const controller = new AbortController();
+    const pending = store.resolveLink("https://github.com/mattv8/peppy-plugins#whatsapp", controller.signal);
+    const requestId = plugin_resolve_link.mock.calls[0][1];
+    expect(requestId).toMatch(UUID);
+    controller.abort();
+    await expect(pending).resolves.toBeNull();
+    expect(plugin_cancel_download).toHaveBeenCalledWith(requestId);
+    download.resolve({ previewId: "late", kind: "new" } as unknown as InstallPreview);
+  });
+
+  it("cancels a fetchUpdate download with the request id it sent, and resolves null", async () => {
+    const download = deferred<InstallPreview | null>();
+    const plugin_fetch_update = vi.fn((_id: string, _requestId: string) => download.promise);
+    const plugin_cancel_download = vi.fn(async (_requestId: string) => undefined);
+    const store = createPluginStore(() => ({ plugin_fetch_update, plugin_cancel_download }));
+    const controller = new AbortController();
+    const pending = store.fetchUpdate("pro.peppy.whatsapp", controller.signal);
+    const requestId = plugin_fetch_update.mock.calls[0][1];
+    controller.abort();
+    await expect(pending).resolves.toBeNull();
+    expect(plugin_fetch_update).toHaveBeenCalledWith("pro.peppy.whatsapp", requestId);
+    expect(plugin_cancel_download).toHaveBeenCalledWith(requestId);
+  });
+
+  it("resolves a link preview when no abort happened", async () => {
+    const preview = { previewId: "p-1", kind: "new", link: { url: "https://github.com/mattv8/peppy-plugins#whatsapp", tag: "whatsapp-v0.3.0" } } as unknown as InstallPreview;
+    const store = createPluginStore(() => ({ plugin_resolve_link: async () => preview }));
+    await expect(store.resolveLink("https://github.com/mattv8/peppy-plugins#whatsapp", new AbortController().signal)).resolves.toBe(preview);
+  });
+
+  it("rejects a link result that arrives after the session changed", async () => {
+    const download = deferred<InstallPreview | null>();
+    const store = createPluginStore(() => ({ plugin_resolve_link: () => download.promise }));
+    const pending = store.resolveLink("https://github.com/mattv8/peppy-plugins#whatsapp", new AbortController().signal);
+    store.invalidate();
+    download.resolve({ previewId: "old-session", kind: "new" } as unknown as InstallPreview);
+    await expect(pending).rejects.toMatchObject({ code: "stale" });
+  });
+
+  it("rejects an update result that arrives after the session changed", async () => {
+    const download = deferred<InstallPreview | null>();
+    const store = createPluginStore(() => ({ plugin_fetch_update: () => download.promise }));
+    const pending = store.fetchUpdate("pro.peppy.whatsapp", new AbortController().signal);
+    store.invalidate();
+    download.resolve(null);
+    await expect(pending).rejects.toMatchObject({ code: "stale" });
+  });
+
+  it("rejects link and update calls on a host without them", async () => {
+    const store = createPluginStore(() => ({}));
+    await expect(store.resolveLink("https://github.com/a/b#c", new AbortController().signal)).rejects.toMatchObject({ code: "unsupported" });
+    await expect(store.fetchUpdate("p", new AbortController().signal)).rejects.toMatchObject({ code: "unsupported" });
+    await expect(store.checkUpdates("p")).rejects.toMatchObject({ code: "unsupported" });
+    await expect(store.setUpdateChecks("p", false)).rejects.toMatchObject({ code: "unsupported" });
+  });
+
+  it("reloads the list when a plugins-changed event fires, and stops listening when unwatched", async () => {
+    let fire: () => void = () => undefined;
+    const unsubscribe = vi.fn();
+    const plugins_list = vi.fn(async () => [linkSummary("pro.peppy.whatsapp", { updateAvailable: { version: "0.3.0", tag: "whatsapp-v0.3.0" } })]);
+    const store = createPluginStore(() => ({
+      plugins_list,
+      subscribe_plugins_changed: listener => {
+        fire = listener;
+        return unsubscribe;
+      },
+    }));
+    const stop = store.watchChanges();
+    fire();
+    expect(plugins_list).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(store.getState().plugins[0]?.updateAvailable).toEqual({ version: "0.3.0", tag: "whatsapp-v0.3.0" }));
+    stop();
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns a no-op watch on a host without the plugins-changed event", () => {
+    const store = createPluginStore(() => ({ plugins_list: async () => [] }));
+    expect(() => store.watchChanges()()).not.toThrow();
+  });
+
+  it("upserts the summary from setUpdateChecks, clearing the update when checks are off", async () => {
+    const store = createPluginStore(() => ({
+      plugins_list: async () => [linkSummary("pro.peppy.whatsapp", { updateAvailable: { version: "0.3.0", tag: "whatsapp-v0.3.0" } }), summary("a.one")],
+      plugin_set_update_checks: vi.fn(async (id: string) => linkSummary(id, { source: { kind: "link", url: "https://github.com/mattv8/peppy-plugins#whatsapp", checkUpdates: false } })),
+    }));
+    await store.refresh();
+    await store.setUpdateChecks("pro.peppy.whatsapp", false);
+    const [whatsapp, other] = store.getState().plugins;
+    expect(whatsapp).toMatchObject({ id: "pro.peppy.whatsapp", source: { kind: "link", checkUpdates: false } });
+    expect(other?.id).toBe("a.one");
+    expect(store.getState().plugins.map(plugin => plugin.id)).toEqual(["pro.peppy.whatsapp", "a.one"]);
+  });
+
+  it("upserts the summary from checkUpdates, with the new update", async () => {
+    const plugin_check_updates = vi.fn(async (id: string) => linkSummary(id, { updateAvailable: { version: "0.4.0", tag: "whatsapp-v0.4.0" } }));
+    const store = createPluginStore(() => ({ plugins_list: async () => [linkSummary("pro.peppy.whatsapp")], plugin_check_updates }));
+    await store.refresh();
+    await expect(store.checkUpdates("pro.peppy.whatsapp")).resolves.toMatchObject({ updateAvailable: { version: "0.4.0" } });
+    expect(plugin_check_updates).toHaveBeenCalledWith("pro.peppy.whatsapp");
+    expect(store.getState().plugins[0]?.updateAvailable).toEqual({ version: "0.4.0", tag: "whatsapp-v0.4.0" });
+  });
+
+  it("rejects an old-epoch download failure with stale, whatever its native code", async () => {
+    const download = deferred<InstallPreview | null>();
+    const store = createPluginStore(() => ({ plugin_resolve_link: () => download.promise }));
+    const pending = store.resolveLink("https://github.com/mattv8/peppy-plugins#whatsapp", new AbortController().signal);
+    store.invalidate();
+    download.reject(Object.assign(new Error("raw network text"), { code: "plugin-download-failed" }));
+    await expect(pending).rejects.toMatchObject({ code: "stale" });
+  });
+
+  it("rejects an old-epoch update failure with stale, whatever its native code", async () => {
+    const download = deferred<InstallPreview | null>();
+    const store = createPluginStore(() => ({ plugin_fetch_update: () => download.promise }));
+    const pending = store.fetchUpdate("pro.peppy.whatsapp", new AbortController().signal);
+    store.invalidate();
+    download.reject(Object.assign(new Error("raw"), { code: "plugin-rate-limited" }));
+    await expect(pending).rejects.toMatchObject({ code: "stale" });
+  });
+
+  it("maps the native plugin-stale rejection to stale for a link download", async () => {
+    const store = createPluginStore(() => ({ plugin_resolve_link: async () => Promise.reject(Object.assign(new Error("gone"), { code: "plugin-stale" })) }));
+    await expect(store.resolveLink("https://github.com/mattv8/peppy-plugins#whatsapp", new AbortController().signal)).rejects.toMatchObject({ code: "stale" });
+  });
+
+  it("maps the native plugin-stale rejection to stale for mutations", async () => {
+    const store = createPluginStore(() => ({
+      plugin_install: async () => Promise.reject(Object.assign(new Error("gone"), { code: "plugin-stale" })),
+      plugin_check_updates: async () => Promise.reject(Object.assign(new Error("gone"), { code: "plugin-stale" })),
+      plugin_set_update_checks: async () => Promise.reject(Object.assign(new Error("gone"), { code: "plugin-stale" })),
+    }));
+    await expect(store.install("preview-1")).rejects.toMatchObject({ code: "stale" });
+    await expect(store.checkUpdates("pro.peppy.whatsapp")).rejects.toMatchObject({ code: "stale" });
+    await expect(store.setUpdateChecks("pro.peppy.whatsapp", true)).rejects.toMatchObject({ code: "stale" });
+  });
+
+  it("rejects an old-epoch set-update-checks failure with stale", async () => {
+    const change = deferred<PluginSummary>();
+    const store = createPluginStore(() => ({ plugin_set_update_checks: () => change.promise }));
+    const pending = store.setUpdateChecks("pro.peppy.whatsapp", false);
+    store.invalidate();
+    change.reject(Object.assign(new Error("raw"), { code: "plugin-download-failed" }));
+    await expect(pending).rejects.toMatchObject({ code: "stale" });
+  });
+
+  it("keeps a current-epoch failure's own code", async () => {
+    const store = createPluginStore(() => ({ plugin_resolve_link: async () => Promise.reject(Object.assign(new Error("raw"), { code: "plugin-download-failed" })) }));
+    await expect(store.resolveLink("https://github.com/mattv8/peppy-plugins#whatsapp", new AbortController().signal)).rejects.toMatchObject({ code: "plugin-download-failed" });
+  });
+
+  it("resolves null when a download is aborted, even if the native call then rejects", async () => {
+    const download = deferred<InstallPreview | null>();
+    const store = createPluginStore(() => ({ plugin_resolve_link: () => download.promise, plugin_cancel_download: async () => undefined }));
+    const controller = new AbortController();
+    const pending = store.resolveLink("https://github.com/mattv8/peppy-plugins#whatsapp", controller.signal);
+    controller.abort();
+    download.reject(Object.assign(new Error("raw"), { code: "plugin-stale" }));
+    await expect(pending).resolves.toBeNull();
   });
 });

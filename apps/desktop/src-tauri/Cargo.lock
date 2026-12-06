@@ -4285,6 +4285,7 @@ name = "peppy-plugin-package"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "cap-fs-ext",
  "cap-std",
  "hex",
  "hmac 0.12.1",

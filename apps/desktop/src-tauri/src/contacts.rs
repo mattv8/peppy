@@ -256,6 +256,7 @@ pub(crate) fn session_avatar(
     budget: &mut usize,
     id: AttachmentId,
 ) -> Option<String> {
+    session.check_attachment_distribution(id).ok()?;
     let cached = session.cached_avatar(&id);
     if let Some(value) = cached {
         return value;
@@ -325,6 +326,7 @@ pub(crate) fn search_page_view(
 
 /// Reads a verified local contact photo, rejecting data above the avatar budget.
 pub(crate) fn local_photo_bytes(session: &Session, id: AttachmentId) -> Option<Vec<u8>> {
+    session.check_attachment_distribution(id).ok()?;
     let file = session.client.open_native_plaintext(id).ok()?;
     let mut bytes = Vec::new();
     fs::File::open(file.path())

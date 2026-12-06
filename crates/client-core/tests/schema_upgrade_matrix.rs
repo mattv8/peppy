@@ -6,7 +6,7 @@ use rusqlite::Connection;
 use std::collections::BTreeSet;
 use tempfile::TempDir;
 
-const CURRENT_SCHEMA_VERSION: i64 = 67;
+const CURRENT_SCHEMA_VERSION: i64 = 68;
 
 fn fixture_path(name: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -194,6 +194,77 @@ fn base_v46_layout_upgrades_to_current_and_converges_with_fresh() {
     let (_directory, _config, shape) =
         upgrade_fixture("client_schema_base_v46.sqlcipher-fixture", 46);
     assert_eq!(shape, fresh_shape());
+}
+
+#[test]
+fn v67_network_projection_is_quarantined_and_converges_with_fresh() {
+    let directory = TempDir::new().unwrap();
+    let config = config_at(&directory, "v67.db");
+    drop(open(&config));
+    {
+        let connection = raw_connection(&config.database_path);
+        // Reconstruct the v67 layout from a fresh database, without altering immutable fixtures.
+        connection.execute_batch(
+            "DROP TABLE legacy_network_connector_registrations;
+             DROP TABLE legacy_network_accounts;
+             DROP TABLE legacy_network_conversations;
+             DROP TABLE legacy_network_messages;
+             DROP TABLE legacy_network_reactions;
+             DROP TABLE legacy_network_read_watermarks;
+             UPDATE schema_meta SET version=67;
+             INSERT INTO network_connector_registrations VALUES('device',1,'[\"net\"]',0,'device');
+             INSERT INTO network_messages(message_id,conversation_id,network,account_id,producer_device_id,remote_id,direction,sender_ref,body,sent_at_ms,attachments_json,placeholder,imported,authorized_by_cursor)
+             VALUES('message','conversation','net','account','device','remote','incoming','sender','body',1,'[]','',0,1);
+             INSERT INTO network_attachment_refs VALUES('message',0,'attachment');
+             INSERT INTO network_media_local VALUES('message',0,'prepared');"
+        ).unwrap();
+        assert_eq!(schema_version(&connection), 67);
+    }
+    drop(open(&config));
+    let upgraded = raw_connection(&config.database_path);
+    assert_eq!(schema_version(&upgraded), CURRENT_SCHEMA_VERSION);
+    assert_eq!(schema_shape(&upgraded), fresh_shape());
+    for (query, expected) in [
+        ("SELECT count(*) FROM network_connector_registrations", 0),
+        (
+            "SELECT count(*) FROM legacy_network_connector_registrations",
+            1,
+        ),
+        ("SELECT count(*) FROM network_messages", 0),
+        ("SELECT count(*) FROM legacy_network_messages", 1),
+        (
+            "SELECT count(*) FROM network_attachment_refs WHERE attachment_id='attachment'",
+            2,
+        ),
+        (
+            "SELECT count(*) FROM network_attachment_refs WHERE attachment_id='prepared'",
+            1,
+        ),
+        (
+            "SELECT count(*) FROM network_media_local WHERE prepared_attachment_id='prepared'",
+            0,
+        ),
+    ] {
+        assert_eq!(
+            upgraded
+                .query_row(query, [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            expected,
+            "{query}"
+        );
+    }
+    drop(upgraded);
+    drop(open(&config));
+    let reopened = raw_connection(&config.database_path);
+    assert_eq!(schema_shape(&reopened), fresh_shape());
+    assert_eq!(
+        reopened
+            .query_row("SELECT count(*) FROM legacy_network_messages", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap(),
+        1
+    );
 }
 
 #[test]

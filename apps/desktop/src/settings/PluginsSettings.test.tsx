@@ -1,10 +1,13 @@
 import "@testing-library/jest-dom/vitest";
 import { readFileSync } from "node:fs";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { InstallPreview, PluginSummary } from "@peppy/generated/plugins";
 import type { PluginSettingsRequest, PluginsApi } from "./PluginsSettings";
 import { PluginSettingsSection, PluginsSettings } from "./PluginsSettings";
+
+const bridgeMock = vi.hoisted(() => ({ openExternalUrl: vi.fn(async () => undefined) }));
+vi.mock("../bridge/bridge", () => ({ bridge: { open_external_url: bridgeMock.openExternalUrl } }));
 
 const summary = (id: string, overrides: Partial<PluginSummary> = {}): PluginSummary => ({
   id,
@@ -19,6 +22,7 @@ const summary = (id: string, overrides: Partial<PluginSummary> = {}): PluginSumm
   installedAt: "2026-12-04T00:00:00.000Z",
   updatedAt: "2026-12-04T00:00:00.000Z",
   treeHash: "a".repeat(64),
+  source: { kind: "file" },
   ...overrides,
 });
 
@@ -26,6 +30,16 @@ const notes = summary("com.example.notes");
 const digest = summary("org.sample.digest", { name: "Weekly digest", version: "2.0.1", state: "stopped", stopReason: "timeout", description: undefined });
 const contacts = summary("org.sample.contacts", { name: "Contact import", version: "0.3.0", state: "needs_approval", description: undefined });
 const quick = summary("org.sample.quickreplies", { name: "Quick replies", version: "0.9.0", state: "disabled", description: "Short answers." });
+
+const REPO_URL = "https://github.com/mattv8/peppy-plugins#whatsapp";
+const linkSource = (checkUpdates = true, lastCheckedAt?: string): PluginSummary["source"] => ({
+  kind: "link",
+  url: REPO_URL,
+  checkUpdates,
+  ...(lastCheckedAt ? { lastCheckedAt } : {}),
+});
+/** A link plugin with an available update, as a row or details shows it. */
+const linked = summary("com.example.notes", { source: linkSource(), updateAvailable: { version: "1.3.0", tag: "whatsapp-v1.3.0" } });
 
 const preview = (overrides: Partial<InstallPreview> = {}): InstallPreview => ({
   previewId: "preview-1",
@@ -66,6 +80,10 @@ function fakePlugins(overrides: Partial<PluginsApi> = {}): PluginsApi {
     setEnabled: vi.fn(async (id: string, enabled: boolean) => summary(id, { state: enabled ? "enabled" : "disabled" })),
     reload: vi.fn(async (id: string) => summary(id)),
     remove: vi.fn(async () => undefined),
+    resolveLink: vi.fn(async () => null),
+    fetchUpdate: vi.fn(async () => null),
+    checkUpdates: vi.fn(async (id: string) => summary(id)),
+    setUpdateChecks: vi.fn(async (id: string, enabled: boolean) => summary(id, { source: linkSource(enabled) })),
     ...overrides,
   } as PluginsApi;
 }
@@ -257,6 +275,17 @@ describe("PluginsSettings", () => {
     chooseFrom("folder");
     await waitFor(() => expect(document.getElementById("plugin-install-body")).toHaveAttribute("data-egress", "sends"));
     expect(document.getElementById("plugin-install-warning")).toHaveTextContent("This plugin can send what it reads to the internet");
+  });
+
+  it("closes consent without an alert when native approval is declined", async () => {
+    const install = vi.fn(async () => Promise.reject(Object.assign(new Error("cancelled"), { code: "plugin-approval-declined" })));
+    renderCard(fakePlugins({ pick: vi.fn(async () => preview()), install }));
+    chooseFrom("folder");
+    await waitFor(() => expect(dialogTitle()).toBe("Add Table tools?"));
+    fireEvent.click(document.getElementById("plugin-install-check") as HTMLElement);
+    fireEvent.click(document.getElementById("plugin-install-confirm") as HTMLElement);
+    await waitFor(() => expect(document.getElementById("plugin-install-consent")).not.toBeInTheDocument());
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("offers Choose again after the preview expired", async () => {
@@ -478,5 +507,770 @@ describe("PluginSettingsSection", () => {
     renderSection(withSettings({ id: "org.sample.digest", name: "Weekly digest", state: "stopped", stopReason: "timeout" }));
     expect(document.getElementById("settings-plugin-org_sample_digest")).toHaveAttribute("data-plugin-state", "stopped");
     expect(document.querySelectorAll('[data-plugin-frame="org.sample.digest"]')).toHaveLength(1);
+  });
+});
+
+const linkField = () => document.getElementById("plugins-link-url") as HTMLInputElement;
+const continueButton = () => document.getElementById("plugins-link-continue") as HTMLButtonElement;
+const openLinkDialog = () => {
+  fireEvent.click(document.getElementById("plugins-add") as HTMLElement);
+  fireEvent.click(document.getElementById("plugins-add-link") as HTMLElement);
+};
+const typeLink = (value: string) => fireEvent.change(linkField(), { target: { value } });
+const continueLink = () => fireEvent.click(continueButton());
+const openDetails = (dom: string) => fireEvent.click(document.getElementById(`plugin-details-open-${dom}`) as HTMLElement);
+const alertTexts = () => Array.from(document.querySelectorAll('[role="alert"]')).map(element => element.textContent);
+const VALID_LINK = "https://github.com/mattv8/peppy-plugins.git#whatsapp";
+
+describe("GitHub link", () => {
+  it("lists folder, ZIP and GitHub link in the add menu, and arrow keys and End reach the link", () => {
+    renderCard(fakePlugins());
+    fireEvent.click(document.getElementById("plugins-add") as HTMLElement);
+    expect(screen.getAllByRole("menuitem").map(item => item.id)).toEqual(["plugins-add-folder", "plugins-add-zip", "plugins-add-link"]);
+    const menu = screen.getByRole("menu", { name: "Add plugin from" });
+    document.getElementById("plugins-add-zip")?.focus();
+    fireEvent.keyDown(menu, { key: "ArrowDown" });
+    expect(document.getElementById("plugins-add-link")).toHaveFocus();
+    fireEvent.keyDown(menu, { key: "End" });
+    expect(document.getElementById("plugins-add-link")).toHaveFocus();
+  });
+
+  it("opens the link dialog with focus in the field, described by the hint", async () => {
+    renderCard(fakePlugins());
+    openLinkDialog();
+    await waitFor(() => expect(dialogTitle()).toBe("Add plugin from GitHub"));
+    expect(document.getElementById("plugins-link")).toBeInTheDocument();
+    expect(linkField()).toHaveFocus();
+    expect(linkField()).toHaveAttribute("aria-describedby", "plugins-link-hint");
+  });
+
+  it.each([
+    ["", "Paste the plugin's GitHub link."],
+    ["http://github.com/a/b#c", "Use a link that starts with https://github.com/."],
+    ["https://github.com/a#c", "This link is missing the owner or the repository. Use https://github.com/owner/repo#plugin."],
+    ["https://github.com/a/b/tree/main#c", "Use the repository's own link, without /tree, /releases or anything else after its name."],
+    ["https://github.com/a/b", "Add # and the plugin's name to the end, for example #whatsapp."],
+    ["https://github.com/a/b#", "Add # and the plugin's name to the end, for example #whatsapp."],
+    ["https://github.com/a/b#WhatsApp", "The name after # can use only lowercase letters, numbers and hyphens, and starts with a letter."],
+    ["https://github.com/a/b/#c", "Remove the / before #."],
+  ])("explains why %j is not a plugin link, keeps focus in the field and never resolves it", async (value, message) => {
+    const resolveLink = vi.fn(async () => null);
+    renderCard(fakePlugins({ resolveLink }));
+    openLinkDialog();
+    typeLink(value);
+    continueLink();
+    expect(document.getElementById("plugins-link-error")).toHaveTextContent(message);
+    expect(document.getElementById("plugins-link-error")).toHaveAttribute("role", "alert");
+    expect(linkField()).toHaveAttribute("aria-invalid", "true");
+    expect(linkField()).toHaveAttribute("aria-describedby", "plugins-link-error plugins-link-hint");
+    expect(linkField()).toHaveFocus();
+    expect(resolveLink).not.toHaveBeenCalled();
+  });
+
+  it("clears a validation error as soon as the field is edited", async () => {
+    renderCard(fakePlugins());
+    openLinkDialog();
+    typeLink("https://github.com/a/b");
+    continueLink();
+    expect(document.getElementById("plugins-link-error")).toBeInTheDocument();
+    typeLink("https://github.com/a/b#whatsapp");
+    expect(document.getElementById("plugins-link-error")).toBeNull();
+    expect(linkField()).not.toHaveAttribute("aria-invalid");
+  });
+
+  it("resolves the trimmed link", async () => {
+    const resolveLink = vi.fn(() => new Promise<null>(() => undefined));
+    renderCard(fakePlugins({ resolveLink }));
+    openLinkDialog();
+    typeLink(`  ${VALID_LINK}  `);
+    continueLink();
+    expect(resolveLink).toHaveBeenCalledWith(VALID_LINK, expect.any(AbortSignal));
+  });
+
+  it("shows the progress state, keeps Continue focusable, and ignores a second press while resolving", async () => {
+    const resolveLink = vi.fn(() => new Promise<null>(() => undefined));
+    renderCard(fakePlugins({ resolveLink }));
+    openLinkDialog();
+    typeLink(VALID_LINK);
+    continueLink();
+    expect(continueButton()).toHaveTextContent("Getting plugin…");
+    expect(continueButton()).toHaveAttribute("aria-disabled", "true");
+    expect(continueButton()).toBeEnabled();
+    expect(linkField()).toHaveAttribute("readonly");
+    expect(document.getElementById("plugins-link-progress")).toHaveTextContent("Getting the newest release from GitHub…");
+    expect(document.getElementById("plugins-add")).toHaveAttribute("aria-busy", "true");
+    continueLink();
+    expect(resolveLink).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels the download with Cancel: aborts it, closes the dialog, returns focus and drops a late preview", async () => {
+    let signal: AbortSignal | undefined;
+    let deliver: (value: InstallPreview | null) => void = () => undefined;
+    const resolveLink = vi.fn((_url: string, requestSignal: AbortSignal) => {
+      signal = requestSignal;
+      return new Promise<InstallPreview | null>(resolve => {
+        deliver = resolve;
+      });
+    });
+    renderCard(fakePlugins({ resolveLink }));
+    openLinkDialog();
+    typeLink(VALID_LINK);
+    continueLink();
+    fireEvent.click(document.getElementById("plugins-link-cancel") as HTMLElement);
+    expect(document.getElementById("plugins-link")).toBeNull();
+    expect(signal?.aborted).toBe(true);
+    expect(document.getElementById("plugins-add")).toHaveFocus();
+    await act(async () => deliver(preview({ link: { url: REPO_URL, tag: "whatsapp-v0.2.0" } })));
+    expect(document.getElementById("plugin-install-consent")).toBeNull();
+    expect(status()).toBe("");
+  });
+
+  it("cancels the download with Escape", async () => {
+    let signal: AbortSignal | undefined;
+    renderCard(fakePlugins({ resolveLink: vi.fn((_url: string, requestSignal: AbortSignal) => {
+      signal = requestSignal;
+      return new Promise<InstallPreview | null>(() => undefined);
+    }) }));
+    openLinkDialog();
+    typeLink(VALID_LINK);
+    continueLink();
+    fireEvent.keyDown(linkField(), { key: "Escape" });
+    expect(document.getElementById("plugins-link")).toBeNull();
+    expect(signal?.aborted).toBe(true);
+  });
+
+  it("hands a new link preview to consent, with its source line", async () => {
+    const link = { url: REPO_URL, tag: "whatsapp-v0.2.0" };
+    renderCard(fakePlugins({ resolveLink: vi.fn(async () => preview({ link })) }));
+    openLinkDialog();
+    typeLink(VALID_LINK);
+    continueLink();
+    await waitFor(() => expect(dialogTitle()).toBe("Add Table tools?"));
+    expect(document.getElementById("plugins-link")).toBeNull();
+    expect(document.getElementById("plugin-install-source")).toHaveTextContent("From github.com/mattv8/peppy-plugins, release whatsapp-v0.2.0");
+  });
+
+  it("omits the consent source line when the preview has no link", async () => {
+    renderCard(fakePlugins({ resolveLink: vi.fn(async () => preview()) }));
+    openLinkDialog();
+    typeLink(VALID_LINK);
+    continueLink();
+    await waitFor(() => expect(dialogTitle()).toBe("Add Table tools?"));
+    expect(document.getElementById("plugin-install-source")).toBeNull();
+  });
+
+  it("installs a link update that adds no access, and reports an unchanged link without consent", async () => {
+    const link = { url: REPO_URL, tag: "whatsapp-v0.2.0" };
+    const install = vi.fn(async () => summary("org.sample.tables", { name: "Table tools", version: "1.0.0" }));
+    renderCard(fakePlugins({ resolveLink: vi.fn(async () => preview({ kind: "update", requiresApproval: false, link })), install }));
+    openLinkDialog();
+    typeLink(VALID_LINK);
+    continueLink();
+    await waitFor(() => expect(status()).toBe("Table tools updated to 1.0.0."));
+    expect(document.querySelector("dialog[open]")).toBeNull();
+  });
+
+  it("reports an unchanged link without consent", async () => {
+    renderCard(fakePlugins({ resolveLink: vi.fn(async () => preview({ kind: "same", requiresApproval: false, link: { url: REPO_URL, tag: "whatsapp-v1.0.0" } })) }));
+    openLinkDialog();
+    typeLink(VALID_LINK);
+    continueLink();
+    await waitFor(() => expect(status()).toBe("Table tools 1.0.0 is already added and unchanged."));
+    expect(document.querySelector("dialog[open]")).toBeNull();
+  });
+
+  describe("same version from a link (source change)", () => {
+    const sourceChangePreview = () =>
+      preview({
+        kind: "update",
+        requiresApproval: true,
+        previewId: "preview-source",
+        sourceChangeOnly: true,
+        link: { url: REPO_URL, tag: "whatsapp-v1.2.0" },
+        manifest: { ...preview().manifest, id: "com.example.notes", name: "Conversation notes", version: "1.2.0" },
+        current: { version: "1.2.0", permissions: [], origins: [], contributes: {} },
+        added: { permissions: [], origins: [], contributions: [] },
+      });
+
+    it("asks to get the plugin's updates from this link, with the same version and source line", async () => {
+      renderCard(fakePlugins({ resolveLink: vi.fn(async () => sourceChangePreview()) }));
+      openLinkDialog();
+      typeLink(VALID_LINK);
+      continueLink();
+      await waitFor(() => expect(dialogTitle()).toBe("Get Conversation notes updates from this link?"));
+      expect(document.getElementById("plugin-install-source-change")?.textContent).toBe("Conversation notes 1.2.0 is already added. Future updates come from mattv8/peppy-plugins on GitHub.");
+      expect(document.getElementById("plugin-install-source")).toHaveTextContent("From github.com/mattv8/peppy-plugins, release whatsapp-v1.2.0");
+      expect(document.getElementById("plugin-install-confirm")).toHaveTextContent("Use this link");
+      expect(document.getElementById("plugin-install-confirm")).toBeDisabled();
+    });
+
+    it("records the link when the person checks the box and confirms", async () => {
+      const install = vi.fn(async () => summary("com.example.notes", { version: "1.2.0", source: linkSource() }));
+      renderCard(fakePlugins({ resolveLink: vi.fn(async () => sourceChangePreview()), install }));
+      openLinkDialog();
+      typeLink(VALID_LINK);
+      continueLink();
+      await waitFor(() => expect(dialogTitle()).toBe("Get Conversation notes updates from this link?"));
+      fireEvent.click(document.getElementById("plugin-install-check") as HTMLElement);
+      fireEvent.click(document.getElementById("plugin-install-confirm") as HTMLElement);
+      await waitFor(() => expect(status()).toBe("Peppy now checks mattv8/peppy-plugins for Conversation notes updates."));
+      expect(install).toHaveBeenCalledWith("preview-source");
+      expect(document.querySelector("dialog[open]")).toBeNull();
+    });
+
+    it("says where updates come from, without promising checks, when update checks are off after the change", async () => {
+      const install = vi.fn(async () => summary("com.example.notes", { version: "1.2.0", source: linkSource(false) }));
+      renderCard(fakePlugins({ resolveLink: vi.fn(async () => sourceChangePreview()), install }));
+      openLinkDialog();
+      typeLink(VALID_LINK);
+      continueLink();
+      await waitFor(() => expect(dialogTitle()).toBe("Get Conversation notes updates from this link?"));
+      fireEvent.click(document.getElementById("plugin-install-check") as HTMLElement);
+      fireEvent.click(document.getElementById("plugin-install-confirm") as HTMLElement);
+      await waitFor(() => expect(status()).toBe("Conversation notes now gets updates from mattv8/peppy-plugins."));
+    });
+
+    it("uses neutral copy for a same-version link update whose files differ", async () => {
+      const install = vi.fn(async () => summary("com.example.notes", { version: "1.2.0", source: linkSource() }));
+      const replacing = preview({
+        kind: "update",
+        requiresApproval: true,
+        previewId: "preview-replace",
+        sourceChangeOnly: false,
+        link: { url: REPO_URL, tag: "whatsapp-v1.2.0" },
+        manifest: { ...preview().manifest, id: "com.example.notes", name: "Conversation notes", version: "1.2.0" },
+        current: { version: "1.2.0", permissions: [], origins: [], contributes: {} },
+      });
+      renderCard(fakePlugins({ resolveLink: vi.fn(async () => replacing), install }));
+      openLinkDialog();
+      typeLink(VALID_LINK);
+      continueLink();
+      await waitFor(() => expect(dialogTitle()).toBe("Update Conversation notes from this link?"));
+      expect(document.getElementById("plugin-install-replace")?.textContent).toBe("This replaces Conversation notes's files with the release from mattv8/peppy-plugins. Future updates come from there.");
+      expect(document.getElementById("plugin-install-source-change")).toBeNull();
+      expect(document.getElementById("plugin-install-confirm")).toHaveTextContent(/^Update$/);
+      fireEvent.click(document.getElementById("plugin-install-check") as HTMLElement);
+      fireEvent.click(document.getElementById("plugin-install-confirm") as HTMLElement);
+      await waitFor(() => expect(status()).toBe("Conversation notes updated to 1.2.0."));
+    });
+
+    it("leaves the plugin unchanged when cancelled", async () => {
+      renderCard(fakePlugins({ resolveLink: vi.fn(async () => sourceChangePreview()) }));
+      openLinkDialog();
+      typeLink(VALID_LINK);
+      continueLink();
+      await waitFor(() => expect(dialogTitle()).toBe("Get Conversation notes updates from this link?"));
+      fireEvent.click(document.getElementById("plugin-install-cancel") as HTMLElement);
+      await waitFor(() => expect(status()).toBe("Conversation notes is unchanged."));
+      expect(document.querySelector("dialog[open]")).toBeNull();
+    });
+
+    it("says a same version is already added when nothing changes", async () => {
+      renderCard(fakePlugins({ resolveLink: vi.fn(async () => preview({ kind: "same", requiresApproval: false, link: { url: REPO_URL, tag: "whatsapp-v1.2.0" }, manifest: { ...preview().manifest, id: "com.example.notes", name: "Conversation notes", version: "1.2.0" } })) }));
+      openLinkDialog();
+      typeLink(VALID_LINK);
+      continueLink();
+      await waitFor(() => expect(status()).toBe("Conversation notes 1.2.0 is already added and unchanged."));
+      expect(document.querySelector("dialog[open]")).toBeNull();
+    });
+  });
+
+  it("reopens the link dialog with the link filled in, focused on Continue, when Choose again is pressed", async () => {
+    const link = { url: REPO_URL, tag: "whatsapp-v0.2.0" };
+    const install = vi.fn(async () => Promise.reject(Object.assign(new Error("expired"), { code: "plugin-preview-expired" })));
+    renderCard(fakePlugins({ resolveLink: vi.fn(async () => preview({ link })), install }));
+    openLinkDialog();
+    typeLink(VALID_LINK);
+    continueLink();
+    await waitFor(() => expect(dialogTitle()).toBe("Add Table tools?"));
+    fireEvent.click(document.getElementById("plugin-install-check") as HTMLElement);
+    fireEvent.click(document.getElementById("plugin-install-confirm") as HTMLElement);
+    await screen.findByText("This preview expired. Choose the plugin again.");
+    fireEvent.click(document.getElementById("plugin-install-confirm") as HTMLElement);
+    await waitFor(() => expect(dialogTitle()).toBe("Add plugin from GitHub"));
+    expect(linkField()).toHaveValue(link.url);
+    expect(continueButton()).toHaveFocus();
+  });
+
+  it("shows a field-type error on the field and focuses it", async () => {
+    renderCard(fakePlugins({ resolveLink: vi.fn(async () => Promise.reject(Object.assign(new Error("raw"), { code: "plugin-repo-not-found" }))) }));
+    openLinkDialog();
+    typeLink(VALID_LINK);
+    continueLink();
+    expect(await screen.findByText("Peppy couldn't find this repository. Check the link, and that the repository is public.")).toHaveAttribute("id", "plugins-link-error");
+    expect(linkField()).toHaveAttribute("aria-invalid", "true");
+    expect(linkField()).toHaveFocus();
+  });
+
+  it("shows an alert-type error under the form and focuses Continue", async () => {
+    renderCard(fakePlugins({ resolveLink: vi.fn(async () => Promise.reject(Object.assign(new Error("raw"), { code: "plugin-download-failed" }))) }));
+    openLinkDialog();
+    typeLink(VALID_LINK);
+    continueLink();
+    expect(await screen.findByText("Couldn't reach GitHub. Check your connection and try again.")).toHaveAttribute("role", "alert");
+    expect(linkField()).not.toHaveAttribute("aria-invalid");
+    expect(continueButton()).toHaveFocus();
+    expect(continueButton()).toBeEnabled();
+  });
+
+  it("shows the add fallback for an unknown code and never the raw bridge message", async () => {
+    renderCard(fakePlugins({ resolveLink: vi.fn(async () => Promise.reject(Object.assign(new Error("raw bridge text"), { code: "something-new" }))) }));
+    openLinkDialog();
+    typeLink(VALID_LINK);
+    continueLink();
+    expect(await screen.findByText("Couldn't add this plugin. Try again.")).toHaveAttribute("role", "alert");
+    expect(screen.queryByText(/raw bridge text/)).toBeNull();
+  });
+});
+
+describe("update rows", () => {
+  it("shows the update badge and button only for an available update that is not waiting for approval", () => {
+    const withUpdate = { ...contacts, updateAvailable: { version: "0.4.0", tag: "contacts-v0.4.0" } };
+    renderCard(fakePlugins({ plugins: [linked, quick, withUpdate] }));
+    const row = document.getElementById("plugin-row-com_example_notes") as HTMLElement;
+    expect(row.querySelector('[data-plugin-badge="update"]')).toHaveTextContent("Update available");
+    expect(row).toHaveAttribute("data-plugin-update", "available");
+    const button = document.getElementById("plugin-update-com_example_notes") as HTMLElement;
+    expect(button).toHaveTextContent("Update to 1.3.0");
+    expect(button).toHaveAccessibleName("Update Conversation notes to 1.3.0");
+    expect(document.getElementById("plugin-update-org_sample_quickreplies")).toBeNull();
+    expect(document.getElementById("plugin-update-org_sample_contacts")).toBeNull();
+    expect(document.querySelector('#plugin-row-org_sample_contacts [data-plugin-badge="update"]')).toBeNull();
+  });
+
+  it("updates a row through fetchUpdate and shows the updating state with a Cancel button", async () => {
+    const fetchUpdate = vi.fn(() => new Promise<InstallPreview | null>(() => undefined));
+    renderCard(fakePlugins({ plugins: [linked], fetchUpdate }));
+    fireEvent.click(document.getElementById("plugin-update-com_example_notes") as HTMLElement);
+    await waitFor(() => expect(status()).toBe("Getting Conversation notes 1.3.0…"));
+    expect(fetchUpdate).toHaveBeenCalledWith("com.example.notes", expect.any(AbortSignal));
+    expect(document.getElementById("plugin-row-com_example_notes")).toHaveAttribute("aria-busy", "true");
+    expect(document.getElementById("plugin-row-com_example_notes")).toHaveAttribute("data-plugin-update", "updating");
+    const button = document.getElementById("plugin-update-com_example_notes") as HTMLElement;
+    expect(button).toHaveTextContent("Updating…");
+    expect(button).toHaveAttribute("aria-disabled", "true");
+    expect(document.getElementById("plugin-update-cancel-com_example_notes")).toHaveAccessibleName("Cancel updating Conversation notes");
+  });
+
+  it("installs an update that adds no access and moves focus to the row's Details", async () => {
+    const fetchUpdate = vi.fn(async () => preview({ kind: "update", requiresApproval: false, manifest: { ...preview().manifest, id: "com.example.notes", name: "Conversation notes", version: "1.3.0" } }));
+    const install = vi.fn(async () => summary("com.example.notes", { version: "1.3.0", source: linkSource() }));
+    const plugins = fakePlugins({ plugins: [linked], fetchUpdate, install });
+    renderCard(plugins);
+    fireEvent.click(document.getElementById("plugin-update-com_example_notes") as HTMLElement);
+    await waitFor(() => expect(status()).toBe("Conversation notes updated to 1.3.0."));
+    expect(install).toHaveBeenCalledWith("preview-1");
+    expect(document.querySelector("dialog[open]")).toBeNull();
+    expect(document.getElementById("plugin-details-open-com_example_notes")).toHaveFocus();
+  });
+
+  it("opens update consent for an update that adds access; cancelling says so and keeps the badge", async () => {
+    const update = preview({ kind: "update", requiresApproval: true, manifest: { ...preview().manifest, id: "com.example.notes", name: "Conversation notes", version: "1.3.0" } });
+    renderCard(fakePlugins({ plugins: [linked], fetchUpdate: vi.fn(async () => update) }));
+    fireEvent.click(document.getElementById("plugin-update-com_example_notes") as HTMLElement);
+    await waitFor(() => expect(dialogTitle()).toBe("Update Conversation notes?"));
+    fireEvent.click(document.getElementById("plugin-install-cancel") as HTMLElement);
+    await waitFor(() => expect(status()).toBe("Conversation notes wasn't updated."));
+    expect(document.querySelector('#plugin-row-com_example_notes [data-plugin-badge="update"]')).toBeInTheDocument();
+    expect(document.getElementById("plugin-update-com_example_notes")).toHaveFocus();
+  });
+
+  it("cancels a row update with its Cancel button: aborts, says so and focuses the Update button", async () => {
+    const fetchUpdate = vi.fn((_id: string, signal: AbortSignal) => new Promise<InstallPreview | null>(resolve => {
+      signal.addEventListener("abort", () => resolve(null));
+    }));
+    renderCard(fakePlugins({ plugins: [linked], fetchUpdate }));
+    fireEvent.click(document.getElementById("plugin-update-com_example_notes") as HTMLElement);
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel updating Conversation notes" }));
+    await waitFor(() => expect(status()).toBe("Conversation notes wasn't updated."));
+    expect(fetchUpdate.mock.calls[0]?.[1].aborted).toBe(true);
+    expect(document.getElementById("plugin-update-com_example_notes")).toHaveFocus();
+    expect(document.getElementById("plugin-update-cancel-com_example_notes")).toBeNull();
+  });
+
+  it("shows a failed update as the row's error and keeps the Update button as the retry", async () => {
+    renderCard(fakePlugins({ plugins: [linked], fetchUpdate: vi.fn(async () => Promise.reject(Object.assign(new Error("raw"), { code: "plugin-id-mismatch" }))) }));
+    fireEvent.click(document.getElementById("plugin-update-com_example_notes") as HTMLElement);
+    expect(await screen.findByText("The newest release is a different plugin, so Peppy kept the version you have. Tell the plugin's author.")).toHaveAttribute("role", "alert");
+    expect(document.getElementById("plugin-update-com_example_notes")).toHaveTextContent("Update to 1.3.0");
+  });
+
+  it("gives every update row its own unique ids", () => {
+    const other = summary("org.sample.other", { name: "Other tool", source: linkSource(), updateAvailable: { version: "2.0.0", tag: "other-v2.0.0" } });
+    renderCard(fakePlugins({ plugins: [linked, other] }));
+    expect(document.querySelectorAll("#plugin-update-com_example_notes")).toHaveLength(1);
+    expect(document.querySelectorAll("#plugin-update-org_sample_other")).toHaveLength(1);
+    const ids = Array.from(document.querySelectorAll("[id]"), element => element.id);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+
+  it("hides the link item, the badge and the Updates group on a host without the new methods", () => {
+    renderCard(fakePlugins({ plugins: [linked], resolveLink: undefined, fetchUpdate: undefined, checkUpdates: undefined, setUpdateChecks: undefined }));
+    fireEvent.click(document.getElementById("plugins-add") as HTMLElement);
+    expect(document.getElementById("plugins-add-link")).toBeNull();
+    fireEvent.click(document.getElementById("plugins-add") as HTMLElement);
+    expect(document.querySelector('[data-plugin-badge="update"]')).toBeNull();
+    expect(document.getElementById("plugin-update-com_example_notes")).toBeNull();
+    openDetails("com_example_notes");
+    expect(document.getElementById("plugin-details-facts")).toBeInTheDocument();
+    expect(document.getElementById("plugin-details-updates")).toBeNull();
+  });
+});
+
+describe("plugin details updates", () => {
+  it("shows a link plugin's repository as a button that opens it through the bridge", async () => {
+    renderCard(fakePlugins({ plugins: [linked] }));
+    openDetails("com_example_notes");
+    const source = await waitFor(() => {
+      const element = document.getElementById("plugin-details-source-link");
+      expect(element).toBeInTheDocument();
+      return element as HTMLElement;
+    });
+    expect(source).toHaveTextContent("github.com/mattv8/peppy-plugins#whatsapp");
+    fireEvent.click(source);
+    expect(bridgeMock.openExternalUrl).toHaveBeenCalledWith("https://github.com/mattv8/peppy-plugins");
+  });
+
+  it("says a folder or ZIP plugin is never checked, with no switch and no Check now", () => {
+    renderCard(fakePlugins());
+    openDetails("com_example_notes");
+    expect(document.getElementById("plugin-details-facts")).toHaveTextContent("Added from a folder or ZIP file on this computer.");
+    expect(document.getElementById("plugin-details-updates")).toBeInTheDocument();
+    expect(document.getElementById("plugin-details-update-file-note")).toHaveTextContent("Peppy doesn't check folder or ZIP plugins for updates. To get updates, add it again from its GitHub link.");
+    expect(document.getElementById("plugin-details-update-checks")).toBeNull();
+    expect(document.getElementById("plugin-details-check")).toBeNull();
+  });
+
+  it("shows the available version and an Update button in the Updates group", () => {
+    renderCard(fakePlugins({ plugins: [linked] }));
+    openDetails("com_example_notes");
+    expect(document.getElementById("plugin-details-update-status")).toHaveTextContent("Version 1.3.0 is available.");
+    expect(document.getElementById("plugin-details-update")).toHaveTextContent("Update to 1.3.0");
+    expect(document.getElementById("plugin-details-check")).not.toHaveAttribute("aria-disabled");
+  });
+
+  it("shows the checking state while Check now runs", async () => {
+    renderCard(fakePlugins({ plugins: [linked], checkUpdates: vi.fn(() => new Promise<PluginSummary>(() => undefined)) }));
+    openDetails("com_example_notes");
+    fireEvent.click(document.getElementById("plugin-details-check") as HTMLElement);
+    await waitFor(() => expect(document.getElementById("plugin-details-update-status")).toHaveTextContent("Checking for updates…"));
+    expect(document.getElementById("plugin-details-check")).toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("reports the last check when the plugin is up to date", () => {
+    renderCard(fakePlugins({ plugins: [summary("com.example.notes", { source: linkSource(true, "2026-12-04T10:00:00.000Z") })] }));
+    openDetails("com_example_notes");
+    expect(document.getElementById("plugin-details-update-status")?.textContent).toMatch(/^Up to date\. Last checked .+\.$/);
+  });
+
+  it("shows a manual check's error in the details alert", async () => {
+    renderCard(fakePlugins({ plugins: [linked], checkUpdates: vi.fn(async () => Promise.reject(Object.assign(new Error("raw"), { code: "plugin-rate-limited" }))) }));
+    openDetails("com_example_notes");
+    fireEvent.click(document.getElementById("plugin-details-check") as HTMLElement);
+    const error = await screen.findByText("GitHub is limiting requests from this network. Try again in an hour.");
+    expect(error).toHaveAttribute("id", "plugin-details-update-error");
+    expect(error).toHaveAttribute("role", "alert");
+  });
+
+  it("turns update checks off from the switch: the details status, Check now and badge follow, and the card status stays", async () => {
+    const setUpdateChecks = vi.fn(async (id: string, enabled: boolean) => summary(id, { source: linkSource(enabled) }));
+    const { rerender } = renderCard(fakePlugins({ plugins: [linked], setUpdateChecks }));
+    openDetails("com_example_notes");
+    fireEvent.click(document.getElementById("plugin-details-update-checks") as HTMLElement);
+    await waitFor(() => expect(setUpdateChecks).toHaveBeenCalledWith("com.example.notes", false));
+    rerender(<PluginsSettings plugins={fakePlugins({ plugins: [summary("com.example.notes", { source: linkSource(false) })], setUpdateChecks })} locked={false} />);
+    expect(document.getElementById("plugin-details-update-status")).toHaveTextContent("Update checks are off. Peppy won't tell you about new versions.");
+    expect(document.getElementById("plugin-details-check")).toHaveAttribute("aria-disabled", "true");
+    expect(document.querySelector('#plugin-row-com_example_notes [data-plugin-badge="update"]')).toBeNull();
+    expect(status()).toBe("");
+  });
+
+  it("clears an earlier 'Updated to' note when checks are switched off", async () => {
+    const fetchUpdate = vi.fn(async () => preview({ kind: "update", requiresApproval: false, manifest: { ...preview().manifest, id: "com.example.notes", name: "Conversation notes", version: "1.3.0" } }));
+    const install = vi.fn(async () => summary("com.example.notes", { version: "1.3.0", source: linkSource() }));
+    const setUpdateChecks = vi.fn(async (id: string, enabled: boolean) => summary(id, { source: linkSource(enabled) }));
+    renderCard(fakePlugins({ plugins: [linked], fetchUpdate, install, setUpdateChecks }));
+    openDetails("com_example_notes");
+    fireEvent.click(document.getElementById("plugin-details-update") as HTMLElement);
+    await waitFor(() => expect(document.getElementById("plugin-details-update-status")).toHaveTextContent("Updated to 1.3.0."));
+    fireEvent.click(document.getElementById("plugin-details-update-checks") as HTMLElement);
+    await waitFor(() => expect(setUpdateChecks).toHaveBeenCalledWith("com.example.notes", false));
+    await waitFor(() => expect(document.getElementById("plugin-details-update-status")).not.toHaveTextContent("Updated to 1.3.0."));
+  });
+
+  it("shows 'Update checks are on.' in details when checks are switched on", async () => {
+    const setUpdateChecks = vi.fn(async (id: string, enabled: boolean) => summary(id, { source: linkSource(enabled) }));
+    renderCard(fakePlugins({ plugins: [summary("com.example.notes", { source: linkSource(false) })], setUpdateChecks }));
+    openDetails("com_example_notes");
+    fireEvent.click(document.getElementById("plugin-details-update-checks") as HTMLElement);
+    await waitFor(() => expect(document.getElementById("plugin-details-update-status")).toHaveTextContent("Update checks are on."));
+    expect(status()).toBe("");
+  });
+
+  it("uses the turn-on/turn-off copy when a switch change fails, in details", async () => {
+    renderCard(fakePlugins({ plugins: [linked], setUpdateChecks: vi.fn(async () => Promise.reject(new Error("boom"))) }));
+    openDetails("com_example_notes");
+    fireEvent.click(document.getElementById("plugin-details-update-checks") as HTMLElement);
+    expect(await screen.findByText("Couldn't turn update checks off for Conversation notes. Try again.")).toHaveAttribute("role", "alert");
+  });
+
+  it("announces a failed update in exactly one alert while details is open", async () => {
+    renderCard(fakePlugins({ plugins: [linked], fetchUpdate: vi.fn(async () => Promise.reject(Object.assign(new Error("raw"), { code: "plugin-download-failed" }))) }));
+    openDetails("com_example_notes");
+    fireEvent.click(document.getElementById("plugin-details-update") as HTMLElement);
+    await waitFor(() => expect(alertTexts()).toContain("Couldn't reach GitHub. Check your connection and try again."));
+    expect(alertTexts()).toEqual(["Couldn't reach GitHub. Check your connection and try again."]);
+    expect(document.getElementById("plugin-details-update-error")).toBeInTheDocument();
+  });
+
+  it("closes details before consent for an update that adds access", async () => {
+    const update = preview({ kind: "update", requiresApproval: true, manifest: { ...preview().manifest, id: "com.example.notes", name: "Conversation notes", version: "1.3.0" } });
+    renderCard(fakePlugins({ plugins: [linked], fetchUpdate: vi.fn(async () => update) }));
+    openDetails("com_example_notes");
+    fireEvent.click(document.getElementById("plugin-details-update") as HTMLElement);
+    await waitFor(() => expect(dialogTitle()).toBe("Update Conversation notes?"));
+    expect(document.querySelectorAll("dialog[open]")).toHaveLength(1);
+  });
+
+  it("shows the About copy for link and folder updates and the empty state's three sources", () => {
+    const { unmount } = renderCard(fakePlugins({ plugins: [] }));
+    expect(document.getElementById("plugins-empty")).toHaveTextContent("No plugins yet. Add one from a folder, a ZIP file or a GitHub link.");
+    unmount();
+    renderCard(fakePlugins());
+    fireEvent.click(document.getElementById("plugins-help-open") as HTMLElement);
+    expect(document.getElementById("plugins-help-body")).toHaveTextContent("Plugins added from a GitHub link get update checks, and Peppy asks again before an update gets more access. Plugins added from a folder or ZIP file never update.");
+  });
+});
+
+describe("fix round", () => {
+  it("aborts a running update when the app locks", async () => {
+    let signal: AbortSignal | undefined;
+    const fetchUpdate = vi.fn((_id: string, requestSignal: AbortSignal) => {
+      signal = requestSignal;
+      return new Promise<InstallPreview | null>(() => undefined);
+    });
+    const plugins = fakePlugins({ plugins: [linked], fetchUpdate });
+    const { rerender } = renderCard(plugins);
+    fireEvent.click(document.getElementById("plugin-update-com_example_notes") as HTMLElement);
+    await waitFor(() => expect(fetchUpdate).toHaveBeenCalled());
+    rerender(<PluginsSettings plugins={plugins} locked />);
+    expect(signal?.aborted).toBe(true);
+    expect(document.getElementById("plugins-locked")).toBeInTheDocument();
+  });
+
+  it("shows no error for an update result that was dropped as stale", async () => {
+    const fetchUpdate = vi.fn(async () => Promise.reject(Object.assign(new Error("stale"), { code: "stale" })));
+    renderCard(fakePlugins({ plugins: [linked], fetchUpdate }));
+    fireEvent.click(document.getElementById("plugin-update-com_example_notes") as HTMLElement);
+    await waitFor(() => expect(document.getElementById("plugin-row-com_example_notes")).not.toHaveAttribute("aria-busy"));
+    expect(document.querySelector(".plugin-row-error")).toBeNull();
+    expect(alertTexts()).toEqual([]);
+  });
+
+  it("ignores Update from folder and ZIP while a link update runs", async () => {
+    const plugins = fakePlugins({ plugins: [linked], fetchUpdate: vi.fn(() => new Promise<InstallPreview | null>(() => undefined)) });
+    renderCard(plugins);
+    openDetails("com_example_notes");
+    fireEvent.click(document.getElementById("plugin-details-update") as HTMLElement);
+    await waitFor(() => expect(document.getElementById("plugin-details-update-folder")).toHaveAttribute("aria-disabled", "true"));
+    expect(document.getElementById("plugin-details-update-zip")).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(document.getElementById("plugin-details-update-folder") as HTMLElement);
+    fireEvent.click(document.getElementById("plugin-details-update-zip") as HTMLElement);
+    expect(plugins.pick).not.toHaveBeenCalled();
+  });
+
+  it("cancels a details update from its Cancel button and focuses the Update button", async () => {
+    let signal: AbortSignal | undefined;
+    const fetchUpdate = vi.fn((_id: string, requestSignal: AbortSignal) => {
+      signal = requestSignal;
+      return new Promise<InstallPreview | null>(resolve => {
+        requestSignal.addEventListener("abort", () => resolve(null));
+      });
+    });
+    renderCard(fakePlugins({ plugins: [linked], fetchUpdate }));
+    openDetails("com_example_notes");
+    fireEvent.click(document.getElementById("plugin-details-update") as HTMLElement);
+    fireEvent.click(await waitFor(() => {
+      const cancel = document.getElementById("plugin-details-update-cancel");
+      expect(cancel).toBeInTheDocument();
+      return cancel as HTMLElement;
+    }));
+    await waitFor(() => expect(document.getElementById("plugin-details-update-status")).toHaveTextContent("Conversation notes wasn't updated."));
+    expect(signal?.aborted).toBe(true);
+    expect(document.getElementById("plugin-details-update")).toHaveFocus();
+    expect(document.getElementById("plugin-details-update-cancel")).toBeNull();
+    expect(status()).toBe("");
+  });
+
+  it("does not crash on a stored check time that isn't a date", () => {
+    renderCard(fakePlugins({ plugins: [summary("com.example.notes", { source: linkSource(true, "not a date") })] }));
+    openDetails("com_example_notes");
+    expect(document.getElementById("plugin-details-update-status")?.textContent).toBe("Up to date.");
+  });
+
+  it("keeps an error announced in details quiet on the row after details closes", async () => {
+    const copy = "Couldn't reach GitHub. Check your connection and try again.";
+    renderCard(fakePlugins({ plugins: [linked], fetchUpdate: vi.fn(async () => Promise.reject(Object.assign(new Error("raw"), { code: "plugin-download-failed" }))) }));
+    openDetails("com_example_notes");
+    fireEvent.click(document.getElementById("plugin-details-update") as HTMLElement);
+    await waitFor(() => expect(alertTexts()).toEqual([copy]));
+    fireEvent.click(document.getElementById("plugin-details-close") as HTMLElement);
+    await waitFor(() => expect(document.querySelector("dialog[open]")).toBeNull());
+    expect(screen.getByText(copy)).not.toHaveAttribute("role");
+    expect(alertTexts()).toEqual([]);
+  });
+
+  it("shows 'Couldn't check for updates.' in the status line when a manual check fails", async () => {
+    renderCard(fakePlugins({ plugins: [linked], checkUpdates: vi.fn(async () => Promise.reject(Object.assign(new Error("raw"), { code: "plugin-rate-limited" }))) }));
+    openDetails("com_example_notes");
+    fireEvent.click(document.getElementById("plugin-details-check") as HTMLElement);
+    await screen.findByText("GitHub is limiting requests from this network. Try again in an hour.");
+    expect(document.getElementById("plugin-details-update-status")?.textContent).toBe("Couldn't check for updates.");
+  });
+});
+
+describe("review fix round 2", () => {
+  const stale = () => Object.assign(new Error("stale"), { code: "stale" });
+  const deferred = <T,>() => {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>(next => {
+      resolve = next;
+    });
+    return { promise, resolve };
+  };
+
+  it("keeps a second approval queued behind the first: unchecked, and closing the first doesn't close it", async () => {
+    const other = summary("org.sample.other", { name: "Other tool", version: "2.0.0", source: linkSource(), updateAvailable: { version: "2.1.0", tag: "other-v2.1.0" } });
+    const first = deferred<InstallPreview | null>();
+    const second = deferred<InstallPreview | null>();
+    const fetchUpdate = vi.fn((id: string) => (id === "com.example.notes" ? first.promise : second.promise));
+    const updateA = preview({ kind: "update", requiresApproval: true, previewId: "preview-a", manifest: { ...preview().manifest, id: "com.example.notes", name: "Conversation notes", version: "1.3.0" } });
+    const updateB = preview({ kind: "update", requiresApproval: true, previewId: "preview-b", manifest: { ...preview().manifest, id: "org.sample.other", name: "Other tool", version: "2.1.0" } });
+    renderCard(fakePlugins({ plugins: [linked, other], fetchUpdate }));
+    fireEvent.click(document.getElementById("plugin-update-com_example_notes") as HTMLElement);
+    fireEvent.click(document.getElementById("plugin-update-org_sample_other") as HTMLElement);
+    await act(async () => first.resolve(updateA));
+    await waitFor(() => expect(dialogTitle()).toBe("Update Conversation notes?"));
+    fireEvent.click(document.getElementById("plugin-install-check") as HTMLElement);
+    expect(document.getElementById("plugin-install-check")).toBeChecked();
+    await act(async () => second.resolve(updateB));
+    expect(dialogTitle()).toBe("Update Conversation notes?");
+    expect(document.querySelectorAll("dialog[open]")).toHaveLength(1);
+    fireEvent.click(document.getElementById("plugin-install-cancel") as HTMLElement);
+    await waitFor(() => expect(dialogTitle()).toBe("Update Other tool?"));
+    expect(document.getElementById("plugin-install-check")).not.toBeChecked();
+    expect(document.getElementById("plugin-install-confirm")).toBeDisabled();
+    expect(status()).toBe("Conversation notes wasn't updated.");
+    expect(document.querySelectorAll("dialog[open]")).toHaveLength(1);
+  });
+
+  it("closes the link dialog silently when resolving is rejected as stale", async () => {
+    renderCard(fakePlugins({ resolveLink: vi.fn(async () => Promise.reject(stale())) }));
+    openLinkDialog();
+    typeLink(VALID_LINK);
+    continueLink();
+    await waitFor(() => expect(document.getElementById("plugins-link")).toBeNull());
+    expect(alertTexts()).toEqual([]);
+    expect(status()).toBe("");
+  });
+
+  it("ends a row update silently when fetching is rejected as stale, with no 'Getting' status left", async () => {
+    renderCard(fakePlugins({ plugins: [linked], fetchUpdate: vi.fn(async () => Promise.reject(stale())) }));
+    fireEvent.click(document.getElementById("plugin-update-com_example_notes") as HTMLElement);
+    await waitFor(() => expect(document.getElementById("plugin-row-com_example_notes")).not.toHaveAttribute("aria-busy"));
+    expect(alertTexts()).toEqual([]);
+    expect(document.querySelector(".plugin-row-error")).toBeNull();
+    expect(status()).toBe("");
+  });
+
+  it("ends a details update silently when fetching is rejected as stale", async () => {
+    renderCard(fakePlugins({ plugins: [linked], fetchUpdate: vi.fn(async () => Promise.reject(stale())) }));
+    openDetails("com_example_notes");
+    fireEvent.click(document.getElementById("plugin-details-update") as HTMLElement);
+    await waitFor(() => expect(document.getElementById("plugin-details-update")).not.toHaveAttribute("aria-busy"));
+    expect(alertTexts()).toEqual([]);
+    expect(document.getElementById("plugin-details-update-status")?.textContent).toBe("Version 1.3.0 is available.");
+  });
+
+  it("ends a direct update install silently when it is rejected as stale", async () => {
+    const fetchUpdate = vi.fn(async () => preview({ kind: "update", requiresApproval: false, manifest: { ...preview().manifest, id: "com.example.notes", name: "Conversation notes", version: "1.3.0" } }));
+    renderCard(fakePlugins({ plugins: [linked], fetchUpdate, install: vi.fn(async () => Promise.reject(stale())) }));
+    fireEvent.click(document.getElementById("plugin-update-com_example_notes") as HTMLElement);
+    await waitFor(() => expect(document.getElementById("plugin-row-com_example_notes")).not.toHaveAttribute("aria-busy"));
+    expect(alertTexts()).toEqual([]);
+    expect(document.querySelector(".plugin-row-error")).toBeNull();
+    expect(status()).toBe("");
+  });
+
+  it("closes update consent silently when its install is rejected as stale", async () => {
+    const update = preview({ kind: "update", requiresApproval: true, manifest: { ...preview().manifest, id: "com.example.notes", name: "Conversation notes", version: "1.3.0" } });
+    renderCard(fakePlugins({ plugins: [linked], fetchUpdate: vi.fn(async () => update), install: vi.fn(async () => Promise.reject(stale())) }));
+    fireEvent.click(document.getElementById("plugin-update-com_example_notes") as HTMLElement);
+    await waitFor(() => expect(dialogTitle()).toBe("Update Conversation notes?"));
+    fireEvent.click(document.getElementById("plugin-install-check") as HTMLElement);
+    fireEvent.click(document.getElementById("plugin-install-confirm") as HTMLElement);
+    await waitFor(() => expect(document.querySelector("dialog[open]")).toBeNull());
+    expect(alertTexts()).toEqual([]);
+    expect(status()).toBe("");
+  });
+});
+
+describe("final gate: one plugin dialog at a time", () => {
+  const deferredPreview = () => {
+    let resolve!: (value: InstallPreview | null) => void;
+    const promise = new Promise<InstallPreview | null>(next => {
+      resolve = next;
+    });
+    return { promise, resolve };
+  };
+  const otherTool = summary("org.sample.other", { name: "Other tool", version: "2.0.0", source: linkSource(), updateAvailable: { version: "2.1.0", tag: "other-v2.1.0" } });
+  const approvals = (installImpl: (previewId: string) => Promise<PluginSummary>) => {
+    const install = vi.fn(installImpl);
+    const first = deferredPreview();
+    const second = deferredPreview();
+    const link = { url: REPO_URL, tag: "whatsapp-v1.3.0" };
+    const updateA = preview({ kind: "update", requiresApproval: true, previewId: "preview-a", link, manifest: { ...preview().manifest, id: "com.example.notes", name: "Conversation notes", version: "1.3.0" } });
+    const updateB = preview({ kind: "update", requiresApproval: true, previewId: "preview-b", link, manifest: { ...preview().manifest, id: "org.sample.other", name: "Other tool", version: "2.1.0" } });
+    const fetchUpdate = vi.fn((id: string) => (id === "com.example.notes" ? first.promise : second.promise));
+    return { fetchUpdate, install, first, second, updateA, updateB };
+  };
+
+  it("shows only the link retry when an expired approval chooses again, and the queued approval waits until it settles", async () => {
+    const expired = Object.assign(new Error("expired"), { code: "plugin-preview-expired" });
+    const flow = approvals(async () => Promise.reject(expired));
+    renderCard(fakePlugins({ plugins: [linked, otherTool], fetchUpdate: flow.fetchUpdate, install: flow.install }));
+    fireEvent.click(document.getElementById("plugin-update-com_example_notes") as HTMLElement);
+    fireEvent.click(document.getElementById("plugin-update-org_sample_other") as HTMLElement);
+    await act(async () => flow.first.resolve(flow.updateA));
+    await waitFor(() => expect(dialogTitle()).toBe("Update Conversation notes from this link?"));
+    await act(async () => flow.second.resolve(flow.updateB));
+    fireEvent.click(document.getElementById("plugin-install-check") as HTMLElement);
+    fireEvent.click(document.getElementById("plugin-install-confirm") as HTMLElement);
+    await screen.findByText("This preview expired. Choose the plugin again.");
+    fireEvent.click(document.getElementById("plugin-install-confirm") as HTMLElement);
+    await waitFor(() => expect(dialogTitle()).toBe("Add plugin from GitHub"));
+    expect(document.querySelectorAll("dialog[open]")).toHaveLength(1);
+    expect(document.getElementById("plugin-install-consent")).toBeNull();
+    fireEvent.click(document.getElementById("plugins-link-cancel") as HTMLElement);
+    await waitFor(() => expect(dialogTitle()).toBe("Update Other tool from this link?"));
+    expect(document.querySelectorAll("dialog[open]")).toHaveLength(1);
+    expect(document.getElementById("plugin-install-check")).not.toBeChecked();
+  });
+
+  it("closes an open approval and drops a queued one on lock, and installs nothing", async () => {
+    const flow = approvals(async () => summary("com.example.notes"));
+    const plugins = fakePlugins({ plugins: [linked, otherTool], fetchUpdate: flow.fetchUpdate, install: flow.install });
+    const { rerender } = renderCard(plugins);
+    fireEvent.click(document.getElementById("plugin-update-com_example_notes") as HTMLElement);
+    fireEvent.click(document.getElementById("plugin-update-org_sample_other") as HTMLElement);
+    await act(async () => flow.first.resolve(flow.updateA));
+    await waitFor(() => expect(dialogTitle()).toBe("Update Conversation notes from this link?"));
+    await act(async () => flow.second.resolve(flow.updateB));
+    rerender(<PluginsSettings plugins={plugins} locked />);
+    expect(document.querySelector("dialog[open]")).toBeNull();
+    expect(flow.install).not.toHaveBeenCalled();
+    rerender(<PluginsSettings plugins={plugins} locked={false} />);
+    expect(document.querySelector("dialog[open]")).toBeNull();
+    expect(flow.install).not.toHaveBeenCalled();
   });
 });

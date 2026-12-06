@@ -4,16 +4,414 @@
 mod support;
 
 use peppy_plugin_api::InstallKind;
-use peppy_plugin_package::{PluginStore, read_folder, tree_hash};
+use peppy_plugin_package::{GrantFreshness, PluginStore, read_folder, tree_hash};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use support::*;
 use tempfile::TempDir;
 
 const NOTES: &str = "com.example.notes";
 const OTHER: &str = "com.example.other";
+
+#[derive(Clone, Default)]
+struct MemoryFreshness(Arc<Mutex<HashMap<String, Vec<u8>>>>);
+
+struct UncertainFreshness {
+    inner: MemoryFreshness,
+    fail: Arc<AtomicBool>,
+}
+
+struct RejectFreshness {
+    inner: MemoryFreshness,
+    fail: Arc<AtomicBool>,
+}
+
+struct UnavailableRead {
+    inner: MemoryFreshness,
+    unavailable: Arc<AtomicBool>,
+}
+
+impl GrantFreshness for UnavailableRead {
+    fn get(&self, id: &str) -> std::io::Result<Option<Vec<u8>>> {
+        if self.unavailable.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("read unavailable"));
+        }
+        self.inner.get(id)
+    }
+
+    fn set(&self, id: &str, value: &[u8]) -> std::io::Result<()> {
+        self.inner.set(id, value)?;
+        self.unavailable.store(true, Ordering::SeqCst);
+        Err(std::io::Error::other("uncertain write"))
+    }
+}
+
+impl GrantFreshness for RejectFreshness {
+    fn get(&self, id: &str) -> std::io::Result<Option<Vec<u8>>> {
+        self.inner.get(id)
+    }
+
+    fn set(&self, id: &str, value: &[u8]) -> std::io::Result<()> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("write rejected"));
+        }
+        self.inner.set(id, value)
+    }
+}
+
+impl GrantFreshness for UncertainFreshness {
+    fn get(&self, id: &str) -> std::io::Result<Option<Vec<u8>>> {
+        self.inner.get(id)
+    }
+
+    fn set(&self, id: &str, value: &[u8]) -> std::io::Result<()> {
+        self.inner.set(id, value)?;
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("uncertain write"));
+        }
+        Ok(())
+    }
+}
+
+impl GrantFreshness for MemoryFreshness {
+    fn get(&self, id: &str) -> std::io::Result<Option<Vec<u8>>> {
+        Ok(self.0.lock().unwrap().get(id).cloned())
+    }
+
+    fn set(&self, id: &str, value: &[u8]) -> std::io::Result<()> {
+        self.0.lock().unwrap().insert(id.to_owned(), value.to_vec());
+        Ok(())
+    }
+}
+
+#[test]
+fn restored_registry_cannot_undo_disable() {
+    let env = Env::new();
+    let freshness = MemoryFreshness::default();
+    let mut store = PluginStore::open_protected(
+        env.root.path(),
+        "binding-a",
+        GRANT_KEY,
+        Box::new(freshness.clone()),
+    )
+    .unwrap();
+    env.install(&mut store, "orig", NOTES, "1.0.0", &["storage"]);
+    let index = env.binding_dir("binding-a").join(".registry/index.json");
+    let old = fs::read(&index).unwrap();
+    store.set_enabled(NOTES, false).unwrap();
+    fs::write(index, old).unwrap();
+    assert!(!store.list().unwrap()[0].approved);
+}
+
+#[test]
+fn restored_registry_cannot_undo_enable() {
+    let env = Env::new();
+    let freshness = MemoryFreshness::default();
+    let mut store =
+        PluginStore::open_protected(env.root.path(), "binding-a", GRANT_KEY, Box::new(freshness))
+            .unwrap();
+    env.install(&mut store, "orig", NOTES, "1.0.0", &["storage"]);
+    store.set_enabled(NOTES, false).unwrap();
+    let index = env.binding_dir("binding-a").join(".registry/index.json");
+    let old = fs::read(&index).unwrap();
+    store.set_enabled(NOTES, true).unwrap();
+    fs::write(index, old).unwrap();
+    assert!(!store.list().unwrap()[0].approved);
+}
+
+#[test]
+fn legacy_record_requires_new_consent_in_protected_store() {
+    let env = Env::new();
+    let mut legacy = env.store("binding-a");
+    let folder = env.folder("orig", NOTES, "1.0.0", &["storage"]);
+    let preview = legacy.preview_folder(&folder).unwrap();
+    legacy.install(&preview.preview_id).unwrap();
+    drop(legacy);
+    let mut store = PluginStore::open_protected(
+        env.root.path(),
+        "binding-a",
+        GRANT_KEY,
+        Box::new(MemoryFreshness::default()),
+    )
+    .unwrap();
+    assert!(!store.list().unwrap()[0].approved);
+    assert!(store.preview_folder(&folder).unwrap().requires_approval);
+}
+
+#[test]
+fn protected_records_survive_reopen_and_cannot_be_restored_after_removal() {
+    let env = Env::new();
+    let freshness = MemoryFreshness::default();
+    let open = || {
+        PluginStore::open_protected(
+            env.root.path(),
+            "binding-a",
+            GRANT_KEY,
+            Box::new(freshness.clone()),
+        )
+        .unwrap()
+    };
+    let mut store = open();
+    env.install(&mut store, "orig", NOTES, "1.0.0", &["storage"]);
+    let snapshot = env.sources.path().join("snapshot");
+    copy_tree(&env.binding_dir("binding-a"), &snapshot);
+    drop(store);
+    let mut store = open();
+    assert!(store.list().unwrap()[0].approved);
+    store.remove(NOTES).unwrap();
+    copy_tree(&snapshot, &env.binding_dir("binding-a"));
+    assert!(!store.list().unwrap()[0].approved);
+    assert!(store.load(NOTES).is_err());
+}
+
+#[test]
+fn restored_expanded_grant_cannot_undo_shrink() {
+    let env = Env::new();
+    let freshness = MemoryFreshness::default();
+    let mut store =
+        PluginStore::open_protected(env.root.path(), "binding-a", GRANT_KEY, Box::new(freshness))
+            .unwrap();
+    env.install(
+        &mut store,
+        "old",
+        NOTES,
+        "1.0.0",
+        &["storage", "contacts:read"],
+    );
+    let snapshot = env.sources.path().join("snapshot");
+    copy_tree(&env.binding_dir("binding-a"), &snapshot);
+    env.install(&mut store, "new", NOTES, "1.1.0", &["storage"]);
+    copy_tree(&snapshot, &env.binding_dir("binding-a"));
+    assert!(!store.list().unwrap()[0].approved);
+    assert!(store.load(NOTES).is_err());
+}
+
+#[test]
+fn uncertain_anchor_write_never_restores_the_old_grant() {
+    let env = Env::new();
+    let freshness = MemoryFreshness::default();
+    let fail = Arc::new(AtomicBool::new(false));
+    let mut store = PluginStore::open_protected(
+        env.root.path(),
+        "binding-a",
+        GRANT_KEY,
+        Box::new(UncertainFreshness {
+            inner: freshness,
+            fail: fail.clone(),
+        }),
+    )
+    .unwrap();
+    env.install(&mut store, "orig", NOTES, "1.0.0", &["storage"]);
+    fail.store(true, Ordering::SeqCst);
+    let mut retired = false;
+    assert!(
+        store
+            .set_enabled_with(NOTES, false, || retired = true)
+            .is_err()
+    );
+    assert!(retired);
+    assert!(!store.list().unwrap()[0].approved);
+    assert!(store.load(NOTES).is_err());
+}
+
+#[test]
+fn removal_retires_before_uncertain_anchor_write() {
+    let env = Env::new();
+    let fail = Arc::new(AtomicBool::new(false));
+    let mut store = PluginStore::open_protected(
+        env.root.path(),
+        "binding-a",
+        GRANT_KEY,
+        Box::new(UncertainFreshness {
+            inner: MemoryFreshness::default(),
+            fail: fail.clone(),
+        }),
+    )
+    .unwrap();
+    env.install(&mut store, "orig", NOTES, "1.0.0", &["storage"]);
+    fail.store(true, Ordering::SeqCst);
+    let mut retired = false;
+    assert!(store.remove_with(NOTES, || retired = true).is_err());
+    assert!(retired);
+    assert!(store.load(NOTES).is_err());
+}
+
+#[test]
+fn applied_anchor_write_recovers_disabled_record_after_restart() {
+    let env = Env::new();
+    let freshness = MemoryFreshness::default();
+    let fail = Arc::new(AtomicBool::new(false));
+    let open = || {
+        PluginStore::open_protected(
+            env.root.path(),
+            "binding-a",
+            GRANT_KEY,
+            Box::new(UncertainFreshness {
+                inner: freshness.clone(),
+                fail: fail.clone(),
+            }),
+        )
+        .unwrap()
+    };
+    let mut store = open();
+    env.install(&mut store, "orig", NOTES, "1.0.0", &["storage"]);
+    fail.store(true, Ordering::SeqCst);
+    assert!(store.set_enabled(NOTES, false).is_err());
+    drop(store);
+    fail.store(false, Ordering::SeqCst);
+    let reopened = open();
+    let entry = &reopened.list().unwrap()[0];
+    assert!(entry.approved);
+    assert!(!entry.enabled);
+}
+
+#[test]
+fn ambiguous_recovery_keeps_journal_until_protected_read_returns() {
+    let env = Env::new();
+    let freshness = MemoryFreshness::default();
+    let mut initial = PluginStore::open_protected(
+        env.root.path(),
+        "binding-a",
+        GRANT_KEY,
+        Box::new(freshness.clone()),
+    )
+    .unwrap();
+    env.install(&mut initial, "orig", NOTES, "1.0.0", &["storage"]);
+    drop(initial);
+    let unavailable = Arc::new(AtomicBool::new(false));
+    let open = || {
+        PluginStore::open_protected(
+            env.root.path(),
+            "binding-a",
+            GRANT_KEY,
+            Box::new(UnavailableRead {
+                inner: freshness.clone(),
+                unavailable: unavailable.clone(),
+            }),
+        )
+    };
+    let mut store = open().unwrap();
+    assert!(store.set_enabled(NOTES, false).is_err());
+    drop(store);
+    assert!(open().is_err());
+    assert!(open().is_err());
+    unavailable.store(false, Ordering::SeqCst);
+    let entry = open().unwrap().list().unwrap().remove(0);
+    assert!(entry.approved && !entry.enabled);
+}
+
+#[test]
+fn rejected_anchor_write_discards_staged_successor_on_restart() {
+    let env = Env::new();
+    let freshness = MemoryFreshness::default();
+    let fail = Arc::new(AtomicBool::new(false));
+    let open = || {
+        PluginStore::open_protected(
+            env.root.path(),
+            "binding-a",
+            GRANT_KEY,
+            Box::new(RejectFreshness {
+                inner: freshness.clone(),
+                fail: fail.clone(),
+            }),
+        )
+        .unwrap()
+    };
+    let mut store = open();
+    env.install(&mut store, "orig", NOTES, "1.0.0", &["storage"]);
+    fail.store(true, Ordering::SeqCst);
+    assert!(store.set_enabled(NOTES, false).is_err());
+    drop(store);
+    let reopened = open();
+    let entry = &reopened.list().unwrap()[0];
+    assert!(entry.approved && entry.enabled);
+}
+
+#[test]
+fn applied_removal_write_recovers_tombstone_after_restart() {
+    let env = Env::new();
+    let freshness = MemoryFreshness::default();
+    let fail = Arc::new(AtomicBool::new(false));
+    let open = || {
+        PluginStore::open_protected(
+            env.root.path(),
+            "binding-a",
+            GRANT_KEY,
+            Box::new(UncertainFreshness {
+                inner: freshness.clone(),
+                fail: fail.clone(),
+            }),
+        )
+        .unwrap()
+    };
+    let mut store = open();
+    env.install(&mut store, "orig", NOTES, "1.0.0", &["storage"]);
+    fail.store(true, Ordering::SeqCst);
+    assert!(store.remove(NOTES).is_err());
+    drop(store);
+    fail.store(false, Ordering::SeqCst);
+    assert!(open().list().unwrap().is_empty());
+}
+
+#[test]
+fn applied_shrink_write_recovers_new_grants_after_restart() {
+    let env = Env::new();
+    let freshness = MemoryFreshness::default();
+    let fail = Arc::new(AtomicBool::new(false));
+    let open = || {
+        PluginStore::open_protected(
+            env.root.path(),
+            "binding-a",
+            GRANT_KEY,
+            Box::new(UncertainFreshness {
+                inner: freshness.clone(),
+                fail: fail.clone(),
+            }),
+        )
+        .unwrap()
+    };
+    let mut store = open();
+    env.install(
+        &mut store,
+        "old",
+        NOTES,
+        "1.0.0",
+        &["storage", "contacts:read"],
+    );
+    let folder = env.folder("new", NOTES, "1.1.0", &["storage"]);
+    let preview = store.preview_folder(&folder).unwrap();
+    fail.store(true, Ordering::SeqCst);
+    assert!(store.install(&preview.preview_id).is_err());
+    drop(store);
+    fail.store(false, Ordering::SeqCst);
+    let entry = open().list().unwrap().remove(0);
+    assert!(entry.approved);
+    assert_eq!(entry.tree_hash, preview.tree_hash);
+    assert_eq!(entry.manifest.permissions.len(), 1);
+}
+
+#[test]
+fn unsigned_revision_cannot_block_reapproval() {
+    let env = Env::new();
+    let freshness = MemoryFreshness::default();
+    let mut store =
+        PluginStore::open_protected(env.root.path(), "binding-a", GRANT_KEY, Box::new(freshness))
+            .unwrap();
+    let folder = env.folder("orig", NOTES, "1.0.0", &["storage"]);
+    let preview = store.preview_folder(&folder).unwrap();
+    store.install(&preview.preview_id).unwrap();
+    env.edit_index("binding-a", |value| {
+        value["plugins"][NOTES]["recordVersion"] = json!(u64::MAX)
+    });
+    let preview = store.preview_folder(&folder).unwrap();
+    assert!(preview.requires_approval);
+    store.install(&preview.preview_id).unwrap();
+}
 
 struct Env {
     root: TempDir,

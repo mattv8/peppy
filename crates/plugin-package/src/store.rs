@@ -15,31 +15,60 @@
 
 use crate::clock::{Clock, SystemClock, iso_utc};
 use crate::commit::{
-    BindingLock, Step, checkpoint, lock_exclusive, lock_shared, write_json_atomic,
+    BindingLock, Step, checkpoint, lock_exclusive, lock_shared, sync_dir, write_json_atomic,
+    write_synced,
 };
 use crate::error::{PackageError, Result, invalid};
 use crate::grant::{
     Authenticator, Grant, INDEX_FILE, Index, POINTER_FILE, Pointer, Record, is_tree_hash,
     parse_index, permission_delta,
 };
-use crate::limits::{MAX_ICON_BYTES, MAX_PACKED_BYTES, MAX_PENDING_PREVIEWS, PREVIEW_TTL_MILLIS};
-use crate::package::{
-    MANIFEST_FILE, PackageFile, ValidatedPackage, data_url, icon_data_url, validate_files,
+use crate::limits::{MAX_PENDING_PREVIEWS, PREVIEW_TTL_MILLIS};
+use crate::link::{PluginLink, parse_github_link};
+use crate::package::{PackageFile, ValidatedPackage, icon_data_url, validate_files};
+use crate::read::{
+    open_dir_chain, read_bounded_entry, read_folder, read_open_folder, read_zip, read_zip_reader,
 };
-use crate::read::{read_folder, read_zip};
 use peppy_plugin_api::{
     InstallCurrent, InstallKind, InstallPreview, InstallWarning, Permission, PluginManifest,
-    validate_manifest,
 };
 use semver::Version;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+
+/// Independently protected current record MACs. Empty bytes are a durable removal tombstone.
+/// The protection must not be rolled back together with the plugin directory.
+pub trait GrantFreshness: Send + Sync {
+    fn get(&self, plugin_id: &str) -> std::io::Result<Option<Vec<u8>>>;
+    fn set(&self, plugin_id: &str, value: &[u8]) -> std::io::Result<()>;
+}
 
 const STAGING_DIR: &str = ".staging";
 const REGISTRY_DIR: &str = ".registry";
 const VERSIONS_DIR: &str = "versions";
+const JOURNAL_FILE: &str = "successor.json";
+// An index can contain many grants; individual pointer and journal records are much smaller.
+const MAX_INDEX_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_POINTER_BYTES: u64 = 16 * 1024;
+const MAX_JOURNAL_BYTES: u64 = 1024 * 1024;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Successor {
+    id: String,
+    previous: Option<Vec<u8>>,
+    record: Option<Record>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SealedSuccessor {
+    successor: Successor,
+    mac: String,
+}
 
 /// An installed plugin as the registry records it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +83,16 @@ pub struct InstalledEntry {
     /// `false` when the record or its pointer fails authentication, or the installed files no
     /// longer match the grant. Such a plugin needs approval again and is never loaded.
     pub approved: bool,
+    /// Authenticated source, absent for unapproved entries and file sources.
+    pub link: Option<PluginLink>,
+}
+
+/// Source decision committed with an installation.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum InstallSource {
+    #[default]
+    Keep,
+    Link(PluginLink),
 }
 
 /// An installed plugin's files, re-verified against its approved tree hash.
@@ -66,10 +105,17 @@ pub struct InstalledPlugin {
 
 struct PendingPreview {
     package: ValidatedPackage,
-    /// The installed tree hash when the preview was made, or `None` for a new plugin.
-    baseline: Option<String>,
+    preview: InstallPreview,
+    baseline: PreviewBaseline,
     expires_at: u64,
     sequence: u64,
+}
+
+#[derive(PartialEq, Eq)]
+struct PreviewBaseline {
+    record: Option<Record>,
+    anchor: Option<Vec<u8>>,
+    approved: bool,
 }
 
 /// Plugin packages of one binding under one root directory.
@@ -80,13 +126,14 @@ pub struct PluginStore {
     root: PathBuf,
     binding: String,
     auth: Authenticator,
+    freshness: Option<Box<dyn GrantFreshness>>,
     clock: Box<dyn Clock>,
     previews: HashMap<String, PendingPreview>,
     next_sequence: u64,
 }
 
 impl PluginStore {
-    /// Opens the store for `binding` under `root`, completing any interrupted commit first.
+    /// Legacy trusted-fixture constructor without rollback protection. Do not use in a host.
     /// `grant_key` authenticates every record; the host derives it from its root secret.
     pub fn open(root: impl AsRef<Path>, binding: &str, grant_key: [u8; 32]) -> Result<Self> {
         Self::open_with_clock(root, binding, grant_key, Box::new(SystemClock))
@@ -99,17 +146,45 @@ impl PluginStore {
         grant_key: [u8; 32],
         clock: Box<dyn Clock>,
     ) -> Result<Self> {
+        Self::open_inner(root, binding, grant_key, clock, None)
+    }
+
+    /// Opens a rollback-protected store backed by state outside the plugin directory.
+    pub fn open_protected(
+        root: impl AsRef<Path>,
+        binding: &str,
+        grant_key: [u8; 32],
+        freshness: Box<dyn GrantFreshness>,
+    ) -> Result<Self> {
+        Self::open_inner(
+            root,
+            binding,
+            grant_key,
+            Box::new(SystemClock),
+            Some(freshness),
+        )
+    }
+
+    fn open_inner(
+        root: impl AsRef<Path>,
+        binding: &str,
+        grant_key: [u8; 32],
+        clock: Box<dyn Clock>,
+        freshness: Option<Box<dyn GrantFreshness>>,
+    ) -> Result<Self> {
         check_binding(binding)?;
         let store = Self {
             root: root.as_ref().to_path_buf(),
             binding: binding.to_string(),
             auth: Authenticator::new(grant_key, binding),
+            freshness,
             clock,
             previews: HashMap::new(),
             next_sequence: 0,
         };
         if store.binding_dir().is_dir() {
-            let _lock = store.write_guard()?;
+            let _lock = lock_exclusive(&store.binding_dir())?;
+            store.recover_locked()?;
         }
         Ok(store)
     }
@@ -122,11 +197,8 @@ impl PluginStore {
 
     /// Reads and checks a ZIP package file and returns a single-use preview.
     pub fn preview_zip(&mut self, archive: &Path) -> Result<InstallPreview> {
-        let mut bytes = Vec::new();
-        File::open(archive)?
-            .take(MAX_PACKED_BYTES + 1)
-            .read_to_end(&mut bytes)?;
-        self.preview_zip_bytes(&bytes)
+        let package = validate_files(read_zip_reader(File::open(archive)?)?)?;
+        self.stage_preview(package)
     }
 
     /// Checks ZIP bytes and returns a single-use preview.
@@ -135,11 +207,43 @@ impl PluginStore {
         self.stage_preview(package)
     }
 
+    /// Returns the original, unexpired preview without consuming it.
+    pub fn pending_preview(&self, preview_id: &str) -> Result<InstallPreview> {
+        self.previews
+            .get(preview_id)
+            .filter(|pending| pending.expires_at > self.clock.now_millis())
+            .map(|pending| pending.preview.clone())
+            .ok_or(PackageError::PreviewExpired)
+    }
+
     /// Installs the package a preview describes. The preview id is consumed whether or not the
     /// install succeeds. A preview whose installed baseline has changed is refused with
     /// `plugin-preview-expired`. Reinstalling an identical tree is a no-op; a lower version is
     /// refused.
     pub fn install(&mut self, preview_id: &str) -> Result<InstalledEntry> {
+        self.install_with(preview_id, || {})
+    }
+
+    /// Runs the callback only after validation and immediately before a mutation.
+    pub fn install_with(
+        &mut self,
+        preview_id: &str,
+        before_write: impl FnOnce(),
+    ) -> Result<InstalledEntry> {
+        self.install_with_source(preview_id, InstallSource::Keep, before_write)
+    }
+
+    /// Installs code and its source in one authenticated successor transaction.
+    pub fn install_with_source(
+        &mut self,
+        preview_id: &str,
+        source: InstallSource,
+        before_write: impl FnOnce(),
+    ) -> Result<InstalledEntry> {
+        let source = match source {
+            InstallSource::Link(link) => InstallSource::Link(canonical_link(link)?),
+            other => other,
+        };
         let now = self.clock.now_millis();
         self.purge_expired(now);
         let pending = self
@@ -147,22 +251,49 @@ impl PluginStore {
             .remove(preview_id)
             .ok_or(PackageError::PreviewExpired)?;
         let PendingPreview {
-            package, baseline, ..
+            package,
+            baseline,
+            expires_at,
+            ..
         } = pending;
         let id = package.manifest.id.clone();
         check_plugin_id(&id)?;
 
         let _lock = self.write_guard()?;
-        let mut index = self.read_index()?;
-        let installed = self.approved_install(&id, &index);
-        let installed_tree = installed
-            .as_ref()
-            .map(|(record, _)| record.tree_hash.clone());
-        if installed_tree != baseline {
+        let now = self.clock.now_millis();
+        if expires_at <= now {
             return Err(PackageError::PreviewExpired);
         }
+        let mut index = self.read_index()?;
+        let (current, installed) = self.preview_baseline(&id, &index)?;
+        if current != baseline || self.clock.now_millis() >= expires_at {
+            return Err(PackageError::PreviewExpired);
+        }
+        let previous_link = installed
+            .as_ref()
+            .and_then(|(record, _)| record.link.clone());
+        let link = match source {
+            InstallSource::Keep => previous_link.clone(),
+            InstallSource::Link(link) => Some(link),
+        };
         if let Some((record, manifest)) = &installed {
             if record.tree_hash == package.tree_hash {
+                if record.link != link {
+                    let mut updated = record.clone();
+                    updated.link = link;
+                    updated.record_version = updated
+                        .record_version
+                        .checked_add(1)
+                        .ok_or_else(|| invalid("record version exhausted"))?;
+                    before_write();
+                    self.commit_record(&id, &updated, &mut index)?;
+                    return Ok(entry_of(
+                        &updated,
+                        manifest.clone(),
+                        icon_data_url(&package),
+                        true,
+                    ));
+                }
                 return Ok(entry_of(
                     record,
                     manifest.clone(),
@@ -178,11 +309,14 @@ impl PluginStore {
             Some((record, _)) => (record.enabled, record.installed_at.clone()),
             None => (true, stamp.clone()),
         };
-        let record_version = index
-            .plugins
-            .get(&id)
-            .map_or(1, |record| record.record_version + 1);
-        let record = Record::approve(
+        let record_version = match &installed {
+            Some((record, _)) => record
+                .record_version
+                .checked_add(1)
+                .ok_or_else(|| invalid("record version exhausted"))?,
+            None => 1,
+        };
+        let mut record = Record::approve(
             &package.manifest,
             &package.tree_hash,
             enabled,
@@ -190,12 +324,18 @@ impl PluginStore {
             stamp,
             record_version,
         );
+        record.link = link;
+        record.install_id = Some(new_preview_id());
         let entry = entry_of(
             &record,
             package.manifest.clone(),
             icon_data_url(&package),
             true,
         );
+        if self.clock.now_millis() >= expires_at {
+            return Err(PackageError::PreviewExpired);
+        }
+        before_write();
         let committed = self.commit(&package, &record, &mut index);
         // Success removes superseded versions; failure completes or discards the partial commit.
         let _ = self.recover_locked();
@@ -203,8 +343,8 @@ impl PluginStore {
         Ok(entry)
     }
 
-    /// Every installed plugin of this binding, sorted by id. Entries whose folders are unreadable
-    /// are left out; an entry that fails authentication is listed with `approved` set to `false`.
+    /// Every installed plugin with a valid registry key, sorted by id. Unapproved entries use
+    /// synthetic metadata and remain available for removal.
     pub fn list(&self) -> Result<Vec<InstalledEntry>> {
         let _lock = lock_shared(&self.binding_dir())?;
         let index = self.read_index()?;
@@ -221,19 +361,7 @@ impl PluginStore {
         let _lock = lock_shared(&self.binding_dir())?;
         let index = self.read_index()?;
         let record = index.plugins.get(id).ok_or(PackageError::NotFound)?;
-        if !self.is_approved(id, record) {
-            return Err(PackageError::NotApproved);
-        }
-        let dir = self
-            .version_dir(id, &record.tree_hash)
-            .ok_or(PackageError::NotApproved)?;
-        let package = validate_files(read_folder(&dir)?)?;
-        if package.manifest.id != id
-            || package.tree_hash != record.tree_hash
-            || Grant::of(&package.manifest) != record.grant()
-        {
-            return Err(PackageError::TreeHashMismatch);
-        }
+        let package = self.validated_install(id, record)?;
         Ok(InstalledPlugin {
             manifest: package.manifest,
             files: package.files,
@@ -243,6 +371,72 @@ impl PluginStore {
 
     /// Turns a plugin on or off without touching its files or grants.
     pub fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<()> {
+        self.set_enabled_with(id, enabled, || {})
+    }
+
+    /// Returns the authenticated link for an approved installed plugin.
+    pub fn link(&self, id: &str) -> Result<Option<PluginLink>> {
+        check_plugin_id(id)?;
+        let _lock = lock_shared(&self.binding_dir())?;
+        let index = self.read_index()?;
+        if !index.plugins.contains_key(id) {
+            return Err(PackageError::NotFound);
+        }
+        let (record, _) = self
+            .approved_install(id, &index)
+            .ok_or(PackageError::NotApproved)?;
+        Ok(record.link)
+    }
+
+    fn change_link(
+        &mut self,
+        id: &str,
+        change: impl FnOnce(Option<PluginLink>) -> Result<Option<PluginLink>>,
+    ) -> Result<()> {
+        check_plugin_id(id)?;
+        let _lock = self.write_guard()?;
+        let mut index = self.read_index()?;
+        let (mut record, _) = self.approved_install(id, &index).ok_or_else(|| {
+            if index.plugins.contains_key(id) {
+                PackageError::NotApproved
+            } else {
+                PackageError::NotFound
+            }
+        })?;
+        record.link = change(record.link)?;
+        record.record_version = record
+            .record_version
+            .checked_add(1)
+            .ok_or_else(|| invalid("record version exhausted"))?;
+        self.commit_record(id, &record, &mut index)
+    }
+
+    fn commit_record(&self, id: &str, record: &Record, index: &mut Index) -> Result<()> {
+        let sealed = self.auth.seal_record(record);
+        self.stage_successor(id, Some(sealed.clone()))?;
+        self.anchor_record(id, &sealed)?;
+        checkpoint(Step::AnchorWritten)?;
+        index.plugins.insert(id.to_string(), sealed);
+        self.write_index(index)?;
+        self.clear_successor()
+    }
+
+    /// Changes the update-check setting for an existing link.
+    pub fn set_check_updates(&mut self, id: &str, enabled: bool) -> Result<()> {
+        self.change_link(id, |link| {
+            let mut link = link.ok_or_else(|| invalid("plugin has no link"))?;
+            link.check_updates = enabled;
+            Ok(Some(link))
+        })
+    }
+
+    /// Runs the callback after guarded recovery and preflight, before the requested mutation.
+    pub fn set_enabled_with(
+        &mut self,
+        id: &str,
+        enabled: bool,
+        before_write: impl FnOnce(),
+    ) -> Result<()> {
         check_plugin_id(id)?;
         let _lock = self.write_guard()?;
         let mut index = self.read_index()?;
@@ -251,21 +445,37 @@ impl PluginStore {
             return Err(PackageError::NotApproved);
         }
         record.enabled = enabled;
-        record.record_version += 1;
-        index
-            .plugins
-            .insert(id.to_string(), self.auth.seal_record(&record));
-        self.write_index(&index)
+        record.record_version = record
+            .record_version
+            .checked_add(1)
+            .ok_or_else(|| invalid("record version exhausted"))?;
+        let sealed = self.auth.seal_record(&record);
+        before_write();
+        self.stage_successor(id, Some(sealed.clone()))?;
+        self.anchor_record(id, &sealed)?;
+        index.plugins.insert(id.to_string(), sealed);
+        self.write_index(&index)?;
+        self.clear_successor()
     }
 
     /// Deletes the plugin's folder, including its storage file, and its registry entry, and
     /// invalidates its pending previews. The host deletes the plugin's secure-store key.
     pub fn remove(&mut self, id: &str) -> Result<()> {
+        self.remove_with(id, || {})
+    }
+
+    /// Runs the callback after guarded recovery and preflight, before the requested mutation.
+    pub fn remove_with(&mut self, id: &str, before_write: impl FnOnce()) -> Result<()> {
         check_plugin_id(id)?;
         let _lock = self.write_guard()?;
         let mut index = self.read_index()?;
         if index.plugins.remove(id).is_none() {
             return Err(PackageError::NotFound);
+        }
+        before_write();
+        self.stage_successor(id, None)?;
+        if let Some(freshness) = &self.freshness {
+            freshness.set(id, b"")?;
         }
         self.previews
             .retain(|_, pending| pending.package.manifest.id != id);
@@ -277,7 +487,7 @@ impl PluginStore {
             fs::rename(&dir, &trash)?;
             fs::remove_dir_all(&trash)?;
         }
-        Ok(())
+        self.clear_successor()
     }
 
     fn stage_preview(&mut self, package: ValidatedPackage) -> Result<InstallPreview> {
@@ -285,11 +495,9 @@ impl PluginStore {
         self.purge_expired(now);
         let id = package.manifest.id.clone();
         check_plugin_id(&id)?;
-        let index = self.snapshot()?;
-        let installed = self.approved_install(&id, &index);
-        let baseline = installed
-            .as_ref()
-            .map(|(record, _)| record.tree_hash.clone());
+        let _lock = lock_shared(&self.binding_dir())?;
+        let index = self.read_index()?;
+        let (baseline, installed) = self.preview_baseline(&id, &index)?;
         let kind = match &installed {
             None => InstallKind::New,
             Some((record, _)) if record.tree_hash == package.tree_hash => InstallKind::Same,
@@ -335,6 +543,8 @@ impl PluginStore {
             removed,
             requires_approval,
             warnings: warnings_for(&package.manifest),
+            link: None,
+            source_change_only: None,
         };
         let sequence = self.next_sequence;
         self.next_sequence += 1;
@@ -342,6 +552,7 @@ impl PluginStore {
             preview_id,
             PendingPreview {
                 package,
+                preview: preview.clone(),
                 baseline,
                 expires_at: now + PREVIEW_TTL_MILLIS,
                 sequence,
@@ -379,17 +590,37 @@ impl PluginStore {
         write_package_files(&work, &package.files)?;
         checkpoint(Step::Staged)?;
         self.place_version(&work, id, &package.tree_hash)?;
+        for dir in [
+            self.versions_dir(id),
+            self.plugin_dir(id),
+            self.binding_dir(),
+        ] {
+            sync_dir(&dir)?;
+        }
+        for ancestor in self
+            .root
+            .ancestors()
+            .filter(|path| !path.as_os_str().is_empty())
+        {
+            sync_dir(ancestor)?;
+        }
+        if self.root.is_relative() {
+            sync_dir(Path::new("."))?;
+        }
         checkpoint(Step::VersionPlaced)?;
-        index
-            .plugins
-            .insert(id.to_string(), self.auth.seal_record(record));
+        let sealed = self.auth.seal_record(record);
+        self.stage_successor(id, Some(sealed.clone()))?;
+        self.anchor_record(id, &sealed)?;
+        checkpoint(Step::AnchorWritten)?;
+        index.plugins.insert(id.to_string(), sealed);
         self.write_index(index)?;
         checkpoint(Step::RecordWritten)?;
         write_json_atomic(
             &self.pointer_path(id),
             &self.auth.seal_pointer(id, &package.tree_hash),
         )?;
-        checkpoint(Step::PointerSwitched)
+        checkpoint(Step::PointerSwitched)?;
+        self.clear_successor()
     }
 
     fn place_version(&self, work: &Path, id: &str, tree_hash: &str) -> Result<()> {
@@ -413,13 +644,18 @@ impl PluginStore {
     /// Takes the binding lock exclusively and completes or discards any interrupted commit.
     fn write_guard(&self) -> Result<BindingLock> {
         let lock = lock_exclusive(&self.binding_dir())?;
-        self.recover_locked()?;
+        if !self.recover_locked()? {
+            return Err(PackageError::NotApproved);
+        }
         Ok(lock)
     }
 
     /// Runs under the exclusive lock. Clears staging, removes temporary files, rolls a verified
     /// record forward to its pointer, drops orphaned plugin folders and unreferenced versions.
-    fn recover_locked(&self) -> Result<()> {
+    fn recover_locked(&self) -> Result<bool> {
+        if !self.recover_successor()? {
+            return Ok(false);
+        }
         let index = self.read_index()?;
         remove_temporaries(&self.registry_dir())?;
         for path in children(&self.staging_dir())? {
@@ -427,26 +663,125 @@ impl PluginStore {
         }
         for dir in child_folders(&self.binding_dir())? {
             let id = file_name(&dir);
-            match index.plugins.get(&id) {
-                Some(record) => self.recover_plugin(&id, record)?,
-                None => fs::remove_dir_all(&dir)?,
+            if let Some(record) = index.plugins.get(&id) {
+                self.recover_plugin(&id, record)?;
+            }
+        }
+        Ok(true)
+    }
+
+    fn stage_successor(&self, id: &str, record: Option<Record>) -> Result<()> {
+        let Some(freshness) = &self.freshness else {
+            return Ok(());
+        };
+        let successor = Successor {
+            id: id.to_owned(),
+            previous: freshness.get(id)?,
+            record,
+        };
+        let mac = self.auth.journal_tag(&successor);
+        fs::create_dir_all(self.registry_dir())?;
+        sync_dir(&self.binding_dir())?;
+        write_json_atomic(
+            &self.registry_dir().join(JOURNAL_FILE),
+            &SealedSuccessor { successor, mac },
+        )
+    }
+
+    fn clear_successor(&self) -> Result<()> {
+        if self.freshness.is_some() {
+            match fs::remove_file(self.registry_dir().join(JOURNAL_FILE)) {
+                Ok(()) => sync_dir(&self.registry_dir())?,
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
             }
         }
         Ok(())
     }
 
+    fn recover_successor(&self) -> Result<bool> {
+        let Some(freshness) = &self.freshness else {
+            return Ok(true);
+        };
+        let bytes = match self.read_registry_entry(JOURNAL_FILE, MAX_JOURNAL_BYTES)? {
+            Some(bytes) => bytes,
+            None => return Ok(true),
+        };
+        let journal: SealedSuccessor =
+            serde_json::from_slice(&bytes).map_err(|_| invalid("invalid successor journal"))?;
+        let successor = journal.successor;
+        check_plugin_id(&successor.id)?;
+        if !self.auth.journal_is_authentic(&successor, &journal.mac) {
+            return Err(invalid("invalid successor journal"));
+        }
+        let target = match &successor.record {
+            Some(record)
+                if record.plugin_id == successor.id && self.auth.record_is_authentic(record) =>
+            {
+                record
+                    .mac
+                    .as_ref()
+                    .map(|mac| mac.as_bytes().to_vec())
+                    .ok_or(PackageError::NotApproved)?
+            }
+            Some(_) => return Err(invalid("invalid successor record")),
+            None => Vec::new(),
+        };
+        let current = freshness.get(&successor.id)?;
+        if current.as_deref() == Some(target.as_slice()) {
+            let mut index = self.read_index()?;
+            match successor.record {
+                Some(record) => {
+                    if self.validated_tree(&successor.id, &record).is_err() {
+                        return Ok(false);
+                    }
+                    index.plugins.insert(successor.id.clone(), record.clone());
+                    self.write_index(&index)?;
+                    write_json_atomic(
+                        &self.pointer_path(&successor.id),
+                        &self.auth.seal_pointer(&successor.id, &record.tree_hash),
+                    )?;
+                }
+                None => {
+                    index.plugins.remove(&successor.id);
+                    self.write_index(&index)?;
+                    let dir = self.plugin_dir(&successor.id);
+                    if dir.exists() {
+                        fs::remove_dir_all(dir)?;
+                    }
+                }
+            }
+            self.clear_successor()?;
+            Ok(true)
+        } else if current == successor.previous {
+            self.clear_successor()?;
+            Ok(true)
+        } else {
+            Err(invalid("successor anchor unavailable"))
+        }
+    }
+
     fn recover_plugin(&self, id: &str, record: &Record) -> Result<()> {
         let mut keep = Vec::new();
-        if record.plugin_id == id && self.auth.record_is_authentic(record) {
+        let fresh = match &self.freshness {
+            Some(freshness) => {
+                freshness.get(id)?.as_deref() == record.mac.as_deref().map(str::as_bytes)
+            }
+            None => true,
+        };
+        if record.plugin_id == id && self.auth.record_is_authentic(record) && fresh {
             let target = record.tree_hash.as_str();
             let pointed = self.pointer_tree(id);
-            let version_ready = self.version_dir(id, target).is_some_and(|dir| dir.is_dir());
+            let version_ready = check_plugin_id(id).is_ok()
+                && is_tree_hash(target)
+                && open_dir_chain(&self.root, &[&self.binding, id, VERSIONS_DIR, target]).is_ok();
             if pointed.as_deref() != Some(target) && version_ready {
                 write_json_atomic(&self.pointer_path(id), &self.auth.seal_pointer(id, target))?;
             }
             keep.push(record.tree_hash.clone());
-        } else if let Some(tree) = self.pointer_tree(id) {
-            keep.push(tree);
+        } else {
+            // An uncertain protected write must not discard either potentially useful tree.
+            return Ok(());
         }
         remove_temporaries(&self.plugin_dir(id))?;
         for version in children(&self.versions_dir(id))? {
@@ -459,10 +794,21 @@ impl PluginStore {
 
     fn read_index(&self) -> Result<Index> {
         let path = self.index_path();
-        match fs::read(&path) {
-            Ok(bytes) => parse_index(&bytes, &path),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Index::default()),
-            Err(error) => Err(error.into()),
+        match self.read_registry_entry(INDEX_FILE, MAX_INDEX_BYTES)? {
+            Some(bytes) => parse_index(&bytes, &path),
+            None => Ok(Index::default()),
+        }
+    }
+
+    fn read_registry_entry(&self, name: &str, max_bytes: u64) -> Result<Option<Vec<u8>>> {
+        let result = (|| {
+            let dir = open_dir_chain(&self.root, &[&self.binding, REGISTRY_DIR])?;
+            read_bounded_entry(&dir, name, max_bytes)
+        })();
+        match result {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(PackageError::Storage(error)) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
         }
     }
 
@@ -471,15 +817,11 @@ impl PluginStore {
         write_json_atomic(&self.index_path(), index)
     }
 
-    /// The registry read under a shared lock.
-    fn snapshot(&self) -> Result<Index> {
-        let _lock = lock_shared(&self.binding_dir())?;
-        self.read_index()
-    }
-
     /// The tree hash the pointer names, when the pointer authenticates for this plugin.
     fn pointer_tree(&self, id: &str) -> Option<String> {
-        let bytes = fs::read(self.pointer_path(id)).ok()?;
+        check_plugin_id(id).ok()?;
+        let dir = open_dir_chain(&self.root, &[&self.binding, id]).ok()?;
+        let bytes = read_bounded_entry(&dir, POINTER_FILE, MAX_POINTER_BYTES).ok()?;
         let pointer: Pointer = serde_json::from_slice(&bytes).ok()?;
         (pointer.plugin_id == id && self.auth.pointer_is_authentic(&pointer))
             .then_some(pointer.tree_hash)
@@ -489,32 +831,108 @@ impl PluginStore {
     fn is_approved(&self, id: &str, record: &Record) -> bool {
         record.plugin_id == id
             && self.auth.record_is_authentic(record)
+            && self.is_fresh(id, record)
             && self.pointer_tree(id).as_deref() == Some(record.tree_hash.as_str())
     }
 
-    fn is_grant_approved(&self, id: &str, record: &Record, manifest: &PluginManifest) -> bool {
-        self.is_approved(id, record) && manifest.id == id && Grant::of(manifest) == record.grant()
+    fn is_fresh(&self, id: &str, record: &Record) -> bool {
+        let Some(freshness) = &self.freshness else {
+            return true;
+        };
+        let Some(mac) = record.mac.as_deref() else {
+            return false;
+        };
+        matches!(freshness.get(id), Ok(Some(value)) if value.as_slice() == mac.as_bytes())
+    }
+
+    fn anchor_record(&self, id: &str, record: &Record) -> Result<()> {
+        if let Some(freshness) = &self.freshness {
+            let mac = record.mac.as_deref().ok_or(PackageError::NotApproved)?;
+            freshness.set(id, mac.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn validated_install(&self, id: &str, record: &Record) -> Result<ValidatedPackage> {
+        if !self.is_approved(id, record) {
+            return Err(PackageError::NotApproved);
+        }
+        self.validated_tree(id, record)
+    }
+
+    fn validated_tree(&self, id: &str, record: &Record) -> Result<ValidatedPackage> {
+        check_plugin_id(id)?;
+        if !is_tree_hash(&record.tree_hash) {
+            return Err(PackageError::NotApproved);
+        }
+        let dir = open_dir_chain(
+            &self.root,
+            &[&self.binding, id, VERSIONS_DIR, &record.tree_hash],
+        )?;
+        let package = validate_files(read_open_folder(dir, &mut |_| {})?)?;
+        if package.manifest.id != id
+            || package.manifest.version != record.version
+            || package.tree_hash != record.tree_hash
+            || Grant::of(&package.manifest) != record.grant()
+        {
+            return Err(PackageError::TreeHashMismatch);
+        }
+        Ok(package)
+    }
+
+    fn preview_baseline(
+        &self,
+        id: &str,
+        index: &Index,
+    ) -> Result<(PreviewBaseline, Option<(Record, PluginManifest)>)> {
+        let record = index.plugins.get(id).cloned();
+        let anchor = match &self.freshness {
+            Some(freshness) => freshness.get(id)?,
+            None => None,
+        };
+        let installed = record.as_ref().and_then(|record| {
+            let fresh = self.freshness.is_none()
+                || record
+                    .mac
+                    .as_ref()
+                    .is_some_and(|mac| anchor.as_deref() == Some(mac.as_bytes()));
+            if record.plugin_id != id
+                || !self.auth.record_is_authentic(record)
+                || !fresh
+                || self.pointer_tree(id).as_deref() != Some(record.tree_hash.as_str())
+            {
+                return None;
+            }
+            self.validated_tree(id, record)
+                .ok()
+                .map(|package| (record.clone(), package.manifest))
+        });
+        let baseline = PreviewBaseline {
+            record,
+            anchor,
+            approved: installed.is_some(),
+        };
+        Ok((baseline, installed))
     }
 
     /// The record and manifest of a plugin that is approved right now. The installed files must
     /// also hash to the approved tree: an edited file is not approved, whatever the registry says.
     fn approved_install(&self, id: &str, index: &Index) -> Option<(Record, PluginManifest)> {
         let record = index.plugins.get(id)?;
-        let dir = self.version_dir(id, &record.tree_hash)?;
-        let manifest = read_manifest(&dir).ok()?;
-        (self.is_grant_approved(id, record, &manifest) && installed_tree_matches(&dir, record))
-            .then(|| (record.clone(), manifest))
+        let package = self.validated_install(id, record).ok()?;
+        Some((record.clone(), package.manifest))
     }
 
     /// The summary of one registry record, built from the record already read from the index.
     fn describe(&self, id: &str, record: &Record) -> Option<InstalledEntry> {
         check_plugin_id(id).ok()?;
-        let dir = self.version_dir(id, &record.tree_hash)?;
-        let manifest = read_manifest(&dir).ok()?;
-        let approved =
-            self.is_grant_approved(id, record, &manifest) && installed_tree_matches(&dir, record);
-        let icon = icon_url(&dir, &manifest);
-        Some(entry_of(record, manifest, icon, approved))
+        match self.validated_install(id, record) {
+            Ok(package) => {
+                let icon = icon_data_url(&package);
+                Some(entry_of(record, package.manifest, icon, true))
+            }
+            Err(_) => Some(entry_of(record, placeholder_manifest(id), None, false)),
+        }
     }
 
     fn binding_dir(&self) -> PathBuf {
@@ -542,6 +960,7 @@ impl PluginStore {
     }
 
     /// The version folder for `tree_hash`. Only a well-formed tree hash names a folder.
+    #[cfg(test)]
     fn version_dir(&self, id: &str, tree_hash: &str) -> Option<PathBuf> {
         is_tree_hash(tree_hash).then(|| self.versions_dir(id).join(tree_hash))
     }
@@ -559,46 +978,77 @@ fn entry_of(
 ) -> InstalledEntry {
     InstalledEntry {
         manifest,
-        enabled: record.enabled,
-        tree_hash: record.tree_hash.clone(),
-        installed_at: record.installed_at.clone(),
-        updated_at: record.updated_at.clone(),
+        enabled: approved && record.enabled,
+        tree_hash: if approved {
+            record.tree_hash.clone()
+        } else {
+            "0".repeat(64)
+        },
+        installed_at: if approved {
+            record.installed_at.clone()
+        } else {
+            String::new()
+        },
+        updated_at: if approved {
+            record.updated_at.clone()
+        } else {
+            String::new()
+        },
         icon_data_url,
         approved,
+        link: if approved { record.link.clone() } else { None },
     }
 }
 
-fn read_manifest(package_dir: &Path) -> Result<PluginManifest> {
-    let bytes = fs::read(package_dir.join(MANIFEST_FILE))?;
-    let manifest: PluginManifest = serde_json::from_slice(&bytes)
-        .map_err(|error| PackageError::CorruptRegistry(format!("installed manifest: {error}")))?;
-    validate_manifest(&manifest).map_err(PackageError::CorruptRegistry)?;
-    Ok(manifest)
+fn canonical_link(link: PluginLink) -> Result<PluginLink> {
+    Ok(PluginLink {
+        url: parse_github_link(&link.url)?.canonical(),
+        check_updates: link.check_updates,
+    })
 }
 
-/// The icon of an installed plugin as a `data:` URL, read with the same size limit as a package.
-fn icon_url(dir: &Path, manifest: &PluginManifest) -> Option<String> {
-    let icon = manifest.icon.as_ref()?;
-    let mut bytes = Vec::new();
-    File::open(dir.join(icon))
-        .ok()?
-        .take(MAX_ICON_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_ICON_BYTES {
-        return None;
+fn placeholder_manifest(id: &str) -> PluginManifest {
+    PluginManifest {
+        id: id.to_string(),
+        name: "Unapproved plugin".to_string(),
+        version: "0.0.0".to_string(),
+        api_version: 1,
+        description: None,
+        author: None,
+        homepage: None,
+        main: "main.js".to_string(),
+        icon: None,
+        permissions: Vec::new(),
+        origins: Vec::new(),
+        contributes: Default::default(),
     }
-    data_url(&bytes)
 }
 
 fn write_package_files(dir: &Path, files: &[PackageFile]) -> Result<()> {
     fs::create_dir_all(dir)?;
+    let mut dirs = std::collections::BTreeSet::new();
+    dirs.insert(dir.to_path_buf());
     for file in files {
         let target = dir.join(&file.path);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
+            let mut current = parent;
+            while current != dir {
+                dirs.insert(current.to_path_buf());
+                current = current
+                    .parent()
+                    .ok_or_else(|| invalid("invalid package path"))?;
+            }
         }
-        fs::write(&target, &file.bytes)?;
+        write_synced(&target, &file.bytes)?;
+    }
+    let mut dirs: Vec<_> = dirs.into_iter().collect();
+    dirs.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
+    for path in dirs {
+        sync_dir(&path)?;
+    }
+    if let Some(parent) = dir.parent() {
+        sync_dir(parent)?;
     }
     Ok(())
 }
@@ -726,25 +1176,131 @@ fn new_preview_id() -> String {
     hex::encode(rand::random::<[u8; 16]>())
 }
 
-/// Whether the installed files of one version still hash to the tree the registry approved.
-fn installed_tree_matches(dir: &Path, record: &Record) -> bool {
-    read_folder(dir)
-        .ok()
-        .and_then(|files| validate_files(files).ok())
-        .is_some_and(|package| package.tree_hash == record.tree_hash)
-}
-
 #[cfg(test)]
 mod commit_tests {
-    use super::PluginStore;
+    use super::{GrantFreshness, InstallSource, JOURNAL_FILE, PluginStore};
+    #[cfg(unix)]
+    use super::{MAX_INDEX_BYTES, MAX_JOURNAL_BYTES, MAX_POINTER_BYTES};
+    use crate::PluginLink;
     use crate::clock::Clock;
     use crate::commit::{FAIL_AT, Step};
     use serde_json::json;
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Freshness(Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>>);
+
+    impl GrantFreshness for Freshness {
+        fn get(&self, id: &str) -> std::io::Result<Option<Vec<u8>>> {
+            Ok(self.0.lock().unwrap().get(id).cloned())
+        }
+
+        fn set(&self, id: &str, value: &[u8]) -> std::io::Result<()> {
+            self.0.lock().unwrap().insert(id.to_owned(), value.to_vec());
+            Ok(())
+        }
+    }
 
     const KEY: [u8; 32] = [9; 32];
     const ID: &str = "com.example.notes";
+
+    #[cfg(unix)]
+    #[test]
+    fn registry_reads_refuse_links_and_oversized_files() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let store = open(root.path());
+        fs::create_dir_all(store.registry_dir()).unwrap();
+        assert!(store.read_index().unwrap().plugins.is_empty());
+        let outside = root.path().join("outside.json");
+        fs::write(&outside, br#"{"schema":1,"plugins":{}}"#).unwrap();
+        symlink(&outside, store.index_path()).unwrap();
+        assert!(store.read_index().is_err());
+        fs::remove_file(store.index_path()).unwrap();
+        fs::write(store.index_path(), vec![b' '; MAX_INDEX_BYTES as usize + 1]).unwrap();
+        assert!(store.read_index().is_err());
+        fs::remove_file(store.index_path()).unwrap();
+        fs::hard_link(&outside, store.index_path()).unwrap();
+        assert!(store.read_index().is_err());
+        fs::remove_file(store.index_path()).unwrap();
+        fs::create_dir(store.index_path()).unwrap();
+        assert!(store.read_index().is_err());
+        fs::remove_dir(store.index_path()).unwrap();
+        fs::write(store.index_path(), br#"{"schema":1,"plugins":{}}"#).unwrap();
+        assert!(store.read_index().unwrap().plugins.is_empty());
+        fs::remove_dir_all(store.registry_dir()).unwrap();
+        let other_registry = root.path().join("other-registry");
+        fs::create_dir(&other_registry).unwrap();
+        symlink(&other_registry, store.registry_dir()).unwrap();
+        assert!(store.read_index().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installed_tree_must_not_be_a_symlink() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let sources = tempfile::tempdir().unwrap();
+        let mut store = open(root.path());
+        let preview = store
+            .preview_folder(&folder(sources.path(), "1.0.0", "original"))
+            .unwrap();
+        store.install(&preview.preview_id).unwrap();
+        let version = store.version_dir(ID, &preview.tree_hash).unwrap();
+        let moved = sources.path().join("moved");
+        fs::rename(&version, &moved).unwrap();
+        symlink(&moved, &version).unwrap();
+        assert!(store.load(ID).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pointer_and_successor_reads_refuse_links_and_oversized_files() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let store = open(root.path());
+        fs::create_dir_all(store.registry_dir()).unwrap();
+        fs::create_dir_all(store.plugin_dir(ID)).unwrap();
+        let target = root.path().join("target");
+        fs::write(
+            &target,
+            serde_json::to_vec(&store.auth.seal_pointer(ID, &"a".repeat(64))).unwrap(),
+        )
+        .unwrap();
+        symlink(&target, store.pointer_path(ID)).unwrap();
+        assert!(store.pointer_tree(ID).is_none());
+        fs::remove_file(store.pointer_path(ID)).unwrap();
+        fs::copy(&target, store.pointer_path(ID)).unwrap();
+        assert_eq!(store.pointer_tree(ID), Some("a".repeat(64)));
+        fs::write(
+            store.pointer_path(ID),
+            vec![b' '; MAX_POINTER_BYTES as usize + 1],
+        )
+        .unwrap();
+        assert!(store.pointer_tree(ID).is_none());
+        let journal = store.registry_dir().join(JOURNAL_FILE);
+        assert!(
+            store
+                .read_registry_entry(JOURNAL_FILE, MAX_JOURNAL_BYTES)
+                .unwrap()
+                .is_none()
+        );
+        symlink(&target, &journal).unwrap();
+        assert!(
+            store
+                .read_registry_entry(JOURNAL_FILE, MAX_JOURNAL_BYTES)
+                .is_err()
+        );
+        fs::remove_file(&journal).unwrap();
+        fs::write(&journal, vec![b' '; MAX_JOURNAL_BYTES as usize + 1]).unwrap();
+        assert!(
+            store
+                .read_registry_entry(JOURNAL_FILE, MAX_JOURNAL_BYTES)
+                .is_err()
+        );
+    }
 
     struct FixedClock;
 
@@ -786,6 +1342,54 @@ mod commit_tests {
         fs::write(dir.join("peppy-plugin.json"), manifest.to_string()).expect("manifest");
         fs::write(dir.join("main.js"), "code").expect("main");
         dir
+    }
+
+    #[test]
+    fn damaged_package_remains_listed_without_untrusted_metadata() {
+        for missing in [false, true] {
+            let root = tempfile::tempdir().expect("root");
+            let sources = tempfile::tempdir().expect("sources");
+            let mut store = open(root.path());
+            let preview = store
+                .preview_folder(&folder(sources.path(), "1.0.0", "original"))
+                .expect("preview");
+            store.install(&preview.preview_id).expect("install");
+            let dir = store.version_dir(ID, &preview.tree_hash).expect("version");
+            if missing {
+                fs::remove_dir_all(dir).expect("remove package");
+            } else {
+                fs::write(dir.join("main.js"), "changed").expect("change file");
+            }
+
+            let entries = store.list().expect("list");
+            assert_eq!(entries.len(), 1);
+            let entry = &entries[0];
+            assert_eq!(entry.manifest.id, ID);
+            assert_ne!(entry.manifest.name, "Notes");
+            assert!(entry.manifest.permissions.is_empty());
+            assert!(entry.manifest.origins.is_empty());
+            assert_eq!(entry.manifest.contributes, Default::default());
+            assert!(entry.icon_data_url.is_none());
+            assert!(!entry.enabled);
+            assert!(!entry.approved);
+            assert!(store.load(ID).is_err());
+        }
+    }
+
+    #[test]
+    fn pending_preview_returns_frozen_metadata_until_consumed() {
+        let root = tempfile::tempdir().expect("root");
+        let sources = tempfile::tempdir().expect("sources");
+        let mut store = open(root.path());
+        let mut preview = store
+            .preview_folder(&folder(sources.path(), "1.0.0", "original"))
+            .expect("preview");
+        let frozen = preview.clone();
+        preview.requires_approval = false;
+        preview.added.permissions.clear();
+        assert_eq!(store.pending_preview(&preview.preview_id).unwrap(), frozen);
+        store.install(&preview.preview_id).expect("install");
+        assert!(store.pending_preview(&preview.preview_id).is_err());
     }
 
     #[test]
@@ -894,7 +1498,7 @@ mod commit_tests {
             let reopened = open(root.path());
             let expected = match step {
                 Step::Staged | Step::VersionPlaced => &old.tree_hash,
-                Step::RecordWritten | Step::PointerSwitched => &new.tree_hash,
+                Step::AnchorWritten | Step::RecordWritten | Step::PointerSwitched => &new.tree_hash,
             };
             let loaded = reopened
                 .load(ID)
@@ -905,5 +1509,239 @@ mod commit_tests {
             assert!(listed[0].approved, "{step:?}");
             assert_eq!(&listed[0].tree_hash, expected, "{step:?}");
         }
+    }
+
+    #[test]
+    fn anchored_incomplete_successor_preserves_old_record_and_allows_listing() {
+        for state in 0..3 {
+            let root = tempfile::tempdir().unwrap();
+            let sources = tempfile::tempdir().unwrap();
+            let freshness = Freshness::default();
+            let open = || {
+                PluginStore::open_protected(
+                    root.path(),
+                    "binding-a",
+                    KEY,
+                    Box::new(freshness.clone()),
+                )
+                .unwrap()
+            };
+            let mut store = open();
+            let old = store
+                .preview_folder(&folder(sources.path(), "1.0.0", "old"))
+                .unwrap();
+            store.install(&old.preview_id).unwrap();
+            let other_dir = folder(sources.path(), "2.0.0", "other");
+            let manifest_path = other_dir.join("peppy-plugin.json");
+            let mut manifest: serde_json::Value =
+                serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+            manifest["id"] = json!("com.example.other");
+            fs::write(manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+            let other = store.preview_folder(&other_dir).unwrap();
+            store.install(&other.preview_id).unwrap();
+            let new = store
+                .preview_folder(&folder(sources.path(), "1.1.0", "new"))
+                .unwrap();
+            let mut record = store.read_index().unwrap().plugins[ID].clone();
+            record.tree_hash = new.tree_hash.clone();
+            record.version = "1.1.0".into();
+            record.record_version += 1;
+            let sealed = store.auth.seal_record(&record);
+            if state != 0 {
+                fs::create_dir_all(store.version_dir(ID, &new.tree_hash).unwrap()).unwrap();
+            }
+            store.stage_successor(ID, Some(sealed.clone())).unwrap();
+            store.anchor_record(ID, &sealed).unwrap();
+            if state == 2 {
+                let mut index = store.read_index().unwrap();
+                index.plugins.insert(ID.into(), sealed);
+                store.write_index(&index).unwrap();
+            }
+            drop(store);
+            let mut reopened = open();
+            assert_eq!(
+                &reopened.read_index().unwrap().plugins[ID].tree_hash,
+                if state == 2 {
+                    &new.tree_hash
+                } else {
+                    &old.tree_hash
+                }
+            );
+            assert!(reopened.version_dir(ID, &old.tree_hash).unwrap().exists());
+            let entries = reopened.list().unwrap();
+            assert!(
+                !entries
+                    .iter()
+                    .find(|entry| entry.manifest.id == ID)
+                    .unwrap()
+                    .approved
+            );
+            assert!(
+                entries
+                    .iter()
+                    .find(|entry| entry.manifest.id == "com.example.other")
+                    .unwrap()
+                    .approved
+            );
+            assert!(reopened.load("com.example.other").is_ok());
+            let journal = reopened.registry_dir().join(JOURNAL_FILE);
+            let journal_before = fs::read(&journal).unwrap();
+            let mut called = false;
+            assert!(
+                reopened
+                    .set_enabled_with("com.example.other", false, || called = true)
+                    .is_err()
+            );
+            assert!(!called);
+            assert!(
+                reopened
+                    .remove_with("com.example.other", || called = true)
+                    .is_err()
+            );
+            assert!(!called);
+            assert_eq!(fs::read(journal).unwrap(), journal_before);
+        }
+    }
+
+    #[test]
+    fn protected_interrupted_install_never_promotes_an_unanchored_record() {
+        for step in [
+            Step::Staged,
+            Step::VersionPlaced,
+            Step::AnchorWritten,
+            Step::RecordWritten,
+            Step::PointerSwitched,
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let sources = tempfile::tempdir().unwrap();
+            let freshness = Freshness::default();
+            let open = || {
+                PluginStore::open_protected(
+                    root.path(),
+                    "binding-a",
+                    KEY,
+                    Box::new(freshness.clone()),
+                )
+                .unwrap()
+            };
+            let mut store = open();
+            let old = store
+                .preview_folder(&folder(sources.path(), "1.0.0", "old"))
+                .unwrap();
+            store.install(&old.preview_id).unwrap();
+            let old_link = PluginLink {
+                url: "https://github.com/a/old#pkg".into(),
+                check_updates: false,
+            };
+            let new_link = PluginLink {
+                url: "https://github.com/a/new#pkg".into(),
+                check_updates: false,
+            };
+            let same = store
+                .preview_folder(&folder(sources.path(), "1.0.0", "old"))
+                .unwrap();
+            store
+                .install_with_source(
+                    &same.preview_id,
+                    InstallSource::Link(old_link.clone()),
+                    || {},
+                )
+                .unwrap();
+            let new = store
+                .preview_folder(&folder(sources.path(), "1.1.0", "new"))
+                .unwrap();
+            FAIL_AT.with(|armed| armed.set(Some(step)));
+            assert!(
+                store
+                    .install_with_source(
+                        &new.preview_id,
+                        InstallSource::Link(new_link.clone()),
+                        || {}
+                    )
+                    .is_err()
+            );
+            FAIL_AT.with(|armed| armed.set(None));
+            drop(store);
+            let reopened = open();
+            let expected = match step {
+                Step::Staged | Step::VersionPlaced => &old.tree_hash,
+                Step::AnchorWritten | Step::RecordWritten | Step::PointerSwitched => &new.tree_hash,
+            };
+            assert_eq!(&reopened.load(ID).unwrap().tree_hash, expected);
+            let expected_link = match step {
+                Step::Staged | Step::VersionPlaced => old_link,
+                Step::AnchorWritten | Step::RecordWritten | Step::PointerSwitched => new_link,
+            };
+            assert_eq!(reopened.list().unwrap()[0].link, Some(expected_link));
+        }
+    }
+
+    #[test]
+    fn protected_write_before_index_failure_leaves_old_record_unapproved() {
+        let root = tempfile::tempdir().unwrap();
+        let sources = tempfile::tempdir().unwrap();
+        let freshness = Freshness::default();
+        let open = || {
+            PluginStore::open_protected(root.path(), "binding-a", KEY, Box::new(freshness.clone()))
+                .unwrap()
+        };
+        let mut store = open();
+        let preview = store
+            .preview_folder(&folder(sources.path(), "1.0.0", "old"))
+            .unwrap();
+        store.install(&preview.preview_id).unwrap();
+        let mut record = store.read_index().unwrap().plugins[ID].clone();
+        record.enabled = false;
+        record.record_version += 1;
+        store
+            .anchor_record(ID, &store.auth.seal_record(&record))
+            .unwrap();
+        drop(store);
+        let reopened = open();
+        assert!(!reopened.list().unwrap()[0].approved);
+        assert!(reopened.load(ID).is_err());
+    }
+
+    #[test]
+    fn staged_successor_without_anchor_change_keeps_old_record() {
+        let root = tempfile::tempdir().unwrap();
+        let sources = tempfile::tempdir().unwrap();
+        let freshness = Freshness::default();
+        let open = || {
+            PluginStore::open_protected(root.path(), "binding-a", KEY, Box::new(freshness.clone()))
+                .unwrap()
+        };
+        let mut store = open();
+        let preview = store
+            .preview_folder(&folder(sources.path(), "1.0.0", "old"))
+            .unwrap();
+        store.install(&preview.preview_id).unwrap();
+        let mut record = store.read_index().unwrap().plugins[ID].clone();
+        record.enabled = false;
+        record.record_version += 1;
+        store
+            .stage_successor(ID, Some(store.auth.seal_record(&record)))
+            .unwrap();
+        drop(store);
+        let reopened = open();
+        let entry = &reopened.list().unwrap()[0];
+        assert!(entry.approved && entry.enabled);
+    }
+
+    #[test]
+    fn authenticated_revision_overflow_returns_an_error() {
+        let root = tempfile::tempdir().unwrap();
+        let sources = tempfile::tempdir().unwrap();
+        let mut store = open(root.path());
+        let preview = store
+            .preview_folder(&folder(sources.path(), "1.0.0", "old"))
+            .unwrap();
+        store.install(&preview.preview_id).unwrap();
+        let mut index = store.read_index().unwrap();
+        let record = index.plugins.get_mut(ID).unwrap();
+        record.record_version = u64::MAX;
+        *record = store.auth.seal_record(record);
+        store.write_index(&index).unwrap();
+        assert!(store.set_enabled(ID, false).is_err());
     }
 }

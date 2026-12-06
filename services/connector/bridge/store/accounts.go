@@ -6,9 +6,11 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
@@ -16,6 +18,8 @@ const (
 	accountKind = "account"
 	pendingKind = "pending"
 )
+
+var errAccountsClosed = errors.New("store: accounts closed")
 
 // Accounts gives network code one encrypted database per account and per pending login.
 // The value returned by OpenAccounts also implements io.Closer; Close releases every open handle.
@@ -33,6 +37,7 @@ type accountStore struct {
 
 	mu      sync.Mutex
 	handles map[string]*handle
+	closed  bool
 }
 
 // OpenAccounts prepares dir (mode 0700) for account stores.
@@ -43,7 +48,49 @@ func OpenAccounts(dir string, k *Keyring) (Accounts, error) {
 	if err := ensureDir(dir); err != nil {
 		return nil, err
 	}
+	if err := sweepPending(dir); err != nil {
+		return nil, err
+	}
 	return &accountStore{dir: dir, keyring: k, handles: make(map[string]*handle)}, nil
+}
+
+// Pending files belong to the previous, now-ended session.
+func sweepPending(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, entry := range entries {
+		name := entry.Name()
+		base := name
+		for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+			if strings.HasSuffix(base, suffix) {
+				base = strings.TrimSuffix(base, suffix)
+				break
+			}
+		}
+		if len(base) != len("pending-")+64+len(".db") || !strings.HasPrefix(base, "pending-") || !strings.HasSuffix(base, ".db") {
+			continue
+		}
+		hash := base[len("pending-") : len("pending-")+64]
+		if strings.Trim(hash, "0123456789abcdef") != "" {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if !info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 {
+			errs = append(errs, fmt.Errorf("store: invalid pending file %q", name))
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(append(errs, syncDir(dir))...)
 }
 
 func (s *accountStore) OpenAccount(ctx context.Context, network, accountID string) (*sql.DB, error) {
@@ -67,11 +114,18 @@ func (s *accountStore) OpenPending(ctx context.Context, network, loginID string)
 // PromotePending re-keys the pending database to the account key and renames it into
 // place. It refuses to replace an existing account store; delete the account first.
 func (s *accountStore) PromotePending(ctx context.Context, network, loginID, accountID string) error {
+	return s.promotePending(ctx, network, loginID, accountID, nil)
+}
+
+func (s *accountStore) promotePending(ctx context.Context, network, loginID, accountID string, renamed func() error) error {
 	if err := checkIDs(network, loginID, accountID); err != nil {
 		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return errAccountsClosed
+	}
 
 	pendingPath := s.dbPath(pendingKind, network, loginID)
 	accountPath := s.dbPath(accountKind, network, accountID)
@@ -110,6 +164,11 @@ func (s *accountStore) PromotePending(ctx context.Context, network, loginID, acc
 	if err := os.Rename(pendingPath, accountPath); err != nil {
 		return err
 	}
+	if renamed != nil {
+		if err := renamed(); err != nil {
+			return err
+		}
+	}
 	if err := removeFiles(pendingPath, "-wal", "-shm", "-journal"); err != nil {
 		return err
 	}
@@ -134,6 +193,7 @@ func (s *accountStore) DeletePending(_ context.Context, network, loginID string)
 func (s *accountStore) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.closed = true
 	var errs []error
 	for path := range s.handles {
 		errs = append(errs, s.closeHandleLocked(path))
@@ -144,6 +204,9 @@ func (s *accountStore) Close() error {
 func (s *accountStore) handleFor(ctx context.Context, path string, derive func() ([]byte, error)) (*sql.DB, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return nil, errAccountsClosed
+	}
 	if h, ok := s.handles[path]; ok {
 		return h.db, nil
 	}
@@ -164,7 +227,11 @@ func (s *accountStore) remove(path string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	closeErr := s.closeHandleLocked(path)
-	return errors.Join(closeErr, removeDB(path))
+	removeErr := removeDB(path)
+	if removeErr != nil {
+		return errors.Join(closeErr, removeErr)
+	}
+	return errors.Join(closeErr, syncDir(s.dir))
 }
 
 func (s *accountStore) closeHandleLocked(path string) error {

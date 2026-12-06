@@ -11,7 +11,9 @@ pub(crate) use dto::PluginSafeMessage;
 mod dto;
 mod fetch;
 pub(crate) mod lifecycle;
+pub(crate) mod links;
 mod permissions;
 mod storage;
 #[cfg(test)]
 mod tests;
+mod updates;

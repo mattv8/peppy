@@ -113,6 +113,7 @@ export function PluginFrame(props: PluginFrameProps): ReactElement {
   };
 
   const iconSrc = isPluginIconSrc(pluginIconDataUrl) ? pluginIconDataUrl : undefined;
+  const authorTitle = pluginAuthor === "Peppy" ? "Listed author: Peppy" : `Made by ${pluginAuthor ?? pluginName}, not by Peppy`;
   const settingsTitleId = `settings-plugin-${domId(pluginId)}-title`;
   const body = (
     <div ref={bodyRef} className="plugin-frame-body plugin-ui" data-plugin-frame-body="">
@@ -134,7 +135,7 @@ export function PluginFrame(props: PluginFrameProps): ReactElement {
           <h2 ref={titleRef} id={settingsTitleId} className="plugin-frame-title" data-plugin-frame-title="" tabIndex={-1}>
             {title}
           </h2>
-          <span className="plugin-frame-badge" data-plugin-frame-badge="" title={`Made by ${pluginAuthor ?? pluginName}, not by Peppy`}>
+          <span className="plugin-frame-badge" data-plugin-frame-badge="" title={authorTitle}>
             Plugin
           </span>
           <span className="settings-heading-end" />
@@ -183,7 +184,7 @@ export function PluginFrame(props: PluginFrameProps): ReactElement {
           </Title>
           {pluginName !== title ? <span className="plugin-frame-source" data-plugin-frame-source="">{pluginName}</span> : null}
         </div>
-        <span className="plugin-frame-badge" data-plugin-frame-badge="" title={`Made by ${pluginAuthor ?? pluginName}, not by Peppy`}>
+        <span className="plugin-frame-badge" data-plugin-frame-badge="" title={authorTitle}>
           Plugin
         </span>
         <button

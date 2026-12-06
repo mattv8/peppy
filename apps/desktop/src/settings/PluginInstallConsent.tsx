@@ -10,8 +10,12 @@ export type PluginInstallConsentProps = {
   /** The icon of the installed plugin an update replaces; used when the preview carries none. */
   installedIconDataUrl?: string;
   opener: RefObject<HTMLElement | null>;
+  /** Focused when the opener has gone, such as a row's Update button after the update installed. */
+  focusFallback?: RefObject<HTMLElement | null>;
   onInstalled(summary: PluginSummary): void;
   onCancel(): void;
+  /** The session or lock changed before the install finished: close without an error. */
+  onStale(): void;
   /** Closes the modal and picks the package again, after the preview expired. */
   onChooseAgain(): void;
 };
@@ -58,9 +62,22 @@ export function GrantGroup({ title, headingId, listId, rows, empty }: { title: s
 }
 
 /** Install consent for a new plugin, or an update that adds access. Nothing is installed until the box is checked and confirmed. */
-export function PluginInstallConsent({ preview, install, installedIconDataUrl, opener, onInstalled, onCancel, onChooseAgain }: PluginInstallConsentProps) {
+/** "From github.com/owner/repo, release tag": the link's host and repository, as plain text rather than a link. */
+const sourceLine = (link: { url: string; tag: string }): string => `From ${link.url.replace(/^https:\/\//, "").split("#")[0]}, release ${link.tag}`;
+
+/** "owner/repo" of a GitHub link, for copy. */
+export const linkRepoName = (url: string): string => url.replace(/^https:\/\/github\.com\//, "").split("#")[0];
+
+
+
+export function PluginInstallConsent({ preview, install, installedIconDataUrl, opener, focusFallback, onInstalled, onCancel, onStale, onChooseAgain }: PluginInstallConsentProps) {
   const { manifest } = preview;
   const update = preview.kind === "update";
+  /** Only the update source changes: the installed files stay as they are (native decides; the renderer trusts it). */
+  const sourceOnly = preview.sourceChangeOnly === true && preview.link !== undefined;
+  /** A link update that replaces the plugin's files. */
+  const replacesFiles = update && preview.link !== undefined && !sourceOnly;
+  const repo = preview.link ? linkRepoName(preview.link.url) : "";
   const name = manifest.name;
   const [checked, setChecked] = useState(false);
   const [installing, setInstalling] = useState(false);
@@ -80,6 +97,14 @@ export function PluginInstallConsent({ preview, install, installedIconDataUrl, o
     try {
       onInstalled(await install(preview.previewId));
     } catch (failure) {
+      if (errorCode(failure) === "stale") {
+        onStale();
+        return;
+      }
+      if (errorCode(failure) === "plugin-approval-declined") {
+        onCancel();
+        return;
+      }
       if (errorCode(failure) === "plugin-preview-expired") setExpired(true);
       setError(pluginErrorText(failure, `Couldn't ${verb} ${name}. Try again.`));
     } finally {
@@ -96,7 +121,7 @@ export function PluginInstallConsent({ preview, install, installedIconDataUrl, o
     <>
       <button id="plugin-install-cancel" type="button" className="secondary-button" disabled={installing} onClick={onCancel}>Cancel</button>
       <button id="plugin-install-confirm" type="button" className="primary-button" disabled={!checked || installing} onClick={() => void confirm()}>
-        {update ? "Update plugin" : "Add plugin"}
+        {sourceOnly ? "Use this link" : replacesFiles ? "Update" : update ? "Update plugin" : "Add plugin"}
       </button>
     </>
   );
@@ -104,8 +129,9 @@ export function PluginInstallConsent({ preview, install, installedIconDataUrl, o
   return (
     <Modal
       id="plugin-install-consent"
-      title={update ? `Update ${name}?` : `Add ${name}?`}
+      title={sourceOnly ? `Get ${name} updates from this link?` : replacesFiles ? `Update ${name} from this link?` : update ? `Update ${name}?` : `Add ${name}?`}
       opener={opener}
+      focusFallback={focusFallback}
       busy={installing}
       onDismiss={onCancel}
       describedBy="plugin-install-warning"
@@ -119,8 +145,15 @@ export function PluginInstallConsent({ preview, install, installedIconDataUrl, o
           <strong>{name}</strong>
           <small>{identity}</small>
         </div>
+        {sourceOnly && (
+          <p id="plugin-install-source-change">{`${name} ${manifest.version} is already added. Future updates come from ${repo} on GitHub.`}</p>
+        )}
+        {replacesFiles && (
+          <p id="plugin-install-replace">{`This replaces ${name}'s files with the release from ${repo}. Future updates come from there.`}</p>
+        )}
         {manifest.description && <p id="plugin-install-description">{manifest.description}</p>}
         <p id="plugin-install-review-note" className="plugin-modal-note">Peppy doesn't review plugins. The name and author come from the plugin itself. Add only plugins from people you trust.</p>
+        {preview.link && <p id="plugin-install-source" className="plugin-modal-note">{sourceLine(preview.link)}</p>}
         <div id="plugin-install-warning" className="plugin-egress-notice" data-tone={copy.warning ? "warning" : undefined} role="note">
           {copy.warning ? <TriangleAlert size={16} aria-hidden /> : <Info size={16} aria-hidden />}
           <div>

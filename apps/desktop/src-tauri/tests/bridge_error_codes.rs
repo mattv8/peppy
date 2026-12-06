@@ -301,7 +301,12 @@ fn bridge_error_codes_match_fixture() {
     let mut nonliteral = BTreeMap::new();
     for path in files {
         let source = read_source(&path);
-        let relative = path.strip_prefix(&src).unwrap().to_str().unwrap();
+        let relative = path
+            .strip_prefix(&src)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .replace(std::path::MAIN_SEPARATOR, "/");
         check_test_only_occurrences(&path, &source);
         let ranges = test_ranges(&source);
         let test_file = path
@@ -350,6 +355,8 @@ fn bridge_error_codes_match_fixture() {
             "error_code.unwrap_or(\"server-rejected\")",
             1,
         ),
+        // The link error converts through LinkError::code's exhaustive literal mapping.
+        ("plugins/links.rs", "error.code()", 1),
     ]
     .into_iter()
     .map(|(file, arg, count)| ((file.to_owned(), arg.to_owned()), count))
@@ -375,6 +382,17 @@ fn bridge_error_codes_match_fixture() {
         codes.insert(literal_after(&mapping[tail..], "=> Some(").to_owned());
     }
     codes.insert("server-rejected".to_owned());
+    let links = read_source(src.join("plugins/links.rs"));
+    let mapping = links
+        .split_once("pub fn code(self) -> &'static str {")
+        .expect("missing mapping")
+        .1
+        .split_once("\n    }\n")
+        .unwrap()
+        .0;
+    for (tail, _) in mapping.match_indices("=> ") {
+        codes.insert(literal_after(&mapping[tail..], "=> ").to_owned());
+    }
     let mcp = read_source(src.join("mcp.rs"));
     let mapping = mcp
         .split_once("const WEBHOOK_ERRORS:")

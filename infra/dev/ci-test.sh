@@ -102,8 +102,6 @@ run_integration_tests() {
         }
         trap cleanup_integration EXIT
         peppy_test_infra_up
-        rustup target add wasm32-wasip1
-        cargo fetch --locked --manifest-path crates/plugin-runtime/guest/Cargo.toml
         cargo test --workspace --locked
         cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml -- --ignored
         peppy_test_infra_down
@@ -155,9 +153,12 @@ main() {
     python3 .github/scripts/check-ci-scope-closure.py
 
     suite "Rust workspace"
+    rustup target add wasm32-wasip1
+    cargo fetch --locked --manifest-path crates/plugin-runtime/guest/Cargo.toml
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets --locked -- -D warnings
     cargo test --workspace --lib --exclude peppy-push-relay --locked
+    cargo run --locked -p peppy-plugin-api --bin generate-plugin-contracts -- --check
     cargo run --locked -p peppy-desktop-api --bin generate-search-contracts -- --check
     cargo run --locked -p peppy-desktop-api --bin generate-draft-contracts -- --check
     cargo run --locked -p peppy-desktop-api --bin generate-conversation-contracts -- --check
@@ -173,10 +174,14 @@ main() {
     cargo run --locked -p peppy-hosted-api --bin export-web-schema -- --check
     cargo deny check licenses bans sources
     cargo deny check advisories
+    cargo deny --manifest-path crates/plugin-runtime/guest/Cargo.toml --config deny.toml check licenses bans sources advisories
     python3 infra/audit/check-vendored.py
 
     suite "Frontend and desktop"
     pnpm install --frozen-lockfile
+    pnpm --filter @peppy/plugin-sdk build
+    pnpm --filter @peppy/plugin-sdk typecheck
+    pnpm --filter @peppy/plugin-sdk test
     pnpm --filter @peppy/browser-runtime typecheck
     pnpm --filter @peppy/browser-runtime test
     pnpm --filter @peppy/desktop-ui test

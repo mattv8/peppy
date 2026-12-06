@@ -113,8 +113,19 @@ struct ConnectorCommand<'a> {
     _operation: crate::update_safety::OperationGuard,
 }
 
+fn check_distribution(distribution: crate::distribution::Distribution) -> BridgeResult<()> {
+    if distribution == crate::distribution::Distribution::AppStore {
+        return Err(BridgeError::new(
+            "unsupported",
+            "Connected apps are not available in this build.",
+        ));
+    }
+    Ok(())
+}
+
 impl<'a> ConnectorCommand<'a> {
     fn admit(state: &'a AppState) -> BridgeResult<Self> {
+        check_distribution(crate::distribution::Distribution::detect())?;
         Ok(Self {
             state,
             _operation: crate::admit_update_operation(state)?,
@@ -197,7 +208,11 @@ fn ensure_same_session(expected: &Arc<Session>, current: &Arc<Session>) -> Bridg
 
 async fn ensure_session_current(state: &AppState, expected: &Arc<Session>) -> BridgeResult<()> {
     let current = state.require_session().await?;
-    ensure_same_session(expected, &current)
+    ensure_same_session(expected, &current)?;
+    if state.app_locked.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(BridgeError::new("app-locked", "Peppy is locked."));
+    }
+    Ok(())
 }
 
 fn enrollment_error() -> BridgeError {
@@ -266,12 +281,6 @@ fn effective_networks(reported: &[String], stored: &[String]) -> Vec<String> {
     }
 }
 
-/// The registration to write when the worker reports networks that differ from the stored set.
-/// An empty report carries no information and never rewrites the registration.
-fn reconcile_target(reported: &[String], stored: &[String]) -> Option<Vec<String>> {
-    (!reported.is_empty() && !same_networks(stored, reported)).then(|| reported.to_vec())
-}
-
 /// Whether `device_id` is the enabled connector device of this vault.
 fn is_connector_device(status: &ConnectorStatus, device_id: &str) -> bool {
     status.enabled
@@ -282,8 +291,7 @@ fn is_connector_device(status: &ConnectorStatus, device_id: &str) -> bool {
 /// Reads the server status. An unreachable worker still returns a status (the server reports
 /// `worker_reachable: false`), so the refresh never fails on it and never rewrites the registration
 /// from an empty report.
-async fn status_view(session: &Session) -> BridgeResult<ConnectorsStatusView> {
-    let status = fetch_status(session).await?;
+fn status_view(session: &Session, status: ConnectorStatus) -> BridgeResult<ConnectorsStatusView> {
     let Some(device) = status.device_id.filter(|_| status.enabled) else {
         return Ok(ConnectorsStatusView {
             status,
@@ -293,34 +301,97 @@ async fn status_view(session: &Session) -> BridgeResult<ConnectorsStatusView> {
     let device = client_device(device)?;
     let stored = session
         .client
-        .intended_network_connector_networks(device)
+        .registered_network_connector_networks(device)
         .map_err(crate::error::core_error)?;
     let reported = network_ids(&status);
-    if status.worker_reachable {
-        if let Some(networks) = reconcile_target(&reported, &stored) {
-            // A failed write keeps the stored registration; the refresh still succeeds.
-            if session
-                .client
-                .register_network_connector(device, networks, false)
-                .is_ok()
-            {
-                session.notify();
-            }
-        }
-    }
-    let registered = !effective_networks(&reported, &stored).is_empty();
+    let registered =
+        !stored.is_empty() && (reported.is_empty() || same_networks(&stored, &reported));
     Ok(ConnectorsStatusView { status, registered })
 }
 
-/// Registers the enabled connector device for the networks it reports, after `complete`.
-fn register_completed(session: &Session, status: &ConnectorStatus) -> BridgeResult<()> {
-    let device = status.device_id.ok_or_else(enrollment_error)?;
-    session
+async fn scoped_status_view(
+    state: &AppState,
+    session: &Arc<Session>,
+) -> BridgeResult<ConnectorsStatusView> {
+    let status = fetch_status(session).await;
+    ensure_session_current(state, session).await?;
+    let view = {
+        let current = state.session.lock().await;
+        if state.app_locked.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(BridgeError::new("app-locked", "Peppy is locked."));
+        }
+        ensure_same_session(
+            session,
+            current.as_ref().ok_or_else(BridgeError::no_session)?,
+        )?;
+        status.and_then(|status| status_view(session, status))
+    };
+    ensure_session_current(state, session).await?;
+    view
+}
+
+async fn register_completed(
+    state: &AppState,
+    session: &Arc<Session>,
+    status: ConnectorStatus,
+) -> BridgeResult<ConnectorsStatusView> {
+    let roster: DeviceRosterResponse = session
+        .api
+        .get_json("/v1/devices", MAX_JSON_BYTES)
+        .await
+        .map_err(BridgeError::from)?;
+    ensure_session_current(state, session).await?;
+    if !roster.devices.iter().any(|device| {
+        device.device_id.to_string() == session.binding.device_id
+            && device.role == "owner"
+            && !device.revoked
+    }) {
+        return Err(BridgeError::new(
+            "owner_required",
+            "Only an owner can manage connected apps.",
+        ));
+    }
+    let devices = roster
+        .devices
+        .iter()
+        .filter(|device| !device.revoked)
+        .map(|device| client_device(device.device_id))
+        .collect::<BridgeResult<Vec<_>>>()?;
+    let connector = client_device(status.device_id.ok_or_else(enrollment_error)?)?;
+    if !devices.contains(&connector) {
+        return status_view(session, status);
+    }
+    let ready = session
         .client
-        .register_network_connector(client_device(device)?, network_ids(status), false)
-        .map_err(crate::error::core_error)?;
-    session.notify();
-    Ok(())
+        .network_capability_status(&devices)
+        .map_err(crate::error::core_error)?
+        .is_ready();
+    let networks = network_ids(&status);
+    if ready && status.worker_reachable && !networks.is_empty() {
+        let device = connector;
+        let intended = session
+            .client
+            .intended_network_connector_networks(device)
+            .map_err(crate::error::core_error)?;
+        if !same_networks(&intended, &networks) {
+            ensure_session_current(state, session).await?;
+            let current = state.session.lock().await;
+            if state.app_locked.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(BridgeError::new("app-locked", "Peppy is locked."));
+            }
+            ensure_same_session(
+                session,
+                current.as_ref().ok_or_else(BridgeError::no_session)?,
+            )?;
+            session
+                .client
+                .register_network_connector(device, networks, false)
+                .map_err(crate::error::core_error)?;
+            session.notify();
+        }
+    }
+    ensure_session_current(state, session).await?;
+    status_view(session, status)
 }
 
 #[tauri::command]
@@ -331,7 +402,7 @@ pub async fn connectors_status(
     crate::require_main(window.label())?;
     let command = ConnectorCommand::admit(&state)?;
     let session = command.session().await?;
-    status_view(&session).await
+    scoped_status_view(&state, &session).await
 }
 
 #[tauri::command]
@@ -342,6 +413,7 @@ pub async fn connector_enable(
     hosted: State<'_, HostedState>,
 ) -> BridgeResult<ConnectorsStatusView> {
     crate::require_main(window.label())?;
+    check_distribution(crate::distribution::Distribution::detect())?;
     // The session identity is captured before the prompt. The consent dialog runs before this
     // command holds its operation guard, because the dialog takes the same guard.
     let captured = state.require_session().await?;
@@ -352,14 +424,29 @@ pub async fn connector_enable(
     let session = command.session().await?;
     ensure_same_session(&captured, &session)?;
     if !confirmed {
-        return status_view(&session).await;
+        return scoped_status_view(&state, &session).await;
     }
-    let completed = enroll(&state, &session, &hosted).await?;
-    register_completed(&session, &completed)?;
-    Ok(ConnectorsStatusView {
-        status: completed,
-        registered: true,
-    })
+    let vault = crate::sync::fetch_vault(
+        &session.api,
+        &session.binding.vault_id,
+        &session.binding.device_id,
+    )
+    .await?;
+    ensure_session_current(&state, &session).await?;
+    if !vault.owner_only_events {
+        return Err(BridgeError::new(
+            "connector-server-update-required",
+            "Update the server before connecting apps.",
+        ));
+    }
+    let current = fetch_status(&session).await?;
+    ensure_session_current(&state, &session).await?;
+    let completed = if current.enabled {
+        current
+    } else {
+        enroll(&state, &session, &hosted).await?
+    };
+    register_completed(&state, &session, completed).await
 }
 
 /// The enrollment chain, mirroring `mcp_enable`: prepare, computer enrollment with the pairing QR,
@@ -535,7 +622,18 @@ async fn disable_connector(session: &Session) -> BridgeResult<ConnectorsStatusVi
         .intended_network_connector_networks(client_id)
         .map_err(crate::error::core_error)?;
     let networks = effective_networks(&network_ids(&status), &stored);
-    if !networks.is_empty() {
+    let supports_owner_events = if networks.is_empty() {
+        false
+    } else {
+        crate::sync::fetch_vault(
+            &session.api,
+            &session.binding.vault_id,
+            &session.binding.device_id,
+        )
+        .await
+        .is_ok_and(|vault| vault.owner_only_events)
+    };
+    if supports_owner_events {
         session
             .client
             .register_network_connector(client_id, networks, true)
@@ -699,7 +797,7 @@ pub async fn connector_login_steps(
     let login_id = parse_login_id(&login_id)?;
     let command = ConnectorCommand::admit(&state)?;
     let session = command.session().await?;
-    session
+    let result = session
         .api
         .get_json_with_timeout(
             &format!("/v1/connectors/login/{login_id}/steps?after={after}"),
@@ -707,7 +805,9 @@ pub async fn connector_login_steps(
             LOGIN_STEPS_DEADLINE,
         )
         .await
-        .map_err(connector_error)
+        .map_err(connector_error);
+    ensure_session_current(&state, &session).await?;
+    result
 }
 
 #[tauri::command]
@@ -718,11 +818,13 @@ pub async fn connector_accounts(
     crate::require_main(window.label())?;
     let command = ConnectorCommand::admit(&state)?;
     let session = command.session().await?;
-    session
+    let result = session
         .api
         .get_json("/v1/connectors/accounts", MAX_JSON_BYTES)
         .await
-        .map_err(connector_error)
+        .map_err(connector_error);
+    ensure_session_current(&state, &session).await?;
+    result
 }
 
 #[tauri::command]
@@ -758,6 +860,14 @@ pub async fn connector_logout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connector_commands_reject_app_store_distribution() {
+        assert!(check_distribution(crate::distribution::Distribution::Direct).is_ok());
+        let error = check_distribution(crate::distribution::Distribution::AppStore)
+            .expect_err("App Store must reject connector commands");
+        assert_eq!(error.code, "unsupported");
+    }
 
     fn status(code: &str) -> NetError {
         NetError::Status {
@@ -985,6 +1095,99 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn current_session_fence_refuses_lock_and_same_binding_replacement() {
+        let fixture = crate::tests::fixture_at("http://127.0.0.1:9");
+        let first = Arc::new(crate::tests::open(&fixture, &fixture.binding, &[]));
+        let replacement = Arc::new(crate::tests::open(&fixture, &fixture.binding, &[]));
+        let root = tempfile::tempdir().unwrap();
+        let state = AppState::new(
+            root.path().to_path_buf(),
+            Arc::new(crate::secure_store::MemoryStore::default()),
+            crate::tests::noop(),
+        );
+        state
+            .update_config(|config| {
+                config.origin = Some(fixture.binding.origin.clone());
+                config.active = Some(fixture.binding.clone());
+            })
+            .unwrap();
+        *state.session.lock().await = Some(first.clone());
+        state
+            .app_locked
+            .store(false, std::sync::atomic::Ordering::Release);
+        assert!(ensure_session_current(&state, &first).await.is_ok());
+        state
+            .app_locked
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(ensure_session_current(&state, &first).await.is_err());
+        state
+            .app_locked
+            .store(false, std::sync::atomic::Ordering::Release);
+        *state.session.lock().await = Some(replacement);
+        assert!(ensure_session_current(&state, &first).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn held_status_response_does_not_reconcile_after_lock() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (origin, listener) = bind_fake_server().await;
+        let fixture = crate::tests::fixture_at(&origin);
+        let session = Arc::new(crate::tests::open(&fixture, &fixture.binding, &[]));
+        session
+            .client
+            .unlock(&fixture.profile, &fixture.header, crate::tests::PHRASE)
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::new(
+            root.path().to_path_buf(),
+            Arc::new(crate::secure_store::MemoryStore::default()),
+            crate::tests::noop(),
+        ));
+        state
+            .update_config(|config| {
+                config.origin = Some(fixture.binding.origin.clone());
+                config.active = Some(fixture.binding.clone());
+            })
+            .unwrap();
+        *state.session.lock().await = Some(session.clone());
+        state
+            .app_locked
+            .store(false, std::sync::atomic::Ordering::Release);
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let connector = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440002").unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0; 8192];
+            let received = socket.read(&mut buffer).await.unwrap();
+            assert!(received > 0, "expected the status request before locking");
+            reached_tx.send(()).unwrap();
+            release_rx.await.unwrap();
+            let body = serde_json::json!({
+                "available": true, "workerReachable": true, "enabled": true,
+                "deviceId": connector, "networks": [{"id": "whatsapp", "name": "WhatsApp", "sendSupported": false}],
+                "status": "ready", "waitingDevices": []
+            }).to_string();
+            let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let before = session.client.pending_outbox_count().unwrap();
+        let request = tokio::spawn({
+            let state = state.clone();
+            let session = session.clone();
+            async move { scoped_status_view(&state, &session).await }
+        });
+        reached_rx.await.unwrap();
+        state
+            .app_locked
+            .store(true, std::sync::atomic::Ordering::Release);
+        release_tx.send(()).unwrap();
+        assert_eq!(request.await.unwrap().err().unwrap().code, "app-locked");
+        assert_eq!(session.client.pending_outbox_count().unwrap(), before);
+        server.await.unwrap();
+    }
+
     #[test]
     fn disable_networks_prefer_the_worker_report_then_the_stored_set() {
         let stored = vec!["whatsapp".to_owned()];
@@ -992,17 +1195,6 @@ mod tests {
         assert_eq!(
             effective_networks(&["signal".to_owned()], &stored),
             vec!["signal".to_owned()]
-        );
-    }
-
-    #[test]
-    fn an_empty_worker_report_never_rewrites_the_registration() {
-        let stored = vec!["whatsapp".to_owned()];
-        assert_eq!(reconcile_target(&[], &stored), None);
-        assert_eq!(reconcile_target(&stored, &stored), None);
-        assert_eq!(
-            reconcile_target(&["signal".to_owned()], &stored),
-            Some(vec!["signal".to_owned()])
         );
     }
 
@@ -1111,6 +1303,15 @@ mod tests {
         .to_string()
     }
 
+    fn vault_json(binding: &crate::credentials::Binding, owner_only_events: bool) -> String {
+        serde_json::json!({
+            "vault_id": binding.vault_id, "device_id": binding.device_id,
+            "public_key_profile": {}, "encrypted_vault_check_header": "",
+            "profile_fingerprint": "", "owner_only_events": owner_only_events
+        })
+        .to_string()
+    }
+
     #[tokio::test]
     async fn status_with_an_unreachable_worker_neither_fails_nor_rewrites_the_registration() {
         let connector = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440002").unwrap();
@@ -1127,7 +1328,7 @@ mod tests {
         );
         let before = session.client.pending_outbox_count().unwrap();
 
-        let view = status_view(&session).await.unwrap();
+        let view = status_view(&session, fetch_status(&session).await.unwrap()).unwrap();
         assert!(!view.status.worker_reachable);
         assert!(view.status.enabled);
         assert_eq!(
@@ -1136,6 +1337,76 @@ mod tests {
             "an empty worker report must not write a registration"
         );
         assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn status_read_does_not_authorize_reported_networks() {
+        let fixture = crate::tests::fixture_at("http://127.0.0.1:9");
+        let session = crate::tests::open(&fixture, &fixture.binding, &[]);
+        session
+            .client
+            .unlock(&fixture.profile, &fixture.header, crate::tests::PHRASE)
+            .unwrap();
+        let device = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440002").unwrap();
+        let status: ConnectorStatus = serde_json::from_value(serde_json::json!({
+            "available": true, "workerReachable": true, "enabled": true, "deviceId": device,
+            "networks": [{"id": "whatsapp", "name": "WhatsApp", "sendSupported": false}],
+            "status": "ready", "waitingDevices": []
+        }))
+        .unwrap();
+        let before = session.client.pending_outbox_count().unwrap();
+        let view = status_view(&session, status).unwrap();
+        assert!(!view.registered);
+        assert_eq!(session.client.pending_outbox_count().unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn registration_waits_for_the_new_connector_capability() {
+        let connector = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440002").unwrap();
+        let (origin, listener) = bind_fake_server().await;
+        let fixture = crate::tests::fixture_at(&origin);
+        let session = Arc::new(crate::tests::open(&fixture, &fixture.binding, &[]));
+        session
+            .client
+            .unlock(&fixture.profile, &fixture.header, crate::tests::PHRASE)
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let state = AppState::new(
+            root.path().to_path_buf(),
+            Arc::new(crate::secure_store::MemoryStore::default()),
+            crate::tests::noop(),
+        );
+        state
+            .update_config(|config| {
+                config.origin = Some(fixture.binding.origin.clone());
+                config.active = Some(fixture.binding.clone());
+            })
+            .unwrap();
+        *state.session.lock().await = Some(session.clone());
+        state
+            .app_locked
+            .store(false, std::sync::atomic::Ordering::Release);
+        let mut roster: serde_json::Value =
+            serde_json::from_str(&owner_roster(&fixture.binding.device_id)).unwrap();
+        roster["devices"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "device_id": connector, "name": null, "kind": "connector", "role": "device",
+                "revoked": false, "profile_fingerprint": "fingerprint", "key_epoch": 1
+            }));
+        let server = serve_json(listener, vec![("200 OK", roster.to_string())]);
+        let status: ConnectorStatus = serde_json::from_value(serde_json::json!({
+            "available": true, "workerReachable": true, "enabled": true, "deviceId": connector,
+            "networks": [{"id": "whatsapp", "name": "WhatsApp", "sendSupported": false}],
+            "status": "ready", "waitingDevices": []
+        }))
+        .unwrap();
+        let before = session.client.pending_outbox_count().unwrap();
+        let view = register_completed(&state, &session, status).await.unwrap();
+        assert!(!view.registered);
+        assert_eq!(session.client.pending_outbox_count().unwrap(), before);
+        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -1186,7 +1457,7 @@ mod tests {
         );
         let before = session.client.pending_outbox_count().unwrap();
 
-        let view = status_view(&session).await.unwrap();
+        let view = status_view(&session, fetch_status(&session).await.unwrap()).unwrap();
         assert!(view.registered, "the journaled registration still counts");
         assert_eq!(session.client.pending_outbox_count().unwrap(), before);
         assert_eq!(server.await.unwrap().len(), 1);
@@ -1213,6 +1484,7 @@ mod tests {
             vec![
                 ("200 OK", owner_roster(&fixture.binding.device_id)),
                 ("200 OK", status_json(connector, false, true)),
+                ("200 OK", vault_json(&fixture.binding, true)),
                 ("200 OK", "{}".into()),
                 ("200 OK", status_json(connector, false, false)),
             ],
@@ -1234,7 +1506,7 @@ mod tests {
                 .is_empty(),
             "the queued revoked registration is the newest intent"
         );
-        assert_eq!(server.await.unwrap().len(), 4);
+        assert_eq!(server.await.unwrap().len(), 5);
     }
 
     #[tokio::test]
@@ -1255,6 +1527,7 @@ mod tests {
             vec![
                 ("200 OK", owner_roster(&fixture.binding.device_id)),
                 ("200 OK", status_json(connector, false, true)),
+                ("200 OK", vault_json(&fixture.binding, true)),
                 ("200 OK", "{}".into()),
                 ("200 OK", status_json(connector, false, false)),
             ],
@@ -1268,7 +1541,38 @@ mod tests {
             .intended_network_connector_networks(device)
             .unwrap()
             .is_empty());
-        assert_eq!(server.await.unwrap().len(), 4);
+        assert_eq!(server.await.unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn disable_on_old_server_revokes_device_without_enqueuing_owner_event() {
+        let connector = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440002").unwrap();
+        let device = client_device(connector).unwrap();
+        let (origin, listener) = bind_fake_server().await;
+        let fixture = crate::tests::fixture_at(&origin);
+        let session = crate::tests::open(&fixture, &fixture.binding, &[]);
+        session
+            .client
+            .unlock(&fixture.profile, &fixture.header, crate::tests::PHRASE)
+            .unwrap();
+        peppy_client_core::NetworkSeed::register(&session.client, device, vec!["whatsapp".into()])
+            .unwrap();
+        let server = serve_json(
+            listener,
+            vec![
+                ("200 OK", owner_roster(&fixture.binding.device_id)),
+                ("200 OK", status_json(connector, false, true)),
+                ("200 OK", vault_json(&fixture.binding, false)),
+                ("200 OK", "{}".into()),
+                ("200 OK", status_json(connector, false, false)),
+            ],
+        );
+        let before = session.client.pending_outbox_count().unwrap();
+        disable_connector(&session).await.unwrap();
+        assert_eq!(session.client.pending_outbox_count().unwrap(), before);
+        assert!(
+            server.await.unwrap()[3].starts_with(&format!("POST /v1/devices/{connector}/revoke "))
+        );
     }
 
     #[test]

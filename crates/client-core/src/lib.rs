@@ -269,7 +269,7 @@ pub use vault_identity::{
 };
 use zeroize::Zeroizing;
 
-const SCHEMA_VERSION: i64 = 67;
+const SCHEMA_VERSION: i64 = 68;
 const PENDING_COMMAND_ELIGIBILITY: &str = "a.command_id IS NULL AND l.historical=0 AND l.retired=0 AND l.subscription_id<>'' AND l.key_epoch=? AND NOT EXISTS(SELECT 1 FROM rcs_media_send_ledger m WHERE m.command_id=l.command_id) AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.command_id=l.command_id AND x.target_gateway_id=? AND x.state IN ('requested','confirmed'))";
 /// Shared encrypted MMS content format understood by upgraded gateways.
 pub const MMS_CONTENT_VERSION: u32 = 4;
@@ -290,8 +290,10 @@ pub const MAX_SNAPSHOT_RECORDS: u64 = 1_000_000;
 pub const RECOVERY_RECORD_BUDGET: u64 = 100_000;
 /// Entries per verified snapshot manifest page.
 pub const MAX_SNAPSHOT_MANIFEST_PAGE: usize = 5_000;
-/// Maximum read acknowledgements committed in one transaction.
+/// Maximum read acknowledgements in a mark-all batch.
 pub const READ_STATE_BATCH_SIZE: usize = MAX_SEAL_BATCH;
+/// Maximum visible messages accepted in one atomic seen request.
+pub const MAX_SEEN_BATCH_SIZE: usize = 1000;
 /// Input bytes per snapshot page (typed records count their canonical JSON).
 pub const MAX_SNAPSHOT_PAGE_BYTES: usize = 8 * 1024 * 1024;
 /// Records accepted by one atomic raw replay ingest.
@@ -8258,7 +8260,21 @@ impl Client {
 
     /// Marks requested unread messages seen and queues one encrypted `ReadState` for each change.
     pub fn mark_read_batch(&self, message_ids: &[MessageId]) -> Result<u64, Error> {
-        if message_ids.len() > READ_STATE_BATCH_SIZE {
+        self.mark_read_batch_inner(message_ids, false)
+    }
+
+    /// Atomically marks visible messages seen, refusing the entire batch if any ID is absent.
+    pub fn mark_seen_batch(&self, message_ids: &[MessageId]) -> Result<u64, Error> {
+        self.mark_read_batch_inner(message_ids, true)
+    }
+
+    fn mark_read_batch_inner(&self, message_ids: &[MessageId], strict: bool) -> Result<u64, Error> {
+        let limit = if strict {
+            MAX_SEEN_BATCH_SIZE
+        } else {
+            READ_STATE_BATCH_SIZE
+        };
+        if message_ids.len() > limit {
             return Err(Error::InvalidRequest(
                 "read-state batch exceeds the maximum size",
             ));
@@ -8273,17 +8289,19 @@ impl Client {
         let mut requested = HashSet::with_capacity(message_ids.len());
         let mut unread = Vec::with_capacity(message_ids.len());
         for &message_id in message_ids {
-            if requested.insert(message_id)
-                && tx
+            if requested.insert(message_id) {
+                let seen = tx
                     .query_row(
                         "SELECT seen FROM messages WHERE id=?",
                         params![message_id.to_string()],
                         |row| row.get::<_, bool>(0),
                     )
-                    .optional()?
-                    == Some(false)
-            {
-                unread.push(message_id);
+                    .optional()?;
+                match seen {
+                    Some(false) => unread.push(message_id),
+                    None if strict => return Err(Error::NotFound),
+                    _ => {}
+                }
             }
         }
         for message_id in &unread {
@@ -8598,7 +8616,7 @@ impl Client {
     /// (see `contact_photo_transfer_state_json`).
     pub fn pending_uploads(&self) -> Result<Vec<CipherObject>, Error> {
         let sql = format!(
-            "WITH candidate(attachment_id,payload) AS (SELECT ma.attachment_id,m.payload FROM message_attachments ma JOIN messages m ON m.id=ma.message_id UNION ALL SELECT mm.thumbnail_attachment_id,m.payload FROM message_media_meta mm JOIN messages m ON m.id=mm.message_id UNION ALL SELECT prepared_attachment_id,NULL FROM rcs_media_receive_local WHERE prepared_attachment_id IS NOT NULL UNION ALL SELECT prepared_attachment_id,NULL FROM network_media_local UNION ALL SELECT attachment_id,NULL FROM ({}) contact_uploads) SELECT a.attachment_id FROM attachments a JOIN candidate c ON c.attachment_id=a.attachment_id WHERE a.state='pending_upload' AND NOT EXISTS(SELECT 1 FROM attachment_remote_state rs WHERE rs.attachment_id=a.attachment_id AND rs.removed_by_storage_policy=1) GROUP BY a.attachment_id ORDER BY MIN(CASE WHEN c.payload IS NULL THEN 1 WHEN COALESCE(json_extract(c.payload,'$.imported'),0)=0 THEN 0 ELSE 2 END),MIN(a.rowid)",
+            "WITH candidate(attachment_id,payload) AS (SELECT ma.attachment_id,m.payload FROM message_attachments ma JOIN messages m ON m.id=ma.message_id UNION ALL SELECT mm.thumbnail_attachment_id,m.payload FROM message_media_meta mm JOIN messages m ON m.id=mm.message_id UNION ALL SELECT prepared_attachment_id,NULL FROM rcs_media_receive_local WHERE prepared_attachment_id IS NOT NULL UNION ALL SELECT l.prepared_attachment_id,NULL FROM network_media_local l JOIN network_messages n ON n.message_id=l.message_id AND n.deleted=0 UNION ALL SELECT attachment_id,NULL FROM ({}) contact_uploads) SELECT a.attachment_id FROM attachments a JOIN candidate c ON c.attachment_id=a.attachment_id WHERE a.state='pending_upload' AND NOT EXISTS(SELECT 1 FROM attachment_remote_state rs WHERE rs.attachment_id=a.attachment_id AND rs.removed_by_storage_policy=1) GROUP BY a.attachment_id ORDER BY MIN(CASE WHEN c.payload IS NULL THEN 1 WHEN COALESCE(json_extract(c.payload,'$.imported'),0)=0 THEN 0 ELSE 2 END),MIN(a.rowid)",
             contact_media::UPLOAD_IDS_SQL
         );
         self.cipher_objects(&sql)
@@ -11925,7 +11943,7 @@ fn repair_notification_reply_spike(conn: &mut Connection) -> Result<(), Error> {
 }
 /// Decoder revision seven replays applied LWW events after older clients consumed them as unknown.
 // Revision 8 reprojects retained control wires that older clients consumed as unknown.
-const DECODER_REVISION: &str = "16";
+const DECODER_REVISION: &str = "17";
 
 // Existing markers were written after a full scan, including applied-row hygiene.
 // Thus all applied-row arms through the stored marker have already run. Revision 14
@@ -11938,6 +11956,7 @@ fn decoder_revision_needs_applied(revision: u32) -> Option<bool> {
         14 | 15 => Some(false),
         // Revision 16 requeues network records that an older decoder consumed as unknown kinds.
         16 => Some(true),
+        17 => Some(false),
         _ => None,
     }
 }
@@ -12079,6 +12098,7 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
             apply_notification_mark_read_migration(&tx)?;
             notification_dismissal_status::apply_notification_dismissal_status_migration_66(&tx)?;
             networks::schema::migrate_67(&tx)?;
+            networks::schema::migrate_68(&tx)?;
             tx.execute(
                 "INSERT INTO schema_meta(version) VALUES(?)",
                 params![SCHEMA_VERSION],
@@ -12240,6 +12260,7 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
             apply_notification_mark_read_migration(&tx)?;
             notification_dismissal_status::apply_notification_dismissal_status_migration_66(&tx)?;
             networks::schema::migrate_67(&tx)?;
+            networks::schema::migrate_68(&tx)?;
             tx.execute("UPDATE schema_meta SET version=?", params![SCHEMA_VERSION])?;
             tx.commit()?;
         }
@@ -12250,6 +12271,7 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
             apply_notification_mark_read_migration(&tx)?;
             notification_dismissal_status::apply_notification_dismissal_status_migration_66(&tx)?;
             networks::schema::migrate_67(&tx)?;
+            networks::schema::migrate_68(&tx)?;
             tx.execute("UPDATE schema_meta SET version=?", params![SCHEMA_VERSION])?;
             tx.commit()?;
         }
@@ -12261,6 +12283,7 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
             apply_notification_mark_read_migration(&tx)?;
             notification_dismissal_status::apply_notification_dismissal_status_migration_66(&tx)?;
             networks::schema::migrate_67(&tx)?;
+            networks::schema::migrate_68(&tx)?;
             tx.execute("UPDATE schema_meta SET version=?", params![SCHEMA_VERSION])?;
             tx.commit()?;
         }
@@ -12270,6 +12293,7 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
             apply_notification_mark_read_migration(&tx)?;
             notification_dismissal_status::apply_notification_dismissal_status_migration_66(&tx)?;
             networks::schema::migrate_67(&tx)?;
+            networks::schema::migrate_68(&tx)?;
             tx.execute("UPDATE schema_meta SET version=?", params![SCHEMA_VERSION])?;
             tx.commit()?;
         }
@@ -12278,6 +12302,7 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
             apply_notification_mark_read_migration(&tx)?;
             notification_dismissal_status::apply_notification_dismissal_status_migration_66(&tx)?;
             networks::schema::migrate_67(&tx)?;
+            networks::schema::migrate_68(&tx)?;
             tx.execute("UPDATE schema_meta SET version=?", params![SCHEMA_VERSION])?;
             tx.commit()?;
         }
@@ -12285,12 +12310,20 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             notification_dismissal_status::apply_notification_dismissal_status_migration_66(&tx)?;
             networks::schema::migrate_67(&tx)?;
+            networks::schema::migrate_68(&tx)?;
             tx.execute("UPDATE schema_meta SET version=?", params![SCHEMA_VERSION])?;
             tx.commit()?;
         }
         Some(66) => {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             networks::schema::migrate_67(&tx)?;
+            networks::schema::migrate_68(&tx)?;
+            tx.execute("UPDATE schema_meta SET version=?", params![SCHEMA_VERSION])?;
+            tx.commit()?;
+        }
+        Some(67) => {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            networks::schema::migrate_68(&tx)?;
             tx.execute("UPDATE schema_meta SET version=?", params![SCHEMA_VERSION])?;
             tx.commit()?;
         }
@@ -12658,6 +12691,25 @@ fn recover_epoch_page(
             continue;
         }
         match (status.as_str(), payload) {
+            ("quarantined", PrivatePayload::NetworkRecordsCapability(capability))
+                if reason.as_deref() == Some("invalid_payload")
+                    && capability.version == networks::capability::CURRENT_VERSION
+                    && capability.validate().is_ok()
+                    && envelope.vault_id == ctx.vault_id
+                    && !envelope.owner_only
+                    && envelope.validate().is_ok()
+                    && envelope.compaction.as_ref().is_none_or(|metadata| {
+                        metadata
+                            .supersedes
+                            .iter()
+                            .all(|reference| storage_sequence_fits(reference.producer_sequence.0))
+                    }) =>
+            {
+                conn.execute(
+                    "UPDATE journal SET status='pending',reason=NULL,historical=1 WHERE cursor=? AND status='quarantined' AND reason='invalid_payload'",
+                    params![cursor],
+                )?;
+            }
             ("quarantined", PrivatePayload::MmsMessage { message, media, .. })
                 if valid_message(&message, envelope.producer_device_id)
                     && media_matches(&message, &media) =>
@@ -13787,11 +13839,17 @@ fn apply_record(
     let payload = match open_payload(ctx, &envelope) {
         Ok(Opened::Payload(payload)) => payload,
         Ok(Opened::UnknownEvent) => {
+            if envelope.owner_only {
+                return Ok(Some(Q::InvalidPayload));
+            }
             *consumed_unknown = true;
             return Ok(None);
         }
         Err(reason) => return Ok(Some(reason)),
     };
+    if envelope.owner_only != matches!(&payload, PrivatePayload::NetworkConnectorRegistered(_)) {
+        return Ok(Some(Q::InvalidPayload));
+    }
     // Producer and compaction sequences are persisted as SQLite INTEGER values.
     if !storage_sequence_fits(envelope.producer_sequence.0)
         || envelope.compaction.as_ref().is_some_and(|metadata| {
@@ -16754,6 +16812,7 @@ fn seal_pending_matching(
                 profile_fingerprint: keys.fingerprint.clone(),
                 purpose,
                 route: route.map(|route| decode(route.as_bytes())).transpose()?,
+                owner_only: false,
                 compaction: None,
                 origin_tag: origin_tag
                     .map(|tag| message_origin::decode_hex_32(&tag))
@@ -16761,6 +16820,7 @@ fn seal_pending_matching(
                 ciphertext: Vec::new(),
             };
             let payload: PrivatePayload = decode(&plain)?;
+            envelope.owner_only = matches!(&payload, PrivatePayload::NetworkConnectorRegistered(_));
             if let PrivatePayload::ContactScanResult { result } = &payload
                 && contact_scan_result_has_earlier_book_event(conn, sequence, result)?
             {
@@ -22921,6 +22981,7 @@ mod tests {
             "future_unknown_event",
         ] {
             let mut envelope = Envelope {
+                owner_only: false,
                 protocol_version: PROTOCOL_VERSION,
                 envelope_id: EnvelopeId::new(),
                 command_id: None,
@@ -23025,6 +23086,7 @@ mod tests {
         let mut seal = |payload: PrivatePayload| {
             producer_sequence += 1;
             let mut envelope = Envelope {
+                owner_only: false,
                 protocol_version: PROTOCOL_VERSION,
                 envelope_id: EnvelopeId::new(),
                 command_id: None,
@@ -23244,6 +23306,7 @@ mod tests {
             .unwrap();
         let seal = |payload: PrivatePayload, sequence: u64| {
             let mut envelope = Envelope {
+                owner_only: false,
                 protocol_version: PROTOCOL_VERSION,
                 envelope_id: EnvelopeId::new(),
                 command_id: None,
@@ -23513,6 +23576,87 @@ mod tests {
         assert_ne!(
             get_meta(conn, "decoder_revision:1").unwrap().as_deref(),
             Some(DECODER_REVISION)
+        );
+    }
+
+    #[test]
+    fn revision_17_recovers_only_valid_authenticated_v2_capabilities() {
+        use peppy_crypto::{create_vault_check_header, derive_root_key};
+        let dir = tempfile::TempDir::new().unwrap();
+        let vault_id = VaultId::new();
+        let profile = KeyProfile::new(vault_id.0, 1).unwrap();
+        let root = derive_root_key("correct horse battery staple", &profile).unwrap();
+        let header = create_vault_check_header(&root, profile.clone()).unwrap();
+        let client = Client::open(
+            ClientConfig {
+                database_path: dir.path().join("recovery.db"),
+                vault_id,
+                device_id: DeviceId::new(),
+            },
+            DatabaseKey::new(&[6; 32]).unwrap(),
+        )
+        .unwrap();
+        client
+            .unlock(&profile, &header, "correct horse battery staple")
+            .unwrap();
+        let key = derive_purpose_key(&root, &profile, KeyPurpose::Event).unwrap();
+        for (cursor, version) in [(1, 2), (2, 1), (3, 3), (4, 2)] {
+            let mut envelope = Envelope {
+                owner_only: false,
+                protocol_version: PROTOCOL_VERSION,
+                envelope_id: EnvelopeId::new(),
+                command_id: None,
+                vault_id,
+                producer_device_id: DeviceId::new(),
+                producer_sequence: SourceSequence(1),
+                key_epoch: 1,
+                crypto_suite: profile.crypto_suite,
+                profile_fingerprint: profile.fingerprint().unwrap(),
+                purpose: EnvelopePurpose::Event,
+                route: None,
+                compaction: None,
+                origin_tag: None,
+                ciphertext: Vec::new(),
+            };
+            let plain = serde_json::to_vec(&PrivatePayload::NetworkRecordsCapability(
+                networks::payload::NetworkRecordsCapability { version },
+            ))
+            .unwrap();
+            envelope.ciphertext =
+                seal_frame(&encrypt(&key, &envelope.aad_bytes().unwrap(), &plain).unwrap());
+            if cursor == 4 {
+                let last = envelope.ciphertext.len() - 1;
+                envelope.ciphertext[last] ^= 1;
+            }
+            client.ingest(&envelope, Cursor(cursor)).unwrap();
+        }
+        let mut store = client.lock().unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE journal SET status='quarantined',reason='invalid_payload',historical=0",
+                [],
+            )
+            .unwrap();
+        set_meta(&store.conn, "decoder_revision:1", "16").unwrap();
+        let (conn, ctx) = store.parts();
+        assert!(!decoder_recovery_needs_applied(Some("16")));
+        recover_epoch_page(conn, &ctx, 1, 10).unwrap();
+        let states: Vec<(String, i64)> = conn
+            .prepare("SELECT status,historical FROM journal ORDER BY cursor")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            states,
+            vec![
+                ("pending".into(), 1),
+                ("quarantined".into(), 0),
+                ("quarantined".into(), 0),
+                ("quarantined".into(), 0)
+            ]
         );
     }
 
@@ -23812,6 +23956,7 @@ mod tests {
             + 1;
         let event_key = derive_purpose_key(&root2, &p2, KeyPurpose::Event).unwrap();
         let mut dismissal = Envelope {
+            owner_only: false,
             protocol_version: PROTOCOL_VERSION,
             envelope_id: EnvelopeId::new(),
             command_id: None,

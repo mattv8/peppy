@@ -53,6 +53,7 @@ fn event_envelope(
     payload: &PrivatePayload,
 ) -> Envelope {
     let mut envelope = Envelope {
+        owner_only: false,
         protocol_version: PROTOCOL_VERSION,
         envelope_id: EnvelopeId::new(),
         command_id: None,

@@ -82,12 +82,38 @@ describe("pluginErrorText", () => {
   it("maps known bridge codes to host copy and never shows the raw message", () => {
     expect(pluginErrorText(Object.assign(new Error("raw validator text"), { code: "plugin-invalid-package" }), "fallback"))
       .toBe("This isn't a Peppy plugin. Choose a folder or ZIP file with a peppy-plugin.json file in it.");
-    expect(pluginErrorText({ code: "plugin-limit", message: "raw" }, "fallback")).toBe("This plugin is too large. Plugins can be up to 20 MB as a ZIP and 40 MB unpacked, with up to 500 files.");
+    expect(pluginErrorText({ code: "plugin-limit", message: "raw" }, "fallback")).toBe("This plugin is too large. A plugin ZIP can be up to 128 MB, and the files Peppy uses up to 40 MB, with up to 500 files.");
     expect(pluginErrorText({ code: "locked" }, "fallback")).toBe("Unlock Peppy to add plugins.");
   });
 
   it("uses the fallback for unknown codes and errors without a code", () => {
     expect(pluginErrorText({ code: "plugin-unknown" }, "fallback")).toBe("fallback");
     expect(pluginErrorText(new Error("boom"), "fallback")).toBe("fallback");
+  });
+
+  it.each([
+    ["plugin-link-invalid", "This isn't a plugin link. Use https://github.com/owner/repo#plugin."],
+    ["plugin-repo-not-found", "Peppy couldn't find this repository. Check the link, and that the repository is public."],
+    ["plugin-release-not-found", "This repository has no release of this plugin. Check the name after #."],
+    ["plugin-release-asset-missing", "The newest release doesn't include the plugin's ZIP file. Ask the plugin's author to fix the release."],
+    ["plugin-checksum-mismatch", "The download didn't match the checksum in the release, so Peppy didn't use it. Try again later, or tell the plugin's author."],
+    ["plugin-download-failed", "Couldn't reach GitHub. Check your connection and try again."],
+    ["plugin-rate-limited", "GitHub is limiting requests from this network. Try again in an hour."],
+    ["plugin-id-mismatch", "The newest release is a different plugin, so Peppy kept the version you have. Tell the plugin's author."],
+    ["plugin-version-mismatch", "The newest release's version doesn't match its tag, so Peppy kept the version you have. Tell the plugin's author."],
+  ])("maps %s to its exact copy", (code, copy) => {
+    expect(pluginErrorText({ code, message: "raw" }, "fallback")).toBe(copy);
+  });
+
+  it("uses the link variant only when the context is link", () => {
+    const error = { code: "plugin-invalid-package", message: "raw" };
+    expect(pluginErrorText(error, "fallback", "link")).toBe("This release isn't a Peppy plugin. It has no peppy-plugin.json file.");
+    expect(pluginErrorText(error, "fallback")).toBe("This isn't a Peppy plugin. Choose a folder or ZIP file with a peppy-plugin.json file in it.");
+    expect(pluginErrorText({ code: "plugin-limit" }, "fallback", "link")).toBe(pluginErrorText({ code: "plugin-limit" }, "fallback"));
+  });
+
+  it("falls back to the plain code for link context when no link variant exists", () => {
+    expect(pluginErrorText({ code: "plugin-rate-limited" }, "fallback", "link")).toBe("GitHub is limiting requests from this network. Try again in an hour.");
+    expect(pluginErrorText({ code: "plugin-unknown" }, "fallback", "link")).toBe("fallback");
   });
 });

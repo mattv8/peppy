@@ -24,6 +24,7 @@ rust_desktop:
   - 'crates/plugin-api/**'
   - 'crates/plugin-package/**'
   - 'crates/plugin-runtime/**'
+  - 'packages/plugin-sdk/**'
 
 rust_browser:
   - 'crates/browser-bindings/**'
@@ -51,6 +52,7 @@ desktop:
   - 'packaging/macos/**'
   - 'packaging/windows/**'
   - 'packages/desktop-ui/**'
+  - 'packages/plugin-sdk/**'
   - 'packages/browser-runtime/**'
   - 'packages/contracts/**'
   - 'packages/generated/**'
@@ -148,6 +150,7 @@ unclassified:
   - '!packaging/macos/**'
   - '!packaging/windows/**'
   - '!packages/desktop-ui/**'
+  - '!packages/plugin-sdk/**'
   - '!packages/browser-runtime/**'
   - '!packages/typescript-ast/**'
   - '!packages/mobile-design/**'

@@ -1,13 +1,24 @@
 DO $$
 DECLARE
   schema_name text := current_schema();
-  has_pending_jobs boolean;
+  has_outstanding_state boolean;
+  previous_row_security text := current_setting('row_security');
 BEGIN
-  -- Cleanup jobs are durable work; refuse a rollback that would discard them.
-  EXECUTE format('SELECT EXISTS (SELECT 1 FROM %I.connector_cleanup_jobs)', schema_name)
-    INTO has_pending_jobs;
-  IF has_pending_jobs THEN
-    RAISE EXCEPTION 'cannot roll back connector cleanup jobs while pending jobs exist';
+  -- Block vault cascades and connector/device writes until inspection and drops commit.
+  EXECUTE format('LOCK TABLE %I.vaults, %I.devices, %I.connector_operations, %I.connector_devices, %I.connector_cleanup_jobs IN ACCESS EXCLUSIVE MODE',
+    schema_name, schema_name, schema_name, schema_name, schema_name);
+  -- Error rather than silently inspect only the rows visible under an RLS policy.
+  PERFORM set_config('row_security', 'off', true);
+  EXECUTE format(
+    'SELECT EXISTS (SELECT 1 FROM %1$I.connector_cleanup_jobs)
+       OR EXISTS (SELECT 1 FROM %1$I.connector_operations WHERE state IN (''prepared'', ''activated'') OR cleanup_pending)
+       OR EXISTS (SELECT 1 FROM %1$I.connector_devices c
+                  JOIN %1$I.devices d USING (vault_id, device_id)
+                  WHERE c.cleanup_pending OR d.revoked_at IS NULL)',
+    schema_name) INTO has_outstanding_state;
+  PERFORM set_config('row_security', previous_row_security, true);
+  IF has_outstanding_state THEN
+    RAISE EXCEPTION 'cannot roll back connectors while active state or cleanup work exists';
   END IF;
 
   EXECUTE format('DROP TABLE %I.connector_operations', schema_name);

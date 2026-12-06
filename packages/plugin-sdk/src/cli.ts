@@ -1,5 +1,5 @@
-import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { checkPackage } from "./package.js";
 
 export interface CliStreams {
@@ -11,6 +11,7 @@ const USAGE = [
   "Usage:",
   "  peppy-plugin check <dir>",
   "  peppy-plugin pack <dir> --out <file.zip>",
+  "Executes plugin source in Node: trusted source only; not a sandbox.",
   "",
 ].join("\n");
 
@@ -37,6 +38,7 @@ function runCheck(args: readonly string[], streams: CliStreams): number {
     streams.err(USAGE);
     return 2;
   }
+  streams.err("notice: executes plugin source in Node; trusted source only, not a sandbox\n");
   const result = checkPackage(resolve(args[0]));
   if (result.issues.length > 0 || !result.manifest || !result.zip) {
     for (const issue of result.issues) {
@@ -77,6 +79,7 @@ function runPack(args: readonly string[], streams: CliStreams): number {
     return 2;
   }
 
+  streams.err("notice: executes plugin source in Node; trusted source only, not a sandbox\n");
   const result = checkPackage(root);
   if (result.issues.length > 0 || !result.zip) {
     for (const issue of result.issues) {
@@ -84,8 +87,39 @@ function runPack(args: readonly string[], streams: CliStreams): number {
     }
     return 1;
   }
-  mkdirSync(dirname(target), { recursive: true });
-  writeFileSync(target, result.zip);
+  let temporary: string | undefined;
+  try {
+    mkdirSync(dirname(target), { recursive: true });
+    const parent = realpathSync(dirname(target));
+    if (isInside(realpathSync(root), parent)) {
+      streams.err("error: write the ZIP outside the plugin folder\n");
+      return 2;
+    }
+    const destination = join(parent, basename(target));
+    let mode: number | undefined;
+    try {
+      const existing = lstatSync(destination);
+      if (existing.isFile()) mode = existing.mode & 0o777;
+    } catch (error) {
+      if ((error as { code?: string }).code !== "ENOENT") throw error;
+    }
+    temporary = mkdtempSync(join(parent, ".peppy-pack-"));
+    const draft = join(temporary, "package.zip");
+    writeFileSync(draft, result.zip, { mode: mode ?? 0o666 });
+    if (mode !== undefined) chmodSync(draft, mode);
+    renameSync(draft, destination);
+  } catch (error) {
+    streams.err(`error: cannot write ZIP (${error instanceof Error ? error.message : "unknown error"})\n`);
+    return 1;
+  } finally {
+    if (temporary !== undefined) {
+      try {
+        rmSync(temporary, { recursive: true, force: true });
+      } catch {
+        streams.err("warning: could not remove temporary package directory\n");
+      }
+    }
+  }
   streams.out(`wrote ${target} (${result.zip.length} bytes, ${result.files.length} files)\n`);
   return 0;
 }

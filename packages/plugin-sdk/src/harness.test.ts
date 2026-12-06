@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
 import type { Json, PluginManifest } from "../types/peppy.js";
 import { createHarness, HostCallError, PluginHarnessError } from "./harness.js";
 
@@ -37,6 +38,103 @@ const registerView = `peppy.register({ views: { inbox: {
 } } });`;
 
 describe("createHarness", () => {
+  it("rejects a duplicate registration even when the guest catches the error", () => {
+    const source = `${registerView}
+      try { peppy.register({}); } catch (error) {
+        if (error.code !== "register_twice") throw error;
+      }`;
+    expectCode(() => harnessFor(source), "register_twice");
+  });
+
+  it.each([
+    "views: null", "views: 1", "views: { inbox: null }", "views: { inbox: 1 }",
+    "views: { inbox: () => {} }", "views: { inbox: {} }, settings: null",
+    "views: { inbox: {} }, settings: 1", "views: { inbox: {} }, conversationTabs: false",
+    "views: { inbox: {} }, messageActions: { bad: null }", "views: { inbox: {} }, composerActions: 0",
+  ])("rejects invalid registration shape: %s", (entries) => {
+    expect(() => harnessFor(`peppy.register({ ${entries} });`)).toThrow();
+  });
+
+  it("accepts object entries, including arrays, without requiring handlers", () => {
+    const harness = harnessFor("peppy.register({ views: { inbox: [] } });");
+    expect(harness.registered.views).toEqual(["inbox"]);
+  });
+
+  it("rejects a valid registration following a caught invalid registration", () => {
+    expect(() => harnessFor(`try { peppy.register({ views: null }); } catch (e) {}
+      peppy.register({ views: { inbox: {} } });`)).toThrow();
+  });
+
+  it("blocks media without readable message scope before reaching the host", () => {
+    let calls = 0;
+    const source = `peppy.register({ views: { inbox: { render() {
+      try { peppy.host.call("media.read", { attachmentId: "a" }); }
+      catch (e) { return peppy.ui.tree(peppy.ui.text(e.code)); }
+      return peppy.ui.tree(peppy.ui.text("allowed"));
+    } } } });`;
+    const harness = createHarness({ manifest: { ...manifest, permissions: ["media:read"] }, source, host: () => { calls++; return {}; } });
+    expect(harness.render({ kind: "view", id: "inbox" }).root).toEqual({ type: "text", text: "permission_denied" });
+    expect(calls).toBe(0);
+  });
+
+  it.each([
+    [["media:read", "messages:read:all"], undefined, true],
+    [["media:read", "messages:read:open"], "c1", true],
+    [["media:read", "messages:read:open"], undefined, false],
+    [["messages:read:all"], "c1", false],
+  ] as const)("applies media scopes for %j and conversation %s", (permissions, conversationId, allowed) => {
+    let calls = 0;
+    const source = `peppy.register({ views: { inbox: { render() {
+      try { peppy.host.call("media.read", {}); } catch (e) {}
+      return peppy.ui.tree(peppy.ui.text("done"));
+    } } } });`;
+    const harness = createHarness({ manifest: { ...manifest, permissions: [...permissions] }, source, host: () => { calls++; return {}; } });
+    harness.render({ kind: "view", id: "inbox" }, { conversationId });
+    expect(calls).toBe(allowed ? 1 : 0);
+  });
+
+  it.each([
+    ["https://user@api.example.com/path", {}],
+    ["https://api.example.com/path", { Cookie: "x" }],
+    ["https://api.example.com/path", { cookie: "x" }],
+    ["https://api.example.com/" + "x".repeat(2048), {}],
+  ])("blocks invalid fetch %s before the host", (url, headers) => {
+    let calls = 0;
+    const source = `peppy.register({ views: { inbox: { render() {
+      try { peppy.fetch(${JSON.stringify(url)}, { headers: ${JSON.stringify(headers)} }); }
+      catch (e) { return peppy.ui.tree(peppy.ui.text(e.code)); }
+      return peppy.ui.tree(peppy.ui.text("allowed"));
+    } } } });`;
+    const harness = harnessFor(source, { host: () => { calls++; return {}; } });
+    expect(harness.render({ kind: "view", id: "inbox" }).root).not.toEqual({ type: "text", text: "allowed" });
+    expect(calls).toBe(0);
+  });
+
+  it("allows ordinary lowercase headers whose names begin with a forbidden name", () => {
+    let calls = 0;
+    const source = `peppy.register({ views: { inbox: { render() {
+      peppy.fetch("https://api.example.com/", { headers: { "hosted": "yes", "x-label": "日本" } });
+      return peppy.ui.tree(peppy.ui.text("ok"));
+    } } } });`;
+    harnessFor(source, { host: () => { calls++; return {}; } }).render({ kind: "view", id: "inbox" });
+    expect(calls).toBe(1);
+  });
+
+  it.each([
+    { url: "https://api.example.com/", method: "TRACE" },
+    { url: "https://api.example.com/", body: 12 },
+    { url: "https://api.example.com/", headers: Object.fromEntries(Array.from({ length: 21 }, (_, i) => [`x-${i}`, "a"])) },
+    { url: "https://api.example.com/", extra: true },
+  ])("rejects malformed fetch requests before the host", (args) => {
+    let calls = 0;
+    const source = `peppy.register({ views: { inbox: { render() {
+      try { peppy.host.call("fetch.request", ${JSON.stringify(args)}); } catch (e) {}
+      return peppy.ui.tree(peppy.ui.text("done"));
+    } } } });`;
+    harnessFor(source, { host: () => { calls++; return {}; } }).render({ kind: "view", id: "inbox" });
+    expect(calls).toBe(0);
+  });
+
   it("runs render and action and returns the handler values", () => {
     const harness = harnessFor(registerView);
     expect(harness.render({ kind: "view", id: "inbox" })).toEqual({ version: 1, root: { type: "text", text: "hi" } });
@@ -183,6 +281,21 @@ describe("message actions", () => {
   } } });`;
   const message = { id: "m1", conversationId: "c1", direction: "incoming" as const, body: "show", sentAt: "2026-12-04T00:00:00Z", attachments: [] };
   const surface = { kind: "messageAction" as const, id: "translate" };
+
+  it("dispatches the typed consumer through run and action", () => {
+    const source = readFileSync(new URL("../test/consumer.ts", import.meta.url), "utf8")
+      .replace(/^import type.*\n/, "")
+      .replace("export const registration", "const registration")
+      .replace(" satisfies PeppyRegistration", "") + "\npeppy.register(registration);";
+    const typedManifest: PluginManifest = { ...manifest, contributes: { messageActions: [
+      { id: "interactive", title: "Interactive" }, { id: "simple", title: "Simple" },
+    ] } };
+    const harness = createHarness({ manifest: typedManifest, source });
+    const target = { kind: "messageAction" as const, id: "interactive" };
+    expect(harness.run(target, { messageId: "m1" })).toMatchObject({ kind: "render" });
+    expect(harness.action(target, { type: "click", id: "x" }, { messageId: "m1" })).toEqual({ kind: "none" });
+    expect(harness.run({ kind: "messageAction", id: "simple" }, { messageId: "m1" })).toEqual({ kind: "none" });
+  });
 
   it("takes events only while the popover opened by a render result is open", () => {
     const harness = createHarness({ manifest: messageManifest, source: messageSource });

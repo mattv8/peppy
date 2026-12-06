@@ -43,7 +43,7 @@ describe("reaction bar viewport placement", () => {
     const width = withActions ? 320 : 290;
     const offsetWidth = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(width);
     const pluginActions: MessagePluginActions = {
-      plugins: [{ id: "notes", name: "Notes", version: "1", state: "enabled", permissions: [], origins: [], contributes: { messageActions: [{ id: "save", title: "Save" }] }, installedAt: "", updatedAt: "", treeHash: "" }],
+      plugins: [{ id: "notes", name: "Notes", version: "1", state: "enabled", permissions: [], origins: [], contributes: { messageActions: [{ id: "save", title: "Save" }] }, installedAt: "", updatedAt: "", treeHash: "", source: { kind: "file" } }],
       calls: { render: vi.fn(), reload: vi.fn(), action: vi.fn() },
       onOpenConversation: vi.fn(), onOpenSettings: vi.fn(), onRemove: vi.fn(),
     };
@@ -105,7 +105,7 @@ describe("message action result", () => {
     const article = list.querySelector<HTMLElement>("article")!;
     article.tabIndex = 0;
     const reactionActions: MessagePluginActions = {
-      plugins: [{ id: "notes", name: "Notes", version: "1", state: "enabled", permissions: [], origins: [], contributes: { messageActions: [{ id: "save", title: "Save" }] }, installedAt: "", updatedAt: "", treeHash: "" }],
+      plugins: [{ id: "notes", name: "Notes", version: "1", state: "enabled", permissions: [], origins: [], contributes: { messageActions: [{ id: "save", title: "Save" }] }, installedAt: "", updatedAt: "", treeHash: "", source: { kind: "file" } }],
       calls: { render: vi.fn(), reload: vi.fn(), action: vi.fn().mockResolvedValue({ status: "stopped", reason: "timeout" }) },
       onOpenConversation: vi.fn(), onOpenSettings: vi.fn(), onRemove: vi.fn(),
     };

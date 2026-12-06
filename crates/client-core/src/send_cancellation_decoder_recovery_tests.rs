@@ -149,6 +149,7 @@ fn decoder_recovery_quarantines_legacy_overflow_capability_without_failing_unloc
     let producer = DeviceId::new();
     let sequence = i64::MAX as u64 + 1;
     let mut envelope = Envelope {
+        owner_only: false,
         protocol_version: PROTOCOL_VERSION,
         envelope_id: EnvelopeId::new(),
         command_id: None,

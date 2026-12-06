@@ -220,6 +220,30 @@ mod tests {
     use peppy_client_core::{ConversationFolder, IncomingSms};
 
     #[test]
+    fn app_store_tray_preserves_network_unread() {
+        use crate::tests::network_session::{conversation, incoming, network_session};
+        use peppy_client_core::{DeviceId, NetworkSeed};
+
+        let (_fixture, mut session) = network_session();
+        session.distribution = crate::distribution::Distribution::AppStore;
+        let network = conversation("tray-store", "Network", 1);
+        let mut seed =
+            NetworkSeed::register(&session.client, DeviceId::new(), vec!["whatsapp".into()])
+                .unwrap();
+        seed.conversation(network.clone()).unwrap();
+        seed.message(incoming(&network, "m1", "private", 2))
+            .unwrap();
+        assert!(matches!(
+            execute_for_session(&session, || true),
+            Outcome::Marked(0)
+        ));
+        assert_eq!(
+            session.client.network_conversations().unwrap()[0].unread_count,
+            1
+        );
+    }
+
+    #[test]
     fn app_lock_gate_fails_closed() {
         for checking in [false, true] {
             for storage in [false, true] {

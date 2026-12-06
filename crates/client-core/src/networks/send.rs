@@ -85,7 +85,7 @@ impl Client {
             return Err(Error::InvalidRequest("network connector"));
         }
         let request = NetworkSendRequest {
-            request_id: Uuid::new_v4(),
+            request_id: Uuid::now_v7(),
             conversation_id,
             conversation_ref: remote_ref,
             network,
@@ -426,8 +426,8 @@ fn is_outside_window(requested_at_ms: i64, now: i64) -> bool {
 
 fn own_capability_published(conn: &Connection, ctx: &Ctx, epoch: u32) -> Result<bool, Error> {
     Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM network_capabilities WHERE device_id=? AND version>=1 AND key_epoch=?)",
-        params![ctx.device_id.to_string(), epoch],
+        "SELECT EXISTS(SELECT 1 FROM network_capabilities WHERE device_id=? AND version>=? AND key_epoch=?)",
+        params![ctx.device_id.to_string(), super::capability::CURRENT_VERSION, epoch],
         |row| row.get(0),
     )?)
 }

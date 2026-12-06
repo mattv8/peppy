@@ -5,7 +5,23 @@ import { pluginRequestContext, type PluginActionInput, type PluginSurfaceInput }
 
 /** The plugin bridge methods. Each is optional: browser and Mac App Store hosts omit them all. */
 export type PluginBridge = Partial<
-  Pick<DesktopBridge, "plugins_list" | "plugin_pick_package" | "plugin_install" | "plugin_set_enabled" | "plugin_reload" | "plugin_remove" | "plugin_render" | "plugin_action">
+  Pick<
+    DesktopBridge,
+    | "plugins_list"
+    | "plugin_pick_package"
+    | "plugin_install"
+    | "plugin_set_enabled"
+    | "plugin_reload"
+    | "plugin_remove"
+    | "plugin_render"
+    | "plugin_action"
+    | "plugin_resolve_link"
+    | "plugin_fetch_update"
+    | "plugin_cancel_download"
+    | "plugin_check_updates"
+    | "plugin_set_update_checks"
+    | "subscribe_plugins_changed"
+  >
 >;
 
 export type PluginStoreState = {
@@ -45,6 +61,8 @@ const isUnsupportedError = (error: unknown): boolean => errorCodeOf(error) === "
 
 /** Thrown by mutations whose answer belongs to a session or account that is no longer current. */
 const staleError = (): Error => Object.assign(new Error("Plugins changed while this was working."), { code: "stale" });
+/** The native code for a generation that ended with the session. */
+const NATIVE_STALE_CODE = "plugin-stale";
 
 /**
  * Store over the plugin bridge methods. A session change calls `invalidate`, which drops the
@@ -53,6 +71,12 @@ const staleError = (): Error => Object.assign(new Error("Plugins changed while t
  */
 export function createPluginStore(getBridge: () => PluginBridge) {
   let epoch = 0;
+  /**
+   * The error a call that started in `started`'s epoch rejects with. A failure after the session changed, or one the
+   * native side reports as `plugin-stale`, becomes `stale` whatever its code; anything else passes through.
+   */
+  const settleFailure = (started: number, error: unknown): unknown =>
+    started !== epoch || errorCodeOf(error) === NATIVE_STALE_CODE ? staleError() : error;
   let state: PluginStoreState = { supported: typeof getBridge().plugins_list === "function", loading: false, loadFailed: false, plugins: [] };
   const listeners = new Set<() => void>();
 
@@ -123,10 +147,47 @@ export function createPluginStore(getBridge: () => PluginBridge) {
     const started = epoch;
     const pending = call(bridge);
     if (pending === undefined) throw unsupported();
-    const value = await pending;
+    const value = await pending.catch((error: unknown) => {
+      throw settleFailure(started, error);
+    });
     if (started !== epoch) throw staleError();
     apply(value);
     return value;
+  };
+
+  /**
+   * A download with its own request id. Aborting cancels it on the native side and resolves `null` at once;
+   * a result from an older epoch rejects `stale`, as `pick` does.
+   */
+  const download = (
+    signal: AbortSignal,
+    start: (bridge: PluginBridge, requestId: string) => Promise<InstallPreview | null> | undefined,
+  ): Promise<InstallPreview | null> => {
+    if (signal.aborted) return Promise.resolve(null);
+    const bridge = getBridge();
+    const started = epoch;
+    const requestId = crypto.randomUUID();
+    const pending = start(bridge, requestId);
+    if (pending === undefined) return Promise.reject(unsupported());
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        resolve(null);
+        void Promise.resolve(bridge.plugin_cancel_download?.(requestId)).catch(() => undefined);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      pending.then(
+        preview => {
+          signal.removeEventListener("abort", onAbort);
+          if (signal.aborted) return;
+          if (started !== epoch) reject(staleError());
+          else resolve(preview);
+        },
+        (error: unknown) => {
+          signal.removeEventListener("abort", onAbort);
+          if (!signal.aborted) reject(settleFailure(started, error));
+        },
+      );
+    });
   };
 
   const install = (previewId: string): Promise<PluginSummary> =>
@@ -139,6 +200,27 @@ export function createPluginStore(getBridge: () => PluginBridge) {
     return bridge.plugin_pick_package(source).then(preview => {
       if (started !== epoch) throw staleError();
       return preview;
+    });
+  };
+
+  const resolveLink = (url: string, signal: AbortSignal): Promise<InstallPreview | null> =>
+    download(signal, (bridge, requestId) => bridge.plugin_resolve_link?.(url, requestId));
+
+  const fetchUpdate = (id: string, signal: AbortSignal): Promise<InstallPreview | null> =>
+    download(signal, (bridge, requestId) => bridge.plugin_fetch_update?.(id, requestId));
+
+  const checkUpdates = (id: string): Promise<PluginSummary> =>
+    mutate(bridge => bridge.plugin_check_updates?.(id), upsert);
+
+  const setUpdateChecks = (id: string, enabled: boolean): Promise<PluginSummary> =>
+    mutate(bridge => bridge.plugin_set_update_checks?.(id, enabled), upsert);
+
+  /** Listens for background update checks and reloads the list. Returns a no-op on hosts without the event. */
+  const watchChanges = (): (() => void) => {
+    const bridge = getBridge();
+    if (typeof bridge.subscribe_plugins_changed !== "function") return () => undefined;
+    return bridge.subscribe_plugins_changed(() => {
+      void refresh();
     });
   };
 
@@ -162,6 +244,11 @@ export function createPluginStore(getBridge: () => PluginBridge) {
     action,
     install,
     pick,
+    resolveLink,
+    fetchUpdate,
+    checkUpdates,
+    setUpdateChecks,
+    watchChanges,
     setEnabled,
     reload,
     remove,

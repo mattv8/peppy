@@ -7,6 +7,7 @@
 export const GUEST_PRELUDE = `(function (native) {
   "use strict";
   var handlers = null;
+  var registered = false;
 
   function hasOwn(object, key) {
     return Object.prototype.hasOwnProperty.call(object, key);
@@ -28,6 +29,18 @@ export const GUEST_PRELUDE = `(function (native) {
   function idsOf(map) {
     return map !== null && typeof map === "object" ? Object.keys(map) : [];
   }
+  function validateEntries(spec, category) {
+    var table = spec[category];
+    if (table === undefined) return;
+    if (table === null || typeof table !== "object") {
+      throw guestError("handler_threw", "register: " + category + " must be an object");
+    }
+    Object.keys(table).forEach(function (id) {
+      if (table[id] === null || typeof table[id] !== "object") {
+        throw guestError("handler_threw", "register: " + category + "." + id + " must be an object");
+      }
+    });
+  }
 
   class PeppyHostError extends Error {
     constructor(code, message) {
@@ -47,11 +60,19 @@ export const GUEST_PRELUDE = `(function (native) {
 
   var peppy = Object.freeze({
     register: function register(next) {
-      if (handlers !== null) {
+      if (registered) {
+        native.duplicateRegistration();
         throw guestError("register_twice", "peppy.register must be called exactly once");
       }
       if (next === null || typeof next !== "object") {
         throw guestError("invalid_return", "peppy.register expects an object");
+      }
+      registered = true;
+      ["views", "conversationTabs", "messageActions", "composerActions"].forEach(function (category) {
+        validateEntries(next, category);
+      });
+      if (next.settings !== undefined && (next.settings === null || typeof next.settings !== "object")) {
+        throw guestError("handler_threw", "register: settings must be an object");
       }
       handlers = next;
       native.registered(JSON.stringify({

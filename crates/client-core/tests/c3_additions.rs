@@ -471,6 +471,7 @@ fn authenticated_status_with_out_of_range_sequence_is_quarantined_not_stalled() 
     let root = derive_root_key(PASSPHRASE, &vault.profile).unwrap();
     let key = derive_purpose_key(&root, &vault.profile, KeyPurpose::Event).unwrap();
     let mut envelope = Envelope {
+        owner_only: false,
         protocol_version: 1,
         envelope_id: EnvelopeId::new(),
         command_id: None,
@@ -539,6 +540,7 @@ fn authenticated_read_state_with_out_of_range_supersedes_is_quarantined_not_stal
         checkpoint: false,
     };
     let mut envelope = Envelope {
+        owner_only: false,
         protocol_version: 1,
         envelope_id: EnvelopeId::new(),
         command_id: None,

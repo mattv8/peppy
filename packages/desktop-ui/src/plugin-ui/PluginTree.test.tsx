@@ -158,15 +158,42 @@ describe("DOM hooks", () => {
     expect(button).not.toHaveAttribute("id");
   });
 
-  it("gives lists and tables stable hooks, with ids derived from the action id when there is one", () => {
+  it("separates action list ids from anonymous boundaries and control ids", () => {
     const { container } = renderTree({
       type: "stack",
       children: [
-        { type: "list", items: [{ id: "a", title: "A", actionId: "open-note" }] },
+        { type: "list", items: [{ id: "a", title: "Passive" }] },
+        { type: "list", items: [{ id: "b", title: "Action", actionId: "1" }] },
+        { type: "button", id: "list-1", label: "Other" },
         { type: "table", columns: [{ id: "c", label: "C" }], rows: [] },
       ],
     });
-    expect(container.querySelector("[data-plugin-list]")).toHaveAttribute("id", `${SCOPE}-list-open-note`);
-    expect(container.querySelector("[data-plugin-table]")).toHaveAttribute("id", `${SCOPE}-table-1`);
+    const lists = container.querySelectorAll("[data-plugin-list]");
+    expect(lists[0]).not.toHaveAttribute("id");
+    expect(lists[1].id).toMatch(new RegExp(`^${SCOPE}-`));
+    expect(lists[1].id).not.toBe(screen.getByRole("button", { name: "Other" }).id);
+    expect(container.querySelector("[data-plugin-table]")).not.toHaveAttribute("id");
+    const ids = Array.from(container.querySelectorAll("[id]"), element => element.id);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+
+  it("preserves table row elements when rows reorder", () => {
+    const rows = [{ id: "one", cells: { c: "One" } }, { id: "two", cells: { c: "Two" } }];
+    const table: UiNode = { type: "table", columns: [{ id: "c", label: "C" }], rows };
+    const { rerender } = renderTree(table);
+    const firstRow = screen.getByRole("cell", { name: "One" }).closest("tr");
+    expect(firstRow).toHaveAttribute("data-plugin-table-row", "one");
+    rerender(<PluginTree tree={{ version: 1, root: { ...table, rows: [...rows].reverse() } }} scope={SCOPE} />);
+    expect(screen.getByRole("cell", { name: "One" }).closest("tr")).toBe(firstRow);
+  });
+
+  it("keeps unique list items stable while allowing repeated passive ids", () => {
+    const items = [{ id: "one", title: "One" }, { id: "repeat", title: "First" }, { id: "repeat", title: "Second" }];
+    const { rerender } = renderTree({ type: "list", items });
+    const first = screen.getByText("One").closest("li");
+    rerender(<PluginTree tree={{ version: 1, root: { type: "list", items: [items[1], items[2], items[0]] } }} scope={SCOPE} />);
+    expect(screen.getByText("One").closest("li")).toBe(first);
+    expect(screen.getByText("First").closest("li")).toHaveAttribute("data-plugin-list-item", "repeat");
+    expect(screen.getByText("Second").closest("li")).toHaveAttribute("data-plugin-list-item", "repeat");
   });
 });

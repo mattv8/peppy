@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -29,14 +30,17 @@ const (
 	// never grow the ledger past MaxSendBytes. It covers the largest encoded SendResult: a 256
 	// character remote id, escaped at six bytes a character, plus the fixed fields.
 	maxSendResultBytes = 1536
+	sendHorizon        = 24 * time.Hour
+	sendFutureSlack    = 2 * time.Minute
 )
 
 var (
 	// ErrFull reports the event store bound; the caller pauses the network.
 	ErrFull = errors.New("store: event store full")
-	// ErrLedgerFull reports the send ledger bound. Rows are never pruned, so the
-	// caller must refuse new sends.
+	// ErrLedgerFull reports the send ledger bound.
 	ErrLedgerFull = errors.New("store: send ledger full")
+	// ErrSendOutsideHorizon means a v7 request cannot safely be admitted.
+	ErrSendOutsideHorizon = errors.New("store: send request outside replay horizon")
 	// ErrResultTooLarge reports a send result encoding past the bytes reserved for it. The row
 	// stays in flight, so the next hello reports it unknown.
 	ErrResultTooLarge = errors.New("store: send result exceeds its reservation")
@@ -211,8 +215,8 @@ func (d *hostDB) MaxSeq(ctx context.Context) (uint64, error) {
 
 // BeginSend durably records requestID as in flight for the account. fresh is false
 // when the ID was seen before, even on a full ledger. A new ID past MaxSendRows or
-// MaxSendBytes returns ErrLedgerFull and records nothing; rows are never pruned. Each row is
-// charged maxSendResultBytes for its result up front.
+// MaxSendBytes returns ErrLedgerFull and records nothing. Legacy and v7 IDs have
+// separate budgets; terminal v7 rows beyond the durable cutoff are retired.
 func (d *hostDB) BeginSend(ctx context.Context, requestID, network, accountID string) (bool, error) {
 	if err := checkRequestID(requestID); err != nil {
 		return false, err
@@ -229,28 +233,54 @@ func (d *hostDB) BeginSend(ctx context.Context, requestID, network, accountID st
 	}
 	defer tx.Rollback()
 
+	now := time.Now().UnixMilli()
+	cutoff := now - sendHorizon.Milliseconds()
+	if _, err := tx.ExecContext(ctx, `UPDATE meta SET value = MAX(value, ?) WHERE key = 'send_cutoff_ms'`, cutoff); err != nil {
+		return false, err
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = 'send_cutoff_ms'`).Scan(&cutoff); err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sends WHERE state = 'finished' AND request_time_ms <= ?`, cutoff); err != nil {
+		return false, err
+	}
+	id, _ := uuid.Parse(requestID)
+	var requestTime any
+	prefix := "send_legacy_"
+	if id.Version() == 7 {
+		ms := int64(id[0])<<40 | int64(id[1])<<32 | int64(id[2])<<24 | int64(id[3])<<16 | int64(id[4])<<8 | int64(id[5])
+		if ms <= cutoff || ms > now+sendFutureSlack.Milliseconds() {
+			if err := tx.Commit(); err != nil {
+				return false, err
+			}
+			return false, ErrSendOutsideHorizon
+		}
+		requestTime = ms
+		prefix = "send_v7_"
+	}
 	var seen int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sends WHERE request_id = ?`, requestID).Scan(&seen); err != nil {
 		return false, err
 	}
 	if seen > 0 {
-		return false, nil
+		return false, tx.Commit()
 	}
 	// Every row is charged its result reservation, so the size covers results not yet written.
 	var count, size int64
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(
-		LENGTH(CAST(request_id AS BLOB)) + LENGTH(CAST(network AS BLOB)) + LENGTH(CAST(account_id AS BLOB))), 0)
-		FROM sends`).Scan(&count, &size); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT (SELECT value FROM meta WHERE key = ?), (SELECT value FROM meta WHERE key = ?)`,
+		prefix+"count", prefix+"bytes").Scan(&count, &size); err != nil {
 		return false, err
 	}
-	size += count * maxSendResultBytes
 	rowBytes := int64(len(requestID) + len(network) + len(accountID) + maxSendResultBytes)
 	if count >= MaxSendRows || size+rowBytes > MaxSendBytes {
+		if err := tx.Commit(); err != nil {
+			return false, err
+		}
 		return false, ErrLedgerFull
 	}
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO sends (request_id, network, account_id, state) VALUES (?, ?, ?, 'in_flight')`,
-		requestID, network, accountID); err != nil {
+		`INSERT INTO sends (request_id, network, account_id, state, request_time_ms) VALUES (?, ?, ?, 'in_flight', ?)`,
+		requestID, network, accountID, requestTime); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -259,8 +289,8 @@ func (d *hostDB) BeginSend(ctx context.Context, requestID, network, accountID st
 	return true, nil
 }
 
-// PurgeAccount deletes one account's pending events and send ledger rows in one
-// transaction. Other accounts and networks are untouched.
+// PurgeAccount deletes pending events and scrubs send rows while preserving their
+// request-ID fences. An interrupted send is conservatively settled as unknown.
 func (d *hostDB) PurgeAccount(ctx context.Context, network, accountID string) error {
 	if err := checkName("network", network); err != nil {
 		return err
@@ -275,7 +305,7 @@ func (d *hostDB) PurgeAccount(ctx context.Context, network, accountID string) er
 	defer tx.Rollback()
 	for _, query := range []string{
 		`DELETE FROM events WHERE network = ? AND account_id = ?`,
-		`DELETE FROM sends WHERE network = ? AND account_id = ?`,
+		`UPDATE sends SET network = '', account_id = '', state = 'finished', result = NULL WHERE network = ? AND account_id = ?`,
 	} {
 		if _, err := tx.ExecContext(ctx, query, network, accountID); err != nil {
 			return err

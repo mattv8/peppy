@@ -196,6 +196,11 @@
     "allow-plugin-remove",
     "allow-plugin-render",
     "allow-plugin-action",
+    "allow-plugin-resolve-link",
+    "allow-plugin-fetch-update",
+    "allow-plugin-cancel-download",
+    "allow-plugin-check-updates",
+    "allow-plugin-set-update-checks",
     {
       "identifier": "opener:allow-open-url",
       "allow": [

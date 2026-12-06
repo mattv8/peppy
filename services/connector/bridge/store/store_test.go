@@ -638,6 +638,16 @@ func TestPurgeAccountKeepsOtherAccounts(t *testing.T) {
 	if err != nil || len(inFlight) != 1 || inFlight[0] != sendB {
 		t.Fatalf("in-flight after purge: %v %v, want [%s]", inFlight, err, sendB)
 	}
+	if fresh, err := h.BeginSend(ctx, sendA, "whatsapp", "acc-a"); err != nil || fresh {
+		t.Fatalf("purged send must remain fenced: fresh=%v err=%v", fresh, err)
+	}
+	var network, account, state string
+	var result []byte
+	if err := h.(*hostDB).h.db.QueryRowContext(ctx,
+		`SELECT network, account_id, state, result FROM sends WHERE request_id = ?`, sendA,
+	).Scan(&network, &account, &state, &result); err != nil || network != "" || account != "" || state != "finished" || result != nil {
+		t.Fatalf("purged send tombstone: network=%q account=%q state=%q result=%q err=%v", network, account, state, result, err)
+	}
 
 	if err := h.Close(); err != nil {
 		t.Fatal(err)
@@ -655,6 +665,9 @@ func TestPurgeAccountKeepsOtherAccounts(t *testing.T) {
 	inFlight, err = h.InFlightSends(ctx)
 	if err != nil || len(inFlight) != 1 || inFlight[0] != sendB {
 		t.Fatalf("in-flight after reopen: %v %v", inFlight, err)
+	}
+	if fresh, err := h.BeginSend(ctx, sendA, "whatsapp", "acc-a"); err != nil || fresh {
+		t.Fatalf("purged send must remain fenced after reopen: fresh=%v err=%v", fresh, err)
 	}
 }
 

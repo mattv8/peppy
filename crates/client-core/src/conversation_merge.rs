@@ -846,6 +846,10 @@ mod tests {
             "network_messages",
             "network_read_watermarks",
             "network_send_requests",
+            // Quarantined network projections are retained as history and never merged.
+            "legacy_network_conversations",
+            "legacy_network_messages",
+            "legacy_network_read_watermarks",
         ];
         let mut unknown = Vec::new();
         for table in tables {

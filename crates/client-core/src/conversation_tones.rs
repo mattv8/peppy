@@ -320,6 +320,7 @@ mod tests {
 
         let seal_plain = |plain: Vec<u8>, sequence| {
             let mut envelope = Envelope {
+                owner_only: false,
                 protocol_version: PROTOCOL_VERSION,
                 envelope_id: EnvelopeId::new(),
                 command_id: None,

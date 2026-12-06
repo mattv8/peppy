@@ -90,6 +90,105 @@ fn network_message_hits(page: &peppy_client_core::LocalSearchPage) -> Vec<(Strin
 }
 
 #[test]
+fn carrier_only_search_pages_without_network_rows_or_counts() {
+    let dir = TempDir::new().unwrap();
+    let (_desktop, connector, _server) = connected_pair(&dir);
+    let conv = conversation("acct", "hidden", "needle network");
+    connector
+        .capture_network_conversation(conv.clone())
+        .unwrap();
+    for n in 0..3 {
+        connector
+            .capture_network_message(message(&conv, &format!("n{n}"), "needle", 100 + n))
+            .unwrap();
+    }
+    for n in 0..2 {
+        connector
+            .capture_incoming(peppy_client_core::IncomingSms {
+                conversation_id: None,
+                sender_address: format!("+1555555010{n}"),
+                body: "needle".into(),
+                provider_message_id: Some(format!("carrier-{n}")),
+                imported: false,
+            })
+            .unwrap();
+    }
+    assert!(
+        !connector
+            .search_local(LocalSearchRequest {
+                query: "needle network".into(),
+                kind: Some(SearchKind::Conversation),
+                cursor: None,
+                limit: Some(1)
+            })
+            .unwrap()
+            .network_sources
+            .is_empty()
+    );
+    let request = |cursor| LocalSearchRequest {
+        query: "needle".into(),
+        kind: Some(SearchKind::Message),
+        cursor,
+        limit: Some(1),
+    };
+    let first = connector
+        .search_local_with_networks(request(None), false)
+        .unwrap();
+    assert_eq!(first.items.len(), 1);
+    assert!(first.network_sources.is_empty());
+    assert!(first.has_more.message);
+    assert!(
+        first
+            .next_cursor
+            .as_deref()
+            .unwrap()
+            .starts_with("carrier:")
+    );
+    let direct = connector.search_local(request(None)).unwrap();
+    assert!(
+        !direct
+            .next_cursor
+            .as_deref()
+            .unwrap()
+            .starts_with("carrier:")
+    );
+    assert!(
+        connector
+            .search_local_with_networks(request(direct.next_cursor), false)
+            .is_err()
+    );
+    let mut renamed = conv.clone();
+    renamed.title = "hidden renamed".into();
+    renamed.updated_at_ms += 1;
+    connector.capture_network_conversation(renamed).unwrap();
+    let second = connector
+        .search_local_with_networks(request(first.next_cursor.clone()), false)
+        .unwrap();
+    assert_eq!(second.items.len(), 1);
+    assert!(second.network_sources.is_empty());
+    assert!(!second.has_more.message);
+    assert!(second.next_cursor.is_none());
+    let network = connector
+        .search_local_with_networks(
+            LocalSearchRequest {
+                query: "needle network".into(),
+                kind: Some(SearchKind::Conversation),
+                cursor: None,
+                limit: Some(1),
+            },
+            false,
+        )
+        .unwrap();
+    assert!(network.items.is_empty());
+    assert!(!network.has_more.conversation);
+    assert!(
+        connector
+            .search_local_with_networks(request(first.next_cursor), true)
+            .is_err()
+    );
+}
+
+#[test]
 fn network_messages_are_found_paged_and_dropped_when_deleted() {
     let dir = TempDir::new().unwrap();
     let vault = Vault::new();

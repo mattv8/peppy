@@ -108,7 +108,13 @@ struct Tracking {
     acked_through: u64,
     /// Highest event seq delivered on this connection. Seqs must strictly increase.
     last_seq: Option<u64>,
-    logouts: HashMap<Uuid, oneshot::Sender<Result<(), BridgeError>>>,
+    logouts: HashMap<Uuid, LogoutWaiter>,
+}
+
+struct LogoutWaiter {
+    network: String,
+    account_id: String,
+    sender: oneshot::Sender<Result<(), BridgeError>>,
 }
 
 struct Outbound {
@@ -118,8 +124,112 @@ struct Outbound {
 
 /// The connection's two tasks and the token that stops them.
 struct Tasks {
-    cancel: CancellationToken,
+    lifecycle: Arc<ConnectionLifecycle>,
     joins: Mutex<Option<Vec<JoinHandle<()>>>>,
+}
+
+struct ConnectionLifecycle {
+    cancel: CancellationToken,
+    transition: Mutex<()>,
+}
+
+impl ConnectionLifecycle {
+    fn close(&self) {
+        let _guard = self
+            .transition
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.cancel.cancel();
+    }
+
+    fn retire(&self, unlink: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+        let _guard = self
+            .transition
+            .lock()
+            .map_err(|_| std::io::Error::other("bridge lifecycle unavailable"))?;
+        if self.cancel.is_cancelled() {
+            return Err(std::io::Error::other("bridge connection closed"));
+        }
+        unlink()
+    }
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::*;
+    use std::sync::{Barrier, mpsc};
+
+    fn lifecycle() -> Arc<ConnectionLifecycle> {
+        Arc::new(ConnectionLifecycle {
+            cancel: CancellationToken::new(),
+            transition: Mutex::new(()),
+        })
+    }
+
+    #[test]
+    fn observed_close_before_retirement_preserves_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = directory.path().join("key");
+        fs::write(&key, b"key").unwrap();
+        let lifecycle = lifecycle();
+        let barrier = Arc::new(Barrier::new(2));
+        let worker = {
+            let lifecycle = lifecycle.clone();
+            let barrier = barrier.clone();
+            let key = key.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                lifecycle.retire(|| fs::remove_file(key))
+            })
+        };
+        lifecycle.close();
+        barrier.wait();
+        assert!(worker.join().unwrap().is_err());
+        assert!(key.exists());
+    }
+
+    #[test]
+    fn close_waits_for_retirement_that_has_already_entered() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = directory.path().join("key");
+        fs::write(&key, b"key").unwrap();
+        let lifecycle = lifecycle();
+        let (entered, waiting) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let worker = {
+            let lifecycle = lifecycle.clone();
+            let key = key.clone();
+            std::thread::spawn(move || {
+                lifecycle.retire(|| {
+                    entered.send(()).unwrap();
+                    resume.recv().unwrap();
+                    fs::remove_file(key)
+                })
+            })
+        };
+        waiting.recv().unwrap();
+        let (close_started, close_waiting) = mpsc::channel();
+        let (close_finished, close_result) = mpsc::channel();
+        let close = {
+            let lifecycle = lifecycle.clone();
+            std::thread::spawn(move || {
+                close_started.send(()).unwrap();
+                lifecycle.close();
+                close_finished.send(()).unwrap();
+            })
+        };
+        close_waiting.recv().unwrap();
+        assert!(
+            close_result
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err()
+        );
+        release.send(()).unwrap();
+        worker.join().unwrap().unwrap();
+        close.join().unwrap();
+        assert!(!key.exists());
+        assert!(lifecycle.cancel.is_cancelled());
+    }
 }
 
 /// Connection handle. Cheap to clone; each method writes one frame and returns once it is on the
@@ -250,17 +360,20 @@ async fn handshake(
     }));
     let (outbound, outbound_rx) = mpsc::channel(MAX_QUEUED_CALLBACKS);
     let (inbound_tx, inbound_rx) = mpsc::channel(MAX_QUEUED_CALLBACKS);
-    let cancel = CancellationToken::new();
-    let writer_task = tokio::spawn(write_loop(writer, outbound_rx, cancel.clone()));
+    let lifecycle = Arc::new(ConnectionLifecycle {
+        cancel: CancellationToken::new(),
+        transition: Mutex::new(()),
+    });
+    let writer_task = tokio::spawn(write_loop(writer, outbound_rx, lifecycle.clone()));
     let reader_task = tokio::spawn(read_loop(
         reader,
         inbound_tx,
         outbound.clone(),
         Arc::clone(&tracking),
-        cancel.clone(),
+        lifecycle.clone(),
     ));
     let tasks = Arc::new(Tasks {
-        cancel,
+        lifecycle,
         joins: Mutex::new(Some(vec![writer_task, reader_task])),
     });
     Ok((
@@ -309,18 +422,18 @@ async fn read_frame(reader: &mut OwnedReadHalf) -> Result<Frame, BridgeError> {
 async fn write_loop(
     mut writer: OwnedWriteHalf,
     mut outbound: mpsc::Receiver<Outbound>,
-    cancel: CancellationToken,
+    lifecycle: Arc<ConnectionLifecycle>,
 ) {
     loop {
         let out = tokio::select! {
-            () = cancel.cancelled() => break,
+            () = lifecycle.cancel.cancelled() => break,
             out = outbound.recv() => match out {
                 Some(out) => out,
                 None => break,
             },
         };
         let result = tokio::select! {
-            () = cancel.cancelled() => Err(BridgeError::Closed),
+            () = lifecycle.cancel.cancelled() => Err(BridgeError::Closed),
             written = timeout(REQUEST_TIMEOUT, writer.write_all(&out.bytes)) => match written {
                 Ok(Ok(())) => Ok(()),
                 Ok(Err(error)) => Err(BridgeError::Io(error)),
@@ -328,13 +441,16 @@ async fn write_loop(
             },
         };
         let failed = result.is_err();
+        if failed {
+            lifecycle.close();
+        }
         let _ = out.done.send(result);
         if failed {
             break;
         }
     }
+    lifecycle.close();
     let _ = writer.shutdown().await;
-    cancel.cancel();
 }
 
 /// Reads frames until cancelled, the peer closes, or the bridge breaks the protocol. Ends by
@@ -344,11 +460,11 @@ async fn read_loop(
     inbound: mpsc::Sender<BridgeInbound>,
     outbound: mpsc::Sender<Outbound>,
     tracking: Arc<Mutex<Tracking>>,
-    cancel: CancellationToken,
+    lifecycle: Arc<ConnectionLifecycle>,
 ) {
     loop {
         let frame = tokio::select! {
-            () = cancel.cancelled() => break,
+            () = lifecycle.cancel.cancelled() => break,
             frame = read_frame(&mut reader) => frame,
         };
         let frame = match frame {
@@ -366,7 +482,7 @@ async fn read_loop(
         match inbound_item(frame, &tracking) {
             Step::Deliver(item) => {
                 let delivered = tokio::select! {
-                    () = cancel.cancelled() => false,
+                    () = lifecycle.cancel.cancelled() => false,
                     sent = inbound.send(item) => sent.is_ok(),
                 };
                 if !delivered {
@@ -377,11 +493,8 @@ async fn read_loop(
             Step::Violation => break,
         }
     }
-    tokio::select! {
-        () = cancel.cancelled() => {}
-        _ = inbound.send(BridgeInbound::Closed) => {}
-    }
-    cancel.cancel();
+    lifecycle.close();
+    let _ = inbound.try_send(BridgeInbound::Closed);
     if let Ok(mut tracking) = tracking.lock() {
         tracking.logouts.clear();
     }
@@ -418,7 +531,7 @@ fn inbound_item(frame: Frame, tracking: &Mutex<Tracking>) -> Step {
         Body::LoginStep(step) => Step::Deliver(BridgeInbound::LoginStep(step)),
         Body::AccountState(state) => {
             if let (ConnectorAccountState::LoggedOut, Some(to)) = (state.state, reply_to) {
-                resolve_logout(tracking, to, Ok(()));
+                resolve_logout(tracking, to, Some(&state), Ok(()));
             }
             Step::Deliver(BridgeInbound::Account(state))
         }
@@ -435,6 +548,7 @@ fn inbound_item(frame: Frame, tracking: &Mutex<Tracking>) -> Step {
                 resolve_logout(
                     tracking,
                     to,
+                    None,
                     Err(BridgeError::LogoutRefused(error.code.clone())),
                 );
             }
@@ -446,13 +560,28 @@ fn inbound_item(frame: Frame, tracking: &Mutex<Tracking>) -> Step {
 }
 
 /// Completes the logout waiting on `request`, if there is one. Other replies pass through.
-fn resolve_logout(tracking: &Mutex<Tracking>, request: Uuid, result: Result<(), BridgeError>) {
+fn resolve_logout(
+    tracking: &Mutex<Tracking>,
+    request: Uuid,
+    state: Option<&wire::AccountState>,
+    result: Result<(), BridgeError>,
+) {
     let waiter = tracking
         .lock()
         .ok()
         .and_then(|mut tracking| tracking.logouts.remove(&request));
     if let Some(waiter) = waiter {
-        let _ = waiter.send(result);
+        let result = match state {
+            Some(state)
+                if state.network != waiter.network || state.account_id != waiter.account_id =>
+            {
+                Err(BridgeError::Protocol(
+                    "logout confirmation identity mismatch",
+                ))
+            }
+            _ => result,
+        };
+        let _ = waiter.sender.send(result);
     }
 }
 
@@ -481,6 +610,19 @@ async fn send_now(outbound: &mpsc::Sender<Outbound>, frame: Frame) -> Result<(),
 }
 
 impl BridgeHandle {
+    /// Local task liveness only; it is not a probe of the remote peer.
+    pub(crate) fn is_live(&self) -> bool {
+        !self.tasks.lifecycle.cancel.is_cancelled()
+    }
+
+    /// Orders key retirement against all socket close transitions.
+    pub(crate) fn retire_if_live(
+        &self,
+        unlink: impl FnOnce() -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        self.tasks.lifecycle.retire(unlink)
+    }
+
     async fn send(&self, body: Body) -> Result<(), BridgeError> {
         send_now(
             &self.outbound,
@@ -496,7 +638,7 @@ impl BridgeHandle {
     /// Stops both tasks and waits for them to finish. Closes the stream once both halves are
     /// dropped. Safe to call more than once.
     pub async fn close(&self) {
-        self.tasks.cancel.cancel();
+        self.tasks.lifecycle.close();
         let joins = self
             .tasks
             .joins
@@ -555,7 +697,14 @@ impl BridgeHandle {
             .lock()
             .map_err(|_| BridgeError::Closed)?
             .logouts
-            .insert(id, waiter);
+            .insert(
+                id,
+                LogoutWaiter {
+                    network: network.to_owned(),
+                    account_id: account_id.to_owned(),
+                    sender: waiter,
+                },
+            );
         let frame = Frame {
             id,
             reply_to: None,

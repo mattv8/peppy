@@ -423,6 +423,8 @@ pub struct VaultResponse {
     pub public_key_profile: serde_json::Value,
     pub encrypted_vault_check_header: String,
     pub profile_fingerprint: String,
+    #[serde(default)]
+    pub owner_only_events: bool,
 }
 
 /// Authenticated `/v1/vault`, verifying that the server's principal is exactly this binding.
@@ -3568,6 +3570,16 @@ pub async fn work_round(session: &Arc<Session>) -> BridgeResult<()> {
                     blocking(move || c.ack_outbox(id).map_err(core_error)).await?;
                     changed = true;
                 }
+                Err(error) if envelope.owner_only && error.is_status(403, "owner_required") => {
+                    let (c, id) = (client(session), envelope.envelope_id);
+                    blocking(move || {
+                        c.discard_refused_connector_registration(id)
+                            .map_err(core_error)
+                    })
+                    .await?;
+                    record_work_error(session, "outbox-rejected");
+                    changed = true;
+                }
                 Err(error) if transport_fatal(&error) => return Err(error.into()),
                 Err(_) => {
                     // Typed rejection (for example a retired key epoch). The row stays queued and
@@ -4633,6 +4645,63 @@ mod first_snapshot_tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn owner_refusal_discards_only_the_registration_and_continues_outbox() {
+        let (origin, seen) =
+            crate::contacts::tests::mock_server(|method, path, body| match (method, path) {
+                ("POST", "/v1/events")
+                    if serde_json::from_str::<serde_json::Value>(body)
+                        .is_ok_and(|value| value["owner_only"] == true) =>
+                {
+                    (403, r#"{"code":"owner_required"}"#.into())
+                }
+                ("POST", "/v1/events" | "/v1/commands") => (200, "{}".into()),
+                _ => (404, r#"{"code":"unsupported"}"#.into()),
+            })
+            .await;
+        let fixture = crate::tests::fixture_at(&origin);
+        let session = Arc::new(crate::tests::open_deferred(&fixture, &fixture.binding, &[]));
+        crate::tests::unlock(&session, &fixture);
+        while session.client.recover_decoder_page(1).unwrap().is_some() {}
+        session
+            .client
+            .register_network_connector(
+                peppy_client_core::DeviceId::new(),
+                vec!["whatsapp".into()],
+                false,
+            )
+            .unwrap();
+        session
+            .client
+            .queue_send(
+                peppy_client_core::OutgoingSms {
+                    conversation_id: peppy_client_core::ConversationId::new(),
+                    recipients: vec!["+15555550101".into()],
+                    body: "pending".into(),
+                },
+                peppy_client_core::GatewayRoute::Carrier {
+                    gateway_device_id: peppy_client_core::DeviceId::new(),
+                    subscription_id: "sim-1".into(),
+                },
+            )
+            .unwrap();
+        crate::attachment_retention::negotiate(&session)
+            .await
+            .unwrap();
+        work_round(&session).await.unwrap();
+        assert!(session.client.pending_outbox().unwrap().is_empty());
+        let seen = seen.lock().unwrap();
+        assert!(seen
+            .iter()
+            .any(|request| request.method == "POST" && request.path == "/v1/commands"));
+        assert!(seen.iter().any(|request| {
+            request.method == "POST"
+                && request.path == "/v1/events"
+                && serde_json::from_str::<serde_json::Value>(&request.body)
+                    .is_ok_and(|value| value["owner_only"] == true)
+        }));
+    }
+
     #[tokio::test]
     async fn cancelled_recovery_resumes_in_reopened_session() {
         let fixture = crate::tests::fixture_at("http://127.0.0.1:9");
@@ -4715,6 +4784,7 @@ mod first_snapshot_tests {
             .into_iter()
             .map(|(producer, sequence, payload)| {
                 let mut envelope = Envelope {
+                    owner_only: false,
                     protocol_version: 1,
                     envelope_id: EnvelopeId::new(),
                     command_id: None,
@@ -4983,6 +5053,16 @@ mod transport_status_tests {
         },
         time::Duration,
     };
+
+    #[test]
+    fn older_vault_response_does_not_advertise_owner_events() {
+        let vault: VaultResponse = serde_json::from_value(json!({
+            "vault_id": "vault", "device_id": "device", "public_key_profile": {},
+            "encrypted_vault_check_header": "", "profile_fingerprint": ""
+        }))
+        .unwrap();
+        assert!(!vault.owner_only_events);
+    }
 
     #[test]
     fn live_batch_decision_preserves_cursor_order_and_boundaries() {

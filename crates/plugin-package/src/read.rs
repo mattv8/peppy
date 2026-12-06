@@ -10,11 +10,14 @@ use crate::limits::{
 };
 use crate::package::PackageFile;
 use crate::paths::check_entry_name;
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions};
+use std::cell::Cell;
 use std::fs::File;
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::rc::Rc;
 use zip::result::ZipError;
 use zip::{CompressionMethod, ZipArchive};
 
@@ -35,6 +38,13 @@ pub(crate) fn read_folder_observed(
     before_open: &mut dyn FnMut(&str),
 ) -> Result<Vec<PackageFile>> {
     let base = Dir::open_ambient_dir(root, ambient_authority())?;
+    read_open_folder(base, before_open)
+}
+
+pub(crate) fn read_open_folder(
+    base: Dir,
+    before_open: &mut dyn FnMut(&str),
+) -> Result<Vec<PackageFile>> {
     let mut files = Vec::new();
     let mut unpacked: u64 = 0;
     let mut visited = 0usize;
@@ -44,7 +54,7 @@ pub(crate) fn read_folder_observed(
             let entry = entry?;
             visited += 1;
             if visited > MAX_ENTRIES_SCANNED {
-                return Err(limit("the folder holds too many entries"));
+                return Err(limit("the folder holds more than 2,000 entries"));
             }
             let name = entry
                 .file_name()
@@ -56,12 +66,24 @@ pub(crate) fn read_folder_observed(
                 format!("{prefix}/{name}")
             };
             let file_type = entry.file_type()?;
+            if relative.starts_with("server/") || (relative == "server" && file_type.is_dir()) {
+                check_entry_name(&relative)?;
+                if file_type.is_dir() {
+                    let child = dir.open_dir_nofollow(&name)?;
+                    pending.push((child, relative));
+                }
+                continue;
+            }
             if file_type.is_symlink() {
                 return Err(invalid(format!("{relative:?} is a symbolic link")));
             }
             if file_type.is_dir() {
                 check_entry_name(&relative)?;
-                let child = Dir::from_std_file(open_entry(&dir, &name, &relative, true)?);
+                let child = dir.open_dir_nofollow(&name).map_err(|error| {
+                    invalid(format!(
+                        "{relative:?} cannot be opened as a plain entry: {error}"
+                    ))
+                })?;
                 pending.push((child, relative));
             } else if file_type.is_file() {
                 let relative = check_entry_name(&relative)?;
@@ -88,23 +110,58 @@ pub(crate) fn read_folder_observed(
     Ok(files)
 }
 
-/// Opens one entry of `dir` without following a link at the final component. A link, or a
-/// directory that is not one, fails to open rather than resolving outside the package.
-fn open_entry(dir: &Dir, name: &str, relative: &str, directory: bool) -> Result<File> {
+/// Opens each known component separately so no intermediate link can redirect a read.
+pub(crate) fn open_dir_chain(root: &Path, components: &[&str]) -> std::io::Result<Dir> {
+    let mut dir = Dir::open_ambient_dir(root, ambient_authority())?;
+    for component in components {
+        dir = dir.open_dir_nofollow(component)?;
+    }
+    Ok(dir)
+}
+
+pub(crate) fn read_bounded_entry(dir: &Dir, name: &str, max_bytes: u64) -> Result<Vec<u8>> {
+    let file = open_file(dir, name)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(invalid(format!("{name:?} is not a regular file")));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 {
+            return Err(invalid(format!("{name:?} is hard-linked")));
+        }
+    }
+    if metadata.len() > max_bytes {
+        return Err(limit(format!("{name:?} exceeds its size limit")));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(limit(format!("{name:?} exceeds its size limit")));
+    }
+    Ok(bytes)
+}
+
+fn open_file(dir: &Dir, name: &str) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
-    no_follow(&mut options, directory);
-    dir.open_with(name, &options)
-        .map(|file| file.into_std())
-        .map_err(|error| {
-            invalid(format!(
-                "{relative:?} cannot be opened as a plain entry: {error}"
-            ))
-        })
+    options.follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        // Avoid blocking if a file is swapped for a FIFO before opening.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    dir.open_with(name, &options).map(|file| file.into_std())
 }
 
 fn read_regular_file(dir: &Dir, name: &str, relative: &str) -> Result<Vec<u8>> {
-    let file = open_entry(dir, name, relative, false)?;
+    let file = open_file(dir, name).map_err(|error| {
+        invalid(format!(
+            "{relative:?} cannot be opened as a plain entry: {error}"
+        ))
+    })?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(invalid(format!("{relative:?} is not a regular file")));
@@ -127,39 +184,37 @@ fn read_regular_file(dir: &Dir, name: &str, relative: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-#[cfg(unix)]
-fn no_follow(options: &mut OpenOptions, directory: bool) {
-    use cap_std::fs::OpenOptionsExt;
-    // O_NONBLOCK keeps a file swapped for a FIFO between listing and open from blocking;
-    // the opened handle is then rejected because it is not a regular file.
-    let kind_flag = if directory {
-        libc::O_DIRECTORY
-    } else {
-        libc::O_NONBLOCK
-    };
-    options.custom_flags(libc::O_NOFOLLOW | kind_flag);
+/// Reads the desktop files of a ZIP archive held in memory. Directory entries are validated and
+/// skipped. Encrypted, symbolic-link, non-regular and non-deflate desktop entries are refused.
+pub fn read_zip(bytes: &[u8]) -> Result<Vec<PackageFile>> {
+    read_zip_reader(Cursor::new(bytes))
 }
 
-#[cfg(not(unix))]
-fn no_follow(_options: &mut OpenOptions, _directory: bool) {}
-
-/// Reads the regular files of a ZIP archive held in memory. Directory entries are validated and
-/// skipped. Encrypted, symbolic-link, non-regular and non-deflate entries are refused before any
-/// content is decompressed.
-pub fn read_zip(bytes: &[u8]) -> Result<Vec<PackageFile>> {
-    if bytes.len() as u64 > MAX_PACKED_BYTES {
-        return Err(limit("the archive is larger than 20 MiB"));
+/// Reads a ZIP from a seekable source without buffering the archive.
+pub(crate) fn read_zip_reader<R: Read + Seek>(mut reader: R) -> Result<Vec<PackageFile>> {
+    let length = reader.seek(SeekFrom::End(0))?;
+    if length > MAX_PACKED_BYTES {
+        return Err(limit("the archive is larger than 128 MiB"));
     }
-    let mut archive = ZipArchive::new(Cursor::new(bytes))
-        .map_err(|error| invalid(format!("not a readable ZIP archive: {error}")))?;
+    let (start, directory, count) = preflight_central_directory(&mut reader, length)?;
+    let parsing = Rc::new(Cell::new(true));
+    let view = ArchiveView::new(reader, start, directory, count, Rc::clone(&parsing));
+    let mut archive = ZipArchive::with_config(
+        zip::read::Config {
+            archive_offset: zip::read::ArchiveOffset::Known(0),
+        },
+        view,
+    )
+    .map_err(|error| invalid(format!("not a readable ZIP archive: {error}")))?;
+    parsing.set(false);
+    if archive.len() > MAX_ENTRIES_SCANNED {
+        return Err(limit("the archive holds more than 2,000 entries"));
+    }
     // The crate keeps one entry per name and does not report the others, so duplicate names only
     // show up here. This also refuses overlapping entries and mismatched local headers.
     archive
         .validate_header_consistency()
         .map_err(|error| invalid(format!("archive headers are inconsistent: {error}")))?;
-    if archive.len() > MAX_ENTRIES_SCANNED {
-        return Err(limit("the archive holds too many entries"));
-    }
 
     let mut wanted: Vec<(usize, String)> = Vec::new();
     let mut declared: u64 = 0;
@@ -169,6 +224,10 @@ pub fn read_zip(bytes: &[u8]) -> Result<Vec<PackageFile>> {
             .name()
             .map_err(|_| invalid("an entry name is not UTF-8"))?
             .into_owned();
+        let path = check_entry_name(raw_name.trim_end_matches('/'))?;
+        if raw_name.starts_with("server/") {
+            continue;
+        }
         if entry.encrypted() {
             return Err(invalid(format!("entry {raw_name:?} is encrypted")));
         }
@@ -182,10 +241,8 @@ pub fn read_zip(bytes: &[u8]) -> Result<Vec<PackageFile>> {
             }
         }
         if entry.is_dir() || raw_name.ends_with('/') {
-            check_entry_name(raw_name.trim_end_matches('/'))?;
             continue;
         }
-        let path = check_entry_name(&raw_name)?;
         if entry.compression() != CompressionMethod::Deflated {
             return Err(invalid(format!("entry {path:?} is not deflate-compressed")));
         }
@@ -224,6 +281,215 @@ pub fn read_zip(bytes: &[u8]) -> Result<Vec<PackageFile>> {
         });
     }
     Ok(files)
+}
+
+// Count the actual central headers before the ZIP crate allocates metadata or reads local headers.
+fn preflight_central_directory<R: Read + Seek>(
+    reader: &mut R,
+    length: u64,
+) -> Result<(u64, Vec<u8>, u16)> {
+    let tail_len = length.min(22 + u16::MAX as u64);
+    reader.seek(SeekFrom::Start(length - tail_len))?;
+    let mut tail = vec![0; tail_len as usize];
+    reader.read_exact(&mut tail)?;
+    let pos = (0..tail.len().saturating_sub(21))
+        .rev()
+        .find(|&i| {
+            tail[i..].starts_with(b"PK\x05\x06")
+                && i + 22 + u16::from_le_bytes([tail[i + 20], tail[i + 21]]) as usize == tail.len()
+        })
+        .ok_or_else(|| invalid("missing ZIP end record"))?;
+    // The ZIP reader tries earlier end records on errors. Do not let it fall back to a directory
+    // other than the one counted here.
+    if (0..tail.len().saturating_sub(21)).any(|i| {
+        i != pos
+            && tail[i..].starts_with(b"PK\x05\x06")
+            && i + 22 + u16::from_le_bytes([tail[i + 20], tail[i + 21]]) as usize <= tail.len()
+    }) {
+        return Err(invalid("ambiguous ZIP end records"));
+    }
+    let end = length - tail_len + pos as u64;
+    let u32_at = |bytes: &[u8], offset: usize| {
+        u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+    };
+    let mut size = u32_at(&tail[pos..], 12) as u64;
+    let mut declared_offset = u32_at(&tail[pos..], 16) as u64;
+    let mut directory_end = end;
+    let mut expected = u16::from_le_bytes([tail[pos + 10], tail[pos + 11]]) as u64;
+    let mut locator = [0; 20];
+    let has_locator = if end >= 20 {
+        reader.seek(SeekFrom::Start(end - 20))?;
+        reader.read_exact(&mut locator)?;
+        &locator[..4] == b"PK\x06\x07"
+    } else {
+        false
+    };
+    let zip64 = size == u32::MAX as u64
+        || u32_at(&tail[pos..], 16) == u32::MAX
+        || expected == u16::MAX as u64;
+    if zip64 != has_locator {
+        return Err(invalid("inconsistent ZIP64 locator"));
+    }
+    if zip64 {
+        let zip64_end = u64::from_le_bytes(locator[8..16].try_into().unwrap());
+        if zip64_end
+            .checked_add(56)
+            .is_none_or(|end64| end64 > end - 20)
+        {
+            return Err(invalid("invalid ZIP64 record location"));
+        }
+        reader.seek(SeekFrom::Start(zip64_end))?;
+        let mut record = [0; 56];
+        reader.read_exact(&mut record)?;
+        if &record[..4] != b"PK\x06\x06" {
+            return Err(invalid("invalid ZIP64 end record"));
+        }
+        let record_size = u64::from_le_bytes(record[4..12].try_into().unwrap());
+        if record_size < 44
+            || zip64_end
+                .checked_add(12)
+                .and_then(|n| n.checked_add(record_size))
+                != Some(end - 20)
+        {
+            return Err(invalid("invalid ZIP64 record length"));
+        }
+        size = u64::from_le_bytes(record[40..48].try_into().unwrap());
+        expected = u64::from_le_bytes(record[32..40].try_into().unwrap());
+        declared_offset = u64::from_le_bytes(record[48..56].try_into().unwrap());
+        directory_end = zip64_end;
+    }
+    let start = directory_end
+        .checked_sub(size)
+        .ok_or_else(|| invalid("invalid ZIP directory size"))?;
+    if declared_offset != start {
+        return Err(invalid(
+            "ZIP central directory offset does not match its size",
+        ));
+    }
+    reader.seek(SeekFrom::Start(start))?;
+    let mut offset = start;
+    let mut count = 0;
+    let mut directory = Vec::new();
+    while offset < directory_end {
+        if directory_end - offset < 46 {
+            return Err(invalid("invalid ZIP central directory"));
+        }
+        let mut header = [0; 46];
+        reader.read_exact(&mut header)?;
+        if &header[..4] != b"PK\x01\x02" {
+            return Err(invalid("invalid ZIP central directory"));
+        }
+        count += 1;
+        if count > MAX_ENTRIES_SCANNED {
+            return Err(limit("the archive holds more than 2,000 entries"));
+        }
+        let variable: u64 = [28, 30, 32]
+            .into_iter()
+            .map(|i| u16::from_le_bytes([header[i], header[i + 1]]) as u64)
+            .sum();
+        offset = offset
+            .checked_add(46 + variable)
+            .ok_or_else(|| invalid("invalid ZIP central directory"))?;
+        if offset > directory_end {
+            return Err(invalid("invalid ZIP central directory"));
+        }
+        directory.extend_from_slice(&header);
+        let length = directory.len();
+        directory.resize(length + variable as usize, 0);
+        reader.read_exact(&mut directory[length..])?;
+    }
+    if count as u64 != expected {
+        return Err(invalid("ZIP entry count does not match central directory"));
+    }
+    let scan_start = directory.len().saturating_sub(65_557);
+    for i in scan_start..directory.len().saturating_sub(21) {
+        if directory[i..].starts_with(b"PK\x05\x06") {
+            let comment = u16::from_le_bytes([directory[i + 20], directory[i + 21]]) as usize;
+            if i + 22 + comment <= directory.len() + 22 {
+                return Err(invalid("ambiguous ZIP end records"));
+            }
+        }
+    }
+    Ok((start, directory, count as u16))
+}
+
+// During metadata parsing, the library sees only the checked central-directory snapshot and a
+// synthetic end record. Local data is exposed only after metadata materialization has completed.
+struct ArchiveView<R> {
+    reader: R,
+    start: u64,
+    directory: Vec<u8>,
+    end_record: [u8; 22],
+    position: u64,
+    parsing: Rc<Cell<bool>>,
+}
+
+impl<R> ArchiveView<R> {
+    fn new(reader: R, start: u64, directory: Vec<u8>, count: u16, parsing: Rc<Cell<bool>>) -> Self {
+        let mut end_record = [0; 22];
+        end_record[..4].copy_from_slice(b"PK\x05\x06");
+        end_record[8..10].copy_from_slice(&count.to_le_bytes());
+        end_record[10..12].copy_from_slice(&count.to_le_bytes());
+        end_record[12..16].copy_from_slice(&(directory.len() as u32).to_le_bytes());
+        end_record[16..20].copy_from_slice(&(start as u32).to_le_bytes());
+        Self {
+            reader,
+            start,
+            directory,
+            end_record,
+            position: 0,
+            parsing,
+        }
+    }
+    fn len(&self) -> u64 {
+        self.start + self.directory.len() as u64 + 22
+    }
+}
+
+impl<R: Read + Seek> Read for ArchiveView<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = self
+            .len()
+            .saturating_sub(self.position)
+            .min(buf.len() as u64) as usize;
+        if remaining == 0 {
+            return Ok(0);
+        }
+        let directory_end = self.start + self.directory.len() as u64;
+        let n;
+        if self.position < self.start {
+            n = remaining.min((self.start - self.position) as usize);
+            if self.parsing.get() {
+                buf[..n].fill(0);
+            } else {
+                self.reader.seek(SeekFrom::Start(self.position))?;
+                self.reader.read_exact(&mut buf[..n])?;
+            }
+        } else if self.position < directory_end {
+            n = remaining.min((directory_end - self.position) as usize);
+            let offset = (self.position - self.start) as usize;
+            buf[..n].copy_from_slice(&self.directory[offset..offset + n]);
+        } else {
+            n = remaining;
+            let offset = (self.position - directory_end) as usize;
+            buf[..n].copy_from_slice(&self.end_record[offset..offset + n]);
+        }
+        self.position += n as u64;
+        Ok(n)
+    }
+}
+
+impl<R: Read + Seek> Seek for ArchiveView<R> {
+    fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+        let position = match from {
+            SeekFrom::Start(n) => i128::from(n),
+            SeekFrom::End(n) => i128::from(self.len()) + i128::from(n),
+            SeekFrom::Current(n) => i128::from(self.position) + i128::from(n),
+        };
+        self.position =
+            u64::try_from(position).map_err(|_| std::io::Error::other("invalid ZIP seek"))?;
+        Ok(self.position)
+    }
 }
 
 fn zip_error(error: ZipError) -> PackageError {

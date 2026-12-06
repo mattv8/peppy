@@ -355,6 +355,125 @@ struct TestDevice {
 }
 
 #[tokio::test]
+async fn owner_only_event_requires_owner_and_survives_storage() {
+    let server = TestServer::start_without_maintenance().await;
+    let device = server.provision_device("device").await;
+    let mut ordinary = set_fingerprint(
+        event(server.vault, device.id, 1, Uuid::new_v4(), 1),
+        &server.fingerprint,
+    );
+    ordinary["owner_only"] = true.into();
+    let (status, _) = server.post(&device.token, "/v1/events", &ordinary).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM encrypted_records WHERE vault_id=$1")
+        .bind(server.vault)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+
+    let mut owner = server.owner_event(1);
+    owner["owner_only"] = true.into();
+    let (status, _) = server.post(&server.owner_token, "/v1/events", &owner).await;
+    assert_eq!(status, StatusCode::OK);
+    let stored: Value =
+        sqlx::query_scalar("SELECT envelope FROM encrypted_records WHERE vault_id=$1")
+            .bind(server.vault)
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored["owner_only"], true);
+    let logged: Value = sqlx::query_scalar("SELECT envelope FROM event_log WHERE vault_id=$1")
+        .bind(server.vault)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(logged["owner_only"], true);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn owner_only_event_survives_replay_snapshot_and_compaction() {
+    let server = TestServer::start_without_maintenance().await;
+    let mut owner = server.owner_event(1);
+    owner["owner_only"] = true.into();
+    assert_eq!(server.commit(&owner).await, "1");
+
+    let legacy = server.owner_event(2);
+    assert_eq!(server.commit(&legacy).await, "2");
+    let device = server.provision_device("device").await;
+    let device_legacy = set_fingerprint(
+        event(server.vault, device.id, 1, Uuid::new_v4(), 1),
+        &server.fingerprint,
+    );
+    let (status, body) = server
+        .post(&device.token, "/v1/events", &device_legacy)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, replay) = server.get(&server.owner_token, "/v1/events?after=0").await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["events"][0]["envelope"], owner);
+    assert_eq!(replay["events"][1]["envelope"], legacy);
+    assert!(replay["events"][1]["envelope"].get("owner_only").is_none());
+    assert_eq!(replay["events"][2]["envelope"], device_legacy);
+
+    for (sequence, target) in [(3, 1), (4, 2)] {
+        let replacement = set_fingerprint(
+            compacting_event(
+                server.vault,
+                server.owner_device,
+                sequence,
+                Uuid::new_v4(),
+                vec![(server.owner_device, target)],
+            ),
+            &server.fingerprint,
+        );
+        server.commit(&replacement).await;
+    }
+    for token in [&server.owner_token, &device.token] {
+        let (status, body) = server
+            .post(token, "/v1/compaction/capability", &json!({}))
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    }
+    age_and_prune(&server).await;
+    assert_eq!(compact_records(&server.pool).await.unwrap(), 1);
+    assert_eq!(retained(&server).await, vec![1, 3, 4, 5]);
+
+    let (status, snapshot) = server
+        .get(
+            &server.owner_token,
+            "/v1/snapshot/records?high_water=5&compaction_generation=1&after=0",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{snapshot}");
+    assert_eq!(snapshot["records"][0]["envelope"], owner);
+    assert_eq!(snapshot["records"][1]["envelope"], device_legacy);
+    assert!(
+        snapshot["records"][1]["envelope"]
+            .get("owner_only")
+            .is_none()
+    );
+
+    sqlx::query("UPDATE device_credentials SET revoked_at=now() WHERE token_digest=$1 AND vault_id=$2 AND device_id=$3")
+        .bind(Sha256::digest(server.owner_token.as_bytes()).as_slice())
+        .bind(server.vault)
+        .bind(server.owner_device)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let mut after_revocation = server.owner_event(5);
+    after_revocation["owner_only"] = true.into();
+    let (status, body) = server
+        .post(&server.owner_token, "/v1/events", &after_revocation)
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(retained(&server).await, vec![1, 3, 4, 5]);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn both_device_revocation_routes_preserve_refusals_and_side_effects() {
     for instance_route in [false, true] {
         let server = TestServer::start_without_maintenance().await;

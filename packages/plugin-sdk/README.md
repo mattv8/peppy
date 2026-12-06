@@ -235,7 +235,11 @@ peppy-plugin pack <dir> --out <file.zip>    # write a deterministic ZIP
 - `pack` runs the same checks and refuses to write a ZIP for an invalid package. The ZIP has `peppy-plugin.json` at its root, entries sorted by name, fixed timestamps (1980-01-01) and deflate compression. Packing the same folder twice gives the same bytes. The ZIP must be written outside the plugin folder.
 - Keep tests and other development files out of the plugin folder: `pack` takes every regular file in it.
 
-**Trust warning.** `check`, `pack` and the harness run your `main.js` in Node on your machine, and `check` and `pack` read every file in the folder. Use them only on code you trust. The desktop app's sandbox is stricter, but these tools are not a sandbox either.
+**Trusted input only.** `check`, `pack` and the harness run `main.js` in Node on your machine.
+Run them on code you trust, in a directory whose contents and parent directories you control.
+The packer checks file types, links, and size limits and uses the same bytes for validation and
+the archive. Its path checks do not protect against another process replacing a parent directory
+during collection.
 
 ## Test harness
 

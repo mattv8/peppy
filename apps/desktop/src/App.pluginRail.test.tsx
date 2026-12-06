@@ -20,6 +20,7 @@ const notes = (state: PluginSummary["state"]): PluginSummary => ({
   installedAt: "2026-12-04T00:00:00.000Z",
   updatedAt: "2026-12-04T00:00:00.000Z",
   treeHash: "d".repeat(64),
+  source: { kind: "file" },
 });
 
 let snapshot: DesktopSnapshot;
@@ -155,18 +156,18 @@ describe("plugin store shared by App and Settings", () => {
     const whatsapp = structuredClone(fixtureWhatsAppConversations.find(conversation => conversation.id === "conv-wa-ana")!);
     snapshot.conversations.unshift(whatsapp);
     snapshot.activeConversationId = whatsapp.id;
-    vi.spyOn(bridge, "plugins_list").mockResolvedValue([{ ...notes("enabled"), name: "WhatsApp", contributes: { conversationTabs: [{ id: "chat-info", title: "Chat info", networks: ["whatsapp"] }] } }]);
+    vi.spyOn(bridge, "plugins_list").mockResolvedValue([{ ...notes("enabled"), name: "Chats from WhatsApp", contributes: { conversationTabs: [{ id: "chat-info", title: "Chat info", networks: ["whatsapp"] }] } }]);
     vi.spyOn(bridge, "load_state").mockImplementation(async id => ({ ...structuredClone(snapshot), activeConversationId: id ?? snapshot.activeConversationId }));
     render(<App />);
-    fireEvent.click(await screen.findByRole("tab", { name: "Chat info (WhatsApp)" }));
-    expect(screen.getByRole("tab", { name: "Chat info (WhatsApp)" })).toHaveAttribute("aria-selected", "true");
+    fireEvent.click(await screen.findByRole("tab", { name: "Chat info (Chats from WhatsApp)" }));
+    expect(screen.getByRole("tab", { name: "Chat info (Chats from WhatsApp)" })).toHaveAttribute("aria-selected", "true");
 
     fireEvent.click(document.querySelector<HTMLElement>('[data-conversation-id="conv-aurora"]')!);
     await waitFor(() => expect(screen.getByRole("tab", { name: "Messages" })).toHaveAttribute("aria-selected", "true"));
-    expect(screen.queryByRole("tab", { name: "Chat info (WhatsApp)" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "Chat info (Chats from WhatsApp)" })).toBeNull();
 
     fireEvent.click(document.querySelector<HTMLElement>('[data-conversation-id="conv-wa-ana"]')!);
-    expect(await screen.findByRole("tab", { name: "Chat info (WhatsApp)" })).toBeVisible();
+    expect(await screen.findByRole("tab", { name: "Chat info (Chats from WhatsApp)" })).toBeVisible();
   });
 
   it("clears a phone-only tab when archiving the selected conversation", async () => {

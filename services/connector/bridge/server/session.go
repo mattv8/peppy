@@ -15,25 +15,34 @@ import (
 
 const (
 	// deliverBatch is how many pending events are read from the store at once.
-	deliverBatch = 64
+	deliverBatch   = 64
+	startupTimeout = 10 * time.Second
 	// cleanupTimeout bounds the network calls made when a connection ends.
-	cleanupTimeout = 5 * time.Second
 	// maxLoginCalls caps the login input and cancel calls in flight on one connection.
 	maxLoginCalls = 4
 	// maxLogoutCalls caps the logouts in flight on one connection.
 	maxLogoutCalls = 2
 	// maxSendsInFlight caps the send attempts running on one connection.
 	maxSendsInFlight = 8
-	// logoutWaitTimeout bounds how long a disconnect waits for running logout erasures.
-	logoutWaitTimeout = 10 * time.Second
 )
 
+// These bounds are variables so tests can shorten them.
 var (
-	errSessionClosed  = errors.New("session closed")
+	cleanupTimeout      = 5 * time.Second
+	databaseCloseBudget = network.DatabaseCloseBudget
+)
+
+// quietGrace is how long a session stays unquiet after its networks have started, so a session that
+// has just joined is not switched out at once. Tests shorten it.
+var quietGrace = 30 * time.Second
+
+var (
+	errSessionClosed  = network.ErrSessionClosed
 	errReplayedFrame  = errors.New("frame id was already seen")
 	errDirection      = errors.New("frame type is not accepted from this peer")
 	errUnmatchedReply = errors.New("replyTo matches no frame")
 	errAckWithoutID   = errors.New("ack must name the event it acknowledges in replyTo")
+	errUnjoinedStart  = errors.New("bridge: network startup did not stop")
 )
 
 // ackHistory remembers the sequence of up to limit acknowledged events, forgetting the oldest
@@ -70,32 +79,49 @@ func (h *ackHistory) seq(id protocol.WireUUID) (uint64, bool) {
 type outbound struct {
 	encoded   []byte
 	sensitive bool
+	ready     <-chan struct{}
 }
 
 // session is one authenticated connection. Every outbound frame is encoded by the code that
 // produces it and queued on outbox; a single writer goroutine writes them in order. Events are
 // delivered from the host store by deliverLoop, so redelivery after reconnect is the same path.
 type session struct {
-	srv          *Server
-	conn         net.Conn
-	stores       Stores
-	networks     map[string]Network
-	ctx          context.Context
-	cancel       context.CancelFunc
-	outbox       chan outbound
-	observeWrite func(encoded []byte, sensitive bool)
-	notify       chan struct{}
-	ackedThrough uint64
+	srv                     *Server
+	conn                    net.Conn
+	stores                  Stores
+	networks                map[string]Network
+	ctx                     context.Context
+	cancel                  context.CancelFunc
+	outbox                  chan outbound
+	observeWrite            func(encoded []byte, sensitive bool)
+	notify                  chan struct{}
+	ackedThrough            uint64
+	afterLogoutConfirmation func() // test hook, called after confirmation is queued
 
-	stepMu sync.Mutex
-	logins map[string]*login
+	// admitMu gates admission against EndSessionIfQuiet. Work is admitted only while closing is false,
+	// and the quiet check runs under this lock, so each call is either counted as in flight or refused.
+	// Lock order: admitMu, then stepMu, then mu.
+	admitMu sync.Mutex
+	closing bool
+	// readyAt is when startNetworks finished, guarded by admitMu. It is zero until then.
+	readyAt time.Time
+
+	outboxMu      sync.Mutex
+	outboxStopped bool
+	enqueues      sync.WaitGroup
+	writer        sync.WaitGroup
+
+	stepMu     sync.Mutex
+	logins     map[string]*login
+	usedLogins map[string]struct{}
 
 	// loginCalls, logoutCalls and sendSlots are semaphores over the work in flight.
 	loginCalls  chan struct{}
 	logoutCalls chan struct{}
 	sendSlots   chan struct{}
 	// logouts tracks the erasures running in the background, so cleanup can wait for them.
-	logouts sync.WaitGroup
+	logouts     sync.WaitGroup
+	accountWork accountWork
 
 	mu         sync.Mutex
 	eventIDs   map[protocol.WireUUID]uint64 // delivered event frame id -> seq, not yet acknowledged
@@ -123,6 +149,7 @@ func newSession(parent context.Context, srv *Server, conn net.Conn, stores Store
 		observeWrite: srv.observeWrite,
 		notify:       make(chan struct{}, 1),
 		logins:       make(map[string]*login),
+		usedLogins:   make(map[string]struct{}),
 		loginCalls:   make(chan struct{}, maxLoginCalls),
 		logoutCalls:  make(chan struct{}, maxLogoutCalls),
 		sendSlots:    make(chan struct{}, maxSendsInFlight),
@@ -148,14 +175,20 @@ func release(slots chan struct{}) {
 }
 
 // run serves the connection until it ends, then tears it down.
-func (s *session) run() {
-	defer s.cleanup()
+func (s *session) run() (fatal error) {
+	defer func() {
+		if errors.Is(fatal, errUnjoinedStart) {
+			s.cleanupOutbox()
+		} else {
+			s.cleanup()
+		}
+	}()
 	// A cursor beyond the sequences the store issued means the store was recreated. It is clamped
 	// to the store's bound, so delivery restarts from there and nothing past the bound is deleted.
 	maxSeq, err := s.stores.Host.MaxSeq(s.ctx)
 	if err != nil {
 		log.Printf("bridge: reading store bound failed")
-		return
+		return nil
 	}
 	cursor := min(s.ackedThrough, maxSeq)
 	if cursor != s.ackedThrough {
@@ -163,14 +196,24 @@ func (s *session) run() {
 	}
 	if err := s.stores.Host.AckThrough(s.ctx, cursor); err != nil {
 		log.Printf("bridge: applying hello ackedThrough failed")
-		return
+		return nil
 	}
+	s.writer.Add(1)
 	go s.writeLoop()
+	if err := s.startNetworks(); err != nil {
+		log.Printf("bridge: network startup failed")
+		if errors.Is(err, errUnjoinedStart) {
+			return errUnjoinedStart
+		}
+		return nil
+	}
+	s.admitMu.Lock()
+	s.readyAt = time.Now()
+	s.admitMu.Unlock()
 	go s.deliverLoop(cursor)
-	s.startNetworks()
 	if err := s.reportInFlightSends(); err != nil {
 		log.Printf("bridge: reporting in-flight sends failed")
-		return
+		return nil
 	}
 	for {
 		frame, err := readFrame(s.conn, time.Time{})
@@ -180,10 +223,10 @@ func (s *session) run() {
 				s.replyError(unsupported.ID, "unsupported")
 				continue
 			}
-			return
+			return nil
 		}
 		if err := s.dispatch(frame); err != nil {
-			return
+			return nil
 		}
 	}
 }
@@ -305,15 +348,67 @@ func (s *session) applyPause() {
 
 // startNetworks starts every enabled network behind its own scope. Each network sees only its
 // own events, account states and stores, and only its own logins can be stepped by it.
-func (s *session) startNetworks() {
+func (s *session) startNetworks() error {
+	results := make(chan error, len(s.networks))
 	for id, module := range s.networks {
-		sink, accounts := network.Scope(id, moduleSink{session: s, network: id}, s.stores.Accounts)
+		sink, accounts := network.Scope(id, moduleSink{session: s, network: id}, loginAccountStore{AccountStore: s.stores.Accounts, session: s})
 		go func(module Network) {
-			if err := module.Start(s.ctx, sink, accounts); err != nil {
-				log.Printf("bridge: network %s did not start", module.Descriptor().ID)
-			}
+			results <- module.Start(s.ctx, sink, accounts)
 		}(module)
 	}
+	timeout := s.srv.startupWait
+	if timeout <= 0 {
+		timeout = startupTimeout
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	remaining := len(s.networks)
+	for remaining > 0 {
+		select {
+		case err := <-results:
+			remaining--
+			if err == nil {
+				continue
+			}
+			s.stop()
+			if !s.waitStarts(results, remaining) {
+				return errUnjoinedStart
+			}
+			return err
+		case <-timer.C:
+			s.stop()
+			if !s.waitStarts(results, remaining) {
+				return errUnjoinedStart
+			}
+			return context.DeadlineExceeded
+		case <-s.ctx.Done():
+			s.stop()
+			if !s.waitStarts(results, remaining) {
+				return errUnjoinedStart
+			}
+			return s.ctx.Err()
+		}
+	}
+	return s.ctx.Err()
+}
+
+func (s *session) waitStarts(results <-chan error, remaining int) bool {
+	timeout := s.srv.startupGrace
+	if timeout <= 0 {
+		timeout = cleanupTimeout
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for remaining > 0 {
+		select {
+		case <-results:
+			remaining--
+		case <-timer.C:
+			log.Printf("bridge: network startup did not stop")
+			return false
+		}
+	}
+	return true
 }
 
 // reportInFlightSends answers, as unknown, every send that was in flight when the host last
@@ -342,22 +437,42 @@ func (s *session) deliverLoop(cursor uint64) {
 		if s.ctx.Err() != nil {
 			return
 		}
-		if s.unackedFull() {
+		slots := s.availableCallbackSlots()
+		if slots <= 0 {
 			s.waitForChange()
 			continue
 		}
-		rows, err := s.stores.Host.Pending(s.ctx, cursor, deliverBatch)
+		revision, changed := s.accountWork.snapshot()
+		rows, err := s.stores.Host.Pending(s.ctx, cursor, min(deliverBatch, slots))
 		if err != nil {
 			log.Printf("bridge: reading pending events failed")
 			s.stop()
 			return
 		}
 		if len(rows) == 0 {
-			s.waitForChange()
+			select {
+			case <-s.notify:
+			case <-changed:
+			case <-s.ctx.Done():
+			}
 			continue
 		}
 		for _, row := range rows {
-			if err := s.deliver(row); err != nil {
+			key := accountKey{network: row.Body.Network, id: row.Body.AccountID}
+			admitted, wait := s.accountWork.admitDelivery(key, revision)
+			if !admitted {
+				if wait != nil {
+					select {
+					case <-wait:
+					case <-s.ctx.Done():
+						return
+					}
+				}
+				break
+			}
+			err := s.deliver(row)
+			s.accountWork.finish(key)
+			if err != nil {
 				s.stop()
 				return
 			}
@@ -377,10 +492,10 @@ func (s *session) deliver(row StoredEvent) error {
 	return s.enqueue(s.ctx, protocol.Frame{ID: id, Body: body})
 }
 
-func (s *session) unackedFull() bool {
+func (s *session) availableCallbackSlots() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.eventIDs) >= protocol.MaxQueuedCallback
+	return protocol.MaxQueuedCallback - len(s.eventIDs)
 }
 
 func (s *session) waitForChange() {
@@ -400,17 +515,32 @@ func (s *session) wake() {
 
 // enqueue encodes a frame, which validates it, and queues the bytes for the writer.
 func (s *session) enqueue(ctx context.Context, frame protocol.Frame) error {
+	return s.enqueueWhenReady(ctx, frame, nil)
+}
+
+func (s *session) enqueueWhenReady(ctx context.Context, frame protocol.Frame, ready <-chan struct{}) error {
+	s.outboxMu.Lock()
+	if s.outboxStopped {
+		s.outboxMu.Unlock()
+		return errSessionClosed
+	}
+	s.enqueues.Add(1)
+	s.outboxMu.Unlock()
+	defer s.enqueues.Done()
+
 	encoded, err := protocol.Encode(frame)
 	if err != nil {
 		return err
 	}
 	_, media := frame.Body.(protocol.MediaChunk)
 	select {
-	case s.outbox <- outbound{encoded: encoded, sensitive: media}:
+	case s.outbox <- outbound{encoded: encoded, sensitive: media, ready: ready}:
 		return nil
 	case <-ctx.Done():
+		s.clearOutbound(outbound{encoded: encoded, sensitive: media})
 		return ctx.Err()
 	case <-s.ctx.Done():
+		s.clearOutbound(outbound{encoded: encoded, sensitive: media})
 		return errSessionClosed
 	}
 }
@@ -424,22 +554,35 @@ func (s *session) replyError(replyTo protocol.WireUUID, code string) {
 }
 
 func (s *session) writeLoop() {
+	defer s.writer.Done()
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
 		case out := <-s.outbox:
-			err := s.write(out.encoded)
-			if out.sensitive {
-				zero(out.encoded)
-				if s.observeWrite != nil {
-					s.observeWrite(out.encoded, true)
+			if out.ready != nil {
+				select {
+				case <-out.ready:
+				case <-s.ctx.Done():
+					s.clearOutbound(out)
+					return
 				}
 			}
+			err := s.write(out.encoded)
+			s.clearOutbound(out)
 			if err != nil {
 				s.stop()
 				return
 			}
+		}
+	}
+}
+
+func (s *session) clearOutbound(out outbound) {
+	if out.sensitive {
+		zero(out.encoded)
+		if s.observeWrite != nil {
+			s.observeWrite(out.encoded, true)
 		}
 	}
 }
@@ -454,31 +597,57 @@ func (s *session) write(encoded []byte) error {
 
 // stop ends the session: it cancels every call and closes the socket, which unblocks the reader.
 func (s *session) stop() {
+	s.outboxMu.Lock()
+	s.outboxStopped = true
+	s.outboxMu.Unlock()
 	s.cancel()
 	_ = s.conn.Close()
 }
 
-// cleanup cancels open logins, stops the networks and closes the stores.
+// cleanup stops the networks and closes the stores.
 func (s *session) cleanup() {
-	s.stop()
+	s.cleanupOutbox()
 	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	defer cancel()
-	s.stepMu.Lock()
-	open := make([]string, 0, len(s.logins))
-	for id := range s.logins {
-		open = append(open, id)
-	}
-	s.stepMu.Unlock()
-	for _, id := range open {
-		if module := s.loginNetwork(id); module != nil {
-			_ = module.LoginCancel(ctx, id)
-		}
-	}
 	for _, module := range s.networks {
 		_ = module.Stop(ctx)
 	}
 	s.waitLogouts()
+	s.cleanupOpenLogins()
 	closeStores(s.stores)
+}
+
+// cleanupOpenLogins rolls back promotions whose logins never reached a terminal step.
+func (s *session) cleanupOpenLogins() {
+	s.stepMu.Lock()
+	defer s.stepMu.Unlock()
+	for id, open := range s.logins {
+		open.pendingMu.Lock()
+		open.pendingClosed = true
+		if len(open.promotionAttempts) != 0 {
+			ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout+databaseCloseBudget)
+			if err := s.rollbackPromotions(ctx, id, open, ""); err != nil {
+				log.Printf("bridge: login rollback_failed")
+			}
+			cancel()
+		}
+		open.pendingMu.Unlock()
+		delete(s.logins, id)
+	}
+}
+
+func (s *session) cleanupOutbox() {
+	s.stop()
+	s.enqueues.Wait()
+	s.writer.Wait()
+	for {
+		select {
+		case out := <-s.outbox:
+			s.clearOutbound(out)
+		default:
+			return
+		}
+	}
 }
 
 // waitLogouts gives running logout erasures a bounded time to finish, so the stores are not closed
@@ -489,7 +658,9 @@ func (s *session) waitLogouts() {
 		s.logouts.Wait()
 		close(done)
 	}()
-	timer := time.NewTimer(logoutWaitTimeout)
+	// Logout may wait cleanupTimeout for account work, then cleanupTimeout for purge RPCs,
+	// followed by databaseCloseBudget for process exit before unlinking.
+	timer := time.NewTimer(2*cleanupTimeout + databaseCloseBudget)
 	defer timer.Stop()
 	select {
 	case <-done:
@@ -502,6 +673,11 @@ func (s *session) waitLogouts() {
 // stored, so a refused event leaves no pending row. It persists the event before returning. At
 // the store bound it pauses the networks and returns ErrStoreFull, so the network holds the event.
 func (s *session) Event(ctx context.Context, ev network.Event) error {
+	key := accountKey{network: ev.Network, id: ev.AccountID}
+	if !s.accountWork.admit(key) {
+		return errAccountFenced
+	}
+	defer s.accountWork.finish(key)
 	body, err := protocol.CanonicalEvent(eventOf(ev))
 	if err != nil {
 		return err
@@ -518,7 +694,103 @@ func (s *session) Event(ctx context.Context, ev network.Event) error {
 
 // AccountState is the EventSink entry point for account state changes.
 func (s *session) AccountState(ctx context.Context, state network.AccountState) error {
+	if err := state.Validate(); err != nil {
+		return err
+	}
+	key := accountKey{network: state.Network, id: state.AccountID}
+	admitted, consumed := s.accountWork.admitAccountState(key, state.State == network.AccountLoggedOut)
+	if consumed {
+		return nil
+	}
+	if !admitted {
+		return errAccountFenced
+	}
+	defer s.accountWork.finish(key)
 	return s.enqueue(ctx, protocol.Frame{ID: newWireID(), Body: accountStateOf(state)})
+}
+
+// admitCall takes one slot of slots for a send, login or logout call. It refuses the call when the
+// session is closing or every slot is taken. Callers must not hold admitMu.
+func (s *session) admitCall(slots chan struct{}) bool {
+	s.admitMu.Lock()
+	defer s.admitMu.Unlock()
+	return !s.closing && acquire(slots)
+}
+
+// closeIfQuiet marks the session closing when it is quiet and past its grace. It reports whether it did.
+// The check and the mark happen under admitMu, so no call is admitted between them.
+func (s *session) closeIfQuiet() bool {
+	s.admitMu.Lock()
+	defer s.admitMu.Unlock()
+	if s.closing || s.readyAt.IsZero() || time.Since(s.readyAt) < quietGrace || !s.idle() {
+		return false
+	}
+	s.closing = true
+	return true
+}
+
+// endIfQuiet ends the session when closeIfQuiet succeeds.
+func (s *session) endIfQuiet() bool {
+	if !s.closeIfQuiet() {
+		return false
+	}
+	s.stop()
+	return true
+}
+
+// idle reports whether no send, login, logout or media work is in flight, and no login is open.
+// Callers must hold admitMu, or accept that admission may race the answer.
+func (s *session) idle() bool {
+	if len(s.sendSlots) > 0 || len(s.loginCalls) > 0 || len(s.logoutCalls) > 0 {
+		return false
+	}
+	s.stepMu.Lock()
+	openLogins := len(s.logins)
+	s.stepMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return openLogins == 0 && len(s.fetches) == 0
+}
+
+func (s *Server) setActive(sess *session) {
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	s.active = sess
+}
+
+func (s *Server) activeSession() *session {
+	s.activeMu.Lock()
+	defer s.activeMu.Unlock()
+	return s.active
+}
+
+// EndSession ends the active worker session, if any, as a lost connection would. It returns false when
+// no session is active. The worker reconnects on its own.
+func (s *Server) EndSession() bool {
+	sess := s.activeSession()
+	if sess == nil {
+		return false
+	}
+	sess.stop()
+	return true
+}
+
+// EndSessionIfQuiet ends the active session only if it is quiet, atomically with admission: no send,
+// login, logout or media call can be admitted between the check and the end. It returns false when no
+// session is active, the session is still starting, or work is in flight.
+func (s *Server) EndSessionIfQuiet() bool {
+	sess := s.activeSession()
+	if sess == nil {
+		return false
+	}
+	return sess.endIfQuiet()
+}
+
+// Quiet reports whether no session is active, or the active session has no send, login, logout or media
+// work in flight.
+func (s *Server) Quiet() bool {
+	sess := s.activeSession()
+	return sess == nil || sess.idle()
 }
 
 func newWireID() protocol.WireUUID {

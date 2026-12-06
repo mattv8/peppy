@@ -1,5 +1,5 @@
 # Connector worker overlay: Rust runtime (peppy-connector) and Go bridge (peppy-connector-bridge)
-# from one image, run as two containers with separate UIDs. Pass root docker-compose.yml first.
+# from separately selected images, run as two containers with separate UIDs. Pass root docker-compose.yml first.
 #
 # UIDs and shared group (fixed; the binaries check them):
 #   connector (runtime)  10001   owns state, control and boot-token directories
@@ -10,7 +10,7 @@
 # the bridge protocol has no vault field, so a worker binds to the first enrolled vault.
 services:
   connector-state-init:
-    image: ${PEPPY_CONNECTOR_IMAGE:?set a digest-pinned image}
+    image: ${PEPPY_CONNECTOR_CORE_IMAGE:?set a trusted digest-pinned core image}
     user: "0:0"
     entrypoint: ["/bin/sh", "-ec"]
     # A one-element list keeps the script intact; Compose splits a string command into argv words.
@@ -49,7 +49,7 @@ services:
     restart: "no"
 
   connector:
-    image: ${PEPPY_CONNECTOR_IMAGE:?set a digest-pinned image}
+    image: ${PEPPY_CONNECTOR_CORE_IMAGE:?set a trusted digest-pinned core image}
     entrypoint: ["/usr/local/bin/peppy-connector"]
     user: "10001:10100"
     environment:
@@ -88,14 +88,19 @@ services:
     restart: unless-stopped
 
   connector-bridge:
-    image: ${PEPPY_CONNECTOR_IMAGE:?set a digest-pinned image}
+    # Compose validates that this service has an image or a build after merging overlays.
+    image: ${PEPPY_CONNECTOR_BRIDGE_IMAGE:-${PEPPY_CONNECTOR_IMAGE:-}}
     entrypoint: ["/usr/local/bin/peppy-connector-bridge"]
     user: "10002:10100"
+    # init reaps the plugin child processes; stop_grace_period gives them time to exit on stop.
+    init: true
+    stop_grace_period: 15s
     environment:
       PEPPY_CONNECTOR_SOCKET_DIR: /run/peppy-connector/bridge
       PEPPY_CONNECTOR_TOKEN_DIR: /run/peppy-connector/runtime
       PEPPY_CONNECTOR_PEER_UID: "10001"
       PEPPY_CONNECTOR_STATE_DIR: /var/lib/peppy-connector-bridge
+      PEPPY_CONNECTOR_PLUGIN_DIR: /opt/peppy-connector/plugins
     depends_on:
       connector-state-init:
         condition: service_completed_successfully
@@ -103,14 +108,17 @@ services:
       - connector-bridge-state:/var/lib/peppy-connector-bridge
       - connector-socket:/run/peppy-connector/bridge
       - connector-token:/run/peppy-connector/runtime:ro
+      # Host folder (absolute path) or, when unset, an empty named volume with no plugins.
+      - ${PEPPY_CONNECTOR_PLUGIN_HOST_DIR:-connector-plugins}:/opt/peppy-connector/plugins:ro
     read_only: true
     tmpfs:
       - /tmp
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
-    mem_limit: 512m
-    pids_limit: 256
+    # Plugins run as child processes of the bridge, inside these limits.
+    mem_limit: ${PEPPY_CONNECTOR_BRIDGE_MEMORY:-1536m}
+    pids_limit: ${PEPPY_CONNECTOR_BRIDGE_PIDS:-1024}
     # The bridge removes a stale bridge.sock before listening, so the socket exists once it is up.
     # Only `up --wait` reads this; connector and api do not depend on it.
     healthcheck:
@@ -148,3 +156,4 @@ volumes:
   connector-control:
   connector-socket:
   connector-token:
+  connector-plugins:

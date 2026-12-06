@@ -98,7 +98,7 @@ describe("fixture WhatsApp plugin", () => {
     const plugins = await (await fixtureAt("")).plugins_list!();
     const whatsapp = plugins.find(plugin => plugin.id === "pro.peppy.whatsapp");
     expect(whatsapp).toMatchObject({
-      name: "WhatsApp",
+      name: "Chats from WhatsApp",
       version: "0.1.0",
       author: "Peppy",
       description: "Lists your WhatsApp conversations and shows chat info for them.",
@@ -191,5 +191,203 @@ describe("fixture plugins without a ?plugins= scenario", () => {
     const bridge = await fixtureAt("?plugins=bogus");
     expect(await bridge.plugin_render!(notesTab)).toMatchObject({ status: "ok", tree: { version: 1 } });
     expect(await bridge.plugin_action!({ ...translateMessage })).toMatchObject({ status: "ok", result: { kind: "render" } });
+  });
+});
+
+/** Loads a fresh fixture module, so a test can reach its test-only helpers with the same instance. */
+async function fixtureModuleAt(search: string): Promise<FixtureModule> {
+  window.history.replaceState(null, "", `/${search}`);
+  vi.resetModules();
+  return import("./fixtureBridge");
+}
+
+const LINK = (name: string) => `https://github.com/mattv8/peppy-plugins#${name}`;
+const WHATSAPP_LINK = LINK("whatsapp");
+
+describe("fixture plugin links and updates", () => {
+  it.each([
+    ["missing", "plugin-release-not-found"],
+    ["noasset", "plugin-release-asset-missing"],
+    ["badsum", "plugin-checksum-mismatch"],
+    ["huge", "plugin-limit"],
+    ["offline", "plugin-download-failed"],
+    ["ratelimited", "plugin-rate-limited"],
+  ])("rejects the #%s link with %s", async (name, code) => {
+    const bridge = await fixtureAt("");
+    await expect(bridge.plugin_resolve_link!(LINK(name), "request-1")).rejects.toMatchObject({ code });
+  });
+
+  it("resolves the #whatsapp link to an update of the installed plugin, with its current state", async () => {
+    const preview = await (await fixtureAt("")).plugin_resolve_link!(WHATSAPP_LINK, "request-1");
+    expect(preview).toMatchObject({
+      kind: "update",
+      requiresApproval: false,
+      manifest: { id: "pro.peppy.whatsapp", version: "0.3.0" },
+      current: { version: "0.1.0" },
+      link: { url: WHATSAPP_LINK, tag: "whatsapp-v0.3.0" },
+    });
+    expect(preview?.previewId).toEqual(expect.any(String));
+  });
+
+  it("resolves the #whatsapp link to same once the newest version is installed", async () => {
+    const bridge = await fixtureAt("");
+    const update = await bridge.plugin_resolve_link!(WHATSAPP_LINK, "request-1");
+    await bridge.plugin_install!(update!.previewId);
+    const preview = await bridge.plugin_resolve_link!(WHATSAPP_LINK, "request-2");
+    expect(preview).toMatchObject({ kind: "same", current: { version: "0.3.0" }, link: { url: WHATSAPP_LINK, tag: "whatsapp-v0.3.0" } });
+  });
+
+  it("resolves the #whatsapp link to a new preview when the plugin is not installed", async () => {
+    const bridge = await fixtureAt("");
+    await bridge.plugin_remove!("pro.peppy.whatsapp");
+    const preview = await bridge.plugin_resolve_link!(WHATSAPP_LINK, "request-1");
+    expect(preview).toMatchObject({ kind: "new", requiresApproval: true, manifest: { id: "pro.peppy.whatsapp", version: "0.3.0" }, link: { url: WHATSAPP_LINK, tag: "whatsapp-v0.3.0" } });
+    expect(preview?.current).toBeUndefined();
+  });
+
+  it("resolves the slow link to an update of the installed plugin when it is not cancelled", async () => {
+    const { fixtureBridge: bridge, setFixtureSlowLinkDelayForTests } = await fixtureModuleAt("");
+    setFixtureSlowLinkDelayForTests(0);
+    await expect(bridge.plugin_resolve_link!(LINK("slow"), "request-1")).resolves.toMatchObject({ kind: "update" });
+  });
+
+  it("rejects a link that is not a plugin link", async () => {
+    await expect((await fixtureAt("")).plugin_resolve_link!("http://github.com/a/b#c", "request-1")).rejects.toMatchObject({ code: "plugin-link-invalid" });
+  });
+
+  it("resolves the slow link to null when it is cancelled with its request id", async () => {
+    const { fixtureBridge: bridge, setFixtureSlowLinkDelayForTests } = await fixtureModuleAt("");
+    setFixtureSlowLinkDelayForTests(60_000);
+    const pending = bridge.plugin_resolve_link!(LINK("slow"), "request-cancel");
+    await bridge.plugin_cancel_download!("request-cancel");
+    await expect(pending).resolves.toBeNull();
+  });
+
+  it("ignores a cancel for a request it does not know", async () => {
+    await expect((await fixtureAt("")).plugin_cancel_download!("unknown-request")).resolves.toBeUndefined();
+  });
+
+  it("gives the WhatsApp plugin a link source with an update, and the others a file source", async () => {
+    const plugins = await (await fixtureAt("")).plugins_list!();
+    expect(plugins.find(plugin => plugin.id === "pro.peppy.whatsapp")).toMatchObject({
+      source: { kind: "link", url: WHATSAPP_LINK, checkUpdates: true },
+      updateAvailable: { version: "0.3.0", tag: "whatsapp-v0.3.0" },
+    });
+    expect(plugins.find(plugin => plugin.id === "com.example.notes")).toMatchObject({ source: { kind: "file" } });
+  });
+
+  it("turns update checks off, which clears the update, and on again", async () => {
+    const bridge = await fixtureAt("");
+    const off = await bridge.plugin_set_update_checks!("pro.peppy.whatsapp", false);
+    expect(off.updateAvailable).toBeUndefined();
+    expect(off.source).toMatchObject({ kind: "link", checkUpdates: false });
+    const on = await bridge.plugin_set_update_checks!("pro.peppy.whatsapp", true);
+    expect(on.source).toMatchObject({ kind: "link", checkUpdates: true, lastCheckedAt: expect.any(String) });
+  });
+
+  it("checks for updates on a link plugin and records the check", async () => {
+    const checked = await (await fixtureAt("")).plugin_check_updates!("pro.peppy.whatsapp");
+    expect(checked.source).toMatchObject({ kind: "link", lastCheckedAt: expect.any(String) });
+  });
+
+  it("refuses update calls for a plugin added from a file", async () => {
+    const bridge = await fixtureAt("");
+    await expect(bridge.plugin_check_updates!("com.example.notes")).rejects.toMatchObject({ code: "plugin-not-link" });
+    await expect(bridge.plugin_set_update_checks!("com.example.notes", true)).rejects.toMatchObject({ code: "plugin-not-link" });
+    await expect(bridge.plugin_fetch_update!("com.example.notes", "request-1")).rejects.toMatchObject({ code: "plugin-not-link" });
+  });
+
+  it("fetches the update as an update preview that installs without new access, keeping the link", async () => {
+    const { fixtureBridge: bridge, setFixtureSlowLinkDelayForTests } = await fixtureModuleAt("");
+    setFixtureSlowLinkDelayForTests(0);
+    const preview = await bridge.plugin_fetch_update!("pro.peppy.whatsapp", "request-1");
+    expect(preview).toMatchObject({ kind: "update", requiresApproval: false, manifest: { version: "0.3.0" }, link: { url: WHATSAPP_LINK, tag: "whatsapp-v0.3.0" } });
+    const installed = await bridge.plugin_install!(preview!.previewId);
+    expect(installed).toMatchObject({ id: "pro.peppy.whatsapp", version: "0.3.0", source: { kind: "link", url: WHATSAPP_LINK, checkUpdates: true } });
+    expect(installed.updateAvailable).toBeUndefined();
+  });
+
+  it("resolves #whatsapp-more to an update that adds an origin, so it needs consent, and keeps the link", async () => {
+    const preview = await (await fixtureAt("")).plugin_resolve_link!(LINK("whatsapp-more"), "request-1");
+    expect(preview).toMatchObject({
+      kind: "update",
+      requiresApproval: true,
+      manifest: { id: "pro.peppy.whatsapp", version: "0.3.0", origins: ["https://api.example.com"] },
+      added: { origins: ["https://api.example.com"] },
+      current: { version: "0.1.0" },
+      link: { url: LINK("whatsapp-more"), tag: "whatsapp-v0.3.0" },
+    });
+  });
+
+  it("gives the same version with a different tree its own approval, never a source-only change, even with an added origin", async () => {
+    const bridge = await fixtureAt("");
+    const update = await bridge.plugin_resolve_link!(WHATSAPP_LINK, "request-1");
+    await bridge.plugin_install!(update!.previewId);
+    const preview = await bridge.plugin_resolve_link!(LINK("whatsapp-more"), "request-2");
+    expect(preview).toMatchObject({
+      kind: "update",
+      requiresApproval: true,
+      sourceChangeOnly: false,
+      current: { version: "0.3.0" },
+      manifest: { version: "0.3.0" },
+      added: { origins: ["https://api.example.com"] },
+    });
+  });
+
+  it("treats the same version and tree from another link as a source-only change that needs approval", async () => {
+    const bridge = await fixtureAt("");
+    const update = await bridge.plugin_resolve_link!(WHATSAPP_LINK, "request-1");
+    await bridge.plugin_install!(update!.previewId);
+    const preview = await bridge.plugin_resolve_link!("https://github.com/other/peppy-plugins#whatsapp", "request-2");
+    expect(preview).toMatchObject({
+      kind: "update",
+      requiresApproval: true,
+      sourceChangeOnly: true,
+      current: { version: "0.3.0" },
+      link: { url: "https://github.com/other/peppy-plugins#whatsapp" },
+    });
+    expect(preview?.added).toEqual({ permissions: [], origins: [], contributions: [] });
+  });
+
+  it("requires consent for a newer version from another link, even without new access", async () => {
+    const preview = await (await fixtureAt("")).plugin_resolve_link!("https://github.com/other/peppy-plugins#whatsapp", "request-1");
+    expect(preview).toMatchObject({ kind: "update", requiresApproval: true, sourceChangeOnly: false, manifest: { version: "0.3.0" }, current: { version: "0.1.0" } });
+  });
+
+  it("gives each release artifact its own tree: the installed one, the newer one and the one that adds an origin", async () => {
+    const bridge = await fixtureAt("");
+    const installed = (await bridge.plugins_list!()).find(plugin => plugin.id === "pro.peppy.whatsapp")!;
+    const newer = await bridge.plugin_resolve_link!(WHATSAPP_LINK, "request-1");
+    const consent = await bridge.plugin_resolve_link!(LINK("whatsapp-more"), "request-2");
+    const trees = [installed.treeHash, newer!.treeHash, consent!.treeHash];
+    expect(new Set(trees).size).toBe(3);
+  });
+
+  it("reports the newest tree as same once installed, since the fetch compares tree identity", async () => {
+    const { fixtureBridge: bridge, setFixtureSlowLinkDelayForTests } = await fixtureModuleAt("");
+    setFixtureSlowLinkDelayForTests(0);
+    const update = await bridge.plugin_fetch_update!("pro.peppy.whatsapp", "request-1");
+    await bridge.plugin_install!(update!.previewId);
+    const again = await bridge.plugin_fetch_update!("pro.peppy.whatsapp", "request-2");
+    expect(again).toMatchObject({ kind: "same", requiresApproval: false });
+  });
+
+  it("cancels a plugin update that is still downloading, resolving null", async () => {
+    const { fixtureBridge: bridge, setFixtureSlowLinkDelayForTests } = await fixtureModuleAt("");
+    setFixtureSlowLinkDelayForTests(60_000);
+    const pending = bridge.plugin_fetch_update!("pro.peppy.whatsapp", "request-update");
+    await bridge.plugin_cancel_download!("request-update");
+    await expect(pending).resolves.toBeNull();
+  });
+
+  it("notifies plugins-changed listeners until they unsubscribe", async () => {
+    const { fixtureBridge: bridge, emitFixturePluginsChangedForTests } = await fixtureModuleAt("");
+    const listener = vi.fn();
+    const unsubscribe = bridge.subscribe_plugins_changed!(listener);
+    emitFixturePluginsChangedForTests();
+    expect(listener).toHaveBeenCalledTimes(1);
+    unsubscribe();
+    emitFixturePluginsChangedForTests();
+    expect(listener).toHaveBeenCalledTimes(1);
   });
 });

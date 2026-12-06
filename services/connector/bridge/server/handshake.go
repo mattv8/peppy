@@ -49,7 +49,7 @@ var (
 
 // handle serves one connection. It sends nothing to a peer whose UID does not match. The
 // connection is closed when ctx ends, which unblocks any read in progress.
-func (s *Server) handle(ctx context.Context, conn *net.UnixConn) {
+func (s *Server) handle(ctx context.Context, conn *net.UnixConn) error {
 	done := make(chan struct{})
 	defer close(done)
 	defer conn.Close()
@@ -62,13 +62,15 @@ func (s *Server) handle(ctx context.Context, conn *net.UnixConn) {
 	}()
 	uid, err := peerUID(conn)
 	if err != nil || uid != s.cfg.PeerUID {
-		return
+		return nil
 	}
 	sess, err := s.authenticate(ctx, conn)
 	if err != nil {
-		return
+		return nil
 	}
-	sess.run()
+	s.setActive(sess)
+	defer s.setActive(nil)
+	return sess.run()
 }
 
 // authenticate reads hello within helloTimeout, consumes the boot token, opens the stores and
@@ -85,6 +87,11 @@ func (s *Server) authenticate(ctx context.Context, conn net.Conn) (*session, err
 	if err := s.consumeBootToken(hello.Token); err != nil {
 		return nil, err
 	}
+	networks, err := s.sessionNetworks()
+	if err != nil {
+		log.Printf("bridge: network list refused the session: %v", err)
+		return nil, err
+	}
 	key, err := decodeStoreKey(hello.StoreKey)
 	if err != nil {
 		return nil, err
@@ -94,7 +101,7 @@ func (s *Server) authenticate(ctx context.Context, conn net.Conn) (*session, err
 	if err != nil {
 		return nil, err
 	}
-	enabled, descriptors, err := s.enabledNetworks(hello.Networks)
+	enabled, descriptors, err := enabledNetworks(networks, hello.Networks)
 	if err != nil {
 		closeStores(stores)
 		return nil, err
@@ -117,17 +124,26 @@ func (s *Server) authenticate(ctx context.Context, conn net.Conn) (*session, err
 	return sess, nil
 }
 
+// sessionNetworks returns the networks for a new session: the list from NetworkList when it is set,
+// otherwise the networks indexed by New.
+func (s *Server) sessionNetworks() (map[string]Network, error) {
+	if s.cfg.NetworkList == nil {
+		return s.networks, nil
+	}
+	return indexNetworks(s.cfg.NetworkList())
+}
+
 // enabledNetworks returns the networks this connection runs, in id order. A nil request enables
-// every registered network.
-func (s *Server) enabledNetworks(requested *[]string) (map[string]Network, []protocol.NetworkDescriptor, error) {
-	enabled := make(map[string]Network, len(s.order))
+// every network of the session.
+func enabledNetworks(networks map[string]Network, requested *[]string) (map[string]Network, []protocol.NetworkDescriptor, error) {
+	enabled := make(map[string]Network, len(networks))
 	if requested == nil {
-		for id, network := range s.networks {
+		for id, network := range networks {
 			enabled[id] = network
 		}
 	} else {
 		for _, id := range *requested {
-			network, ok := s.networks[id]
+			network, ok := networks[id]
 			if !ok {
 				return nil, nil, errUnknownNetwork
 			}

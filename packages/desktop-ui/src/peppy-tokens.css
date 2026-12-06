@@ -13,7 +13,6 @@
 :root,
 .theme-system {
   color-scheme: dark;
-  --peppy-network-whatsapp: #fff;
   --peppy-surface-desk: #252526;
   --peppy-surface-chrome: #181818;
   --peppy-surface-panel: #181818;
@@ -88,7 +87,6 @@
 }
 .theme-light {
   color-scheme: light;
-  --peppy-network-whatsapp: #111b21;
   --peppy-surface-desk: #f3f3f3;
   --peppy-surface-chrome: #f8f8f8;
   --peppy-surface-panel: #f8f8f8;
@@ -147,7 +145,6 @@
 @media (prefers-color-scheme: light) {
   .theme-system {
     color-scheme: light;
-    --peppy-network-whatsapp: #111b21;
     --peppy-surface-desk: #f3f3f3;
     --peppy-surface-chrome: #f8f8f8;
     --peppy-surface-panel: #f8f8f8;
@@ -224,7 +221,6 @@
   .theme-light,
   .theme-dark {
     color-scheme: light dark;
-    --peppy-network-whatsapp: CanvasText;
     --peppy-surface-desk: Canvas;
     --peppy-surface-chrome: Canvas;
     --peppy-surface-panel: Canvas;

@@ -808,6 +808,11 @@ describe("plugin native bridge commands", () => {
     await tauriBridge.plugin_remove!("com.example.notes");
     await tauriBridge.plugin_render!(renderRequest);
     await tauriBridge.plugin_action!(actionRequest);
+    await tauriBridge.plugin_resolve_link!("https://github.com/mattv8/peppy-plugins#whatsapp", "request-1");
+    await tauriBridge.plugin_fetch_update!("pro.peppy.whatsapp", "request-2");
+    await tauriBridge.plugin_cancel_download!("request-1");
+    await tauriBridge.plugin_check_updates!("pro.peppy.whatsapp");
+    await tauriBridge.plugin_set_update_checks!("pro.peppy.whatsapp", false);
 
     expect(invokeMock).toHaveBeenNthCalledWith(1, "plugins_list", undefined);
     expect(invokeMock).toHaveBeenNthCalledWith(2, "plugin_pick_package", { source: "folder" });
@@ -817,6 +822,28 @@ describe("plugin native bridge commands", () => {
     expect(invokeMock).toHaveBeenNthCalledWith(6, "plugin_remove", { id: "com.example.notes" });
     expect(invokeMock).toHaveBeenNthCalledWith(7, "plugin_render", { request: renderRequest });
     expect(invokeMock).toHaveBeenNthCalledWith(8, "plugin_action", { request: actionRequest });
-    expect(invokeMock).toHaveBeenCalledTimes(8);
+    expect(invokeMock).toHaveBeenNthCalledWith(9, "plugin_resolve_link", { url: "https://github.com/mattv8/peppy-plugins#whatsapp", requestId: "request-1" });
+    expect(invokeMock).toHaveBeenNthCalledWith(10, "plugin_fetch_update", { id: "pro.peppy.whatsapp", requestId: "request-2" });
+    expect(invokeMock).toHaveBeenNthCalledWith(11, "plugin_cancel_download", { requestId: "request-1" });
+    expect(invokeMock).toHaveBeenNthCalledWith(12, "plugin_check_updates", { id: "pro.peppy.whatsapp" });
+    expect(invokeMock).toHaveBeenNthCalledWith(13, "plugin_set_update_checks", { id: "pro.peppy.whatsapp", enabled: false });
+    expect(invokeMock).toHaveBeenCalledTimes(13);
+  });
+
+  it("forwards the plugins-changed event to its listener, and stops listening when unsubscribed", async () => {
+    const listener = vi.fn();
+    eventMock.windowListen.mockReset();
+    eventMock.windowListen.mockImplementation(async (event: string, handler: (event: { payload: unknown }) => void) => {
+      eventMock.windowHandlers.set(event, handler);
+      return eventMock.windowStop;
+    });
+    eventMock.windowStop.mockClear();
+    const unsubscribe = tauriBridge.subscribe_plugins_changed!(listener);
+    await (unsubscribe as { ready?: Promise<void> }).ready;
+    eventMock.windowHandlers.get("peppy://plugins-changed")?.({ payload: null });
+    expect(eventMock.windowListen).toHaveBeenCalledWith("peppy://plugins-changed", expect.any(Function));
+    expect(listener).toHaveBeenCalledTimes(1);
+    unsubscribe();
+    expect(eventMock.windowStop).toHaveBeenCalled();
   });
 });

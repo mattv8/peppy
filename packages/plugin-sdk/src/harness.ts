@@ -1,6 +1,8 @@
 // Node test harness for plugin authors. It runs main.js in a node:vm context that has only
 // the `peppy` global. It is a convenience for unit tests, not the security boundary: the desktop
 // app's sandbox is stricter (its own engine, memory and CPU limits, no host realm at all).
+// Fetch checks here are static only: DNS/address pinning and network effects belong to the host.
+// Media membership and surface-specific broker rules likewise require a real host.
 
 import * as vm from "node:vm";
 import type {
@@ -149,6 +151,7 @@ export function createHarness(options: HarnessOptions): PluginHarness {
   // `as` keeps TypeScript from narrowing these to null after their closures assign them.
   let current = null as { surface: SurfaceRef; conversationId?: string; messageId?: string } | null;
   let registrations = 0;
+  let duplicateRegistration = false;
   let registered = null as RegisteredIds | null;
   let stopped = null as StopReason | null;
   /** Message-action popovers opened by a `render` result from `run` (or a later `action`). */
@@ -212,21 +215,46 @@ export function createHarness(options: HarnessOptions): PluginHarness {
       return granted.has("contacts:read") ? undefined : deny("contacts:read");
     }
     if (method === "media.read") {
-      return granted.has("media:read") ? undefined : deny("media:read");
+      if (!granted.has("media:read")) return deny("media:read");
+      if (granted.has("messages:read:all") || (granted.has("messages:read:open") && current?.conversationId !== undefined)) return;
+      return deny("messages:read:open");
     }
     if (method.startsWith("storage.")) {
       return granted.has("storage") ? undefined : deny("storage");
     }
     // fetch.request
+    if (!isJsonRecord(args) ||
+        Object.keys(args).some((key) => !["url", "method", "headers", "body"].includes(key)) ||
+        (args.method != null && (typeof args.method !== "string" || !["GET", "POST", "PUT", "PATCH", "DELETE"].includes(args.method))) ||
+        (args.body != null && typeof args.body !== "string")) {
+      throw new HostCallError("invalid_args", "fetch request is invalid");
+    }
     const url = isJsonRecord(args) && typeof args.url === "string" ? args.url : "";
-    let origin = "";
+    let parsed: URL;
     try {
-      origin = new URL(url).origin;
+      parsed = new URL(url);
     } catch {
       throw new HostCallError("invalid_args", "fetch url is not a valid URL");
     }
-    if (!url.startsWith("https://") || !allowedOrigins.has(origin)) {
-      throw new HostCallError("permission_denied", `origin ${origin} is not declared in origins`);
+    if (Buffer.byteLength(url, "utf8") > 2048 || parsed.protocol !== "https:" || parsed.username || parsed.password ||
+        /^\d+\.\d+\.\d+\.\d+$/.test(parsed.hostname) || parsed.hostname.startsWith("[")) {
+      throw new HostCallError("invalid_args", "fetch url is not allowed");
+    }
+    if (!allowedOrigins.has(parsed.origin)) {
+      throw new HostCallError("permission_denied", `origin ${parsed.origin} is not declared in origins`);
+    }
+    if (isJsonRecord(args) && args.headers !== undefined && args.headers !== null) {
+      if (!isJsonRecord(args.headers)) throw new HostCallError("invalid_args", "fetch headers must be an object");
+      const entries = Object.entries(args.headers);
+      if (entries.length > 20) throw new HostCallError("limit_exceeded", "too many fetch headers");
+      for (const [name, value] of entries) {
+        if (!/^[!#$%&'*+.^_`|~0-9a-z-]+$/.test(name) ||
+            /^(host|cookie|content-length|connection|transfer-encoding|upgrade|te)$/.test(name) || name.startsWith("trailer") ||
+            name.startsWith("proxy-") || name.startsWith("sec-") || typeof value !== "string" ||
+            /[\x00-\x08\x0a-\x1f\x7f]/.test(value)) {
+          throw new HostCallError("invalid_args", "fetch header is not allowed");
+        }
+      }
     }
   }
 
@@ -248,6 +276,9 @@ export function createHarness(options: HarnessOptions): PluginHarness {
   }
 
   const native = {
+    duplicateRegistration(): void {
+      duplicateRegistration = true;
+    },
     registered(json: string): void {
       registrations += 1;
       registered = JSON.parse(json) as RegisteredIds;
@@ -264,6 +295,9 @@ export function createHarness(options: HarnessOptions): PluginHarness {
   const mainScript = new vm.Script(source, { filename: "main.js" });
   runGuest(() => mainScript.runInContext(context, { timeout: timeoutMs }), "load_failed");
 
+  if (duplicateRegistration) {
+    throw new PluginHarnessError("register_twice", "peppy.register must be called exactly once");
+  }
   if (registrations === 0 || registered === null) {
     throw new PluginHarnessError("register_missing", "main.js must call peppy.register exactly once");
   }
@@ -436,4 +470,3 @@ function jsonBytes(value: unknown): number {
 function textBytes(value: unknown): number {
   return typeof value === "string" ? Buffer.byteLength(value, "utf8") : 0;
 }
-

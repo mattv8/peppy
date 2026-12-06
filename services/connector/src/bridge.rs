@@ -112,6 +112,12 @@ struct Session {
     paused: bool,
 }
 
+/// One authenticated connection retained for a revoke attempt.
+pub(crate) struct RevokeSession {
+    id: u64,
+    handle: BridgeHandle,
+}
+
 #[derive(Default)]
 struct Shared {
     session: Option<Session>,
@@ -200,8 +206,8 @@ impl BridgeSupervisor {
                 Ok(live) => {
                     self.dispatch(&live.handle, live.inbound, &live.cancel)
                         .await;
+                    self.detach(live.id);
                     live.handle.close().await;
-                    self.detach(Some(live.id));
                     backoff = RECONNECT_MIN;
                     RECONNECT_MIN
                 }
@@ -255,6 +261,13 @@ impl BridgeSupervisor {
         Ok(login_id)
     }
 
+    pub(crate) fn login_network(&self, login_id: Uuid) -> Result<String, LoginError> {
+        self.logins
+            .describe(login_id)
+            .map(|(network, _)| network)
+            .ok_or(LoginError::NotFound)
+    }
+
     pub async fn login_input(
         &self,
         login_id: Uuid,
@@ -289,6 +302,96 @@ impl BridgeSupervisor {
     pub async fn logout(&self, network: &str, account_id: &str) -> Result<(), BridgeOpError> {
         let handle = self.live_handle().ok_or(BridgeOpError::Unavailable)?;
         Ok(handle.logout(network, account_id).await?)
+    }
+
+    /// Captures the current authenticated generation before reading the revoke inventory.
+    pub(crate) async fn revoke_session(&self) -> io::Result<Option<RevokeSession>> {
+        let _gate = self.key_gate.lock().await;
+        let shared = self.shared();
+        if shared.holding || !shared.open_logins.is_empty() {
+            return Err(io::Error::other("bridge session unavailable for revoke"));
+        }
+        match shared.session.as_ref() {
+            Some(session) if !session.cancel.is_cancelled() && session.handle.is_live() => {
+                Ok(Some(RevokeSession {
+                    id: session.id,
+                    handle: session.handle.clone(),
+                }))
+            }
+            Some(_) => Err(io::Error::other("bridge session unavailable for revoke")),
+            None => match fs::symlink_metadata(&self.store_key_path) {
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
+                Ok(_) => Err(io::Error::other("bridge key exists while disconnected")),
+            },
+        }
+    }
+
+    fn revoke_session_live(&self, expected: &RevokeSession) -> bool {
+        let shared = self.shared();
+        !shared.holding
+            && shared.open_logins.is_empty()
+            && shared.session.as_ref().is_some_and(|session| {
+                session.id == expected.id
+                    && !session.cancel.is_cancelled()
+                    && session.handle.is_live()
+                    && expected.handle.is_live()
+            })
+    }
+
+    pub(crate) async fn revoke_logout(
+        &self,
+        session: &RevokeSession,
+        network: &str,
+        account_id: &str,
+    ) -> Result<(), BridgeOpError> {
+        if !self.revoke_session_live(session) {
+            return Err(BridgeOpError::Unavailable);
+        }
+        Ok(session.handle.logout(network, account_id).await?)
+    }
+
+    /// Retires only the captured, locally live generation. A successful check is not proof of
+    /// remote health or of a complete provider inventory.
+    pub(crate) async fn retire_revoke_session(
+        &self,
+        expected: Option<&RevokeSession>,
+    ) -> io::Result<()> {
+        let _gate = self.key_gate.lock().await;
+        let shared = self.shared();
+        if shared.holding || !shared.open_logins.is_empty() {
+            return Err(io::Error::other("bridge session unavailable for revoke"));
+        }
+        match expected {
+            Some(expected)
+                if shared.session.as_ref().is_some_and(|session| {
+                    session.id == expected.id
+                        && !session.cancel.is_cancelled()
+                        && session.handle.is_live()
+                        && expected.handle.is_live()
+                }) =>
+            {
+                expected.handle.retire_if_live(|| {
+                    fs::remove_file(&self.store_key_path)?;
+                    let parent = self
+                        .store_key_path
+                        .parent()
+                        .ok_or_else(|| io::Error::other("bridge key has no parent directory"))?;
+                    fs::File::open(parent)?.sync_all()
+                })?;
+            }
+            None if shared.session.is_none() => match fs::symlink_metadata(&self.store_key_path) {
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error),
+                Ok(_) => return Err(io::Error::other("bridge key exists while disconnected")),
+            },
+            _ => return Err(io::Error::other("bridge session changed during revoke")),
+        }
+        drop(shared);
+        if let Some(expected) = expected {
+            self.detach(expected.id);
+        }
+        Ok(())
     }
 
     /// Pauses or resumes the bridge. A state already written on this connection is not written
@@ -426,15 +529,10 @@ impl BridgeSupervisor {
         }
     }
 
-    /// Revocation: disconnects, then deletes the store key. The next connect creates a new key.
+    /// Retires the current bridge key only while its captured session remains locally live.
     pub async fn forget_store_key(&self) -> io::Result<()> {
-        let _gate = self.key_gate.lock().await;
-        self.detach(None);
-        match fs::remove_file(&self.store_key_path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        }
+        let session = self.revoke_session().await?;
+        self.retire_revoke_session(session.as_ref()).await
     }
 
     fn shared(&self) -> MutexGuard<'_, Shared> {
@@ -656,13 +754,12 @@ impl BridgeSupervisor {
         }
     }
 
-    /// Clears the connection when `session_id` is still the current one (or unconditionally for
-    /// `None`): cancels it, fails pending sends and cancels open logins.
-    fn detach(&self, session_id: Option<u64>) {
+    /// Clears the connection when `session_id` is still current.
+    fn detach(&self, session_id: u64) {
         let (pending, logins) = {
             let mut shared = self.shared();
             let current = shared.session.as_ref().map(|session| session.id);
-            if session_id.is_some() && session_id != current {
+            if Some(session_id) != current {
                 return;
             }
             if let Some(session) = shared.session.take() {
@@ -738,6 +835,32 @@ fn create_store_key(path: &Path) -> io::Result<()> {
         return Err(error);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod revoke_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unbootstrapped_empty_bridge_retires_without_a_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = directory.path().join("key");
+        let bridge = BridgeSupervisor::new(
+            BridgeEndpoint {
+                socket_dir: directory.path().into(),
+                token_dir: directory.path().into(),
+                bridge_uid: 0,
+            },
+            key.clone(),
+        );
+        let session = bridge.revoke_session().await.unwrap();
+        assert!(session.is_none());
+        bridge
+            .retire_revoke_session(session.as_ref())
+            .await
+            .unwrap();
+        assert!(!key.exists());
+    }
 }
 
 #[cfg(test)]

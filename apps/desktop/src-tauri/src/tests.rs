@@ -4024,6 +4024,446 @@ pub(crate) mod network_session {
     }
 
     #[test]
+    fn app_store_excludes_seeded_network_but_keeps_carrier() {
+        let (_fixture, mut session) = network_session();
+        session.distribution = crate::distribution::Distribution::AppStore;
+        let carrier = session
+            .client
+            .capture_incoming(IncomingSms {
+                conversation_id: None,
+                sender_address: "+15555550100".into(),
+                body: "shared needle".into(),
+                provider_message_id: Some("store-carrier".into()),
+                imported: false,
+            })
+            .unwrap()
+            .conversation_id;
+        let conv = conversation("store", "shared needle", 20);
+        let mut seed =
+            NetworkSeed::register(&session.client, DeviceId::new(), vec!["whatsapp".into()])
+                .unwrap();
+        seed.conversation(conv.clone()).unwrap();
+        seed.message(incoming(&conv, "m1", "shared needle", 30))
+            .unwrap();
+        let page = session
+            .client
+            .search_local_with_networks(
+                peppy_client_core::LocalSearchRequest {
+                    query: "needle".into(),
+                    kind: Some(peppy_client_core::SearchKind::Message),
+                    cursor: None,
+                    limit: Some(1),
+                },
+                session.networks_shown(),
+            )
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(
+            session
+                .check_message_distribution(&message_id(&conv, "m1").to_string())
+                .unwrap_err()
+                .code,
+            "unsupported"
+        );
+        assert!(page.network_sources.is_empty());
+        assert!(!page.has_more.message);
+        assert!(page.next_cursor.is_none());
+        let (snapshot, _) = session
+            .snapshot(
+                None,
+                None,
+                crate::head(),
+                None,
+                NotificationPreferences::default(),
+            )
+            .unwrap();
+        assert!(snapshot
+            .conversations
+            .iter()
+            .any(|view| view.id == carrier.to_string()));
+        assert!(snapshot
+            .conversations
+            .iter()
+            .all(|view| view.id != conv.conversation_id.to_string()));
+        let (stale, _) = session
+            .snapshot(
+                Some(&conv.conversation_id.to_string()),
+                None,
+                crate::head(),
+                None,
+                NotificationPreferences::default(),
+            )
+            .unwrap();
+        assert_eq!(stale.active_conversation_id, Some(carrier.to_string()));
+        assert_eq!(
+            session
+                .snapshot_scoped(
+                    &conv.conversation_id.to_string(),
+                    None,
+                    crate::head(),
+                    None,
+                    NotificationPreferences::default()
+                )
+                .err()
+                .unwrap()
+                .code,
+            "unsupported"
+        );
+        let mut head = crate::head();
+        head.pinned_conversation_ids =
+            Some(vec![carrier.to_string(), conv.conversation_id.to_string()]);
+        let (snapshot, _) = session
+            .snapshot(None, None, head, None, NotificationPreferences::default())
+            .unwrap();
+        assert_eq!(
+            snapshot.head.pinned_conversation_ids,
+            Some(vec![carrier.to_string()])
+        );
+        assert_eq!(
+            session
+                .history_page(
+                    &conv.conversation_id.to_string(),
+                    &message_id(&conv, "m1").to_string()
+                )
+                .err()
+                .unwrap()
+                .code,
+            "unsupported"
+        );
+        assert_eq!(
+            session
+                .media_page(conv.conversation_id, None, 1)
+                .err()
+                .unwrap()
+                .code,
+            "unsupported"
+        );
+        assert_eq!(
+            session
+                .send_draft(&input(
+                    "blocked",
+                    &conv.conversation_id.to_string(),
+                    "secret",
+                    &[],
+                    "0"
+                ))
+                .err()
+                .unwrap()
+                .code,
+            "unsupported"
+        );
+        assert_eq!(session.mark_all_read().unwrap(), "1");
+        assert_eq!(
+            session.client.network_conversations().unwrap()[0].unread_count,
+            1
+        );
+    }
+
+    #[test]
+    fn app_store_rejects_network_media_and_keeps_carrier_media() {
+        let (fixture, mut session) = network_session();
+        let conv = conversation("store-media", "Hidden", 1);
+        let mut seed =
+            NetworkSeed::register(&session.client, DeviceId::new(), vec!["whatsapp".into()])
+                .unwrap();
+        seed.conversation(conv.clone()).unwrap();
+        let network = seed
+            .available_attachment(&conv, "media", "text/plain", b"network media")
+            .unwrap();
+        let carrier = session
+            .client
+            .prepare_attachment_from_bytes(b"carrier", "text/plain", "carrier.txt")
+            .unwrap()
+            .attachment_id;
+        let thumbnail = session
+            .client
+            .prepare_attachment_from_bytes(b"thumbnail", "image/png", "thumb.png")
+            .unwrap()
+            .attachment_id;
+        assert!(session.check_attachment_distribution(network).is_ok());
+        session.distribution = crate::distribution::Distribution::AppStore;
+        assert_eq!(
+            session
+                .check_attachment_distribution(network)
+                .unwrap_err()
+                .code,
+            "unsupported"
+        );
+        assert!(session.check_attachment_distribution(carrier).is_ok());
+        let destination = fixture.dir.path().join("blocked-network-media");
+        assert_eq!(
+            session
+                .save_attachment(&network.to_string(), &destination)
+                .unwrap_err()
+                .code,
+            "unsupported"
+        );
+        assert!(!destination.exists());
+        let acquisition = session
+            .client
+            .begin_mms_acquisition(peppy_client_core::MmsAcquisitionInput {
+                source: peppy_client_core::MmsSource {
+                    source_generation: "overlap".into(),
+                    subscription_id: "sim".into(),
+                    provider_message_id: "media".into(),
+                    provider_thread_id: Some("thread".into()),
+                },
+                direction: peppy_client_core::Direction::Incoming,
+                sender_address: Some("+15555550100".into()),
+                recipients: vec![],
+                subject: None,
+                body: "carrier".into(),
+                imported: false,
+                observed_at_ms: 1,
+                provider_read: None,
+                transaction_id: None,
+            })
+            .unwrap();
+        session
+            .client
+            .set_mms_acquisition_part(&acquisition.acquisition_id, "part", network)
+            .unwrap();
+        session
+            .client
+            .set_mms_acquisition_part(&acquisition.acquisition_id, "carrier-part", carrier)
+            .unwrap();
+        session
+            .client
+            .set_mms_acquisition_part_metadata(
+                &acquisition.acquisition_id,
+                "carrier-part",
+                None,
+                None,
+                None,
+                Some(thumbnail),
+            )
+            .unwrap();
+        session
+            .client
+            .mark_attachment_uploaded(carrier, &uuid::Uuid::new_v4().to_string())
+            .unwrap();
+        session
+            .client
+            .mark_attachment_uploaded(thumbnail, &uuid::Uuid::new_v4().to_string())
+            .unwrap();
+        let carrier_conversation = session
+            .client
+            .complete_mms_acquisition(&acquisition.acquisition_id)
+            .unwrap()
+            .conversation_id;
+        assert_eq!(
+            session
+                .check_attachment_distribution(network)
+                .unwrap_err()
+                .code,
+            "unsupported",
+            "shared IDs fail closed"
+        );
+        assert!(session.check_attachment_distribution(carrier).is_ok());
+        assert!(session.check_attachment_distribution(thumbnail).is_ok());
+        let carrier_destination = fixture.dir.path().join("carrier-media");
+        session
+            .save_attachment(&carrier.to_string(), &carrier_destination)
+            .unwrap();
+        assert_eq!(std::fs::read(carrier_destination).unwrap(), b"carrier");
+        let mut draft = input("new", &carrier_conversation.to_string(), "hello", &[], "0");
+        draft.attachment_ids = vec![network.to_string()];
+        assert_eq!(
+            session.save_draft(&draft).err().unwrap().code,
+            "unsupported"
+        );
+        draft.attachment_ids = vec![carrier.to_string()];
+        assert!(session.save_draft(&draft).is_ok());
+        let other = session
+            .client
+            .capture_incoming(IncomingSms {
+                conversation_id: None,
+                sender_address: "+15555550200".into(),
+                body: "carrier".into(),
+                provider_message_id: Some("other-media".into()),
+                imported: false,
+            })
+            .unwrap()
+            .conversation_id;
+        session.distribution = crate::distribution::Distribution::Direct;
+        let mut old = input("new", &other.to_string(), "old", &[], "0");
+        old.attachment_ids = vec![network.to_string()];
+        let stored = session.save_draft(&old).unwrap();
+        session.distribution = crate::distribution::Distribution::AppStore;
+        let request = input(&stored.id, &other.to_string(), "", &[], &stored.revision);
+        assert_eq!(
+            session.send_draft(&request).err().unwrap().code,
+            "unsupported"
+        );
+    }
+
+    #[test]
+    fn app_store_rejects_deleted_network_media_but_allows_fresh_local() {
+        let (fixture, mut session) = network_session();
+        let conv = conversation("deleted-store", "Hidden", 1);
+        let mut seed =
+            NetworkSeed::register(&session.client, DeviceId::new(), vec!["whatsapp".into()])
+                .unwrap();
+        seed.conversation(conv.clone()).unwrap();
+        let id = seed
+            .downloaded_attachment(&conv, "media", "image/png", &sample_png(1, 1))
+            .unwrap();
+        seed.message_update(peppy_client_core::networks::payload::NetworkMessageUpdate {
+            message_id: message_id(&conv, "media"),
+            body: None,
+            deleted: true,
+            attachments: vec![],
+            updated_at_ms: now_ms_for_test() + 1000,
+        })
+        .unwrap();
+        assert!(!session.client.network_attachment_exists(id).unwrap());
+        assert!(session.client.open_native_plaintext(id).is_ok());
+        session.distribution = crate::distribution::Distribution::AppStore;
+        assert_eq!(
+            session.check_attachment_distribution(id).unwrap_err().code,
+            "unsupported"
+        );
+        let destination = fixture.dir.path().join("deleted-network-media");
+        assert_eq!(
+            session
+                .save_attachment(&id.to_string(), &destination)
+                .unwrap_err()
+                .code,
+            "unsupported"
+        );
+        assert!(!destination.exists());
+        let file = fixture.dir.path().join("fresh.png");
+        std::fs::write(&file, sample_png(1, 1)).unwrap();
+        let local = session.prepare_attachment(&file).unwrap();
+        assert!(session
+            .check_attachment_distribution(local.id.parse().unwrap())
+            .is_ok());
+    }
+
+    #[test]
+    fn app_store_rejects_network_pin_and_folder_but_allows_carrier() {
+        let (_fixture, mut session) = network_session();
+        let conv = conversation("store-pin", "Hidden", 1);
+        let mut seed =
+            NetworkSeed::register(&session.client, DeviceId::new(), vec!["whatsapp".into()])
+                .unwrap();
+        seed.conversation(conv.clone()).unwrap();
+        let carrier = session
+            .client
+            .capture_incoming(IncomingSms {
+                conversation_id: None,
+                sender_address: "+15555550111".into(),
+                body: "carrier".into(),
+                provider_message_id: Some("pin-carrier".into()),
+                imported: false,
+            })
+            .unwrap()
+            .conversation_id;
+        session.distribution = crate::distribution::Distribution::AppStore;
+        assert_eq!(
+            session
+                .set_visible_conversation_pinned(conv.conversation_id, true)
+                .unwrap_err()
+                .code,
+            "unsupported"
+        );
+        assert_eq!(
+            session
+                .set_visible_conversation_folder(conv.conversation_id, ConversationFolder::Archived)
+                .unwrap_err()
+                .code,
+            "unsupported"
+        );
+        assert!(
+            !session
+                .client
+                .conversation_pin_states(&[conv.conversation_id])
+                .unwrap()[0]
+                .1
+        );
+        assert_eq!(
+            session
+                .client
+                .conversation_pin_states(&[conv.conversation_id])
+                .unwrap()[0]
+                .2,
+            ConversationFolder::Inbox
+        );
+        session
+            .set_visible_conversation_pinned(carrier, true)
+            .unwrap();
+        session
+            .set_visible_conversation_folder(carrier, ConversationFolder::Archived)
+            .unwrap();
+        let state = session.client.conversation_pin_states(&[carrier]).unwrap();
+        assert!(state[0].1);
+        assert_eq!(state[0].2, ConversationFolder::Archived);
+    }
+
+    #[test]
+    fn app_store_rejects_parentless_network_folder_without_mutation() {
+        let (_fixture, mut session) = network_session();
+        let conv = conversation("orphan-folder", "Hidden", 1);
+        let mut seed =
+            NetworkSeed::register(&session.client, DeviceId::new(), vec!["whatsapp".into()])
+                .unwrap();
+        seed.message(incoming(&conv, "orphan", "hello", 30))
+            .unwrap();
+        assert!(!session
+            .client
+            .network_conversation_exists(conv.conversation_id)
+            .unwrap());
+        assert_eq!(
+            session
+                .client
+                .network_message_conversation(message_id(&conv, "orphan"))
+                .unwrap(),
+            Some(conv.conversation_id)
+        );
+        session.distribution = crate::distribution::Distribution::AppStore;
+        let before = session.client.pending_outbox_count().unwrap();
+        let state = session
+            .client
+            .conversation_pin_states(&[conv.conversation_id])
+            .unwrap();
+        assert!(session
+            .set_visible_conversation_folder(conv.conversation_id, ConversationFolder::Archived)
+            .is_err());
+        assert_eq!(session.client.pending_outbox_count().unwrap(), before);
+        assert_eq!(
+            session
+                .client
+                .conversation_pin_states(&[conv.conversation_id])
+                .unwrap(),
+            state
+        );
+        session.distribution = crate::distribution::Distribution::Direct;
+        session
+            .set_visible_conversation_folder(conv.conversation_id, ConversationFolder::Archived)
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn app_store_rejects_network_media_before_public_copy_preparation() {
+        let (_fixture, mut session) = network_session();
+        let conv = conversation("store-publish", "Hidden", 1);
+        let mut seed =
+            NetworkSeed::register(&session.client, DeviceId::new(), vec!["whatsapp".into()])
+                .unwrap();
+        seed.conversation(conv.clone()).unwrap();
+        let network = seed
+            .available_attachment(&conv, "media", "image/png", &sample_png(1, 1))
+            .unwrap();
+        assert!(crate::contacts::session_avatar(&session, &mut 1, network).is_some());
+        session.distribution = crate::distribution::Distribution::AppStore;
+        assert!(crate::contacts::session_avatar(&session, &mut 1, network).is_none());
+        assert!(crate::contacts::local_photo_bytes(&session, network).is_none());
+        let result =
+            crate::prepare_public_copy(&std::sync::Arc::new(session), network, "hidden.png").await;
+        assert_eq!(result.err().unwrap().code, "unsupported");
+    }
+
+    #[test]
     fn network_conversations_merge_into_the_snapshot_with_source_pin_and_folder() {
         let (_fixture, session) = network_session();
         let conv = conversation("alice", "Alice", 20);

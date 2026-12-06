@@ -1542,7 +1542,7 @@ async fn search_local(
     let page = blocking(move || {
         let page = search_session
             .client
-            .search_local(input.into())
+            .search_local_with_networks(input.into(), search_session.networks_shown())
             .map_err(core_error)?;
         contacts::search_page_view(&search_session, page)
     })
@@ -3139,6 +3139,7 @@ async fn send_draft_for_window_traced(
     let input = blocking({
         let session = session.clone();
         move || {
+            session.check_draft_media_distribution(&input, true)?;
             let (gateways, known) = session.gateways();
             compose::prepare_draft_send(
                 &session.client,
@@ -4650,6 +4651,12 @@ async fn check_attachment_window_scope(
     window: &tauri::WebviewWindow,
     id: &str,
 ) -> BridgeResult<()> {
+    if !session.networks_shown() {
+        let id = AttachmentId::from_str(id)
+            .map_err(|_| BridgeError::new("invalid-attachment", "The attachment ID is invalid."))?;
+        let session = session.clone();
+        blocking(move || session.check_attachment_distribution(id)).await?;
+    }
     if window.label() == tray::MAIN {
         return Ok(());
     }
@@ -4666,6 +4673,11 @@ async fn check_media_preview_window_scope(
     window: &tauri::WebviewWindow,
     message_id: &str,
 ) -> BridgeResult<()> {
+    if !session.networks_shown() {
+        let session = session.clone();
+        let message_id = message_id.to_owned();
+        blocking(move || session.check_message_distribution(&message_id)).await?;
+    }
     if window.label() == tray::MAIN {
         return Ok(());
     }
@@ -5412,6 +5424,7 @@ async fn open_media(
         .map_err(|_| BridgeError::new("invalid-attachment", "The attachment ID is invalid."))?;
     let acquired_session = session.clone();
     let ready = blocking(move || {
+        acquired_session.check_attachment_distribution(attachment)?;
         let info = acquired_session
             .client
             .attachment_info(attachment)
@@ -5425,6 +5438,12 @@ async fn open_media(
             .map_err(core_error)?;
         match acquired_session.client.open_native_plaintext(attachment) {
             Ok(plaintext) => {
+                if let Err(error) = acquired_session.check_attachment_distribution(attachment) {
+                    let _ = acquired_session
+                        .client
+                        .release_attachment_ciphertext(attachment);
+                    return Err(error);
+                }
                 if let Err(error) = acquired_session
                     .client
                     .touch_attachment_ciphertext(attachment)
@@ -5672,6 +5691,7 @@ where
     }
     let (
         capability_session,
+        capability_attachment,
         capability_window,
         capability_media_type,
         capability_bytes,
@@ -5694,6 +5714,7 @@ where
         };
         (
             capability.session.clone(),
+            capability.attachment_id,
             capability.window_label.clone(),
             capability.media_type.clone(),
             capability.plaintext_bytes,
@@ -5715,6 +5736,15 @@ where
             .unwrap();
     }
     drop(active);
+    if capability_session
+        .check_attachment_distribution(capability_attachment)
+        .is_err()
+    {
+        return tauri::http::Response::builder()
+            .status(403)
+            .body(Vec::new())
+            .unwrap();
+    }
     let had_range = request.headers().contains_key(tauri::http::header::RANGE);
     if !had_range && capability_bytes > MAX_INLINE_MEDIA_BYTES {
         return tauri::http::Response::builder()
@@ -5763,8 +5793,12 @@ where
                 .unwrap();
         }
     }
+    let media_allowed = capability_session
+        .check_attachment_distribution(capability_attachment)
+        .is_ok();
     let active = tauri::async_runtime::block_on(state.session.lock());
     if state.app_locked.load(Ordering::Acquire)
+        || !media_allowed
         || !active.as_ref().is_some_and(|session| {
             !session.cancel.is_cancelled()
                 && !capability_session.cancel.is_cancelled()
@@ -5831,8 +5865,24 @@ mod media_protocol_tests {
         }
 
         fn with_media_type(bytes: &[u8], media_type: &str, name: &str) -> Self {
+            Self::with_distribution(
+                bytes,
+                media_type,
+                name,
+                crate::distribution::Distribution::Direct,
+            )
+        }
+
+        fn with_distribution(
+            bytes: &[u8],
+            media_type: &str,
+            name: &str,
+            distribution: crate::distribution::Distribution,
+        ) -> Self {
             let fixture = tests::fixture_at("http://127.0.0.1:9");
-            let session = Arc::new(tests::open(&fixture, &fixture.binding, &[]));
+            let mut session = tests::open(&fixture, &fixture.binding, &[]);
+            session.distribution = distribution;
+            let session = Arc::new(session);
             session
                 .client
                 .unlock(&fixture.profile, &fixture.header, tests::PHRASE)
@@ -5977,6 +6027,62 @@ mod media_protocol_tests {
     fn non_macos_rejects_heic_and_heif() {
         assert_eq!(inline_media_type("image/heic"), None);
         assert_eq!(inline_media_type("image/heif"), None);
+    }
+
+    #[test]
+    fn app_store_media_capability_rechecks_network_attachment() {
+        use crate::tests::network_session::conversation;
+        use peppy_client_core::{DeviceId, NetworkSeed};
+
+        let harness = ProtocolHarness::with_distribution(
+            b"carrier",
+            "image/png",
+            "carrier.png",
+            crate::distribution::Distribution::AppStore,
+        );
+        assert_eq!(harness.respond(Method::GET, None).status(), StatusCode::OK);
+        let conv = conversation("cap", "Hidden", 1);
+        let mut seed = NetworkSeed::register(
+            &harness.session.client,
+            DeviceId::new(),
+            vec!["whatsapp".into()],
+        )
+        .unwrap();
+        seed.conversation(conv.clone()).unwrap();
+        let network = seed
+            .available_attachment(&conv, "m1", "image/png", b"private")
+            .unwrap();
+        let info = harness.session.client.attachment_info(network).unwrap();
+        harness
+            .session
+            .client
+            .retain_attachment_ciphertext(network)
+            .unwrap();
+        let plaintext = harness
+            .session
+            .client
+            .open_native_plaintext(network)
+            .unwrap();
+        let (view, evicted) = store_media_capability(
+            &harness.state,
+            harness.session.clone(),
+            "main",
+            info,
+            plaintext,
+        )
+        .unwrap();
+        assert!(evicted.is_empty());
+        let token = super::media_capability_token(view.url.as_deref().unwrap()).unwrap();
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/{token}"))
+            .body(Vec::new())
+            .unwrap();
+        let admission = harness.state.media_read_budget.try_acquire().unwrap();
+        let response =
+            media_protocol_response_for_state(&harness.state, "main", request, admission);
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(response.body().is_empty());
     }
 
     #[test]
@@ -6371,6 +6477,7 @@ async fn publish_attachment(
     let operation = admit_update_operation(&state)?;
     require_main(window.label())?;
     let session = state.require_session_admitted(&operation).await?;
+    check_attachment_window_scope(&state, &session, &window, &id).await?;
     let attachment = AttachmentId::from_str(&id)
         .map_err(|_| BridgeError::new("invalid-attachment", "The attachment ID is invalid."))?;
     let s = session.clone();
@@ -6466,6 +6573,7 @@ pub(crate) async fn prepare_public_copy(
 ) -> BridgeResult<PreparedPublicCopy> {
     let s = session.clone();
     let public = blocking(move || {
+        s.check_attachment_distribution(attachment)?;
         let file = s
             .client
             .open_native_plaintext(attachment)
@@ -6495,6 +6603,10 @@ pub(crate) async fn upload_public_copy(
     remote: &str,
     prepared: PreparedPublicCopy,
 ) -> BridgeResult<PublicCopyView> {
+    if !session.networks_shown() {
+        let session = session.clone();
+        blocking(move || session.check_attachment_distribution(attachment)).await?;
+    }
     let response: PublicCopyResponse = match session
         .api
         .post_public_copy(
@@ -6642,13 +6754,8 @@ async fn set_conversation_pinned(
     let conversation_id = ConversationId::from_str(&conversation_id)
         .map_err(|_| BridgeError::new("invalid-request", "The conversation ID is invalid."))?;
     let session = state.require_session_admitted(&operation).await?;
-    let client = session.client.clone();
-    blocking(move || {
-        client
-            .set_conversation_pinned(conversation_id, pinned)
-            .map_err(core_error)
-    })
-    .await?;
+    let writer = session.clone();
+    blocking(move || writer.set_visible_conversation_pinned(conversation_id, pinned)).await?;
     session.notify();
     Ok(())
 }
@@ -6688,13 +6795,8 @@ async fn set_conversation_folder(
         .map_err(|_| BridgeError::new("invalid-request", "The conversation ID is invalid."))?;
     let folder = parse_conversation_folder(&folder)?;
     let session = state.require_session_admitted(&operation).await?;
-    let client = session.client.clone();
-    blocking(move || {
-        client
-            .set_conversation_folder(conversation_id, folder)
-            .map_err(core_error)
-    })
-    .await?;
+    let writer = session.clone();
+    blocking(move || writer.set_visible_conversation_folder(conversation_id, folder)).await?;
     session.notify();
     Ok(())
 }
@@ -7567,6 +7669,7 @@ pub fn run() {
                 window_placement::restore_initial(&main);
             }
             let state = app.state::<AppState>();
+            state.plugins.bind_app(app.handle().clone());
             let handle = app.handle().clone();
             // Tauri emit takes internal locks and can invoke native listeners synchronously.
             // Keep it off the decoder recovery callback, which holds the core Store lock.
@@ -8175,6 +8278,11 @@ pub fn run() {
             plugins::commands::plugins_list,
             plugins::commands::plugin_pick_package,
             plugins::commands::plugin_install,
+            plugins::commands::plugin_resolve_link,
+            plugins::commands::plugin_fetch_update,
+            plugins::commands::plugin_cancel_download,
+            plugins::commands::plugin_check_updates,
+            plugins::commands::plugin_set_update_checks,
             plugins::commands::plugin_set_enabled,
             plugins::commands::plugin_reload,
             plugins::commands::plugin_remove,

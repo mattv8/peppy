@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState, type FormEvent, type RefObject } from "react";
 import QRCode from "qrcode";
-import { BusyIndicator, CheckCircle, CircleAlert, Modal, errorCode } from "@peppy/desktop-ui";
+import { BusyIndicator, CheckCircle, CircleAlert, Modal, TriangleAlert, errorCode } from "@peppy/desktop-ui";
 import type { ConnectorAccount, ConnectorLoginFlow, LoginField, LoginStep } from "@peppy/desktop-ui/bridge-contracts";
 import { bridge } from "../bridge/bridge";
 import { errorText } from "../bridge/bridgeErrors";
-import { failureCopy, flowCopy, formatExpiry, groupedCode } from "./connectorDisplay";
+import { failureCopy, flowCopy, formatExpiry, groupedCode, linkRiskNotice } from "./connectorDisplay";
 
 export type SigninNetwork = { id: string; name: string; loginFlows?: ConnectorLoginFlow[] };
 
@@ -15,10 +15,12 @@ export type ConnectorSigninProps = {
   opener: RefObject<HTMLElement | null>;
   onSignedIn(displayName: string): void;
   onClose(): void;
+  isCurrent?(): boolean;
 };
 
 /** What the modal shows. Codes and QR data live only here and are dropped when the modal closes. */
 type SigninView =
+  | { step: "notice" }
   | { step: "choose" }
   | { step: "starting" }
   | { step: "display_qr"; data: string; expiresAt: string }
@@ -62,13 +64,13 @@ function fieldPrompt(fields: LoginField[], networkName: string): string {
 }
 
 /** Sign-in for one account: QR, code, input and wait steps polled from the login relay (ux.md §8). */
-export function ConnectorSignin({ network, reauthAccount, opener, onSignedIn, onClose }: ConnectorSigninProps) {
+export function ConnectorSignin({ network, reauthAccount, opener, onSignedIn, onClose, isCurrent }: ConnectorSigninProps) {
   const [attempt, setAttempt] = useState(0);
-  // A network with one flow starts at once; with several, the person chooses first (ux.md §8).
+  const notice = linkRiskNotice(network.id);
   const flows: ConnectorLoginFlow[] = network.loginFlows?.length ? network.loginFlows : [{ id: "qr", kind: "qr", label: "Scan a QR code" }];
-  const [flow, setFlow] = useState<string | null>(flows.length > 1 ? null : flows[0]!.id);
+  const [flow, setFlow] = useState<string | null>(notice || flows.length > 1 ? null : flows[0]!.id);
   const [choice, setChoice] = useState(flows[0]!.id);
-  const [view, setView] = useState<SigninView>(flows.length > 1 ? { step: "choose" } : { step: "starting" });
+  const [view, setView] = useState<SigninView>(notice ? { step: "notice" } : flows.length > 1 ? { step: "choose" } : { step: "starting" });
   const [loginId, setLoginId] = useState<string | null>(null);
   const [fieldValues, setFieldValues] = useState<Record<string, string>>({});
   const [submitting, setSubmitting] = useState(false);
@@ -96,6 +98,7 @@ export function ConnectorSignin({ network, reauthAccount, opener, onSignedIn, on
     setView({ step: "starting" });
     bridge.connector_login_start!({ network: network.id, flow })
       .then(({ loginId: started }) => {
+        if (isCurrent && !isCurrent()) return;
         // Cancel was pressed before the start returned: cancel the late login and never show it.
         if (closedRef.current) {
           void bridge.connector_login_cancel?.({ loginId: started }).catch(() => undefined);
@@ -127,7 +130,7 @@ export function ConnectorSignin({ network, reauthAccount, opener, onSignedIn, on
       while (active) {
         try {
           const { steps } = await bridge.connector_login_steps!({ loginId, after });
-          if (!active) return;
+          if (!active || (isCurrent && !isCurrent())) return;
           for (const entry of steps) {
             after = Math.max(after, entry.seq);
             if (!apply(entry.step)) return;
@@ -190,18 +193,31 @@ export function ConnectorSignin({ network, reauthAccount, opener, onSignedIn, on
       title={title}
       opener={opener}
       focusFallback={opener}
+      describedBy={view.step === "notice" ? "connector-signin-notice-title connector-signin-notice-text" : undefined}
       dismissible={!submitting}
       onDismiss={close}
       actions={<>
         {view.step === "complete"
           ? <button id="connector-signin-done" type="button" className="primary-button" onClick={onClose}>Done</button>
           : <button id="connector-signin-cancel" type="button" className="secondary-button" onClick={close}>Cancel</button>}
+        {view.step === "notice" && <button id="connector-signin-notice-continue" type="button" className="primary-button" onClick={() => {
+          document.getElementById("connector-signin-title")?.focus();
+          if (flows.length > 1) setView({ step: "choose" });
+          else { setFlow(flows[0]!.id); setView({ step: "starting" }); }
+        }}>Continue</button>}
         {view.step === "choose" && <button id="connector-signin-continue" type="button" className="primary-button" onClick={() => { setFlow(choice); setView({ step: "starting" }); }}>Continue</button>}
         {view.step === "failed" && <button id="connector-signin-retry" type="button" className="primary-button" onClick={() => setAttempt(current => current + 1)}>Try again</button>}
         {view.step === "user_input" && <button id="connector-signin-continue" type="submit" form="connector-signin-fields" className="primary-button" disabled={submitting || view.fields.some(field => !fieldValues[field.id]?.trim())}>Continue</button>}
       </>}
     >
       <div id="connector-signin-body" data-signin-step={view.step}>
+        {view.step === "notice" && notice && <div id="connector-signin-notice" className="connected-apps-callout" data-tone="warning">
+          <TriangleAlert size={16} aria-hidden />
+          <div>
+            <strong id="connector-signin-notice-title">{notice.title}</strong>
+            <p id="connector-signin-notice-text">{notice.body}</p>
+          </div>
+        </div>}
         {view.step === "choose" && <fieldset id="connector-signin-flows" className="settings-option-cards">
           <legend>How do you want to sign in?</legend>
           <div id="connector-signin-flow-options" className="settings-option-card-list">

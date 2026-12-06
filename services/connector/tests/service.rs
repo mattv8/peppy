@@ -1,7 +1,12 @@
 //! The worker service behind the internal HTTP router: enrollment, the one-vault rule, device
 //! matching, the login relay through a fake Go peer, and revocation.
 
-use std::{fs, os::unix::fs::MetadataExt, sync::Arc, time::Duration};
+use std::{
+    fs,
+    os::unix::fs::MetadataExt,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use peppy_client_core::{Client, ClientConfig, DatabaseKey};
@@ -57,6 +62,8 @@ struct Rig {
     base: String,
     client: reqwest::Client,
     shutdown: CancellationToken,
+    vault_response: Arc<Mutex<Value>>,
+    registry: Arc<ConnectorRegistry>,
 }
 
 fn config(root: &TempDir) -> WorkerConfig {
@@ -73,11 +80,55 @@ fn config(root: &TempDir) -> WorkerConfig {
     }
 }
 
+// Fixture an already-applied registration; owner-authenticated replay is covered by core tests.
+fn accepted_registration(rig: &Rig, vault: Uuid, device: Uuid, cursor: i64, revoked: bool) {
+    registration_with_networks(rig, vault, device, cursor, revoked, "[\"whatsapp\"]");
+}
+
+fn registration_with_networks(
+    rig: &Rig,
+    vault: Uuid,
+    device: Uuid,
+    cursor: i64,
+    revoked: bool,
+    networks: &str,
+) {
+    let config = config(&rig._root);
+    let state = config.state_dir.join("vaults").join(vault.to_string());
+    let custody =
+        peppy_worker_custody::Custody::open_existing(state.join("custody"), &config.key_file)
+            .unwrap();
+    let aad = format!("peppy-connector-runtime-v1:{vault}:{device}");
+    let record = custody.load("runtime", aad.as_bytes()).unwrap().unwrap();
+    let record: Value = serde_json::from_slice(&record).unwrap();
+    let key: Vec<u8> = serde_json::from_value(record["database_key"].clone()).unwrap();
+    let hex: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
+    let db = rusqlite::Connection::open(state.join("vault.sqlite")).unwrap();
+    db.execute_batch(&format!("PRAGMA key = \"x'{hex}'\";"))
+        .unwrap();
+    db.execute(
+        "INSERT INTO network_connector_registrations(connector_device_id,cursor,networks_json,revoked,producer_device_id) VALUES(?1,?2,?3,?4,?5)",
+        rusqlite::params![device.to_string(), cursor, networks, revoked, Uuid::new_v4().to_string()],
+    ).unwrap();
+}
+
 /// Starts the HTTP router over a real service, a real bridge supervisor and a real registry.
 /// The bridge loop runs only when `start_bridge` is set, so the enrollment tests see no peer.
 async fn rig(start_bridge: bool) -> Rig {
     let root = tempfile::tempdir().unwrap();
-    let config = config(&root);
+    let mut config = config(&root);
+    let vault_response = Arc::new(Mutex::new(Value::Null));
+    let response = vault_response.clone();
+    let api = axum::Router::new().route(
+        "/v1/vault",
+        axum::routing::get(move || {
+            let response = response.clone();
+            async move { axum::Json(response.lock().unwrap().clone()) }
+        }),
+    );
+    let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    config.api_url = format!("http://{}", api_listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(api_listener, api).await.unwrap() });
     fs::create_dir(&config.socket_dir).unwrap();
     fs::create_dir(&config.token_dir).unwrap();
     let listener = UnixListener::bind(config.socket_dir.join(SOCKET_NAME)).unwrap();
@@ -108,10 +159,19 @@ async fn rig(start_bridge: bool) -> Rig {
         base,
         client: reqwest::Client::new(),
         shutdown,
+        vault_response,
+        registry,
     }
 }
 
 impl Rig {
+    async fn set_gate(&self, vault: Uuid, device: Uuid, open: bool) {
+        self.registry
+            .get(vault, device)
+            .await
+            .unwrap()
+            .set_gate_open_for_test(open);
+    }
     async fn post<T: Serialize>(&self, path: &str, body: &T) -> (StatusCode, Value) {
         let response = self
             .client
@@ -152,6 +212,11 @@ impl Rig {
             .recipient
             .device
             .device_id;
+        let profile: KeyProfile = serde_json::from_value(material.profile.clone()).unwrap();
+        *self.vault_response.lock().unwrap() = json!({
+            "vault_id": vault, "device_id": device, "owner_only_events": true,
+            "key_epoch": profile.key_epoch, "profile_fingerprint": profile.fingerprint().unwrap()
+        });
         let (status, value) = self
             .post(
                 "activate",
@@ -184,6 +249,94 @@ impl Rig {
         assert_eq!(completed.device_id, device);
         device
     }
+}
+
+#[tokio::test]
+async fn login_refuses_cached_registration_without_matching_owner_event_server() {
+    let rig = rig(true).await;
+    let _peer = accept_hello(&rig.listener, whatsapp()).await;
+    wait_connected(&rig.bridge).await;
+    let vault = Uuid::new_v4();
+    let device = rig.enroll(vault, Uuid::new_v4()).await;
+    accepted_registration(&rig, vault, device, 1, false);
+    rig.set_gate(vault, device, true).await;
+    let start =
+        json!({ "vault_id": vault, "device_id": device, "network": "whatsapp", "flow": "qr" });
+    let (status, value) = rig.post("login_start", &start).await;
+    assert_eq!(status, StatusCode::OK);
+    let login_id = value["login_id"].as_str().unwrap();
+    let input =
+        json!({ "vault_id": vault, "device_id": device, "login_id": login_id, "fields": {} });
+    for response in [
+        json!({ "vault_id": vault, "device_id": device }),
+        json!({ "vault_id": vault, "device_id": device, "owner_only_events": false }),
+        json!({ "vault_id": Uuid::new_v4(), "device_id": device, "owner_only_events": true }),
+        json!({ "vault_id": vault, "device_id": Uuid::new_v4(), "owner_only_events": true }),
+        json!({ "vault_id": vault, "device_id": device, "owner_only_events": true, "extra": "x".repeat(9 * 1024 * 1024) }),
+    ] {
+        rig.set_gate(vault, device, true).await;
+        *rig.vault_response.lock().unwrap() = response;
+        assert_eq!(
+            rig.post("login_start", &start).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        rig.set_gate(vault, device, true).await;
+        assert_eq!(
+            rig.post("login_input", &input).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+    *rig.vault_response.lock().unwrap() =
+        json!({ "vault_id": vault, "device_id": device, "owner_only_events": true });
+    rig.set_gate(vault, device, true).await;
+    assert_eq!(rig.post("login_start", &start).await.0, StatusCode::OK);
+    rig.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn login_admission_requires_open_gate_and_the_original_network() {
+    let rig = rig(true).await;
+    let mut peer = accept_hello(&rig.listener, whatsapp()).await;
+    wait_connected(&rig.bridge).await;
+    let vault = Uuid::new_v4();
+    let device = rig.enroll(vault, Uuid::new_v4()).await;
+    accepted_registration(&rig, vault, device, 1, false);
+    let start =
+        json!({ "vault_id": vault, "device_id": device, "network": "whatsapp", "flow": "qr" });
+    assert_eq!(
+        rig.post("login_start", &start).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    rig.set_gate(vault, device, true).await;
+    let (status, value) = rig.post("login_start", &start).await;
+    assert_eq!(status, StatusCode::OK);
+    let login_id: Uuid = value["login_id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(next_login_start(&mut peer).await.login_id, login_id);
+    let input = json!({ "vault_id": vault, "device_id": device, "login_id": login_id, "fields": {"confirm": "yes"} });
+    registration_with_networks(&rig, vault, device, 2, false, "[\"signal\"]");
+    assert_eq!(
+        rig.post("login_input", &input).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    registration_with_networks(&rig, vault, device, 3, false, "[\"whatsapp\"]");
+    // Model the evaluated gate closing after a legacy device joins the roster.
+    rig.set_gate(vault, device, false).await;
+    assert_eq!(
+        rig.post("login_start", &start).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        rig.post("login_input", &input).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let cancel = json!({ "vault_id": vault, "device_id": device, "login_id": login_id });
+    assert_eq!(
+        rig.post("login_cancel", &cancel).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let steps = json!({ "vault_id": vault, "device_id": device, "login_id": login_id, "after": 0 });
+    assert_eq!(rig.post("login_steps", &steps).await.0, StatusCode::OK);
+    rig.shutdown.cancel();
 }
 
 fn approved_status(
@@ -500,6 +653,32 @@ async fn status_accounts_and_revoke_need_the_bound_vault_and_device() {
 }
 
 #[tokio::test]
+async fn failed_revoke_refuses_new_login_work_but_keeps_status() {
+    let rig = rig(false).await;
+    let vault = Uuid::new_v4();
+    let device = rig.enroll(vault, Uuid::new_v4()).await;
+    fs::create_dir(config(&rig._root).state_dir.join("bridge-store.key")).unwrap();
+    let pair = json!({ "vault_id": vault, "device_id": device });
+    assert_eq!(
+        rig.post("revoke", &pair).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(rig.post("status", &pair).await.0, StatusCode::OK);
+    let start =
+        json!({ "vault_id": vault, "device_id": device, "network": "whatsapp", "flow": "qr" });
+    assert_eq!(
+        rig.post("login_start", &start).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let input =
+        json!({ "vault_id": vault, "device_id": device, "login_id": Uuid::new_v4(), "fields": {} });
+    assert_eq!(
+        rig.post("login_input", &input).await.0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
 async fn login_routes_report_503_while_the_bridge_is_offline() {
     let rig = rig(false).await;
     let vault = Uuid::new_v4();
@@ -515,6 +694,50 @@ async fn login_routes_report_503_while_the_bridge_is_offline() {
 }
 
 #[tokio::test]
+async fn login_start_requires_an_accepted_network_registration() {
+    let rig = rig(true).await;
+    let _peer = accept_hello(&rig.listener, whatsapp()).await;
+    wait_connected(&rig.bridge).await;
+    let vault = Uuid::new_v4();
+    let device = rig.enroll(vault, Uuid::new_v4()).await;
+    rig.set_gate(vault, device, true).await;
+    let (status, _) = rig
+        .post(
+            "login_start",
+            &json!({ "vault_id": vault, "device_id": device, "network": "whatsapp", "flow": "qr" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let input =
+        json!({ "vault_id": vault, "device_id": device, "login_id": Uuid::new_v4(), "fields": {} });
+    assert_eq!(
+        rig.post("login_input", &input).await.0,
+        StatusCode::NOT_FOUND
+    );
+    accepted_registration(&rig, vault, device, 1, false);
+    let (status, value) = rig.post("login_input", &input).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(value["code"], "login_not_found");
+    let wrong = json!({ "vault_id": vault, "device_id": device, "network": "other", "flow": "qr" });
+    assert_eq!(
+        rig.post("login_start", &wrong).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    accepted_registration(&rig, vault, device, 2, true);
+    let start =
+        json!({ "vault_id": vault, "device_id": device, "network": "whatsapp", "flow": "qr" });
+    assert_eq!(
+        rig.post("login_start", &start).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        rig.post("login_input", &input).await.0,
+        StatusCode::NOT_FOUND
+    );
+    rig.shutdown.cancel();
+}
+
+#[tokio::test]
 async fn login_relay_goes_through_the_bridge_for_the_bound_device() {
     let rig = rig(true).await;
     // Accept before the slow enrollment crypto: a hello left unanswered past the 5 s handshake
@@ -523,6 +746,8 @@ async fn login_relay_goes_through_the_bridge_for_the_bound_device() {
     wait_connected(&rig.bridge).await;
     let vault = Uuid::new_v4();
     let device = rig.enroll(vault, Uuid::new_v4()).await;
+    accepted_registration(&rig, vault, device, 1, false);
+    rig.set_gate(vault, device, true).await;
 
     let (status, value) = rig
         .post(

@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { accountActions, accountBadge, accountDetail, accountKey, connectorBadge, connectorCardState, failureCopy, flowCopy, formatExpiry, groupedCode, initials, networkNamesText } from "./connectorDisplay";
+import { accountActions, accountBadge, accountDetail, accountKey, connectorBadge, connectorCardState, failureCopy, flowCopy, formatExpiry, groupedCode, initials, linkRiskNotice, networkNamesText } from "./connectorDisplay";
+
+it("only supplies the approved risk warning for WhatsApp", () => {
+  expect(linkRiskNotice("unknown")).toBeUndefined();
+  expect(linkRiskNotice("whatsapp")).toEqual({
+    title: "Your WhatsApp account could be banned",
+    body: "This connector is an unofficial WhatsApp client that WhatsApp has not approved. WhatsApp says that linking an account to an unofficial app violates its Terms of Service, and that it may restrict the account or ban it temporarily or permanently. Peppy can't restore a restricted or banned account.",
+  });
+});
 
 const status = (overrides: Partial<Parameters<typeof connectorCardState>[0]["status"] & object> = {}) => ({
   available: true, workerReachable: true, enabled: true, networks: [{ id: "whatsapp", name: "WhatsApp", sendSupported: false, loginFlows: [] }],
@@ -35,7 +43,8 @@ describe("connectorBadge", () => {
 
 describe("account presentation", () => {
   it("builds a DOM-safe key from the account id", () => {
-    expect(accountKey("wa-alex.1 x")).toBe("wa-alex_1_x");
+    expect(accountKey("wa-alex.1 x")).toBe("wa-alex_002e1_0020x");
+    expect(accountKey("a.b")).not.toBe(accountKey("a_b"));
   });
 
   it("gives each account state a badge, detail and actions", () => {

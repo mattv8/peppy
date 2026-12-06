@@ -15,6 +15,7 @@ use std::{
     time::Duration,
 };
 
+use axum::response::IntoResponse;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use peppy_client_core::{
     Client, ClientConfig, DatabaseKey, KeyProfile, VaultCheckHeader,
@@ -767,6 +768,296 @@ fn make_due(config: &WorkerConfig) {
     keyed_state(config)
         .execute("UPDATE pending_media SET next_attempt_ms = 0", [])
         .unwrap();
+}
+
+fn insert_inert_media(config: &WorkerConfig, state: &str, count: usize) {
+    let connection = keyed_state(config);
+    for index in 0..count {
+        connection
+            .execute(
+                "INSERT INTO pending_media(message_id,slot,media_ref,network,account_id,media_type,name,byte_size,state,attachment_id,attempts,received_at_ms)
+             VALUES(?1,0,?2,'other','old-account','image/png','old.png',10,?3,?4,3,1)",
+                rusqlite::params![
+                    Uuid::new_v4().to_string(),
+                    format!("inert-{state}-{index}"),
+                    state,
+                    (state == "upload").then(|| Uuid::new_v4().to_string())
+                ],
+            )
+            .unwrap();
+    }
+}
+
+fn assert_inert_media_retained(config: &WorkerConfig, state: &str, count: i64) {
+    let connection = keyed_state(config);
+    let retained: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM pending_media WHERE state=?1 AND media_ref LIKE 'inert-%' AND attempts=3 AND byte_size=10 AND name='old.png'",
+            [state],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(retained, count);
+}
+
+#[tokio::test]
+async fn inert_fetch_batch_does_not_starve_later_media() {
+    let root = TempDir::new().unwrap();
+    let fixture = media_fixture(&root, start_media_server().await).await;
+    let rig = open_media(&fixture).await;
+    queue_one_attachment(&rig);
+    insert_inert_media(&fixture.config, "fetch", 5);
+    let source = FakeSource::bytes();
+    let offline = offline_runtime(&fixture.vault, &fixture.config, fixture.connector);
+    offline
+        .run_media_pass_for_test(&source, &CancellationToken::new())
+        .await;
+    assert_eq!(source.calls(), 0);
+    offline
+        .run_media_pass_for_test(&source, &CancellationToken::new())
+        .await;
+    assert_eq!(source.calls(), 1);
+    assert_inert_media_retained(&fixture.config, "fetch", 5);
+}
+
+#[tokio::test]
+async fn inert_upload_batch_does_not_starve_later_media() {
+    let root = TempDir::new().unwrap();
+    let fixture = media_fixture(&root, start_media_server().await).await;
+    let rig = open_media(&fixture).await;
+    queue_one_attachment(&rig);
+    let offline = offline_runtime(&fixture.vault, &fixture.config, fixture.connector);
+    offline
+        .run_media_pass_for_test(&FakeSource::bytes(), &CancellationToken::new())
+        .await;
+    insert_inert_media(&fixture.config, "upload", 17);
+    let source = FakeSource::bytes();
+    rig.runtime
+        .run_media_pass_for_test(&source, &CancellationToken::new())
+        .await;
+    assert_eq!(local_slot_zero(&rig).0, NetworkAttachmentState::Pending);
+    rig.runtime
+        .run_media_pass_for_test(&source, &CancellationToken::new())
+        .await;
+    assert_eq!(local_slot_zero(&rig).0, NetworkAttachmentState::Available);
+    assert_eq!(source.calls(), 0);
+    assert_inert_media_retained(&fixture.config, "upload", 17);
+}
+
+#[tokio::test]
+async fn narrowing_registration_keeps_queued_media_without_fetching() {
+    let server = start_media_server().await;
+    let vault = new_vault();
+    let (owner, owner_token) = create_vault_owner(&server, &vault).await;
+    let root = TempDir::new().unwrap();
+    let reader = open_client(root.path(), "reader", &vault, owner);
+    round(&reader, &server, &owner_token).await;
+    let connector = DeviceId(Uuid::new_v4());
+    let connector_token = enroll_device(&server, &vault, connector).await;
+    let config = config(root.path(), &server.url);
+    let rig = media_rig(
+        &server,
+        &vault,
+        &config,
+        (&reader, &owner_token),
+        connector,
+        &connector_token,
+    )
+    .await;
+    queue_one_attachment(&rig);
+    reader
+        .register_network_connector(connector, vec!["signal".into()], false)
+        .unwrap();
+    round(&reader, &server, &owner_token).await;
+    rig.runtime.sync_once(&rig._rig.supervisor()).await;
+    rig.runtime.set_gate_open_for_test(true);
+    let source = FakeSource::bytes();
+    rig.runtime
+        .run_media_pass_for_test(&source, &CancellationToken::new())
+        .await;
+    assert_eq!(source.calls(), 0);
+    assert_eq!(queued(&config).unwrap().state, "fetch");
+}
+
+#[tokio::test]
+async fn narrowing_registration_keeps_prepared_media_without_uploading() {
+    let root = TempDir::new().unwrap();
+    let fixture = media_fixture(&root, start_media_server().await).await;
+    let rig = open_media(&fixture).await;
+    queue_one_attachment(&rig);
+    let offline = offline_runtime(&fixture.vault, &fixture.config, fixture.connector);
+    offline
+        .run_media_pass_for_test(&FakeSource::bytes(), &CancellationToken::new())
+        .await;
+    let before = queued(&fixture.config).unwrap();
+    assert_eq!(before.state, "upload");
+    let attachment = before.attachment_id.unwrap();
+    assert!(rig.runtime.attachment_exists_for_test(&attachment));
+
+    fixture
+        .reader
+        .register_network_connector(fixture.connector, vec!["signal".into()], false)
+        .unwrap();
+    round(&fixture.reader, &fixture.server, &fixture.owner_token).await;
+    rig.runtime.sync_once(&rig._rig.supervisor()).await;
+    rig.runtime.set_gate_open_for_test(true);
+    let source = FakeSource::bytes();
+    rig.runtime
+        .run_media_pass_for_test(&source, &CancellationToken::new())
+        .await;
+    let after = queued(&fixture.config).unwrap();
+    assert_eq!(source.calls(), 0);
+    assert_eq!(after.state, "upload");
+    assert_eq!(after.attachment_id.as_deref(), Some(attachment.as_str()));
+    assert!(rig.runtime.attachment_exists_for_test(&attachment));
+}
+
+#[tokio::test]
+async fn narrowing_registration_preserves_prepared_terminal_cleanup() {
+    let root = TempDir::new().unwrap();
+    let fixture = media_fixture(&root, start_media_server().await).await;
+    let rig = open_media(&fixture).await;
+    queue_one_attachment(&rig);
+    let offline = offline_runtime(&fixture.vault, &fixture.config, fixture.connector);
+    offline
+        .run_media_pass_for_test(&FakeSource::bytes(), &CancellationToken::new())
+        .await;
+    let attachment = queued(&fixture.config).unwrap().attachment_id.unwrap();
+    keyed_state(&fixture.config)
+        .execute(
+            "UPDATE pending_media SET state='publish', publish_state='quota_full', cleanup_pending=1, next_attempt_ms=0",
+            [],
+        )
+        .unwrap();
+    let connection = Connection::open(state_dir_vault(&fixture.config)).unwrap();
+    connection
+        .execute_batch(&format!("PRAGMA key = \"x'{}'\";", hex(&DATABASE_KEY)))
+        .unwrap();
+    let original: String = connection
+        .query_row(
+            "SELECT attachments_json FROM network_messages WHERE message_id=?1",
+            [media_message_id().to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE network_messages SET attachments_json='invalid' WHERE message_id=?1",
+            [media_message_id().to_string()],
+        )
+        .unwrap();
+    rig.runtime
+        .run_media_pass_for_test(&FakeSource::bytes(), &CancellationToken::new())
+        .await;
+    let delayed = queued(&fixture.config).unwrap();
+    assert!(delayed.cleanup_pending);
+    assert!(delayed.next_attempt_ms <= now_ms() + 120_000);
+    assert!(rig.runtime.has_network_link_for_test(media_message_id(), 0));
+    assert!(rig.runtime.attachment_exists_for_test(&attachment));
+    connection
+        .execute(
+            "UPDATE network_messages SET attachments_json=?2 WHERE message_id=?1",
+            rusqlite::params![media_message_id().to_string(), original],
+        )
+        .unwrap();
+    make_due(&fixture.config);
+    fixture
+        .reader
+        .register_network_connector(fixture.connector, vec!["signal".into()], false)
+        .unwrap();
+    round(&fixture.reader, &fixture.server, &fixture.owner_token).await;
+    rig.runtime.sync_once(&rig._rig.supervisor()).await;
+    rig.runtime.set_gate_open_for_test(true);
+    let source = FakeSource::bytes();
+    rig.runtime
+        .run_media_pass_for_test(&source, &CancellationToken::new())
+        .await;
+    let after = queued(&fixture.config).expect("terminal cleanup remains in custody");
+    assert_eq!(after.attachment_id.as_deref(), Some(attachment.as_str()));
+    assert!(after.cleanup_pending);
+    assert!(rig.runtime.has_network_link_for_test(media_message_id(), 0));
+    assert!(rig.runtime.attachment_exists_for_test(&attachment));
+    assert_eq!(source.calls(), 0);
+}
+
+#[tokio::test]
+async fn transient_media_authority_read_failure_retries_without_spending_an_attempt() {
+    let root = TempDir::new().unwrap();
+    let fixture = media_fixture(&root, start_media_server().await).await;
+    let rig = open_media(&fixture).await;
+    queue_one_attachment(&rig);
+    let connection = Connection::open(state_dir_vault(&fixture.config)).unwrap();
+    connection
+        .execute_batch(&format!("PRAGMA key = \"x'{}'\";", hex(&DATABASE_KEY)))
+        .unwrap();
+    let original: String = connection
+        .query_row(
+            "SELECT attachments_json FROM network_messages WHERE message_id=?1",
+            [media_message_id().to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE network_messages SET attachments_json='invalid' WHERE message_id=?1",
+            [media_message_id().to_string()],
+        )
+        .unwrap();
+    let source = FakeSource::bytes();
+    rig.runtime
+        .run_media_pass_for_test(&source, &CancellationToken::new())
+        .await;
+    let delayed = queued(&fixture.config).unwrap();
+    assert_eq!(delayed.attempts, 0);
+    assert!(delayed.next_attempt_ms <= now_ms() + 120_000);
+    assert_eq!(source.calls(), 0);
+    connection
+        .execute(
+            "UPDATE network_messages SET attachments_json=?2 WHERE message_id=?1",
+            rusqlite::params![media_message_id().to_string(), original],
+        )
+        .unwrap();
+    make_due(&fixture.config);
+    rig.runtime
+        .run_media_pass_for_test(&source, &CancellationToken::new())
+        .await;
+    assert_eq!(source.calls(), 1);
+}
+
+#[tokio::test]
+async fn narrowed_media_custody_does_not_consume_new_admission_capacity() {
+    let root = TempDir::new().unwrap();
+    let fixture = media_fixture(&root, start_media_server().await).await;
+    let rig = open_media(&fixture).await;
+    rig.runtime.set_pending_media_limit(1);
+    queue_one_attachment(&rig);
+
+    fixture
+        .reader
+        .register_network_connector(fixture.connector, vec!["signal".into()], false)
+        .unwrap();
+    round(&fixture.reader, &fixture.server, &fixture.owner_token).await;
+    rig.runtime.sync_once(&rig._rig.supervisor()).await;
+    assert_eq!(rig.runtime.acked_through(), Some(2));
+
+    let mut event = message_event(3, "fresh", "photo", one_attachment("fresh-ref", 10));
+    event.network = "signal".into();
+    assert_eq!(rig.runtime.event(&event), Disposition::Hold);
+    assert_eq!(rig.runtime.acked_through(), Some(2));
+
+    let source = FakeSource::bytes();
+    rig.runtime
+        .run_media_pass_for_test(&source, &CancellationToken::new())
+        .await;
+    assert_eq!(source.calls(), 0);
+    assert_eq!(rig.runtime.event(&event), Disposition::Ack);
+    assert_eq!(pending_media(&fixture.config)[0].2, "fresh-ref");
+    let old_ref: String = keyed_state(&fixture.config)
+        .query_row("SELECT media_ref FROM legacy_pending_media", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(old_ref, "media-1");
 }
 
 #[tokio::test]
@@ -1581,6 +1872,61 @@ async fn stopping_the_run_sends_media_cancel_for_a_stalled_bridge_fetch() {
 }
 
 #[tokio::test]
+async fn genuine_media_overflow_keeps_the_session_during_another_fetch() {
+    let root = TempDir::new().unwrap();
+    let fixture = media_fixture(&root, start_media_server().await).await;
+    let media = open_media(&fixture).await;
+    media.runtime.set_pending_media_limit(1);
+    queue_one_attachment(&media);
+    let bridge = media._rig.supervisor();
+    bridge
+        .bind(Arc::clone(&media.runtime) as Arc<dyn InboundSink>)
+        .await;
+    let bridge_stop = CancellationToken::new();
+    let bridge_task = tokio::spawn(Arc::clone(&bridge).run(bridge_stop.clone()));
+    let mut stream = accept_hello(&media._rig.listener).await;
+    timeout(PEER_WAIT, async {
+        while !bridge.connected() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the supervisor installed the authenticated peer");
+    let fetch_stop = CancellationToken::new();
+    let fetch_task = tokio::spawn({
+        let runtime = Arc::clone(&media.runtime);
+        let bridge = Arc::clone(&bridge);
+        let stop = fetch_stop.clone();
+        async move {
+            runtime
+                .run_media_pass_for_test(bridge.as_ref(), &stop)
+                .await
+        }
+    });
+    expect_frame(&mut stream, PEER_WAIT, |body| {
+        matches!(body, Body::MediaFetch(_))
+    })
+    .await;
+    write_frame(
+        &mut stream,
+        &unsolicited(Body::Event(message_event(
+            3,
+            "overflow",
+            "photo",
+            one_attachment("overflow-ref", 10),
+        ))),
+    )
+    .await;
+    assert!(matches!(read_frame(&mut stream).await.body, Body::Ack(_)));
+    assert_eq!(media.runtime.acked_through(), Some(3));
+    assert!(!fetch_task.is_finished(), "the in-flight fetch survived");
+    fetch_stop.cancel();
+    timeout(PEER_WAIT, fetch_task).await.unwrap().unwrap();
+    bridge_stop.cancel();
+    timeout(PEER_WAIT, bridge_task).await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn a_finalized_object_survives_an_expired_reservation_without_a_put() {
     let root = TempDir::new().unwrap();
     let fixture = media_fixture(&root, start_media_server().await).await;
@@ -2349,7 +2695,7 @@ fn a_hard_linked_connector_state_is_refused() {
 }
 
 #[tokio::test]
-async fn pending_media_past_the_cap_is_not_stored_but_the_event_is_acked() {
+async fn pending_media_past_the_cap_is_settled_before_ack() {
     let server = start_server(AccessMode::Full).await;
     let vault = new_vault();
     let (owner, owner_token) = create_vault_owner(&server, &vault).await;
@@ -2375,21 +2721,107 @@ async fn pending_media_past_the_cap_is_not_stored_but_the_event_is_acked() {
         { "slot": 1, "mediaRef": "media-1", "mediaType": "image/png", "name": "1.png", "byteSize": 10 },
         { "slot": 2, "mediaRef": "media-2", "mediaType": "image/png", "name": "2.png", "byteSize": 10 }
     ]);
+    let event = message_event(2, "m-4", "many", attachments);
+    keyed_state(&config)
+        .execute_batch(
+            "CREATE TRIGGER fail_media_stamp BEFORE INSERT ON media_overflow_events
+             BEGIN SELECT RAISE(ABORT, 'stamp failure'); END;",
+        )
+        .unwrap();
+    assert_eq!(running.runtime.event(&event), Disposition::Hold);
     assert_eq!(
         running
             .runtime
-            .event(&message_event(2, "m-4", "many", attachments)),
-        Disposition::Ack,
-        "the event is acknowledged even when a ref is over the cap"
+            .first_attachment_state_for_test(network_conversation_id(NETWORK, ACCOUNT, "c-1")),
+        None
     );
+    keyed_state(&config)
+        .execute_batch("DROP TRIGGER fail_media_stamp")
+        .unwrap();
+    running.runtime.set_publish_faults_for_test(1);
+    assert_eq!(running.runtime.event(&event), Disposition::Hold);
+    assert_eq!(running.runtime.acked_through(), Some(1));
+    assert_eq!(pending_media(&config).len(), 2);
+    keyed_state(&config)
+        .execute_batch(
+            "CREATE TRIGGER fail_overflow_cursor BEFORE INSERT ON cursor
+             BEGIN SELECT RAISE(ABORT, 'cursor failure'); END;",
+        )
+        .unwrap();
+    assert_eq!(running.runtime.event(&event), Disposition::Hold);
+    assert_eq!(running.runtime.acked_through(), Some(1));
+    keyed_state(&config)
+        .execute_batch("DROP TRIGGER fail_overflow_cursor")
+        .unwrap();
+    assert_eq!(running.runtime.event(&event), Disposition::Ack);
 
     assert_eq!(
         pending_media(&config).len(),
         2,
         "refs past the cap are not stored"
     );
-    assert_eq!(running.runtime.run_counters().media_refs_dropped, 1);
     assert_eq!(running.runtime.acked_through(), Some(2));
+    round(&reader, &server, &owner_token).await;
+    running.runtime.sync_once(&running.bridge).await;
+    round(&reader, &server, &owner_token).await;
+    let messages = reader
+        .network_messages_page(network_conversation_id(NETWORK, ACCOUNT, "c-1"), None, 10)
+        .unwrap();
+    assert_eq!(
+        messages[0].attachments[0].state,
+        NetworkAttachmentState::Pending
+    );
+    assert_eq!(
+        messages[0].attachments[1].state,
+        NetworkAttachmentState::Pending
+    );
+    assert_eq!(
+        messages[0].attachments[2].state,
+        NetworkAttachmentState::Failed
+    );
+    assert_eq!(running.runtime.event(&event), Disposition::Ack);
+    assert_eq!(pending_media(&config).len(), 2);
+    let duplicate = message_event(
+        3,
+        "m-4",
+        "many",
+        json!([
+            { "slot": 0, "mediaRef": "changed-ref", "mediaType": "image/png", "name": "0.png", "byteSize": 10 },
+            { "slot": 3, "mediaRef": "new-ref", "mediaType": "image/png", "name": "3.png", "byteSize": 10 }
+        ]),
+    );
+    assert_eq!(running.runtime.event(&duplicate), Disposition::Ack);
+    assert_eq!(running.runtime.acked_through(), Some(3));
+    assert_eq!(pending_media(&config).len(), 2);
+    assert!(
+        pending_media(&config)
+            .iter()
+            .any(|row| row.1 == 0 && row.2 == "media-0")
+    );
+    let mut aged = message_event(4, "aged-retry", "photo", one_attachment("aged", 10));
+    let now = now_ms();
+    aged.payload["sentAtMs"] = json!(now - 7 * 24 * 60 * 60 * 1000 - 1_000);
+    keyed_state(&config)
+        .execute(
+            "INSERT INTO media_overflow_events (seq, evaluated_at_ms) VALUES (4, ?1)",
+            [now - 2_000],
+        )
+        .unwrap();
+    assert_eq!(running.runtime.event(&aged), Disposition::Ack);
+    running.runtime.sync_once(&running.bridge).await;
+    round(&reader, &server, &owner_token).await;
+    let messages = reader
+        .network_messages_page(network_conversation_id(NETWORK, ACCOUNT, "c-1"), None, 10)
+        .unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .find(|message| message.remote_id == "aged-retry")
+            .unwrap()
+            .attachments[0]
+            .state,
+        NetworkAttachmentState::Failed
+    );
     running.stop().await;
 }
 
@@ -2449,6 +2881,13 @@ async fn a_state_reported_before_registration_is_published_once_the_registration
         Some(false),
         "held until the registration syncs"
     );
+    timeout(CONVERGE, async {
+        while runtime.status(&bridge).await.state != ConnectorStatusState::Paused {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("an unregistered connector must remain paused");
 
     reader
         .register_network_connector(connector, vec![NETWORK.into()], false)
@@ -2461,6 +2900,25 @@ async fn a_state_reported_before_registration_is_published_once_the_registration
     })
     .await
     .expect("the account state was never published after the registration");
+    timeout(CONVERGE, async {
+        while runtime.status(&bridge).await.state != ConnectorStatusState::Ready {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the accepted registration must open the gate");
+
+    reader
+        .register_network_connector(connector, vec![NETWORK.into()], true)
+        .unwrap();
+    round(&reader, &server, &owner_token).await;
+    timeout(CONVERGE, async {
+        while runtime.status(&bridge).await.state != ConnectorStatusState::Paused {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("a revoked registration must close the gate");
 
     shutdown.cancel();
     timeout(PEER_WAIT * 3, run_task).await.unwrap().unwrap();
@@ -2515,6 +2973,83 @@ async fn wait_for_state(running: &Running, want: ConnectorStatusState) {
 }
 
 #[tokio::test]
+async fn owner_event_advertisement_controls_gate_for_cached_registration() {
+    let server = start_server(AccessMode::Full).await;
+    let vault = new_vault();
+    let (owner, owner_token) = create_vault_owner(&server, &vault).await;
+    let root = TempDir::new().unwrap();
+    let reader = open_client(root.path(), "reader", &vault, owner);
+    round(&reader, &server, &owner_token).await;
+    let connector = DeviceId(Uuid::new_v4());
+    let connector_token = enroll_device(&server, &vault, connector).await;
+
+    // Forward real authenticated sync traffic, modifying only the vault advertisement.
+    let mode = Arc::new(AtomicUsize::new(4));
+    let upstream = server.url.clone();
+    let proxy_mode = mode.clone();
+    let proxy = axum::Router::new().fallback(axum::routing::any(
+        move |request: axum::extract::Request| {
+            let upstream = upstream.clone();
+            let mode = proxy_mode.clone();
+            async move {
+                let (parts, body) = request.into_parts();
+                let path = parts.uri.to_string();
+                let bytes = axum::body::to_bytes(body, 8 * 1024 * 1024).await.unwrap();
+                let response = reqwest::Client::new()
+                    .request(parts.method, format!("{upstream}{path}"))
+                    .headers(parts.headers)
+                    .body(bytes)
+                    .send()
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let bytes = response.bytes().await.unwrap();
+                if path == "/v1/vault" && status.is_success() {
+                    let mut value: Value = serde_json::from_slice(&bytes).unwrap();
+                    match mode.load(Ordering::SeqCst) {
+                        0 => {
+                            value.as_object_mut().unwrap().remove("owner_only_events");
+                        }
+                        1 => value["owner_only_events"] = json!(false),
+                        2 => value["vault_id"] = json!(Uuid::new_v4()),
+                        3 => value["device_id"] = json!(Uuid::new_v4()),
+                        _ => {}
+                    }
+                    return (status, axum::Json(value)).into_response();
+                }
+                (status, bytes).into_response()
+            }
+        },
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("http://{}", listener.local_addr().unwrap());
+    let proxy_task = tokio::spawn(async move { axum::serve(listener, proxy).await.unwrap() });
+    let config = config(root.path(), &proxy_url);
+    let running = start_connector(
+        &server,
+        &vault,
+        &config,
+        (&reader, &owner_token),
+        connector,
+        &connector_token,
+    )
+    .await;
+    wait_for_state(&running, ConnectorStatusState::Ready).await;
+    for value in 0..4 {
+        mode.store(value, Ordering::SeqCst);
+        wait_for_state(&running, ConnectorStatusState::Paused).await;
+        assert_eq!(
+            running.runtime.event(&conversation_event(2)),
+            Disposition::Hold
+        );
+        mode.store(4, Ordering::SeqCst);
+        wait_for_state(&running, ConnectorStatusState::Ready).await;
+    }
+    running.stop().await;
+    proxy_task.abort();
+}
+
+#[tokio::test]
 async fn a_missing_capability_holds_events_and_account_states_until_it_publishes() {
     let server = start_server(AccessMode::Full).await;
     let vault = new_vault();
@@ -2528,6 +3063,17 @@ async fn a_missing_capability_holds_events_and_account_states_until_it_publishes
     let lagging_token = enroll_device(&server, &vault, lagging).await;
     let config = config(root.path(), &server.url);
     seal_connector(&vault, &config, connector, &connector_token);
+    // A synthetic sequence-zero sentinel models an earlier v1 row without colliding with the
+    // fresh lagging client's first real capability envelope, which starts at sequence one.
+    let db = Connection::open(state_dir_vault(&config)).unwrap();
+    db.execute_batch(&format!("PRAGMA key = \"x'{}'\";", hex(&DATABASE_KEY)))
+        .unwrap();
+    db.execute(
+        "INSERT INTO network_capabilities(device_id,version,key_epoch,producer_sequence) VALUES(?1,1,1,0)",
+        [lagging.to_string()],
+    )
+    .unwrap();
+    drop(db);
     let runtime = Arc::new(open_runtime(&vault, &config, connector));
     let rig = Rig::new();
     let bridge = rig.supervisor();
@@ -2594,6 +3140,21 @@ async fn a_missing_capability_holds_events_and_account_states_until_it_publishes
     let late = open_client(root.path(), "lagging", &vault, lagging);
     round(&late, &server, &lagging_token).await;
     wait_for_state(&running, ConnectorStatusState::Ready).await;
+    let db = Connection::open(state_dir_vault(&config)).unwrap();
+    db.execute_batch(&format!("PRAGMA key = \"x'{}'\";", hex(&DATABASE_KEY)))
+        .unwrap();
+    let capability: (u32, i64) = db
+        .query_row(
+            "SELECT version, producer_sequence FROM network_capabilities WHERE device_id = ?1",
+            [lagging.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        capability,
+        (2, 1),
+        "the real v2 envelope advances the v1 sentinel"
+    );
     assert_eq!(
         running.runtime.event(&conversation_event(1)),
         Disposition::Ack,
@@ -2947,6 +3508,107 @@ async fn confirm_logout(stream: &mut UnixStream, logout: &Frame, account: &str) 
 }
 
 #[tokio::test]
+async fn overflowed_account_inventory_blocks_revoke_after_reopen() {
+    let dir = TempDir::new().unwrap();
+    let rig = Rig::new();
+    let config = config(dir.path(), "http://127.0.0.1:9");
+    let vault = new_vault();
+    let device = DeviceId(Uuid::new_v4());
+    seal_connector(&vault, &config, device, "token");
+    let runtime = open_runtime(&vault, &config, device);
+    fs::write(&rig.store_key, [0_u8; 32]).unwrap();
+    for index in 0..257 {
+        let mut account = account_state(ConnectorAccountState::Connected);
+        account.account_id = format!("acct-{index}");
+        runtime.account(&account);
+    }
+    let connection = keyed_state(&config);
+    assert_eq!(
+        connection
+            .query_row("SELECT COUNT(*) FROM accounts", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        256
+    );
+    connection.execute("DELETE FROM accounts", []).unwrap();
+    drop(connection);
+    drop(runtime);
+    let reopened = open_runtime(&vault, &config, device);
+    assert!(reopened.revoke(&rig.supervisor()).await.is_err());
+    assert!(rig.store_key.exists());
+    assert!(state_db(&config).exists());
+}
+
+#[tokio::test]
+async fn legacy_full_inventory_blocks_revoke_even_when_confirmed() {
+    let dir = TempDir::new().unwrap();
+    let rig = Rig::new();
+    let config = config(dir.path(), "http://127.0.0.1:9");
+    let vault = new_vault();
+    let device = DeviceId(Uuid::new_v4());
+    seal_connector(&vault, &config, device, "token");
+    let runtime = open_runtime(&vault, &config, device);
+    fs::write(&rig.store_key, [0_u8; 32]).unwrap();
+    for index in 0..256 {
+        let mut account = account_state(ConnectorAccountState::Connected);
+        account.account_id = format!("acct-{index}");
+        runtime.account(&account);
+    }
+    keyed_state(&config)
+        .execute("UPDATE accounts SET confirmed = 1", [])
+        .unwrap();
+    assert!(runtime.revoke(&rig.supervisor()).await.is_err());
+    assert!(rig.store_key.exists());
+    assert!(state_db(&config).exists());
+}
+
+#[tokio::test]
+async fn failed_account_mirror_write_blocks_revoke_after_reopen() {
+    let dir = TempDir::new().unwrap();
+    let rig = Rig::new();
+    let config = config(dir.path(), "http://127.0.0.1:9");
+    let vault = new_vault();
+    let device = DeviceId(Uuid::new_v4());
+    seal_connector(&vault, &config, device, "token");
+    let runtime = open_runtime(&vault, &config, device);
+    fs::write(&rig.store_key, [0_u8; 32]).unwrap();
+    keyed_state(&config)
+        .execute_batch(
+            "CREATE TRIGGER reject_account BEFORE INSERT ON accounts
+         BEGIN SELECT RAISE(ABORT, 'account write failed'); END;",
+        )
+        .unwrap();
+    runtime.account(&account_state(ConnectorAccountState::Connected));
+    keyed_state(&config)
+        .execute_batch("DROP TRIGGER reject_account")
+        .unwrap();
+    drop(runtime);
+    let reopened = open_runtime(&vault, &config, device);
+    assert!(reopened.revoke(&rig.supervisor()).await.is_err());
+    assert!(rig.store_key.exists());
+    assert!(state_db(&config).exists());
+}
+
+#[tokio::test]
+async fn malformed_confirmed_inventory_blocks_revoke() {
+    let dir = TempDir::new().unwrap();
+    let rig = Rig::new();
+    let config = config(dir.path(), "http://127.0.0.1:9");
+    let vault = new_vault();
+    let device = DeviceId(Uuid::new_v4());
+    seal_connector(&vault, &config, device, "token");
+    let runtime = open_runtime(&vault, &config, device);
+    fs::write(&rig.store_key, [0_u8; 32]).unwrap();
+    keyed_state(&config).execute(
+        "INSERT INTO accounts (network, account_id, body, published, confirmed) VALUES ('x', 'y', '{}', 1, 1)",
+        [],
+    ).unwrap();
+    assert!(runtime.revoke(&rig.supervisor()).await.is_err());
+    assert!(rig.store_key.exists());
+    assert!(state_db(&config).exists());
+}
+
+#[tokio::test]
 async fn a_mirror_read_error_fails_the_revoke_and_keeps_the_key() {
     let dir = TempDir::new().unwrap();
     let rig = Rig::new();
@@ -3038,6 +3700,122 @@ fn a_group_readable_state_directory_is_tightened_before_the_state_opens() {
 }
 
 // ---- status and revoke -----------------------------------------------------------------------
+
+#[tokio::test]
+async fn disconnected_bridge_with_key_and_empty_mirror_cannot_revoke() {
+    let dir = TempDir::new().unwrap();
+    let rig = Rig::new();
+    let config = config(dir.path(), "http://127.0.0.1:9");
+    let vault = new_vault();
+    let device = DeviceId(Uuid::new_v4());
+    seal_connector(&vault, &config, device, "token");
+    let runtime = open_runtime(&vault, &config, device);
+    fs::write(&rig.store_key, [7_u8; 32]).unwrap();
+
+    assert!(runtime.revoke(&rig.supervisor()).await.is_err());
+    assert!(rig.store_key.exists());
+    assert!(state_db(&config).exists());
+}
+
+#[tokio::test]
+async fn missing_bridge_key_with_mirrored_account_cannot_revoke_offline() {
+    let dir = TempDir::new().unwrap();
+    let rig = Rig::new();
+    let config = config(dir.path(), "http://127.0.0.1:9");
+    let vault = new_vault();
+    let device = DeviceId(Uuid::new_v4());
+    seal_connector(&vault, &config, device, "token");
+    let runtime = open_runtime(&vault, &config, device);
+    runtime.account(&account_state(ConnectorAccountState::Connected));
+    keyed_state(&config)
+        .execute("UPDATE accounts SET confirmed = 1", [])
+        .unwrap();
+    assert!(runtime.revoke(&rig.supervisor()).await.is_err());
+    assert!(state_db(&config).exists());
+}
+
+#[tokio::test]
+async fn revoke_refuses_a_tracked_open_login() {
+    let dir = TempDir::new().unwrap();
+    let rig = Rig::new();
+    let config = config(dir.path(), "http://127.0.0.1:9");
+    let vault = new_vault();
+    let device = DeviceId(Uuid::new_v4());
+    seal_connector(&vault, &config, device, "token");
+    let runtime = open_runtime(&vault, &config, device);
+    let bridge = rig.supervisor();
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(Arc::clone(&bridge).run(shutdown.clone()));
+    let _peer = accept_hello(&rig.listener).await;
+    timeout(PEER_WAIT, async {
+        while !bridge.connected() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    bridge.login_start(NETWORK, "qr").await.unwrap();
+    assert!(runtime.revoke(&bridge).await.is_err());
+    assert!(rig.store_key.exists());
+    assert!(state_db(&config).exists());
+    shutdown.cancel();
+    timeout(PEER_WAIT * 3, task).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn dropping_bridge_during_revoke_retains_key_and_unfinished_state() {
+    let dir = TempDir::new().unwrap();
+    let rig = Rig::new();
+    let config = config(dir.path(), "http://127.0.0.1:9");
+    let vault = new_vault();
+    let device = DeviceId(Uuid::new_v4());
+    seal_connector(&vault, &config, device, "token");
+    let runtime = Arc::new(open_runtime(&vault, &config, device));
+    runtime.account(&account_state(ConnectorAccountState::Connected));
+    runtime.account(&second_account_state(ConnectorAccountState::Connected));
+    let bridge = rig.supervisor();
+    let shutdown = CancellationToken::new();
+    let task = tokio::spawn(Arc::clone(&bridge).run(shutdown.clone()));
+    let mut stream = accept_hello(&rig.listener).await;
+    timeout(PEER_WAIT, async {
+        while !bridge.connected() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let revoke = tokio::spawn({
+        let runtime = Arc::clone(&runtime);
+        let bridge = Arc::clone(&bridge);
+        async move { runtime.revoke(&bridge).await }
+    });
+    let first = expect_frame(&mut stream, PEER_WAIT, |body| {
+        matches!(body, Body::Logout(_))
+    })
+    .await;
+    confirm_logout(&mut stream, &first, ACCOUNT).await;
+    expect_frame(&mut stream, PEER_WAIT, |body| {
+        matches!(body, Body::Logout(_))
+    })
+    .await;
+    drop(stream);
+    assert!(timeout(PEER_WAIT, revoke).await.unwrap().unwrap().is_err());
+    assert!(rig.store_key.exists());
+    assert!(state_db(&config).exists());
+    let confirmed: i64 = keyed_state(&config)
+        .query_row(
+            "SELECT COUNT(*) FROM accounts WHERE confirmed=1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        confirmed, 1,
+        "the first correlated confirmation remains committed"
+    );
+    shutdown.cancel();
+    timeout(PEER_WAIT * 3, task).await.unwrap().unwrap();
+}
 
 #[tokio::test]
 async fn an_unconfirmed_logout_keeps_the_key_and_fails_the_revoke() {

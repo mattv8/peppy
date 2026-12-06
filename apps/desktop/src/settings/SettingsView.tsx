@@ -292,8 +292,8 @@ export function SettingsView({
     onPluginRequestHandled?.(pluginRequest.nonce);
   }, [pluginRequest, onPluginRequestHandled]);
   const pluginSettings = plugins.supported && !pluginsLocked ? pluginSettingsSections(plugins.plugins) : [];
-  /** Connected apps is native, self-hosted only (ux.md §7.1). */
-  const connectedAppsVisible = !browserHost && mode === "self-hosted" && typeof bridge.connectors_status === "function";
+  const connectedAppsDistributionAllowed = nativeUpdateHost ? updateDistribution === "direct" : import.meta.env.DEV;
+  const connectedAppsVisible = !browserHost && mode === "self-hosted" && connectedAppsDistributionAllowed && typeof bridge.connectors_status === "function";
   const sections = settingsSections({
     startupSupported: Boolean(desktop?.startupSupported),
     showUpdates, browserHost, hasAccount,
@@ -345,7 +345,9 @@ export function SettingsView({
 
   useEffect(() => {
     if (!requestedSection) return;
-    selectSection(requestedSection);
+    if (requestedSection === "connected-apps" && nativeUpdateHost && mode === "self-hosted" &&
+        typeof bridge.connectors_status === "function" && updateDistribution === undefined) return;
+    selectSection(requestedSection === "connected-apps" && !connectedAppsVisible ? "server" : requestedSection);
     if (requestedSection === "devices") {
       window.setTimeout(() => {
         const addDevice = document.getElementById("devices-add-device") as HTMLButtonElement | null;
@@ -362,7 +364,7 @@ export function SettingsView({
       }, 0);
     }
     onRequestedSectionConsumed?.();
-  }, [onRequestedSectionConsumed, requestedSection, selectSection]);
+  }, [onRequestedSectionConsumed, requestedSection, selectSection, nativeUpdateHost, mode, updateDistribution, connectedAppsVisible]);
 
   useEffect(() => {
     const root = settingsContentRef.current;
@@ -636,7 +638,7 @@ export function SettingsView({
         </> : <HostedAccountSettings sessionScopeId={sessionScopeId} onAccountDeleted={onAccountDeleted} onDeletionCanceled={onDeletionCanceled} />}
       </section>}
       {typingShare !== undefined && <RcsFeaturesSettings typingShare={{ enabled: typingShare, onChange: onTypingShare, error: typingShareError }} />}
-      {connectedAppsVisible && <ConnectedAppsSettings configuredOrigin={configuredOrigin} locked={pluginsLocked} serverOffline={serverOffline} accountReadOnly={accountReadOnly} onOpenDevices={() => selectSection("devices")} signinRequest={connectorSigninRequest} onSigninRequestHandled={onConnectorSigninRequestHandled} />}
+      {connectedAppsVisible && <ConnectedAppsSettings sessionScopeId={sessionScopeId} configuredOrigin={configuredOrigin} locked={pluginsLocked} serverOffline={serverOffline} accountReadOnly={accountReadOnly} onOpenDevices={() => selectSection("devices")} signinRequest={connectorSigninRequest} onSigninRequestHandled={onConnectorSigninRequestHandled} />}
       <PluginsSettings plugins={plugins} locked={pluginsLocked} pluginRequest={pluginRequestState} />
       {plugins.supported && !pluginsLocked && pluginsWithSettings(plugins.plugins).map((plugin) => (
         <PluginSettingsSection

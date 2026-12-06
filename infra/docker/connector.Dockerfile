@@ -41,6 +41,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=rust-build /out/peppy-connector /usr/local/bin/peppy-connector
 COPY --from=bridge-build /out/peppy-connector-bridge /usr/local/bin/peppy-connector-bridge
+# Mount point for the read-only plugin folder in infra/compose/compose.connector.yml.
+RUN mkdir -p /opt/peppy-connector/plugins
 # Numeric IDs match infra/compose/compose.connector.yml: the worker is 10001 and the bridge 10002.
 # Both share group 10100 for the socket and boot-token directories.
 USER 10001:10100
