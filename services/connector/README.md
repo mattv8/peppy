@@ -54,9 +54,9 @@ an explicit nonempty core reference, including when using the local build overla
 
 The worker is published as the signed community image
 `hub.docker.visnovsky.us/library/peppy-connector`, with an immutable `sha-<commit>` tag,
-`edge`, and stable version tags. The WhatsApp image and desktop plugin come from the
-`whatsapp-v*` releases of [mattv8/peppy-plugins](https://github.com/mattv8/peppy-plugins/releases).
-Pin the WhatsApp image by digest using the release notes.
+`edge`, and stable version tags. Network plugins such as WhatsApp run inside its bridge; see
+[Network plugins](#network-plugins). Their packages and the desktop plugins come from the releases of
+[mattv8/peppy-plugins](https://github.com/mattv8/peppy-plugins/releases).
 
 Migrating from `PEPPY_CONNECTOR_IMAGE`: set the core to the independently verified Peppy core
 image, and set the bridge to the previously used image after verifying it. The legacy variable
@@ -243,8 +243,8 @@ store.
 
 The connector image registers only the fake network, a test network with no egress whose sign-in
 completes without a real service. Use it for development and testing, not for real accounts.
-A network module that needs more than the fake network ships in a companion image built `FROM`
-the connector image. The companion replaces only the bridge binary at
+Real networks run as [network plugins](#network-plugins). A network module can also ship in a
+companion image built `FROM` the connector image. The companion replaces only the bridge binary at
 `/usr/local/bin/peppy-connector-bridge`. It keeps the same UID, the same mounts and the
 entrypoint. Point `PEPPY_CONNECTOR_BRIDGE_IMAGE` at the companion digest, not
 `PEPPY_CONNECTOR_CORE_IMAGE`. A companion can replace any binary in its own image; selecting it
