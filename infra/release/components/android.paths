@@ -4,6 +4,7 @@ packages/mobile-design
 infra/compose/verify-android-native.sh
 crates/mobile-bindings
 crates/client-core
+crates/phone-rules
 crates/hosted-client
 crates/hosted-api
 crates/crypto
