@@ -101,6 +101,11 @@ const deferred = <T,>() => {
 
 const renderCard = (plugins: PluginsApi, props: { locked?: boolean; pluginRequest?: PluginSettingsRequest } = {}) => render(<PluginsSettings plugins={plugins} locked={props.locked ?? false} pluginRequest={props.pluginRequest} />);
 /** Opens the Add plugin source menu and picks one source, as the person does. */
+/** The host confirms developer folders are on: the folder sources and the switch are offered. */
+const developerFoldersOn = () => {
+  bridgeMock.bridge.plugins_developer_folders_status = vi.fn(async () => true);
+  bridgeMock.bridge.plugins_set_developer_folders = vi.fn(async enabled => enabled);
+};
 const chooseFrom = (source: "folder" | "zip") => {
   fireEvent.click(document.getElementById("plugins-add") as HTMLElement);
   fireEvent.click(document.getElementById(`plugins-add-${source}`) as HTMLElement);
@@ -641,6 +646,48 @@ describe("PluginsSettings", () => {
     await waitFor(() => expect(plugins.pick).toHaveBeenCalledWith("zip"));
     expect(plugins.pick).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(dialogTitle()).toBe("Add Table tools?"));
+  });
+
+  it("passes folder when Choose folder is picked", async () => {
+    developerFoldersOn();
+    const plugins = fakePlugins();
+    renderCard(plugins);
+    await screen.findByRole("switch", { name: "Run unsigned plugin folders" });
+    chooseFrom("folder");
+    await waitFor(() => expect(plugins.pick).toHaveBeenCalledWith("folder"));
+  });
+
+  it("updates from a folder in details: the details modal closes and consent opens", async () => {
+    developerFoldersOn();
+    const update = preview({
+      kind: "update",
+      requiresApproval: true,
+      manifest: { ...preview().manifest, id: "com.example.notes", name: "Conversation notes", version: "1.3.0", permissions: ["media:read"] },
+      current: { version: "1.2.0", permissions: [], origins: [], contributes: {} },
+    });
+    const plugins = fakePlugins({ pick: vi.fn(async () => update) });
+    renderCard(plugins);
+    await screen.findByRole("switch", { name: "Run unsigned plugin folders" });
+    openDetails("com_example_notes");
+    await waitFor(() => expect(dialogTitle()).toBe("Conversation notes"));
+    fireEvent.click(document.getElementById("plugin-details-update-folder") as HTMLElement);
+    await waitFor(() => expect(dialogTitle()).toBe("Update Conversation notes?"));
+    expect(plugins.pick).toHaveBeenCalledWith("folder");
+    expect(document.querySelectorAll("dialog[open]")).toHaveLength(1);
+  });
+
+  it("ignores Update from folder and ZIP while a link update runs", async () => {
+    developerFoldersOn();
+    const plugins = fakePlugins({ plugins: [linked], fetchUpdate: vi.fn(() => new Promise<InstallPreview | null>(() => undefined)) });
+    renderCard(plugins);
+    await screen.findByRole("switch", { name: "Run unsigned plugin folders" });
+    openDetails("com_example_notes");
+    fireEvent.click(document.getElementById("plugin-details-update") as HTMLElement);
+    await waitFor(() => expect(document.getElementById("plugin-details-update-folder")).toHaveAttribute("aria-disabled", "true"));
+    expect(document.getElementById("plugin-details-update-zip")).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(document.getElementById("plugin-details-update-folder") as HTMLElement);
+    fireEvent.click(document.getElementById("plugin-details-update-zip") as HTMLElement);
+    expect(plugins.pick).not.toHaveBeenCalled();
   });
 
   it("closes the source menu with Escape and returns focus to Add plugin", () => {

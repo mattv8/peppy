@@ -460,7 +460,8 @@ export interface DesktopBridge {
   retryRcsMediaDownload(messageId: string, attachmentIndex: number): Promise<void>;
   /** Desktop plugins: native only. Browser and Mac App Store builds omit these methods. */
   plugins_list?(): Promise<PluginSummary[]>;
-  /** Which phones hold rule sets this desktop wrote, per plugin. Read-only. */
+  /** Which phones hold rule sets this desktop wrote, per plugin. Reading it also retries any phone
+   * withdrawal that is still due, so a call can publish withdrawals. */
   plugin_phone_rules?(): Promise<PluginPhoneRules[]>;
   plugins_developer_folders_status?(): Promise<boolean>;
   plugins_set_developer_folders?(enabled: boolean): Promise<boolean>;

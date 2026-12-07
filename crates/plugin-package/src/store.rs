@@ -98,7 +98,22 @@ struct SealedSuccessor {
 pub enum Approval {
     NotInstalled,
     NotApproved,
-    Approved { manifest: Box<PluginManifest> },
+    /// The verified manifest, and the provenance of the same record it was verified from, so one
+    /// snapshot gives both the grants and how the plugin was authorized.
+    Approved {
+        manifest: Box<PluginManifest>,
+        provenance: InstalledProvenance,
+    },
+}
+
+/// Answers for several plugins and the developer-folder records of the same index read.
+#[derive(Debug, Default)]
+pub struct RegistryBatch {
+    /// One answer per requested id, in order.
+    pub answers: Vec<Result<Approval>>,
+    /// Every record that is a developer folder, whatever its authentication or current state, so a
+    /// host can drain them without trusting any one of them.
+    pub developer_folders: Vec<String>,
 }
 
 /// An installed plugin as the registry records it.
@@ -630,9 +645,27 @@ impl PluginStore {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
+        Ok(self.batch(ids)?.answers)
+    }
+
+    /// `approvals` plus the developer-folder records, from one strict index read. A missing or
+    /// unreadable index is an error for every id, as it is for `approval`.
+    pub fn batch(&self, ids: &[&str]) -> Result<RegistryBatch> {
         let _lock = lock_shared(&self.binding_dir())?;
         let index = self.read_index_strict()?;
-        Ok(ids.iter().map(|id| self.approval_in(&index, id)).collect())
+        let answers = ids.iter().map(|id| self.approval_in(&index, id)).collect();
+        let developer_folders = index
+            .plugins
+            .iter()
+            .filter(|(_, record)| {
+                record.registry.is_none() && record.developer_folder == Some(true)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        Ok(RegistryBatch {
+            answers,
+            developer_folders,
+        })
     }
 
     /// Answers for one plugin from an index that was read in full. Only these states prove "no
@@ -673,6 +706,7 @@ impl PluginStore {
         let package = self.validated_tree(id, record)?;
         Ok(Approval::Approved {
             manifest: Box::new(package.manifest),
+            provenance: provenance_of(record),
         })
     }
 
@@ -699,24 +733,6 @@ impl PluginStore {
             }
             Some(_) => Err(unreadable_entry()),
         }
-    }
-
-    /// Whether the authenticated, current record for `id` is an unsigned developer-folder install.
-    /// The host uses this to withdraw a developer folder's authority when developer folders are off.
-    pub fn developer_folder_installed(&self, id: &str) -> Result<bool> {
-        check_plugin_id(id)?;
-        let _lock = lock_shared(&self.binding_dir())?;
-        let index = self.read_index_strict()?;
-        let Some(record) = index.plugins.get(id) else {
-            return Ok(false);
-        };
-        if record.plugin_id != id
-            || !self.auth.record_is_authentic(record)
-            || !self.is_fresh(id, record)
-        {
-            return Err(unreadable_entry());
-        }
-        Ok(record.registry.is_none() && is_developer_folder_shape(record))
     }
 
     /// The installed files of one approved plugin, verified against the approved tree hash.
@@ -2805,19 +2821,47 @@ mod commit_tests {
     }
 
     #[test]
-    fn developer_folder_installed_answers_only_for_developer_folder_records() {
+    fn batch_names_every_developer_folder_record_and_answers_each_id() {
         let root = tempfile::tempdir().unwrap();
         let sources = tempfile::tempdir().unwrap();
-        let (store, _, _) = store_with_one_plugin(root.path(), sources.path());
-        assert!(
-            !store.developer_folder_installed(ID).unwrap(),
-            "an unsigned folder installed by preview_folder is not a developer folder"
-        );
-        assert!(
-            !store
-                .developer_folder_installed("com.example.absent")
-                .unwrap()
-        );
+        let freshness = Freshness::default();
+        let mut store =
+            PluginStore::open_protected(root.path(), "binding-a", KEY, Box::new(freshness.clone()))
+                .unwrap();
+        let preview = store
+            .preview_developer_folder(&folder(sources.path(), "1.0.0", "dev"))
+            .unwrap();
+        store.install(&preview.preview_id).unwrap();
+        let batch = store.batch(&["com.example.absent", ID]).unwrap();
+        assert_eq!(batch.developer_folders, vec![ID.to_owned()]);
+        assert!(matches!(
+            batch.answers[0],
+            Ok(super::Approval::NotInstalled)
+        ));
+        assert!(matches!(
+            batch.answers[1],
+            Ok(super::Approval::Approved { .. })
+        ));
+    }
+
+    #[test]
+    fn an_approved_developer_folder_reports_its_provenance() {
+        let root = tempfile::tempdir().unwrap();
+        let sources = tempfile::tempdir().unwrap();
+        let freshness = Freshness::default();
+        let mut store =
+            PluginStore::open_protected(root.path(), "binding-a", KEY, Box::new(freshness.clone()))
+                .unwrap();
+        let preview = store
+            .preview_developer_folder(&folder(sources.path(), "1.0.0", "dev"))
+            .unwrap();
+        store.install(&preview.preview_id).unwrap();
+        match store.approval(ID).unwrap() {
+            super::Approval::Approved { provenance, .. } => {
+                assert_eq!(provenance, super::InstalledProvenance::DeveloperFolder);
+            }
+            other => panic!("expected an approved developer folder, got {other:?}"),
+        }
     }
 
     #[test]

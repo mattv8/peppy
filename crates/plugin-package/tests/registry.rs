@@ -301,7 +301,7 @@ fn a_registry_install_is_approved_while_the_registry_says_so() {
     let anchors = ProtectedAnchors::default();
     let (store, _, _, _) = installed_registry(root.path(), &anchors);
     match store.approval("com.example.plugin").unwrap() {
-        peppy_plugin_package::Approval::Approved { manifest } => {
+        peppy_plugin_package::Approval::Approved { manifest, .. } => {
             assert_eq!(manifest.id, "com.example.plugin");
         }
         other => panic!("expected an approved registry install, got {other:?}"),
