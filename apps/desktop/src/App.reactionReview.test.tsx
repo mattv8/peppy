@@ -20,6 +20,24 @@ function stubLayout() {
   });
 }
 
+function stubReactionGeometry(ownTop: number) {
+  vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+    return this.id === "composer-area" ? 100 : 0;
+  });
+  vi.stubGlobal("IntersectionObserver", class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  });
+  const layout = vi.mocked(Element.prototype.getBoundingClientRect);
+  const previousLayout = layout.getMockImplementation()!;
+  layout.mockImplementation(function (this: Element) {
+    if (this.getAttribute("data-reaction-own") === "true") return rectOf(ownTop, ownTop + 30, 20, 80);
+    if (this.hasAttribute("data-reaction-emoji") && !this.hasAttribute("data-reaction-own")) return rectOf(210, 240, 100, 160);
+    return previousLayout.call(this);
+  });
+}
+
 async function openConversation(conversationId: string, otherConversationId?: string) {
   const conversation = fixtureReactionConversations.find((candidate) => candidate.id === conversationId)!;
   snapshot.conversations = [structuredClone(conversation)];
@@ -42,6 +60,20 @@ const keyOpen = (messageId: string) => {
   fireEvent.keyDown(article(messageId), { key: "Enter" });
 };
 
+async function startTextEcho(ownTop: number) {
+  stubReactionGeometry(ownTop);
+  await openConversation("conv-reaction-text");
+  let settle!: (value: { accepted: true; route: "text" }) => void;
+  vi.mocked(bridge.react_to_message!).mockReturnValueOnce(new Promise((resolve) => { settle = resolve; }));
+  keyOpen("reaction-text-incoming");
+  fireEvent.click(document.querySelector('[data-reaction-quick="thumbs-up"]')!);
+  return settle;
+}
+
+function addTextEcho() {
+  snapshot.conversations[0].messages.push({ id: "reaction-new-text", revision: "1", sender: "self", body: "Reacted 👍 to “Running late, start without me”", timestamp: "1788434680000", transport: "sms", status: "queued-local", attachments: [] });
+}
+
 beforeEach(async () => {
   vi.restoreAllMocks();
   snapshot = structuredClone(await fixtureBridge.load_state());
@@ -63,6 +95,7 @@ beforeEach(async () => {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe("finding 1: one submit at a time, on both routes", () => {
@@ -77,16 +110,54 @@ describe("finding 1: one submit at a time, on both routes", () => {
   });
 
   it("keeps exactly one pending own text chip when the outgoing text arrives during the call", async () => {
-    await openConversation("conv-reaction-text");
-    vi.mocked(bridge.react_to_message!).mockReturnValueOnce(new Promise(() => undefined));
-    keyOpen("reaction-text-incoming");
-    fireEvent.click(document.querySelector('[data-reaction-quick="thumbs-up"]')!);
-    snapshot.conversations[0].messages.push({ id: "reaction-new-text", revision: "1", sender: "self", body: "Reacted 👍 to “Running late, start without me”", timestamp: "1788434680000", transport: "sms", status: "queued-local", attachments: [] });
+    await startTextEcho(210);
+    expect(document.querySelectorAll('[data-reaction-badges="reaction-text-incoming"] [data-reaction-own="true"]')).toHaveLength(1);
+    addTextEcho();
     await publish();
     const chips = document.querySelectorAll('[data-reaction-badges="reaction-text-incoming"] [data-reaction-own="true"]');
     expect(chips).toHaveLength(1);
     expect(chips[0]).toHaveAttribute("data-reaction-state", "pending");
     expect(chips[0]).toHaveAttribute("data-reaction-source", "text");
+    expect(document.querySelector('[data-reaction-notice="reaction-new-text"]')).toBeNull();
+  });
+
+  it("keeps a visible outgoing text echo suppressed after its status settles", async () => {
+    const settle = await startTextEcho(210);
+    addTextEcho();
+    await publish();
+    await act(async () => { settle({ accepted: true, route: "text" }); });
+    snapshot.conversations[0].messages = snapshot.conversations[0].messages.map((message) => message.id === "reaction-new-text" ? { ...message, revision: "2", status: "sent" } : message);
+    await publish();
+    const chips = document.querySelectorAll('[data-reaction-badges="reaction-text-incoming"] [data-reaction-own="true"]');
+    expect(chips).toHaveLength(1);
+    expect(chips[0]).toHaveAttribute("data-reaction-state", "sent");
+    expect(document.querySelector('[data-reaction-notice="reaction-new-text"]')).toBeNull();
+  });
+
+  it.each([["offscreen", 810], ["under the composer", 710]])("retains the outgoing text notice when the own chip is %s", async (_description, ownTop) => {
+    await startTextEcho(ownTop);
+    addTextEcho();
+    await publish();
+    expect(document.querySelector('[data-reaction-notice="reaction-new-text"]')).not.toBeNull();
+  });
+
+  it("does not suppress another actor's same-emoji reaction", async () => {
+    await startTextEcho(210);
+    addTextEcho();
+    snapshot.conversations[0].messages.push({ id: "reaction-other-text", revision: "1", sender: "other", body: "Reacted 👍 to “Running late, start without me”", timestamp: "1788434681000", transport: "sms", attachments: [] });
+    await publish();
+    expect(document.querySelector('[data-reaction-notice="reaction-other-text"]')).not.toBeNull();
+    expect(document.querySelector('[data-reaction-notice="reaction-new-text"]')).toBeNull();
+  });
+
+  it("restores a hidden text notice when its send fails", async () => {
+    await startTextEcho(210);
+    addTextEcho();
+    await publish();
+    expect(document.querySelector('[data-reaction-notice="reaction-new-text"]')).toBeNull();
+    snapshot.conversations[0].messages = snapshot.conversations[0].messages.map((message) => message.id === "reaction-new-text" ? { ...message, revision: "2", status: "failed-confirmed" } : message);
+    await publish();
+    expect(document.querySelector('[data-reaction-notice="reaction-new-text"]')).not.toBeNull();
   });
 
   it("does not announce when an accepted text overlay clears", async () => {

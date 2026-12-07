@@ -205,7 +205,7 @@ import { consolidateBurstMeta, type BurstTimelineEntry, type ConsolidatableStatu
 import { ReplyContext } from "./replies/ReplyContext";
 import { replyCounterPrefix } from "./replies/excerpt";
 import { NO_REPLY_SCOPE, replyBelongsTo, replyLineExcerpt, replySubject, replyTargetFrom, replyTargetsIn, type ReplyScope } from "./replies/replyTarget";
-import { createSeenReactionLedger, linkReactions, locateReactionTarget, mergeReactions, NO_REACTIONS, ReactionAnnouncer, ReactionBadges, ReactionNotice, useSeenBadges, useShowReactions, type ActorName, type MergedReactionBadge, type OwnChipState, type ReactionNoticeInfo, type ReactionTargetResult, type SeenReactionLedger } from "./reactions";
+import { createSeenReactionLedger, linkReactions, locateReactionTarget, mergeReactions, NO_REACTIONS, ownTextChipKey, ReactionAnnouncer, ReactionBadges, ReactionNotice, useSeenBadges, useShowReactions, type ActorName, type MergedReactionBadge, type OwnChipState, type ReactionNoticeInfo, type ReactionTargetResult, type SeenReactionLedger } from "./reactions";
 import { type Announcement, isReactionEligible, MessageReactionLayer, type MessagePluginActions, NO_ANNOUNCEMENT, nativeSelection, REACTION_HINT_IDS, replyAvailable } from "./reactions/ReactionLayer";
 import { pickAnnouncement, REFUSAL_COPY, requestAnnouncement, type RequestSnapshot, UNREACHABLE_COPY } from "./reactions/announcements";
 import type { ReactionSubmitView } from "@peppy/desktop-ui/bridge-contracts";
@@ -1334,12 +1334,26 @@ function MessageList({
       return next;
     });
   }, [conversation?.messages]);
-  const chipRef = useSeenBadges({
+  const committedTail = useRef<string | undefined>(undefined);
+  const liveMessages = !loading && !historyHidden && !detachedHistory && conversation ? conversation.messages : undefined;
+  const priorTailIndex = committedTail.current && liveMessages
+    ? liveMessages.findIndex((message) => message.id === committedTail.current) : -1;
+  const prepaintOwnTextBadges = priorTailIndex < 0 ? [] : (liveMessages ?? []).slice(priorTailIndex + 1).flatMap((message) => {
+    const notice = reactions.notices.get(message.id);
+    if (message.sender !== "self" || notice?.action !== "add" || !notice.targetId) return [];
+    const badge = reactions.badges.get(notice.targetId)?.find((candidate) => candidate.emoji === notice.emoji && candidate.reactionIds.includes(message.id));
+    return badge ? [{ key: ownTextChipKey(notice.targetId, notice.emoji), reactionIds: [message.id] }] : [];
+  });
+  useLayoutEffect(() => {
+    committedTail.current = liveMessages?.at(-1)?.id;
+  });
+  const { register: chipRef, visibleOwnTextReactionIds } = useSeenBadges({
     ...badgeObservation,
     badges: [...reactions.badges].flatMap(([id, badges]) => badges.map(badge => ({ key: JSON.stringify([id, badge.emoji]), reactionIds: badge.reactionIds }))),
+    prepaintOwnTextBadges,
   });
   const suppressed = new Set(conversation?.messages.filter(message => reactions.notices.has(message.id)
-    && (seenReactions.has(conversation.id, message.id) || pendingSeenReactionIds.has(message.id)) && !showsReactionNoticeMeta(message)
+    && (seenReactions.has(conversation.id, message.id) || pendingSeenReactionIds.has(message.id) || visibleOwnTextReactionIds.has(message.id)) && !showsReactionNoticeMeta(message)
     && pendingReactionId !== message.id && reactionFeedback?.reactionId !== message.id
     && searchTargetId !== message.id && focusedNoticeId !== message.id).map(message => message.id));
   if (loading || historyHidden)
