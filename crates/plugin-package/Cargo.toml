@@ -14,7 +14,7 @@ hex.workspace = true
 hmac.workspace = true
 peppy-plugin-api.workspace = true
 peppy-plugin-identity.workspace = true
-peppy-plugin-signature = { path = "../plugin-signature" }
+peppy-plugin-signature.workspace = true
 rand.workspace = true
 semver.workspace = true
 serde.workspace = true

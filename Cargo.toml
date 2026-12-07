@@ -30,6 +30,7 @@ peppy-plugin-api = { path = "crates/plugin-api", version = "0.1.0" }
 peppy-plugin-identity = { path = "crates/plugin-identity", version = "0.1.0" }
 peppy-plugin-package = { path = "crates/plugin-package", version = "0.1.0" }
 peppy-plugin-runtime = { path = "crates/plugin-runtime", version = "0.1.0" }
+peppy-plugin-signature = { path = "crates/plugin-signature", version = "0.1.0" }
 peppy-protocol = { path = "crates/protocol", version = "0.1.0" }
 peppy-tester-crypto = { path = "crates/tester-crypto", version = "0.1.0" }
 peppy-worker-custody = { path = "crates/worker-custody", version = "0.1.0" }

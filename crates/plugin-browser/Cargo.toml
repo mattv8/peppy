@@ -10,7 +10,7 @@ publish = false
 peppy-plugin-api.workspace = true
 peppy-plugin-package.workspace = true
 peppy-plugin-runtime = { workspace = true, features = ["browser-engine"] }
-peppy-plugin-signature = { path = "../plugin-signature" }
+peppy-plugin-signature.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
