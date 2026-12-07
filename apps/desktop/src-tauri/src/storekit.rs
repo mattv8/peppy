@@ -222,7 +222,7 @@ mod platform {
 }
 
 #[cfg(target_os = "macos")]
-#[allow(unused_imports)] // S2 consumes this facade after its module lands.
+#[allow(unused_imports)]
 pub use platform::*;
 
 #[cfg(not(target_os = "macos"))]
