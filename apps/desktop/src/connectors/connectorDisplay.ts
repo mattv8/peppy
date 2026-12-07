@@ -46,7 +46,7 @@ export const accountKey = (accountId: string): string => accountId.replace(/[^A-
 export function accountBadge(state: ConnectorAccountState): { label: string; tone?: Tone } {
   switch (state) {
     case "connected": return { label: "Connected", tone: "success" };
-    case "connecting": return { label: "Connecting", tone: "warning" };
+    case "connecting": return { label: "Reconnecting", tone: "warning" };
     case "bad_credentials": return { label: "Needs sign-in", tone: "warning" };
     case "logged_out": return { label: "Signed out" };
     case "paused": return { label: "Paused" };
@@ -55,7 +55,7 @@ export function accountBadge(state: ConnectorAccountState): { label: string; ton
 
 export function accountDetail(state: ConnectorAccountState, networkName: string): string | undefined {
   switch (state) {
-    case "connecting": return `Reconnecting to ${networkName}…`;
+    case "connecting": return `Reconnecting to ${networkName}… You don't need to sign in again.`;
     case "bad_credentials": return `${networkName} signed this account out. Sign in again to keep it updating.`;
     case "logged_out": return "Its conversations stay in Peppy but don't update.";
     case "paused": return "Paused while this account is read-only.";
@@ -111,6 +111,8 @@ export function failureCopy(code: string, networkName: string): { title: string;
     case "already_signed_in": return { title: "This account is already connected", detail: "You can close this window." };
     case "unavailable": return { title: `${networkName} isn't reachable right now`, detail: "Try again in a few minutes." };
     case "rate_limited": return { title: "Too many tries", detail: "Wait a minute, then try again." };
+    case "at_capacity":
+    case "connector_at_capacity": return { title: "Connected apps are full right now", detail: "Try again later. Your other accounts keep syncing." };
     default: return { title: "Sign-in didn't finish", detail: "Try again. If it keeps failing, ask the person who runs your server to check the connector." };
   }
 }

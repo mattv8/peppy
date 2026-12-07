@@ -189,6 +189,8 @@
     "allow-clear-diagnostics-log",
     "allow-export-diagnostics-log",
     "allow-plugins-list",
+    "allow-plugins-developer-folders-status",
+    "allow-plugins-set-developer-folders",
     "allow-plugin-pick-package",
     "allow-plugin-install",
     "allow-plugin-set-enabled",

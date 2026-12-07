@@ -35,7 +35,7 @@ const MAX_WRITE_BYTES: u32 = 4 * 1024;
 
 /// Per-plugin store state. The `ctx` is replaced at the start of every guest call.
 pub(crate) struct HostState {
-    pub dispatcher: Arc<dyn HostDispatcher>,
+    dispatcher: Option<Arc<dyn HostDispatcher>>,
     pub ctx: CallContext,
     /// Cleared when the sandbox is torn down, so its queued host calls are skipped.
     pub alive: Arc<AtomicBool>,
@@ -50,6 +50,19 @@ pub(crate) struct HostState {
 impl HostState {
     pub fn new(
         dispatcher: Arc<dyn HostDispatcher>,
+        ctx: CallContext,
+        alive: Arc<AtomicBool>,
+    ) -> Self {
+        Self::with_dispatcher(Some(dispatcher), ctx, alive)
+    }
+
+    #[cfg(any(test, feature = "browser-engine", target_os = "emscripten"))]
+    pub(crate) fn for_browser(ctx: CallContext) -> Self {
+        Self::with_dispatcher(None, ctx, Arc::new(AtomicBool::new(true)))
+    }
+
+    fn with_dispatcher(
+        dispatcher: Option<Arc<dyn HostDispatcher>>,
         ctx: CallContext,
         alive: Arc<AtomicBool>,
     ) -> Self {
@@ -153,6 +166,76 @@ struct HostRequest {
     args: Value,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ReplyBuffer {
+    pointer: u32,
+    capacity: u32,
+}
+
+#[cfg(any(test, feature = "browser-engine", target_os = "emscripten"))]
+#[derive(Debug)]
+pub(crate) struct StorageGetTrap {
+    pub(crate) key: String,
+    buffer: ReplyBuffer,
+}
+
+#[cfg(any(test, feature = "browser-engine", target_os = "emscripten"))]
+impl fmt::Display for StorageGetTrap {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("browser storage read")
+    }
+}
+
+#[cfg(any(test, feature = "browser-engine", target_os = "emscripten"))]
+impl wasmi::errors::HostError for StorageGetTrap {}
+
+#[cfg(any(test, feature = "browser-engine", target_os = "emscripten"))]
+fn suspend_storage_get(
+    request: HostRequest,
+    buffer: ReplyBuffer,
+) -> Result<Option<Vec<u8>>, wasmi::Error> {
+    use peppy_plugin_api::StorageKeyArgs;
+
+    if request.method != "storage.get" {
+        return Ok(Some(encode_response(Err(unavailable(
+            "host call not available",
+        )))));
+    }
+    if request.args.is_object()
+        && let Ok(StorageKeyArgs { key }) = serde_json::from_value(request.args)
+        && (1..=128).contains(&key.len())
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
+    {
+        return Err(wasmi::Error::host(StorageGetTrap { key, buffer }));
+    }
+    Ok(Some(encode_response(Err(HostError {
+        code: HostErrorCode::InvalidArgs,
+        message: "storage key is invalid".to_owned(),
+    }))))
+}
+
+#[cfg(any(test, feature = "browser-engine", target_os = "emscripten"))]
+pub(crate) fn complete_storage_get(
+    store: &mut wasmi::Store<HostState>,
+    request: &StorageGetTrap,
+    result: Result<Option<Value>, HostError>,
+) -> i32 {
+    let response = encode_response(result.map(|value| json!({ "value": value })));
+    if response.len() > request.buffer.capacity as usize {
+        store.data_mut().pending = Some(response);
+        return -1;
+    }
+    let Some(memory) = store.data().memory else {
+        return -2;
+    };
+    match memory.write(store, request.buffer.pointer as usize, &response) {
+        Ok(()) => i32::try_from(response.len()).unwrap_or(-2),
+        Err(_) => -2,
+    }
+}
+
 /// The guest's wait ended at the call deadline. Raised as a trap; the sandbox classifies it as a
 /// timeout because `HostState::timed_out` is set.
 #[derive(Debug)]
@@ -196,22 +279,28 @@ fn host_call(
     {
         return Ok(-2);
     }
-    let Some(response) = dispatch_request(&mut caller, &request)? else {
+    let buffer = ReplyBuffer {
+        pointer: out_ptr,
+        capacity: out_cap,
+    };
+    let Some(response) = dispatch_request(&mut caller, &request, buffer)? else {
         return Ok(-2);
     };
-    if response.len() <= out_cap as usize {
-        Ok(write_response(&mut caller, out_ptr, &response))
+    if response.len() <= buffer.capacity as usize {
+        Ok(write_response(&mut caller, buffer.pointer, &response))
     } else {
         caller.data_mut().pending = Some(response);
         Ok(-1)
     }
 }
 
-/// Queues one request on the host executor and waits for its answer until the call's deadline.
-/// `Ok(None)` means the call has no deadline; `Err` is the deadline trap.
+/// Runs one native request up to the call deadline, or suspends a typed browser request.
+/// `Ok(None)` means no host answer is available; a trap suspends or ends the call.
 fn dispatch_request(
     caller: &mut Caller<'_, HostState>,
     request: &[u8],
+    #[cfg(any(test, feature = "browser-engine", target_os = "emscripten"))] buffer: ReplyBuffer,
+    #[cfg(not(any(test, feature = "browser-engine", target_os = "emscripten")))] _: ReplyBuffer,
 ) -> Result<Option<Vec<u8>>, wasmi::Error> {
     let Some(deadline) = caller.data().deadline else {
         return Ok(None);
@@ -220,17 +309,23 @@ fn dispatch_request(
         return Err(deadline_passed(caller));
     }
     let encoded = match serde_json::from_slice::<HostRequest>(request) {
-        Ok(HostRequest { method, args }) => {
+        Ok(request) => {
+            let state = caller.data();
+            let Some(dispatcher) = state.dispatcher.as_ref() else {
+                #[cfg(any(test, feature = "browser-engine", target_os = "emscripten"))]
+                return suspend_storage_get(request, buffer);
+                #[cfg(not(any(test, feature = "browser-engine", target_os = "emscripten")))]
+                return Ok(None);
+            };
             let cancelled = Arc::new(AtomicBool::new(false));
             let (reply, answer) = mpsc::sync_channel(1);
-            let state = caller.data();
             let job = HostJob {
                 sandbox_alive: Arc::clone(&state.alive),
                 cancelled: Arc::clone(&cancelled),
-                dispatcher: Arc::clone(&state.dispatcher),
+                dispatcher: Arc::clone(dispatcher),
                 ctx: state.ctx.clone(),
-                method,
-                args,
+                method: request.method,
+                args: request.args,
                 deadline,
                 reply,
             };

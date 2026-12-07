@@ -6,9 +6,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
-	"log"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 
@@ -44,19 +42,18 @@ func (s *pluginAccounts) PromotionOwner(networkID, accountID string) (string, bo
 
 type pluginAccounts struct {
 	*accountStore
-	legacyDir      string
 	operations     sync.Mutex
 	owners         map[string]string
 	afterPromotion func() error
 }
 
 // OpenPluginAccounts prepares a plugin's account directory.
-func OpenPluginAccounts(dir, legacyDir string, k *Keyring) (PluginAccounts, error) {
+func OpenPluginAccounts(dir string, k *Keyring) (PluginAccounts, error) {
 	accounts, err := OpenAccounts(dir, k)
 	if err != nil {
 		return nil, err
 	}
-	return &pluginAccounts{accountStore: accounts.(*accountStore), legacyDir: legacyDir, owners: make(map[string]string)}, nil
+	return &pluginAccounts{accountStore: accounts.(*accountStore), owners: make(map[string]string)}, nil
 }
 
 func (s *pluginAccounts) OpenAccount(context.Context, string, string) (*sql.DB, error) {
@@ -90,11 +87,6 @@ func (s *pluginAccounts) lease(ctx context.Context, kind, networkID, id string) 
 		return network.DatabaseLease{}, err
 	}
 	path := s.dbPath(kind, networkID, id)
-	if kind == accountKind {
-		if err := s.migrate(path); err != nil {
-			return network.DatabaseLease{}, err
-		}
-	}
 	var key []byte
 	var err error
 	if kind == accountKind {
@@ -173,15 +165,7 @@ func (s *pluginAccounts) DeleteAccount(_ context.Context, networkID, accountID s
 	}
 	path := s.dbPath(accountKind, networkID, accountID)
 	delete(s.owners, path)
-	errs := []error{s.closeHandleLocked(path), removeDB(path), syncDir(s.dir)}
-	if s.legacyDir != "" && filepath.Clean(s.legacyDir) != filepath.Clean(s.dir) {
-		legacy := filepath.Join(s.legacyDir, filepath.Base(path))
-		errs = append(errs, removeDB(legacy))
-		if err := syncDir(s.legacyDir); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
+	return errors.Join(s.closeHandleLocked(path), removeDB(path), syncDir(s.dir))
 }
 
 func (s *pluginAccounts) PromotePending(ctx context.Context, networkID, loginID, accountID string) error {
@@ -195,15 +179,6 @@ func (s *pluginAccounts) PromotePending(ctx context.Context, networkID, loginID,
 	}
 	if err := checkIDs(networkID, loginID, accountID); err != nil {
 		return err
-	}
-	if s.legacyDir != "" && filepath.Clean(s.legacyDir) != filepath.Clean(s.dir) {
-		path := s.dbPath(accountKind, networkID, accountID)
-		legacy := filepath.Join(s.legacyDir, filepath.Base(path))
-		if _, err := os.Stat(legacy); err == nil {
-			return ErrAccountExists
-		} else if !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
 	}
 	pendingPath := s.dbPath(pendingKind, networkID, loginID)
 	accountPath := s.dbPath(accountKind, networkID, accountID)
@@ -271,52 +246,4 @@ func (s *pluginAccounts) Close() error {
 	s.operations.Lock()
 	defer s.operations.Unlock()
 	return s.accountStore.Close()
-}
-
-func (s *pluginAccounts) migrate(path string) error {
-	if _, err := os.Stat(path); err == nil {
-		return nil
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	if s.legacyDir == "" || filepath.Clean(s.legacyDir) == filepath.Clean(s.dir) {
-		return nil
-	}
-	old := filepath.Join(s.legacyDir, filepath.Base(path))
-	if _, err := os.Stat(old); errors.Is(err, fs.ErrNotExist) {
-		return nil
-	} else if err != nil {
-		return err
-	}
-	count := 0
-	for _, suffix := range []string{"-wal", "-shm", "-journal", ""} {
-		if suffix != "" {
-			if _, err := os.Stat(path + suffix); err == nil {
-				if _, err := os.Stat(old + suffix); err == nil {
-					return errors.New("store: conflicting migration sidecars")
-				} else if !errors.Is(err, fs.ErrNotExist) {
-					return err
-				}
-				continue
-			} else if !errors.Is(err, fs.ErrNotExist) {
-				return err
-			}
-		}
-		if err := os.Rename(old+suffix, path+suffix); errors.Is(err, fs.ErrNotExist) && suffix != "" {
-			continue
-		} else if err != nil {
-			return err
-		}
-		count++
-		if suffix != "" {
-			if err := errors.Join(syncDir(s.legacyDir), syncDir(s.dir)); err != nil {
-				return err
-			}
-		}
-	}
-	if err := errors.Join(syncDir(s.legacyDir), syncDir(s.dir)); err != nil {
-		return err
-	}
-	log.Printf("store: migrated %d account files", count)
-	return nil
 }

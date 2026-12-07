@@ -6,9 +6,30 @@ import { type BrowserUnlockResult, type RememberOutcome } from "./remembered-unl
 const ROOT = "/peppy";
 const MAX_PLAINTEXT_MEDIA_BYTES = 32 * 1024 * 1024;
 const MAX_CIPHERTEXT_MEDIA_BYTES = 33 * 1024 * 1024;
+const MAX_PLUGIN_ARCHIVE_BYTES = 32 * 1024 * 1024;
+const MAX_PLUGIN_ARCHIVE_CIPHERTEXT_BYTES = 33 * 1024 * 1024;
 const MAX_PREVIEW_URL_BYTES = 2 * 1024 * 1024;
 const CIPHER_FILE = /^client\.db\.media\/cipher\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.ppss$/;
 const REMEMBERED_UNLOCK_BOOT_TIMEOUT_MS = 3_000;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const PLUGIN_ID = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/;
+const OFFICIAL_PLUGIN_ID = "pro.peppy.whatsapp";
+type ArchiveSigning = { signature: string; signer: string; publisherKey: string | null };
+
+function hasExactOwnFields(value: unknown, fields: readonly string[]): boolean {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const keys = Reflect.ownKeys(value);
+  return keys.length === fields.length && fields.every(field => Object.prototype.hasOwnProperty.call(value, field));
+}
+
+function archiveSigning(pluginId: string, value: unknown): ArchiveSigning | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const { signature, signer, publisherKey } = value as Record<string, unknown>;
+  if (typeof signature !== "string" || signature.length === 0 || signature.length > 128 || new TextEncoder().encode(signature).byteLength > 128 ||
+    typeof signer !== "string" || !/^[0-9a-f]{64}$/.test(signer) ||
+    (pluginId === OFFICIAL_PLUGIN_ID ? publisherKey !== null : typeof publisherKey !== "string" || publisherKey.length === 0 || publisherKey.length > 4096 || new TextEncoder().encode(publisherKey).byteLength > 4096)) return undefined;
+  return { signature, signer, publisherKey: publisherKey as string | null };
+}
 
 export type BrowserSessionPhase = "unenrolled" | "locked" | "ready" | "closed";
 export type BrowserPublicIdentity = { role: "owner" | "device" | "gateway" };
@@ -266,6 +287,149 @@ export class BrowserSession {
       return result.value;
     } catch (error: unknown) {
       this.applyHandledCheckpoint(checkpoint, error);
+      throw error;
+    }
+  }
+
+  /** Worker-private storage primitive; it is not an installation authorization. */
+  public async storePluginArchive(input: { pluginId: string; sha256: string; bytes: Uint8Array; signing: ArchiveSigning }): Promise<{ installId: string; objectId: string; ciphertextBytes: number }> {
+    this.requireReady();
+    const { pluginId, sha256, bytes: source } = input;
+    const signing = archiveSigning(pluginId, input.signing);
+    if (typeof pluginId !== "string" || pluginId.length > 100 || !PLUGIN_ID.test(pluginId) ||
+      typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256) ||
+      !(source instanceof Uint8Array) || source.byteLength === 0 || source.byteLength > MAX_PLUGIN_ARCHIVE_BYTES || !signing) {
+      throw new BrowserSessionError("cancelled");
+    }
+    const slot = crypto.randomUUID();
+    const inputPath = `${ROOT}/plugin-archive-input/${slot}.zip`;
+    const outputPath = `${ROOT}/plugin-archive-output/${slot}.ppss`;
+    const bytes = new Uint8Array(source);
+    let checkpoint: CheckpointInput | undefined;
+    let archive: { id: string; ciphertext: Uint8Array; retainedIds: string[] } | undefined;
+    try {
+      const result = await this.runtime.mutate({
+        invoke: async () => {
+          this.throwIfAborted(undefined);
+          this.requireReady();
+          let inputOwned = false;
+          let outputOwned = false;
+          try {
+            for (const name of ["plugin-archive-input", "plugin-archive-output"]) {
+              const directory = `${ROOT}/${name}`;
+              if (!this.options.filesystem.readdir(ROOT).includes(name)) this.options.filesystem.mkdir(directory);
+              const stat = this.options.filesystem.lstat(directory);
+              if (this.options.filesystem.isLink(stat.mode) || !this.options.filesystem.isDir(stat.mode)) throw new CheckpointError("invalid-checkpoint");
+            }
+            if (this.options.filesystem.readdir(`${ROOT}/plugin-archive-input`).includes(`${slot}.zip`) ||
+              this.options.filesystem.readdir(`${ROOT}/plugin-archive-output`).includes(`${slot}.ppss`)) throw new CheckpointError("invalid-checkpoint");
+            inputOwned = true;
+            outputOwned = true;
+            this.options.filesystem.writeFile(inputPath, bytes);
+            const value = await this.options.core.invoke({ command: "_worker_store_plugin_archive", args: { slot, pluginId, sha256, signing } });
+            if (typeof value !== "object" || value === null || Array.isArray(value)) throw new CheckpointError("invalid-checkpoint");
+            const { installId, objectId, ciphertextBytes, retainedIds } = value as Record<string, unknown>;
+            if (typeof installId !== "string" || !UUID.test(installId) || typeof objectId !== "string" || !UUID.test(objectId) ||
+              typeof ciphertextBytes !== "number" || !Number.isSafeInteger(ciphertextBytes) || ciphertextBytes <= 0 || ciphertextBytes > MAX_PLUGIN_ARCHIVE_CIPHERTEXT_BYTES ||
+              !Array.isArray(retainedIds) || retainedIds.some(id => typeof id !== "string" || !UUID.test(id)) ||
+              new Set(retainedIds).size !== retainedIds.length || retainedIds.includes(objectId) || retainedIds.length >= 8) throw new CheckpointError("invalid-checkpoint");
+            const before = this.options.filesystem.lstat(outputPath);
+            if (this.options.filesystem.isLink(before.mode) || !this.options.filesystem.isFile(before.mode) || before.size !== ciphertextBytes) throw new CheckpointError("invalid-checkpoint");
+            const ciphertext = new Uint8Array(this.options.filesystem.readFile(outputPath));
+            const after = this.options.filesystem.lstat(outputPath);
+            if (this.options.filesystem.isLink(after.mode) || !this.options.filesystem.isFile(after.mode) || after.size !== ciphertextBytes || ciphertext.byteLength !== ciphertextBytes) throw new CheckpointError("invalid-checkpoint");
+            archive = { id: objectId, ciphertext, retainedIds };
+            return { installId, objectId, ciphertextBytes };
+          } finally {
+            try {
+              if (inputOwned) cleanupArchiveSlot(this.options.filesystem, "plugin-archive-input", `${slot}.zip`);
+            } finally {
+              if (outputOwned) cleanupArchiveSlot(this.options.filesystem, "plugin-archive-output", `${slot}.ppss`);
+            }
+          }
+        },
+        capture: async generation => {
+          checkpoint = await this.capture(generation);
+          if (archive) checkpoint.pluginArchives = { added: [{ id: archive.id, ciphertext: archive.ciphertext }], retainedIds: archive.retainedIds };
+          return checkpoint;
+        },
+      });
+      this.applyCheckpoint(checkpoint, result.generation);
+      this.throwIfAborted(undefined);
+      this.requireReady();
+      return result.value;
+    } catch (error: unknown) {
+      this.applyHandledCheckpoint(checkpoint, error);
+      throw error;
+    } finally {
+      bytes.fill(0);
+    }
+  }
+
+  /** Worker-only authenticated storage read, not a publisher trust decision. */
+  public async openPluginArchive(input: { installId: string; objectId: string }): Promise<{ bytes: Uint8Array; sha256: string; pluginId: string; signing: ArchiveSigning }> {
+    this.requireReady();
+    const { installId, objectId } = input;
+    if (typeof installId !== "string" || !UUID.test(installId) || typeof objectId !== "string" || !UUID.test(objectId)) throw new BrowserSessionError("cancelled");
+    let plaintext: Uint8Array | undefined;
+    try {
+      const result = await this.runtime.read(async () => {
+        if (this.lifetime.signal.aborted) return undefined;
+        this.requireReady();
+        const ciphertext = await this.options.checkpoint.readPluginArchive(objectId, this.generationValue);
+        if (this.lifetime.signal.aborted) return undefined;
+        this.requireReady();
+        if (ciphertext.byteLength === 0 || ciphertext.byteLength > MAX_PLUGIN_ARCHIVE_CIPHERTEXT_BYTES) throw new CheckpointError("invalid-checkpoint");
+        const slot = crypto.randomUUID();
+        const inputDirectory = "plugin-archive-sealed-input";
+        const outputDirectory = "plugin-archive-checked-output";
+        const inputName = `${slot}.ppss`;
+        const outputName = `${slot}.zip`;
+        let owned = false;
+        try {
+          for (const name of [inputDirectory, outputDirectory]) {
+            const path = `${ROOT}/${name}`;
+            if (!this.options.filesystem.readdir(ROOT).includes(name)) this.options.filesystem.mkdir(path);
+            const stat = this.options.filesystem.lstat(path);
+            if (this.options.filesystem.isLink(stat.mode) || !this.options.filesystem.isDir(stat.mode)) throw new CheckpointError("invalid-checkpoint");
+          }
+          if (this.options.filesystem.readdir(`${ROOT}/${inputDirectory}`).includes(inputName) ||
+            this.options.filesystem.readdir(`${ROOT}/${outputDirectory}`).includes(outputName)) throw new CheckpointError("invalid-checkpoint");
+          owned = true;
+          this.options.filesystem.writeFile(`${ROOT}/${inputDirectory}/${inputName}`, ciphertext);
+          const value = await this.options.core.invoke({ command: "_worker_open_plugin_archive", args: { slot, installId, objectId } });
+          if (this.lifetime.signal.aborted) return undefined;
+          this.requireReady();
+          if (!hasExactOwnFields(value, ["plaintextBytes", "sha256", "pluginId", "signing"])) throw new CheckpointError("invalid-checkpoint");
+          const { plaintextBytes, sha256, pluginId, signing: evidence } = value as Record<string, unknown>;
+          const signing = typeof pluginId === "string" && hasExactOwnFields(evidence, ["signature", "signer", "publisherKey"]) ? archiveSigning(pluginId, evidence) : undefined;
+          if (typeof plaintextBytes !== "number" || !Number.isSafeInteger(plaintextBytes) || plaintextBytes <= 0 || plaintextBytes > MAX_PLUGIN_ARCHIVE_BYTES ||
+            typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256) ||
+            typeof pluginId !== "string" || pluginId.length > 100 || !PLUGIN_ID.test(pluginId) || !signing) throw new CheckpointError("invalid-checkpoint");
+          const directoryStat = this.options.filesystem.lstat(`${ROOT}/${outputDirectory}`);
+          if (this.options.filesystem.isLink(directoryStat.mode) || !this.options.filesystem.isDir(directoryStat.mode)) throw new CheckpointError("invalid-checkpoint");
+          const outputPath = `${ROOT}/${outputDirectory}/${outputName}`;
+          const before = this.options.filesystem.lstat(outputPath);
+          if (this.options.filesystem.isLink(before.mode) || !this.options.filesystem.isFile(before.mode) || before.size !== plaintextBytes) throw new CheckpointError("invalid-checkpoint");
+          const temporary = this.options.filesystem.readFile(outputPath);
+          try { plaintext = new Uint8Array(temporary); }
+          finally { temporary.fill(0); }
+          const after = this.options.filesystem.lstat(outputPath);
+          if (this.options.filesystem.isLink(after.mode) || !this.options.filesystem.isFile(after.mode) || after.size !== plaintextBytes || plaintext.byteLength !== plaintextBytes) throw new CheckpointError("invalid-checkpoint");
+          return { bytes: plaintext, sha256, pluginId, signing };
+        } finally {
+          if (owned) {
+            try { cleanupArchiveSlot(this.options.filesystem, inputDirectory, inputName); }
+            finally { cleanupArchiveSlot(this.options.filesystem, outputDirectory, outputName); }
+          }
+        }
+      });
+      this.throwIfAborted(undefined);
+      this.requireReady();
+      if (!result) throw new BrowserSessionError("cancelled");
+      return result;
+    } catch (error: unknown) {
+      plaintext?.fill(0);
       throw error;
     }
   }
@@ -677,6 +841,13 @@ function decodeWrappedIdentity(bytes: Uint8Array): string {
 
 function asError(error: unknown): Error {
   return error instanceof Error ? error : new BrowserCoreError("core-error");
+}
+
+function cleanupArchiveSlot(fs: EmscriptenFilesystem, directory: string, name: string): void {
+  const path = `${ROOT}/${directory}`;
+  const stat = fs.lstat(path);
+  if (fs.isLink(stat.mode) || !fs.isDir(stat.mode)) throw new CheckpointError("invalid-checkpoint");
+  if (fs.readdir(path).includes(name)) fs.unlink(`${path}/${name}`);
 }
 
 function draftAttachmentIds(value: CoreResult): string[] {

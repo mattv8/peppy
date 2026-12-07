@@ -278,7 +278,13 @@ impl Client {
 }
 
 fn compactable(wire: &[u8]) -> bool {
-    parse_wire(wire).is_some_and(|e| e.compaction.is_some())
+    parse_wire(wire).is_some_and(|e| {
+        e.compaction.is_some()
+            && !e
+                .origin_tag
+                .as_ref()
+                .is_some_and(peppy_protocol::is_publisher_pin_origin_tag)
+    })
 }
 
 /// `finish_snapshot` hook (same transaction). A newly published generation makes every older
@@ -341,6 +347,13 @@ pub(crate) fn retain(
     let Some(envelope) = parse_wire(wire) else {
         return Ok(());
     };
+    if envelope
+        .origin_tag
+        .as_ref()
+        .is_some_and(peppy_protocol::is_publisher_pin_origin_tag)
+    {
+        return Ok(());
+    }
     if envelope.compaction.is_some() {
         let inserted = conn.execute(
             "INSERT OR IGNORE INTO projection_retained(generation,cursor) VALUES(?,?)",
@@ -653,7 +666,7 @@ pub(crate) fn advance(
         }
         let payload = match open_payload(ctx, &envelope) {
             Ok(Opened::Payload(payload)) => Some(payload),
-            Ok(Opened::UnknownEvent) => None,
+            Ok(Opened::UnknownEvent | Opened::PublisherPin(_)) => None,
             Err(reason) => {
                 fail(conn, generation, reason.code())?;
                 return Ok(None);

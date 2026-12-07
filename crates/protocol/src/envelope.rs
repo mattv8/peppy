@@ -160,6 +160,38 @@ pub struct CompactionMetadata {
 /// `wire_digest`, like compaction metadata.
 pub type OriginTag = [u8; ORIGIN_TAG_BYTES];
 
+/// Reserved namespace for publisher trust records, independent of the envelope ID suffix.
+pub const PUBLISHER_PIN_ORIGIN_PREFIX: &[u8; 16] = b"peppy-pubpin-v1!";
+
+pub fn publisher_pin_origin_tag(id: EnvelopeId) -> OriginTag {
+    let mut tag = [0; ORIGIN_TAG_BYTES];
+    tag[..16].copy_from_slice(PUBLISHER_PIN_ORIGIN_PREFIX);
+    tag[16..].copy_from_slice(id.0.as_bytes());
+    tag
+}
+
+pub fn is_publisher_pin_origin_tag(tag: &OriginTag) -> bool {
+    tag.starts_with(PUBLISHER_PIN_ORIGIN_PREFIX)
+}
+
+#[cfg(test)]
+mod publisher_pin_tests {
+    use super::*;
+
+    #[test]
+    fn marker_recognition_is_independent_of_id_suffix() {
+        let id = EnvelopeId::new();
+        let tag = publisher_pin_origin_tag(id);
+        assert_eq!(&tag[..16], b"peppy-pubpin-v1!");
+        assert_eq!(&tag[16..], id.0.as_bytes());
+        let mut wrong_id = tag;
+        wrong_id[31] ^= 1;
+        assert!(is_publisher_pin_origin_tag(&wrong_id));
+        wrong_id[0] ^= 1;
+        assert!(!is_publisher_pin_origin_tag(&wrong_id));
+    }
+}
+
 fn is_false(value: &bool) -> bool {
     !*value
 }

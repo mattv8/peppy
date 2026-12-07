@@ -404,7 +404,22 @@ async fn route_authority_inventory_is_complete_and_device_routes_reject_bad_bear
             "ciphertext": base64::engine::general_purpose::STANDARD.encode([9_u8; 64]), "compaction": Value::Null,
         })
     };
+    let mut publisher_pin = envelope("event");
+    publisher_pin["origin_tag"] = json!(STANDARD.encode(peppy_protocol::publisher_pin_origin_tag(
+        peppy_domain::EnvelopeId(attachment)
+    )));
     let mutation_cases = vec![
+        (
+            Method::POST,
+            peppy_hosted_api::plugin_releases::ASSET_PATH.to_owned(),
+            json!({"owner": "example", "repo": "plugins", "package": "example", "version": "1.0.0", "asset": "zip"}),
+        ),
+        (
+            Method::POST,
+            peppy_hosted_api::plugin_releases::RESOLVE_PATH.to_owned(),
+            json!({"owner": "example", "repo": "plugins", "package": "example"}),
+        ),
+        (Method::POST, "/v1/publisher-pins".to_owned(), publisher_pin),
         (
             Method::PUT,
             format!("/v1/devices/{device}/name"),
@@ -1110,6 +1125,10 @@ fn declared_route_pairs(source: &str) -> Vec<(String, String)> {
             peppy_hosted_api::account_access::routes::DEVICE_ACCOUNT_ACCESS
         } else if path.ends_with("DEVICE_ATTACHMENT_STORAGE_STATUS") {
             peppy_hosted_api::attachments::routes::DEVICE_ATTACHMENT_STORAGE_STATUS
+        } else if path == "ASSET_PATH" {
+            peppy_hosted_api::plugin_releases::ASSET_PATH
+        } else if path == "RESOLVE_PATH" {
+            peppy_hosted_api::plugin_releases::RESOLVE_PATH
         } else {
             panic!("classify new route constant: {path}");
         };

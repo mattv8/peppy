@@ -1,6 +1,7 @@
 package host
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -37,7 +38,6 @@ type routingFixture struct {
 	keyring   *store.Keyring
 	host      network.AccountStore
 	hostDir   string
-	legacyDir string
 	accountsA string
 	accountsB string
 	routing   *RoutingStore
@@ -55,7 +55,6 @@ func newRoutingFixture(t *testing.T) *routingFixture {
 		t:         t,
 		keyring:   store.NewKeyring(key),
 		hostDir:   t.TempDir(),
-		legacyDir: t.TempDir(),
 		accountsA: filepath.Join(t.TempDir(), "accounts"),
 		accountsB: filepath.Join(t.TempDir(), "accounts"),
 		closerA:   &recordCloser{},
@@ -72,7 +71,7 @@ func newRoutingFixture(t *testing.T) *routingFixture {
 		}
 		_ = f.keyring.Close()
 	})
-	f.routing = NewRoutingStore(host, f.legacyDir, f.keyring, []PluginStore{
+	f.routing = NewRoutingStore(host, f.keyring, []PluginStore{
 		{Network: "plug-a", AccountsDir: f.accountsA, Closer: f.closerA},
 		{Network: "plug-b", AccountsDir: f.accountsB, Closer: f.closerB},
 	})
@@ -165,26 +164,25 @@ func TestRoutingPluginLeaseOpensStoreOnce(t *testing.T) {
 	}
 }
 
-func TestRoutingLegacyAccountMigrates(t *testing.T) {
+func TestRoutingPluginLeavesOldHostAccountUntouched(t *testing.T) {
 	f := newRoutingFixture(t)
 	ctx := context.Background()
 
-	legacy, err := store.OpenAccounts(f.legacyDir, f.keyring)
-	if err != nil {
-		t.Fatal(err)
-	}
-	db, err := legacy.OpenAccount(ctx, "plug-a", "acct1")
+	db, err := f.host.OpenAccount(ctx, "plug-a", "acct1")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := legacy.(io.Closer).Close(); err != nil {
-		t.Fatal(err)
-	}
-	if len(dirEntries(t, f.legacyDir)) == 0 {
+	if len(dirEntries(t, f.hostDir)) == 0 {
 		t.Fatal("legacy account file was not created")
+	}
+	entries := dirEntries(t, f.hostDir)
+	oldPath := filepath.Join(f.hostDir, entries[0])
+	oldBytes, err := os.ReadFile(oldPath)
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	lease, err := f.routing.LeaseAccount(ctx, "plug-a", "acct1")
@@ -192,13 +190,32 @@ func TestRoutingLegacyAccountMigrates(t *testing.T) {
 		t.Fatal(err)
 	}
 	if filepath.Dir(lease.Path) != f.accountsA {
-		t.Fatalf("migrated lease path %q is not under %q", lease.Path, f.accountsA)
+		t.Fatalf("lease path %q is not under %q", lease.Path, f.accountsA)
 	}
 	if _, err := os.Stat(lease.Path); err != nil {
-		t.Fatalf("migrated file missing: %v", err)
+		t.Fatalf("plugin file missing: %v", err)
 	}
-	if got := dirEntries(t, f.legacyDir); len(got) != 0 {
-		t.Fatalf("legacy dir still holds %v after migration", got)
+	if got := dirEntries(t, f.hostDir); len(got) == 0 {
+		t.Fatal("plugin lease removed the old host account")
+	}
+	clear(lease.Key)
+	if err := f.routing.DeleteAccount(ctx, "plug-a", "acct1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := dirEntries(t, f.hostDir); len(got) == 0 {
+		t.Fatal("plugin deletion removed the old host account")
+	}
+	pending, err := f.routing.LeasePending(ctx, "plug-a", "login1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(pending.Key)
+	if err := f.routing.PromotePending(ctx, "plug-a", "login1", "acct1"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(oldPath)
+	if err != nil || !bytes.Equal(got, oldBytes) {
+		t.Fatalf("old host account changed: %v", err)
 	}
 }
 
@@ -311,7 +328,7 @@ func TestRoutingCloserErrorBlocksDelete(t *testing.T) {
 func TestRoutingNilCloserSkipsClose(t *testing.T) {
 	f := newRoutingFixture(t)
 	ctx := context.Background()
-	routing := NewRoutingStore(f.host, f.legacyDir, f.keyring, []PluginStore{
+	routing := NewRoutingStore(f.host, f.keyring, []PluginStore{
 		{Network: "plug-c", AccountsDir: filepath.Join(t.TempDir(), "accounts")},
 	})
 	t.Cleanup(func() { _ = routing.Close() })
@@ -340,7 +357,7 @@ func TestRoutingStalePurgeAfterClose(t *testing.T) {
 	if err := f.routing.Close(); err != nil {
 		t.Fatal(err)
 	}
-	next := NewRoutingStore(f.host, f.legacyDir, f.keyring, []PluginStore{{Network: "plug-a", AccountsDir: f.accountsA}})
+	next := NewRoutingStore(f.host, f.keyring, []PluginStore{{Network: "plug-a", AccountsDir: f.accountsA}})
 	defer next.Close()
 	newLease, err := next.LeaseAccount(ctx, "plug-a", "account")
 	if err != nil {
@@ -499,7 +516,7 @@ func TestRoutingDuplicateNetworkKeepsFirst(t *testing.T) {
 	ctx := context.Background()
 	first := filepath.Join(t.TempDir(), "first")
 	second := filepath.Join(t.TempDir(), "second")
-	routing := NewRoutingStore(f.host, f.legacyDir, f.keyring, []PluginStore{
+	routing := NewRoutingStore(f.host, f.keyring, []PluginStore{
 		{Network: "plug-c", AccountsDir: first},
 		{Network: "plug-c", AccountsDir: second},
 	})
@@ -524,7 +541,7 @@ func TestRoutingOpenFailureIsIsolated(t *testing.T) {
 	if err := os.WriteFile(blocked, []byte("not a dir"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	routing := NewRoutingStore(f.host, f.legacyDir, f.keyring, []PluginStore{
+	routing := NewRoutingStore(f.host, f.keyring, []PluginStore{
 		{Network: "bad", AccountsDir: blocked},
 		{Network: "plug-b", AccountsDir: f.accountsB},
 	})

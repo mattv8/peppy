@@ -38,12 +38,16 @@ const _: () = assert!(LOGIN_STEPS_DEADLINE.as_millis() > CONNECTOR_LOGIN_STEPS_P
 /// The custody prompt names the vault and says what the connector worker will be able to read.
 fn custody_message(origin: &str, vault_id: &str) -> String {
     format!(
-        "Connected apps run on a connector that will be able to decrypt the messages of vault {vault_id} on {origin}. Only connect apps you trust."
+        "Connected apps use the connector for {origin}, which will be able to decrypt the whole vault {vault_id}, including your texts, contacts and everything else in it. Only connect apps you trust."
     )
 }
 
 /// Server codes that the connected apps UI can act on. Unknown codes keep the generic mapping.
 const CONNECTOR_ERRORS: &[(&str, &str)] = &[
+    (
+        "connector_at_capacity",
+        "Connected apps are full right now. Try again later.",
+    ),
     (
         "connector_in_use",
         "This server's connector is already used by another vault. Ask your server operator to set up a separate connector for this vault.",
@@ -182,16 +186,30 @@ where
     T: DeserializeOwned,
     B: Serialize + ?Sized,
 {
-    crate::mcp::mcp_account_post(
+    crate::mcp::mcp_account_post_with_timeout(
         state,
         session,
         hosted,
         auth.revision,
         path,
         body,
-        auth.bearer(),
+        crate::mcp::McpAccountPostOptions {
+            account: auth.bearer(),
+            timeout: None,
+        },
     )
     .await
+    .map_err(|error| match error {
+        crate::mcp::McpAccountPostError::Network(error)
+            if error.is_status(409, "connector_at_capacity") =>
+        {
+            connector_error(error)
+        }
+        crate::mcp::McpAccountPostError::Network(NetError::Status { status, .. }) => {
+            NetError::Status { status, code: None }.into()
+        }
+        error => error.into_bridge(),
+    })
 }
 
 /// The same session object for the same binding. A replaced session, even with the same binding,
@@ -880,6 +898,7 @@ mod tests {
     fn connector_errors_map_known_codes_with_copy() {
         for code in [
             "connector_in_use",
+            "connector_at_capacity",
             "login_active",
             "login_not_found",
             "login_input_invalid",
@@ -899,6 +918,61 @@ mod tests {
             "server-rejected"
         );
         assert_eq!(connector_error(NetError::Offline).code, "offline");
+    }
+
+    #[tokio::test]
+    async fn enrollment_prepare_preserves_only_capacity_from_http() {
+        for (http_status, code, expected) in [
+            (
+                "409 Conflict",
+                "connector_at_capacity",
+                "connector_at_capacity",
+            ),
+            (
+                "400 Bad Request",
+                "connector_at_capacity",
+                "server-rejected",
+            ),
+            ("409 Conflict", "worker_private_detail", "server-rejected"),
+        ] {
+            let (origin, listener) = bind_fake_server().await;
+            let body = format!(r#"{{"code":"{code}","detail":"secret"}}"#);
+            let server = serve_json(listener, vec![(http_status, body)]);
+            let fixture = crate::tests::fixture_at(&origin);
+            let session = Arc::new(crate::tests::open(&fixture, &fixture.binding, &[]));
+            let store = Arc::new(crate::secure_store::MemoryStore::default());
+            let root = tempfile::tempdir().unwrap();
+            let state = AppState::new(root.keep(), store, Arc::new(|| {}));
+            state
+                .update_config(|config| {
+                    config.origin = Some(fixture.binding.origin.clone());
+                    config.remember(&fixture.binding);
+                    config.active = Some(fixture.binding.clone());
+                })
+                .unwrap();
+            *state.session.lock().await = Some(session.clone());
+            let hosted = HostedState::default();
+            let auth = Authorization {
+                account: Some(Zeroizing::new("account".into())),
+                revision: None,
+            };
+            let error = account_post::<serde_json::Value, _>(
+                &state,
+                &session,
+                &hosted,
+                &auth,
+                "/v1/connectors/device/prepare",
+                &(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.code, expected);
+            assert!(!error.message.contains("secret"));
+            assert!(!error.message.contains("worker_private_detail"));
+            let requests = server.await.unwrap();
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0].starts_with("POST /v1/connectors/device/prepare "));
+        }
     }
 
     #[test]
@@ -1081,6 +1155,7 @@ mod tests {
         assert!(message.contains(&vault.to_string()));
         assert!(message.contains("https://peppy.example"));
         assert!(message.contains("decrypt"));
+        assert!(message.contains("whole vault"));
     }
 
     #[tokio::test]

@@ -74,8 +74,12 @@ hosted still builds or starts.
   a branch that has human commits.
 - For a fork pull request, the bot posts an `error` status. A maintainer creates
   the companion manually, through the pin-bump flow or a manual branch.
-- Recovery: manually dispatch private `companion-sync` with no input. Missed
-  events also heal on the next event. There is no scheduler.
+- Recovery: if public `platform-companion` ends with `startup_failure` before
+  creating any jobs, check for a later successful `notify` job and matching
+  private `companion-sync` run. If the handoff is still missing, manually
+  dispatch private `companion-sync` with no input. Verify the resulting
+  companion pin and private CI; a successful dispatch only proves handoff.
+  Missed events also heal on the next event. There is no scheduler.
 - Tokens: configure the same `PEPPY_AUTOMATION_TOKEN` repository secret value in
   both repositories. Public production notifiers inject it only as `GH_TOKEN`
   and can dispatch private workflows, including `build-publish`; the private
@@ -84,6 +88,8 @@ hosted still builds or starts.
   the secret in each repository; do not infer equality from the shared name.
 - Merging stays manual. For local runs, check the platform out so that
   `../peppy` points at this checkout (symlink it if the directory name differs).
+  For the platform's hosted-web guide checks, set `PEPPY_PUBLIC_SOURCE` to
+  the public checkout being checked; it is separate from the Rust dependency path.
   Once the public pull request has merged and the companion is repinned to its
   merge commit and green, merge the companion, then follow platform
   `build-publish` through rehearsal and deployment.
@@ -96,6 +102,42 @@ hosted still builds or starts.
   companion.
 - Reviewers of these changes record whether the companion exists, its private
   CI result, and the public commit it pins.
+
+## Hosted deployment verification
+
+- Before promotion, require public validation for the exact public candidate,
+  private CI against that revision, and independent review of changes to trust,
+  migrations, or recovery. Follow private `build-publish` through preflight,
+  build, same-run rehearsal proof, and `deploy-production`. Inspect the run's
+  `release-manifest.json` for `release_sha`, `source_revision`, and the
+  signed image digests. A compatible public release can trigger a new build
+  without changing the private SHA or its committed source-pin file; use the
+  deployed run's manifest to identify the public code.
+- After promotion, check both the Hosted site and app origins: `/__release`
+  must return the expected private revision and `/readyz` must succeed.
+  Confirm the private controller's per-replica rollout and smoke results;
+  public endpoints behind a load balancer cannot establish replica coverage.
+  Keep the workflow and manifest evidence with the release. If the job and
+  live checks disagree, leave verification open and use the private recovery
+  runbook.
+- Hosted readiness does not prove a connector or browser plugin is enabled.
+  Before advertising Hosted WhatsApp, verify physical separation, independent
+  execution, provider-egress and storage fencing, and enough measured capacity
+  to lose one node. Landlock remains mandatory for the bridge. In a separately
+  approved drill, recover the same provider session without rescanning a QR
+  code and compare durably accepted message IDs with projected IDs for loss or
+  duplicates. Keep the connector reconnecting when ownership is uncertain.
+  Publish the whole-vault custody disclosure, privacy policy, and terms before
+  enabling enrollment.
+- Verify signed packages in their shipped desktop and browser entry points.
+  A successful worker or archive test does not establish browser app support.
+  Keep public release-asset delivery separate from the scoped plugin HTTPS
+  relay. Prove downloaded-plugin exclusion on the signed Mac App Store
+  bundle before claiming it.
+- Retiring a legacy connector image is separate from deployment. Correct the
+  live setup guide first; verify the exact digest, its remaining references,
+  retention requirements, and recoverable archive before requesting approval
+  to delete it. Preserve source offers, licenses, and unrelated tags and images.
 
 ## Public image lanes and release
 

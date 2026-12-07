@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { cloneElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { bridge, type DesktopSnapshot } from "../bridge/bridge";
@@ -15,7 +15,7 @@ vi.mock("../updates/updates", async importOriginal => ({
 
 const plugins = { supported: false, plugins: [] } as unknown as PluginsApi;
 
-async function renderSettings(requestedSection?: RequestedSettingsSection) {
+async function renderSettings(requestedSection?: RequestedSettingsSection, overrides: Partial<Parameters<typeof SettingsView>[0]> = {}) {
   const snapshot: DesktopSnapshot = await bridge.load_state();
   const onRequestedSectionConsumed = vi.fn();
   const element = (
@@ -64,10 +64,11 @@ async function renderSettings(requestedSection?: RequestedSettingsSection) {
       onDeletionCanceled={vi.fn()}
       requestedSection={requestedSection}
       onRequestedSectionConsumed={onRequestedSectionConsumed}
+      {...overrides}
     />
   );
   const view = render(element);
-  return { ...view, onRequestedSectionConsumed, rerenderSettings: () => view.rerender(cloneElement(element)) };
+  return { ...view, onRequestedSectionConsumed, rerenderSettings: (props: Partial<Parameters<typeof SettingsView>[0]> = {}) => view.rerender(cloneElement(element, props)) };
 }
 
 beforeEach(() => {
@@ -83,6 +84,67 @@ afterEach(() => {
 });
 
 describe("SettingsView requested section: connected apps", () => {
+  it("keeps the revoke result and navigation consistent after a late status reply", async () => {
+    const ready = { available: true, workerReachable: true, enabled: true, networks: [], status: "ready" as const, waitingDevices: [], registered: true };
+    const status = vi.spyOn(bridge, "connectors_status").mockResolvedValue(ready);
+    vi.spyOn(bridge, "list_devices").mockResolvedValue({ currentDeviceId: "owner", devices: [{ id: "owner", name: "Mac", kind: "desktop", role: "owner", revoked: false }] } as never);
+    vi.spyOn(bridge, "connector_accounts").mockResolvedValue({ accounts: [] });
+    vi.spyOn(bridge, "connector_disable").mockResolvedValue({ ...ready, available: false, enabled: false });
+    const { container } = await renderSettings(undefined, { mode: "hosted", sessionScopeId: "session" });
+    await act(async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); });
+    let resolveOld!: (value: typeof ready) => void;
+    status.mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve; }));
+    fireEvent.click(container.querySelector("#connected-apps-refresh")!);
+    fireEvent.click(container.querySelector("#connected-apps-disable")!);
+    fireEvent.click(document.getElementById("connected-apps-disable-confirm-button")!);
+    await act(async () => { await Promise.resolve(); });
+    expect(container.querySelector('#settings-navigation a[href="#settings-connected-apps"]')).toBeInTheDocument();
+    expect(container.querySelector("#connected-apps-notice")).toHaveTextContent(/provider cleanup may still be pending/i);
+    await act(async () => { resolveOld(ready); });
+    expect(container.querySelector("#connected-apps-disable")).toBeNull();
+    expect(container.querySelector('#settings-navigation a[href="#settings-connected-apps"]')).toBeInTheDocument();
+  });
+  it("waits through an unknown probe and retries after reconnect before consuming a deep link", async () => {
+    const status = { available: true, workerReachable: true, enabled: false, networks: [], status: "ready" as const, waitingDevices: [], registered: false };
+    const probe = vi.spyOn(bridge, "connectors_status").mockRejectedValue(new Error("offline"));
+    const { container, onRequestedSectionConsumed, rerenderSettings } = await renderSettings("connected-apps", { mode: "hosted", sessionScopeId: "session", serverOffline: true });
+    await act(async () => { await Promise.resolve(); });
+    expect(onRequestedSectionConsumed).not.toHaveBeenCalled();
+    probe.mockResolvedValue(status);
+    rerenderSettings({ serverOffline: false });
+    await act(async () => { await Promise.resolve(); vi.runOnlyPendingTimers(); });
+    expect(container.querySelector('#settings-navigation a[href="#settings-connected-apps"]')).toBeInTheDocument();
+    expect(onRequestedSectionConsumed).toHaveBeenCalledTimes(1);
+  });
+  it("shows hosted navigation for an existing enrollment when capability is unavailable", async () => {
+    vi.spyOn(bridge, "connectors_status").mockResolvedValue({ available: false, workerReachable: false, enabled: true, networks: [], status: "paused", waitingDevices: [], registered: true });
+    const { container } = await renderSettings(undefined, { mode: "hosted", sessionScopeId: "lapsed", accountReadOnly: true });
+    await act(async () => { await Promise.resolve(); });
+    expect(container.querySelector('#settings-navigation a[href="#settings-connected-apps"]')).toBeInTheDocument();
+  });
+  it("only shows hosted navigation for the current session's advertised capability", async () => {
+    let resolveOld!: (value: Awaited<ReturnType<NonNullable<typeof bridge.connectors_status>>>) => void;
+    const status = { available: true, workerReachable: true, enabled: false, networks: [], status: "ready" as const, waitingDevices: [], registered: false };
+    vi.spyOn(bridge, "connectors_status")
+      .mockResolvedValueOnce({ ...status, available: false })
+      .mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve; }))
+      .mockResolvedValue({ ...status, available: false });
+    const { container, rerenderSettings } = await renderSettings(undefined, { mode: "hosted", sessionScopeId: "old" });
+    rerenderSettings({ sessionScopeId: "new" });
+    await act(async () => { resolveOld(status); });
+    expect(container.querySelector('#settings-navigation a[href="#settings-connected-apps"]')).toBeNull();
+  });
+
+  it("retains hosted navigation after a transient status failure", async () => {
+    const status = vi.spyOn(bridge, "connectors_status")
+      .mockResolvedValue({ available: true, workerReachable: true, enabled: false, networks: [], status: "ready", waitingDevices: [], registered: false });
+    const { container } = await renderSettings(undefined, { mode: "hosted", sessionScopeId: "session" });
+    await act(async () => { await Promise.resolve(); });
+    expect(container.querySelector('#settings-navigation a[href="#settings-connected-apps"]')).toBeInTheDocument();
+    status.mockRejectedValue(new Error("offline"));
+    await act(async () => { fireEvent.focus(window); });
+    expect(container.querySelector('#settings-navigation a[href="#settings-connected-apps"]')).toBeInTheDocument();
+  });
   it.each(["app_store", undefined] as const)("hides connected apps for distribution %s", async value => {
     distribution.value = value;
     const { container } = await renderSettings("connected-apps");

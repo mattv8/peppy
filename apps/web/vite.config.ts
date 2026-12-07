@@ -25,9 +25,10 @@ export default defineConfig({
       input: {
         index: resolve(__dirname, "index.html"),
         worker: resolve(__dirname, "../../packages/browser-runtime/src/shared-worker.ts"),
+        pluginWorker: resolve(__dirname, "../../packages/browser-runtime/src/plugin-worker.ts"),
       },
       output: {
-        entryFileNames: (chunk) => chunk.name === "worker" ? "worker.js" : "assets/[name]-[hash].js",
+        entryFileNames: (chunk) => chunk.name === "worker" ? "worker.js" : chunk.name === "pluginWorker" ? "core/plugin-worker.js" : "assets/[name]-[hash].js",
         chunkFileNames: "assets/[name]-[hash].js",
         assetFileNames: "assets/[name]-[hash][extname]",
       },

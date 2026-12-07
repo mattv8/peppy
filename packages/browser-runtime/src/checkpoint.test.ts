@@ -22,7 +22,209 @@ async function alterStore(name: string, alter: (store: IDBObjectStore) => void):
   database.close();
 }
 
+async function rawObject(name: string, key: string): Promise<unknown> {
+  let result: unknown;
+  await alterStore(name, store => {
+    const request = store.get(key);
+    request.onsuccess = () => { result = request.result; };
+  });
+  return result;
+}
+
 describe("IndexedDbCheckpointStore", () => {
+  it("rejects falsey archive updates without advancing the generation", async () => {
+    const name = `test-${crypto.randomUUID()}`;
+    const store = new IndexedDbCheckpointStore(name);
+    await store.commit(input(0));
+    for (const value of [null, false, 0, "", NaN]) {
+      await expect(store.commit(Object.assign(input(1), { pluginArchives: value })))
+        .rejects.toMatchObject({ code: "invalid-checkpoint" });
+      const loaded = await store.load(1);
+      expect(loaded.kind).toBe("present");
+    }
+  });
+  it("persists plugin archives across ordinary commits and removes them explicitly", async () => {
+    const name = `test-${crypto.randomUUID()}`;
+    const store = new IndexedDbCheckpointStore(name);
+    const id = "123e4567-e89b-12d3-a456-426614174000";
+    await store.commit({ ...input(0), pluginArchives: { added: [{ id, ciphertext: encoder.encode("archive") }], retainedIds: [] } });
+    expect(new TextDecoder().decode(await store.readPluginArchive(id, 1))).toBe("archive");
+    await store.commit(input(1));
+    await expect(store.readPluginArchive(id, 1)).rejects.toMatchObject({ code: "storage-conflict" });
+    expect(new TextDecoder().decode(await store.readPluginArchive(id, 2))).toBe("archive");
+    await store.commit({ ...input(2), pluginArchives: { added: [], retainedIds: [] } });
+    expect(await rawObject(name, `plugin-archive:${id}`)).toBeUndefined();
+    await expect(store.readPluginArchive(id, 3)).rejects.toMatchObject({ code: "invalid-checkpoint" });
+    const loaded = await store.load(3);
+    if (loaded.kind !== "present") throw new Error("checkpoint missing");
+    expect(loaded.checkpoint.manifest.version).toBe(2);
+  });
+
+  it("snapshots archive ciphertext before opening IndexedDB", async () => {
+    const store = new IndexedDbCheckpointStore(`test-${crypto.randomUUID()}`);
+    const id = "123e4567-e89b-12d3-a456-426614174000";
+    const ciphertext = encoder.encode("archive");
+    const pending = store.commit({ ...input(0), pluginArchives: { added: [{ id, ciphertext }], retainedIds: [] } });
+    ciphertext.fill(0);
+    await pending;
+    expect(new TextDecoder().decode(await store.readPluginArchive(id, 1))).toBe("archive");
+  });
+
+  it("snapshots the actual ciphertext view rather than its custom iterator", async () => {
+    const store = new IndexedDbCheckpointStore(`test-${crypto.randomUUID()}`);
+    const id = "123e4567-e89b-12d3-a456-426614174000";
+    const ciphertext = encoder.encode("_archive_").subarray(1, 8);
+    ciphertext[Symbol.iterator] = () => new Uint8Array([88]).values();
+    await store.commit({ ...input(0), pluginArchives: { added: [{ id, ciphertext }], retainedIds: [] } });
+    expect(new TextDecoder().decode(await store.readPluginArchive(id, 1))).toBe("archive");
+  });
+
+  it("rejects archive overwrite and missing retention without changing the committed generation", async () => {
+    const store = new IndexedDbCheckpointStore(`test-${crypto.randomUUID()}`);
+    const id = "123e4567-e89b-12d3-a456-426614174000";
+    const ciphertext = encoder.encode("archive");
+    await store.commit({ ...input(0), pluginArchives: { added: [{ id, ciphertext }], retainedIds: [] } });
+    await expect(store.commit({ ...input(1), pluginArchives: { added: [{ id, ciphertext }], retainedIds: [] } }))
+      .rejects.toMatchObject({ code: "invalid-checkpoint" });
+    await expect(store.commit({ ...input(1), pluginArchives: { added: [], retainedIds: ["123e4567-e89b-12d3-a456-426614174001"] } }))
+      .rejects.toMatchObject({ code: "invalid-checkpoint" });
+    expect(new TextDecoder().decode(await store.readPluginArchive(id, 1))).toBe("archive");
+  });
+
+  it("rejects invalid archive identifiers, duplicate ids, and oversized inventories", async () => {
+    const store = new IndexedDbCheckpointStore(`test-${crypto.randomUUID()}`);
+    const id = "123e4567-e89b-12d3-a456-426614174000";
+    const added = [{ id, ciphertext: encoder.encode("archive") }];
+    for (const pluginArchives of [
+      { added: [{ id: id.toUpperCase(), ciphertext: encoder.encode("archive") }], retainedIds: [] },
+      { added, retainedIds: [id] },
+      { added: Array.from({ length: 9 }, (_, index) => ({ id: `123e4567-e89b-12d3-a456-42661417400${index}`, ciphertext: encoder.encode("x") })), retainedIds: [] },
+      { added: [{ id, ciphertext: new Uint8Array() }], retainedIds: [] },
+    ]) {
+      await expect(store.commit({ ...input(0), pluginArchives })).rejects.toMatchObject({ code: "invalid-checkpoint" });
+    }
+    await expect(store.load()).resolves.toEqual({ kind: "absent" });
+  });
+
+  it("checks the stored archive blob size before reading", async () => {
+    const name = `test-${crypto.randomUUID()}`;
+    const store = new IndexedDbCheckpointStore(name);
+    const id = "123e4567-e89b-12d3-a456-426614174000";
+    await store.commit({ ...input(0), pluginArchives: { added: [{ id, ciphertext: encoder.encode("archive") }], retainedIds: [] } });
+    store.close();
+    await alterStore(name, objectStore => objectStore.put(new Blob(["short"]), `plugin-archive:${id}`));
+    await expect(store.readPluginArchive(id, 1)).rejects.toMatchObject({ code: "invalid-checkpoint" });
+  });
+
+  it("rolls back archive writes when a later transaction operation fails", async () => {
+    const name = `test-${crypto.randomUUID()}`;
+    const store = new IndexedDbCheckpointStore(name);
+    const first = "123e4567-e89b-12d3-a456-426614174000";
+    const second = "123e4567-e89b-12d3-a456-426614174001";
+    await store.commit({ ...input(0), pluginArchives: { added: [{ id: first, ciphertext: encoder.encode("old") }], retainedIds: [] } });
+    const originalPut = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (...args: Parameters<IDBObjectStore["put"]>) {
+      if (args[1] === "manifest") throw new DOMException("clone failure", "DataCloneError");
+      return originalPut.apply(this, args);
+    };
+    try {
+      await expect(store.commit({ ...input(1, encoder.encode("new database")), pluginArchives: { added: [{ id: second, ciphertext: encoder.encode("new") }], retainedIds: [] } }))
+        .rejects.toMatchObject({ code: "storage-unavailable" });
+    } finally {
+      IDBObjectStore.prototype.put = originalPut;
+    }
+    expect(new TextDecoder().decode(await store.readPluginArchive(first, 1))).toBe("old");
+    await expect(store.readPluginArchive(second, 1)).rejects.toMatchObject({ code: "invalid-checkpoint" });
+    expect(await rawObject(name, `plugin-archive:${first}`)).toBeInstanceOf(Blob);
+    expect(await rawObject(name, `plugin-archive:${second}`)).toBeUndefined();
+    const database = await rawObject(name, "file:client.db");
+    expect(database).toBeInstanceOf(Blob);
+    if (!(database instanceof Blob)) throw new Error("database missing");
+    expect(await database.text()).toBe("encrypted database");
+  });
+
+  it("rejects malformed archive metadata rather than loading an empty inventory", async () => {
+    const name = `test-${crypto.randomUUID()}`;
+    const store = new IndexedDbCheckpointStore(name);
+    await store.commit(input(0));
+    store.close();
+    await alterStore(name, objectStore => objectStore.put({
+      version: 2, generation: 1, files: ["client.db"], wrappedCredentials: encoder.encode("wrapped").buffer,
+      pluginArchives: [{ id: "123e4567-e89b-12d3-a456-426614174000", size: 0 }],
+    }, "manifest"));
+    await expect(store.load()).rejects.toMatchObject({ code: "invalid-checkpoint" });
+    await expect(store.commit(input(1))).rejects.toMatchObject({ code: "invalid-checkpoint" });
+  });
+
+  it("keeps an empty update on v1 and refuses generation overflow", async () => {
+    const name = `test-${crypto.randomUUID()}`;
+    const store = new IndexedDbCheckpointStore(name);
+    await store.commit({ ...input(0), pluginArchives: { added: [], retainedIds: [] } });
+    const loaded = await store.load(1);
+    if (loaded.kind !== "present") throw new Error("checkpoint missing");
+    expect(loaded.checkpoint.manifest.version).toBe(1);
+    await alterStore(name, objectStore => objectStore.put({
+      version: 1, generation: Number.MAX_SAFE_INTEGER, files: ["client.db"],
+      wrappedCredentials: encoder.encode("wrapped").buffer,
+    }, "manifest"));
+    await expect(store.commit(input(Number.MAX_SAFE_INTEGER))).rejects.toMatchObject({ code: "invalid-checkpoint" });
+    expect((await store.load(Number.MAX_SAFE_INTEGER)).kind).toBe("present");
+  });
+
+  it("enforces stored object and count boundaries", async () => {
+    const name = `test-${crypto.randomUUID()}`;
+    const store = new IndexedDbCheckpointStore(name);
+    await store.commit(input(0));
+    const id = (index: number) => `123e4567-e89b-12d3-a456-42661417400${index}`;
+    const writeManifest = async (sizes: number[]) => alterStore(name, objectStore => objectStore.put({
+      version: 2, generation: 1, files: ["client.db"], wrappedCredentials: encoder.encode("wrapped").buffer,
+      pluginArchives: sizes.map((size, index) => ({ id: id(index), size })),
+    }, "manifest"));
+    await writeManifest([33 * 1024 * 1024]);
+    expect((await store.load(1)).kind).toBe("present");
+    await writeManifest([33 * 1024 * 1024 + 1]);
+    await expect(store.load()).rejects.toMatchObject({ code: "invalid-checkpoint" });
+    await writeManifest(Array(8).fill(1));
+    expect((await store.load(1)).kind).toBe("present");
+    await writeManifest(Array(9).fill(1));
+    await expect(store.load()).rejects.toMatchObject({ code: "invalid-checkpoint" });
+  });
+
+  it("rejects an oversized ciphertext input against a fresh checkpoint", async () => {
+    const store = new IndexedDbCheckpointStore(`test-${crypto.randomUUID()}`);
+    const id = "123e4567-e89b-12d3-a456-426614174000";
+    await expect(store.commit({ ...input(0), pluginArchives: {
+      added: [{ id, ciphertext: new Uint8Array(33 * 1024 * 1024 + 1) }], retainedIds: [],
+    } })).rejects.toMatchObject({ code: "invalid-checkpoint" });
+    await expect(store.load()).resolves.toEqual({ kind: "absent" });
+  });
+
+  it("enforces aggregate limits including retained metadata", async () => {
+    const name = `test-${crypto.randomUUID()}`;
+    const store = new IndexedDbCheckpointStore(name);
+    await store.commit(input(0));
+    const ids = Array.from({ length: 4 }, (_, index) => `123e4567-e89b-12d3-a456-42661417400${index}`);
+    const extra = "123e4567-e89b-12d3-a456-426614174004";
+    const mib = 1024 * 1024;
+    const writeManifest = async (generation: number, lastSize: number) => alterStore(name, objectStore => {
+      objectStore.put({
+        version: 2, generation, files: ["client.db"], wrappedCredentials: encoder.encode("wrapped").buffer,
+        pluginArchives: ids.map((id, index) => ({ id, size: index === 3 ? lastSize : 33 * mib })),
+      }, "manifest");
+      for (const id of ids) objectStore.put(new Blob(["x"]), `plugin-archive:${id}`);
+    });
+    await writeManifest(1, 29 * mib);
+    await expect(store.commit({ ...input(1), pluginArchives: { added: [], retainedIds: ids } })).resolves.toBe(2);
+    await expect(store.commit({ ...input(2), pluginArchives: {
+      added: [{ id: extra, ciphertext: encoder.encode("x") }], retainedIds: ids,
+    } })).rejects.toMatchObject({ code: "invalid-checkpoint" });
+    await writeManifest(2, 29 * mib - 1);
+    await expect(store.commit({ ...input(2), pluginArchives: {
+      added: [{ id: extra, ciphertext: encoder.encode("x") }], retainedIds: ids,
+    } })).resolves.toBe(3);
+    await writeManifest(3, 29 * mib + 1);
+    await expect(store.load()).rejects.toMatchObject({ code: "invalid-checkpoint" });
+  });
   it("commits a copied encrypted generation and lazily reads referenced cipher", async () => {
     const store = new IndexedDbCheckpointStore(`test-${crypto.randomUUID()}`);
     const checkpoint = input(0);

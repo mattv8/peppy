@@ -41,9 +41,8 @@ var (
 // pluginEntry holds one plugin network's store. Its mutex guards the lazy open and the close, but
 // not the store's own calls, so one network never blocks another.
 type pluginEntry struct {
-	cfg       PluginStore
-	legacyDir string
-	keyring   *store.Keyring
+	cfg     PluginStore
+	keyring *store.Keyring
 
 	mu        sync.Mutex
 	attempted bool
@@ -101,16 +100,16 @@ func (e *pluginEntry) fence(ctx context.Context, keys ...databaseKey) (func(), e
 	}
 }
 
-// NewRoutingStore sends plugin networks to their own store.OpenPluginAccounts(AccountsDir,
-// legacyDir, keyring), opened on first use, and every other network to hostAccounts.
+// NewRoutingStore sends plugin networks to their own account store, opened on first use,
+// and every other network to hostAccounts.
 // If several plugins name the same Network, the first entry wins and the rest are ignored.
-func NewRoutingStore(hostAccounts network.AccountStore, legacyDir string, keyring *store.Keyring, plugins []PluginStore) *RoutingStore {
+func NewRoutingStore(hostAccounts network.AccountStore, keyring *store.Keyring, plugins []PluginStore) *RoutingStore {
 	r := &RoutingStore{hostAccounts: hostAccounts, plugins: make(map[string]*pluginEntry, len(plugins))}
 	for _, p := range plugins {
 		if _, dup := r.plugins[p.Network]; dup {
 			continue
 		}
-		r.plugins[p.Network] = &pluginEntry{cfg: p, legacyDir: legacyDir, keyring: keyring}
+		r.plugins[p.Network] = &pluginEntry{cfg: p, keyring: keyring}
 	}
 	return r
 }
@@ -135,7 +134,7 @@ func (e *pluginEntry) openStore() (store.PluginAccounts, error) {
 	if err := os.MkdirAll(e.cfg.AccountsDir, 0o700); err != nil {
 		return nil, fmt.Errorf("routing: create plugin accounts dir: %w", err)
 	}
-	return store.OpenPluginAccounts(e.cfg.AccountsDir, e.legacyDir, e.keyring)
+	return store.OpenPluginAccounts(e.cfg.AccountsDir, e.keyring)
 }
 
 // close closes the store if it was opened. Later opens fail with ErrSessionClosed.

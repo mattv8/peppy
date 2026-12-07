@@ -21,6 +21,8 @@ pub use guest::{
     HOST_REQUEST_BYTES, HOST_RESPONSE_BYTES, INIT_DEADLINE, INIT_INPUT_BYTES, INIT_SOURCE_BYTES,
     MEMORY_LIMIT_BYTES, RENDER_OUTPUT_BYTES, TABLE_LIMIT_ELEMENTS, TREE_BYTES,
 };
+#[cfg(any(test, feature = "browser-engine", target_os = "emscripten"))]
+pub use sandbox::{BrowserPlugin, BrowserStep, BrowserStorageGet, StorageRequestId};
 pub use sandbox::{GuestHandlers, PluginSandbox, QUEUE_CAPACITY, RuntimeFailure, SandboxSpec};
 pub use validate::validate_action_result;
 

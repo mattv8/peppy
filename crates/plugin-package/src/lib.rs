@@ -12,6 +12,8 @@ mod link;
 mod package;
 mod paths;
 mod read;
+mod registry;
+mod signed;
 mod store;
 
 pub use clock::{Clock, SystemClock, iso_utc};
@@ -22,4 +24,9 @@ pub use package::{
 };
 pub use paths::check_entry_name;
 pub use read::{read_folder, read_zip};
-pub use store::{GrantFreshness, InstallSource, InstalledEntry, InstalledPlugin, PluginStore};
+pub use registry::{VerifiedRegistryPackage, verify_registry_package};
+pub use signed::{VerifiedSignedPackage, verify_signed_package};
+pub use store::{
+    GrantFreshness, InstallSource, InstalledEntry, InstalledPlugin, InstalledProvenance,
+    PluginStore,
+};

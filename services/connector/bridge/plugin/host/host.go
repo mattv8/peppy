@@ -635,7 +635,7 @@ func (h *Host) RoutingStore(hostAccounts network.AccountStore, keyring *store.Ke
 			Closer:      s.p.sup,
 		})
 	}
-	return NewRoutingStore(hostAccounts, h.stateDir, keyring, plugins)
+	return NewRoutingStore(hostAccounts, keyring, plugins)
 }
 
 // Run makes the boundary decision and applies the periodic work until ctx ends. The boundary

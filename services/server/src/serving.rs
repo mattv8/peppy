@@ -1,4 +1,10 @@
-use std::{future::Future, io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    io,
+    net::SocketAddr,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use axum::{
     Extension, Router,
@@ -13,7 +19,11 @@ use hyper_util::{
     rt::{TokioIo, TokioTimer},
     service::TowerToHyperService,
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use peppy_hosted_api::plugin_releases::{ASSET_PATH, REQUEST_LIMIT, RESOLVE_PATH};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
+    time::Instant,
+};
 use tower::{Layer, ServiceExt};
 
 const MAX_CONNECTIONS: usize = 1_024;
@@ -22,6 +32,7 @@ const BUFFERED_BODY_RECEIPT_TIMEOUT: Duration = Duration::from_secs(30);
 const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const DEFAULT_BODY_LIMIT: usize = 2 * 1024 * 1024;
+const RELEASE_ASSET_TIMEOUT: Duration = Duration::from_secs(40);
 
 #[derive(Clone, Copy)]
 struct ServeOptions {
@@ -29,6 +40,7 @@ struct ServeOptions {
     buffered_body_receipt_timeout: Duration,
     header_read_timeout: Duration,
     graceful_drain_timeout: Duration,
+    release_asset_timeout: Duration,
 }
 
 impl Default for ServeOptions {
@@ -38,6 +50,7 @@ impl Default for ServeOptions {
             buffered_body_receipt_timeout: BUFFERED_BODY_RECEIPT_TIMEOUT,
             header_read_timeout: HEADER_READ_TIMEOUT,
             graceful_drain_timeout: GRACEFUL_DRAIN_TIMEOUT,
+            release_asset_timeout: RELEASE_ASSET_TIMEOUT,
         }
     }
 }
@@ -66,10 +79,7 @@ where
     let (draining, draining_receiver) = watch::channel(false);
     let connection_gate = ConnectionGate::new(options.connection_limit);
     let service = router
-        .layer(from_fn_with_state(
-            options.buffered_body_receipt_timeout,
-            receive_buffered_body,
-        ))
+        .layer(from_fn_with_state(options, receive_buffered_body))
         .layer(Extension(stream_shutdown_receiver))
         .into_make_service_with_connect_info::<SocketAddr>();
     let mut connections = tokio::task::JoinSet::new();
@@ -105,7 +115,14 @@ where
                 Ok(service) => service,
                 Err(never) => match never {},
             };
+            let (asset_deadline, receiver) = watch::channel(None);
+            let asset_connection = ReleaseAssetConnection {
+                deadline: asset_deadline,
+                lease: Arc::new(OnceLock::new()),
+            };
             let service = Extension(connection_lease.clone()).layer(service);
+            let service = Extension(asset_connection.clone()).layer(service);
+            let mut asset_timeout = std::pin::pin!(wait_for_asset_deadline(receiver));
             let mut connection_builder = hyper::server::conn::http1::Builder::new();
             connection_builder
                 .timer(TokioTimer::new())
@@ -116,6 +133,9 @@ where
                     .with_upgrades()
             );
             tokio::select! {
+                _ = &mut asset_timeout => {
+                    tracing::debug!("plugin release connection exceeded its deadline");
+                }
                 result = &mut connection => {
                     if let Err(error) = result {
                         tracing::debug!(%peer, %error, "connection ended with an HTTP error");
@@ -124,8 +144,13 @@ where
                 changed = draining.changed() => {
                     if changed.is_ok() && *draining.borrow() {
                         connection.as_mut().graceful_shutdown();
-                        if tokio::time::timeout(options.graceful_drain_timeout, &mut connection).await.is_err() {
-                            tracing::warn!(%peer, "connection exceeded graceful drain timeout");
+                        tokio::select! {
+                            _ = &mut asset_timeout => {}
+                            result = tokio::time::timeout(options.graceful_drain_timeout, &mut connection) => {
+                                if result.is_err() {
+                                    tracing::warn!(%peer, "connection exceeded graceful drain timeout");
+                                }
+                            }
                         }
                     }
                 }
@@ -162,27 +187,73 @@ fn is_retryable_accept_error(error: &io::Error) -> bool {
     )
 }
 
+#[derive(Clone)]
+pub(crate) struct ReleaseAssetConnection {
+    deadline: watch::Sender<Option<Instant>>,
+    // Keep the download permit with the connection through all socket writes.
+    lease: Arc<OnceLock<OwnedSemaphorePermit>>,
+}
+
+impl ReleaseAssetConnection {
+    pub(crate) fn hold(&self, permit: OwnedSemaphorePermit) -> bool {
+        self.lease.set(permit).is_ok()
+    }
+}
+
+async fn wait_for_asset_deadline(mut deadline: watch::Receiver<Option<Instant>>) {
+    if deadline.wait_for(Option::is_some).await.is_err() {
+        return std::future::pending().await;
+    }
+    let expires_at = (*deadline.borrow()).expect("deadline was armed");
+    tokio::time::sleep_until(expires_at).await;
+}
+
 async fn receive_buffered_body(
-    State(body_receipt_timeout): State<Duration>,
+    State(options): State<ServeOptions>,
     request: Request,
     next: Next,
 ) -> Response {
     if !requires_buffered_body_receipt(&request) {
         return next.run(request).await;
     }
-    let (parts, body) = request.into_parts();
-    let body = match tokio::time::timeout(
-        body_receipt_timeout,
-        Limited::new(body, DEFAULT_BODY_LIMIT).collect(),
-    )
-    .await
-    {
-        Ok(Ok(collected)) => Body::from(collected.to_bytes()),
-        Ok(Err(error)) if error.is::<LengthLimitError>() => return body_too_large_response(),
-        Ok(Err(_)) => return invalid_body_response(),
-        Err(_) => return timeout_response(),
+    let is_release = request.method() == Method::POST
+        && matches!(request.uri().path(), ASSET_PATH | RESOLVE_PATH);
+    if is_release && let Some(connection) = request.extensions().get::<ReleaseAssetConnection>() {
+        connection.deadline.send_if_modified(|deadline| {
+            if deadline.is_some() {
+                return false;
+            }
+            *deadline = Some(Instant::now() + options.release_asset_timeout);
+            true
+        });
+    }
+    let limit = if is_release {
+        REQUEST_LIMIT
+    } else {
+        DEFAULT_BODY_LIMIT
     };
-    next.run(Request::from_parts(parts, body)).await
+    let (parts, body) = request.into_parts();
+    let collected = tokio::time::timeout(
+        options.buffered_body_receipt_timeout,
+        Limited::new(body, limit).collect(),
+    )
+    .await;
+    let mut response = match collected {
+        Ok(Ok(collected)) => {
+            let body = Body::from(collected.to_bytes());
+            next.run(Request::from_parts(parts, body)).await
+        }
+        Ok(Err(error)) if error.is::<LengthLimitError>() => body_too_large_response(),
+        Ok(Err(_)) => invalid_body_response(),
+        Err(_) => timeout_response(),
+    };
+    if is_release {
+        response.headers_mut().insert(
+            header::CONNECTION,
+            header::HeaderValue::from_static("close"),
+        );
+    }
+    response
 }
 
 fn requires_buffered_body_receipt(request: &Request) -> bool {
@@ -280,7 +351,9 @@ mod tests {
     use tokio::{io::AsyncReadExt, net::TcpStream, sync::oneshot};
     use tokio_tungstenite::connect_async;
 
-    use super::{ConnectionLease, ServeOptions, serve_with_options};
+    use super::{
+        ConnectionLease, RELEASE_ASSET_TIMEOUT, ServeOptions, StatusCode, serve_with_options,
+    };
 
     const MAX_RESPONSE_HEAD_BYTES: usize = 8 * 1024;
     const RESPONSE_READ_TIMEOUT: Duration = Duration::from_secs(1);
@@ -291,6 +364,7 @@ mod tests {
             buffered_body_receipt_timeout: Duration::from_secs(30),
             header_read_timeout: Duration::from_millis(50),
             graceful_drain_timeout: Duration::from_millis(100),
+            release_asset_timeout: RELEASE_ASSET_TIMEOUT,
         }
     }
 
@@ -300,6 +374,7 @@ mod tests {
             buffered_body_receipt_timeout: Duration::from_millis(50),
             header_read_timeout: Duration::from_millis(50),
             graceful_drain_timeout: Duration::from_millis(100),
+            release_asset_timeout: RELEASE_ASSET_TIMEOUT,
         }
     }
 
@@ -336,6 +411,104 @@ mod tests {
 
     async fn collect_body(_: String) -> &'static str {
         "ok"
+    }
+
+    #[tokio::test]
+    async fn release_asset_receipt_rejects_oversized_body_without_changing_other_posts() {
+        const ASSET_PATH: &str = "/v1/plugin-releases/asset";
+        const RESOLVE_PATH: &str = "/v1/plugin-releases/resolve";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_with_options(
+            listener,
+            Router::new()
+                .route(ASSET_PATH, axum::routing::post(collect_body))
+                .route(RESOLVE_PATH, axum::routing::post(collect_body))
+                .route("/ordinary", axum::routing::post(collect_body)),
+            std::future::pending(),
+            request_test_options(),
+        ));
+        let client = reqwest::Client::new();
+        for (path, expected) in [
+            (ASSET_PATH, StatusCode::PAYLOAD_TOO_LARGE),
+            (RESOLVE_PATH, StatusCode::PAYLOAD_TOO_LARGE),
+            ("/ordinary", StatusCode::OK),
+        ] {
+            let response = client
+                .post(format!("http://{address}{path}"))
+                .body("x".repeat(1025))
+                .timeout(RESPONSE_READ_TIMEOUT)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stalled_release_asset_write_retains_its_slot_until_the_deadline() {
+        const ASSET_PATH: &str = "/v1/plugin-releases/asset";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut options = test_options(1);
+        options.release_asset_timeout = Duration::from_millis(250);
+        let download_slots = std::sync::Arc::new(super::Semaphore::new(1));
+        let handler_slots = download_slots.clone();
+        let server =
+            tokio::spawn(serve_with_options(
+                listener,
+                Router::new()
+                    .route(
+                        ASSET_PATH,
+                        axum::routing::post(
+                            move |Extension(connection): Extension<
+                                super::ReleaseAssetConnection,
+                            >| async move {
+                                assert!(
+                                    connection.hold(handler_slots.try_acquire_owned().unwrap())
+                                );
+                                vec![b'x'; 32 * 1024 * 1024]
+                            },
+                        ),
+                    )
+                    .route("/healthz", get(|| async { "healthy" })),
+                std::future::pending(),
+                options,
+            ));
+        let mut stalled = TcpStream::connect(address).await.unwrap();
+        tokio::io::AsyncWriteExt::write_all(
+            &mut stalled,
+            b"POST /v1/plugin-releases/asset HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        assert!(
+            read_response_head(&mut stalled)
+                .await
+                .starts_with(b"HTTP/1.1 200")
+        );
+
+        assert!(
+            download_slots.try_acquire().is_err(),
+            "the handler returned, but the socket is still writing",
+        );
+        let permit = tokio::time::timeout(RESPONSE_READ_TIMEOUT, download_slots.acquire())
+            .await
+            .expect("the stalled response retained a download slot past the deadline")
+            .unwrap();
+        drop(permit);
+
+        // The receiver stays stalled while a new connection is admitted.
+        let client = reqwest::Client::new();
+        let response = client
+            .get(format!("http://{address}/healthz"))
+            .timeout(RESPONSE_READ_TIMEOUT)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        server.abort();
     }
 
     #[tokio::test]

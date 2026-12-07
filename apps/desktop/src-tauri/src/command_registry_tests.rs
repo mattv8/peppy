@@ -37,6 +37,36 @@ const INJECTED_TYPES: [&str; 5] = ["State", "AppHandle", "Window", "WebviewWindo
 /// Empty: no registered command takes a secret-named parameter today.
 const ALLOWED_SECRET_PARAMETERS: &[(&str, &str)] = &[];
 
+#[test]
+fn developer_folder_commands_are_granted_only_to_main() {
+    let required = [
+        "allow-plugins-developer-folders-status",
+        "allow-plugins-set-developer-folders",
+    ];
+    let mut found = [false; 2];
+    for entry in fs::read_dir(crate_path("capabilities")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|value| value.to_str()) != Some("json") {
+            continue;
+        }
+        let capability: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let windows = capability["windows"].as_array().unwrap();
+        for permission in capability["permissions"].as_array().unwrap() {
+            let name = permission
+                .as_str()
+                .or_else(|| permission["identifier"].as_str());
+            for (index, expected) in required.iter().enumerate() {
+                if name == Some(*expected) {
+                    assert_eq!(windows, &[serde_json::json!("main")], "{}", path.display());
+                    found[index] = true;
+                }
+            }
+        }
+    }
+    assert_eq!(found, [true, true]);
+}
+
 #[derive(Debug)]
 struct Parameter {
     name: String,

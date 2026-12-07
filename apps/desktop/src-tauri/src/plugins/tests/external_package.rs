@@ -4,6 +4,7 @@
 
 use std::{path::PathBuf, sync::Arc};
 
+use super::super::links::tests::{plugin_zip_manifest, test_public_key, test_signature};
 use peppy_plugin_api::{
     validate_tree, CallContext, HostDispatcher, HostError, HostErrorCode, PluginRenderResult,
     RenderContext, SurfaceKind, SurfaceRef, Theme,
@@ -56,8 +57,12 @@ fn hello_example_installs_loads_and_renders_through_the_package_and_runtime() {
     let root = TempDir::new().expect("store root");
     let mut store = PluginStore::open(root.path(), "binding-a", GRANT_KEY).expect("store opens");
 
+    let folder = hello_folder();
+    let manifest = std::fs::read_to_string(folder.join("peppy-plugin.json")).unwrap();
+    let main = std::fs::read_to_string(folder.join("main.js")).unwrap();
+    let zip = plugin_zip_manifest(&manifest, &main);
     let preview = store
-        .preview_folder(&hello_folder())
+        .preview_signed_zip(&zip, &test_public_key(1), &test_signature(&zip, 1))
         .expect("hello previews as a valid package");
     assert_eq!(preview.manifest.id, "dev.peppy.hello");
     store.install(&preview.preview_id).expect("hello installs");

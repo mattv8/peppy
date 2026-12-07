@@ -19,6 +19,8 @@ const API_TIMEOUT: Duration = Duration::from_secs(20);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const API_BODY_LIMIT: usize = 4 * 1024 * 1024;
 const CHECKSUM_LIMIT: usize = 1024;
+const SIGNATURE_LIMIT: usize = 128;
+const PUBLIC_KEY_LIMIT: usize = 4096;
 const ZIP_LIMIT: u64 = 128 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 const MAX_PAGES: usize = 10;
@@ -34,6 +36,7 @@ pub enum LinkError {
     RepoNotFound,
     ReleaseNotFound,
     AssetMissing,
+    SignatureMissing,
     ChecksumMismatch,
     Limit,
     DownloadFailed,
@@ -47,6 +50,7 @@ impl LinkError {
             Self::RepoNotFound => "plugin-repo-not-found",
             Self::ReleaseNotFound => "plugin-release-not-found",
             Self::AssetMissing => "plugin-release-asset-missing",
+            Self::SignatureMissing => "plugin-release-signature-missing",
             Self::ChecksumMismatch => "plugin-checksum-mismatch",
             Self::Limit => "plugin-limit",
             Self::DownloadFailed => "plugin-download-failed",
@@ -60,6 +64,7 @@ impl LinkError {
             Self::RepoNotFound => "The plugin's GitHub repository was not found.",
             Self::ReleaseNotFound => "The repository has no release of this plugin.",
             Self::AssetMissing => "The plugin release has no plugin ZIP file.",
+            Self::SignatureMissing => "The plugin release has no usable detached signature.",
             Self::ChecksumMismatch => "The download did not match the release checksum.",
             Self::Limit => "The plugin release is too large.",
             Self::DownloadFailed => "The plugin could not be downloaded from GitHub.",
@@ -86,6 +91,13 @@ pub struct ResolvedRelease {
     pub version: String,
     pub zip_url: String,
     pub sha256_url: Option<String>,
+}
+
+/// Unverified signing material for the selected release. Admission is the caller's responsibility.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SigningMetadata {
+    pub signature: String,
+    pub publisher_pem: Option<String>,
 }
 
 /// GitHub API and download client. Production allows only HTTPS to GitHub hosts.
@@ -192,6 +204,81 @@ impl LinkClient {
                 Ok(false)
             }
         }
+    }
+
+    /// Fetches detached signing material, without verifying it. `None` means cancellation.
+    /// Publisher keys are read only from the repository at the exact selected release tag.
+    pub async fn signing_metadata(
+        &self,
+        link: &GitHubLink,
+        selected: &ResolvedRelease,
+        fetch_publisher_key: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Option<SigningMetadata>, LinkError> {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Ok(None),
+            result = self.fetch_signing_metadata(link, selected, fetch_publisher_key) => result.map(Some),
+        }
+    }
+
+    async fn fetch_signing_metadata(
+        &self,
+        link: &GitHubLink,
+        selected: &ResolvedRelease,
+        fetch_publisher_key: bool,
+    ) -> Result<SigningMetadata, LinkError> {
+        if parse(&link.canonical()).ok().as_ref() != Some(link)
+            || matches!(link.owner.as_str(), "." | "..")
+            || matches!(link.repo.as_str(), "." | "..")
+            || plain_version(&selected.tag, &link.package) != Some(selected.version.as_str())
+        {
+            return Err(LinkError::Invalid);
+        }
+        let release = self.release_by_tag(link, &selected.version).await?;
+        let zip_name = format!("{}.zip", link.package);
+        if unique_asset_url(&release, &zip_name)? != selected.zip_url {
+            return Err(LinkError::AssetMissing);
+        }
+        let signature_url = unique_asset_url(&release, &format!("{zip_name}.sig"))
+            .map_err(|_| LinkError::SignatureMissing)?;
+        let signature = self
+            .fetch_text(
+                &signature_url,
+                SIGNATURE_LIMIT,
+                LinkError::SignatureMissing,
+                false,
+            )
+            .await?;
+        let publisher_pem = if fetch_publisher_key {
+            let url = format!(
+                "{}/repos/{}/{}/contents/cosign.pub?ref={}",
+                self.api_base, link.owner, link.repo, selected.tag
+            );
+            Some(
+                self.fetch_text(&url, PUBLIC_KEY_LIMIT, LinkError::AssetMissing, true)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        Ok(SigningMetadata {
+            signature,
+            publisher_pem,
+        })
+    }
+
+    async fn fetch_text(
+        &self,
+        url: &str,
+        limit: usize,
+        not_found: LinkError,
+        raw: bool,
+    ) -> Result<String, LinkError> {
+        let response = self
+            .send_get_with_raw(url, API_TIMEOUT, not_found, raw)
+            .await?;
+        String::from_utf8(read_body(response, limit).await?).map_err(|_| LinkError::DownloadFailed)
     }
 
     async fn release_by_tag(&self, link: &GitHubLink, version: &str) -> Result<Release, LinkError> {
@@ -329,13 +416,25 @@ impl LinkClient {
         timeout: Duration,
         not_found: LinkError,
     ) -> Result<reqwest::Response, LinkError> {
+        self.send_get_with_raw(url, timeout, not_found, false).await
+    }
+
+    async fn send_get_with_raw(
+        &self,
+        url: &str,
+        timeout: Duration,
+        not_found: LinkError,
+        raw: bool,
+    ) -> Result<reqwest::Response, LinkError> {
         let parsed = Url::parse(url).map_err(|_| LinkError::DownloadFailed)?;
         if !(self.allowed)(&parsed) {
             return Err(LinkError::DownloadFailed);
         }
-        let response = self
-            .http
-            .get(parsed)
+        let mut request = self.http.get(parsed);
+        if raw {
+            request = request.header(header::ACCEPT, "application/vnd.github.raw+json");
+        }
+        let response = request
             .timeout(timeout)
             .send()
             .await
@@ -378,6 +477,15 @@ fn asset_url(release: &Release, name: &str) -> Option<String> {
         .iter()
         .find(|asset| asset.name == name)
         .map(|asset| asset.browser_download_url.clone())
+}
+
+fn unique_asset_url(release: &Release, name: &str) -> Result<String, LinkError> {
+    let mut assets = release.assets.iter().filter(|asset| asset.name == name);
+    let asset = assets.next().ok_or(LinkError::AssetMissing)?;
+    if assets.next().is_some() {
+        return Err(LinkError::AssetMissing);
+    }
+    Ok(asset.browser_download_url.clone())
 }
 
 /// `<package>-v<X.Y.Z>` exactly; returns the `X.Y.Z` part.
@@ -646,7 +754,13 @@ pub(crate) mod tests {
         let mut listed = Vec::new();
         for (tag, zip) in releases {
             let url = format!("{base}/dl/{owner}/{tag}/race.zip");
-            let release = release_json(tag, false, false, &[("race.zip", url)]);
+            let sig_url = format!("{base}/dl/{owner}/{tag}/race.zip.sig");
+            let release = release_json(
+                tag,
+                false,
+                false,
+                &[("race.zip", url), ("race.zip.sig", sig_url)],
+            );
             routes.push((
                 format!("/repos/{owner}/r/releases/tags/{tag}"),
                 Reply::json(release.clone()),
@@ -654,6 +768,14 @@ pub(crate) mod tests {
             routes.push((
                 format!("/dl/{owner}/{tag}/race.zip"),
                 Reply::ok(zip.clone()),
+            ));
+            routes.push((
+                format!("/dl/{owner}/{tag}/race.zip.sig"),
+                Reply::ok(test_signature(zip, 1).into_bytes()),
+            ));
+            routes.push((
+                format!("/repos/{owner}/r/contents/cosign.pub?ref={tag}"),
+                Reply::ok(test_public_key(1).into_bytes()),
             ));
             listed.push(release);
         }
@@ -682,8 +804,29 @@ pub(crate) mod tests {
             "contributes": { "views": [{ "id": "inbox", "title": "Inbox" }] }
         })
         .to_string();
+        plugin_zip_manifest(&manifest, main)
+    }
+
+    /// Deterministic keys exclusively for tests; never use these for real packages.
+    pub(crate) fn test_public_key(seed: u8) -> String {
+        use p256::pkcs8::{EncodePublicKey, LineEnding};
+        let key = p256::ecdsa::SigningKey::from_bytes((&[seed; 32]).into()).unwrap();
+        key.verifying_key()
+            .to_public_key_pem(LineEnding::LF)
+            .unwrap()
+    }
+
+    pub(crate) fn test_signature(bytes: &[u8], seed: u8) -> String {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+        let key = SigningKey::from_bytes((&[seed; 32]).into()).unwrap();
+        let signature: Signature = key.sign(bytes);
+        STANDARD.encode(signature.to_der().as_bytes())
+    }
+
+    pub(crate) fn plugin_zip_manifest(manifest: &str, main: &str) -> Vec<u8> {
         let files = [
-            ("peppy-plugin.json", manifest.into_bytes()),
+            ("peppy-plugin.json", manifest.as_bytes().to_vec()),
             ("main.js", main.as_bytes().to_vec()),
         ];
         let mut out = Vec::new();
@@ -765,6 +908,238 @@ pub(crate) mod tests {
 
     fn temp_is_empty(dir: &Path) -> bool {
         std::fs::read_dir(dir).unwrap().next().is_none()
+    }
+
+    #[tokio::test]
+    async fn signing_metadata_uses_the_selected_tag() {
+        let base = serve(|base| {
+            vec![
+                (
+                    "/repos/o/r/releases/tags/pkg-v1.2.3".into(),
+                    Reply::json(release_json(
+                        "pkg-v1.2.3",
+                        false,
+                        false,
+                        &[
+                            ("pkg.zip", format!("{base}/dl/pkg.zip")),
+                            ("pkg.zip.sig", format!("{base}/dl/pkg.zip.sig")),
+                        ],
+                    )),
+                ),
+                ("/dl/pkg.zip.sig".into(), Reply::ok(b"signature".to_vec())),
+                (
+                    "/repos/o/r/contents/cosign.pub?ref=pkg-v1.2.3".into(),
+                    Reply::ok(b"public key".to_vec()),
+                ),
+            ]
+        })
+        .await;
+        let client = client(&base);
+        let release = client.resolve(&link(), Some("1.2.3")).await.unwrap();
+        let metadata = client
+            .signing_metadata(&link(), &release, true, &CancellationToken::new())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(metadata.signature, "signature");
+        assert_eq!(metadata.publisher_pem.as_deref(), Some("public key"));
+    }
+
+    #[tokio::test]
+    async fn signing_metadata_rejects_missing_duplicate_and_untrusted_assets() {
+        for mode in ["missing", "duplicate", "host", "duplicate-zip"] {
+            let base = serve(|base| {
+                let mut assets = zip_asset(base);
+                match mode {
+                    "missing" => {}
+                    "duplicate" => {
+                        assets.push(("pkg.zip.sig", format!("{base}/sig")));
+                        assets.push(("pkg.zip.sig", format!("{base}/other")));
+                    }
+                    "host" => assets.push(("pkg.zip.sig", "https://example.org/sig".into())),
+                    _ => {
+                        assets.push(("pkg.zip", format!("{base}/other")));
+                        assets.push(("pkg.zip.sig", format!("{base}/sig")));
+                    }
+                }
+                vec![(
+                    "/repos/o/r/releases/tags/pkg-v1.2.3".into(),
+                    Reply::json(release_json("pkg-v1.2.3", false, false, &assets)),
+                )]
+            })
+            .await;
+            let client = client(&base);
+            let release = client.resolve(&link(), Some("1.2.3")).await.unwrap();
+            let error = client
+                .signing_metadata(&link(), &release, false, &CancellationToken::new())
+                .await
+                .unwrap_err();
+            let expected = match mode {
+                "host" => LinkError::DownloadFailed,
+                "duplicate-zip" => LinkError::AssetMissing,
+                _ => LinkError::SignatureMissing,
+            };
+            assert_eq!(error, expected, "{mode}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unavailable_signature_asset_is_a_signature_error_and_keeps_rate_limits() {
+        for (mode, expected) in [
+            ("404", LinkError::SignatureMissing),
+            ("limited", LinkError::RateLimited),
+        ] {
+            let base = serve(|base| {
+                let release = release_json(
+                    "pkg-v1.2.3",
+                    false,
+                    false,
+                    &[
+                        ("pkg.zip", format!("{base}/dl/pkg.zip")),
+                        ("pkg.zip.sig", format!("{base}/sig")),
+                    ],
+                );
+                let mut routes = vec![(
+                    "/repos/o/r/releases/tags/pkg-v1.2.3".into(),
+                    Reply::json(release),
+                )];
+                if mode == "limited" {
+                    routes.push((
+                        "/sig".into(),
+                        Reply::status(
+                            StatusCode::FORBIDDEN,
+                            vec![("x-ratelimit-remaining", "0".to_owned())],
+                        ),
+                    ));
+                }
+                routes
+            })
+            .await;
+            let client = client(&base);
+            let release = client.resolve(&link(), Some("1.2.3")).await.unwrap();
+            assert_eq!(
+                client
+                    .signing_metadata(&link(), &release, false, &CancellationToken::new())
+                    .await
+                    .unwrap_err(),
+                expected,
+                "{mode}"
+            );
+        }
+    }
+
+    #[test]
+    fn signature_missing_has_a_stable_code() {
+        assert_eq!(
+            LinkError::SignatureMissing.code(),
+            "plugin-release-signature-missing"
+        );
+    }
+
+    #[tokio::test]
+    async fn signing_text_is_bounded_utf8_and_cancellable() {
+        for (body, expected) in [
+            (vec![b'a'; SIGNATURE_LIMIT + 1], LinkError::Limit),
+            (vec![0xff], LinkError::DownloadFailed),
+        ] {
+            let base = serve(|base| {
+                vec![
+                    (
+                        "/repos/o/r/releases/tags/pkg-v1.2.3".into(),
+                        Reply::json(release_json(
+                            "pkg-v1.2.3",
+                            false,
+                            false,
+                            &[
+                                ("pkg.zip", format!("{base}/dl/pkg.zip")),
+                                ("pkg.zip.sig", format!("{base}/sig")),
+                            ],
+                        )),
+                    ),
+                    ("/sig".into(), Reply::ok(body)),
+                ]
+            })
+            .await;
+            let client = client(&base);
+            let release = client.resolve(&link(), Some("1.2.3")).await.unwrap();
+            assert_eq!(
+                client
+                    .signing_metadata(&link(), &release, false, &CancellationToken::new())
+                    .await
+                    .unwrap_err(),
+                expected
+            );
+        }
+        let base = serve(|base| {
+            vec![
+                (
+                    "/repos/o/r/releases/tags/pkg-v1.2.3".into(),
+                    Reply::json(release_json(
+                        "pkg-v1.2.3",
+                        false,
+                        false,
+                        &[
+                            ("pkg.zip", format!("{base}/dl/pkg.zip")),
+                            ("pkg.zip.sig", format!("{base}/sig")),
+                        ],
+                    )),
+                ),
+                ("/sig".into(), Reply::stalled(b"partial".to_vec())),
+            ]
+        })
+        .await;
+        let client = client(&base);
+        let release = client.resolve(&link(), Some("1.2.3")).await.unwrap();
+        let cancel = CancellationToken::new();
+        let source = link();
+        let future = client.signing_metadata(&source, &release, false, &cancel);
+        tokio::pin!(future);
+        tokio::select! {
+            result = &mut future => panic!("unexpected completion: {result:?}"),
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+        cancel.cancel();
+        assert_eq!(future.await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn publisher_key_text_is_bounded_and_utf8() {
+        for (body, expected) in [
+            (vec![b'a'; PUBLIC_KEY_LIMIT + 1], LinkError::Limit),
+            (vec![0xff], LinkError::DownloadFailed),
+        ] {
+            let base = serve(|base| {
+                vec![
+                    (
+                        "/repos/o/r/releases/tags/pkg-v1.2.3".into(),
+                        Reply::json(release_json(
+                            "pkg-v1.2.3",
+                            false,
+                            false,
+                            &[
+                                ("pkg.zip", format!("{base}/dl/pkg.zip")),
+                                ("pkg.zip.sig", format!("{base}/sig")),
+                            ],
+                        )),
+                    ),
+                    ("/sig".into(), Reply::ok(b"signature".to_vec())),
+                    (
+                        "/repos/o/r/contents/cosign.pub?ref=pkg-v1.2.3".into(),
+                        Reply::ok(body),
+                    ),
+                ]
+            })
+            .await;
+            let client = client(&base);
+            let release = client.resolve(&link(), Some("1.2.3")).await.unwrap();
+            assert_eq!(
+                client
+                    .signing_metadata(&link(), &release, true, &CancellationToken::new())
+                    .await
+                    .unwrap_err(),
+                expected
+            );
+        }
     }
 
     #[tokio::test]

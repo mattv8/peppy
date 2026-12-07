@@ -182,6 +182,8 @@ const COMMANDS: &[&str] = &[
     "clear_diagnostics_log",
     "export_diagnostics_log",
     "plugins_list",
+    "plugins_developer_folders_status",
+    "plugins_set_developer_folders",
     "plugin_pick_package",
     "plugin_install",
     "plugin_set_enabled",

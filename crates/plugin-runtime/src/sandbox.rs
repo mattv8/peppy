@@ -34,6 +34,11 @@ use crate::{
     validate::validate_action_result,
 };
 
+#[cfg(any(test, feature = "browser-engine", target_os = "emscripten"))]
+mod browser;
+#[cfg(any(test, feature = "browser-engine", target_os = "emscripten"))]
+pub use browser::{BrowserPlugin, BrowserStep, BrowserStorageGet, StorageRequestId};
+
 /// Fuel the last guest call used, read by the measurement test.
 #[cfg(test)]
 pub(crate) static LAST_FUEL_USED: std::sync::atomic::AtomicU64 =
@@ -648,20 +653,20 @@ impl Worker {
             context,
             Arc::clone(&self.alive),
         );
-        let mut store = Store::new(&guest.engine, state);
-        store.limiter(|state: &mut HostState| &mut state.limits);
-        store.set_fuel(fuel_slice()).map_err(instantiate_error)?;
-        let linker = linker(&guest.engine).map_err(|message| Failure::Error {
-            code: PluginErrorCode::Unavailable,
-            message: truncate(&message),
-        })?;
-        let instance: Instance = linker
-            .instantiate_and_start(&mut store, &guest.module)
-            .map_err(instantiate_error)?;
-        let live = bind_exports(store, instance).map_err(instantiate_error)?;
-        self.live = Some(live);
+        self.live = Some(instantiate_live(guest, state)?);
         Ok(())
     }
+}
+
+fn instantiate_live(guest: &CompiledGuest, state: HostState) -> Result<Live, Failure> {
+    let mut store = Store::new(&guest.engine, state);
+    store.limiter(|state: &mut HostState| &mut state.limits);
+    store.set_fuel(fuel_slice()).map_err(instantiate_error)?;
+    let linker = linker(&guest.engine).map_err(instantiate_error)?;
+    let instance = linker
+        .instantiate_and_start(&mut store, &guest.module)
+        .map_err(instantiate_error)?;
+    bind_exports(store, instance).map_err(instantiate_error)
 }
 
 fn instantiate_error(error: impl std::fmt::Display) -> Failure {
@@ -792,8 +797,96 @@ fn int_result(values: &[Val]) -> Result<i32, ExecError> {
     }
 }
 
-/// One guest export call with the wall deadline, fuel slices and output cap applied. Reads the
-/// result only after a clean return.
+/// State shared across the preparation, entry and result phases of one invocation.
+struct PreparedInvocation {
+    budget: FuelBudget,
+    pointer: u32,
+    length: u32,
+    max_output: usize,
+}
+
+impl PreparedInvocation {
+    fn begin(
+        live: &mut Live,
+        input: &str,
+        context: CallContext,
+        max_output: usize,
+        duration: Duration,
+    ) -> Result<Self, ExecError> {
+        let deadline = Instant::now() + duration;
+        let state = live.store.data_mut();
+        state.ctx = context;
+        state.deadline = Some(deadline);
+        state.timed_out = false;
+        state.pending = None;
+        let mut budget = FuelBudget::new(deadline);
+        guarded(&mut live.store, &mut budget, &live.reset, &[], 0)?;
+        let length = u32::try_from(input.len()).map_err(|_| ExecError::Protocol)?;
+        // Lengths and pointers cross the ABI as bit-identical `i32` values.
+        let pointer = int_result(&guarded(
+            &mut live.store,
+            &mut budget,
+            &live.alloc,
+            &[Val::I32(length as i32)],
+            1,
+        )?)? as u32;
+        if length > 0 && pointer == 0 {
+            return Err(ExecError::Protocol);
+        }
+        live.memory
+            .write(&mut live.store, pointer as usize, input.as_bytes())
+            .map_err(|_| ExecError::Protocol)?;
+        Ok(Self {
+            budget,
+            pointer,
+            length,
+            max_output,
+        })
+    }
+
+    fn finish(mut self, live: &mut Live, status: i32) -> Result<String, ExecError> {
+        #[cfg(test)]
+        LAST_FUEL_USED.store(
+            self.budget
+                .granted
+                .saturating_sub(live.store.get_fuel().unwrap_or(0)),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        if live.store.data().limits.memory_denied {
+            return Err(ExecError::Fatal(StopReason::Memory));
+        }
+        if overran(&live.store) {
+            return Err(ExecError::Timeout);
+        }
+        if status != 0 {
+            return Err(ExecError::Protocol);
+        }
+        let result_pointer = int_result(&guarded(
+            &mut live.store,
+            &mut self.budget,
+            &live.result_ptr,
+            &[],
+            1,
+        )?)? as u32;
+        let result_length = int_result(&guarded(
+            &mut live.store,
+            &mut self.budget,
+            &live.result_len,
+            &[],
+            1,
+        )?)? as u32 as usize;
+        if result_length > self.max_output {
+            return Err(ExecError::Protocol);
+        }
+        let mut buffer = vec![0u8; result_length];
+        live.memory
+            .read(&live.store, result_pointer as usize, &mut buffer)
+            .map_err(|_| ExecError::Protocol)?;
+        String::from_utf8(buffer).map_err(|_| ExecError::Protocol)
+    }
+}
+
+/// One guest export call with the wall deadline, fuel slices and output cap applied.
 fn execute(
     live: &mut Live,
     export: Export,
@@ -802,80 +895,22 @@ fn execute(
     max_output: usize,
     budget: Duration,
 ) -> Result<String, ExecError> {
-    let deadline = Instant::now() + budget;
-    {
-        let state = live.store.data_mut();
-        state.ctx = context;
-        state.deadline = Some(deadline);
-        state.timed_out = false;
-        state.pending = None;
-    }
-    let mut budget = FuelBudget::new(deadline);
-    guarded(&mut live.store, &mut budget, &live.reset, &[], 0)?;
-    let length = u32::try_from(input.len()).map_err(|_| ExecError::Protocol)?;
-    // Lengths and pointers cross the ABI as bit-identical `i32` values.
-    let pointer = int_result(&guarded(
-        &mut live.store,
-        &mut budget,
-        &live.alloc,
-        &[Val::I32(length as i32)],
-        1,
-    )?)? as u32;
-    if length > 0 && pointer == 0 {
-        return Err(ExecError::Protocol);
-    }
-    live.memory
-        .write(&mut live.store, pointer as usize, input.as_bytes())
-        .map_err(|_| ExecError::Protocol)?;
+    let mut invocation = PreparedInvocation::begin(live, input, context, max_output, budget)?;
     let entry = match export {
         Export::Init => &live.init,
         Export::Call => &live.call,
     };
     let status = int_result(&guarded(
         &mut live.store,
-        &mut budget,
+        &mut invocation.budget,
         entry,
-        &[Val::I32(pointer as i32), Val::I32(length as i32)],
+        &[
+            Val::I32(invocation.pointer as i32),
+            Val::I32(invocation.length as i32),
+        ],
         1,
     )?)?;
-    #[cfg(test)]
-    LAST_FUEL_USED.store(
-        budget
-            .granted
-            .saturating_sub(live.store.get_fuel().unwrap_or(0)),
-        std::sync::atomic::Ordering::SeqCst,
-    );
-    if live.store.data().limits.memory_denied {
-        return Err(ExecError::Fatal(StopReason::Memory));
-    }
-    if overran(&live.store) {
-        return Err(ExecError::Timeout);
-    }
-    if status != 0 {
-        return Err(ExecError::Protocol);
-    }
-    let result_pointer = int_result(&guarded(
-        &mut live.store,
-        &mut budget,
-        &live.result_ptr,
-        &[],
-        1,
-    )?)? as u32;
-    let result_length = int_result(&guarded(
-        &mut live.store,
-        &mut budget,
-        &live.result_len,
-        &[],
-        1,
-    )?)? as u32 as usize;
-    if result_length > max_output {
-        return Err(ExecError::Protocol);
-    }
-    let mut buffer = vec![0u8; result_length];
-    live.memory
-        .read(&live.store, result_pointer as usize, &mut buffer)
-        .map_err(|_| ExecError::Protocol)?;
-    String::from_utf8(buffer).map_err(|_| ExecError::Protocol)
+    invocation.finish(live, status)
 }
 
 impl Worker {

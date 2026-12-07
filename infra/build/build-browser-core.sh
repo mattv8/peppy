@@ -59,3 +59,13 @@ cp -- "$js" "$output/peppy-browser-core.js"
 # Rust normalizes the WASM sidecar name; the generated ES module references this name.
 cp -- "$wasm" "$output/peppy_browser_core.wasm"
 printf 'Browser core module: %s\n' "$output/peppy-browser-core.js"
+
+CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="-C link-arg=-sMODULARIZE=1 -C link-arg=-sEXPORT_ES6=1 -C link-arg=-sEXPORT_NAME=createPeppyPluginBrowser -C link-arg=-sENVIRONMENT=worker -C link-arg=-sEXIT_RUNTIME=0 -C link-arg=-sALLOW_MEMORY_GROWTH=1 -C link-arg=-sEXPORTED_RUNTIME_METHODS=HEAPU8 -C link-arg=-sEXPORTED_FUNCTIONS=_main,_peppy_plugin_browser_prepare,_peppy_plugin_browser_archive_ptr,_peppy_plugin_browser_dispatch,_peppy_plugin_browser_response_len,_peppy_plugin_browser_clear_buffers"
+cargo build --locked --manifest-path "$root/Cargo.toml" --release \
+    --package peppy-plugin-browser --bin peppy-plugin-browser --target "$target"
+for asset in peppy-plugin-browser.js peppy_plugin_browser.wasm; do
+    file="$target_dir/$target/release/$asset"
+    [[ -s "$file" ]] || fail "Missing plugin worker module: $asset"
+    [[ $(wc -c < "$file") -le 33554432 ]] || fail "Plugin worker module exceeds static asset limit: $asset"
+    cp -- "$file" "$output/$asset"
+done

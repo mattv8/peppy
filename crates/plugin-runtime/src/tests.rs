@@ -122,6 +122,248 @@ fn render_stop(result: PluginRenderResult) -> StopReason {
 }
 
 #[test]
+fn browser_guest_resumes_only_the_pending_storage_read() {
+    use crate::{BrowserPlugin, BrowserStep, StorageRequestId};
+
+    let mut plugin = BrowserPlugin::new(7, 1, manifest()).unwrap();
+    assert!(matches!(
+        plugin.begin_init(PLUGIN_SOURCE).unwrap(),
+        BrowserStep::Initialized(_),
+    ));
+    let BrowserStep::StorageGet(request) = plugin.begin_render(inbox("slow")).unwrap() else {
+        panic!("the embedded guest did not suspend for storage.get");
+    };
+    assert_eq!(request.key, "slow");
+    assert_eq!(request.context.generation, 1);
+    assert!(plugin.begin_render(inbox("en")).is_err());
+    let wrong = StorageRequestId {
+        instance: 8,
+        ..request.id
+    };
+    assert!(plugin.resume_storage_get(wrong, Ok(None)).is_err());
+
+    let BrowserStep::Rendered(PluginRenderResult::Ok { tree }) = plugin
+        .resume_storage_get(request.id, Ok(Some(json!("from storage"))))
+        .unwrap()
+    else {
+        panic!("a valid storage reply did not finish the render");
+    };
+    assert_eq!(
+        serde_json::to_value(&tree.root).unwrap()["text"],
+        "from storage"
+    );
+    assert!(plugin.resume_storage_get(request.id, Ok(None)).is_err());
+    let BrowserStep::Rendered(PluginRenderResult::Ok { tree }) =
+        plugin.begin_render(inbox("denied")).unwrap()
+    else {
+        panic!("an unsupported host method was dispatched");
+    };
+    assert_eq!(
+        serde_json::to_value(tree.root).unwrap()["text"],
+        "PeppyHostError:unavailable",
+    );
+}
+
+fn browser_started() -> crate::BrowserPlugin {
+    let mut plugin = crate::BrowserPlugin::new(7, 1, manifest()).unwrap();
+    assert!(matches!(
+        plugin.begin_init(PLUGIN_SOURCE).unwrap(),
+        crate::BrowserStep::Initialized(_),
+    ));
+    plugin
+}
+
+fn storage_click() -> UiEvent {
+    UiEvent::Click {
+        id: "storage".to_owned(),
+        item_id: None,
+    }
+}
+
+fn translate_context(locale: &str) -> RenderContext {
+    let mut ctx = context(SurfaceKind::MessageAction, "translate", locale);
+    ctx.conversation_id = Some("c1".to_owned());
+    ctx.message = Some(
+        serde_json::from_value::<PluginMessage>(json!({
+            "id": "m1",
+            "conversationId": "c1",
+            "direction": "incoming",
+            "body": "hola",
+            "sentAt": "2026-12-04T10:00:00Z",
+            "attachments": []
+        }))
+        .expect("message fixture"),
+    );
+    ctx
+}
+
+#[test]
+fn browser_action_suspends_for_storage_and_matches_native_output() {
+    use crate::{BrowserStep, StorageRequestId};
+
+    let host = Arc::new(FakeHost::default());
+    host.storage
+        .lock()
+        .unwrap()
+        .insert("slow".to_owned(), json!("from storage"));
+    let native = started(Arc::clone(&host));
+    let PluginActionResult::Ok { result: expected } =
+        native.action(1, inbox("en"), storage_click())
+    else {
+        panic!("native action did not finish");
+    };
+
+    let mut plugin = browser_started();
+    let BrowserStep::StorageGet(request) =
+        plugin.begin_action(inbox("en"), storage_click()).unwrap()
+    else {
+        panic!("the browser action did not suspend for storage.get");
+    };
+    assert_eq!(request.key, "slow");
+    assert!(plugin.begin_render(inbox("en")).is_err());
+    let wrong = StorageRequestId {
+        nonce: request.id.nonce + 1,
+        ..request.id
+    };
+    assert!(plugin.resume_storage_get(wrong, Ok(None)).is_err());
+    let BrowserStep::ActionCompleted(PluginActionResult::Ok { result }) = plugin
+        .resume_storage_get(request.id, Ok(Some(json!("from storage"))))
+        .unwrap()
+    else {
+        panic!("the browser action did not finish after its storage reply");
+    };
+    assert_eq!(result, expected);
+    assert_eq!(
+        serde_json::to_value(&result).unwrap(),
+        json!({ "kind": "notice", "tone": "info", "text": "from storage" }),
+    );
+}
+
+#[test]
+fn browser_run_suspends_for_storage_and_matches_native_output() {
+    use crate::BrowserStep;
+
+    let host = Arc::new(FakeHost::default());
+    host.storage
+        .lock()
+        .unwrap()
+        .insert("slow".to_owned(), json!("from storage"));
+    let native = started(Arc::clone(&host));
+    let PluginActionResult::Ok { result: expected } = native.run(1, translate_context("slow"))
+    else {
+        panic!("native run did not finish");
+    };
+
+    let mut plugin = browser_started();
+    let BrowserStep::StorageGet(request) = plugin.begin_run(translate_context("slow")).unwrap()
+    else {
+        panic!("the browser run did not suspend for storage.get");
+    };
+    let BrowserStep::ActionCompleted(PluginActionResult::Ok { result }) = plugin
+        .resume_storage_get(request.id, Ok(Some(json!("from storage"))))
+        .unwrap()
+    else {
+        panic!("the browser run did not finish after its storage reply");
+    };
+    assert_eq!(result, expected);
+}
+
+#[test]
+fn invalid_browser_action_output_is_reported_and_the_instance_is_reused() {
+    use crate::BrowserStep;
+
+    let host = Arc::new(FakeHost::default());
+    let native = started(Arc::clone(&host));
+    let invalid = UiEvent::Click {
+        id: "invalid".to_owned(),
+        item_id: None,
+    };
+    let expected = native.action(1, inbox("en"), invalid.clone());
+    assert_eq!(
+        expected,
+        PluginActionResult::Stopped {
+            reason: StopReason::InvalidOutput
+        }
+    );
+
+    let mut plugin = browser_started();
+    assert!(matches!(
+        plugin.begin_action(inbox("en"), invalid).unwrap(),
+        BrowserStep::ActionCompleted(result) if result == expected,
+    ));
+    assert!(matches!(
+        plugin.begin_run(translate_context("invalid")).unwrap(),
+        BrowserStep::ActionCompleted(PluginActionResult::Stopped {
+            reason: StopReason::InvalidOutput
+        }),
+    ));
+    let BrowserStep::StorageGet(request) =
+        plugin.begin_action(inbox("en"), storage_click()).unwrap()
+    else {
+        panic!("the instance did not serve a valid action after invalid output");
+    };
+    assert!(matches!(
+        plugin
+            .resume_storage_get(request.id, Ok(Some(json!("from storage"))))
+            .unwrap(),
+        BrowserStep::ActionCompleted(PluginActionResult::Ok { .. }),
+    ));
+    assert!(matches!(
+        plugin.begin_render(inbox("en")).unwrap(),
+        BrowserStep::Rendered(PluginRenderResult::Ok { .. }),
+    ));
+}
+
+#[test]
+fn browser_action_accepts_an_attachment_above_the_render_output_cap() {
+    use crate::BrowserStep;
+
+    let mut plugin = browser_started();
+    let event = UiEvent::Click {
+        id: "large-attachment".to_owned(),
+        item_id: None,
+    };
+    let outcome = plugin
+        .begin_action(
+            context(SurfaceKind::ComposerAction, "templates", "en"),
+            event,
+        )
+        .unwrap();
+    let BrowserStep::ActionCompleted(PluginActionResult::Ok {
+        result: ActionResult::Attach { bytes_base64, .. },
+    }) = outcome
+    else {
+        panic!("the attachment did not fit the action budget: {outcome:?}");
+    };
+    assert_eq!(bytes_base64.len(), 4 * 83 * 1024);
+    assert!(bytes_base64.len() > crate::RENDER_OUTPUT_BYTES);
+}
+
+#[test]
+fn stale_browser_action_replies_do_not_advance_the_continuation() {
+    use crate::{BrowserStep, StorageRequestId};
+
+    let mut plugin = browser_started();
+    let BrowserStep::StorageGet(request) = plugin.begin_run(translate_context("slow")).unwrap()
+    else {
+        panic!("the run did not suspend");
+    };
+    let stale = StorageRequestId {
+        generation: request.id.generation + 1,
+        ..request.id
+    };
+    assert!(plugin.resume_storage_get(stale, Ok(None)).is_err());
+    assert!(plugin.begin_action(inbox("en"), storage_click()).is_err());
+    assert!(matches!(
+        plugin
+            .resume_storage_get(request.id, Ok(Some(json!("from storage"))))
+            .unwrap(),
+        BrowserStep::ActionCompleted(PluginActionResult::Ok { .. }),
+    ));
+    assert!(plugin.resume_storage_get(request.id, Ok(None)).is_err());
+}
+
+#[test]
 fn init_reports_the_registered_handlers() {
     let sandbox = sandbox(Arc::new(FakeHost::default()));
     let handlers = sandbox.init(1, &manifest(), PLUGIN_SOURCE).expect("init");

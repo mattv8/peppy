@@ -76,6 +76,7 @@ describe("text helpers", () => {
   });
 
   it("gives host copy for each sign-in failure code and a generic fallback", () => {
+    expect(failureCopy("at_capacity", "WhatsApp").title).toBe("Connected apps are full right now");
     expect(failureCopy("expired", "WhatsApp")).toEqual({ title: "The code expired", detail: "Sign-in didn't finish in time. Try again and scan the new code." });
     expect(failureCopy("weird", "WhatsApp").title).toBe("Sign-in didn't finish");
   });

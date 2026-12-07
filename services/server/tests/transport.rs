@@ -190,6 +190,534 @@ struct TestServer {
     fingerprint: String,
 }
 
+#[tokio::test]
+async fn publisher_pin_retries_reject_compacted_and_unindexed_rows() {
+    let server = TestServer::start_without_maintenance().await;
+    let event = server.owner_event(1);
+    let id = Uuid::parse_str(event["envelope_id"].as_str().unwrap()).unwrap();
+    let mut marker = [0; 32];
+    marker[..16].copy_from_slice(b"peppy-pubpin-v1!");
+    marker[16..].copy_from_slice(id.as_bytes());
+    let marked = with_origin_tag(event, marker);
+    let (status, _) = server
+        .post(&server.owner_token, "/v1/publisher-pins", &marked)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    sqlx::query("INSERT INTO compacted_records(vault_id,producer_device_id,producer_sequence,envelope_id,command_id,cipher_digest,original_cursor,origin_tag) SELECT vault_id,producer_device_id,producer_sequence,envelope_id,command_id,cipher_digest,cursor,origin_tag FROM encrypted_records WHERE vault_id=$1")
+        .bind(server.vault).execute(&server.pool).await.unwrap();
+    let (status, _) = server
+        .post(&server.owner_token, "/v1/publisher-pins", &marked)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let other = server.owner_event(9);
+    let other_id = Uuid::parse_str(other["envelope_id"].as_str().unwrap()).unwrap();
+    let mut other_marker = marker;
+    other_marker[16..].copy_from_slice(other_id.as_bytes());
+    let (status, _) = server
+        .post(
+            &server.owner_token,
+            "/v1/publisher-pins",
+            &with_origin_tag(other, other_marker),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let mut tx = server.pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL peppy.vault_delete='on'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("SET LOCAL peppy.compaction='on'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM encrypted_records WHERE vault_id=$1")
+        .bind(server.vault)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let (status, snapshot) = server
+        .get(
+            &server.owner_token,
+            "/v1/snapshot/records?high_water=1&after=0",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{snapshot}");
+    assert!(snapshot["records"].as_array().unwrap().is_empty());
+    let (status, _) = server
+        .post(&server.owner_token, "/v1/publisher-pins", &marked)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    sqlx::query("DELETE FROM compacted_records WHERE vault_id=$1")
+        .bind(server.vault)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let legacy = server.owner_event(2);
+    let legacy_id = Uuid::parse_str(legacy["envelope_id"].as_str().unwrap()).unwrap();
+    marker[16..].copy_from_slice(legacy_id.as_bytes());
+    let marked = with_origin_tag(legacy, marker);
+    let (status, _) = server
+        .post(&server.owner_token, "/v1/publisher-pins", &marked)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let mut legacy_fixture = server.pool.begin().await.unwrap();
+    sqlx::query("ALTER TABLE encrypted_records DISABLE TRIGGER encrypted_records_immutable")
+        .execute(&mut *legacy_fixture)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE encrypted_records DISABLE TRIGGER publisher_pin_admit_v1")
+        .execute(&mut *legacy_fixture)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE encrypted_records SET origin_tag=NULL WHERE vault_id=$1")
+        .bind(server.vault)
+        .execute(&mut *legacy_fixture)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE encrypted_records ENABLE TRIGGER encrypted_records_immutable")
+        .execute(&mut *legacy_fixture)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE encrypted_records ENABLE TRIGGER publisher_pin_admit_v1")
+        .execute(&mut *legacy_fixture)
+        .await
+        .unwrap();
+    legacy_fixture.commit().await.unwrap();
+    let (status, _) = server
+        .post(&server.owner_token, "/v1/publisher-pins", &marked)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let other = server.provision_device("device").await;
+    let mut cross_producer = marked.clone();
+    cross_producer["producer_device_id"] = json!(other.id);
+    let (status, body) = server
+        .post(&other.token, "/v1/publisher-pins", &cross_producer)
+        .await;
+    assert_eq!(
+        (status, body["code"].clone()),
+        (StatusCode::CONFLICT, json!("idempotency_conflict"))
+    );
+    let mut unmarked = marked.clone();
+    unmarked.as_object_mut().unwrap().remove("origin_tag");
+    let (status, _) = server
+        .post(&server.owner_token, "/v1/events", &unmarked)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn publisher_pin_retry_rejects_different_stored_wire() {
+    let server = TestServer::start_without_maintenance().await;
+    let event = server.owner_event(1);
+    let id = Uuid::parse_str(event["envelope_id"].as_str().unwrap()).unwrap();
+    let mut marker = [0; 32];
+    marker[..16].copy_from_slice(b"peppy-pubpin-v1!");
+    marker[16..].copy_from_slice(id.as_bytes());
+    let marked = with_origin_tag(event, marker);
+    let (status, _) = server
+        .post(&server.owner_token, "/v1/publisher-pins", &marked)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Simulate a legacy row only within this owner-controlled fixture transaction.
+    let mut tx = server.pool.begin().await.unwrap();
+    sqlx::query("ALTER TABLE encrypted_records DISABLE TRIGGER encrypted_records_immutable")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE encrypted_records DISABLE TRIGGER publisher_pin_admit_v1")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE encrypted_records SET envelope=envelope || '{\"legacy_extra\":true}'::jsonb WHERE vault_id=$1")
+        .bind(server.vault).execute(&mut *tx).await.unwrap();
+    sqlx::query("ALTER TABLE encrypted_records ENABLE TRIGGER encrypted_records_immutable")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE encrypted_records ENABLE TRIGGER publisher_pin_admit_v1")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let (status, _) = server
+        .post(&server.owner_token, "/v1/publisher-pins", &marked)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn publisher_pin_ingest_requires_matching_marker_on_retry() {
+    let server = TestServer::start_without_maintenance().await;
+    let event = server.owner_event(1);
+    let id = Uuid::parse_str(event["envelope_id"].as_str().unwrap()).unwrap();
+    let mut marker = [0; 32];
+    marker[..16].copy_from_slice(b"peppy-pubpin-v1!");
+    marker[16..].copy_from_slice(id.as_bytes());
+    let marked = with_origin_tag(event.clone(), marker);
+    let (status, _) = server.post("invalid-token", "/v1/events", &marked).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, _) = server
+        .post(&server.owner_token, "/v1/events", &marked)
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let touched: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM device_presence WHERE vault_id=$1 AND device_id=$2)",
+    )
+    .bind(server.vault)
+    .bind(server.owner_device)
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
+    assert!(!touched);
+    let (status, first) = server
+        .post(&server.owner_token, "/v1/publisher-pins", &marked)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, retry) = server
+        .post(&server.owner_token, "/v1/publisher-pins", &marked)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(retry["cursor"], first["cursor"]);
+    assert_eq!(retry["duplicate"], true);
+    let (status, _) = server.post(&server.owner_token, "/v1/events", &event).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    marker[31] ^= 1;
+    let invalid = with_origin_tag(server.owner_event(2), marker);
+    let (status, _) = server
+        .post(&server.owner_token, "/v1/publisher-pins", &invalid)
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let successor = set_fingerprint(
+        compacting_event(
+            server.vault,
+            server.owner_device,
+            2,
+            Uuid::new_v4(),
+            vec![(server.owner_device, 1)],
+        ),
+        &server.fingerprint,
+    );
+    server.commit(&successor).await;
+    server.commit(&server.owner_event(3)).await;
+    let ordinary_successor = set_fingerprint(
+        compacting_event(
+            server.vault,
+            server.owner_device,
+            4,
+            Uuid::new_v4(),
+            vec![(server.owner_device, 3)],
+        ),
+        &server.fingerprint,
+    );
+    server.commit(&ordinary_successor).await;
+    let (status, _) = server
+        .post(&server.owner_token, "/v1/compaction/capability", &json!({}))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    age_and_prune(&server).await;
+    assert_eq!(compact_records(&server.pool).await.unwrap(), 1);
+    let (status, snapshot) = server
+        .get(
+            &server.owner_token,
+            "/v1/snapshot/records?high_water=4&compaction_generation=1&after=0",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{snapshot}");
+    assert_eq!(snapshot["records"][0]["envelope"], marked);
+    assert_eq!(cursors(&snapshot["records"]), vec![1, 2, 4]);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn publisher_pin_ingest_rejects_invalid_shapes_and_absent_guard() {
+    let server = TestServer::start_without_maintenance().await;
+    let event = server.owner_event(1);
+    let id = Uuid::parse_str(event["envelope_id"].as_str().unwrap()).unwrap();
+    let mut marker = [0; 32];
+    marker[..16].copy_from_slice(b"peppy-pubpin-v1!");
+    marker[16..].copy_from_slice(id.as_bytes());
+    let marked = with_origin_tag(event, marker);
+    let mut wrong_suite = marked.clone();
+    wrong_suite["crypto_suite"] = json!(2);
+    let (status, _) = server
+        .post(&server.owner_token, "/v1/publisher-pins", &wrong_suite)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let mut owner_only = marked.clone();
+    owner_only["owner_only"] = json!(true);
+    let mut large = marked.clone();
+    large["ciphertext"] = json!(base64::engine::general_purpose::STANDARD.encode(vec![1; 8193]));
+    let mut with_compaction = marked.clone();
+    with_compaction["compaction"] =
+        compacting_event(server.vault, server.owner_device, 1, id, vec![])["compaction"].clone();
+    for value in [owner_only, large, with_compaction] {
+        let (status, _) = server
+            .post(&server.owner_token, "/v1/publisher-pins", &value)
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let (status, _) = server
+        .post(&server.owner_token, "/v1/publisher-pins", &marked)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let other = server.provision_device("device").await;
+    let mut collision = marked.clone();
+    collision["producer_device_id"] = json!(other.id);
+    let (status, body) = server
+        .post(&other.token, "/v1/publisher-pins", &collision)
+        .await;
+    assert_eq!(
+        (status, body["code"].clone()),
+        (StatusCode::CONFLICT, json!("idempotency_conflict"))
+    );
+    sqlx::query("ALTER TABLE encrypted_records DISABLE TRIGGER publisher_pin_retain_v1")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let (status, _) = server
+        .post(&server.owner_token, "/v1/publisher-pins", &marked)
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let fresh = server.owner_event(5);
+    let fresh_id = Uuid::parse_str(fresh["envelope_id"].as_str().unwrap()).unwrap();
+    let mut fresh_marker = marker;
+    fresh_marker[16..].copy_from_slice(fresh_id.as_bytes());
+    let (status, _) = server
+        .post(
+            &server.owner_token,
+            "/v1/publisher-pins",
+            &with_origin_tag(fresh, fresh_marker),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    sqlx::query("ALTER TABLE encrypted_records ENABLE TRIGGER publisher_pin_retain_v1")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    sqlx::query("DROP TRIGGER publisher_pin_admit_v1 ON encrypted_records")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let (status, _) = server
+        .post(&server.owner_token, "/v1/publisher-pins", &marked)
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn publisher_pin_ingest_refuses_missing_identity_index() {
+    let server = TestServer::start_without_maintenance().await;
+    let event = server.owner_event(1);
+    let id = Uuid::parse_str(event["envelope_id"].as_str().unwrap()).unwrap();
+    let mut marker = [0; 32];
+    marker[..16].copy_from_slice(b"peppy-pubpin-v1!");
+    marker[16..].copy_from_slice(id.as_bytes());
+    sqlx::query("DROP INDEX encrypted_records_vault_envelope_idx")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let (status, _) = server
+        .post(
+            &server.owner_token,
+            "/v1/publisher-pins",
+            &with_origin_tag(event, marker),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn publisher_pin_expired_terminal_root_is_excluded_from_compaction() {
+    let server = TestServer::start_without_maintenance().await;
+    let event = server.owner_event(1);
+    let id = Uuid::parse_str(event["envelope_id"].as_str().unwrap()).unwrap();
+    let mut marker = [0; 32];
+    marker[..16].copy_from_slice(b"peppy-pubpin-v1!");
+    marker[16..].copy_from_slice(id.as_bytes());
+    let marked = with_origin_tag(event, marker);
+    let (status, _) = server
+        .post(&server.owner_token, "/v1/publisher-pins", &marked)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    // Historical metadata cannot be admitted for a protected event by current ingest.
+    sqlx::query("INSERT INTO record_compaction(vault_id,cursor,compaction_key,terminal,created_at) VALUES($1,1,$2,true,now()-interval '100 days')")
+        .bind(server.vault).bind(vec![8_u8; 32]).execute(&server.pool).await.unwrap();
+    let mut ordinary =
+        compacting_event(server.vault, server.owner_device, 2, Uuid::new_v4(), vec![]);
+    ordinary["compaction"]["terminal"] = json!(true);
+    server
+        .commit(&set_fingerprint(ordinary, &server.fingerprint))
+        .await;
+    sqlx::query(
+        "UPDATE record_compaction SET created_at=now()-interval '100 days' WHERE vault_id=$1",
+    )
+    .bind(server.vault)
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    let (status, _) = server
+        .post(&server.owner_token, "/v1/compaction/capability", &json!({}))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    age_and_prune(&server).await;
+    assert_eq!(compact_records(&server.pool).await.unwrap(), 1);
+    assert_eq!(retained(&server).await, vec![1]);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn publisher_pin_downgrade_waits_for_inflight_marked_insert() {
+    let server = TestServer::start_without_maintenance().await;
+    server.commit(&server.owner_event(1)).await;
+    let id = Uuid::new_v4();
+    let mut marker = [0; 32];
+    marker[..16].copy_from_slice(b"peppy-pubpin-v1!");
+    marker[16..].copy_from_slice(id.as_bytes());
+    let mut insert = server.pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL peppy.publisher_pin_admit='on'")
+        .execute(&mut *insert)
+        .await
+        .unwrap();
+    let mut marked = with_origin_tag(server.owner_event(101), marker);
+    marked["envelope_id"] = json!(id);
+    sqlx::query("INSERT INTO encrypted_records(vault_id,producer_device_id,envelope_id,cursor,producer_sequence,purpose,command_id,cipher_digest,envelope,origin_tag) SELECT vault_id,producer_device_id,$2,cursor+100,producer_sequence+100,purpose,NULL,cipher_digest,$4,$3 FROM encrypted_records WHERE vault_id=$1")
+        .bind(server.vault)
+        .bind(id)
+        .bind(marker.as_slice())
+        .bind(&marked)
+        .execute(&mut *insert)
+        .await
+        .unwrap();
+
+    let mut tx = server.pool.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    let downgrade = async {
+        let result = sqlx::raw_sql(include_str!(
+            "../migrations/down/0039_publisher_pin_retention.down.sql"
+        ))
+        .execute(&mut *tx)
+        .await;
+        tx.rollback().await.unwrap();
+        result
+    };
+    let release_insert = async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let blocked: bool =
+                    sqlx::query_scalar("SELECT cardinality(pg_blocking_pids($1)) > 0")
+                        .bind(pid)
+                        .fetch_one(&server.pool)
+                        .await
+                        .unwrap();
+                if blocked {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("downgrade did not wait for the insert");
+        insert.commit().await.unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(downgrade, release_insert)
+    })
+    .await
+    .expect("downgrade did not finish");
+    assert!(
+        result.is_err(),
+        "downgrade removed a guard after a concurrent insert"
+    );
+    let guard_exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid='encrypted_records'::regclass AND tgname='publisher_pin_retain_v1' AND NOT tgisinternal)")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert!(guard_exists, "failed downgrade must retain the trigger");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn publisher_pin_database_guard_allows_only_explicit_vault_deletion() {
+    let server = TestServer::start_without_maintenance().await;
+    let event = server.owner_event(1);
+    let id = Uuid::parse_str(event["envelope_id"].as_str().unwrap()).unwrap();
+    let mut marker = [0; 32];
+    marker[..16].copy_from_slice(b"peppy-pubpin-v1!");
+    marker[16..].copy_from_slice(id.as_bytes());
+    let marked = with_origin_tag(event, marker);
+    let (status, _) = server
+        .post(&server.owner_token, "/v1/publisher-pins", &marked)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let ordinary = server.owner_event(2);
+    let ordinary_id = Uuid::parse_str(ordinary["envelope_id"].as_str().unwrap()).unwrap();
+    server.commit(&ordinary).await;
+
+    let mut tx = server.pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL peppy.compaction = 'on'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query("DELETE FROM encrypted_records WHERE vault_id=$1 AND envelope_id=$2")
+            .bind(server.vault)
+            .bind(ordinary_id)
+            .execute(&mut *tx)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    tx.commit().await.unwrap();
+
+    let mut tx = server.pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL peppy.compaction = 'on'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert!(
+        sqlx::query("DELETE FROM encrypted_records WHERE vault_id=$1")
+            .bind(server.vault)
+            .execute(&mut *tx)
+            .await
+            .is_err()
+    );
+    tx.rollback().await.unwrap();
+
+    let mut tx = server.pool.begin().await.unwrap();
+    assert!(
+        sqlx::raw_sql(include_str!(
+            "../migrations/down/0039_publisher_pin_retention.down.sql"
+        ))
+        .execute(&mut *tx)
+        .await
+        .is_err()
+    );
+    tx.rollback().await.unwrap();
+
+    let (status, body) = server
+        .call(
+            Client::new()
+                .delete(format!("{}/v1/vault", server.base_url))
+                .bearer_auth(&server.owner_token)
+                .json(&json!({"vault_id": server.vault})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    server.shutdown().await;
+}
+
 impl TestServer {
     async fn start() -> Self {
         Self::start_with(TransportOptions::default()).await
@@ -1838,12 +2366,7 @@ async fn ingest_rejects_a_credential_revoked_while_waiting_for_the_vault_lock() 
             .bearer_auth(&device.token)
             .json(&envelope),
     ));
-    wait_for_lock_waiter(
-        &server,
-        holder_pid,
-        "SELECT key_epoch,profile_fingerprint FROM vaults",
-    )
-    .await;
+    wait_for_lock_waiter(&server, holder_pid, "SELECT key_epoch,profile_fingerprint").await;
     revoke_credential_and_release(holder, device.id).await;
 
     let (status, rejected) = finish_blocked(task).await;
@@ -6185,6 +6708,14 @@ async fn key_profiles_are_owner_only_immutable_forward_and_gate_epochs() {
         (status, body["code"].clone()),
         (StatusCode::CONFLICT, json!("key_epoch_not_active"))
     );
+    let pin_event = server.owner_event(20);
+    let pin_id = Uuid::parse_str(pin_event["envelope_id"].as_str().unwrap()).unwrap();
+    let mut pin_marker = [0; 32];
+    pin_marker[..16].copy_from_slice(b"peppy-pubpin-v1!");
+    pin_marker[16..].copy_from_slice(pin_id.as_bytes());
+    let pin_event = with_origin_tag(pin_event, pin_marker);
+    let (status, accepted_pin) = server.post(&owner, "/v1/publisher-pins", &pin_event).await;
+    assert_eq!(status, StatusCode::OK);
 
     let accepted_command = set_fingerprint(
         command(
@@ -6206,6 +6737,24 @@ async fn key_profiles_are_owner_only_immutable_forward_and_gate_epochs() {
     let (status, activated) = server.post(&owner, activate, &json!({})).await;
     assert_eq!(status, StatusCode::OK, "{activated}");
     assert_eq!(activated["duplicate"], false);
+    let (status, retry_pin) = server.post(&owner, "/v1/publisher-pins", &pin_event).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(retry_pin["duplicate"], true);
+    assert_eq!(retry_pin["cursor"], accepted_pin["cursor"]);
+    let retired_pin = server.owner_event(21);
+    let retired_id = Uuid::parse_str(retired_pin["envelope_id"].as_str().unwrap()).unwrap();
+    pin_marker[16..].copy_from_slice(retired_id.as_bytes());
+    let (status, body) = server
+        .post(
+            &owner,
+            "/v1/publisher-pins",
+            &with_origin_tag(retired_pin, pin_marker),
+        )
+        .await;
+    assert_eq!(
+        (status, body["code"].clone()),
+        (StatusCode::CONFLICT, json!("retired_key_epoch"))
+    );
     let (_, again) = server.post(&owner, activate, &json!({})).await;
     assert_eq!(again["duplicate"], true);
     let (status, body) = server

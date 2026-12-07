@@ -293,7 +293,37 @@ export function SettingsView({
   }, [pluginRequest, onPluginRequestHandled]);
   const pluginSettings = plugins.supported && !pluginsLocked ? pluginSettingsSections(plugins.plugins) : [];
   const connectedAppsDistributionAllowed = nativeUpdateHost ? updateDistribution === "direct" : import.meta.env.DEV;
-  const connectedAppsVisible = !browserHost && mode === "self-hosted" && connectedAppsDistributionAllowed && typeof bridge.connectors_status === "function";
+  const capabilityScope = JSON.stringify([sessionScopeId, mode, configuredOrigin]);
+  const [hostedCapability, setHostedCapability] = useState<{ scope: string; visible: boolean }>();
+  const capabilityScopeRef = useRef(capabilityScope);
+  const capabilityGeneration = useRef(0);
+  const capabilityVisibleRef = useRef(false);
+  capabilityScopeRef.current = capabilityScope;
+  capabilityVisibleRef.current = hostedCapability?.scope === capabilityScope && hostedCapability.visible;
+  const updateHostedCapability = useCallback((status: { available: boolean; enabled: boolean }, transition?: "revoked") => {
+    if (capabilityScopeRef.current !== capabilityScope) return;
+    capabilityGeneration.current += 1;
+    setHostedCapability({
+      scope: capabilityScope,
+      visible: status.available || status.enabled || (transition === "revoked" && capabilityVisibleRef.current),
+    });
+  }, [capabilityScope]);
+  useEffect(() => {
+    if (browserHost || mode !== "hosted" || !sessionScopeId || !connectedAppsDistributionAllowed || !bridge.connectors_status) return;
+    let active = true;
+    const refresh = () => {
+      if (capabilityVisibleRef.current) return;
+      const generation = ++capabilityGeneration.current;
+      void bridge.connectors_status!().then(status => {
+        if (active && generation === capabilityGeneration.current) updateHostedCapability(status);
+      }).catch(() => undefined);
+    };
+    refresh();
+    window.addEventListener("focus", refresh);
+    return () => { active = false; window.removeEventListener("focus", refresh); };
+  }, [browserHost, mode, sessionScopeId, connectedAppsDistributionAllowed, updateHostedCapability, capabilityScope, pluginsLocked, serverOffline]);
+  const connectedAppsVisible = !browserHost && connectedAppsDistributionAllowed && typeof bridge.connectors_status === "function" &&
+    (mode === "self-hosted" || (hostedCapability?.scope === capabilityScope && hostedCapability.visible));
   const sections = settingsSections({
     startupSupported: Boolean(desktop?.startupSupported),
     showUpdates, browserHost, hasAccount,
@@ -345,8 +375,10 @@ export function SettingsView({
 
   useEffect(() => {
     if (!requestedSection) return;
-    if (requestedSection === "connected-apps" && nativeUpdateHost && mode === "self-hosted" &&
+    if (requestedSection === "connected-apps" && nativeUpdateHost &&
         typeof bridge.connectors_status === "function" && updateDistribution === undefined) return;
+    if (requestedSection === "connected-apps" && mode === "hosted" && sessionScopeId && !browserHost &&
+        connectedAppsDistributionAllowed && bridge.connectors_status && hostedCapability?.scope !== capabilityScope) return;
     selectSection(requestedSection === "connected-apps" && !connectedAppsVisible ? "server" : requestedSection);
     if (requestedSection === "devices") {
       window.setTimeout(() => {
@@ -364,7 +396,7 @@ export function SettingsView({
       }, 0);
     }
     onRequestedSectionConsumed?.();
-  }, [onRequestedSectionConsumed, requestedSection, selectSection, nativeUpdateHost, mode, updateDistribution, connectedAppsVisible]);
+  }, [onRequestedSectionConsumed, requestedSection, selectSection, nativeUpdateHost, mode, updateDistribution, connectedAppsVisible, sessionScopeId, browserHost, connectedAppsDistributionAllowed, hostedCapability?.scope, capabilityScope]);
 
   useEffect(() => {
     const root = settingsContentRef.current;
@@ -638,7 +670,7 @@ export function SettingsView({
         </> : <HostedAccountSettings sessionScopeId={sessionScopeId} onAccountDeleted={onAccountDeleted} onDeletionCanceled={onDeletionCanceled} />}
       </section>}
       {typingShare !== undefined && <RcsFeaturesSettings typingShare={{ enabled: typingShare, onChange: onTypingShare, error: typingShareError }} />}
-      {connectedAppsVisible && <ConnectedAppsSettings sessionScopeId={sessionScopeId} configuredOrigin={configuredOrigin} locked={pluginsLocked} serverOffline={serverOffline} accountReadOnly={accountReadOnly} onOpenDevices={() => selectSection("devices")} signinRequest={connectorSigninRequest} onSigninRequestHandled={onConnectorSigninRequestHandled} />}
+      {connectedAppsVisible && <ConnectedAppsSettings sessionScopeId={sessionScopeId} configuredOrigin={configuredOrigin} hosted={mode === "hosted"} locked={pluginsLocked} serverOffline={serverOffline} accountReadOnly={accountReadOnly} onOpenDevices={() => selectSection("devices")} signinRequest={connectorSigninRequest} onSigninRequestHandled={onConnectorSigninRequestHandled} onStatus={mode === "hosted" ? updateHostedCapability : undefined} />}
       <PluginsSettings plugins={plugins} locked={pluginsLocked} pluginRequest={pluginRequestState} />
       {plugins.supported && !pluginsLocked && pluginsWithSettings(plugins.plugins).map((plugin) => (
         <PluginSettingsSection

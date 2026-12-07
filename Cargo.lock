@@ -738,6 +738,7 @@ checksum = "914c195c4d7fbc5ed7f88d14cbf85914d5c664967658d43404b263913a477e82"
 dependencies = [
  "cpubits",
  "ctutils",
+ "getrandom 0.4.3",
  "hybrid-array",
  "num-traits",
  "rand_core 0.10.1",
@@ -761,6 +762,7 @@ version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
+ "getrandom 0.4.3",
  "hybrid-array",
  "rand_core 0.10.1",
 ]
@@ -2385,6 +2387,7 @@ dependencies = [
  "peppy-desktop-api",
  "peppy-hosted-api",
  "peppy-hosted-client",
+ "peppy-plugin-signature",
  "peppy-protocol",
  "rusqlite",
  "serde",
@@ -2405,6 +2408,7 @@ dependencies = [
  "peppy-client-core",
  "peppy-crypto",
  "peppy-domain",
+ "peppy-plugin-identity",
  "peppy-protocol",
  "phonenumber",
  "rusqlite",
@@ -2643,6 +2647,7 @@ dependencies = [
 name = "peppy-plugin-api"
 version = "0.1.0"
 dependencies = [
+ "peppy-plugin-identity",
  "semver",
  "serde",
  "serde_json",
@@ -2650,6 +2655,23 @@ dependencies = [
  "ts-rs",
  "url",
 ]
+
+[[package]]
+name = "peppy-plugin-browser"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "peppy-plugin-api",
+ "peppy-plugin-package",
+ "peppy-plugin-runtime",
+ "peppy-plugin-signature",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "peppy-plugin-identity"
+version = "0.1.0"
 
 [[package]]
 name = "peppy-plugin-package"
@@ -2661,7 +2683,10 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "libc",
+ "p256",
  "peppy-plugin-api",
+ "peppy-plugin-identity",
+ "peppy-plugin-signature",
  "rand 0.8.8",
  "semver",
  "serde",
@@ -2757,6 +2782,7 @@ dependencies = [
  "peppy-client-core",
  "peppy-crypto",
  "peppy-domain",
+ "peppy-egress-policy",
  "peppy-hosted-api",
  "peppy-hosted-client",
  "peppy-protocol",
@@ -2962,6 +2988,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c9f42978c78a00e3d68f69fc03e57a234debae69da4020a4fb588fcdcd07b06"
 dependencies = [
  "elliptic-curve",
+ "once_cell",
  "primefield",
  "serdect",
  "wnaf",

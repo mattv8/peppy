@@ -12,6 +12,7 @@ base64.workspace = true
 futures-util.workspace = true
 peppy-protocol.workspace = true
 peppy-hosted-api.workspace = true
+peppy-egress-policy.workspace = true
 peppy-crypto.workspace = true
 peppy-domain.workspace = true
 hex.workspace = true
@@ -42,6 +43,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 peppy-client-core.workspace = true
+peppy-egress-policy = { workspace = true, features = ["test-support"] }
 peppy-hosted-client = { path = "../../crates/hosted-client", version = "0.1.0" }
 peppy-crypto.workspace = true
 tempfile.workspace = true

@@ -104,7 +104,7 @@ func newRig(t *testing.T, n network.Network) *rig {
 	root := t.TempDir()
 	accountsDir := filepath.Join(root, "accounts")
 	keyring := store.NewKeyring(randomKey(t))
-	accounts, err := store.OpenPluginAccounts(accountsDir, t.TempDir(), keyring)
+	accounts, err := store.OpenPluginAccounts(accountsDir, keyring)
 	if err != nil {
 		t.Fatalf("open plugin accounts: %v", err)
 	}

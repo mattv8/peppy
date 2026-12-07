@@ -96,11 +96,11 @@ export type InstallPreview = {
  */
 previewId: string, kind: InstallKind, manifest: PluginManifest, iconDataUrl?: string, fileCount: number, byteSize: number, treeHash: string, current?: InstallCurrent, added: PermissionDelta, removed: PermissionDelta, 
 /**
- * True for `new`, and for `update` when `added` has any entry.
+ * True for a new install, added capabilities, or a new or changed signer.
  */
 requiresApproval: boolean, 
 /**
- * Always includes `unsigned`.
+ * Includes `unsigned` when no signature was verified.
  */
 warnings: Array<InstallWarning>, 
 /**
@@ -108,8 +108,8 @@ warnings: Array<InstallWarning>,
  */
 link?: InstallLink, 
 /**
- * `Some(true)` only when the verified tree is identical to the installed one and only the
- * recorded source changes: a record-only commit that leaves the installed files as they are.
+ * `Some(true)` only when the verified tree and signer are unchanged and only the recorded
+ * source changes: a record-only commit that leaves the installed files as they are.
  * Absent otherwise.
  */
 sourceChangeOnly?: boolean, };
