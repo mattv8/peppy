@@ -17,6 +17,18 @@ name = "networks_records"
 path = "tests/networks_records.rs"
 
 [[test]]
+name = "phone_rules_records"
+path = "tests/phone_rules_records.rs"
+
+[[test]]
+name = "phone_rules_sends"
+path = "tests/phone_rules_sends.rs"
+
+[[test]]
+name = "phone_rules_gateway"
+path = "tests/phone_rules_gateway.rs"
+
+[[test]]
 name = "networks_send"
 path = "tests/networks_send.rs"
 

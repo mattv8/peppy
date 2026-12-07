@@ -75,6 +75,7 @@ pub mod networks;
 mod notification_dismissal_status;
 mod notification_preferences;
 pub mod one_time_code;
+pub mod phone_rules;
 mod quick_reply;
 mod rcs_group;
 mod rcs_group_carrier_route;
@@ -623,6 +624,10 @@ pub enum PrivatePayload {
     NetworkReadWatermark(networks::payload::NetworkReadWatermark),
     NetworkSendRequest(networks::payload::NetworkSendRequest),
     NetworkSendResult(networks::payload::NetworkSendResult),
+    PhoneRulesCapability(phone_rules::payload::PhoneRulesCapability),
+    PhoneRuleSet(phone_rules::payload::PhoneRuleSetRecord),
+    PhoneRuleState(phone_rules::payload::PhoneRuleStateRecord),
+    PhoneRuleMatch(phone_rules::payload::PhoneRuleMatchRecord),
     ConversationGroupMetadata(group_metadata::ConversationGroupMetadata),
     RcsConversationMetadata(RcsConversationMetadata),
     RcsMessageReported {
@@ -1454,6 +1459,8 @@ pub enum PermitBlock {
     Historical,
     /// A durable send-cancellation request fenced this command before admission.
     CancellationRequested,
+    /// A phone rule holds or refuses this command. Nothing was sent.
+    RuleHeld,
     /// This gateway was restored from backup/import; no new carrier work may start.
     RestoreGuarded,
     /// The command belongs to a linked transport and cannot reach the carrier executor.
@@ -3557,6 +3564,8 @@ impl Client {
             }
         }
         retire_rcs_media_commands(&tx, &ctx, &media)?;
+        let writers: Vec<String> = producers.iter().cloned().collect();
+        phone_rules::gateway::forget_writers(&tx, ctx.device_id, &writers)?;
         tx.commit()?;
         Ok(count)
     }
@@ -6135,15 +6144,25 @@ impl Client {
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        rows.into_iter()
-            .map(|(id, subscription_id, payload)| {
-                Ok(ReceivedCommand {
-                    command_id: parse(&id)?,
-                    subscription_id,
-                    message: localize(&s.conn, decode(payload.as_bytes())?)?.0,
-                })
-            })
-            .collect()
+        let rules = phone_rules::evaluate::SendRules::load(
+            &s.conn,
+            s.config.device_id,
+            notifications::now_ms(),
+        )?;
+        let mut commands = Vec::with_capacity(rows.len());
+        for (id, subscription_id, payload) in rows {
+            let command_id: CommandId = parse(&id)?;
+            let message: MessagePayload = decode(payload.as_bytes())?;
+            if rules.fenced_message(&s.conn, command_id, &message)? {
+                continue;
+            }
+            commands.push(ReceivedCommand {
+                command_id,
+                subscription_id,
+                message: localize(&s.conn, message)?.0,
+            });
+        }
+        Ok(commands)
     }
 
     /// Returns the attachment count for one currently pending carrier command.
@@ -6157,7 +6176,14 @@ impl Client {
         let Some(active) = s.active_epoch else {
             return Ok(None);
         };
-        if restore_guarded(&s.conn)? {
+        if restore_guarded(&s.conn)?
+            || phone_rules::evaluate::send_fenced(
+                &s.conn,
+                &s.config.device_id,
+                command_id,
+                notifications::now_ms(),
+            )?
+        {
             return Ok(None);
         }
         let payload = s
@@ -6184,7 +6210,12 @@ impl Client {
     /// mapping verification and native admission before an effect.
     pub fn pending_native_rcs_commands(&self) -> Result<Vec<PendingNativeRcsCommand>, Error> {
         let store = self.lock()?;
-        rcs_native::pending_commands(&store.conn, store.active_epoch)
+        let rules = phone_rules::evaluate::SendRules::load(
+            &store.conn,
+            store.config.device_id,
+            notifications::now_ms(),
+        )?;
+        rcs_native::pending_commands(&store.conn, store.active_epoch, &rules)
     }
 
     /// Media-only native candidates. The coordinator uses these command IDs to fetch its next
@@ -6209,23 +6240,36 @@ impl Client {
         let rows = tx.prepare("SELECT l.command_id,l.payload FROM command_ledger l WHERE l.historical=0 AND l.retired=0 AND l.key_epoch=? AND NOT EXISTS(SELECT 1 FROM attempts a WHERE a.command_id=l.command_id) AND NOT EXISTS(SELECT 1 FROM rcs_media_send_ledger m WHERE m.command_id=l.command_id) ORDER BY l.local_order")?
             .query_map([epoch], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
             .collect::<Result<Vec<_>, _>>()?;
-        let mut command_ids = Vec::new();
+        let rules = phone_rules::evaluate::SendRules::load(&tx, ctx.device_id, now_ms)?;
+        let mut open_ids = Vec::new();
         for (id, payload) in rows {
-            if !decode::<MessagePayload>(payload.as_bytes())?
-                .record
-                .attachments
-                .is_empty()
-            {
-                command_ids.push(parse::<CommandId>(&id)?);
+            let message: MessagePayload = decode(payload.as_bytes())?;
+            if message.record.attachments.is_empty() {
+                continue;
+            }
+            let command_id: CommandId = parse(&id)?;
+            if !rules.fenced_message(&tx, command_id, &message)? {
+                open_ids.push(command_id);
             }
         }
-        for command_id in command_ids {
+        for command_id in open_ids {
             let _ = admit_rcs_media_materialization(&tx, &ctx, active_epoch, command_id)?;
         }
-        let candidates = rcs_native::pending_media_commands(&tx, active_epoch)?;
+        let candidates = rcs_native::pending_media_commands(&tx, active_epoch, &rules)?;
         tx.commit()?;
-        let _ = now_ms;
         Ok(candidates)
+    }
+
+    /// True when a phone rule holds or refuses at least one unattempted command of this gateway.
+    /// The revocation cleanup uses it, so retirement runs even when rules hide all pending work.
+    pub fn phone_rules_fence_any(&self, now_ms: i64) -> Result<bool, Error> {
+        let store = self.lock()?;
+        phone_rules::evaluate::any_fenced(
+            &store.conn,
+            store.config.device_id,
+            store.active_epoch,
+            now_ms,
+        )
     }
 
     /// Lists unattempted received commands for automatic routing without granting a transport
@@ -6247,16 +6291,25 @@ impl Client {
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        rows.into_iter()
-            .map(|(id, subscription_id, payload)| {
-                Ok(PendingAutomaticCommand {
-                    command_id: parse(&id)?,
-                    original_subscription_id: (!subscription_id.is_empty())
-                        .then_some(subscription_id),
-                    message: localize(&s.conn, decode(payload.as_bytes())?)?.0,
-                })
-            })
-            .collect()
+        let rules = phone_rules::evaluate::SendRules::load(
+            &s.conn,
+            s.config.device_id,
+            notifications::now_ms(),
+        )?;
+        let mut commands = Vec::with_capacity(rows.len());
+        for (id, subscription_id, payload) in rows {
+            let command_id: CommandId = parse(&id)?;
+            let message: MessagePayload = decode(payload.as_bytes())?;
+            if rules.fenced_message(&s.conn, command_id, &message)? {
+                continue;
+            }
+            commands.push(PendingAutomaticCommand {
+                command_id,
+                original_subscription_id: (!subscription_id.is_empty()).then_some(subscription_id),
+                message: localize(&s.conn, message)?.0,
+            });
+        }
+        Ok(commands)
     }
 
     pub fn message_send_cancellation(
@@ -6463,6 +6516,9 @@ impl Client {
         if cancellation_fenced(&tx, command_id, &ctx.device_id)? {
             return Ok(PermitDecision::Blocked(PermitBlock::CancellationRequested));
         }
+        if phone_rules::evaluate::send_fenced(&tx, &ctx.device_id, command_id, now_ms)? {
+            return Ok(PermitDecision::Blocked(PermitBlock::RuleHeld));
+        }
         if !rcs_media::ledger_rows(&tx, command_id)?.is_empty() {
             return Ok(PermitDecision::Blocked(
                 PermitBlock::CarrierOnlyProofUnavailable,
@@ -6480,6 +6536,9 @@ impl Client {
                 return Ok(PermitDecision::Blocked(PermitBlock::StaleEpoch));
             }
             _ => return Ok(PermitDecision::Blocked(PermitBlock::EpochNotActive)),
+        }
+        if retired {
+            return Ok(PermitDecision::Blocked(PermitBlock::NotReceived));
         }
         let (message, media_ready) = localize(&tx, decode(payload.as_bytes())?)?;
         // RCS-link media intentionally has no carrier subscription identity. It can materialize
@@ -6562,9 +6621,6 @@ impl Client {
         if send_retention_blocked(&tx, command_id)? {
             return Ok(PermitDecision::Blocked(PermitBlock::MediaUnavailable));
         }
-        if retired {
-            return Ok(PermitDecision::Blocked(PermitBlock::NotReceived));
-        }
         if fail_late_carrier(&tx, &ctx, command_id, now_ms)? {
             tx.commit()?;
             return Ok(PermitDecision::AlreadyAttempted(
@@ -6623,6 +6679,9 @@ impl Client {
         if cancellation_fenced(&tx, command_id, &gateway_id)? {
             return Err(Error::InvalidRequest("send cancellation requested"));
         }
+        if phone_rules::evaluate::send_fenced(&tx, &gateway_id, command_id, now_ms)? {
+            return Err(Error::InvalidRequest(phone_rules::PHONE_RULE_HELD_REASON));
+        }
         let message = unattempted_rcs_message(&tx, active, command_id, true)?;
         require_native_rcs_body(&message.message.body)?;
         if rcs_group::group_mapping(&tx, message.message.record.conversation_id)?.is_some() {
@@ -6667,6 +6726,9 @@ impl Client {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if cancellation_fenced(&tx, command_id, &ctx.device_id)? {
             return Err(Error::InvalidRequest("send cancellation requested"));
+        }
+        if phone_rules::evaluate::send_fenced(&tx, &ctx.device_id, command_id, now_ms)? {
+            return Err(Error::InvalidRequest(phone_rules::PHONE_RULE_HELD_REASON));
         }
         let request = NativeRcsAdmissionRequest {
             active_epoch: active,
@@ -6716,6 +6778,9 @@ impl Client {
         if cancellation_fenced(&tx, command_id, &gateway_id)? {
             return Err(Error::InvalidRequest("send cancellation requested"));
         }
+        if phone_rules::evaluate::send_fenced(&tx, &gateway_id, command_id, now_ms)? {
+            return Err(Error::InvalidRequest(phone_rules::PHONE_RULE_HELD_REASON));
+        }
         let message = unattempted_rcs_media_message(&tx, active, command_id)?;
         let media = rcs_media::prepared_media(&tx, command_id, attachment_index)?;
         let preparation =
@@ -6740,15 +6805,21 @@ impl Client {
         Ok(preparation.with_media(attachment_index, media))
     }
 
+    /// The next attachment to upload. Nothing is returned, reset or written for a command that a
+    /// phone rule holds or refuses: an upload not yet authorized must not start.
     pub fn next_rcs_media_attachment(
         &self,
         command_id: CommandId,
         now_ms: i64,
     ) -> Result<Option<RcsMediaAttachment>, Error> {
         let mut store = self.lock()?;
+        let device_id = store.config.device_id;
         let tx = store
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if phone_rules::evaluate::send_fenced(&tx, &device_id, command_id, now_ms)? {
+            return Ok(None);
+        }
         let Some(row) = rcs_media::next_attachment(&tx, command_id)? else {
             return Ok(None);
         };
@@ -6767,6 +6838,9 @@ impl Client {
         }))
     }
 
+    /// Authorizes the upload of one attachment: Pending becomes Uploading and the send is marked as
+    /// sending. A phone rule that holds or refuses the command refuses this before anything is
+    /// written. An upload authorized earlier is not recalled; its RCS send still needs native begin.
     pub fn mark_rcs_media_uploading(
         &self,
         command_id: CommandId,
@@ -6775,6 +6849,14 @@ impl Client {
         let mut store = self.lock()?;
         let (conn, ctx) = store.parts();
         let tx = conn.transaction()?;
+        if phone_rules::evaluate::send_fenced(
+            &tx,
+            &ctx.device_id,
+            command_id,
+            notifications::now_ms(),
+        )? {
+            return Err(Error::InvalidRequest(phone_rules::PHONE_RULE_HELD_REASON));
+        }
         rcs_media::mark_uploading(&tx, command_id, attachment_index)?;
         emit_rcs_media_state(
             &tx,
@@ -6824,6 +6906,18 @@ impl Client {
         let mut store = self.lock()?;
         let (conn, ctx) = store.parts();
         let tx = conn.transaction()?;
+        // Only a failed pre-upload attempt is held: other codes keep their contract and skip this query.
+        if code == "failed"
+            && rcs_media::is_next_pending_attachment(&tx, command_id, attachment_index)?
+            && phone_rules::evaluate::send_fenced(
+                &tx,
+                &ctx.device_id,
+                command_id,
+                notifications::now_ms(),
+            )?
+        {
+            return Err(Error::InvalidRequest(phone_rules::PHONE_RULE_HELD_REASON));
+        }
         let permit_at_ms = (code == "ok")
             .then(|| rcs_media::ledger_rows(&tx, command_id))
             .transpose()?
@@ -7203,6 +7297,9 @@ impl Client {
         if cancellation_fenced(&tx, command_id, &gateway_id)? {
             return Err(Error::InvalidRequest("send cancellation requested"));
         }
+        if phone_rules::evaluate::send_fenced(&tx, &gateway_id, command_id, now_ms)? {
+            return Err(Error::InvalidRequest(phone_rules::PHONE_RULE_HELD_REASON));
+        }
         admit_rcs_send(tx, active, command_id, None, observation, now_ms)
     }
 
@@ -7313,6 +7410,9 @@ impl Client {
                 PermitBlock::CancellationRequested,
             ));
         }
+        if phone_rules::evaluate::send_fenced(&tx, &ctx.device_id, command_id, now_ms)? {
+            return Ok(AutomaticPermitDecision::Blocked(PermitBlock::RuleHeld));
+        }
         if !rcs_media::ledger_rows(&tx, command_id)?.is_empty() {
             return Ok(AutomaticPermitDecision::Blocked(
                 PermitBlock::CarrierOnlyProofUnavailable,
@@ -7336,6 +7436,9 @@ impl Client {
                     PermitBlock::EpochNotActive,
                 ));
             }
+        }
+        if retired {
+            return Ok(AutomaticPermitDecision::Blocked(PermitBlock::NotReceived));
         }
         let (message, media_ready) = localize(&tx, decode(payload.as_bytes())?)?;
         if !media_ready {
@@ -7456,9 +7559,6 @@ impl Client {
             return Ok(AutomaticPermitDecision::Blocked(
                 PermitBlock::CarrierOnlyProofUnavailable,
             ));
-        }
-        if retired {
-            return Ok(AutomaticPermitDecision::Blocked(PermitBlock::NotReceived));
         }
         if fail_late_carrier(&tx, &ctx, command_id, now_ms)? {
             tx.commit()?;
@@ -8246,6 +8346,17 @@ impl Client {
         let mut guard = self.lock()?;
         let (conn, ctx) = guard.parts();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = Self::mark_seen_in(&tx, &ctx, message_id)?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Marks one message seen inside the caller's transaction. False when it already was.
+    pub(crate) fn mark_seen_in(
+        tx: &Transaction<'_>,
+        ctx: &Ctx<'_>,
+        message_id: MessageId,
+    ) -> Result<bool, Error> {
         let seen: bool = tx
             .query_row(
                 "SELECT seen FROM messages WHERE id=?",
@@ -8257,17 +8368,16 @@ impl Client {
         if seen {
             return Ok(false);
         }
-        record_seen(&tx, message_id)?;
-        phone_read::enqueue_phone_read_effect_tx(&tx, message_id, notifications::now_ms())?;
+        record_seen(tx, message_id)?;
+        phone_read::enqueue_phone_read_effect_tx(tx, message_id, notifications::now_ms())?;
         enqueue(
-            &tx,
-            &ctx,
+            tx,
+            ctx,
             EnvelopePurpose::Event,
             None,
             None,
             &PrivatePayload::ReadState { message_id },
         )?;
-        tx.commit()?;
         Ok(true)
     }
 
@@ -12493,6 +12603,7 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
     attachment_retention::initialize(conn)?;
     networks::schema::ensure_attachment_refs(conn)?;
     mcp_commands::initialize(conn)?;
+    phone_rules::schema::initialize(conn)?;
     rcs_mirror::initialize(conn)?;
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS rcs_mirror_ids_conversation ON rcs_mirror_ids(conversation_id)",
@@ -12839,6 +12950,10 @@ fn recover_epoch_page(
                 | PrivatePayload::NetworkReadWatermark(_)
                 | PrivatePayload::NetworkSendRequest(_)
                 | PrivatePayload::NetworkSendResult(_)
+                | PrivatePayload::PhoneRulesCapability(_)
+                | PrivatePayload::PhoneRuleSet(_)
+                | PrivatePayload::PhoneRuleState(_)
+                | PrivatePayload::PhoneRuleMatch(_)
         ) && !storage_sequence_fits(envelope.producer_sequence.0)
         {
             conn.execute(
@@ -13956,6 +14071,10 @@ fn is_known_private_payload_kind(kind: &str) -> bool {
             | "network_read_watermark"
             | "network_send_request"
             | "network_send_result"
+            | "phone_rules_capability"
+            | "phone_rule_set"
+            | "phone_rule_state"
+            | "phone_rule_match"
             | "conversation_group_metadata"
             | "rcs_conversation_metadata"
             | "rcs_message_reported"
@@ -15058,6 +15177,24 @@ fn apply_record(
                     }
                 }
                 networks::apply::Outcome::Ignored => {}
+            }
+        }
+        (
+            EnvelopePurpose::Event,
+            payload @ (PrivatePayload::PhoneRulesCapability(_)
+            | PrivatePayload::PhoneRuleSet(_)
+            | PrivatePayload::PhoneRuleState(_)
+            | PrivatePayload::PhoneRuleMatch(_)),
+        ) => {
+            if phone_rules::apply::record(
+                conn,
+                &payload,
+                producer,
+                to_i64(envelope.producer_sequence.0)?,
+                envelope.key_epoch,
+            )? == phone_rules::apply::Outcome::Invalid
+            {
+                return Ok(Some(Q::InvalidPayload));
             }
         }
         _ => return Ok(Some(Q::InvalidPayload)),
@@ -17334,6 +17471,18 @@ struct LedgerCommand {
     historical: bool,
     message: MessagePayload,
     media_ready: bool,
+}
+
+/// True when the ledger row exists and was retired by a rule or an epoch cutover.
+pub(crate) fn ledger_command_retired(
+    conn: &Connection,
+    command_id: CommandId,
+) -> Result<bool, Error> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM command_ledger WHERE command_id=? AND retired=1)",
+        [command_id.to_string()],
+        |row| row.get(0),
+    )?)
 }
 
 fn ledger_command(conn: &Connection, command_id: CommandId) -> Result<LedgerCommand, Error> {

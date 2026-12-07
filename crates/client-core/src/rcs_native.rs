@@ -3,9 +3,10 @@
 //! These records are intentionally separate from vault events and shared conversation DTOs. They
 //! are the only JSON-schema-capable projection an Android transport may receive after core has
 //! admitted an RCS attempt.
+use crate::phone_rules::evaluate::SendRules;
 use crate::{
     CommandId, ConversationId, Error, GroupSendAuthority, RcsCapabilityState, RcsConversationType,
-    RcsMapping, RcsMappingObservation, RcsSendMode, rcs_group, rcs_mapping,
+    RcsMapping, RcsMappingObservation, RcsSendMode, decode, parse, rcs_group, rcs_mapping,
 };
 use rusqlite::{Connection, params};
 use schemars::{JsonSchema, schema_for};
@@ -25,11 +26,14 @@ pub struct PendingNativeRcsCommand {
     pub recipient: String,
 }
 
+/// Text candidates. `rules` is the gateway's send rules, loaded once by the caller; a command they
+/// hold or refuse never takes a page slot or its conversation's slot.
 pub(crate) fn pending_commands(
     conn: &Connection,
     active_epoch: Option<u32>,
+    rules: &SendRules,
 ) -> Result<Vec<PendingNativeRcsCommand>, Error> {
-    pending_commands_for(conn, active_epoch, CandidateKind::Text)
+    pending_commands_for(conn, active_epoch, CandidateKind::Text, rules)
 }
 
 /// The upload coordinator must not infer media work from the text candidate list. Only commands
@@ -37,8 +41,9 @@ pub(crate) fn pending_commands(
 pub(crate) fn pending_media_commands(
     conn: &Connection,
     active_epoch: Option<u32>,
+    rules: &SendRules,
 ) -> Result<Vec<PendingNativeRcsCommand>, Error> {
-    pending_commands_for(conn, active_epoch, CandidateKind::Media)
+    pending_commands_for(conn, active_epoch, CandidateKind::Media, rules)
 }
 
 #[derive(Clone, Copy)]
@@ -51,6 +56,7 @@ fn pending_commands_for(
     conn: &Connection,
     active_epoch: Option<u32>,
     kind: CandidateKind,
+    rules: &SendRules,
 ) -> Result<Vec<PendingNativeRcsCommand>, Error> {
     if rcs_mapping::recorded_link_lifecycle(conn)? != Some(RcsCapabilityState::Linked) {
         return Ok(Vec::new());
@@ -59,7 +65,7 @@ fn pending_commands_for(
         return Ok(Vec::new());
     };
     let mut query = conn.prepare(
-        "SELECT l.local_order,l.command_id FROM command_ledger l LEFT JOIN attempts a ON a.command_id=l.command_id WHERE a.command_id IS NULL AND l.historical=0 AND l.retired=0 AND l.key_epoch=? AND NOT EXISTS (SELECT 1 FROM send_cancellations c WHERE c.command_id=l.command_id AND c.state IN ('requested','confirmed')) AND (l.local_order>? OR (l.local_order=? AND l.command_id>?)) ORDER BY l.local_order,l.command_id LIMIT ?",
+        "SELECT l.local_order,l.command_id,l.payload FROM command_ledger l LEFT JOIN attempts a ON a.command_id=l.command_id WHERE a.command_id IS NULL AND l.historical=0 AND l.retired=0 AND l.key_epoch=? AND NOT EXISTS (SELECT 1 FROM send_cancellations c WHERE c.command_id=l.command_id AND c.state IN ('requested','confirmed')) AND (l.local_order>? OR (l.local_order=? AND l.command_id>?)) ORDER BY l.local_order,l.command_id LIMIT ?",
     )?;
     // The client store mutex prevents ledger growth during this scan. Each batch advances the
     // keyset cursor, so one call examines at most the qualifying raw rows present on entry.
@@ -78,15 +84,27 @@ fn pending_commands_for(
                     cursor.1,
                     NATIVE_RCS_COMMAND_PAGE_SIZE as i64
                 ],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
             )?
             .collect::<Result<Vec<_>, _>>()?;
-        let Some(last) = rows.last() else {
+        let Some((last_order, last_id, _)) = rows.last() else {
             break;
         };
-        cursor = last.clone();
+        cursor = (*last_order, last_id.clone());
         let exhausted = rows.len() < NATIVE_RCS_COMMAND_PAGE_SIZE;
-        for (_, command_id) in rows {
+        for (_, command_id, payload) in rows {
+            let command = parse(&command_id)?;
+            if !rules.is_empty()
+                && rules.fenced_message(conn, command, &decode(payload.as_bytes())?)?
+            {
+                continue;
+            }
             if let Some((candidate, carrier_intent)) =
                 candidate(conn, active_epoch, command_id, kind)?
             {

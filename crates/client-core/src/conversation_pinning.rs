@@ -62,6 +62,76 @@ pub(crate) fn pin_states_sql(count: usize) -> String {
     )
 }
 
+/// Whether the synced pin winner of a conversation is pinned. Unknown ids read as unpinned.
+pub(crate) fn pinned_in(conn: &Connection, conversation_id: ConversationId) -> Result<bool, Error> {
+    let id = conversation_id.to_string();
+    Ok(conn.query_row(
+        "SELECT COALESCE((SELECT p.pinned FROM conversation_pins p WHERE COALESCE((SELECT target_id FROM conversation_merges WHERE source_id=p.conversation_id),p.conversation_id)=?1 ORDER BY p.logical_revision DESC,p.writer_device_id DESC,p.source_sequence DESC,p.conversation_id DESC LIMIT 1),0)",
+        [&id],
+        |row| row.get(0),
+    )?)
+}
+
+/// Writes one pin event for a conversation inside the caller's transaction. Keys are checked by the
+/// caller.
+pub(crate) fn set_pinned_in(
+    tx: &Transaction<'_>,
+    ctx: &Ctx<'_>,
+    conversation_id: ConversationId,
+    pinned: bool,
+) -> Result<(), Error> {
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE effective_conversation_id=?1) OR EXISTS(SELECT 1 FROM network_conversations WHERE conversation_id=?1)",
+        [conversation_id.to_string()],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Err(Error::InvalidRequest("conversation pin"));
+    }
+    let clock = get_meta(tx, CLOCK)?
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    let existing: Option<i64> = tx
+        .query_row(
+            "SELECT MAX(logical_revision) FROM conversation_pins WHERE COALESCE((SELECT target_id FROM conversation_merges WHERE source_id=conversation_pins.conversation_id),conversation_id)=?",
+            [conversation_id.to_string()],
+            |row| row.get(0),
+        )?;
+    let base_revision = clock.max(
+        existing
+            .and_then(|value| u64::try_from(value).ok())
+            .unwrap_or(0),
+    );
+    if base_revision >= i64::MAX as u64 - 1 {
+        return Err(Error::InvalidRequest("conversation pin revision"));
+    }
+    let revision = base_revision + 1;
+    set_meta(tx, CLOCK, &revision.to_string())?;
+    let (_, sequence) = enqueue(
+        tx,
+        ctx,
+        EnvelopePurpose::Event,
+        None,
+        None,
+        &PrivatePayload::ConversationPin {
+            conversation_id,
+            pinned,
+            logical_revision: revision,
+            writer_device_id: ctx.device_id.to_string(),
+        },
+    )?;
+    apply(
+        tx,
+        conversation_id,
+        pinned,
+        revision,
+        &ctx.device_id.to_string(),
+        &ctx.device_id.to_string(),
+        sequence,
+    )?;
+    Ok(())
+}
+
 impl Client {
     /// The synced pin flag and effective folder of a conversation, for a carrier or a network
     /// conversation id. Unknown ids read as unpinned in the inbox. The pin winner and the folder
@@ -73,11 +143,7 @@ impl Client {
         let guard = self.lock()?;
         let conn = &guard.conn;
         let id = conversation_id.to_string();
-        let pinned: bool = conn.query_row(
-            "SELECT COALESCE((SELECT p.pinned FROM conversation_pins p WHERE COALESCE((SELECT target_id FROM conversation_merges WHERE source_id=p.conversation_id),p.conversation_id)=?1 ORDER BY p.logical_revision DESC,p.writer_device_id DESC,p.source_sequence DESC,p.conversation_id DESC LIMIT 1),0)",
-            [&id],
-            |row| row.get(0),
-        )?;
+        let pinned = pinned_in(conn, conversation_id)?;
         let latest = "COALESCE((SELECT MAX(sort_at_ms) FROM messages WHERE effective_conversation_id=?1),(SELECT MAX(sent_at_ms) FROM network_messages WHERE conversation_id=?1))";
         let folder: String = conn.query_row(
             &format!(
@@ -147,55 +213,7 @@ impl Client {
             return Err(Error::KeysUnavailable);
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM messages WHERE effective_conversation_id=?1) OR EXISTS(SELECT 1 FROM network_conversations WHERE conversation_id=?1)",
-            [conversation_id.to_string()],
-            |row| row.get(0),
-        )?;
-        if !exists {
-            return Err(Error::InvalidRequest("conversation pin"));
-        }
-        let clock = get_meta(&tx, CLOCK)?
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(0);
-        let existing: Option<i64> = tx
-            .query_row(
-                "SELECT MAX(logical_revision) FROM conversation_pins WHERE COALESCE((SELECT target_id FROM conversation_merges WHERE source_id=conversation_pins.conversation_id),conversation_id)=?",
-                [conversation_id.to_string()],
-                |row| row.get(0),
-            )?;
-        let base_revision = clock.max(
-            existing
-                .and_then(|value| u64::try_from(value).ok())
-                .unwrap_or(0),
-        );
-        if base_revision >= i64::MAX as u64 - 1 {
-            return Err(Error::InvalidRequest("conversation pin revision"));
-        }
-        let revision = base_revision + 1;
-        set_meta(&tx, CLOCK, &revision.to_string())?;
-        let (_, sequence) = enqueue(
-            &tx,
-            &ctx,
-            EnvelopePurpose::Event,
-            None,
-            None,
-            &PrivatePayload::ConversationPin {
-                conversation_id,
-                pinned,
-                logical_revision: revision,
-                writer_device_id: ctx.device_id.to_string(),
-            },
-        )?;
-        apply(
-            &tx,
-            conversation_id,
-            pinned,
-            revision,
-            &ctx.device_id.to_string(),
-            &ctx.device_id.to_string(),
-            sequence,
-        )?;
+        set_pinned_in(&tx, &ctx, conversation_id, pinned)?;
         Ok(tx.commit()?)
     }
 }

@@ -23,6 +23,8 @@ pub struct PendingGroupCarrierRoute {
     pub unproven: u32,
 }
 
+/// The route-eligibility checks for one command, without the phone-rule fence. Route verification evaluates the fence
+/// itself, last; the listing applies its own bulk fence through `SendRules`.
 fn eligible(
     conn: &Connection,
     active: Option<u32>,
@@ -141,9 +143,17 @@ impl Client {
         )?;
         let mut result = PendingGroupCarrierRoute::default();
         let mut conversations = HashSet::new();
+        let rules = crate::phone_rules::evaluate::SendRules::load(
+            &store.conn,
+            store.config.device_id,
+            now_ms,
+        )?;
         for row in rows {
             let (id, subscription_id, payload) = row?;
             let id = parse(&id)?;
+            if rules.fenced(&store.conn, id)? {
+                continue;
+            }
             if let Some((probe, proven)) =
                 eligible_row(&store.conn, id, subscription_id, payload, now_ms)?
             {
@@ -200,10 +210,18 @@ impl Client {
             None,
             false,
         )?;
+        if !matches!(admission, rcs_send::CarrierAdmission::GroupMmsPreM4) {
+            tx.commit()?;
+            return Ok(false);
+        }
+        // Only an otherwise admissible, current route reaches the rule. Returning the hold drops `tx` uncommitted,
+        // so the route-context write above is rolled back with it.
+        if crate::phone_rules::evaluate::send_fenced(&tx, &device, command_id, now_ms)? {
+            return Err(Error::InvalidRequest(
+                crate::phone_rules::PHONE_RULE_HELD_REASON,
+            ));
+        }
         tx.commit()?;
-        Ok(matches!(
-            admission,
-            rcs_send::CarrierAdmission::GroupMmsPreM4
-        ))
+        Ok(true)
     }
 }

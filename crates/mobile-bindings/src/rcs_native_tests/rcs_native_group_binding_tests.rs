@@ -7,6 +7,28 @@ use super::*;
 const NOW: i64 = 1_000;
 
 #[test]
+fn phone_rules_fence_is_true_while_a_rule_holds_a_pending_group_send() {
+    let fixture = group_fixture(&GROUP_MEMBERS);
+    assert!(fixture.gateway.publish_phone_rules_capability(NOW).unwrap());
+    assert!(!fixture.gateway.phone_rules_fence_any(NOW).unwrap());
+
+    let gateway_device: peppy_client_core::DeviceId = fixture.gateway_device_id.parse().unwrap();
+    let rules: peppy_phone_rules::RuleSet = serde_json::from_value(json!({"rules": [{
+        "id": "refuse-member",
+        "trigger": "sendDispatch",
+        "conditions": [{"type": "address", "anyOf": [GROUP_MEMBERS[0]]}],
+        "actions": ["refuseSend"]
+    }]}))
+    .unwrap();
+    with_client(&fixture.gateway.client, |core| {
+        core.set_phone_rule_set(gateway_device, "plugin.one", "Plugin One", &rules, NOW)
+    })
+    .unwrap();
+
+    assert!(fixture.gateway.phone_rules_fence_any(NOW).unwrap());
+}
+
+#[test]
 fn group_preparation_carries_the_stored_member_digest_and_the_group_facts_shape() {
     let fixture = group_fixture(&GROUP_MEMBERS);
     let digest = group_member_digest(&GROUP_MEMBERS);
