@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, fmt};
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    fmt,
+};
 
 use serde::{
     Deserialize, Deserializer, Serialize,
@@ -202,11 +205,14 @@ impl<'de> Deserialize<'de> for Object<'de> {
                 let mut duplicate = false;
                 let mut duplicate_plugin = false;
                 while let Some((key, value)) = map.next_entry::<String, &'de RawValue>()? {
-                    if fields.contains_key(&key) {
-                        duplicate = true;
-                        duplicate_plugin |= key == "plugin_id";
-                    } else {
-                        fields.insert(key, value);
+                    match fields.entry(key) {
+                        Entry::Occupied(entry) => {
+                            duplicate = true;
+                            duplicate_plugin |= entry.key() == "plugin_id";
+                        }
+                        Entry::Vacant(entry) => {
+                            entry.insert(value);
+                        }
                     }
                 }
                 Ok(Object {
@@ -244,7 +250,7 @@ fn digest(s: &str) -> Result<[u8; 32], ()> {
         return Err(());
     }
     let mut result = [0; 32];
-    for (i, pair) in s.as_bytes().chunks_exact(2).enumerate() {
+    for (i, pair) in s.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let nibble = |b: u8| if b <= b'9' { b - b'0' } else { b - b'a' + 10 };
         result[i] = nibble(pair[0]) * 16 + nibble(pair[1]);
     }

@@ -498,45 +498,45 @@ impl PluginStore {
             InstallSource::Keep => previous_link.clone(),
             InstallSource::Link(link) => Some(link),
         };
-        if let Some((record, manifest)) = &installed {
-            if record.tree_hash == package.tree_hash {
-                if record.link != link
-                    || record.signer.as_deref() != signature.as_ref().map(|s| s.signer.as_str())
-                    || (record.developer_folder == Some(true)) != developer_folder
-                    || record.registry != registry
-                {
-                    let mut updated = record.clone();
-                    updated.link = link;
-                    updated.signer = signature.as_ref().map(|s| s.signer.clone());
-                    updated.archive_digest = signature.as_ref().map(|s| s.archive_digest.clone());
-                    updated.developer_folder = developer_folder.then_some(true);
-                    updated.registry = registry;
-                    updated.record_version = updated
-                        .record_version
-                        .checked_add(1)
-                        .ok_or_else(|| invalid("record version exhausted"))?;
-                    before_write();
-                    self.write_record_successor(
-                        &id,
-                        &updated,
-                        &mut index,
-                        None,
-                        check_registry_window,
-                    )?;
-                    return Ok(entry_of(
-                        &updated,
-                        manifest.clone(),
-                        icon_data_url(&package),
-                        true,
-                    ));
-                }
+        if let Some((record, manifest)) = &installed
+            && record.tree_hash == package.tree_hash
+        {
+            if record.link != link
+                || record.signer.as_deref() != signature.as_ref().map(|s| s.signer.as_str())
+                || (record.developer_folder == Some(true)) != developer_folder
+                || record.registry != registry
+            {
+                let mut updated = record.clone();
+                updated.link = link;
+                updated.signer = signature.as_ref().map(|s| s.signer.clone());
+                updated.archive_digest = signature.as_ref().map(|s| s.archive_digest.clone());
+                updated.developer_folder = developer_folder.then_some(true);
+                updated.registry = registry;
+                updated.record_version = updated
+                    .record_version
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("record version exhausted"))?;
+                before_write();
+                self.write_record_successor(
+                    &id,
+                    &updated,
+                    &mut index,
+                    None,
+                    check_registry_window,
+                )?;
                 return Ok(entry_of(
-                    record,
+                    &updated,
                     manifest.clone(),
                     icon_data_url(&package),
                     true,
                 ));
             }
+            return Ok(entry_of(
+                record,
+                manifest.clone(),
+                icon_data_url(&package),
+                true,
+            ));
         }
 
         let stamp = iso_utc(now);

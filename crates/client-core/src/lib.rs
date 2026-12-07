@@ -5720,11 +5720,9 @@ impl Client {
                     // Distinct sites preserve the semantic rejection and failing stage in
                     // the existing thread-local, content-free database fault diagnostic.
                     if matches!(error, Error::Conflict) {
-                        tx.rollback().map_err(|failure| Error::from(failure))?; // batch conflict: rollback
+                        tx.rollback()?; // batch conflict: rollback
                         if let Some(conflict) = conflict {
-                            conflict
-                                .persist(conn)
-                                .map_err(|failure| Error::from(failure))?; // batch conflict: witness
+                            conflict.persist(conn)?; // batch conflict: witness
                         }
                     } else {
                         tx.rollback()?;
@@ -9420,15 +9418,13 @@ impl Client {
             attachment_retention::mark_restore_generation(&tx, generation, "failed")?;
             clear_snapshot_reuse_source(&tx)?;
             if let Some(conflict) = conflict {
-                conflict
-                    .persist(&tx)
-                    .map_err(|failure| Error::from(failure))?; // snapshot mismatch: witness
+                conflict.persist(&tx)?; // snapshot mismatch: witness
             }
             return if exceeds_byte_limit {
-                tx.commit().map_err(|failure| Error::from(failure))?; // snapshot too large: commit
+                tx.commit()?; // snapshot too large: commit
                 Err(Error::SnapshotTooLarge)
             } else {
-                tx.commit().map_err(|failure| Error::from(failure))?; // snapshot mismatch: commit
+                tx.commit()?; // snapshot mismatch: commit
                 Err(Error::SnapshotMismatch)
             };
         }
@@ -9550,11 +9546,9 @@ impl Client {
             Ok(result) => result,
             Err(error) => {
                 if matches!(error, Error::Conflict) {
-                    tx.rollback().map_err(|failure| Error::from(failure))?; // single conflict: rollback
+                    tx.rollback()?; // single conflict: rollback
                     if let Some(conflict) = conflict {
-                        conflict
-                            .persist(conn)
-                            .map_err(|failure| Error::from(failure))?; // single conflict: witness
+                        conflict.persist(conn)?; // single conflict: witness
                     }
                 } else {
                     tx.rollback()?;

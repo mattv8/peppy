@@ -213,7 +213,7 @@ fn request(
 
 fn suspension(pending: &BrowserStorageGet) -> Value {
     let nanos = pending.remaining().as_nanos();
-    let remaining = ((nanos + 999_999) / 1_000_000).min(5000) as u64;
+    let remaining = nanos.div_ceil(1_000_000).min(5000) as u64;
     json!({"kind":"storage_get","instance":pending.id.instance.to_string(),
         "generation":pending.id.generation.to_string(),"nonce":pending.id.nonce.to_string(),
         "key":pending.key,"remainingMs":remaining})

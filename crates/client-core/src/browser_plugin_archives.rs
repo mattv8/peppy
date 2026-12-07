@@ -15,6 +15,15 @@ const MAX_PLAINTEXT: u64 = 32 * 1024 * 1024;
 const MAX_CIPHERTEXT: u64 = 33 * 1024 * 1024;
 const MAX_TOTAL: u64 = 128 * 1024 * 1024;
 
+type ArchiveRow = (
+    Zeroizing<Vec<u8>>,
+    Vec<u8>,
+    u64,
+    u64,
+    String,
+    SigningEvidence,
+);
+
 pub struct ArchiveReceipt {
     pub install_id: Uuid,
     pub object_id: Uuid,
@@ -197,7 +206,7 @@ impl Client {
         {
             return Err(Error::KeysUnavailable);
         }
-        let row: Option<(Zeroizing<Vec<u8>>, Vec<u8>, u64, u64, String, SigningEvidence)> = store.conn.query_row(
+        let row: Option<ArchiveRow> = store.conn.query_row(
             "SELECT a.object_key,a.digest,a.plaintext_bytes,a.ciphertext_bytes,a.plugin_id,s.signature,s.signer,s.publisher_key FROM browser_plugin_archives a JOIN browser_plugin_archive_signing s ON s.object_id=a.object_id WHERE a.install_id=? AND a.object_id=? AND s.version=1 AND length(CAST(a.plugin_id AS BLOB))<=100 AND length(CAST(s.signature AS BLOB))<=128 AND length(CAST(s.signer AS BLOB))=64 AND (s.publisher_key IS NULL OR length(CAST(s.publisher_key AS BLOB))<=4096)",
             params![install_id.to_string(), object_id.to_string()],
             |row| Ok((Zeroizing::new(row.get(0)?), row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, SigningEvidence { signature: row.get(5)?, signer: row.get(6)?, publisher_key: row.get(7)? })),
@@ -239,7 +248,7 @@ impl Client {
             let mut hasher = Sha256::new();
             let mut count = 0u64;
             loop {
-                let size = match plain.read(&mut *bytes) {
+                let size = match plain.read(&mut bytes) {
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     result => result.map_err(|_| Error::Storage)?,
                 };
