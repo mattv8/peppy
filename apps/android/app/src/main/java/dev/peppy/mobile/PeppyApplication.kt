@@ -3,6 +3,7 @@ package dev.peppy.mobile
 import android.app.Application
 import dev.peppy.mobile.diagnostics.DiagnosticsController
 import dev.peppy.mobile.gateway.SetupFinishTracker
+import dev.peppy.mobile.pluginrules.PluginRulesHost
 import dev.peppy.mobile.googlemessages.GoogleMessagesLink
 import dev.peppy.mobile.sms.MmsCaptureLifecycle
 import dev.peppy.mobile.sms.SmsCaptureLifecycle
@@ -17,6 +18,7 @@ class PeppyApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         DiagnosticsController.initialize(this)
+        PluginRulesHost.installCorePort(this)
         RelayWakeRuntime.initialize(this)
         GoogleMessagesLink.onAppStart(this)
         SmsCaptureWork.runner = SmsNativeCapture

@@ -112,6 +112,9 @@ import dev.peppy.mobile.gateway.RecoveryReason
 import dev.peppy.mobile.gateway.SyncPhase
 import dev.peppy.mobile.gateway.UnlockResult
 import dev.peppy.mobile.notifications.NotificationAppFiltersScreen
+import dev.peppy.mobile.pluginrules.PluginRulesNotifier
+import dev.peppy.mobile.pluginrules.PluginRulesOpenRequests
+import dev.peppy.mobile.pluginrules.pluginRulesEntryFromTap
 import dev.peppy.mobile.notifications.NotificationMirroringSettings
 import dev.peppy.mobile.settings.SettingsScreen
 import dev.peppy.mobile.security.rememberDeviceAuthenticator
@@ -163,6 +166,14 @@ class MainActivity : ComponentActivity() {
 
     private fun requestAccountTabIfNotified(intent: Intent?) {
         if (intent?.getBooleanExtra(AccountStatusNotifier.EXTRA_OPEN_ACCOUNT, false) == true) AccountTabRequests.request()
+        val pluginRulesEntry = pluginRulesEntryFromTap(
+            intent?.component?.className,
+            intent?.getStringExtra(PluginRulesNotifier.EXTRA_OPEN_PLUGIN_RULES),
+        )
+        if (pluginRulesEntry != null) {
+            PluginRulesOpenRequests.request(pluginRulesEntry)
+            AccountTabRequests.request()
+        }
     }
 
     override fun onResume() {

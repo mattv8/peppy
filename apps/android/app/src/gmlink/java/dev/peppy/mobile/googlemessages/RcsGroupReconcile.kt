@@ -5,6 +5,7 @@ import uniffi.peppy_mobile_bindings.NativeGroupCreateState
 import uniffi.peppy_mobile_bindings.gatewayGroupCreateState
 import org.json.JSONArray
 import org.json.JSONObject
+import uniffi.peppy_mobile_bindings.MobileBindingsException
 import uniffi.peppy_mobile_bindings.NativeClient
 import uniffi.peppy_mobile_bindings.NativeGroupClassification
 import uniffi.peppy_mobile_bindings.NativeGroupCreateBegin
@@ -72,7 +73,10 @@ internal class RcsGroupCreateCoordinator(
         val state = runCatching { core.state(conversationId) }.getOrNull()
         if (state == NativeGroupCreateState.NotRcs || state == NativeGroupCreateState.Linked) return null
         val begin = runCatching { core.begin(conversationId, commandId, clock.nowMs()) }
-        if (begin.isFailure) recordGoogleMessagesLinkEvent("create", "begin_failed", 0)
+        val failure = begin.exceptionOrNull()
+        // A phone rule hold is a waiting group text, not a failed begin: nothing runs and nothing is reported.
+        if (failure is MobileBindingsException.RuleHeld) return null
+        if (failure != null) recordGoogleMessagesLinkEvent("create", "begin_failed", 0)
         val permit = begin.getOrNull() as? NativeGroupCreateBegin.Permit ?: return null
         val request = groupCreateRequestJson(permit.numbers, permit.name)
         // A throw, a missing reply, or a non-create reply all commit as unknown; core never retries an unknown create.

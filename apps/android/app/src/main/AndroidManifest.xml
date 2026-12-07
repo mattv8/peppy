@@ -46,6 +46,11 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- Reached only by the plugin-rules notification's PendingIntent; the launcher ignores the entry extra. -->
+        <activity-alias
+            android:name=".PluginRulesNotificationEntry"
+            android:targetActivity=".MainActivity"
+            android:exported="false" />
         <!-- Only the system (holder of BROADCAST_SMS) can deliver SMS_RECEIVED here. -->
         <receiver
             android:name=".IncomingSmsReceiver"

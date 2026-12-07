@@ -18,6 +18,11 @@ internal fun runGroupCarrierRoute(
     } catch (_: Exception) {
         RcsNativeSendOutcome.REFUSED
     }
+    // A phone rule hold spends nothing: the probe's credit comes back, and no handoff or retry is armed.
+    if (outcome == RcsNativeSendOutcome.HELD) {
+        budget.refund(command.commandId)
+        return
+    }
     if (outcome == RcsNativeSendOutcome.CARRIER_ONLY) requestHandoff()
     else if (budget.admits(command.commandId)) retry()
 }

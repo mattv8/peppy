@@ -110,6 +110,30 @@ class MmsDispatcherTest : GatewayTestBase() {
     }
 
     @Test
+    fun ruleHeldPermitWaitsWithoutRefusalProofBlockOrCarrierCall() {
+        val client = enrollAndUnlock()
+        val held = queueMms(client, "held", listOf("+15551234567", "+15557654321")).first
+        queueMms(client, "second", listOf("+15550000001", "+15550000002"))
+        val ruleHeld = object : NativeClientInterface by client {
+            override fun beginSendAttempt(commandId: String): uniffi.peppy_mobile_bindings.NativePermit =
+                if (commandId == held) uniffi.peppy_mobile_bindings.NativePermit(NativePermitState.RULE_HELD, null, null)
+                else client.beginSendAttempt(commandId)
+        }
+        val carrier = FakeMmsCarrier()
+        val proofSink = mutableSetOf<String>()
+
+        val summary = MmsDispatcher(context, ruleHeld, carrier, routes, true, true, { generous })
+            .dispatch(proofBlockedSink = proofSink)
+
+        assertEquals(1, summary.waiting)
+        assertEquals(1, summary.submitted)
+        assertEquals(0, summary.carrierOnlyProofBlocked)
+        assertTrue(summary.proofBlockedCommandIds.isEmpty())
+        assertTrue(proofSink.isEmpty())
+        assertEquals("only the command behind the held one reaches the carrier", 1, carrier.calls.size)
+    }
+
+    @Test
     fun proofObservedBeforeSameDispatchErrorReachesWake() {
         val client = enrollAndUnlock()
         val first = queueMms(client, "first", listOf("+15551234567", "+15557654321")).first

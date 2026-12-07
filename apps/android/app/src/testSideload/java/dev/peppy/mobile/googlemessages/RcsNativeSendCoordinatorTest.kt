@@ -260,6 +260,54 @@ class RcsNativeSendCoordinatorTest {
         assertEquals(1, begin.lease.outcomeUnknownRecords)
     }
 
+    @Test fun `a phone rule hold at the carrier route probe is held, revokes its ticket and records only the rule_held code`() {
+        val records = mutableListOf<String>()
+        var refusals = 0
+        val harness = Harness(carrierRouteRuleHeld = true, onRefusalRecorded = { refusals++ })
+        SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, records::add) {
+            assertEquals(RcsNativeSendOutcome.HELD, harness.executeCarrierRoute())
+        }
+
+        assertEquals(1, harness.go.revokes)
+        assertEquals(0, harness.lease.refusalRecords)
+        assertEquals(0, harness.lease.outcomeUnknownRecords)
+        assertEquals(0, refusals)
+        // Only the group rule_held code: no route_not_current record for a hold.
+        assertEquals(listOf(464L), records.map { it.substringAfterLast("29=").toLong() })
+    }
+
+    @Test fun `a phone rule hold at prepare is held, revokes its ticket and records nothing`() {
+        var refusals = 0
+        val harness = Harness(prepareRuleHeld = true, onRefusalRecorded = { refusals++ })
+        assertEquals(RcsNativeSendOutcome.HELD, harness.execute())
+        assertEquals(1, harness.go.revokes)
+        assertEquals(0, harness.lease.beginCalls)
+        assertEquals(0, harness.lease.refusalRecords)
+        assertEquals(0, harness.lease.outcomeUnknownRecords)
+        assertEquals(0, refusals)
+    }
+
+    @Test fun `a phone rule hold at begin is held and never commits, acknowledges or records an outcome`() {
+        var refusals = 0
+        val harness = Harness(beginRuleHeld = true, onRefusalRecorded = { refusals++ })
+        assertEquals(RcsNativeSendOutcome.HELD, harness.execute())
+        assertEquals(0, harness.go.commitCalls)
+        assertEquals(0, harness.lease.acknowledgements)
+        assertEquals(0, harness.lease.refusalRecords)
+        assertEquals(0, harness.lease.outcomeUnknownRecords)
+        assertEquals(0, refusals)
+        assertEquals(1, harness.go.revokes)
+    }
+
+    @Test fun `held sends record their own fixed codes and no refusal or unknown code`() {
+        val records = mutableListOf<String>()
+        SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, records::add) {
+            Harness(prepareRuleHeld = true).execute()
+            Harness(groupDigest = "digest", beginRuleHeld = true).execute()
+        }
+        assertEquals(listOf(465L, 464L), records.map { it.substringAfterLast("29=").toLong() })
+    }
+
     @Test fun `post admission uncertainty records the exact attempt once without rewriting accepted`() {
         listOf(
             Harness(commitResult = RcsNativeCommitResult.OutcomeUnknown),
@@ -555,13 +603,16 @@ class RcsNativeSendCoordinatorTest {
         private val ownerGeneration: Long = 1L,
         private val currentAtStart: Boolean = true,
         private val targetVerification: RcsNativeMappingVerification = RcsNativeMappingVerification.Mapped,
+        private val prepareRuleHeld: Boolean = false,
+        private val beginRuleHeld: Boolean = false,
+        private val carrierRouteRuleHeld: Boolean = false,
         onRefusalRecorded: () -> Unit = {},
         acquire: ((String, () -> Unit) -> RcsNativeCoreLease?)? = null,
         onPrepare: (() -> Unit)? = null,
     ) {
         val go = FakeGo(bindTargetFailure, bindFacts, commitFailure, commitResult, invalidPrepared, currentAfterBegin, onPrepare, prepareMembersChanged) { guardTarget }
             .also { it.initialOwnerGeneration = ownerGeneration; it.currentAtStart = currentAtStart }
-        val lease = FakeLease(routeVerification, target, bindFacts, prepareFailure, beginFailure, refusalRecorded, acknowledged, groupVerification, beginMembersChanged, proved, groupRouteCurrent, beforeEffectRecorded, targetVerification)
+        val lease = FakeLease(routeVerification, target, bindFacts, prepareFailure, beginFailure, refusalRecorded, acknowledged, groupVerification, beginMembersChanged, proved, groupRouteCurrent, beforeEffectRecorded, targetVerification, prepareRuleHeld, beginRuleHeld, carrierRouteRuleHeld)
         private var reads = 0
         private var clockCalls = 0
         val coordinator = RcsNativeSendCoordinator(
@@ -582,6 +633,7 @@ class RcsNativeSendCoordinatorTest {
             onRefusalRecorded,
         )
         fun execute() = coordinator.execute(COMMAND)
+        fun executeCarrierRoute() = coordinator.execute(COMMAND.copy(carrierRouteSubscriptionId = "route"))
     }
 
     private class FakeGo(
@@ -642,10 +694,14 @@ class RcsNativeSendCoordinatorTest {
         private val groupRouteCurrent: Boolean = true,
         private val beforeEffectRecorded: Boolean = true,
         private val targetVerification: RcsNativeMappingVerification = RcsNativeMappingVerification.Mapped,
+        private val prepareRuleHeld: Boolean = false,
+        private val beginRuleHeld: Boolean = false,
+        private val carrierRouteRuleHeld: Boolean = false,
     ) : RcsNativeCoreLease {
         var carrierRouteCurrent = false
         val carrierRouteVerified = mutableListOf<Pair<String, String>>()
         override fun verifyGroupCarrierRoute(commandId: String, exactObservationJson: String): Boolean {
+            if (carrierRouteRuleHeld) throw RcsNativeRuleHeld()
             carrierRouteVerified += commandId to exactObservationJson
             return carrierRouteCurrent
         }
@@ -663,11 +719,13 @@ class RcsNativeSendCoordinatorTest {
         override fun classifyTarget(conversationId: String, recipient: String, exactSnapshotJson: String) = target.also { classifiedSnapshot = exactSnapshotJson; coreCalls++ }
         override fun prepare(commandId: String, nowMs: Long): RcsNativePreparation {
             coreCalls++; if (prepareFailure) throw IllegalStateException("prepare")
+            if (prepareRuleHeld) throw RcsNativeRuleHeld()
             return object : RcsNativePreparation(FACTS, { observation, _ ->
                 beginCalls++
                 begun = observation
                 if (beginFailure) throw IllegalStateException("begin")
-                if (beginMembersChanged) RcsNativeBeginResult.MembersChanged
+                if (beginRuleHeld) RcsNativeBeginResult.RuleHeld
+                else if (beginMembersChanged) RcsNativeBeginResult.MembersChanged
                 else RcsNativeBeginResult.Committed(object : RcsNativeCommittedHandle(COMMIT, "core-tmp", "google") { override fun close() { committedCloses++ } })
             }) { override fun close() { preparationCloses++ } }
         }

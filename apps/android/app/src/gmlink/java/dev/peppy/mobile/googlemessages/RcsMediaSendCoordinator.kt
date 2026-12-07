@@ -2,6 +2,7 @@ package dev.peppy.mobile.googlemessages
 
 import java.io.File
 import org.json.JSONObject
+import uniffi.peppy_mobile_bindings.MobileBindingsException
 
 /** Per-attachment outgoing media flow. Candidate discovery is deliberately outside this coordinator. */
 internal class RcsMediaSendCoordinator(
@@ -12,7 +13,10 @@ internal class RcsMediaSendCoordinator(
     private val send: (RcsNativeCommand, UInt, () -> Unit) -> RcsNativeSendOutcome,
     private val nowMs: () -> Long,
     private val statusChanged: () -> Unit = {},
-    /** Restarts candidate discovery when the identity is already active. It does not enqueue a gateway pass. */
+    /**
+     * Restarts candidate discovery when a duplicate wake arrived while this identity was active. That wake is consumed
+     * once; it cannot loop, because the fresh listing filters the commands a phone rule holds.
+     */
     private val rediscover: () -> Unit = {},
 ) {
     fun submit(attachment: RcsMediaAttachment): Boolean {
@@ -32,6 +36,9 @@ internal class RcsMediaSendCoordinator(
                 }
                 try {
                     core.markUploading(attachment)
+                } catch (_: MobileBindingsException.RuleHeld) {
+                    // A phone rule holds the attachment before any upload: nothing is recorded and it waits.
+                    return@submit
                 } catch (_: Throwable) {
                     publish(lease, attachment, "failed")
                     return@submit
@@ -62,15 +69,19 @@ internal class RcsMediaSendCoordinator(
         when (outcome) {
             RcsNativeSendOutcome.OUTCOME_UNKNOWN -> publish(lease, attachment, "outcome_unknown")
             RcsNativeSendOutcome.MEMBERS_CHANGED -> publish(lease, attachment, "members_changed")
-            RcsNativeSendOutcome.REFUSED -> Unit
+            RcsNativeSendOutcome.REFUSED, RcsNativeSendOutcome.HELD -> Unit
             else -> lease.afterRelease(statusChanged)
         }
     }
 
+    /** A phone rule that holds the attachment refuses the outcome write: nothing changes and the attachment waits. */
     private fun publish(lease: RcsMediaTransferQueue.Lease, attachment: RcsMediaAttachment, outcome: String) {
-        if (lease.publish {
-            core.recordOutcome(attachment, outcome, nowMs())
-        }) lease.afterRelease(statusChanged)
+        val published = try {
+            lease.publish { core.recordOutcome(attachment, outcome, nowMs()) }
+        } catch (_: MobileBindingsException.RuleHeld) {
+            return
+        }
+        if (published) lease.afterRelease(statusChanged)
     }
 
     private fun uploadOutcome(upload: RcsMediaUploadResult): String = when (upload.code) {

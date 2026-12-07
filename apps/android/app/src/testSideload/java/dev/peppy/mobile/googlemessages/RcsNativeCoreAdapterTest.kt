@@ -96,6 +96,29 @@ class RcsNativeCoreAdapterTest {
         assertEquals(1, preparation.beginCalls)
     }
 
+    @Test fun `a phone rule hold at begin is a held result that admits nothing and is never retried`() {
+        val preparation = FakePreparation(beginFailure = MobileBindingsException.RuleHeld())
+        val port = FakePort(preparation = preparation)
+        val lease = lease(port)
+        val wrapped = lease.prepare("command", 0)
+        assertEquals(RcsNativeBeginResult.RuleHeld, wrapped.begin("observation", 9))
+        assertEquals(RcsNativeBeginResult.DurabilityUnknown, wrapped.begin("again", 10))
+        assertEquals(1, preparation.beginCalls)
+        assertTrue(port.effects.isEmpty())
+        assertFalse(lease.recordPreEffectRefusal())
+    }
+
+    @Test fun `a phone rule hold at prepare reaches the coordinator as the typed hold`() {
+        val port = FakePort(prepareFailure = MobileBindingsException.RuleHeld())
+        val failure = runCatching { lease(port).prepare("command", 0) }.exceptionOrNull()
+        assertTrue(failure is RcsNativeRuleHeld)
+    }
+
+    @Test fun `a phone rule hold at the group route probe reaches the coordinator as the typed hold`() {
+        val failure = runCatching { lease(FakePort(verifyRuleHeld = true)).verifyGroupCarrierRoute("command", " { route } ") }.exceptionOrNull()
+        assertTrue(failure is RcsNativeRuleHeld)
+    }
+
     @Test fun `group route step passes the exact observation and the lease clock to the port`() {
         val port = FakePort().apply { groupRouteCurrent = false }
         val lease = lease(port)
@@ -215,9 +238,12 @@ class RcsNativeCoreAdapterTest {
     private class FakePort(
         private val target: RcsNativeTarget = RcsNativeTarget.Found("google", "token"),
         private val preparation: FakePreparation = FakePreparation(),
+        private val prepareFailure: Throwable? = null,
+        private val verifyRuleHeld: Boolean = false,
     ) : NativeRcsCorePort {
         var carrierRoute: Triple<String, String, Long>? = null
         override fun verifyGroupCarrierRoute(commandId: String, observationJson: String, nowMs: Long): Boolean {
+            if (verifyRuleHeld) throw MobileBindingsException.RuleHeld()
             carrierRoute = Triple(commandId, observationJson, nowMs)
             return true
         }
@@ -231,7 +257,10 @@ class RcsNativeCoreAdapterTest {
         val sendVerified = mutableListOf<Triple<String, String, Long>>()
         override fun verifySendMapping(commandId: String, observationJson: String, nowMs: Long): RcsNativeMappingVerification { sendVerified += Triple(commandId, observationJson, nowMs); return RcsNativeMappingVerification.Mapped }
         override fun classifyTarget(conversationId: String, recipient: String, snapshotJson: String, nowMs: Long): RcsNativeTarget { snapshot = snapshotJson; nowValues += nowMs; return target }
-        override fun prepare(commandId: String, nowMs: Long) = preparation
+        override fun prepare(commandId: String, nowMs: Long): NativeRcsPreparationPort {
+            prepareFailure?.let { throw it }
+            return preparation
+        }
         override fun recordTransportAcknowledged(commandId: String, ackAtMs: Long) { effects += "ack:$commandId" }
         override fun recordSubmitted(commandId: String) { effects += "submitted:$commandId" }
         override fun recordPreEffectRefusal(commandId: String, tmpId: String, googleConversationId: String, membersChanged: Boolean) {

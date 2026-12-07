@@ -13,6 +13,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import uniffi.peppy_mobile_bindings.MobileBindingsException
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -59,6 +60,53 @@ class RcsMediaSendCoordinatorTest {
         val h = Harness(nativeOutcome = RcsNativeSendOutcome.MEMBERS_CHANGED)
         h.coordinator.submit(h.attachment.copy(uploadRequired = false)); h.executor.runAll()
         assertEquals(listOf("members_changed"), h.outcomes)
+    }
+
+    @Test fun `a phone rule hold at upload start is a no-op with no upload, outcome or status change`() {
+        val h = Harness(uploadStartHeld = true)
+        h.coordinator.submit(h.attachment); h.executor.runAll()
+
+        assertEquals(listOf("decrypt", "uploading"), h.events)
+        assertTrue(h.outcomes.isEmpty())
+        assertEquals(0, h.statusChanges)
+    }
+
+    @Test fun `a decrypt failure for a held attachment writes one failed outcome, changes no status and rediscovers nothing`() {
+        val executor = QueueExecutor()
+        var statusChanges = 0
+        var rediscoveries = 0
+        val writes = mutableListOf<String>()
+        val coordinator = RcsMediaSendCoordinator(
+            RcsMediaPrivateFiles(ApplicationProvider.getApplicationContext<Context>()), RcsMediaTransferQueue(executor),
+            object : RcsMediaSendCore {
+                override fun decrypt(attachmentId: String, destinationDir: String): String = throw java.io.IOException("disk")
+                override fun markUploading(attachment: RcsMediaAttachment) = error("unused")
+                override fun markReferenceReady(attachment: RcsMediaAttachment, mediaRef: String, uploadedAtMs: Long) = error("unused")
+                override fun recordOutcome(attachment: RcsMediaAttachment, outcome: String, atMs: Long) {
+                    writes += outcome
+                    throw MobileBindingsException.RuleHeld()
+                }
+            },
+            UnusedMediaGo, { _, _, _ -> error("unused") }, { 1L },
+            statusChanged = { statusChanges++ },
+            rediscover = { rediscoveries++ },
+        )
+
+        coordinator.submit(RcsMediaAttachment("command", "conversation", "recipient", 0u, "attachment", "image/jpeg", "a.jpg", 1u))
+        executor.runAll()
+
+        assertEquals(listOf("failed"), writes)
+        assertEquals(0, statusChanges)
+        assertEquals(0, rediscoveries)
+    }
+
+    @Test fun `a held native send records no media outcome and schedules nothing`() {
+        val h = Harness(nativeOutcome = RcsNativeSendOutcome.HELD)
+        h.coordinator.submit(h.attachment.copy(uploadRequired = false)); h.executor.runAll()
+
+        assertEquals(listOf("native_send"), h.events)
+        assertTrue(h.outcomes.isEmpty())
+        assertEquals(0, h.statusChanges)
     }
 
     @Test fun `early refusal waits for an external wake instead of scheduling another discovery`() {
@@ -163,7 +211,11 @@ class RcsMediaSendCoordinatorTest {
         override fun upload(path: File, attachment: RcsMediaAttachment) = error("unused")
     }
 
-    private class Harness(var uploadCode: String = "ok", var nativeOutcome: RcsNativeSendOutcome = RcsNativeSendOutcome.SUBMITTED) {
+    private class Harness(
+        var uploadCode: String = "ok",
+        var nativeOutcome: RcsNativeSendOutcome = RcsNativeSendOutcome.SUBMITTED,
+        var uploadStartHeld: Boolean = false,
+    ) {
         val executor = QueueExecutor()
         val files = RcsMediaPrivateFiles(ApplicationProvider.getApplicationContext<Context>()).also { it.sweep() }
         val events = mutableListOf<String>()
@@ -171,7 +223,10 @@ class RcsMediaSendCoordinatorTest {
         val attachment = RcsMediaAttachment("command", "conversation", "recipient", 0u, "attachment", "image/jpeg", "a.jpg", 1u)
         val coordinator = RcsMediaSendCoordinator(files, RcsMediaTransferQueue(executor), object : RcsMediaSendCore {
             override fun decrypt(attachmentId: String, destinationDir: String): String { events += "decrypt"; return File(destinationDir, "${java.util.UUID.randomUUID()}.bin").also { it.writeText("plain") }.toString() }
-            override fun markUploading(attachment: RcsMediaAttachment) { events += "uploading" }
+            override fun markUploading(attachment: RcsMediaAttachment) {
+                events += "uploading"
+                if (uploadStartHeld) throw MobileBindingsException.RuleHeld()
+            }
             override fun markReferenceReady(attachment: RcsMediaAttachment, mediaRef: String, uploadedAtMs: Long) { events += "ready" }
             override fun recordOutcome(attachment: RcsMediaAttachment, outcome: String, atMs: Long) { events += "outcome"; outcomes += outcome }
         }, object : RcsMediaSendGo {
