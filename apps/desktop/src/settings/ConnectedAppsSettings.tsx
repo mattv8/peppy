@@ -19,6 +19,7 @@ export type ConnectorSigninRequest = { network: string; accountId: string; nonce
 
 type ConnectedAppsSettingsProps = {
   configuredOrigin?: string;
+  hosted?: boolean;
   sessionScopeId?: string;
   /** Unlock is required before connected apps can be managed. */
   locked: boolean;
@@ -28,6 +29,7 @@ type ConnectedAppsSettingsProps = {
   /** Opens this account's sign-in when the person can manage it; otherwise the section shows with no modal. */
   signinRequest?: ConnectorSigninRequest;
   onSigninRequestHandled?(nonce: number): void;
+  onStatus?(status: ConnectorsStatusView, transition?: "revoked"): void;
 };
 
 type SigninTarget = { network: SigninNetwork; reauthAccount?: ConnectorAccount };
@@ -52,7 +54,7 @@ export function ConnectedAppsSettings(props: ConnectedAppsSettingsProps) {
   return <ConnectedAppsSession key={scope} {...props} signinRequest={signinRequest} isCurrent={isCurrent} />;
 }
 
-function ConnectedAppsSession({ configuredOrigin, locked, serverOffline, accountReadOnly, onOpenDevices, signinRequest, onSigninRequestHandled, isCurrent }: ConnectedAppsSettingsProps & { isCurrent(): boolean }) {
+function ConnectedAppsSession({ configuredOrigin, hosted = false, locked, serverOffline, accountReadOnly, onOpenDevices, signinRequest, onSigninRequestHandled, onStatus, isCurrent }: ConnectedAppsSettingsProps & { isCurrent(): boolean }) {
   const [status, setStatus] = useState<ConnectorsStatusView>();
   const [accounts, setAccounts] = useState<ConnectorAccount[]>([]);
   const [accountsLoaded, setAccountsLoaded] = useState(false);
@@ -86,6 +88,7 @@ function ConnectedAppsSession({ configuredOrigin, locked, serverOffline, account
   const setupButton = useRef<HTMLButtonElement>(null);
   const signinOpener = useRef<HTMLButtonElement | null>(null);
   const mounted = useRef(false);
+  const statusGeneration = useRef(0);
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
@@ -102,19 +105,21 @@ function ConnectedAppsSession({ configuredOrigin, locked, serverOffline, account
   /** Reloads the status, and the accounts when the connector is on and the person owns the server. */
   const loadStatus = useCallback(async (isOwner: boolean) => {
     if (!mounted.current || !isCurrent()) return;
+    const generation = ++statusGeneration.current;
     setRefreshing(true);
     try {
       const next = await bridge.connectors_status!();
-      if (!mounted.current || !isCurrent()) return;
+      if (!mounted.current || !isCurrent() || generation !== statusGeneration.current) return;
       setStatus(next);
+      onStatus?.(next);
       setLoadError(false);
       if (isOwner && next.enabled) await loadAccounts();
     } catch {
-      setLoadError(true);
+      if (mounted.current && isCurrent() && generation === statusGeneration.current) setLoadError(true);
     } finally {
-      setRefreshing(false);
+      if (mounted.current && isCurrent() && generation === statusGeneration.current) setRefreshing(false);
     }
-  }, [loadAccounts, isCurrent]);
+  }, [loadAccounts, isCurrent, onStatus]);
 
   useEffect(() => {
     if (locked) return;
@@ -140,7 +145,9 @@ function ConnectedAppsSession({ configuredOrigin, locked, serverOffline, account
 
   const networks = status?.networks ?? [];
   const cardState = connectorCardState({ status, loadError, locked, owner, starting: enablePending });
-  const waiting = cardState === "waiting" || cardState === "starting";
+  const reconnecting = hosted && status?.enabled && (status.status === "unavailable" || !status.workerReachable);
+  const hostedPending = hosted && status?.enabled && (cardState === "not-configured" || (reconnecting && (cardState === "waiting" || cardState === "ready")));
+  const waiting = cardState === "waiting" || cardState === "starting" || Boolean(reconnecting) || (status?.enabled && accounts.some(account => account.state === "connecting"));
 
   /** While the connector sets up or waits for devices, the status refreshes every 5 s, up to the poll budget. */
   useEffect(() => {
@@ -189,14 +196,19 @@ function ConnectedAppsSession({ configuredOrigin, locked, serverOffline, account
 
   /** Turning off goes through `connector_disable` only: the native revoke refuses the connector device. */
   const turnOff = async () => {
+    statusGeneration.current += 1;
+    setRefreshing(false);
     setDisablePending(true);
     setDisableError(false);
     try {
       const next = await bridge.connector_disable!();
       if (!mounted.current || !isCurrent()) return;
+      statusGeneration.current += 1;
+      setRefreshing(false);
       setStatus(next);
+      onStatus?.(next, "revoked");
       setDisableOpen(false);
-      setNotice("Turned off connected apps.");
+      setNotice(hosted ? "Connector revoked. Provider cleanup may still be pending. If WhatsApp still lists Peppy under Linked devices, remove it there." : "Turned off connected apps.");
       void loadAccounts().catch(() => undefined);
     } catch {
       setDisableError(true);
@@ -219,6 +231,7 @@ function ConnectedAppsSession({ configuredOrigin, locked, serverOffline, account
   };
 
   const serverOriginText = configuredOrigin ?? "";
+  const connectorLabel = hosted ? "Connector by Peppy" : `Connector on ${serverHost(serverOriginText)}`;
   const introNames = networks.map(network => network.name);
   const intro = introNames.length > 0
     ? `Bring ${networkNamesText(introNames)} conversations into Peppy, next to your texts. They sync to all your devices.`
@@ -244,7 +257,7 @@ function ConnectedAppsSession({ configuredOrigin, locked, serverOffline, account
   }, [signinRequest, status, accounts, accountsLoaded, owner, readOnly, serverOffline, cardState, onSigninRequestHandled]);
 
   return (
-    <section id="settings-connected-apps" className="settings-card" data-settings-section="connected-apps" data-connector-state={cardState} aria-labelledby="settings-connected-apps-title">
+    <section id="settings-connected-apps" className="settings-card" data-settings-section="connected-apps" data-connector-state={hostedPending && reconnecting ? "reconnecting" : cardState} aria-labelledby="settings-connected-apps-title">
       <div className="settings-heading-row">
         <h2 id="settings-connected-apps-title" tabIndex={-1}>Connected apps</h2>
         <button id="connected-apps-help-open" ref={helpOpener} type="button" className="info-button" aria-label="About connected apps" aria-haspopup="dialog" onClick={() => setHelpOpen(true)}>
@@ -263,7 +276,10 @@ function ConnectedAppsSession({ configuredOrigin, locked, serverOffline, account
         <p className="settings-error" role="alert">Couldn't check connected apps.</p>
         <button id="connected-apps-retry" type="button" className="secondary-button" onClick={() => { setLoadError(false); void loadStatus(owner).catch(() => setLoadError(true)); }}>Try again</button>
       </div>}
-      {cardState === "not-configured" && <div id="connected-apps-not-configured" className="connected-apps-callout">
+      {hostedPending && <div id="connected-apps-hosted-pending" className="connected-apps-callout" data-tone="warning" role="status">
+        {status?.status === "paused" ? "Connected apps are paused. Your conversations stay in Peppy." : "Connected apps are reconnecting. You don't need to sign in again."}
+      </div>}
+      {cardState === "not-configured" && !hostedPending && <div id="connected-apps-not-configured" className="connected-apps-callout">
         <Info size={16} aria-hidden />
         <div>
           <strong>Your server isn't set up for connected apps yet</strong>
@@ -274,16 +290,16 @@ function ConnectedAppsSession({ configuredOrigin, locked, serverOffline, account
         </div>
       </div>}
       {cardState === "not-owner" && status && <div id="connected-apps-setup-row">
-        <div><strong>Connector on {serverHost(serverOriginText)}</strong><small id="connected-apps-unavailable">Only an owner can turn on or manage connected apps.</small></div>
+        <div><strong>{connectorLabel}</strong><small id="connected-apps-unavailable">Only an owner can turn on or manage connected apps.</small></div>
       </div>}
       {cardState === "off" && status && <div id="connected-apps-setup-row">
         <div>
-          <strong>Connector on {serverHost(serverOriginText)}</strong>
+          <strong>{connectorLabel}</strong>
           <small>{offlineOrReadOnlyReason ?? `Available: ${networkNamesText(introNames)}`}</small>
         </div>
         <button id="connected-apps-setup" ref={setupButton} type="button" className="secondary-button" aria-haspopup="dialog" disabled={Boolean(offlineOrReadOnlyReason)} onClick={() => setConsentOpen(true)}>Turn on</button>
       </div>}
-      {cardState === "waiting" && status && <div id="connected-apps-waiting" className="connected-apps-callout" data-tone="warning">
+      {cardState === "waiting" && !hostedPending && status && <div id="connected-apps-waiting" className="connected-apps-callout" data-tone="warning">
         <TriangleAlert size={16} aria-hidden />
         <div>
           <strong>{status.waitingDevices.length ? "Waiting for your devices to update" : "Finish connected apps setup"}</strong>
@@ -319,7 +335,7 @@ function ConnectedAppsSession({ configuredOrigin, locked, serverOffline, account
                   <strong>{network.name}</strong>
                   <small>{list.length === 0 ? "No accounts yet" : `${list.length} account${list.length === 1 ? "" : "s"}`}</small>
                 </div>
-                {owner && <button id={`connected-network-add-${network.id}`} type="button" className="secondary-button" aria-haspopup="dialog" disabled={readOnly} onClick={event => openSignin(network, undefined, event.currentTarget)}>
+                {owner && !reconnecting && <button id={`connected-network-add-${network.id}`} type="button" className="secondary-button" aria-haspopup="dialog" disabled={readOnly} onClick={event => openSignin(network, undefined, event.currentTarget)}>
                   <Plus size={14} aria-hidden /> Add account
                 </button>}
               </div>
@@ -338,14 +354,15 @@ function ConnectedAppsSession({ configuredOrigin, locked, serverOffline, account
                     <button type="button" className="destructive-button" data-account-signout-confirm aria-describedby={descriptionId} disabled={signOutPending} onClick={() => void signOut(account)}>Sign out</button>
                     {hasError && <p id={errorId} className="settings-error" role="alert">{rowError.message}</p>}
                   </li>;
-                  const badgeInfo = accountBadge(account.state);
-                  const detail = accountDetail(account.state, network.name);
-                  const actions = accountActions(account.state);
-                  return <li key={account.accountId} id={rowId} className="connected-account" data-account={key} data-account-state={account.state}>
+                  const displayState = reconnecting && account.state === "connected" ? "connecting" : account.state;
+                  const badgeInfo = accountBadge(displayState);
+                  const detail = accountDetail(displayState, network.name);
+                  const actions = accountActions(displayState);
+                  return <li key={account.accountId} id={rowId} className="connected-account" data-account={key} data-account-state={displayState}>
                     <span className="connected-account-avatar" aria-hidden>{initials(account.displayName)}</span>
                     <div className="connected-account-main">
                       <b>{account.displayName}</b>
-                      <span data-account-badge={account.state} data-tone={badgeInfo.tone}>{badgeInfo.label}</span>
+                      <span data-account-badge={displayState} data-tone={badgeInfo.tone}>{badgeInfo.label}</span>
                       {detail && <small>{detail}</small>}
                       {hasError && <p className="settings-error" role="alert">{rowError.message}</p>}
                     </div>
@@ -361,7 +378,7 @@ function ConnectedAppsSession({ configuredOrigin, locked, serverOffline, account
         </ul>
       </>}
       {canTurnOff && <div id="connected-apps-turn-off" className="connected-apps-turn-off">
-        <p className="settings-note">Turning off removes the connector from this vault and signs out its accounts.</p>
+        <p className="settings-note">{hosted ? "Turning off revokes the connector's access to this vault. Provider cleanup may still be pending." : "Turning off removes the connector from this vault and signs out its accounts."}</p>
         <button id="connected-apps-disable" ref={disableButton} type="button" className="secondary-button" aria-haspopup="dialog" disabled={serverOffline} onClick={() => setDisableOpen(true)}>Turn off connected apps</button>
       </div>}
       {pollsExhausted && <p id="connected-apps-polls-exhausted" className="settings-note">Still waiting. Select Refresh to check again.</p>}
@@ -369,9 +386,10 @@ function ConnectedAppsSession({ configuredOrigin, locked, serverOffline, account
 
       {consentOpen && <ConnectorCustodyConsent
         serverOrigin={serverOriginText}
+        hosted={hosted}
         opener={setupButton}
-        onPendingChange={pending => { if (mounted.current && isCurrent()) setEnablePending(pending); }}
-        onEnabled={next => { if (mounted.current && isCurrent()) { setStatus(next); setNotice(""); if (next.enabled && owner) void loadAccounts().catch(() => undefined); } }}
+        onPendingChange={pending => { if (mounted.current && isCurrent()) { if (pending) { statusGeneration.current += 1; setRefreshing(false); } setEnablePending(pending); } }}
+        onEnabled={next => { if (mounted.current && isCurrent()) { statusGeneration.current += 1; setStatus(next); onStatus?.(next); setNotice(""); if (next.enabled && owner) void loadAccounts().catch(() => undefined); } }}
         onClose={() => { if (mounted.current && isCurrent()) setConsentOpen(false); }}
       />}
       {signin && <ConnectorSignin
@@ -396,7 +414,7 @@ function ConnectedAppsSession({ configuredOrigin, locked, serverOffline, account
         </>}
       >
         <div className="plugin-modal-body">
-          <p id="connected-apps-disable-text">{accounts.length > 0
+          <p id="connected-apps-disable-text">{hosted ? "Turning off revokes the connector's access to this vault. Provider cleanup may still be pending. If WhatsApp still lists Peppy under Linked devices, remove it there. Your conversations stay in Peppy but stop updating." : accounts.length > 0
             ? `Turning off removes the connector from this vault and signs out ${accounts.length} ${accounts.length === 1 ? "account" : "accounts"}: ${accounts.map(account => account.displayName).join(", ")}. Their conversations stay in Peppy but stop updating.`
             : "Turning off removes the connector from this vault. Its conversations stay in Peppy but stop updating."}</p>
           {disableError && <p id="connected-apps-disable-error" className="settings-error" role="alert">Couldn't turn off connected apps. Try again.</p>}
@@ -405,7 +423,7 @@ function ConnectedAppsSession({ configuredOrigin, locked, serverOffline, account
       {helpOpen && <Modal id="connected-apps-help" title="About connected apps" opener={helpOpener} focusFallback={refreshButton} onDismiss={() => setHelpOpen(false)} actions={<button id="connected-apps-help-close" type="button" className="secondary-button" onClick={() => setHelpOpen(false)}>Close</button>}>
         <div className="plugin-modal-body">
           <p>Connected apps bring conversations from chat apps like WhatsApp into Peppy, next to your texts. They sync to all your devices through your encrypted vault.</p>
-          <p>A connector runs on your server beside Peppy. To sync, it can decrypt your vault, the same way Peppy MCP does. Your phone still sends and receives your texts.</p>
+          <p>{hosted ? "Peppy's connector runs on Peppy's servers. To sync your connected apps, it can decrypt your whole vault: your texts, contacts and everything else in it, not only WhatsApp." : "A connector runs on your server beside Peppy. To sync, it can decrypt your vault, the same way Peppy MCP does."} Your phone still sends and receives your texts.</p>
           <p>You can read and reply to these conversations in Peppy. Reactions, typing and sending photos aren't available yet.</p>
           <p>To turn connected apps off, use Turn off connected apps on this page. Devices can't remove the connector.</p>
         </div>

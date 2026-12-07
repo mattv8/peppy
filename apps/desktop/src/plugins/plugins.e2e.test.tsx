@@ -36,7 +36,11 @@ describe("plugins in fixture mode", () => {
     render(<Harness />);
     await waitFor(() => expect(document.querySelector("[data-plugin-row='com.example.notes']")).not.toBeNull());
 
-    // Install: the source menu offers a folder; the fixture returns a new sample package.
+    // Install: the developer-folder source only appears after the session toggle is on; the fixture returns a new sample package.
+    const devFolders = await waitFor(() => $<HTMLInputElement>("#plugin-dev-folders-switch"));
+    expect(devFolders.checked).toBe(false);
+    fireEvent.click(devFolders);
+    await waitFor(() => expect($<HTMLInputElement>("#plugin-dev-folders-switch").checked).toBe(true));
     fireEvent.click($("#plugins-add"));
     fireEvent.click($("#plugins-add-folder"));
 

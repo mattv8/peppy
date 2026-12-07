@@ -141,18 +141,18 @@ struct McpAccountAuthorization {
     revision: Option<u64>,
 }
 
-struct McpAccountPostOptions<'a> {
-    account: Option<&'a str>,
-    timeout: Option<Duration>,
+pub(crate) struct McpAccountPostOptions<'a> {
+    pub(crate) account: Option<&'a str>,
+    pub(crate) timeout: Option<Duration>,
 }
 
-enum McpAccountPostError {
+pub(crate) enum McpAccountPostError {
     Bridge(BridgeError),
     Network(NetError),
 }
 
 impl McpAccountPostError {
-    fn into_bridge(self) -> BridgeError {
+    pub(crate) fn into_bridge(self) -> BridgeError {
         match self {
             Self::Bridge(error) => error,
             Self::Network(error) => error.into(),
@@ -218,7 +218,7 @@ where
     .map_err(McpAccountPostError::into_bridge)
 }
 
-async fn mcp_account_post_with_timeout<T, B>(
+pub(crate) async fn mcp_account_post_with_timeout<T, B>(
     state: &AppState,
     session: &std::sync::Arc<crate::session::Session>,
     hosted: &crate::hosted::HostedState,

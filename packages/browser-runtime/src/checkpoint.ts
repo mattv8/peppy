@@ -6,6 +6,16 @@ const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 const SQLITE_HEADER = new TextEncoder().encode("SQLite format 3\0");
 const MAX_WRAPPED_CREDENTIALS = 64 * 1024;
 const MANIFEST_KEY = "manifest";
+const ARCHIVE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const MAX_ARCHIVES = 8;
+const MAX_ARCHIVE_SIZE = 33 * 1024 * 1024;
+const MAX_ARCHIVE_TOTAL = 128 * 1024 * 1024;
+const archiveKey = (id: string): string => `plugin-archive:${id}`;
+
+export interface PluginArchiveMetadata {
+  id: string;
+  size: number;
+}
 
 export interface CheckpointFile {
   path: string;
@@ -18,13 +28,18 @@ export interface CheckpointInput {
   wrappedCredentials: Uint8Array;
   /** Existing immutable ciphertext files not hydrated into the worker's filesystem. */
   retainedCipherPaths?: readonly string[];
+  pluginArchives?: {
+    added: readonly { id: string; ciphertext: Uint8Array }[];
+    retainedIds: readonly string[];
+  };
 }
 
 export interface CheckpointManifest {
-  version: 1;
+  version: 1 | 2;
   generation: number;
   files: readonly string[];
   wrappedCredentials: Uint8Array;
+  pluginArchives?: readonly PluginArchiveMetadata[];
 }
 
 export interface LoadedCheckpoint {
@@ -42,10 +57,11 @@ export class CheckpointError extends Error {
 }
 
 interface StoredManifest {
-  version: 1;
+  version: 1 | 2;
   generation: number;
   files: string[];
   wrappedCredentials: ArrayBuffer;
+  pluginArchives?: PluginArchiveMetadata[];
 }
 
 interface ValidatedStoredManifest extends StoredManifest {
@@ -104,6 +120,27 @@ function validateInput(input: CheckpointInput): void {
   }
   const database = input.files.find((file) => file.path === DATABASE_FILE)?.bytes;
   if (!database || isPlainSqlite(database)) throw new CheckpointError("invalid-checkpoint");
+  if (input.pluginArchives !== undefined) {
+    if (typeof input.pluginArchives !== "object" || input.pluginArchives === null ||
+      !Array.isArray(input.pluginArchives.added) || !Array.isArray(input.pluginArchives.retainedIds)) {
+      throw new CheckpointError("invalid-checkpoint");
+    }
+    const ids = new Set<string>();
+    let total = 0;
+    for (const archive of input.pluginArchives.added) {
+      if (!archive || typeof archive.id !== "string" || !ARCHIVE_ID.test(archive.id) || ids.has(archive.id) || !(archive.ciphertext instanceof Uint8Array) ||
+        archive.ciphertext.byteLength === 0 || archive.ciphertext.byteLength > MAX_ARCHIVE_SIZE) {
+        throw new CheckpointError("invalid-checkpoint");
+      }
+      ids.add(archive.id);
+      total += archive.ciphertext.byteLength;
+    }
+    for (const id of input.pluginArchives.retainedIds) {
+      if (typeof id !== "string" || !ARCHIVE_ID.test(id) || ids.has(id)) throw new CheckpointError("invalid-checkpoint");
+      ids.add(id);
+    }
+    if (ids.size > MAX_ARCHIVES || total > MAX_ARCHIVE_TOTAL) throw new CheckpointError("invalid-checkpoint");
+  }
 }
 
 function validateStoredManifest(value: unknown): ValidatedStoredManifest {
@@ -111,7 +148,7 @@ function validateStoredManifest(value: unknown): ValidatedStoredManifest {
     throw new CheckpointError("invalid-checkpoint");
   }
   const manifest = value as Partial<StoredManifest>;
-  if (manifest.version !== 1 || !validGeneration(manifest.generation, 1) ||
+  if ((manifest.version !== 1 && manifest.version !== 2) || !validGeneration(manifest.generation, 1) ||
     !Array.isArray(manifest.files) || !(manifest.wrappedCredentials instanceof ArrayBuffer) ||
     manifest.wrappedCredentials.byteLength === 0 || manifest.wrappedCredentials.byteLength > MAX_WRAPPED_CREDENTIALS) {
     throw new CheckpointError("invalid-checkpoint");
@@ -122,11 +159,34 @@ function validateStoredManifest(value: unknown): ValidatedStoredManifest {
     paths.add(path);
   }
   if (!paths.has(DATABASE_FILE)) throw new CheckpointError("invalid-checkpoint");
+  const allowed = manifest.version === 1
+    ? ["version", "generation", "files", "wrappedCredentials"]
+    : ["version", "generation", "files", "wrappedCredentials", "pluginArchives"];
+  if (Object.keys(value).some(key => !allowed.includes(key)) ||
+    (manifest.version === 1 && "pluginArchives" in value) ||
+    (manifest.version === 2 && !Array.isArray(manifest.pluginArchives))) {
+    throw new CheckpointError("invalid-checkpoint");
+  }
+  const archives: PluginArchiveMetadata[] = [];
+  const archiveIds = new Set<string>();
+  let total = 0;
+  for (const archive of manifest.pluginArchives ?? []) {
+    if (!archive || typeof archive !== "object" || Object.keys(archive).length !== 2 ||
+      typeof archive.id !== "string" || !ARCHIVE_ID.test(archive.id) || archiveIds.has(archive.id) ||
+      !Number.isSafeInteger(archive.size) || archive.size <= 0 || archive.size > MAX_ARCHIVE_SIZE) {
+      throw new CheckpointError("invalid-checkpoint");
+    }
+    archiveIds.add(archive.id);
+    total += archive.size;
+    archives.push({ id: archive.id, size: archive.size });
+  }
+  if (archives.length > MAX_ARCHIVES || total > MAX_ARCHIVE_TOTAL) throw new CheckpointError("invalid-checkpoint");
   return {
-    version: 1,
+    version: manifest.version,
     generation: manifest.generation,
     files: [...manifest.files],
     wrappedCredentials: manifest.wrappedCredentials.slice(0),
+    ...(manifest.version === 2 ? { pluginArchives: archives } : {}),
     filePaths: paths,
   };
 }
@@ -152,6 +212,10 @@ export class IndexedDbCheckpointStore {
     const files = input.files.map((file) => ({ path: file.path, bytes: copy(file.bytes) }));
     const retainedCipherPaths = [...(input.retainedCipherPaths ?? [])];
     const wrappedCredentials = copy(input.wrappedCredentials);
+    const archiveUpdate = input.pluginArchives === undefined ? undefined : {
+      added: input.pluginArchives.added.map(archive => ({ id: archive.id, ciphertext: new Uint8Array(archive.ciphertext) })),
+      retainedIds: [...input.pluginArchives.retainedIds],
+    };
     try {
       const database = await this.open();
       const transaction = database.transaction("checkpoint", "readwrite", { durability: "strict" });
@@ -176,8 +240,37 @@ export class IndexedDbCheckpointStore {
         if (retainedKeys.some(key => key === undefined)) {
           throw new CheckpointError("invalid-checkpoint");
         }
+        const oldArchives = previous?.pluginArchives ?? [];
+        let archives = oldArchives;
+        if (archiveUpdate) {
+          const byId = new Map(oldArchives.map(archive => [archive.id, archive]));
+          const retained = archiveUpdate.retainedIds.map(id => {
+            const archive = byId.get(id);
+            if (!archive) throw new CheckpointError("invalid-checkpoint");
+            return archive;
+          });
+          if (archiveUpdate.added.some(archive => byId.has(archive.id))) throw new CheckpointError("invalid-checkpoint");
+          const [retainedArchiveKeys, newArchiveKeys] = await Promise.all([
+            Promise.all(archiveUpdate.retainedIds.map(id => request(store.getKey(archiveKey(id))))),
+            Promise.all(archiveUpdate.added.map(archive => request(store.getKey(archiveKey(archive.id))))),
+          ]);
+          if (retainedArchiveKeys.some(key => key === undefined) ||
+            newArchiveKeys.some(key => key !== undefined)) throw new CheckpointError("invalid-checkpoint");
+          archives = [
+            ...retained,
+            ...archiveUpdate.added.map(archive => ({ id: archive.id, size: archive.ciphertext.byteLength })),
+          ];
+          if (archives.reduce((sum, archive) => sum + archive.size, 0) > MAX_ARCHIVE_TOTAL) {
+            throw new CheckpointError("invalid-checkpoint");
+          }
+          for (const archive of archiveUpdate.added) store.put(new Blob([archive.ciphertext]), archiveKey(archive.id));
+          const ids = new Set(archives.map(archive => archive.id));
+          for (const archive of oldArchives) if (!ids.has(archive.id)) store.delete(archiveKey(archive.id));
+        }
         for (const file of files) store.put(new Blob([copyBuffer(file.bytes)]), `file:${file.path}`);
-        store.put({ version: 1, generation: generation + 1, files: [...paths], wrappedCredentials: copyBuffer(wrappedCredentials) } satisfies StoredManifest, MANIFEST_KEY);
+        const version = previous?.version === 2 || archives.length > 0 ? 2 : 1;
+        store.put({ version, generation: generation + 1, files: [...paths], wrappedCredentials: copyBuffer(wrappedCredentials),
+          ...(version === 2 ? { pluginArchives: archives } : {}) } satisfies StoredManifest, MANIFEST_KEY);
         if (previous) for (const path of previous.files) if (!paths.has(path)) store.delete(`file:${path}`);
         await completion;
         return generation + 1;
@@ -189,6 +282,7 @@ export class IndexedDbCheckpointStore {
     } finally {
       wrappedCredentials.fill(0);
       files.forEach((file) => file.bytes.fill(0));
+      archiveUpdate?.added.forEach(archive => archive.ciphertext.fill(0));
     }
   }
 
@@ -215,10 +309,11 @@ export class IndexedDbCheckpointStore {
       const databaseBytes = new Uint8Array(await databaseBlob.arrayBuffer());
       if (databaseBytes.byteLength === 0 || isPlainSqlite(databaseBytes)) throw new CheckpointError("invalid-checkpoint");
       const publicManifest: CheckpointManifest = {
-        version: 1,
+        version: manifest.version,
         generation: manifest.generation,
         files: [...manifest.files],
         wrappedCredentials: new Uint8Array(manifest.wrappedCredentials.slice(0)),
+        ...(manifest.version === 2 ? { pluginArchives: manifest.pluginArchives!.map(archive => ({ ...archive })) } : {}),
       };
       return {
         kind: "present",
@@ -238,6 +333,29 @@ export class IndexedDbCheckpointStore {
   public close(): void {
     this.connection?.close();
     this.connection = undefined;
+  }
+
+  public async readPluginArchive(id: string, expectedGeneration: number): Promise<Uint8Array> {
+    if (typeof id !== "string" || !ARCHIVE_ID.test(id) || !validGeneration(expectedGeneration, 1)) throw new CheckpointError("invalid-checkpoint");
+    let completion: Promise<void> | undefined;
+    try {
+      const database = await this.open();
+      const transaction = database.transaction("checkpoint", "readonly");
+      completion = transactionDone(transaction);
+      const store = transaction.objectStore("checkpoint");
+      const current = validateStoredManifest(await request(store.get(MANIFEST_KEY)));
+      if (current.generation !== expectedGeneration) throw new CheckpointError("storage-conflict");
+      const archive = current.pluginArchives?.find(item => item.id === id);
+      if (!archive) throw new CheckpointError("invalid-checkpoint");
+      const blob = await request(store.get(archiveKey(id)));
+      await completion;
+      if (!(blob instanceof Blob) || blob.size !== archive.size) throw new CheckpointError("invalid-checkpoint");
+      return new Uint8Array(await blob.arrayBuffer());
+    } catch (error: unknown) {
+      await completion?.catch(() => undefined);
+      if (error instanceof CheckpointError) throw error;
+      throw new CheckpointError("storage-unavailable");
+    }
   }
 
   public async readCipher(path: string, expectedGeneration: number): Promise<Uint8Array> {

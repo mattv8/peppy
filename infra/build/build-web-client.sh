@@ -21,7 +21,7 @@ pnpm install --frozen-lockfile
 pnpm --filter @peppy/web build
 bash "$script_dir/build-browser-core.sh" "$core_output"
 
-for asset in index.html worker.js core/peppy-browser-core.js core/peppy_browser_core.wasm; do
+for asset in index.html worker.js core/plugin-worker.js core/peppy-plugin-browser.js core/peppy_plugin_browser.wasm core/peppy-browser-core.js core/peppy_browser_core.wasm; do
     [[ -s "$dist/$asset" ]] || fail "Missing built asset: $asset"
 done
 [[ -d "$dist/assets" ]] || fail 'Missing built asset directory: assets'
@@ -35,6 +35,9 @@ const dist = process.argv[2];
 const assets = [
   "core/peppy_browser_core.wasm",
   "core/peppy-browser-core.js",
+  "core/plugin-worker.js",
+  "core/peppy-plugin-browser.js",
+  "core/peppy_plugin_browser.wasm",
   "worker.js",
   ...readdirSync(join(dist, "assets"), { withFileTypes: true })
     .filter((asset) => asset.isFile() && (asset.name.endsWith(".js") || asset.name.endsWith(".css")))

@@ -2404,28 +2404,25 @@ async fn unlock_with(
     fingerprint: String,
 ) -> BridgeResult<()> {
     let epoch = profile.key_epoch;
+    let verified = VaultSummary {
+        epoch,
+        fingerprint: fingerprint.clone(),
+    };
     let (s, store) = (session.clone(), state.store.clone());
     blocking(move || {
         match s.client.unlock(&profile, &header, &passphrase) {
             Err(
                 peppy_client_core::Error::InvalidProfile | peppy_client_core::Error::StaleKeyEpoch,
             ) => {
-                s.set_mismatch(true);
+                s.set_mismatch_for_vault(&verified);
                 return Err(core_error(peppy_client_core::Error::InvalidProfile));
             }
             other => other.map_err(core_error)?,
         }
         s.request_replay();
-        s.set_mismatch(false);
+        s.clear_mismatch_after_verified_unlock(&verified);
         // The server reports this epoch as current; local work must be sealed under it.
-        if s.client
-            .key_status()
-            .map_err(core_error)?
-            .active_epoch
-            .is_some_and(|active| active < epoch)
-        {
-            s.client.activate_epoch(epoch).map_err(core_error)?;
-        }
+        s.activate_epoch_if_newer(epoch)?;
         let cache = s
             .client
             .export_native_key_cache(epoch)
@@ -2438,7 +2435,7 @@ async fn unlock_with(
     .await?;
     let binding = session.binding.clone();
     state.update_config(|config| config.add_cached_epoch(&binding, epoch))?;
-    session.set_security_status(|status| status.vault = Some(VaultSummary { epoch, fingerprint }));
+    session.publish_vault_summary(VaultSummary { epoch, fingerprint });
     // The renderer refreshes only on state events; the claim path notifies before this unlock.
     session.notify();
     session.request_work();
@@ -8276,6 +8273,8 @@ pub fn run() {
             connectors::connector_accounts,
             connectors::connector_logout,
             plugins::commands::plugins_list,
+            plugins::commands::plugins_developer_folders_status,
+            plugins::commands::plugins_set_developer_folders,
             plugins::commands::plugin_pick_package,
             plugins::commands::plugin_install,
             plugins::commands::plugin_resolve_link,

@@ -14,6 +14,7 @@ rust_shared:
   - 'crates/hosted-client/**'
   - 'crates/egress-policy/**'
   - 'crates/worker-custody/**'
+  - 'crates/plugin-identity/**'
 
 rust_mobile:
   - 'crates/mobile-bindings/**'
@@ -29,6 +30,7 @@ rust_desktop:
 
 rust_browser:
   - 'crates/browser-bindings/**'
+  - 'crates/plugin-browser/**'
 
 rust_server:
   - 'services/server/**'
@@ -131,6 +133,8 @@ unclassified:
   - '!crates/hosted-client/**'
   - '!crates/egress-policy/**'
   - '!crates/worker-custody/**'
+  - '!crates/plugin-identity/**'
+  - '!crates/plugin-browser/**'
   - '!crates/mobile-bindings/**'
   - '!crates/desktop-api/**'
   - '!crates/tauri-command-manifest/**'
@@ -139,6 +143,7 @@ unclassified:
   - '!crates/plugin-runtime/**'
   - '!crates/plugin-signature/**'
   - '!crates/browser-bindings/**'
+  - '!crates/plugin-browser/**'
   - '!crates/hosted-onboarding/**'
   - '!crates/tester-crypto/**'
   - '!services/server/**'

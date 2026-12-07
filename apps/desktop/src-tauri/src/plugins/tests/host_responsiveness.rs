@@ -14,6 +14,7 @@ use peppy_plugin_api::{
 };
 
 use crate::plugins::lifecycle::{Activation, Host};
+use crate::plugins::links::tests::{plugin_zip_with_main, test_public_key, test_signature};
 use crate::secure_store::MemoryStore;
 use crate::tests::{fixture_at, open, unlock, Fixture};
 
@@ -58,20 +59,15 @@ fn vault() -> Vault {
 
 /// Installs one plugin with a single `inbox` view through the host's own preview and install.
 fn install(vault: &Vault, id: &str, main: &str) {
-    let package = vault.fixture.dir.path().join(format!("package-{id}"));
-    fs::create_dir_all(&package).expect("package folder");
-    fs::write(
-        package.join("peppy-plugin.json"),
-        format!(
-            r#"{{"id":"{id}","name":"{id}","version":"1.0.0","apiVersion":1,"main":"main.js","permissions":[],"origins":[],"contributes":{{"views":[{{"id":"inbox","title":"Inbox"}}]}}}}"#
-        ),
-    )
-    .expect("manifest");
-    fs::write(package.join("main.js"), main).expect("main");
+    let package = vault.fixture.dir.path().join(format!("package-{id}.zip"));
+    let bytes = plugin_zip_with_main(id, "1.0.0", main);
+    fs::write(&package, &bytes).expect("package");
+    fs::write(package.with_extension("zip.sig"), test_signature(&bytes, 1)).expect("signature");
+    fs::write(package.with_extension("zip.pub"), test_public_key(1)).expect("publisher");
     let ticket = vault.host.picker_ticket(&vault.activation).expect("ticket");
     let preview = vault
         .host
-        .preview(&vault.activation, ticket, &package, false)
+        .preview(&vault.activation, ticket, &package, true)
         .expect("preview");
     vault
         .host

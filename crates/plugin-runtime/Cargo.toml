@@ -6,6 +6,9 @@ rust-version.workspace = true
 publish = false
 license.workspace = true
 
+[features]
+browser-engine = []
+
 [dependencies]
 peppy-plugin-api.workspace = true
 rand.workspace = true

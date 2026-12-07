@@ -28,6 +28,144 @@ const mockRoster = (roster: unknown) => vi.spyOn(bridge, "list_devices").mockRes
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 describe("ConnectedAppsSettings", () => {
+  it.each([false, true])("shows hosted reconnecting without account actions when workerReachable is %s", async workerReachable => {
+    mockRoster(ownerRoster);
+    const status = vi.spyOn(bridge, "connectors_status").mockResolvedValue({
+      ...readyStatus, workerReachable, status: "unavailable", networks: workerReachable ? readyStatus.networks : [], registered: true,
+    });
+    vi.spyOn(bridge, "connector_accounts").mockResolvedValue(accounts);
+    renderCard({ hosted: true });
+    expect(await screen.findByText(/connected apps are reconnecting/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /add account/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Turn off connected apps" })).toBeEnabled();
+    status.mockResolvedValue(readyStatus);
+    fireEvent.click(screen.getByRole("button", { name: "Refresh connected apps" }));
+    expect(await screen.findByRole("button", { name: /add account/i })).toBeEnabled();
+  });
+
+  it("clears refresh busy after a poll starts during revoke and permits another refresh", async () => {
+    mockRoster(ownerRoster);
+    const reconnectingStatus = { ...readyStatus, status: "unavailable" as const, workerReachable: false };
+    let resolvePoll!: (value: ConnectorsStatusView) => void;
+    let resolveDisable!: (value: ConnectorsStatusView) => void;
+    const status = vi.spyOn(bridge, "connectors_status").mockResolvedValueOnce(reconnectingStatus)
+      .mockImplementationOnce(() => new Promise(resolve => { resolvePoll = resolve; }))
+      .mockResolvedValue({ ...readyStatus, enabled: false });
+    vi.spyOn(bridge, "connector_accounts").mockResolvedValue(accounts);
+    vi.spyOn(bridge, "connector_disable").mockImplementation(() => new Promise(resolve => { resolveDisable = resolve; }));
+    vi.useFakeTimers();
+    try {
+      renderCard({ hosted: true });
+      await act(async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); });
+      fireEvent.click(screen.getByRole("button", { name: "Turn off connected apps" }));
+      fireEvent.click(screen.getByRole("button", { name: "Turn off" }));
+      await act(async () => { vi.advanceTimersByTime(5000); });
+      expect(status).toHaveBeenCalledTimes(2);
+      await act(async () => { resolveDisable({ ...readyStatus, enabled: false }); });
+      const refresh = screen.getByRole("button", { name: "Refresh connected apps" });
+      expect(refresh).not.toHaveAttribute("aria-disabled", "true");
+      fireEvent.click(refresh);
+      await act(async () => { await Promise.resolve(); });
+      expect(status).toHaveBeenCalledTimes(3);
+      await act(async () => { resolvePoll(reconnectingStatus); });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("shows reconnecting before setup and recovers without asking for a QR", async () => {
+    mockRoster(ownerRoster);
+    const status = vi.spyOn(bridge, "connectors_status").mockResolvedValue({ ...readyStatus, workerReachable: false, status: "unavailable", networks: [], registered: false });
+    vi.spyOn(bridge, "connector_accounts").mockResolvedValue({ accounts: [] });
+    const { container } = renderCard({ hosted: true });
+    expect(await screen.findByText(/connected apps are reconnecting/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Finish setup" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Turn off connected apps" })).toBeEnabled();
+    status.mockResolvedValue(readyStatus);
+    fireEvent.click(screen.getByRole("button", { name: "Refresh connected apps" }));
+    await waitFor(() => expect(container.querySelector("#settings-connected-apps")).toHaveAttribute("data-connector-state", "ready"));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("does not restore a pre-revoke status when its reply arrives late", async () => {
+    mockRoster(ownerRoster);
+    let resolveOld!: (value: ConnectorsStatusView) => void;
+    vi.spyOn(bridge, "connectors_status").mockResolvedValueOnce(readyStatus).mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve; }));
+    vi.spyOn(bridge, "connector_accounts").mockResolvedValue(accounts);
+    vi.spyOn(bridge, "connector_disable").mockResolvedValue({ ...readyStatus, enabled: false, registered: false });
+    renderCard({ hosted: true });
+    await screen.findByRole("button", { name: "Turn off connected apps" });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh connected apps" }));
+    fireEvent.click(screen.getByRole("button", { name: "Turn off connected apps" }));
+    expect(screen.getByRole("dialog")).not.toHaveTextContent(/signs out/i);
+    fireEvent.click(screen.getByRole("button", { name: "Turn off" }));
+    expect(await screen.findByText(/provider cleanup may still be pending/i)).toBeInTheDocument();
+    await act(async () => { resolveOld(readyStatus); });
+    expect(screen.queryByRole("button", { name: "Turn off connected apps" })).not.toBeInTheDocument();
+    expect(screen.getByText(/Linked devices/i)).toBeInTheDocument();
+  });
+  it("discloses hosted custody and keeps the capacity refusal in the consent dialog", async () => {
+    mockRoster(ownerRoster);
+    vi.spyOn(bridge, "connectors_status").mockResolvedValue({ ...readyStatus, enabled: false });
+    const enable = vi.spyOn(bridge, "connector_enable").mockRejectedValue(Object.assign(new Error("full"), { code: "connector_at_capacity" }));
+    const openPolicy = vi.spyOn(bridge, "open_external_url").mockResolvedValue(undefined);
+    renderCard({ hosted: true });
+    fireEvent.click(await screen.findByRole("button", { name: "Turn on" }));
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveTextContent(/Peppy's connector runs on Peppy's servers/);
+    expect(dialog).toHaveTextContent(/whole vault/);
+    fireEvent.click(screen.getByRole("button", { name: /privacy policy/i }));
+    expect(openPolicy).toHaveBeenCalledWith("https://peppy.pro/privacy");
+    const checkbox = screen.getByRole("checkbox", { name: /Peppy's connector can decrypt my whole vault/i });
+    expect(screen.getByRole("button", { name: "Turn on connected apps" })).toBeDisabled();
+    fireEvent.click(checkbox);
+    fireEvent.click(screen.getByRole("button", { name: "Turn on connected apps" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Connected apps are full right now");
+    expect(enable).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+  });
+
+  it("offers revoke and a pending explanation for an unavailable hosted enrollment", async () => {
+    mockRoster(ownerRoster);
+    vi.spyOn(bridge, "connectors_status").mockResolvedValue({ ...readyStatus, available: false, workerReachable: false, status: "unavailable" });
+    vi.spyOn(bridge, "connector_accounts").mockRejectedValue(new Error("offline"));
+    const disable = vi.spyOn(bridge, "connector_disable").mockResolvedValue({ ...readyStatus, available: false, enabled: false });
+    renderCard({ hosted: true, accountReadOnly: true });
+    fireEvent.click(await screen.findByRole("button", { name: "Turn off connected apps" }));
+    expect(screen.getByText(/reconnecting/i)).toBeInTheDocument();
+    expect(screen.queryByText(/server isn't set up/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /sign in again/i })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Turn off" }));
+    await waitFor(() => expect(disable).toHaveBeenCalledTimes(1));
+  });
+  it("names Peppy as the hosted connector operator and discloses vault access in help", async () => {
+    mockRoster(ownerRoster);
+    vi.spyOn(bridge, "connectors_status").mockResolvedValue({ ...readyStatus, enabled: false });
+    renderCard({ hosted: true });
+    expect(await screen.findByText("Connector by Peppy")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "About connected apps" }));
+    expect(screen.getByRole("dialog")).toHaveTextContent(/whole vault/i);
+  });
+  it("treats an unreachable hosted worker as reconnecting without overwriting credential failures", async () => {
+    mockRoster(ownerRoster);
+    vi.spyOn(bridge, "connectors_status").mockResolvedValue({ ...readyStatus, workerReachable: false, status: "unavailable" });
+    vi.spyOn(bridge, "connector_accounts").mockResolvedValue(accounts);
+    const { container } = renderCard({ hosted: true });
+    await screen.findByText("Alex Rivera");
+    expect(container.querySelector("#connected-account-whatsapp-wa-alex")).toHaveAttribute("data-account-state", "connecting");
+    expect(container.querySelector("#connected-account-whatsapp-wa-rivera-bakery [data-account-signin-again]")).toBeInTheDocument();
+  });
+  it("polls reconnecting accounts without offering sign-in again", async () => {
+    mockRoster(ownerRoster);
+    const status = vi.spyOn(bridge, "connectors_status").mockResolvedValue(readyStatus);
+    vi.spyOn(bridge, "connector_accounts").mockResolvedValue({ accounts: [
+      { network: "whatsapp", accountId: "wa-alex", displayName: "Alex Rivera", state: "connecting" },
+    ] });
+    const { container } = renderCard();
+    await screen.findByRole("button", { name: "Sign out Alex Rivera from WhatsApp" });
+    expect(container.querySelector("[data-account-signin-again]")).toBeNull();
+    expect(screen.getByText("Reconnecting")).toBeInTheDocument();
+    await waitFor(() => expect(status.mock.calls.length).toBeGreaterThan(1), { timeout: 6500 });
+  }, 8000);
   it("offers explicit setup for an enabled connector without an applied registration", async () => {
     mockRoster(ownerRoster);
     vi.spyOn(bridge, "connectors_status").mockResolvedValue({ ...readyStatus, registered: false });
@@ -461,6 +599,7 @@ describe("ConnectedAppsSettings", () => {
     await waitFor(() => expect(container.querySelector("#connected-apps-setup")).not.toBeNull());
 
     fireEvent.click(container.querySelector("#connected-apps-setup")!);
+    expect(screen.getByRole("dialog")).toHaveTextContent("This server at https://peppy.rivera.home will be able to decrypt this vault");
     const enableButton = document.getElementById("connector-custody-consent-enable") as HTMLButtonElement;
     expect(enableButton.disabled).toBe(true);
     fireEvent.click(document.getElementById("connector-custody-consent-check")!);

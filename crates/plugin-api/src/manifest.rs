@@ -127,23 +127,6 @@ pub struct PluginManifest {
     pub contributes: Contributions,
 }
 
-/// Reverse-DNS id: at least two labels, 3–100 characters, each label `^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`.
-fn plugin_id(id: &str) -> bool {
-    let labels: Vec<&str> = id.split('.').collect();
-    text(id, 3, 100)
-        && labels.len() >= 2
-        && labels.iter().all(|label| {
-            let bytes = label.as_bytes();
-            !bytes.is_empty()
-                && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
-                && (bytes[bytes.len() - 1].is_ascii_lowercase()
-                    || bytes[bytes.len() - 1].is_ascii_digit())
-                && bytes
-                    .iter()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
-        })
-}
-
 fn validate_contribution_list(
     items: &[Contribution],
     max_count: usize,
@@ -164,7 +147,10 @@ fn validate_contribution_list(
 
 /// Checks every manifest limit in spec §4 and `contracts-plugins.md` §1.
 pub fn validate_manifest(manifest: &PluginManifest) -> Result<(), String> {
-    require(plugin_id(&manifest.id), "invalid plugin id")?;
+    require(
+        peppy_plugin_identity::valid_plugin_id(&manifest.id),
+        "invalid plugin id",
+    )?;
     require(text(&manifest.name, 1, 48), "invalid plugin name")?;
     require(text(&manifest.version, 1, MAX_STRING), "invalid version")?;
     require(

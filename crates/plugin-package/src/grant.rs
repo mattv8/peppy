@@ -61,6 +61,14 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<crate::link::PluginLink>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub developer_folder: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) registry: Option<crate::registry::RegistryGrant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mac: Option<String>,
 }
 
@@ -89,6 +97,10 @@ impl Record {
             record_version,
             install_id: None,
             link: None,
+            signer: None,
+            archive_digest: None,
+            developer_folder: None,
+            registry: None,
             mac: None,
         }
     }
@@ -368,6 +380,10 @@ mod tests {
             record_version: 1,
             install_id: None,
             link: None,
+            signer: None,
+            archive_digest: None,
+            developer_folder: None,
+            registry: None,
             mac: None,
         }
     }

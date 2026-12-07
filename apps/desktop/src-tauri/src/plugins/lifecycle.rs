@@ -11,7 +11,7 @@ use super::broker::{Broker, Identity, InstanceSpec};
 use super::commands::check_admission;
 use super::data_source::{PluginDataSource, SessionDataSource};
 use super::dto::PluginSafeMessage;
-use super::links::{self, LinkClient, LinkError, ResolvedRelease, Staged};
+use super::links::{self, LinkClient, LinkError, ResolvedRelease, SigningMetadata, Staged};
 use super::storage::{self, PluginStorage};
 use super::updates::{self, Available, UpdateState};
 use crate::distribution::Distribution;
@@ -27,13 +27,14 @@ use peppy_plugin_api::{
 };
 use peppy_plugin_api::{InstallKind, InstallLink, PluginSource, PluginUpdate};
 use peppy_plugin_package::{
-    iso_utc, GitHubLink, GrantFreshness, InstallSource, InstalledEntry, PackageError, PackageFile,
-    PluginLink, PluginStore,
+    iso_utc, GitHubLink, GrantFreshness, InstallSource, InstalledEntry, InstalledProvenance,
+    PackageError, PackageFile, PluginLink, PluginStore,
 };
 use peppy_plugin_runtime::{PluginSandbox, RuntimeFailure, SandboxSpec};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -52,6 +53,7 @@ pub(crate) const CHANGED_EVENT: &str = "peppy://plugins-changed";
 const MAX_REQUEST_ID_CHARS: usize = 64;
 /// Most link requests in flight at once, across every plugin.
 const MAX_ACTIVE_DOWNLOADS: usize = 4;
+const MAX_PACKAGE_BYTES: u64 = 128 * 1024 * 1024;
 /// Cancels remembered for requests that had not reserved their id yet, and how long each lasts.
 const EARLY_CANCEL_LIMIT: usize = 16;
 const EARLY_CANCEL_MS: u64 = 60_000;
@@ -137,11 +139,47 @@ pub(crate) struct InstallTicket {
     /// The installed canonical source when the ticket was made, or `None` for a folder or ZIP or a
     /// new install. The approval shows it, and the commit refuses a different one.
     source_before: Option<String>,
+    had_previous: bool,
     /// Whether the source the install records keeps update checks on.
     source_checks: bool,
+    signer_before: Option<String>,
+    signer: String,
+    developer_epoch: Option<u64>,
+    downgrade_from: Option<String>,
+    downgrade_authority: Option<DowngradeAuthority>,
 }
 
 pub(crate) struct AuthorizedInstall(InstallTicket);
+
+#[derive(PartialEq, Eq)]
+struct DowngradeAuthority {
+    active_epoch: u32,
+    vault: Option<crate::session::VaultSummary>,
+}
+
+/// Call only while holding the session's read-authority gate.
+fn downgrade_authority(session: &Session) -> BridgeResult<DowngradeAuthority> {
+    if !is_live(session) {
+        return Err(stale_plugin());
+    }
+    let keys = session.client.key_status().map_err(core_error)?;
+    let vault = session
+        .status
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .vault
+        .clone();
+    if !matches!(
+        crate::session::encryption_state(session.profile_mismatched(), vault.as_ref(), &keys).0,
+        crate::session::EncryptionState::Unlocked { .. }
+    ) {
+        return Err(stale_plugin());
+    }
+    Ok(DowngradeAuthority {
+        active_epoch: keys.active_epoch.ok_or_else(stale_plugin)?,
+        vault,
+    })
+}
 
 fn safe_dialog_text(value: &str) -> String {
     value.chars().map(|c| {
@@ -153,18 +191,76 @@ fn safe_dialog_text(value: &str) -> String {
     }).collect()
 }
 
-fn approval_message(preview: &InstallPreview, change: Option<&SourceChange>) -> String {
-    use peppy_plugin_api::Permission;
-    fn permission_text(permission: &Permission) -> &'static str {
-        match permission {
-            Permission::ConversationsList => "List conversations",
-            Permission::MessagesReadOpen => "Read the open conversation",
-            Permission::MessagesReadAll => "Read all conversations",
-            Permission::ContactsRead => "Read contacts",
-            Permission::MediaRead => "Read media",
-            Permission::Storage => "Store plugin data",
+fn read_regular_bounded(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+    use cap_std::fs::{Dir, OpenOptions};
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("invalid file name"))?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let directory = Dir::open_ambient_dir(parent, cap_std::ambient_authority())?;
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        // O_NONBLOCK on the supported Unix desktop targets, to reject FIFOs without waiting.
+        #[cfg(target_os = "macos")]
+        const NONBLOCK: i32 = 0x0004;
+        #[cfg(target_os = "linux")]
+        const NONBLOCK: i32 = 0x0800;
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        return Err(std::io::Error::other("unsupported Unix target"));
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        options.custom_flags(NONBLOCK);
+    }
+    let file = directory.open_with(name, &options)?.into_std();
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > limit {
+        return Err(std::io::Error::other("not a bounded regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 {
+            return Err(std::io::Error::other("hard-linked file"));
         }
     }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(std::io::Error::other("file exceeds limit"));
+    }
+    Ok(bytes)
+}
+
+fn read_bounded(path: &Path, limit: u64) -> BridgeResult<Vec<u8>> {
+    read_regular_bounded(path, limit)
+        .map_err(|_| BridgeError::new("plugin-invalid-package", "The plugin package is not valid."))
+}
+
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn permission_text(permission: &peppy_plugin_api::Permission) -> &'static str {
+    use peppy_plugin_api::Permission;
+    match permission {
+        Permission::ConversationsList => "List conversations",
+        Permission::MessagesReadOpen => "Read the open conversation",
+        Permission::MessagesReadAll => "Read all conversations",
+        Permission::ContactsRead => "Read contacts",
+        Permission::MediaRead => "Read media",
+        Permission::Storage => "Store plugin data",
+    }
+}
+
+fn approval_message(preview: &InstallPreview, change: Option<&SourceChange>) -> String {
     let mut access: Vec<String> = preview
         .added
         .permissions
@@ -223,22 +319,114 @@ impl InstallTicket {
         if !self.preview.requires_approval {
             return self.resolve_confirmation(true);
         }
+        let message = self.confirmation_message();
         let accepted = crate::dialogs::confirm(
             app,
             "Approve plugin access",
-            &approval_message(&self.preview, self.source_change().as_ref()),
-            "Approve",
+            &message,
+            self.confirmation_action(),
         )
         .await?;
         self.resolve_confirmation(accepted)
+    }
+
+    fn confirmation_action(&self) -> &'static str {
+        if self.downgrade_from.is_some() {
+            "Use older version"
+        } else {
+            "Approve"
+        }
+    }
+
+    fn confirmation_message(&self) -> String {
+        if self.developer_epoch.is_some() {
+            let source = self
+                .source_before
+                .as_deref()
+                .map_or_else(String::new, |url| {
+                    format!(
+                    "\n\nThe developer folder removes the update link {} and its update checks.",
+                    safe_dialog_text(url)
+                )
+                });
+            return format!(
+                "{}\n\nUnsigned developer folder: Peppy cannot verify its publisher.{}",
+                approval_message(&self.preview, self.source_change().as_ref()),
+                source
+            );
+        }
+        let change = self.source_change();
+        let source = if change.is_some() {
+            String::new()
+        } else {
+            let future = |url: &str| {
+                if self.source_checks {
+                    format!("Future updates will come from {url}.")
+                } else {
+                    format!("Future updates will come from {url}, but update checks for this plugin stay off.")
+                }
+            };
+            match (&self.preview.link, &self.source_before) {
+                (Some(link), _) => {
+                    let url = safe_dialog_text(&link.url);
+                    let heading = if self.had_previous {
+                        "Source (unchanged):"
+                    } else {
+                        "Source:"
+                    };
+                    format!("\n\n{heading}\nGitHub link {url}\n{}", future(&url))
+                }
+                (None, Some(url)) => {
+                    let url = safe_dialog_text(url);
+                    let replacement = if self.source_checks {
+                        " An update from that link replaces these files."
+                    } else {
+                        ""
+                    };
+                    format!("\n\nSource:\nZIP file on this computer\nKeeps the update link {url}\n{}{replacement}", future(&url))
+                }
+                (None, None) => {
+                    "\n\nSource:\nZIP file on this computer. No update link.".to_owned()
+                }
+            }
+        };
+        let downgrade = self
+            .downgrade_from
+            .as_deref()
+            .map_or_else(String::new, |current| {
+                let mut removed: Vec<String> = self.preview.removed.permissions.iter()
+                    .map(|permission| permission_text(permission).to_owned())
+                    .collect();
+                removed.extend(self.preview.removed.origins.iter().map(|origin| {
+                    format!("Connect to {}", safe_dialog_text(origin))
+                }));
+                let removed = if removed.is_empty() { "None".to_owned() } else { removed.join("\n") };
+                format!(
+                "\n\nVersion: {} → {} (older)\nThis replaces version {} with the older version {}.\n\nRemoved access:\n{}",
+                safe_dialog_text(current),
+                safe_dialog_text(&self.preview.manifest.version),
+                safe_dialog_text(current),
+                safe_dialog_text(&self.preview.manifest.version),
+                removed,
+            )
+            });
+        format!(
+            "{}{}{}\n\nPrevious signer: {}\nNew signer: {}",
+            approval_message(&self.preview, change.as_ref()),
+            source,
+            downgrade,
+            self.signer_before.as_deref().unwrap_or("None"),
+            self.signer,
+        )
     }
 
     /// The source switch the approval must show: the installed source (or a folder or ZIP) changes
     /// to a different link for an installed plugin.
     fn source_change(&self) -> Option<SourceChange> {
         let link = self.preview.link.as_ref()?;
-        if self.preview.kind == InstallKind::New
-            || self.source_before.as_deref() == Some(link.url.as_str())
+        if !self.had_previous
+            || (self.preview.kind != InstallKind::New
+                && self.source_before.as_deref() == Some(link.url.as_str()))
         {
             return None;
         }
@@ -278,6 +466,10 @@ struct HostState {
     test_data: Option<Arc<dyn PluginDataSource>>,
     /// Counts teardowns. An admission or ticket is valid only for the generation it captured.
     generation: u64,
+    developer_folders: bool,
+    developer_epoch: u64,
+    developer_previews: BTreeMap<String, u64>,
+    downgrade_previews: BTreeMap<String, DowngradeAuthority>,
     session: Option<Weak<Session>>,
     keys: Option<Keys>,
     broker: Option<Arc<Broker>>,
@@ -319,6 +511,7 @@ enum Slot {
 #[derive(Clone)]
 struct Running {
     instance: u64,
+    developer: bool,
     identity: Identity,
     sandbox: Arc<PluginSandbox>,
     files: Arc<Vec<PackageFile>>,
@@ -527,23 +720,31 @@ async fn cancellable<T>(token: &CancellationToken, work: impl Future<Output = T>
 
 /// Attaches a link to a preview. A different link, or a folder or ZIP source, for an installed id
 /// is a source switch: it is an update that needs approval, so the approval shows the switch.
-fn mark_link(store: &PluginStore, preview: &mut InstallPreview, link: InstallLink) {
+fn mark_link(
+    store: &PluginStore,
+    preview: &mut InstallPreview,
+    link: InstallLink,
+) -> BridgeResult<()> {
     let previous = store
-        .link(&preview.manifest.id)
-        .ok()
-        .flatten()
-        .map(|previous| previous.url);
-    let switches =
-        preview.kind != InstallKind::New && previous.as_deref() != Some(link.url.as_str());
+        .pending_previous_identity(&preview.preview_id)
+        .map_err(package_error)?;
+    let previous_url = previous
+        .as_ref()
+        .and_then(|(_, source)| source.as_ref())
+        .map(|source| source.url.as_str());
+    let switches = previous.is_some() && previous_url != Some(link.url.as_str());
     // The store reports `same` only for an identical tree, so a switch from `same` changes nothing
     // but the recorded source.
     let record_only = switches && preview.kind == InstallKind::Same;
     if switches {
-        preview.kind = InstallKind::Update;
+        if preview.kind != InstallKind::New {
+            preview.kind = InstallKind::Update;
+        }
         preview.requires_approval = true;
     }
     preview.source_change_only = record_only.then_some(true);
     preview.link = Some(link);
+    Ok(())
 }
 
 /// The newer release a cached check offers for a link, while its checks are on and the check was
@@ -872,6 +1073,108 @@ impl Host {
         self.with_host(activation, |state| Ok(state.generation))
     }
 
+    pub(crate) fn developer_folders_status(&self, activation: &Activation) -> BridgeResult<bool> {
+        self.with_host(activation, |state| Ok(state.developer_folders))
+    }
+
+    pub(crate) fn developer_setting_ticket(
+        &self,
+        activation: &Activation,
+    ) -> BridgeResult<(u64, u64)> {
+        self.with_host(activation, |state| {
+            Ok((state.generation, state.developer_epoch))
+        })
+    }
+
+    pub(crate) fn developer_picker_ticket(
+        &self,
+        activation: &Activation,
+    ) -> BridgeResult<(u64, u64)> {
+        self.with_host(activation, |state| {
+            if !state.developer_folders {
+                return Err(stale_plugin());
+            }
+            Ok((state.generation, state.developer_epoch))
+        })
+    }
+
+    pub(crate) fn finish_developer_enable(
+        &self,
+        ticket: (u64, u64),
+        accepted: bool,
+    ) -> BridgeResult<bool> {
+        let enabled = self.guarded(ticket.0, |state| {
+            if state.developer_epoch != ticket.1 {
+                return Err(stale_plugin());
+            }
+            if accepted {
+                state.developer_folders = true;
+                for id in state.enabled_ids()? {
+                    if !matches!(state.slots.get(&id), Some(Slot::Running(_)))
+                        && state.store_ref()?.load_developer_folder(&id).is_ok()
+                    {
+                        state.start(&id);
+                    }
+                }
+            }
+            Ok(state.developer_folders)
+        })?;
+        if accepted {
+            self.notify_changed();
+        }
+        Ok(enabled)
+    }
+
+    pub(crate) fn disable_developer_folders(&self, activation: &Activation) -> BridgeResult<bool> {
+        let enabled = self.with_host(activation, |state| {
+            state.developer_epoch = state
+                .developer_epoch
+                .checked_add(1)
+                .ok_or_else(unavailable)?;
+            state.developer_folders = false;
+            state.developer_previews.clear();
+            let running: Vec<String> = state
+                .slots
+                .iter()
+                .filter_map(|(id, slot)| {
+                    matches!(slot, Slot::Running(running) if running.developer)
+                        .then_some(id.clone())
+                })
+                .collect();
+            for id in running {
+                state.stop(&id);
+            }
+            Ok(false)
+        })?;
+        self.notify_changed();
+        Ok(enabled)
+    }
+
+    pub(crate) fn preview_developer_folder(
+        &self,
+        activation: &Activation,
+        ticket: (u64, u64),
+        path: &Path,
+    ) -> BridgeResult<InstallPreview> {
+        self.with_host(activation, |_| Ok(()))?;
+        self.guarded(ticket.0, |state| {
+            if !state.developer_folders || state.developer_epoch != ticket.1 {
+                return Err(stale_plugin());
+            }
+            let store = state.store.as_mut().ok_or_else(unavailable)?;
+            let preview = store
+                .preview_developer_folder(path)
+                .map_err(package_error)?;
+            state
+                .developer_previews
+                .retain(|id, _| store.pending_preview(id).is_ok());
+            state
+                .developer_previews
+                .insert(preview.preview_id.clone(), ticket.1);
+            Ok(preview)
+        })
+    }
+
     /// Runs `op` only while `ticket` is current, and re-checks it before the result leaves the
     /// lock. Nothing is published across a teardown or rebuild.
     fn guarded<T>(
@@ -912,14 +1215,65 @@ impl Host {
     ) -> BridgeResult<InstallPreview> {
         // Re-ensure, so a session that ended during the dialog is refused rather than rebuilt.
         self.with_host(activation, |_| Ok(()))?;
+        self.guarded(ticket, |_| Ok(()))?;
+        if !zip {
+            return Err(BridgeError::new(
+                "plugin-invalid-package",
+                "The plugin package is not valid.",
+            ));
+        }
+        let bytes = read_bounded(path, MAX_PACKAGE_BYTES)?;
+        let signature = read_bounded(&sidecar(path, ".sig"), 128)?;
+        let signature = std::str::from_utf8(&signature).map_err(|_| {
+            BridgeError::new("plugin-invalid-package", "The plugin package is not valid.")
+        })?;
+        let key = match read_regular_bounded(&sidecar(path, ".pub"), 4096) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => {
+                return Err(BridgeError::new(
+                    "plugin-invalid-package",
+                    "The plugin package is not valid.",
+                ))
+            }
+        };
+        let key = match key.as_deref() {
+            Some(bytes) => std::str::from_utf8(bytes).map_err(|_| {
+                BridgeError::new("plugin-invalid-package", "The plugin package is not valid.")
+            })?,
+            None => peppy_plugin_signature::PEPPY_PUBLISHER_KEY_PEM,
+        };
         self.guarded(ticket, |state| {
-            let store = state.store_mut()?;
-            let preview = if zip {
-                store.preview_zip(path)
-            } else {
-                store.preview_folder(path)
+            let (preview, downgrade) = {
+                let store = state.store_mut()?;
+                let preview = store
+                    .preview_signed_local_zip(&bytes, key, signature)
+                    .map_err(package_error)?;
+                let downgrade = store
+                    .pending_downgrade_from(&preview.preview_id)
+                    .map_err(package_error)?
+                    .is_some();
+                (preview, downgrade)
             };
-            preview.map_err(package_error)
+            if downgrade {
+                let session = state
+                    .session
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .ok_or_else(stale_plugin)?;
+                let _gate = session
+                    .try_lock_read_authority()
+                    .map_err(|_| stale_plugin())?;
+                let authority = downgrade_authority(&session)?;
+                let store = state.store.as_ref().ok_or_else(unavailable)?;
+                state
+                    .downgrade_previews
+                    .retain(|id, _| store.pending_preview(id).is_ok());
+                state
+                    .downgrade_previews
+                    .insert(preview.preview_id.clone(), authority);
+            }
+            Ok(preview)
         })
     }
 
@@ -934,11 +1288,61 @@ impl Host {
                 .pending_preview(preview_id)
                 .map_err(package_error)?;
             if let Some(link) = state.preview_links.get(preview_id).cloned() {
-                mark_link(state.store_ref()?, &mut preview, link);
+                mark_link(state.store_ref()?, &mut preview, link)?;
             }
-            let previous = state.store_ref()?.link(&preview.manifest.id).ok().flatten();
+            let previous_identity = state
+                .store_ref()?
+                .pending_previous_identity(preview_id)
+                .map_err(package_error)?;
+            let had_previous = previous_identity.is_some();
+            let (signer_before, previous) = previous_identity.unwrap_or_default();
             let source_checks = previous.as_ref().is_none_or(|link| link.check_updates);
             let source_before = previous.map(|link| link.url);
+            let signer = state
+                .store_ref()?
+                .pending_signer(preview_id)
+                .map_err(package_error)?;
+            let downgrade_from = state
+                .store_ref()?
+                .pending_downgrade_from(preview_id)
+                .map_err(package_error)?;
+            let downgrade_authority = if downgrade_from.is_some() {
+                let session = state
+                    .session
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .ok_or_else(stale_plugin)?;
+                let _gate = session
+                    .try_lock_read_authority()
+                    .map_err(|_| stale_plugin())?;
+                let current = downgrade_authority(&session)?;
+                let issued = state
+                    .downgrade_previews
+                    .remove(preview_id)
+                    .ok_or_else(stale_plugin)?;
+                if current != issued {
+                    return Err(stale_plugin());
+                }
+                Some(issued)
+            } else {
+                None
+            };
+            let developer_epoch = if signer.is_none() {
+                let epoch = state.developer_previews.get(preview_id).copied();
+                if !state.developer_folders || epoch != Some(state.developer_epoch) {
+                    return Err(package_error(PackageError::PreviewExpired));
+                }
+                epoch
+            } else {
+                None
+            };
+            if downgrade_from.is_some()
+                || developer_epoch.is_some()
+                || signer_before.as_deref() != signer.as_deref()
+            {
+                preview.requires_approval = true;
+            }
+            let signer = signer.unwrap_or_default();
             let store = state.store.as_ref().ok_or_else(unavailable)?;
             state
                 .reserved_previews
@@ -950,7 +1354,13 @@ impl Host {
                 generation: state.generation,
                 preview,
                 source_before,
+                had_previous,
                 source_checks,
+                signer_before,
+                signer,
+                developer_epoch,
+                downgrade_from,
+                downgrade_authority,
             })
         })
     }
@@ -961,6 +1371,14 @@ impl Host {
     ) -> BridgeResult<PluginSummary> {
         let ticket = approval.0;
         self.guarded(ticket.generation, |state| {
+            if let Some(epoch) = ticket.developer_epoch {
+                if !state.developer_folders
+                    || state.developer_epoch != epoch
+                    || state.developer_previews.remove(&ticket.preview.preview_id) != Some(epoch)
+                {
+                    return Err(stale_plugin());
+                }
+            }
             let session = state
                 .session
                 .as_ref()
@@ -972,33 +1390,38 @@ impl Host {
             if !is_live(&session) {
                 return Err(stale_plugin());
             }
+            if let Some(expected) = &ticket.downgrade_authority {
+                if &downgrade_authority(&session)? != expected {
+                    return Err(stale_plugin());
+                }
+            }
             let id = &ticket.preview.manifest.id;
             let mut retired = false;
             let store = state.store.as_mut().ok_or_else(unavailable)?;
-            // The source the approval named must still be the installed one.
-            let previous = store.link(id).ok().flatten();
-            if previous.as_ref().map(|link| link.url.clone()) != ticket.source_before {
-                return Err(stale_plugin());
-            }
-            let switched = ticket.preview.link.as_ref().is_some_and(|link| {
-                previous
-                    .as_ref()
-                    .is_none_or(|previous| previous.url != link.url)
+            // The store transaction rejects changes to the authenticated preview baseline.
+            let previous = ticket.source_before.as_ref().map(|url| PluginLink {
+                url: url.clone(),
+                check_updates: ticket.source_checks,
             });
             let source = install_source(&ticket.preview, previous.as_ref());
             let slots = &mut state.slots;
             let broker = &state.broker;
-            let entry = store
-                .install_with_source(&ticket.preview.preview_id, source, || {
-                    retired = true;
-                    if let Some(Slot::Running(running)) = slots.remove(id) {
-                        if let Some(broker) = broker {
-                            broker.retire(running.instance);
-                        }
+            let before_write = || {
+                retired = true;
+                if let Some(Slot::Running(running)) = slots.remove(id) {
+                    if let Some(broker) = broker {
+                        broker.retire(running.instance);
                     }
-                })
-                .map_err(package_error)?;
-            if switched {
+                }
+            };
+            let entry = if ticket.downgrade_from.is_some() {
+                store.install_approved_local_downgrade(&ticket.preview.preview_id, before_write)
+            } else {
+                store.install_with_source(&ticket.preview.preview_id, source, before_write)
+            }
+            .map_err(package_error)?;
+            if previous.as_ref().map(|link| &link.url) != entry.link.as_ref().map(|link| &link.url)
+            {
                 state.cancel_automatic(id);
                 // The cache of the previous source is never used again.
                 if let Some(cache) = state.updates.as_mut() {
@@ -1517,6 +1940,20 @@ impl Host {
         dir: &Path,
         resolved: Resolved,
     ) -> BridgeResult<Option<InstallPreview>> {
+        let metadata = match client
+            .signing_metadata(&resolved.link, &resolved.release, true, &download.token)
+            .await
+        {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                client
+                    .signing_metadata(&resolved.link, &resolved.release, false, &download.token)
+                    .await?
+            }
+        };
+        let Some(metadata) = metadata else {
+            return Ok(None);
+        };
         let staged = Staged::new(dir);
         if !client
             .download(&resolved.release, staged.path(), &download.token)
@@ -1526,7 +1963,7 @@ impl Host {
         }
         let path = staged.path().to_path_buf();
         let host = self.this.upgrade().ok_or_else(unavailable)?;
-        blocking(move || host.link_preview(resolved, &path)).await
+        blocking(move || host.link_preview(resolved, &path, metadata)).await
     }
 
     /// Previews a staged release and attaches its link. It never writes the sealed record: a source
@@ -1538,6 +1975,7 @@ impl Host {
         &self,
         resolved: Resolved,
         path: &Path,
+        metadata: SigningMetadata,
     ) -> BridgeResult<Option<InstallPreview>> {
         let Resolved {
             ticket,
@@ -1558,7 +1996,14 @@ impl Host {
             if token.is_cancelled() {
                 return Ok(None);
             }
-            let mut preview = store.preview_zip(path).map_err(package_error)?;
+            let bytes = read_bounded(path, MAX_PACKAGE_BYTES)?;
+            let key = metadata
+                .publisher_pem
+                .as_deref()
+                .unwrap_or(peppy_plugin_signature::PEPPY_PUBLISHER_KEY_PEM);
+            let mut preview = store
+                .preview_signed_zip(&bytes, key, &metadata.signature)
+                .map_err(package_error)?;
             let id = preview.manifest.id.clone();
             if update_of.as_ref().is_some_and(|expected| *expected != id) {
                 return Err(BridgeError::new(
@@ -1584,7 +2029,7 @@ impl Host {
             };
             // A preview never writes the sealed record. A source change, including a same-tree
             // file-to-link change, is marked for native approval and recorded by the commit.
-            mark_link(store, &mut preview, install.clone());
+            mark_link(store, &mut preview, install.clone())?;
             state
                 .preview_links
                 .retain(|pending, _| store.pending_preview(pending).is_ok());
@@ -1974,6 +2419,9 @@ impl HostState {
     /// generation on, so no admission made before it can publish.
     fn teardown(&mut self) {
         self.generation += 1;
+        self.developer_folders = false;
+        self.developer_previews.clear();
+        self.downgrade_previews.clear();
         if let Some(broker) = self.broker.take() {
             broker.invalidate_all();
         }
@@ -2048,7 +2496,16 @@ impl HostState {
         else {
             return Err(StartFailure::Failed);
         };
-        let installed = store.load(plugin_id).map_err(|_| StartFailure::Failed)?;
+        let (installed, developer) = match store.load_signed(plugin_id) {
+            Ok(installed) => (installed, false),
+            Err(_) if self.developer_folders => (
+                store
+                    .load_developer_folder(plugin_id)
+                    .map_err(|_| StartFailure::Failed)?,
+                true,
+            ),
+            Err(_) => return Err(StartFailure::Failed),
+        };
         let manifest = &installed.manifest;
         let main = installed
             .files
@@ -2094,6 +2551,7 @@ impl HostState {
         match sandbox.init(GENERATION, manifest, source) {
             Ok(_) => Ok(Running {
                 instance,
+                developer,
                 identity,
                 sandbox: Arc::new(sandbox),
                 files: Arc::new(installed.files),
@@ -2119,7 +2577,12 @@ impl HostState {
 
     fn summary(&self, entry: &InstalledEntry) -> PluginSummary {
         let manifest = &entry.manifest;
-        let (state, stop_reason, error_message) = if !entry.approved {
+        let unsigned = match entry.provenance {
+            InstalledProvenance::Signed => false,
+            InstalledProvenance::DeveloperFolder => !self.developer_folders,
+            InstalledProvenance::Registry | InstalledProvenance::Unsigned => true,
+        };
+        let (state, stop_reason, error_message) = if !entry.approved || unsigned {
             (PluginState::NeedsApproval, None, None)
         } else if !entry.enabled {
             (PluginState::Disabled, None, None)
@@ -2188,7 +2651,8 @@ mod tests {
     use super::super::data_source::test_support::FixtureDataSource;
     use super::super::dto::PluginSafeMessage;
     use super::super::links::tests::{
-        plugin_zip, plugin_zip_with_main, release_routes, serve, Reply, PLUGIN_MAIN,
+        plugin_zip, plugin_zip_manifest, plugin_zip_with_main, release_routes, serve,
+        test_public_key, test_signature, Reply, PLUGIN_MAIN,
     };
     use super::*;
     use crate::secure_store::MemoryStore;
@@ -2217,6 +2681,7 @@ mod tests {
             updated_at: String::new(),
             icon_data_url: None,
             link: None,
+            provenance: InstalledProvenance::Unsigned,
         };
         assert_eq!(
             HostState::default().summary(&entry).state,
@@ -2349,18 +2814,16 @@ peppy.register({
     }
 
     fn install_with(h: &Harness, main: &str, permissions: &str) {
-        let package = h.fixture.dir.path().join("package");
-        std::fs::create_dir_all(&package).unwrap();
-        std::fs::write(
-            package.join("peppy-plugin.json"),
-            format!(r#"{{"id":"com.example.race","name":"Race","version":"1.0.0","apiVersion":1,"main":"main.js","permissions":{permissions},"origins":[],"contributes":{{"views":[{{"id":"inbox","title":"Inbox"}}],"messageActions":[{{"id":"translate","title":"Translate"}}]}}}}"#),
-        )
-        .unwrap();
-        std::fs::write(package.join("main.js"), main).unwrap();
+        let package = h.fixture.dir.path().join("package.zip");
+        let manifest = format!(
+            r#"{{"id":"com.example.race","name":"Race","version":"1.0.0","apiVersion":1,"main":"main.js","permissions":{permissions},"origins":[],"contributes":{{"views":[{{"id":"inbox","title":"Inbox"}}],"messageActions":[{{"id":"translate","title":"Translate"}}]}}}}"#
+        );
+        let bytes = plugin_zip_manifest(&manifest, main);
+        write_signed_zip(&package, &bytes, 1);
         let ticket = h.host.picker_ticket(&h.activation).unwrap();
         let preview = h
             .host
-            .preview(&h.activation, ticket, &package, false)
+            .preview(&h.activation, ticket, &package, true)
             .unwrap();
         h.host.install(&h.activation, &preview.preview_id).unwrap();
     }
@@ -2518,13 +2981,13 @@ peppy.register({
     fn picker_returning_after_retirement_publishes_no_preview() {
         let h = harness();
         install(&h);
-        let package = h.fixture.dir.path().join("package");
+        let package = h.fixture.dir.path().join("package.zip");
         // The dialog opens under the current generation; the session ends while it is up.
         let ticket = h.host.picker_ticket(&h.activation).unwrap();
         h.host.retire();
         let error = h
             .host
-            .preview(&h.activation, ticket, &package, false)
+            .preview(&h.activation, ticket, &package, true)
             .unwrap_err();
         assert_eq!(error.code, "plugin-stale");
     }
@@ -2533,11 +2996,11 @@ peppy.register({
     fn install_spanning_a_teardown_publishes_nothing() {
         let h = harness();
         install(&h);
-        let package = h.fixture.dir.path().join("package");
+        let package = h.fixture.dir.path().join("package.zip");
         let ticket = h.host.picker_ticket(&h.activation).unwrap();
         let preview = h
             .host
-            .preview(&h.activation, ticket, &package, false)
+            .preview(&h.activation, ticket, &package, true)
             .unwrap();
         let (paused, release) = pause_at(&h.host, Point::Admitted);
         let result = thread::scope(|scope| {
@@ -2554,12 +3017,12 @@ peppy.register({
     fn install_tickets_are_frozen_one_use_and_generation_bound() {
         let h = harness();
         install(&h);
-        let package = h.fixture.dir.path().join("package");
+        let package = h.fixture.dir.path().join("package.zip");
         h.host.remove(&h.activation, PLUGIN).unwrap();
         let picker = h.host.picker_ticket(&h.activation).unwrap();
         let preview = h
             .host
-            .preview(&h.activation, picker, &package, false)
+            .preview(&h.activation, picker, &package, true)
             .unwrap();
         let declined = h
             .host
@@ -2582,7 +3045,7 @@ peppy.register({
 
         let preview = h
             .host
-            .preview(&h.activation, picker, &package, false)
+            .preview(&h.activation, picker, &package, true)
             .unwrap();
         let first = h
             .host
@@ -2603,7 +3066,7 @@ peppy.register({
         let picker = h.host.picker_ticket(&h.activation).unwrap();
         let same = h
             .host
-            .preview(&h.activation, picker, &package, false)
+            .preview(&h.activation, picker, &package, true)
             .unwrap();
         let no_growth = h
             .host
@@ -2617,7 +3080,7 @@ peppy.register({
         let picker = h.host.picker_ticket(&h.activation).unwrap();
         let stale = h
             .host
-            .preview(&h.activation, picker, &package, false)
+            .preview(&h.activation, picker, &package, true)
             .unwrap();
         let ticket = h
             .host
@@ -2642,11 +3105,11 @@ peppy.register({
     fn install_does_not_mutate_when_session_authority_is_busy() {
         let h = harness();
         install(&h);
-        let package = h.fixture.dir.path().join("package");
+        let package = h.fixture.dir.path().join("package.zip");
         let picker = h.host.picker_ticket(&h.activation).unwrap();
         let preview = h
             .host
-            .preview(&h.activation, picker, &package, false)
+            .preview(&h.activation, picker, &package, true)
             .unwrap();
         let ticket = h
             .host
@@ -2668,11 +3131,11 @@ peppy.register({
     fn install_ticket_is_refused_after_session_cancellation() {
         let h = harness();
         install(&h);
-        let package = h.fixture.dir.path().join("package");
+        let package = h.fixture.dir.path().join("package.zip");
         let picker = h.host.picker_ticket(&h.activation).unwrap();
         let preview = h
             .host
-            .preview(&h.activation, picker, &package, false)
+            .preview(&h.activation, picker, &package, true)
             .unwrap();
         let ticket = h
             .host
@@ -3010,10 +3473,426 @@ peppy.register({
     /// Installs a plugin ZIP from disk, as the native picker does.
     fn install_zip_file(h: &Harness, name: &str, bytes: &[u8]) {
         let path = h.fixture.dir.path().join(name);
-        std::fs::write(&path, bytes).unwrap();
+        write_signed_zip(&path, bytes, 1);
         let ticket = h.host.picker_ticket(&h.activation).unwrap();
         let preview = h.host.preview(&h.activation, ticket, &path, true).unwrap();
         h.host.install(&h.activation, &preview.preview_id).unwrap();
+    }
+
+    fn write_signed_zip(path: &Path, bytes: &[u8], seed: u8) {
+        std::fs::write(path, bytes).unwrap();
+        std::fs::write(sidecar(path, ".sig"), test_signature(bytes, seed)).unwrap();
+        std::fs::write(sidecar(path, ".pub"), test_public_key(seed)).unwrap();
+    }
+
+    #[test]
+    fn picker_rejects_unsigned_zip() {
+        let h = harness();
+        let path = h.fixture.dir.path().join("unsigned.zip");
+        std::fs::write(&path, zip_at("1.0.0")).unwrap();
+        let ticket = h.host.picker_ticket(&h.activation).unwrap();
+        assert!(h.host.preview(&h.activation, ticket, &path, true).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn picker_rejects_symlinked_signature() {
+        use std::os::unix::fs::symlink;
+        let h = harness();
+        let path = h.fixture.dir.path().join("picked.zip");
+        let bytes = zip_at("1.0.0");
+        std::fs::write(&path, &bytes).unwrap();
+        let signature = h.fixture.dir.path().join("real.sig");
+        std::fs::write(&signature, test_signature(&bytes, 1)).unwrap();
+        std::fs::write(sidecar(&path, ".pub"), test_public_key(1)).unwrap();
+        symlink(signature, sidecar(&path, ".sig")).unwrap();
+        let ticket = h.host.picker_ticket(&h.activation).unwrap();
+        assert!(h.host.preview(&h.activation, ticket, &path, true).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn picker_sidecar_fifo_is_rejected_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("signature.sig");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(read_regular_bounded(&fifo, 128).is_err());
+        });
+        assert!(receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("FIFO read blocked"));
+    }
+
+    #[test]
+    fn picker_refuses_a_teardown_after_reading_signed_bytes() {
+        let h = harness();
+        let path = h.fixture.dir.path().join("picked.zip");
+        write_signed_zip(&path, &zip_at("1.0.0"), 1);
+        let ticket = h.host.picker_ticket(&h.activation).unwrap();
+        let paused = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (test_paused, test_release, test_calls) =
+            (paused.clone(), release.clone(), calls.clone());
+        h.host.set_hook(Some(Arc::new(move |point| {
+            if point == Point::Admitted && test_calls.fetch_add(1, Order::SeqCst) == 1 {
+                test_paused.wait();
+                test_release.wait();
+            }
+        })));
+        let result = thread::scope(|scope| {
+            let worker = scope.spawn(|| h.host.preview(&h.activation, ticket, &path, true));
+            paused.wait();
+            h.host.retire();
+            release.wait();
+            worker.join().unwrap()
+        });
+        assert_eq!(result.unwrap_err().code, "plugin-stale");
+    }
+
+    #[test]
+    fn published_whatsapp_signed_zip_runs_through_native_host() {
+        let zip = std::env::var_os("PEPPY_PUBLISHED_PLUGIN_ZIP");
+        let signature = std::env::var_os("PEPPY_PUBLISHED_PLUGIN_SIGNATURE");
+        if zip.is_none() && signature.is_none() {
+            eprintln!("Published WhatsApp fixture not configured; skipping.");
+            return;
+        }
+        let zip = zip.expect("PEPPY_PUBLISHED_PLUGIN_ZIP must be set");
+        let signature = signature.expect("PEPPY_PUBLISHED_PLUGIN_SIGNATURE must be set");
+        let bytes = std::fs::read(zip).expect("published ZIP must exist");
+        let signature = std::fs::read(signature).expect("published signature must exist");
+        let h = harness();
+        let path = h.fixture.dir.path().join("published.zip");
+        std::fs::write(&path, &bytes).unwrap();
+        std::fs::write(sidecar(&path, ".sig"), &signature).unwrap();
+        let picker = h.host.picker_ticket(&h.activation).unwrap();
+        let preview = h.host.preview(&h.activation, picker, &path, true).unwrap();
+        assert_eq!(preview.manifest.id, "pro.peppy.whatsapp");
+        assert!(preview.requires_approval);
+        let ticket = h
+            .host
+            .prepare_install(&h.activation, &preview.preview_id)
+            .unwrap();
+        let official = peppy_plugin_signature::PublisherKey::from_pem(
+            peppy_plugin_signature::PEPPY_PUBLISHER_KEY_PEM,
+        )
+        .unwrap()
+        .fingerprint();
+        assert_eq!(ticket.signer, official);
+        let installed = h
+            .host
+            .commit_install(ticket.resolve_confirmation(true).unwrap())
+            .unwrap();
+        assert_eq!(installed.id, "pro.peppy.whatsapp");
+        h.host
+            .with_host(&h.activation, |state| {
+                let loaded = state
+                    .store_ref()?
+                    .load_signed("pro.peppy.whatsapp")
+                    .map_err(package_error)?;
+                assert_eq!(loaded.tree_hash, preview.tree_hash);
+                assert!(loaded
+                    .files
+                    .iter()
+                    .all(|file| !file.path.starts_with("server/")));
+                assert!(matches!(
+                    state.slots.get("pro.peppy.whatsapp"),
+                    Some(Slot::Running(_))
+                ));
+                Ok(())
+            })
+            .unwrap();
+
+        std::fs::write(sidecar(&path, ".sig"), b"AA==").unwrap();
+        assert!(h.host.preview(&h.activation, picker, &path, true).is_err());
+        std::fs::write(sidecar(&path, ".sig"), &signature).unwrap();
+        let mut altered = bytes;
+        altered[0] ^= 1;
+        std::fs::write(&path, altered).unwrap();
+        assert!(h.host.preview(&h.activation, picker, &path, true).is_err());
+        eprintln!(
+            "Verified published WhatsApp ZIP, signed load, runtime, and both tamper refusals."
+        );
+    }
+
+    #[test]
+    fn developer_picker_is_fenced_by_off_then_on() {
+        let h = harness();
+        assert!(!h.host.developer_folders_status(&h.activation).unwrap());
+        assert!(h.host.developer_picker_ticket(&h.activation).is_err());
+        let enable = h.host.developer_setting_ticket(&h.activation).unwrap();
+        assert!(h.host.finish_developer_enable(enable, true).unwrap());
+        let picker = h.host.developer_picker_ticket(&h.activation).unwrap();
+        h.host.disable_developer_folders(&h.activation).unwrap();
+        let enable = h.host.developer_setting_ticket(&h.activation).unwrap();
+        h.host.finish_developer_enable(enable, true).unwrap();
+        assert!(h
+            .host
+            .preview_developer_folder(&h.activation, picker, h.fixture.dir.path())
+            .is_err());
+    }
+
+    #[test]
+    fn disabling_invalidates_pending_enable_confirmation() {
+        let h = harness();
+        let ticket = h.host.developer_setting_ticket(&h.activation).unwrap();
+        h.host.disable_developer_folders(&h.activation).unwrap();
+        assert!(h.host.finish_developer_enable(ticket, true).is_err());
+        assert!(!h.host.developer_folders_status(&h.activation).unwrap());
+    }
+
+    #[test]
+    fn developer_setting_resets_on_session_teardown() {
+        let h = harness();
+        let ticket = h.host.developer_setting_ticket(&h.activation).unwrap();
+        h.host.finish_developer_enable(ticket, true).unwrap();
+        h.host.retire();
+        assert!(!h.host.developer_folders_status(&h.activation).unwrap());
+    }
+
+    #[test]
+    fn developer_approval_cannot_commit_after_off_then_on() {
+        let h = harness();
+        let folder = h.fixture.dir.path().join("developer");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("peppy-plugin.json"), r#"{"id":"com.example.dev","name":"Dev","version":"1.0.0","apiVersion":1,"main":"main.js","permissions":[],"origins":[],"contributes":{"views":[{"id":"inbox","title":"Inbox"}],"messageActions":[{"id":"translate","title":"Translate"}]}}"#).unwrap();
+        std::fs::write(folder.join("main.js"), MAIN_JS).unwrap();
+        let enable = h.host.developer_setting_ticket(&h.activation).unwrap();
+        h.host.finish_developer_enable(enable, true).unwrap();
+        let picker = h.host.developer_picker_ticket(&h.activation).unwrap();
+        let preview = h
+            .host
+            .preview_developer_folder(&h.activation, picker, &folder)
+            .unwrap();
+        let ticket = h
+            .host
+            .prepare_install(&h.activation, &preview.preview_id)
+            .unwrap();
+        h.host.disable_developer_folders(&h.activation).unwrap();
+        let enable = h.host.developer_setting_ticket(&h.activation).unwrap();
+        h.host.finish_developer_enable(enable, true).unwrap();
+        assert!(h
+            .host
+            .commit_install(ticket.resolve_confirmation(true).unwrap())
+            .is_err());
+    }
+
+    #[test]
+    fn developer_conversion_confirms_removal_of_legacy_link_and_checks() {
+        let h = harness();
+        let automatic = CancellationToken::new();
+        h.host
+            .with_host(&h.activation, |state| {
+                let store = state.store_mut()?;
+                let preview = store
+                    .preview_zip_bytes(&zip_at("1.0.0"))
+                    .map_err(package_error)?;
+                store
+                    .install_with_source(
+                        &preview.preview_id,
+                        InstallSource::Link(PluginLink {
+                            url: CANONICAL.to_owned(),
+                            check_updates: true,
+                        }),
+                        || {},
+                    )
+                    .map_err(package_error)?;
+                state.automatic.insert(
+                    PLUGIN.to_owned(),
+                    Automatic {
+                        serial: 1,
+                        token: automatic.clone(),
+                    },
+                );
+                let cache = state.updates.as_mut().unwrap();
+                cache.record(
+                    PLUGIN,
+                    CANONICAL,
+                    iso_utc(1_765_000_000_000),
+                    Some(Available {
+                        version: "1.1.0".to_owned(),
+                        tag: "race-v1.1.0".to_owned(),
+                    }),
+                );
+                cache.save().unwrap();
+                Ok(())
+            })
+            .unwrap();
+        let folder = h.fixture.dir.path().join("developer-legacy");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("peppy-plugin.json"), r#"{"id":"com.example.race","name":"Race","version":"1.0.1","apiVersion":1,"main":"main.js","permissions":[],"origins":[],"contributes":{"views":[{"id":"inbox","title":"Inbox"}]}}"#).unwrap();
+        std::fs::write(folder.join("main.js"), MAIN_JS).unwrap();
+        let enable = h.host.developer_setting_ticket(&h.activation).unwrap();
+        h.host.finish_developer_enable(enable, true).unwrap();
+        let picker = h.host.developer_picker_ticket(&h.activation).unwrap();
+        let preview = h
+            .host
+            .preview_developer_folder(&h.activation, picker, &folder)
+            .unwrap();
+        let ticket = h
+            .host
+            .prepare_install(&h.activation, &preview.preview_id)
+            .unwrap();
+        let message = ticket.confirmation_message();
+        assert!(message.contains(CANONICAL), "{message}");
+        assert!(
+            message.contains("removes") && message.contains("checks"),
+            "{message}"
+        );
+        assert!(ticket.resolve_confirmation(false).is_err());
+        assert!(!automatic.is_cancelled());
+        h.host
+            .with_host(&h.activation, |state| {
+                assert!(state
+                    .updates
+                    .as_ref()
+                    .unwrap()
+                    .check_for(PLUGIN, CANONICAL)
+                    .is_some());
+                let link = state
+                    .store_ref()?
+                    .link(PLUGIN)
+                    .map_err(package_error)?
+                    .unwrap();
+                assert_eq!(link.url, CANONICAL);
+                assert!(link.check_updates);
+                Ok(())
+            })
+            .unwrap();
+        let preview = h
+            .host
+            .preview_developer_folder(&h.activation, picker, &folder)
+            .unwrap();
+        let ticket = h
+            .host
+            .prepare_install(&h.activation, &preview.preview_id)
+            .unwrap();
+        let summary = h
+            .host
+            .commit_install(ticket.resolve_confirmation(true).unwrap())
+            .unwrap();
+        assert!(matches!(summary.source, PluginSource::File));
+        assert!(automatic.is_cancelled());
+        h.host
+            .with_host(&h.activation, |state| {
+                assert!(state
+                    .updates
+                    .as_ref()
+                    .unwrap()
+                    .check_for(PLUGIN, CANONICAL)
+                    .is_none());
+                assert!(!state.automatic.contains_key(PLUGIN));
+                assert!(state
+                    .store_ref()?
+                    .link(PLUGIN)
+                    .map_err(package_error)?
+                    .is_none());
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn disabling_developer_folders_stops_only_developer_instances() {
+        let h = harness();
+        install(&h);
+        let folder = h.fixture.dir.path().join("developer");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("peppy-plugin.json"), r#"{"id":"com.example.dev","name":"Dev","version":"1.0.0","apiVersion":1,"main":"main.js","permissions":[],"origins":[],"contributes":{"views":[{"id":"inbox","title":"Inbox"}],"messageActions":[{"id":"translate","title":"Translate"}]}}"#).unwrap();
+        std::fs::write(folder.join("main.js"), MAIN_JS).unwrap();
+        let enable = h.host.developer_setting_ticket(&h.activation).unwrap();
+        h.host.finish_developer_enable(enable, true).unwrap();
+        let picker = h.host.developer_picker_ticket(&h.activation).unwrap();
+        let preview = h
+            .host
+            .preview_developer_folder(&h.activation, picker, &folder)
+            .unwrap();
+        h.host.install(&h.activation, &preview.preview_id).unwrap();
+        assert!(matches!(
+            h.host.lock().slots.get("com.example.dev"),
+            Some(Slot::Running(_))
+        ));
+        let (paused, release) = pause_at(&h.host, Point::Guest);
+        let result = thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                h.host
+                    .render(&h.activation, "com.example.dev", view(Some("conv-1")))
+            });
+            paused.wait();
+            h.host.disable_developer_folders(&h.activation).unwrap();
+            release.wait();
+            worker.join().unwrap()
+        });
+        h.host.set_hook(None);
+        assert_eq!(result.unwrap(), stale_render());
+        let state = h.host.lock();
+        assert!(!matches!(
+            state.slots.get("com.example.dev"),
+            Some(Slot::Running(_))
+        ));
+        assert!(matches!(state.slots.get(PLUGIN), Some(Slot::Running(_))));
+        drop(state);
+        let ticket = h.host.developer_setting_ticket(&h.activation).unwrap();
+        h.host.finish_developer_enable(ticket, true).unwrap();
+        assert!(matches!(
+            h.host.lock().slots.get("com.example.dev"),
+            Some(Slot::Running(_))
+        ));
+    }
+
+    #[test]
+    fn picker_accepts_signed_zip_and_shows_signer_change() {
+        let h = harness();
+        let bytes = zip_at("1.0.0");
+        install_zip_file(&h, "first.zip", &bytes);
+        let path = h.fixture.dir.path().join("replacement.zip");
+        write_signed_zip(&path, &bytes, 2);
+        let picker = h.host.picker_ticket(&h.activation).unwrap();
+        let preview = h.host.preview(&h.activation, picker, &path, true).unwrap();
+        let ticket = h
+            .host
+            .prepare_install(&h.activation, &preview.preview_id)
+            .unwrap();
+        assert!(ticket.preview.requires_approval);
+        let first = peppy_plugin_signature::PublisherKey::from_pem(&test_public_key(1))
+            .unwrap()
+            .fingerprint();
+        let second = peppy_plugin_signature::PublisherKey::from_pem(&test_public_key(2))
+            .unwrap()
+            .fingerprint();
+        assert_eq!(ticket.signer_before.as_deref(), Some(first.as_str()));
+        assert_eq!(ticket.signer, second);
+        let message = ticket.confirmation_message();
+        assert!(message.contains(&format!("Previous signer: {first}")));
+        assert!(message.contains(&format!("New signer: {second}")));
+        assert_eq!(
+            ticket.resolve_confirmation(false).err().unwrap().code,
+            "plugin-approval-declined"
+        );
+    }
+
+    #[test]
+    fn unsigned_installed_plugin_cannot_start() {
+        let h = harness();
+        h.host
+            .with_host(&h.activation, |state| {
+                let store = state.store_mut()?;
+                let preview = store
+                    .preview_zip_bytes(&zip_at("1.0.0"))
+                    .map_err(package_error)?;
+                let entry = store.install(&preview.preview_id).map_err(package_error)?;
+                assert!(state.try_start(PLUGIN).is_err());
+                assert_eq!(state.summary(&entry).state, PluginState::NeedsApproval);
+                Ok(())
+            })
+            .unwrap();
     }
 
     /// Resolves a link and installs its preview, as the consent dialog does.
@@ -3025,6 +3904,250 @@ peppy.register({
             .unwrap()
             .unwrap();
         h.host.install(&h.activation, &preview.preview_id).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn link_preview_rejects_unsigned_release() {
+        let h = harness();
+        let base = serve(|base| {
+            let mut routes = release_routes(base, "o", &[("race-v1.0.0", zip_at("1.0.0"))]);
+            routes.retain(|(path, _)| !path.ends_with(".sig"));
+            routes
+        })
+        .await;
+        h.host.set_link_client(client_for(&base));
+        assert!(h
+            .host
+            .resolve_link(&h.activation, LINK, "unsigned-link")
+            .await
+            .is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn link_preview_accepts_signed_release() {
+        let h = harness();
+        h.host.set_link_client(client_for(
+            &github(vec![("race-v1.0.0", zip_at("1.0.0"))]).await,
+        ));
+        let preview = h
+            .host
+            .resolve_link(&h.activation, LINK, "signed-link")
+            .await
+            .unwrap()
+            .unwrap();
+        let ticket = h
+            .host
+            .prepare_install(&h.activation, &preview.preview_id)
+            .unwrap();
+        assert!(ticket.preview.requires_approval);
+        assert!(ticket.signer_before.is_none());
+        assert_eq!(
+            ticket.signer,
+            peppy_plugin_signature::PublisherKey::from_pem(&test_public_key(1))
+                .unwrap()
+                .fingerprint()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn consent_names_first_and_retained_sources_with_check_state() {
+        for checks_on in [true, false] {
+            let h = harness();
+            let base = github(vec![("race-v1.0.0", zip_at("1.0.0"))]).await;
+            h.host.set_link_client(client_for(&base));
+            let preview = h
+                .host
+                .resolve_link(&h.activation, LINK, "first")
+                .await
+                .unwrap()
+                .unwrap();
+            let ticket = h
+                .host
+                .prepare_install(&h.activation, &preview.preview_id)
+                .unwrap();
+            let text = ticket.confirmation_message();
+            assert!(text.contains(&format!("GitHub link {CANONICAL}")), "{text}");
+            assert!(
+                text.contains(&format!("Future updates will come from {CANONICAL}.")),
+                "{text}"
+            );
+            h.host
+                .commit_install(ticket.resolve_confirmation(true).unwrap())
+                .unwrap();
+            if !checks_on {
+                h.host
+                    .set_update_checks(&h.activation, PLUGIN, false)
+                    .unwrap();
+            }
+            let changed = serve(|base| {
+                let mut routes = release_routes(base, "o", &[("race-v1.0.0", zip_at("1.0.0"))]);
+                for (path, reply) in &mut routes {
+                    if path == "/dl/o/race-v1.0.0/race.zip.sig" {
+                        *reply = Reply::ok(test_signature(&zip_at("1.0.0"), 2).into_bytes());
+                    } else if path == "/repos/o/r/contents/cosign.pub?ref=race-v1.0.0" {
+                        *reply = Reply::ok(test_public_key(2).into_bytes());
+                    }
+                }
+                routes
+            })
+            .await;
+            h.host.set_link_client(client_for(&changed));
+            let preview = h
+                .host
+                .resolve_link(&h.activation, LINK, "key-change")
+                .await
+                .unwrap()
+                .unwrap();
+            let ticket = h
+                .host
+                .prepare_install(&h.activation, &preview.preview_id)
+                .unwrap();
+            let text = ticket.confirmation_message();
+            let future = if checks_on {
+                format!("Future updates will come from {CANONICAL}.")
+            } else {
+                format!("Future updates will come from {CANONICAL}, but update checks for this plugin stay off.")
+            };
+            assert!(text.contains("Source (unchanged):"), "{text}");
+            assert!(
+                text.contains(&format!("GitHub link {CANONICAL}")) && text.contains(&future),
+                "{text}"
+            );
+            assert!(
+                text.contains(ticket.signer_before.as_ref().unwrap())
+                    && text.contains(&ticket.signer)
+            );
+
+            let path = h.fixture.dir.path().join("replacement.zip");
+            write_signed_zip(&path, &zip_at("1.0.1"), 2);
+            let picker = h.host.picker_ticket(&h.activation).unwrap();
+            let preview = h.host.preview(&h.activation, picker, &path, true).unwrap();
+            let ticket = h
+                .host
+                .prepare_install(&h.activation, &preview.preview_id)
+                .unwrap();
+            let text = ticket.confirmation_message();
+            assert!(text.contains("ZIP file on this computer"), "{text}");
+            assert!(
+                text.contains(&format!("Keeps the update link {CANONICAL}"))
+                    && text.contains(&future),
+                "{text}"
+            );
+            assert_eq!(
+                text.contains("An update from that link replaces these files."),
+                checks_on
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn damaged_link_repair_consent_preserves_prior_identity_and_opt_out() {
+        let h = harness();
+        let base = serve(|base| {
+            let mut routes = release_routes(base, "o", &[("race-v1.0.0", zip_at("1.0.0"))]);
+            routes.extend(release_routes(
+                base,
+                "p",
+                &[("race-v1.0.0", zip_at("1.0.0"))],
+            ));
+            for (path, reply) in &mut routes {
+                if path == "/dl/p/race-v1.0.0/race.zip.sig" {
+                    *reply = Reply::ok(test_signature(&zip_at("1.0.0"), 2).into_bytes());
+                } else if path == "/repos/p/r/contents/cosign.pub?ref=race-v1.0.0" {
+                    *reply = Reply::ok(test_public_key(2).into_bytes());
+                }
+            }
+            routes
+        })
+        .await;
+        h.host.set_link_client(client_for(&base));
+        install_from_link(&h, LINK).await;
+        h.host
+            .set_update_checks(&h.activation, PLUGIN, false)
+            .unwrap();
+        h.host.set_enabled(&h.activation, PLUGIN, false).unwrap();
+        let hash = summary_of(&h, PLUGIN).tree_hash;
+        let main = h
+            .activation
+            .plugins_root
+            .join(binding_key(&h.session))
+            .join(PLUGIN)
+            .join("versions")
+            .join(hash)
+            .join("main.js");
+        std::fs::write(&main, b"damaged").unwrap();
+
+        let preview = h
+            .host
+            .resolve_link(&h.activation, LINK, "repair-cancel")
+            .await
+            .unwrap()
+            .unwrap();
+        let ticket = h
+            .host
+            .prepare_install(&h.activation, &preview.preview_id)
+            .unwrap();
+        let old = peppy_plugin_signature::PublisherKey::from_pem(&test_public_key(1))
+            .unwrap()
+            .fingerprint();
+        assert_eq!(ticket.signer_before.as_deref(), Some(old.as_str()));
+        assert_eq!(ticket.source_before.as_deref(), Some(CANONICAL));
+        assert!(!ticket.source_checks);
+        assert!(ticket.resolve_confirmation(false).is_err());
+        assert_eq!(std::fs::read(&main).unwrap(), b"damaged");
+
+        let preview = h
+            .host
+            .resolve_link(&h.activation, LINK, "repair-same")
+            .await
+            .unwrap()
+            .unwrap();
+        let ticket = h
+            .host
+            .prepare_install(&h.activation, &preview.preview_id)
+            .unwrap();
+        let text = ticket.confirmation_message();
+        assert!(
+            text.contains(&old) && text.matches(CANONICAL).count() >= 2,
+            "{text}"
+        );
+        let summary = h
+            .host
+            .commit_install(ticket.resolve_confirmation(true).unwrap())
+            .unwrap();
+        assert_eq!(summary.state, PluginState::Disabled);
+        assert_eq!(link_url_of(&summary).as_deref(), Some(CANONICAL));
+        assert_eq!(update_checks_of(&summary), Some(false));
+        std::fs::write(&main, b"damaged again").unwrap();
+
+        let preview = h
+            .host
+            .resolve_link(&h.activation, OTHER_LINK, "repair-switch")
+            .await
+            .unwrap()
+            .unwrap();
+        let ticket = h
+            .host
+            .prepare_install(&h.activation, &preview.preview_id)
+            .unwrap();
+        let new = peppy_plugin_signature::PublisherKey::from_pem(&test_public_key(2))
+            .unwrap()
+            .fingerprint();
+        let text = ticket.confirmation_message();
+        assert!(
+            text.contains(&old)
+                && text.contains(&new)
+                && text.contains(CANONICAL)
+                && text.contains(OTHER_LINK),
+            "{text}"
+        );
+        let summary = h
+            .host
+            .commit_install(ticket.resolve_confirmation(true).unwrap())
+            .unwrap();
+        assert_eq!(summary.state, PluginState::Disabled);
+        assert_eq!(link_url_of(&summary).as_deref(), Some(OTHER_LINK));
+        assert_eq!(update_checks_of(&summary), Some(false));
     }
 
     fn summary_of(h: &Harness, id: &str) -> PluginSummary {
@@ -3116,7 +4239,7 @@ peppy.register({
     async fn a_cancelled_download_returns_none_and_leaves_no_file() {
         let base = serve(|base| {
             let mut routes = release_routes(base, "o", &[("race-v1.0.0", zip_at("1.0.0"))]);
-            routes.retain(|(path, _)| !path.starts_with("/dl/"));
+            routes.retain(|(path, _)| path != "/dl/o/race-v1.0.0/race.zip");
             routes.push((
                 "/dl/o/race-v1.0.0/race.zip".to_owned(),
                 Reply::stalled(vec![0u8; 1024]),
@@ -3333,10 +4456,357 @@ peppy.register({
             &github(vec![("race-v1.0.0", zip_at("1.0.0"))]).await,
         ));
         install_from_link(&h, LINK).await;
+        let automatic = CancellationToken::new();
+        {
+            let mut state = h.host.lock();
+            state.automatic.insert(
+                PLUGIN.to_owned(),
+                Automatic {
+                    serial: 1,
+                    token: automatic.clone(),
+                },
+            );
+            state.updates.as_mut().unwrap().record(
+                PLUGIN,
+                CANONICAL,
+                iso_utc(1_765_000_000_000),
+                Some(Available {
+                    version: "1.2.0".to_owned(),
+                    tag: "race-v1.2.0".to_owned(),
+                }),
+            );
+        }
         install_zip_file(&h, "race-1.0.1.zip", &zip_at("1.0.1"));
         let summary = summary_of(&h, PLUGIN);
         assert_eq!(summary.version, "1.0.1");
         assert_eq!(link_url_of(&summary).as_deref(), Some(CANONICAL));
+        assert!(!automatic.is_cancelled());
+        assert!(h
+            .host
+            .lock()
+            .updates
+            .as_ref()
+            .unwrap()
+            .check_for(PLUGIN, CANONICAL)
+            .is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn signed_local_downgrade_requires_confirmation_and_preserves_link() {
+        let h = harness();
+        h.host.set_link_client(client_for(
+            &github(vec![("race-v2.0.0", zip_at("2.0.0"))]).await,
+        ));
+        install_from_link(&h, LINK).await;
+        h.host
+            .set_update_checks(&h.activation, PLUGIN, false)
+            .unwrap();
+        let original = summary_of(&h, PLUGIN);
+        let path = h.fixture.dir.path().join("older.zip");
+        write_signed_zip(&path, &zip_at("1.0.0"), 1);
+        let picker = h.host.picker_ticket(&h.activation).unwrap();
+        let preview = h.host.preview(&h.activation, picker, &path, true).unwrap();
+        h.host
+            .with_host(&h.activation, |state| {
+                assert!(state.store_mut()?.install(&preview.preview_id).is_err());
+                Ok(())
+            })
+            .unwrap();
+
+        let preview = h.host.preview(&h.activation, picker, &path, true).unwrap();
+        let ticket = h
+            .host
+            .prepare_install(&h.activation, &preview.preview_id)
+            .unwrap();
+        assert_eq!(ticket.downgrade_from.as_deref(), Some("2.0.0"));
+        assert!(ticket.preview.requires_approval);
+        let text = ticket.confirmation_message();
+        assert!(
+            text.contains("2.0.0") && text.contains("1.0.0") && text.contains("older"),
+            "{text}"
+        );
+        assert!(text.contains(CANONICAL), "{text}");
+        assert_eq!(ticket.confirmation_action(), "Use older version");
+        assert!(ticket.resolve_confirmation(false).is_err());
+        let unchanged = summary_of(&h, PLUGIN);
+        assert_eq!(unchanged.tree_hash, original.tree_hash);
+        assert_eq!(link_url_of(&unchanged).as_deref(), Some(CANONICAL));
+        assert_eq!(update_checks_of(&unchanged), Some(false));
+
+        let preview = h.host.preview(&h.activation, picker, &path, true).unwrap();
+        let stale = h
+            .host
+            .prepare_install(&h.activation, &preview.preview_id)
+            .unwrap();
+        install_zip_file(&h, "newer.zip", &zip_at("2.1.0"));
+        assert!(h
+            .host
+            .commit_install(stale.resolve_confirmation(true).unwrap())
+            .is_err());
+        assert_eq!(summary_of(&h, PLUGIN).version, "2.1.0");
+
+        let preview = h.host.preview(&h.activation, picker, &path, true).unwrap();
+        let ticket = h
+            .host
+            .prepare_install(&h.activation, &preview.preview_id)
+            .unwrap();
+        let summary = h
+            .host
+            .commit_install(ticket.resolve_confirmation(true).unwrap())
+            .unwrap();
+        assert_eq!(summary.version, "1.0.0");
+        assert_eq!(link_url_of(&summary).as_deref(), Some(CANONICAL));
+        assert_eq!(update_checks_of(&summary), Some(false));
+        h.host.retire();
+        assert_eq!(summary_of(&h, PLUGIN).version, "1.0.0");
+        h.host
+            .with_host(&h.activation, |state| {
+                assert_eq!(
+                    state
+                        .store_ref()?
+                        .load_signed(PLUGIN)
+                        .map_err(package_error)?
+                        .manifest
+                        .version,
+                    "1.0.0"
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn downgrade_ticket_is_fenced_when_server_epoch_advances() {
+        let h = harness();
+        install_zip_file(&h, "new.zip", &zip_at("2.0.0"));
+        let original = summary_of(&h, PLUGIN);
+        let path = h.fixture.dir.path().join("older.zip");
+        write_signed_zip(&path, &zip_at("1.0.0"), 1);
+        let picker = h.host.picker_ticket(&h.activation).unwrap();
+        let preview = h.host.preview(&h.activation, picker, &path, true).unwrap();
+        let ticket = h
+            .host
+            .prepare_install(&h.activation, &preview.preview_id)
+            .unwrap();
+        let active = h.session.client.key_status().unwrap().active_epoch.unwrap();
+        h.session.set_security_status(|status| {
+            status.vault = Some(crate::session::VaultSummary {
+                epoch: active + 1,
+                fingerprint: "new-server-epoch".to_owned(),
+            });
+        });
+        assert!(h
+            .host
+            .commit_install(ticket.resolve_confirmation(true).unwrap())
+            .is_err());
+        assert_eq!(summary_of(&h, PLUGIN).tree_hash, original.tree_hash);
+        h.session.set_security_status(|status| status.vault = None);
+        assert!(h
+            .host
+            .prepare_install(&h.activation, &preview.preview_id)
+            .is_err());
+        assert_eq!(summary_of(&h, PLUGIN).tree_hash, original.tree_hash);
+    }
+
+    #[test]
+    fn delayed_old_vault_publication_cannot_revive_downgrade() {
+        let h = harness();
+        install_zip_file(&h, "new.zip", &zip_at("2.0.0"));
+        let original = summary_of(&h, PLUGIN);
+        let old = crate::session::VaultSummary {
+            epoch: 1,
+            fingerprint: h.fixture.profile.fingerprint().unwrap(),
+        };
+        h.session.publish_vault_summary(old.clone());
+        let path = h.fixture.dir.path().join("older.zip");
+        write_signed_zip(&path, &zip_at("1.0.0"), 1);
+        let picker = h.host.picker_ticket(&h.activation).unwrap();
+        let preview = h.host.preview(&h.activation, picker, &path, true).unwrap();
+        let ticket = h
+            .host
+            .prepare_install(&h.activation, &preview.preview_id)
+            .unwrap();
+        let profile = KeyProfile::new(h.fixture.profile.vault_id, 2).unwrap();
+        let newer = crate::session::VaultSummary {
+            epoch: 2,
+            fingerprint: profile.fingerprint().unwrap(),
+        };
+        h.session.publish_vault_summary(newer.clone());
+        h.session.publish_vault_summary(old);
+        assert_eq!(h.session.status.lock().unwrap().vault, Some(newer));
+        assert!(h
+            .host
+            .commit_install(ticket.resolve_confirmation(true).unwrap())
+            .is_err());
+        assert!(h.host.preview(&h.activation, picker, &path, true).is_err());
+        assert_eq!(summary_of(&h, PLUGIN).tree_hash, original.tree_hash);
+
+        let root = peppy_crypto::derive_root_key(crate::tests::PHRASE, &profile).unwrap();
+        let header = peppy_crypto::create_vault_check_header(&root, profile.clone()).unwrap();
+        h.session
+            .client
+            .unlock(&profile, &header, crate::tests::PHRASE)
+            .unwrap();
+        h.session.activate_epoch_if_newer(2).unwrap();
+        assert!(h
+            .host
+            .prepare_install(&h.activation, &preview.preview_id)
+            .is_err());
+        assert!(h.host.preview(&h.activation, picker, &path, true).is_ok());
+    }
+
+    #[test]
+    fn stale_verified_unlock_does_not_clear_newer_mismatch() {
+        let h = harness();
+        h.session
+            .publish_vault_summary(crate::session::VaultSummary {
+                epoch: 2,
+                fingerprint: "newer".to_owned(),
+            });
+        h.session.set_mismatch(true);
+        h.session
+            .clear_mismatch_after_verified_unlock(&crate::session::VaultSummary {
+                epoch: 1,
+                fingerprint: "older".to_owned(),
+            });
+        assert!(h.session.profile_mismatched());
+    }
+
+    #[test]
+    fn unprepared_downgrade_preview_is_bound_to_its_issue_epoch() {
+        let h = harness();
+        install_zip_file(&h, "new.zip", &zip_at("2.0.0"));
+        let path = h.fixture.dir.path().join("older.zip");
+        write_signed_zip(&path, &zip_at("1.0.0"), 1);
+        let picker = h.host.picker_ticket(&h.activation).unwrap();
+        let old = h.host.preview(&h.activation, picker, &path, true).unwrap();
+        let profile = KeyProfile::new(h.fixture.profile.vault_id, 2).unwrap();
+        let root = peppy_crypto::derive_root_key(crate::tests::PHRASE, &profile).unwrap();
+        let header = peppy_crypto::create_vault_check_header(&root, profile.clone()).unwrap();
+        h.session
+            .publish_vault_summary(crate::session::VaultSummary {
+                epoch: 2,
+                fingerprint: profile.fingerprint().unwrap(),
+            });
+        h.session
+            .client
+            .unlock(&profile, &header, crate::tests::PHRASE)
+            .unwrap();
+        h.session.activate_epoch_if_newer(2).unwrap();
+        assert!(h
+            .host
+            .prepare_install(&h.activation, &old.preview_id)
+            .is_err());
+        let fresh = h.host.preview(&h.activation, picker, &path, true).unwrap();
+        assert!(h
+            .host
+            .prepare_install(&h.activation, &fresh.preview_id)
+            .is_ok());
+    }
+
+    #[test]
+    fn unpublished_newer_mismatch_fences_older_verification_in_both_orders() {
+        let older = crate::session::VaultSummary {
+            epoch: 1,
+            fingerprint: "older".to_owned(),
+        };
+        let newer = crate::session::VaultSummary {
+            epoch: 2,
+            fingerprint: "newer".to_owned(),
+        };
+        let h = harness();
+        h.session.set_mismatch_for_vault(&newer);
+        h.session.clear_mismatch_after_verified_unlock(&older);
+        assert!(h.session.profile_mismatched());
+
+        let h = harness();
+        h.session.clear_mismatch_after_verified_unlock(&newer);
+        h.session.set_mismatch_for_vault(&older);
+        assert!(!h.session.profile_mismatched());
+    }
+
+    #[test]
+    fn local_epoch_activation_waits_for_authority_and_invalidates_downgrade() {
+        let h = harness();
+        install_zip_file(&h, "new.zip", &zip_at("2.0.0"));
+        let original = summary_of(&h, PLUGIN);
+        let profile = KeyProfile::new(h.fixture.profile.vault_id, 2).unwrap();
+        let root = peppy_crypto::derive_root_key(crate::tests::PHRASE, &profile).unwrap();
+        let header = peppy_crypto::create_vault_check_header(&root, profile.clone()).unwrap();
+        h.session
+            .client
+            .unlock(&profile, &header, crate::tests::PHRASE)
+            .unwrap();
+        let path = h.fixture.dir.path().join("older.zip");
+        write_signed_zip(&path, &zip_at("1.0.0"), 1);
+        let picker = h.host.picker_ticket(&h.activation).unwrap();
+        let preview = h.host.preview(&h.activation, picker, &path, true).unwrap();
+        let ticket = h
+            .host
+            .prepare_install(&h.activation, &preview.preview_id)
+            .unwrap();
+        let gate = h.session.try_lock_read_authority().unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                started_tx.send(()).unwrap();
+                done_tx.send(h.session.activate_epoch_if_newer(2)).unwrap();
+            });
+            started_rx.recv().unwrap();
+            assert!(done_rx.recv_timeout(Duration::from_millis(100)).is_err());
+            drop(gate);
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+        });
+        assert!(h
+            .host
+            .commit_install(ticket.resolve_confirmation(true).unwrap())
+            .is_err());
+        h.session.set_security_status(|status| {
+            status.vault = Some(crate::session::VaultSummary {
+                epoch: 2,
+                fingerprint: profile.fingerprint().unwrap(),
+            });
+        });
+        assert!(h
+            .host
+            .prepare_install(&h.activation, &preview.preview_id)
+            .is_err());
+        assert_eq!(summary_of(&h, PLUGIN).tree_hash, original.tree_hash);
+    }
+
+    #[test]
+    fn downgrade_confirmation_names_removed_access() {
+        let h = harness();
+        let manifest = |version: &str, permissions: &str, origins: &str| {
+            format!(
+                r#"{{"id":"com.example.race","name":"Race","version":"{version}","apiVersion":1,"main":"main.js","permissions":{permissions},"origins":{origins},"contributes":{{"views":[{{"id":"inbox","title":"Inbox"}}]}}}}"#
+            )
+        };
+        let current = plugin_zip_manifest(
+            &manifest("2.0.0", r#"["storage"]"#, r#"["https://example.com"]"#),
+            MAIN_JS,
+        );
+        install_zip_file(&h, "new.zip", &current);
+        let old = plugin_zip_manifest(&manifest("1.0.0", "[]", "[]"), MAIN_JS);
+        let path = h.fixture.dir.path().join("old.zip");
+        write_signed_zip(&path, &old, 1);
+        let picker = h.host.picker_ticket(&h.activation).unwrap();
+        let preview = h.host.preview(&h.activation, picker, &path, true).unwrap();
+        let ticket = h
+            .host
+            .prepare_install(&h.activation, &preview.preview_id)
+            .unwrap();
+        let text = ticket.confirmation_message();
+        assert!(
+            text.contains("Removed access:")
+                && text.contains("Store plugin data")
+                && text.contains("https://example.com"),
+            "{text}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3899,7 +5369,17 @@ peppy.register({
             token: CancellationToken::new(),
         };
         assert_eq!(
-            h.host.link_preview(resolved, &path).unwrap_err().code,
+            h.host
+                .link_preview(
+                    resolved,
+                    &path,
+                    SigningMetadata {
+                        signature: String::new(),
+                        publisher_pem: None,
+                    }
+                )
+                .unwrap_err()
+                .code,
             "plugin-stale"
         );
     }
@@ -3925,7 +5405,19 @@ peppy.register({
             expected_source: None,
             token,
         };
-        assert_eq!(h.host.link_preview(resolved, &path).unwrap(), None);
+        assert_eq!(
+            h.host
+                .link_preview(
+                    resolved,
+                    &path,
+                    SigningMetadata {
+                        signature: String::new(),
+                        publisher_pem: None,
+                    }
+                )
+                .unwrap(),
+            None
+        );
         assert_eq!(
             link_url_of(&summary_of(&h, PLUGIN)),
             None,

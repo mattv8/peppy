@@ -7,6 +7,16 @@ fn response(core: &mut BrowserCore, command: &str, args: Value) -> Value {
 }
 
 #[test]
+fn native_production_refuses_worker_archive_command() {
+    let root = tempfile::tempdir().unwrap();
+    let mut core = BrowserCore::new(root.path().to_owned());
+    let result = response(&mut core, "_worker_store_plugin_archive", json!({}));
+    assert_eq!(result["error"]["code"], "unknown-command", "{result}");
+    let result = response(&mut core, "_worker_open_plugin_archive", json!({}));
+    assert_eq!(result["error"]["code"], "unknown-command", "{result}");
+}
+
+#[test]
 fn production_library_refuses_legacy_raw_key_commands() {
     let root = tempfile::tempdir().unwrap();
     let mut core = BrowserCore::new(root.path().to_owned());

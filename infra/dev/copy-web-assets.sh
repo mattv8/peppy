@@ -14,7 +14,7 @@ fail() {
 [ -d "$output" ] || fail "Missing output directory: $output"
 [ ! -L "$output" ] || fail "Output directory must not be a symlink: $output"
 
-for asset in index.html worker.js core/peppy-browser-core.js core/peppy_browser_core.wasm; do
+for asset in index.html worker.js core/plugin-worker.js core/peppy-plugin-browser.js core/peppy_plugin_browser.wasm core/peppy-browser-core.js core/peppy_browser_core.wasm; do
     [ -s "$source/$asset" ] || fail "Missing built asset: $asset"
 done
 

@@ -27,6 +27,7 @@ peppy-domain = { path = "crates/domain", version = "0.1.0" }
 peppy-egress-policy = { path = "crates/egress-policy", version = "0.1.0" }
 peppy-hosted-api = { path = "crates/hosted-api", version = "0.1.0" }
 peppy-plugin-api = { path = "crates/plugin-api", version = "0.1.0" }
+peppy-plugin-identity = { path = "crates/plugin-identity", version = "0.1.0" }
 peppy-plugin-package = { path = "crates/plugin-package", version = "0.1.0" }
 peppy-plugin-runtime = { path = "crates/plugin-runtime", version = "0.1.0" }
 peppy-protocol = { path = "crates/protocol", version = "0.1.0" }

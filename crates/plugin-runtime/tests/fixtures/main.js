@@ -37,6 +37,10 @@ peppy.register({
         }
       },
       action(ctx, event) {
+        if (event.id === "storage") {
+          return { kind: "notice", tone: "info", text: String(peppy.storage.get("slow")) };
+        }
+        if (event.id === "invalid") return { kind: "notice", tone: "info", text: "x".repeat(281) };
         return { kind: "render", tree: peppy.ui.tree(peppy.ui.text("clicked " + event.id)) };
       },
     },
@@ -56,6 +60,8 @@ peppy.register({
   messageActions: {
     translate: {
       run(ctx) {
+        if (ctx.locale === "slow") return { kind: "copy", text: String(peppy.storage.get("slow")) };
+        if (ctx.locale === "invalid") return { kind: "unknown" };
         const current = peppy.host.call("context.current", {});
         return { kind: "copy", text: ctx.message.body + ":" + current.surface.kind };
       },
@@ -66,7 +72,15 @@ peppy.register({
       render() {
         return peppy.ui.tree(peppy.ui.button("insert", "Insert"));
       },
-      action() {
+      action(_ctx, event) {
+        if (event.id === "large-attachment") {
+          return {
+            kind: "attach",
+            name: "fixture.png",
+            mediaType: "image/png",
+            bytesBase64: "AAAA".repeat(83 * 1024),
+          };
+        }
         return { kind: "insert", text: "Hello" };
       },
     },

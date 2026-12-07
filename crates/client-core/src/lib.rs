@@ -5711,10 +5711,26 @@ impl Client {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut report = IngestBatchReport::default();
         for (cursor, wire, envelope) in page {
-            match journal_record(&tx, &ctx, cursor, wire, envelope.as_ref())? {
-                IngestResult::Journaled => report.journaled += 1,
-                IngestResult::Duplicate => report.duplicate += 1,
-                IngestResult::Quarantined(_) => report.quarantined += 1,
+            let mut conflict = None;
+            match journal_record(&tx, &ctx, cursor, wire, envelope.as_ref(), &mut conflict) {
+                Ok(IngestResult::Journaled) => report.journaled += 1,
+                Ok(IngestResult::Duplicate) => report.duplicate += 1,
+                Ok(IngestResult::Quarantined(_)) => report.quarantined += 1,
+                Err(error) => {
+                    // Distinct sites preserve the semantic rejection and failing stage in
+                    // the existing thread-local, content-free database fault diagnostic.
+                    if matches!(error, Error::Conflict) {
+                        tx.rollback().map_err(|failure| Error::from(failure))?; // batch conflict: rollback
+                        if let Some(conflict) = conflict {
+                            conflict
+                                .persist(conn)
+                                .map_err(|failure| Error::from(failure))?; // batch conflict: witness
+                        }
+                    } else {
+                        tx.rollback()?;
+                    }
+                    return Err(error);
+                }
             }
         }
         report.receive_cursor = Cursor(advance_frontier(&tx, 0)?);
@@ -9370,10 +9386,14 @@ impl Client {
         let exceeds_byte_limit = current.received_bytes + page_bytes > MAX_SNAPSHOT_BYTES as i64;
         let mut valid =
             current.received + page.len() as i64 <= current.expected && !exceeds_byte_limit;
+        let mut conflict = None;
         {
             let mut journal_wire = tx.prepare("SELECT wire FROM journal WHERE cursor=?")?;
             for (cursor, wire) in &page {
-                let cursor = i64::try_from(cursor.0).unwrap_or(i64::MAX);
+                let Ok(cursor) = i64::try_from(cursor.0) else {
+                    valid = false;
+                    break;
+                };
                 if !valid || cursor <= last || cursor > current.high_water {
                     valid = false;
                     break;
@@ -9383,7 +9403,10 @@ impl Client {
                     .query_row(params![cursor], |row| row.get(0))
                     .optional()?;
                 match journaled {
-                    Some(existing) if existing != *wire => valid = false, // hard committed conflict
+                    Some(existing) if existing != *wire => {
+                        conflict = publisher_pins::ReplayConflict::new(cursor, &existing, wire);
+                        valid = false;
+                    }
                     Some(_) => overlap += 1,
                     None => {}
                 }
@@ -9396,12 +9419,18 @@ impl Client {
             )?;
             attachment_retention::mark_restore_generation(&tx, generation, "failed")?;
             clear_snapshot_reuse_source(&tx)?;
-            tx.commit()?;
-            return Err(if exceeds_byte_limit {
-                Error::SnapshotTooLarge
+            if let Some(conflict) = conflict {
+                conflict
+                    .persist(&tx)
+                    .map_err(|failure| Error::from(failure))?; // snapshot mismatch: witness
+            }
+            return if exceeds_byte_limit {
+                tx.commit().map_err(|failure| Error::from(failure))?; // snapshot too large: commit
+                Err(Error::SnapshotTooLarge)
             } else {
-                Error::SnapshotMismatch
-            });
+                tx.commit().map_err(|failure| Error::from(failure))?; // snapshot mismatch: commit
+                Err(Error::SnapshotMismatch)
+            };
         }
         {
             let mut insert =
@@ -9509,13 +9538,30 @@ impl Client {
         ensure_recovery_complete(&guard)?;
         let (conn, ctx) = guard.parts();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = journal_record(
+        let mut conflict = None;
+        let result = match journal_record(
             &tx,
             &ctx,
             Cursor(u64::try_from(cursor).map_err(|_| Error::InvalidCursor)?),
             wire,
             envelope,
-        )?;
+            &mut conflict,
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                if matches!(error, Error::Conflict) {
+                    tx.rollback().map_err(|failure| Error::from(failure))?; // single conflict: rollback
+                    if let Some(conflict) = conflict {
+                        conflict
+                            .persist(conn)
+                            .map_err(|failure| Error::from(failure))?; // single conflict: witness
+                    }
+                } else {
+                    tx.rollback()?;
+                }
+                return Err(error);
+            }
+        };
         advance_frontier(&tx, 0)?;
         advance_processed_frontier(&tx)?;
         tx.commit()?;
@@ -9651,6 +9697,7 @@ fn journal_record(
     cursor: Cursor,
     wire: Vec<u8>,
     envelope: Option<&Envelope>,
+    conflict: &mut Option<publisher_pins::ReplayConflict>,
 ) -> Result<IngestResult, Error> {
     let cursor = to_i64(cursor.0)?;
     let existing: Option<Vec<u8>> = tx
@@ -9665,6 +9712,7 @@ fn journal_record(
             snapshot_projection::release_snapshot_origin_at_cursor(tx, cursor)?;
             Ok(IngestResult::Duplicate)
         } else {
+            *conflict = publisher_pins::ReplayConflict::new(cursor, &existing, &wire);
             Err(Error::Conflict)
         };
     }
@@ -9688,6 +9736,7 @@ fn journal_record(
                     )?;
                     Ok(IngestResult::Duplicate)
                 } else {
+                    *conflict = publisher_pins::ReplayConflict::new(cursor, &staged, &wire);
                     Err(Error::Conflict)
                 };
             }
@@ -12024,6 +12073,9 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
     contact_state::initialize(conn)?;
     contact_media::initialize(conn)?;
     snapshot_projection::initialize(conn)?;
+    #[cfg(any(target_os = "emscripten", test, feature = "test-support"))]
+    browser_plugin_archives::initialize(conn)?;
+    publisher_pins::initialize(conn)?;
     message_origin::initialize(conn)?;
     device_succession::initialize(conn)?;
     initialize_compaction_state(conn)?;
@@ -13619,6 +13671,16 @@ fn classify(
             params![id],
             |row| row.get(0),
         )?;
+        if !journaled
+            && envelope.producer_device_id == ctx.device_id
+            && envelope.purpose == EnvelopePurpose::Event
+            && envelope.origin_tag
+                == Some(peppy_protocol::publisher_pin_origin_tag(
+                    envelope.envelope_id,
+                ))
+        {
+            return Ok(IngestResult::Journaled);
+        }
         if !journaled && is_self_addressed_explicit_rcs_resend(conn, ctx, envelope)? {
             return Ok(IngestResult::Journaled);
         }
@@ -13682,6 +13744,7 @@ fn is_self_addressed_explicit_rcs_resend(
 #[allow(clippy::large_enum_variant)]
 enum Opened {
     Payload(PrivatePayload),
+    PublisherPin(Result<publisher_pins::Decision, publisher_pins::Blocker>),
     /// An authenticated Event of a kind this build does not know; consumed without effect.
     UnknownEvent,
 }
@@ -13713,6 +13776,30 @@ fn open_payload(ctx: &Ctx, envelope: &Envelope) -> Result<Opened, QuarantineReas
     let Ok(plain) = decrypt(key, &aad, &sealed).map(Zeroizing::new) else {
         return Err(Q::AuthenticationFailed);
     };
+    if envelope.purpose == EnvelopePurpose::Event {
+        let marked = envelope
+            .origin_tag
+            .as_ref()
+            .is_some_and(peppy_protocol::is_publisher_pin_origin_tag);
+        if marked {
+            let decision = publisher_pins::decode(&plain, &envelope.envelope_id.to_string());
+            let valid_marker = envelope.origin_tag
+                == Some(peppy_protocol::publisher_pin_origin_tag(
+                    envelope.envelope_id,
+                ));
+            return Ok(Opened::PublisherPin(
+                if valid_marker
+                    && !envelope.owner_only
+                    && envelope.route.is_none()
+                    && envelope.compaction.is_none()
+                {
+                    decision
+                } else {
+                    Err(publisher_pins::as_blocker(decision))
+                },
+            ));
+        }
+    }
     let payload = match parse_authenticated_payload(&plain) {
         Ok((payload, inner_compaction)) => {
             if envelope.compaction.as_ref() != inner_compaction.as_ref() {
@@ -13731,6 +13818,13 @@ fn open_payload(ctx: &Ctx, envelope: &Envelope) -> Result<Opened, QuarantineReas
                         .and_then(|kind| kind.as_str())
                         .map(str::to_owned)
                 });
+            if envelope.purpose == EnvelopePurpose::Event
+                && kind.as_deref() == Some("publisher_pin")
+            {
+                return Ok(Opened::PublisherPin(Err(publisher_pins::as_blocker(
+                    publisher_pins::decode(&plain, &envelope.envelope_id.to_string()),
+                ))));
+            }
             if envelope.purpose == EnvelopePurpose::Event
                 && kind
                     .as_deref()
@@ -13838,6 +13932,10 @@ fn apply_record(
     };
     let payload = match open_payload(ctx, &envelope) {
         Ok(Opened::Payload(payload)) => payload,
+        Ok(Opened::PublisherPin(decision)) => {
+            publisher_pins::stage(conn, cursor, &envelope, decision)?;
+            return Ok(None);
+        }
         Ok(Opened::UnknownEvent) => {
             if envelope.owner_only {
                 return Ok(Some(Q::InvalidPayload));
@@ -18822,6 +18920,10 @@ pub(crate) fn parse<T: FromStr>(value: &str) -> Result<T, Error> {
 fn to_i64(value: u64) -> Result<i64, Error> {
     i64::try_from(value).map_err(|_| Error::Database)
 }
+
+#[cfg(any(target_os = "emscripten", test, feature = "test-support"))]
+pub mod browser_plugin_archives;
+mod publisher_pins;
 
 #[cfg(test)]
 mod tests {

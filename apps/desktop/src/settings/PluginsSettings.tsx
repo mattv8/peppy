@@ -333,6 +333,7 @@ type PluginDetailsModalProps = {
   removeError: string;
   reloadError: string;
   updatesSupported: boolean;
+  developerFolders: boolean;
   update: { updating: boolean; checking: boolean; note: string; checkFailed: boolean; error: string };
   onReload(plugin: PluginSummary): void;
   onUpdate(source: PackageSource): void;
@@ -348,7 +349,7 @@ type PluginDetailsModalProps = {
 
 /** The details modal. Remove changes this dialog in place; it never opens a second one. */
 function PluginDetailsModal(props: PluginDetailsModalProps) {
-  const { plugin, mode, fromFrame, opener, addRef, removing, removeError, reloadError, updatesSupported, update, onReload, onUpdate, onLinkUpdate, onUpdateCancel, onCheckNow, onToggleChecks, onRemoveOpen, onRemoveCancel, onRemove, onClose } = props;
+  const { plugin, mode, fromFrame, opener, addRef, removing, removeError, reloadError, updatesSupported, developerFolders, update, onReload, onUpdate, onLinkUpdate, onUpdateCancel, onCheckNow, onToggleChecks, onRemoveOpen, onRemoveCancel, onRemove, onClose } = props;
   const cancelRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     if (mode === "remove") cancelRef.current?.focus();
@@ -428,9 +429,9 @@ function PluginDetailsModal(props: PluginDetailsModalProps) {
               Reload
             </button>
           )}
-          <button id="plugin-details-update-folder" type="button" className="secondary-button" aria-disabled={update.updating || undefined} onClick={() => {
+          {developerFolders && <button id="plugin-details-update-folder" type="button" className="secondary-button" aria-disabled={update.updating || undefined} onClick={() => {
             if (!update.updating) onUpdate("folder");
-          }}>Update from folder…</button>
+          }}>Update from folder…</button>}
           <button id="plugin-details-update-zip" type="button" className="secondary-button" aria-disabled={update.updating || undefined} onClick={() => {
             if (!update.updating) onUpdate("zip");
           }}>Update from ZIP…</button>
@@ -517,12 +518,28 @@ export function PluginsSettings({ plugins, locked, pluginRequest }: PluginsSetti
   const [removeError, setRemoveError] = useState("");
   const [reloadError, setReloadError] = useState("");
   const [sourceMenuOpen, setSourceMenuOpen] = useState(false);
-  const [pickSource, setPickSource] = useState<PackageSource>("folder");
+  const [pickSource, setPickSource] = useState<PackageSource>("zip");
+  const [developerFolders, setDeveloperFolders] = useState<boolean | null>(null);
+  const [developerBusy, setDeveloperBusy] = useState(false);
   const [linkDialog, setLinkDialog] = useState<LinkDialogRequest | null>(null);
   const [linkBusy, setLinkBusy] = useState(false);
   /** One plugin dialog at a time: a queued approval waits while the link dialog is open, such as during Choose again. */
   const consent = locked || linkDialog ? undefined : consentQueue[0];
   const sourceMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!bridge.plugins_developer_folders_status || !bridge.plugins_set_developer_folders || locked) {
+      setDeveloperFolders(null);
+      return;
+    }
+    let active = true;
+    void bridge.plugins_developer_folders_status().then(value => {
+      if (active) setDeveloperFolders(value);
+    }).catch(() => {
+      if (active) setDeveloperFolders(null);
+    });
+    return () => { active = false; };
+  }, [locked]);
 
   useEffect(() => {
     if (!sourceMenuOpen) return;
@@ -596,10 +613,10 @@ export function PluginsSettings({ plugins, locked, pluginRequest }: PluginsSetti
 
   const handlePreview = async (preview: InstallPreview) => {
     const { name } = preview.manifest;
-    if (preview.kind === "same") {
-      setStatus(sameCopy(preview));
-    } else if (preview.requiresApproval) {
+    if (preview.requiresApproval) {
       requestConsent(preview, addRef.current, addRef.current);
+    } else if (preview.kind === "same") {
+      setStatus(sameCopy(preview));
     } else {
       try {
         const summary = await plugins.install(preview.previewId);
@@ -612,6 +629,7 @@ export function PluginsSettings({ plugins, locked, pluginRequest }: PluginsSetti
 
   /** Opens the native picker for one source. A cancelled picker leaves everything as it was. */
   const choosePackage = async (source: PackageSource, fromDetails = false) => {
+    if (source === "folder" && developerFolders !== true) return;
     setError("");
     setPickSource(source);
     setPicking(true);
@@ -625,6 +643,25 @@ export function PluginsSettings({ plugins, locked, pluginRequest }: PluginsSetti
       if (errorCode(failure) !== "stale") setError(pluginErrorText(failure, ADD_ERROR_COPY));
     } finally {
       setPicking(false);
+    }
+  };
+
+  const setDeveloperFolderState = async (enabled: boolean) => {
+    if (!bridge.plugins_set_developer_folders || !bridge.plugins_developer_folders_status) return;
+    setDeveloperBusy(true);
+    setError("");
+    try {
+      setDeveloperFolders(await bridge.plugins_set_developer_folders(enabled));
+      void plugins.refresh();
+    } catch {
+      setError("Couldn't change developer folders. Try again.");
+      try {
+        setDeveloperFolders(await bridge.plugins_developer_folders_status());
+      } catch {
+        setDeveloperFolders(null);
+      }
+    } finally {
+      setDeveloperBusy(false);
     }
   };
 
@@ -665,14 +702,14 @@ export function PluginsSettings({ plugins, locked, pluginRequest }: PluginsSetti
       const preview = await fetchUpdate(plugin.id, controller.signal);
       if (controller.signal.aborted || !preview) {
         cancelled();
-      } else if (preview.kind === "same") {
-        announce(sameCopy(preview));
-        void plugins.refresh();
       } else if (preview.requiresApproval) {
         const detailsButton = `plugin-details-open-${dom}`;
         if (fromDetails) setDetails(null);
         else setStatus("");
         requestConsent(preview, document.getElementById(fromDetails ? detailsButton : `plugin-update-${dom}`), document.getElementById(detailsButton));
+      } else if (preview.kind === "same") {
+        announce(sameCopy(preview));
+        void plugins.refresh();
       } else {
         const summary = await plugins.install(preview.previewId);
         announce(fromDetails ? `Updated to ${summary.version}.` : `${summary.name} updated to ${summary.version}.`);
@@ -814,16 +851,28 @@ export function PluginsSettings({ plugins, locked, pluginRequest }: PluginsSetti
               </button>
               {sourceMenuOpen && (
                 <div id="plugins-add-menu" ref={sourceMenuRef} role="menu" aria-label="Add plugin from" className="plugins-source-menu" onKeyDown={event => onSourceMenuKeyDown(event, () => setSourceMenuOpen(false), addRef)}>
-                  <button id="plugins-add-folder" type="button" role="menuitem" data-plugin-source="folder" disabled={picking || linkBusy} onClick={() => { setSourceMenuOpen(false); void choosePackage("folder"); }}>Choose folder…</button>
                   <button id="plugins-add-zip" type="button" role="menuitem" data-plugin-source="zip" disabled={picking || linkBusy} onClick={() => { setSourceMenuOpen(false); void choosePackage("zip"); }}>Choose ZIP…</button>
                   {linkSupported && (
                     <button id="plugins-add-link" type="button" role="menuitem" data-plugin-source="link" disabled={picking || linkBusy} onClick={() => openLink()}>GitHub link…</button>
                   )}
+                  {developerFolders && <button id="plugins-add-folder" type="button" role="menuitem" data-plugin-source="dev-folder" disabled={picking || linkBusy || developerBusy} onClick={() => { setSourceMenuOpen(false); void choosePackage("folder"); }}>Developer folder…</button>}
                 </div>
               )}
             </span>
           )}
         </div>
+        {developerFolders !== null && !locked && (
+          <div id="settings-plugin-dev-folders" className="settings-control-row">
+            <div>
+              <label htmlFor="plugin-dev-folders-switch">Run unsigned plugin folders</label>
+              <p id="plugin-dev-folders-hint" className="settings-note">For plugin authors, for this desktop session only. Peppy can't check who made these files.</p>
+            </div>
+            <span className="settings-switch">
+              <input id="plugin-dev-folders-switch" type="checkbox" role="switch" aria-checked={developerFolders} aria-describedby="plugin-dev-folders-hint" checked={developerFolders} disabled={developerBusy} onChange={event => void setDeveloperFolderState(event.target.checked)} />
+              <span aria-hidden />
+            </span>
+          </div>
+        )}
         {error && <p id="plugins-error" className="settings-error" role="alert">{error}</p>}
         {cardState === "ready" && (
           <ul id="plugin-list" aria-label="Plugins">
@@ -854,7 +903,7 @@ export function PluginsSettings({ plugins, locked, pluginRequest }: PluginsSetti
             ))}
           </ul>
         )}
-        {cardState === "empty" && <p id="plugins-empty" className="settings-note">No plugins yet. Add one from a folder, a ZIP file or a GitHub link.</p>}
+        {cardState === "empty" && <p id="plugins-empty" className="settings-note">No plugins yet. Add one from a signed ZIP file or a GitHub link.</p>}
         {cardState === "loading" && <p id="plugins-loading" className="settings-note" role="status">Loading plugins…</p>}
         {cardState === "locked" && <p id="plugins-locked" className="settings-note"><Lock size={12} aria-hidden />Unlock Peppy to see and change plugins.</p>}
         {cardState === "load-error" && (
@@ -942,6 +991,7 @@ export function PluginsSettings({ plugins, locked, pluginRequest }: PluginsSetti
           removeError={removeError}
           reloadError={reloadError}
           updatesSupported={updatesSupported}
+          developerFolders={developerFolders === true && !developerBusy}
           update={detailsUpdate}
           onReload={target => void reload(target)}
           onUpdate={source => void choosePackage(source, true)}

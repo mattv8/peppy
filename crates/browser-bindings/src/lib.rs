@@ -29,6 +29,8 @@ mod newenrollment;
 mod origin;
 
 mod attachment_retention;
+#[cfg(any(target_os = "emscripten", test))]
+mod browser_plugin_archives;
 mod contacts;
 mod context;
 mod conversation;
@@ -323,6 +325,10 @@ impl BrowserCore {
     }
     fn call(&mut self, command: &str, raw_args: Option<&RawValue>) -> Result<Value, Failure> {
         match command {
+            #[cfg(any(target_os = "emscripten", test))]
+            "_worker_store_plugin_archive" => self.store_plugin_archive(args_value(raw_args)?),
+            #[cfg(any(target_os = "emscripten", test))]
+            "_worker_open_plugin_archive" => self.open_plugin_archive(args_value(raw_args)?),
             "_worker_initialize"
             | "_worker_enroll_identity"
             | "_worker_unlock_identity"

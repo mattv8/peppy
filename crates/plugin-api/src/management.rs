@@ -138,16 +138,16 @@ pub struct InstallPreview {
     pub current: Option<InstallCurrent>,
     pub added: PermissionDelta,
     pub removed: PermissionDelta,
-    /// True for `new`, and for `update` when `added` has any entry.
+    /// True for a new install, added capabilities, or a new or changed signer.
     pub requires_approval: bool,
-    /// Always includes `unsigned`.
+    /// Includes `unsigned` when no signature was verified.
     pub warnings: Vec<InstallWarning>,
     /// The release a link preview came from.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub link: Option<InstallLink>,
-    /// `Some(true)` only when the verified tree is identical to the installed one and only the
-    /// recorded source changes: a record-only commit that leaves the installed files as they are.
+    /// `Some(true)` only when the verified tree and signer are unchanged and only the recorded
+    /// source changes: a record-only commit that leaves the installed files as they are.
     /// Absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

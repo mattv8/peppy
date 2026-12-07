@@ -6,6 +6,7 @@ mod drafts;
 mod instance;
 mod key_profiles;
 mod mcp;
+mod plugin_releases;
 mod sync;
 mod vault_identity;
 
@@ -248,7 +249,7 @@ use peppy_hosted_api::{
 use peppy_protocol::{
     Envelope, EnvelopePurpose, LiveFrameV2, LiveHelloV2, MEMBERSHIP_PROTOCOL_VERSION,
     MembershipBootstrapV1, MembershipControlV1, MembershipDeviceV1, MembershipRoleV1,
-    MembershipVersionV1,
+    MembershipVersionV1, is_publisher_pin_origin_tag, publisher_pin_origin_tag,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -910,11 +911,13 @@ fn build_router_with_live_backend(
         .route("/v1/devices", get(devices))
         .merge(mcp::routes())
         .merge(connectors::routes())
+        .merge(plugin_releases::routes())
         .route(
             "/v1/capabilities",
             get(capabilities).post(update_capabilities),
         )
         .route("/v1/events", post(ingest))
+        .route("/v1/publisher-pins", post(ingest_publisher_pin))
         .route(
             "/v1/compaction/capability",
             post(register_compaction_capability),
@@ -2869,12 +2872,53 @@ async fn ingest(
     h: HeaderMap,
     Json(e): Json<Envelope>,
 ) -> ApiResult<Json<Accepted>> {
+    ingest_with_mode(s, h, e, false).await
+}
+
+async fn ingest_publisher_pin(
+    State(s): State<ApiState>,
+    h: HeaderMap,
+    Json(e): Json<Envelope>,
+) -> ApiResult<Json<Accepted>> {
+    ingest_with_mode(s, h, e, true).await
+}
+
+async fn ingest_with_mode(
+    s: ApiState,
+    h: HeaderMap,
+    e: Envelope,
+    pin_mode: bool,
+) -> ApiResult<Json<Accepted>> {
+    let protected = e
+        .origin_tag
+        .as_ref()
+        .is_some_and(is_publisher_pin_origin_tag);
+    if !pin_mode && protected {
+        return Err(ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_envelope",
+        ));
+    }
     let p = authenticated(&s, &h, Operation::Send).await?;
     if e.vault_id.0 != p.vault || e.producer_device_id.0 != p.device {
         return Err(ApiError(StatusCode::FORBIDDEN, "producer_not_authorized"));
     }
     e.validate()
         .map_err(|_| ApiError(StatusCode::UNPROCESSABLE_ENTITY, "invalid_envelope"))?;
+    if protected != pin_mode
+        || (protected
+            && (e.origin_tag != Some(publisher_pin_origin_tag(e.envelope_id))
+                || e.purpose != EnvelopePurpose::Event
+                || e.owner_only
+                || e.route.is_some()
+                || e.compaction.is_some()
+                || e.ciphertext.len() > 8 * 1024))
+    {
+        return Err(ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_envelope",
+        ));
+    }
     let digest = e
         .wire_digest()
         .map_err(|_| ApiError(StatusCode::UNPROCESSABLE_ENTITY, "invalid_envelope"))?;
@@ -2898,9 +2942,10 @@ async fn ingest(
     // are all serialized per vault, so concurrent identical retries resolve to
     // `duplicate:true` rather than a unique-violation conflict.
     let vault_meta = sqlx::query(
-        "SELECT key_epoch,profile_fingerprint FROM vaults WHERE vault_id=$1 FOR UPDATE",
+        "SELECT key_epoch,profile_fingerprint,CASE WHEN $2 THEN public_key_profile->'crypto_suite' END AS pin_crypto_suite FROM vaults WHERE vault_id=$1 FOR UPDATE",
     )
     .bind(p.vault)
+    .bind(pin_mode)
     .fetch_one(&mut *tx)
     .await
     .map_err(|error| database_unavailable(&error, "ingest_vault_lock"))?;
@@ -2908,12 +2953,48 @@ async fn ingest(
     if e.owner_only && role != "owner" {
         return Err(ApiError(StatusCode::FORBIDDEN, "owner_required"));
     }
+    if protected {
+        // Hold the relation lock through admission so a concurrent downgrade cannot
+        // remove the guard between this check and the insert.
+        sqlx::query("LOCK TABLE encrypted_records IN ROW EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| database_unavailable(&error, "pin_retention_lock"))?;
+        let guarded: bool = sqlx::query_scalar("SELECT (SELECT count(*)=2 FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_proc f ON f.oid=t.tgfoid WHERE t.tgrelid='encrypted_records'::regclass AND NOT t.tgisinternal AND t.tgenabled IN ('O','A') AND ((t.tgname='publisher_pin_admit_v1' AND f.proname='publisher_pin_admit_v1' AND t.tgtype=23) OR (t.tgname='publisher_pin_retain_v1' AND f.proname='publisher_pin_retain_v1' AND t.tgtype=11))) AND EXISTS (SELECT 1 FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid=i.indexrelid JOIN pg_catalog.pg_am am ON am.oid=c.relam JOIN pg_catalog.pg_attribute v ON v.attrelid=i.indrelid AND v.attname='vault_id' JOIN pg_catalog.pg_attribute e ON e.attrelid=i.indrelid AND e.attname='envelope_id' WHERE i.indrelid='encrypted_records'::regclass AND c.relname='encrypted_records_vault_envelope_idx' AND am.amname='btree' AND i.indisvalid AND i.indisready AND NOT i.indisunique AND i.indnkeyatts=2 AND i.indnatts=2 AND i.indkey[0]=v.attnum AND i.indkey[1]=e.attnum AND i.indpred IS NULL AND i.indexprs IS NULL)")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|error| database_unavailable(&error, "pin_retention_guard"))?;
+        if !guarded {
+            return Err(ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "publisher_pin_retention_unavailable",
+            ));
+        }
+        let lower = peppy_protocol::PUBLISHER_PIN_ORIGIN_PREFIX.to_vec();
+        let mut upper = lower.clone();
+        *upper.last_mut().expect("nonempty pin prefix") += 1;
+        let has_tombstone: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM compacted_records WHERE vault_id=$1 AND origin_tag >= $2 AND origin_tag < $3)")
+            .bind(p.vault).bind(lower).bind(upper)
+            .fetch_one(&mut *tx).await
+            .map_err(|error| database_unavailable(&error, "pin_compacted_history"))?;
+        if has_tombstone {
+            return Err(ApiError(StatusCode::CONFLICT, "idempotency_conflict"));
+        }
+        sqlx::query("SELECT set_config('peppy.publisher_pin_admit', 'on', true)")
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| database_unavailable(&error, "pin_admission_setting"))?;
+    }
     withdraw_legacy_retention_mutation(&mut tx, &h, p.vault, p.device).await?;
     // Identity lives in the immutable records, which outlive transport-log
     // pruning. A retry stays observable after a key epoch or route changes.
-    let compacted=sqlx::query("SELECT original_cursor,cipher_digest FROM compacted_records WHERE vault_id=$1 AND producer_device_id=$2 AND (producer_sequence=$3 OR envelope_id=$4 OR (command_id IS NOT NULL AND command_id=$5)) LIMIT 1").bind(p.vault).bind(p.device).bind(e.producer_sequence.0 as i64).bind(e.envelope_id.0).bind(e.command_id.map(|v|v.0)).fetch_optional(&mut *tx).await.map_err(|error| database_unavailable(&error, "ingest_compacted_duplicate_lookup"))?;
+    let compacted=sqlx::query("SELECT original_cursor,cipher_digest,origin_tag FROM compacted_records WHERE vault_id=$1 AND producer_device_id=$2 AND (producer_sequence=$3 OR envelope_id=$4 OR (command_id IS NOT NULL AND command_id=$5)) LIMIT 1").bind(p.vault).bind(p.device).bind(e.producer_sequence.0 as i64).bind(e.envelope_id.0).bind(e.command_id.map(|v|v.0)).fetch_optional(&mut *tx).await.map_err(|error| database_unavailable(&error, "ingest_compacted_duplicate_lookup"))?;
     if let Some(row) = compacted {
-        if row.get::<Vec<u8>, _>("cipher_digest") == digest {
+        let stored: Option<Vec<u8>> = row.get("origin_tag");
+        let stored_protected = stored
+            .as_deref()
+            .is_some_and(|tag| tag.starts_with(peppy_protocol::PUBLISHER_PIN_ORIGIN_PREFIX));
+        if !protected && !stored_protected && row.get::<Vec<u8>, _>("cipher_digest") == digest {
             return Ok(Json(Accepted {
                 cursor: row.get::<i64, _>("original_cursor").to_string(),
                 duplicate: true,
@@ -2922,9 +3003,28 @@ async fn ingest(
         }
         return Err(ApiError(StatusCode::CONFLICT, "idempotency_conflict"));
     }
-    let existing=sqlx::query("SELECT cursor,cipher_digest FROM encrypted_records WHERE vault_id=$1 AND producer_device_id=$2 AND (producer_sequence=$3 OR envelope_id=$4 OR (command_id IS NOT NULL AND command_id=$5)) LIMIT 1").bind(p.vault).bind(p.device).bind(e.producer_sequence.0 as i64).bind(e.envelope_id.0).bind(e.command_id.map(|v|v.0)).fetch_optional(&mut *tx).await.map_err(|error| database_unavailable(&error, "ingest_duplicate_lookup"))?;
+    let existing=sqlx::query("SELECT cursor,cipher_digest,origin_tag,CASE WHEN $6 THEN envelope END AS envelope,envelope->>'origin_tag' AS wire_origin_tag FROM encrypted_records WHERE vault_id=$1 AND producer_device_id=$2 AND (producer_sequence=$3 OR envelope_id=$4 OR (command_id IS NOT NULL AND command_id=$5)) LIMIT 1").bind(p.vault).bind(p.device).bind(e.producer_sequence.0 as i64).bind(e.envelope_id.0).bind(e.command_id.map(|v|v.0)).bind(pin_mode).fetch_optional(&mut *tx).await.map_err(|error| database_unavailable(&error, "ingest_duplicate_lookup"))?;
     if let Some(row) = existing {
-        if row.get::<Vec<u8>, _>("cipher_digest") == digest {
+        let stored: Option<Vec<u8>> = row.get("origin_tag");
+        let stored_wire_tag = row
+            .get::<Option<String>, _>("wire_origin_tag")
+            .and_then(|tag| STANDARD.decode(tag).ok());
+        let stored_protected = stored
+            .as_deref()
+            .is_some_and(|tag| tag.starts_with(peppy_protocol::PUBLISHER_PIN_ORIGIN_PREFIX))
+            || stored_wire_tag
+                .as_deref()
+                .is_some_and(|tag| tag.starts_with(peppy_protocol::PUBLISHER_PIN_ORIGIN_PREFIX));
+        if row.get::<Vec<u8>, _>("cipher_digest") == digest
+            && (!(protected || stored_protected)
+                || (protected
+                    && stored.as_deref() == e.origin_tag.as_ref().map(|tag| tag.as_slice())
+                    && stored_wire_tag.as_deref() == stored.as_deref()
+                    && row.get::<serde_json::Value, _>("envelope")
+                        == serde_json::to_value(&e).map_err(|_| {
+                            ApiError(StatusCode::UNPROCESSABLE_ENTITY, "invalid_envelope")
+                        })?))
+        {
             let c: i64 = row.get("cursor");
             return Ok(Json(Accepted {
                 cursor: c.to_string(),
@@ -2934,6 +3034,17 @@ async fn ingest(
         }
         return Err(ApiError(StatusCode::CONFLICT, "idempotency_conflict"));
     }
+    if protected {
+        let collision: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM encrypted_records WHERE vault_id=$1 AND envelope_id=$2 AND publisher_pin_marked(origin_tag,envelope))")
+            .bind(p.vault)
+            .bind(e.envelope_id.0)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|error| database_unavailable(&error, "pin_identity_lookup"))?;
+        if collision {
+            return Err(ApiError(StatusCode::CONFLICT, "idempotency_conflict"));
+        }
+    }
     let indexed_origin_tag = if let Some(origin_tag) = e.origin_tag {
         let existing = sqlx::query("SELECT cursor,producer_device_id FROM encrypted_records WHERE vault_id=$1 AND origin_tag=$2 UNION ALL SELECT original_cursor AS cursor,producer_device_id FROM compacted_records WHERE vault_id=$1 AND origin_tag=$2 LIMIT 1")
             .bind(p.vault)
@@ -2942,6 +3053,9 @@ async fn ingest(
             .await
             .map_err(|error| database_unavailable(&error, "ingest_origin_duplicate_lookup"))?;
         match existing {
+            Some(_) if protected => {
+                return Err(ApiError(StatusCode::CONFLICT, "idempotency_conflict"));
+            }
             Some(row) if row.get::<Uuid, _>("producer_device_id") != p.device => {
                 tracing::info!(vault_id = %p.vault, "origin tag duplicate");
                 return Ok(Json(Accepted {
@@ -2958,6 +3072,17 @@ async fn ingest(
     };
     let current_epoch = vault_meta.get::<i32, _>("key_epoch") as u32;
     let current_fingerprint: String = vault_meta.get("profile_fingerprint");
+    if protected && (current_epoch != e.key_epoch || current_fingerprint != e.profile_fingerprint) {
+        return Err(ApiError(StatusCode::CONFLICT, "retired_key_epoch"));
+    }
+    if protected
+        && vault_meta
+            .get::<Option<serde_json::Value>, _>("pin_crypto_suite")
+            .and_then(|suite| suite.as_u64())
+            != Some(u64::from(e.crypto_suite))
+    {
+        return Err(ApiError(StatusCode::CONFLICT, "key_profile_mismatch"));
+    }
     match e.purpose {
         // New carrier commands are only accepted under the active epoch.
         EnvelopePurpose::Command => {

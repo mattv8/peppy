@@ -3,7 +3,7 @@ use std::env;
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
-const UP: [&str; 38] = [
+const UP: [&str; 39] = [
     include_str!("../migrations/0001_foundation.sql"),
     include_str!("../migrations/0002_messaging.sql"),
     include_str!("../migrations/0003_pairing_proofs.sql"),
@@ -42,9 +42,10 @@ const UP: [&str; 38] = [
     include_str!("../migrations/0036_mcp_grant_fence.sql"),
     include_str!("../migrations/0037_mcp_oauth_provisional.sql"),
     include_str!("../migrations/0038_connectors.sql"),
+    include_str!("../migrations/0039_publisher_pin_retention.sql"),
 ];
 
-const DOWN: [&str; 38] = [
+const DOWN: [&str; 39] = [
     include_str!("../migrations/down/0001_foundation.down.sql"),
     include_str!("../migrations/down/0002_messaging.down.sql"),
     include_str!("../migrations/down/0003_pairing_proofs.down.sql"),
@@ -83,6 +84,7 @@ const DOWN: [&str; 38] = [
     include_str!("../migrations/down/0036_mcp_grant_fence.down.sql"),
     include_str!("../migrations/down/0037_mcp_oauth_provisional.down.sql"),
     include_str!("../migrations/down/0038_connectors.down.sql"),
+    include_str!("../migrations/down/0039_publisher_pin_retention.down.sql"),
 ];
 
 #[tokio::test]

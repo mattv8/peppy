@@ -221,6 +221,404 @@ fn device(device_id: Uuid) -> Value {
 }
 
 #[tokio::test]
+async fn publisher_pin_sql_admission_requires_canonical_marker_and_setting() {
+    let fixture = Fixture::new().await;
+    let vault = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let mut tag = b"peppy-pubpin-v1!".to_vec();
+    tag.extend_from_slice(id.as_bytes());
+    let wire = STANDARD.encode(&tag);
+    let other = STANDARD.encode([1_u8; 32]);
+    let mut wrong_tag = b"peppy-pubpin-v1!".to_vec();
+    wrong_tag.extend_from_slice(Uuid::new_v4().as_bytes());
+    for (setting, indexed, value, allowed) in [
+        (false, Some(tag.clone()), json!(wire), false),
+        (true, None, json!(wire), false),
+        (true, Some(tag.clone()), json!(other), false),
+        (
+            true,
+            Some(wrong_tag.clone()),
+            json!(STANDARD.encode(wrong_tag)),
+            false,
+        ),
+        (true, Some(tag.clone()), json!({"bad": "type"}), false),
+        (true, Some(tag.clone()), json!(wire), true),
+        (false, None, json!(null), true),
+    ] {
+        let mut tx = peppy_server::scope::begin(&fixture.runtime, vault)
+            .await
+            .unwrap();
+        if setting {
+            sqlx::query("SET LOCAL peppy.publisher_pin_admit = 'on'")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        let result = sqlx::query("INSERT INTO encrypted_records (vault_id,envelope_id,envelope,producer_device_id,cursor,producer_sequence,purpose,cipher_digest,origin_tag) VALUES ($1,$2,$3,$4,1,1,'event',$5,$6)")
+            .bind(vault).bind(id).bind(json!({"origin_tag": value}))
+            .bind(Uuid::new_v4()).bind(vec![1_u8]).bind(indexed)
+            .execute(&mut *tx).await;
+        assert_eq!(result.is_ok(), allowed, "{result:?}");
+        tx.rollback().await.unwrap();
+    }
+    for byte in 0_u8..=255 {
+        let mut bytes = b"peppy-pubpin-v1!".to_vec();
+        bytes.extend_from_slice(&[byte; 16]);
+        let encoded = STANDARD.encode(bytes);
+        let marked: bool = sqlx::query_scalar("SELECT publisher_pin_marked(NULL, $1)")
+            .bind(json!({"origin_tag": encoded}))
+            .fetch_one(&fixture.runtime)
+            .await
+            .unwrap();
+        assert!(marked, "byte {byte}");
+    }
+    for value in [
+        json!(null),
+        json!(42),
+        json!([]),
+        json!({}),
+        json!("cGVwcHktcHVicGluLXYxIP"),
+    ] {
+        let marked: bool = sqlx::query_scalar("SELECT publisher_pin_marked(NULL, $1)")
+            .bind(json!({"origin_tag": value}))
+            .fetch_one(&fixture.runtime)
+            .await
+            .unwrap();
+        assert!(!marked);
+    }
+    let index: Option<(String, bool, bool)> = sqlx::query_as("SELECT pg_get_indexdef(i.indexrelid), i.indisunique, i.indisvalid FROM pg_index i WHERE i.indexrelid=to_regclass('encrypted_records_vault_envelope_idx') AND i.indrelid='encrypted_records'::regclass")
+        .fetch_optional(&fixture.runtime).await.unwrap();
+    fixture.cleanup().await;
+    let (definition, unique, valid) = index.expect("vault/envelope index is installed");
+    assert!(
+        definition.ends_with("USING btree (vault_id, envelope_id)"),
+        "{definition}"
+    );
+    assert!(!unique && valid);
+}
+
+#[tokio::test]
+async fn publisher_pin_sql_retains_legacy_wire_and_blocks_downgrade() {
+    let fixture = Fixture::new().await;
+    let vault = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let mut tag = b"peppy-pubpin-v1!".to_vec();
+    tag.extend_from_slice(id.as_bytes());
+    let mut setup = fixture.migration.begin().await.unwrap();
+    sqlx::query("ALTER TABLE encrypted_records DISABLE TRIGGER publisher_pin_admit_v1")
+        .execute(&mut *setup)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO encrypted_records (vault_id,envelope_id,envelope,producer_device_id,cursor,producer_sequence,purpose,cipher_digest,origin_tag) VALUES ($1,$2,$3,$4,1,1,'event',$5,NULL)")
+        .bind(vault).bind(id).bind(json!({"origin_tag": STANDARD.encode(&tag)}))
+        .bind(Uuid::new_v4()).bind(vec![1_u8])
+        .execute(&mut *setup).await.unwrap();
+    sqlx::query("ALTER TABLE encrypted_records ENABLE TRIGGER publisher_pin_admit_v1")
+        .execute(&mut *setup)
+        .await
+        .unwrap();
+    setup.commit().await.unwrap();
+
+    for pool in [&fixture.runtime, &fixture.maintenance] {
+        let mut tx = peppy_server::scope::begin(pool, vault).await.unwrap();
+        sqlx::query("SET LOCAL peppy.compaction = 'on'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let error = sqlx::query("DELETE FROM encrypted_records WHERE vault_id=$1")
+            .bind(vault)
+            .execute(&mut *tx)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("publisher pin records cannot be compacted")
+        );
+        tx.rollback().await.unwrap();
+
+        let mut tx = peppy_server::scope::begin(pool, vault).await.unwrap();
+        assert!(
+            sqlx::query("UPDATE encrypted_records SET envelope='{}' WHERE vault_id=$1")
+                .bind(vault)
+                .execute(&mut *tx)
+                .await
+                .is_err()
+        );
+        tx.rollback().await.unwrap();
+    }
+    let down = include_str!("../migrations/down/0039_publisher_pin_retention.down.sql");
+    let mut tx = fixture.migration.begin().await.unwrap();
+    let error = sqlx::raw_sql(down).execute(&mut *tx).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("cannot downgrade publisher pin retention")
+    );
+    tx.rollback().await.unwrap();
+
+    let mut tx = peppy_server::scope::begin(&fixture.maintenance, vault)
+        .await
+        .unwrap();
+    sqlx::query("SET LOCAL peppy.vault_delete = 'on'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM encrypted_records WHERE vault_id=$1")
+        .bind(vault)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = fixture.migration.begin().await.unwrap();
+    sqlx::query("INSERT INTO compacted_records(vault_id,producer_device_id,producer_sequence,envelope_id,cipher_digest,original_cursor,origin_tag) VALUES ($1,$2,1,$3,$4,1,$5)")
+        .bind(vault).bind(Uuid::new_v4()).bind(id).bind(vec![1_u8]).bind(tag)
+        .execute(&mut *tx).await.unwrap();
+    let error = sqlx::raw_sql(down).execute(&mut *tx).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("cannot downgrade publisher pin retention")
+    );
+    tx.rollback().await.unwrap();
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn publisher_pin_downgrade_does_not_wait_for_compacted_lock() {
+    let fixture = Fixture::new().await;
+    let mut runtime = fixture.runtime.begin().await.unwrap();
+    sqlx::query("LOCK TABLE compacted_records IN ROW EXCLUSIVE MODE")
+        .execute(&mut *runtime)
+        .await
+        .unwrap();
+    let mut migration = fixture.migration.begin().await.unwrap();
+    sqlx::query("SET LOCAL lock_timeout='500ms'")
+        .execute(&mut *migration)
+        .await
+        .unwrap();
+    let error = sqlx::raw_sql(include_str!(
+        "../migrations/down/0039_publisher_pin_retention.down.sql"
+    ))
+    .execute(&mut *migration)
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error.as_database_error().and_then(|e| e.code()).as_deref(),
+        Some("55P03")
+    );
+    assert!(!error.to_string().contains("lock timeout"), "{error}");
+    migration.rollback().await.unwrap();
+    let triggers: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_trigger WHERE tgrelid='encrypted_records'::regclass AND tgname IN ('publisher_pin_admit_v1','publisher_pin_retain_v1') AND tgenabled IN ('O','A')")
+        .fetch_one(&fixture.runtime).await.unwrap();
+    assert_eq!(triggers, 2);
+    sqlx::query("LOCK TABLE encrypted_records IN ROW EXCLUSIVE MODE")
+        .execute(&mut *runtime)
+        .await
+        .unwrap();
+    runtime.commit().await.unwrap();
+    let vault = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    let mut tag = b"peppy-pubpin-v1!".to_vec();
+    tag.extend_from_slice(id.as_bytes());
+    let mut tx = peppy_server::scope::begin(&fixture.runtime, vault)
+        .await
+        .unwrap();
+    let error = sqlx::query("INSERT INTO encrypted_records (vault_id,envelope_id,envelope,producer_device_id,cursor,producer_sequence,purpose,cipher_digest,origin_tag) VALUES ($1,$2,$3,$4,1,1,'event',$5,$6)")
+        .bind(vault).bind(id).bind(json!({"origin_tag": STANDARD.encode(&tag)}))
+        .bind(Uuid::new_v4()).bind(vec![1_u8]).bind(tag)
+        .execute(&mut *tx).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("invalid publisher pin admission")
+    );
+    tx.rollback().await.unwrap();
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn publisher_pin_retention_uses_split_community_roles() {
+    let fixture = Fixture::new().await;
+    let vault = Uuid::new_v4();
+    let profile = KeyProfile::new(vault, 1).unwrap();
+    let fingerprint = profile.fingerprint().unwrap();
+    let owner = create_owner(
+        &fixture.migration,
+        serde_json::to_value(profile).unwrap(),
+        vec![7, 8, 9],
+        fingerprint.clone(),
+        1,
+    )
+    .await
+    .unwrap();
+    let app = fixture.app().await;
+    let bearer = &owner.device_token;
+    async fn request(
+        app: Router,
+        method: Method,
+        path: &str,
+        bearer: &str,
+        body: Option<&Value>,
+    ) -> Response<Body> {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", format!("Bearer {bearer}"))
+            .header("content-type", "application/json")
+            .body(body.map_or_else(Body::empty, |value| Body::from(value.to_string())))
+            .unwrap();
+        app.oneshot(request).await.unwrap()
+    }
+    let event = |sequence: u64, id: Uuid| {
+        json!({
+            "protocol_version": 1, "envelope_id": id, "command_id": null,
+            "vault_id": vault, "producer_device_id": owner.device_id,
+            "producer_sequence": sequence.to_string(), "key_epoch": 1,
+            "crypto_suite": 1, "profile_fingerprint": fingerprint,
+            "purpose": "event", "route": null, "ciphertext": STANDARD.encode([sequence as u8])
+        })
+    };
+    let pin_id = Uuid::new_v4();
+    let mut tag = [0_u8; 32];
+    tag[..16].copy_from_slice(b"peppy-pubpin-v1!");
+    tag[16..].copy_from_slice(pin_id.as_bytes());
+    let mut pin = event(1, pin_id);
+    pin["origin_tag"] = json!(STANDARD.encode(tag));
+    let ordinary = event(2, Uuid::new_v4());
+    let mut successor = event(3, Uuid::new_v4());
+    successor["compaction"] = json!({
+        "key": STANDARD.encode([7_u8; 32]), "terminal": true,
+        "supersedes": [
+            {"producer_device_id":owner.device_id,"producer_sequence":"1"},
+            {"producer_device_id":owner.device_id,"producer_sequence":"2"}
+        ]
+    });
+    let last = event(4, Uuid::new_v4());
+    for value in [&pin, &ordinary, &successor, &last] {
+        let path = if value == &pin {
+            "/v1/publisher-pins"
+        } else {
+            "/v1/events"
+        };
+        let response = request(app.clone(), Method::POST, path, bearer, Some(value)).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "{}",
+            response_body(response).await
+        );
+    }
+    let response = request(
+        app.clone(),
+        Method::POST,
+        "/v1/compaction/capability",
+        bearer,
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    let mut runtime = fixture.runtime.begin().await.unwrap();
+    sqlx::query("LOCK TABLE encrypted_records IN ROW EXCLUSIVE MODE")
+        .execute(&mut *runtime)
+        .await
+        .unwrap();
+    let mut migration = fixture.migration.begin().await.unwrap();
+    sqlx::query("SET LOCAL lock_timeout='200ms'")
+        .execute(&mut *migration)
+        .await
+        .unwrap();
+    let error =
+        sqlx::query("ALTER TABLE encrypted_records DISABLE TRIGGER publisher_pin_retain_v1")
+            .execute(&mut *migration)
+            .await
+            .unwrap_err();
+    assert_eq!(
+        error.as_database_error().and_then(|e| e.code()).as_deref(),
+        Some("55P03")
+    );
+    migration.rollback().await.unwrap();
+    runtime.rollback().await.unwrap();
+
+    sqlx::query("UPDATE event_log SET created_at=now()-interval '31 days' WHERE vault_id=$1")
+        .bind(vault)
+        .execute(&fixture.maintenance)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE record_compaction SET created_at=now()-interval '91 days' WHERE vault_id=$1",
+    )
+    .bind(vault)
+    .execute(&fixture.maintenance)
+    .await
+    .unwrap();
+    peppy_server::api::prune_replay_log(&fixture.maintenance, Duration::from_secs(30 * 86_400))
+        .await
+        .unwrap();
+    assert_eq!(
+        peppy_server::api::compact_records(&fixture.maintenance)
+            .await
+            .unwrap(),
+        2
+    );
+    let remaining: Vec<i64> = sqlx::query_scalar(
+        "SELECT cursor FROM encrypted_records WHERE vault_id=$1 ORDER BY cursor",
+    )
+    .bind(vault)
+    .fetch_all(&fixture.maintenance)
+    .await
+    .unwrap();
+    assert_eq!(remaining, vec![1, 4]);
+    let response = request(
+        app.clone(),
+        Method::GET,
+        "/v1/snapshot/records?high_water=4&compaction_generation=1&after=0",
+        bearer,
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response_body(response).await["records"][0]["envelope"], pin);
+
+    let response = request(
+        app.clone(),
+        Method::DELETE,
+        "/v1/vault",
+        "invalid",
+        Some(&json!({"vault_id": vault})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response = request(
+        app.clone(),
+        Method::DELETE,
+        "/v1/vault",
+        bearer,
+        Some(&json!({"vault_id": Uuid::new_v4()})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let response = request(
+        app,
+        Method::DELETE,
+        "/v1/vault",
+        bearer,
+        Some(&json!({"vault_id": vault})),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM encrypted_records WHERE vault_id=$1")
+            .bind(vault)
+            .fetch_one(&fixture.maintenance)
+            .await
+            .unwrap();
+    assert_eq!(remaining, 0);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
 async fn community_runtime_is_rls_scoped_and_control_plane_http_flows_work() {
     let fixture = Fixture::new().await;
 

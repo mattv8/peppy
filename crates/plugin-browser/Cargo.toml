@@ -1,0 +1,18 @@
+[package]
+name = "peppy-plugin-browser"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+peppy-plugin-api.workspace = true
+peppy-plugin-package.workspace = true
+peppy-plugin-runtime = { workspace = true, features = ["browser-engine"] }
+peppy-plugin-signature = { path = "../plugin-signature" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+base64.workspace = true

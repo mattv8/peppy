@@ -137,6 +137,50 @@ pub async fn plugins_list(
 }
 
 #[tauri::command]
+pub async fn plugins_developer_folders_status(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> BridgeResult<bool> {
+    crate::require_main(window.label())?;
+    let operation = admit(&state)?;
+    let session = state.require_session_admitted(&operation).await?;
+    let host = Arc::clone(&state.plugins);
+    let activation = activation(&state, session);
+    blocking(move || host.developer_folders_status(&activation)).await
+}
+
+#[tauri::command]
+pub async fn plugins_set_developer_folders(
+    window: WebviewWindow,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> BridgeResult<bool> {
+    crate::require_main(window.label())?;
+    let operation = admit(&state)?;
+    let session = state.require_session_admitted(&operation).await?;
+    let host = Arc::clone(&state.plugins);
+    let activation = activation(&state, session);
+    if !enabled {
+        return blocking(move || host.disable_developer_folders(&activation)).await;
+    }
+    let ticket = {
+        let (host, activation) = (Arc::clone(&host), activation.clone());
+        blocking(move || host.developer_setting_ticket(&activation)).await?
+    };
+    let accepted = crate::dialogs::confirm(
+        &app,
+        "Run unsigned plugin folders?",
+        "Anyone who can put files in a folder you choose can change what the plugin does. Turn this on only for plugins you're building.",
+        "Turn on",
+    ).await?;
+    if !accepted {
+        return blocking(move || host.developer_folders_status(&activation)).await;
+    }
+    blocking(move || host.finish_developer_enable(ticket, true)).await
+}
+
+#[tauri::command]
 pub async fn plugin_pick_package(
     window: WebviewWindow,
     app: AppHandle,
@@ -150,15 +194,32 @@ pub async fn plugin_pick_package(
     let activation = activation(&state, session);
     // The generation is taken before the dialog opens, so a session that ends while it is up
     // refuses the preview.
-    let ticket = {
-        let (host, activation) = (Arc::clone(&host), activation.clone());
-        blocking(move || host.picker_ticket(&activation)).await?
-    };
-    let Some(path) = pick(&app, source).await? else {
-        return Ok(None);
-    };
-    let zip = matches!(source, PickSource::Zip);
-    blocking(move || host.preview(&activation, ticket, &path, zip).map(Some)).await
+    match source {
+        PickSource::Zip => {
+            let ticket = {
+                let (host, activation) = (Arc::clone(&host), activation.clone());
+                blocking(move || host.picker_ticket(&activation)).await?
+            };
+            let Some(path) = pick(&app, source).await? else {
+                return Ok(None);
+            };
+            blocking(move || host.preview(&activation, ticket, &path, true).map(Some)).await
+        }
+        PickSource::Folder => {
+            let ticket = {
+                let (host, activation) = (Arc::clone(&host), activation.clone());
+                blocking(move || host.developer_picker_ticket(&activation)).await?
+            };
+            let Some(path) = pick(&app, source).await? else {
+                return Ok(None);
+            };
+            blocking(move || {
+                host.preview_developer_folder(&activation, ticket, &path)
+                    .map(Some)
+            })
+            .await
+        }
+    }
 }
 
 #[tauri::command]

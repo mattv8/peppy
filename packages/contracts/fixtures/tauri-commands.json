@@ -516,8 +516,16 @@
     "args": ["enabled", "id"]
   },
   {
+    "command": "plugins_developer_folders_status",
+    "args": []
+  },
+  {
     "command": "plugins_list",
     "args": []
+  },
+  {
+    "command": "plugins_set_developer_folders",
+    "args": ["enabled"]
   },
   {
     "command": "popout_conversation",

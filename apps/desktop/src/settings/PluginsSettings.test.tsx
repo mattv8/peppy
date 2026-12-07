@@ -6,8 +6,10 @@ import type { InstallPreview, PluginSummary } from "@peppy/generated/plugins";
 import type { PluginSettingsRequest, PluginsApi } from "./PluginsSettings";
 import { PluginSettingsSection, PluginsSettings } from "./PluginsSettings";
 
-const bridgeMock = vi.hoisted(() => ({ openExternalUrl: vi.fn(async () => undefined) }));
-vi.mock("../bridge/bridge", () => ({ bridge: { open_external_url: bridgeMock.openExternalUrl } }));
+const bridgeMock = vi.hoisted(() => ({
+  bridge: { open_external_url: vi.fn(async (_url: string) => undefined) } as { open_external_url: ReturnType<typeof vi.fn<(url: string) => Promise<undefined>>>; plugins_developer_folders_status?: () => Promise<boolean>; plugins_set_developer_folders?: (enabled: boolean) => Promise<boolean> },
+}));
+vi.mock("../bridge/bridge", () => ({ bridge: bridgeMock.bridge }));
 
 const summary = (id: string, overrides: Partial<PluginSummary> = {}): PluginSummary => ({
   id,
@@ -90,12 +92,63 @@ function fakePlugins(overrides: Partial<PluginsApi> = {}): PluginsApi {
 
 const renderCard = (plugins: PluginsApi, props: { locked?: boolean; pluginRequest?: PluginSettingsRequest } = {}) => render(<PluginsSettings plugins={plugins} locked={props.locked ?? false} pluginRequest={props.pluginRequest} />);
 /** Opens the Add plugin source menu and picks one source, as the person does. */
-const chooseFrom = (source: "folder" | "zip") => {
+const chooseFrom = (source: "zip") => {
   fireEvent.click(document.getElementById("plugins-add") as HTMLElement);
   fireEvent.click(document.getElementById(`plugins-add-${source}`) as HTMLElement);
 };
 const status = () => document.getElementById("plugins-status")?.textContent ?? "";
 const dialogTitle = () => document.querySelector("dialog[open] h2")?.textContent ?? "";
+
+it("hides developer folders without host support", () => {
+  renderCard(fakePlugins());
+  fireEvent.click(document.getElementById("plugins-add") as HTMLElement);
+  expect(screen.queryByRole("menuitem", { name: "Developer folder…" })).toBeNull();
+  expect(screen.queryByRole("switch", { name: "Run unsigned plugin folders" })).toBeNull();
+});
+
+it("uses the host's confirmed developer folder state", async () => {
+  bridgeMock.bridge.plugins_developer_folders_status = vi.fn(async () => false);
+  bridgeMock.bridge.plugins_set_developer_folders = vi.fn(async enabled => enabled);
+  const plugins = fakePlugins();
+  renderCard(plugins);
+  const toggle = await screen.findByRole("switch", { name: "Run unsigned plugin folders" });
+  fireEvent.click(toggle);
+  await waitFor(() => expect(toggle).toBeChecked());
+  fireEvent.click(document.getElementById("plugins-add") as HTMLElement);
+  fireEvent.click(screen.getByRole("menuitem", { name: "Developer folder…" }));
+  await waitFor(() => expect(plugins.pick).toHaveBeenCalledWith("folder"));
+});
+
+it("keeps developer folders off when the native confirmation is cancelled", async () => {
+  bridgeMock.bridge.plugins_developer_folders_status = vi.fn(async () => false);
+  bridgeMock.bridge.plugins_set_developer_folders = vi.fn(async () => false);
+  renderCard(fakePlugins());
+  const toggle = await screen.findByRole("switch", { name: "Run unsigned plugin folders" });
+  fireEvent.click(toggle);
+  await waitFor(() => expect(bridgeMock.bridge.plugins_set_developer_folders).toHaveBeenCalledWith(true));
+  await waitFor(() => expect(toggle).not.toBeDisabled());
+  expect(toggle).not.toBeChecked();
+});
+
+it("refreshes developer state after a failed request", async () => {
+  bridgeMock.bridge.plugins_developer_folders_status = vi.fn(async () => false);
+  bridgeMock.bridge.plugins_set_developer_folders = vi.fn(async () => { throw new Error("failed"); });
+  renderCard(fakePlugins());
+  const toggle = await screen.findByRole("switch", { name: "Run unsigned plugin folders" });
+  fireEvent.click(toggle);
+  await screen.findByRole("alert");
+  await waitFor(() => expect(toggle).not.toBeDisabled());
+  expect(toggle).not.toBeChecked();
+  expect(bridgeMock.bridge.plugins_developer_folders_status).toHaveBeenCalledTimes(2);
+});
+
+it("hides developer folders when host status fails", async () => {
+  bridgeMock.bridge.plugins_developer_folders_status = vi.fn(async () => { throw new Error("unsupported"); });
+  bridgeMock.bridge.plugins_set_developer_folders = vi.fn(async enabled => enabled);
+  renderCard(fakePlugins());
+  await waitFor(() => expect(bridgeMock.bridge.plugins_developer_folders_status).toHaveBeenCalled());
+  expect(screen.queryByRole("switch", { name: "Run unsigned plugin folders" })).toBeNull();
+});
 
 it("distinguishes approval from disabled plugin rows", () => {
   renderCard(fakePlugins({ plugins: [contacts, quick] }));
@@ -126,6 +179,8 @@ it("keeps inactive row badges and warning text outside dimmed elements", () => {
 
 afterEach(() => {
   cleanup();
+  delete bridgeMock.bridge.plugins_developer_folders_status;
+  delete bridgeMock.bridge.plugins_set_developer_folders;
 });
 
 describe("PluginsSettings", () => {
@@ -162,7 +217,7 @@ describe("PluginsSettings", () => {
   it("adds a new plugin only after the person checks the box and confirms", async () => {
     const plugins = fakePlugins({ pick: vi.fn(async () => preview()) });
     renderCard(plugins);
-    chooseFrom("folder");
+    chooseFrom("zip");
     await waitFor(() => expect(dialogTitle()).toBe("Add Table tools?"));
     const confirm = document.getElementById("plugin-install-confirm") as HTMLButtonElement;
     expect(confirm).toBeDisabled();
@@ -177,9 +232,37 @@ describe("PluginsSettings", () => {
 
   it("reports an already added, unchanged package without opening consent", async () => {
     renderCard(fakePlugins({ pick: vi.fn(async () => preview({ kind: "same", requiresApproval: false })) }));
-    chooseFrom("folder");
+    chooseFrom("zip");
     await waitFor(() => expect(status()).toBe("Table tools 1.0.0 is already added and unchanged."));
     expect(document.querySelector("dialog[open]")).toBeNull();
+  });
+
+  it("requires consent for a same-tree package needing approval", async () => {
+    const plugins = fakePlugins({ pick: vi.fn(async () => preview({ kind: "same", requiresApproval: true })) });
+    renderCard(plugins);
+    chooseFrom("zip");
+    await screen.findByRole("dialog");
+    fireEvent.click(document.getElementById("plugin-install-cancel") as HTMLElement);
+    expect(plugins.install).not.toHaveBeenCalled();
+    chooseFrom("zip");
+    await screen.findByRole("dialog");
+    fireEvent.click(document.getElementById("plugin-install-check") as HTMLElement);
+    fireEvent.click(document.getElementById("plugin-install-confirm") as HTMLElement);
+    await waitFor(() => expect(plugins.install).toHaveBeenCalledWith("preview-1"));
+  });
+
+  it("requires consent for a same-tree link update needing approval", async () => {
+    const plugins = fakePlugins({ plugins: [linked], fetchUpdate: vi.fn(async () => preview({ kind: "same", requiresApproval: true })) });
+    renderCard(plugins);
+    fireEvent.click(document.getElementById("plugin-update-com_example_notes") as HTMLElement);
+    await screen.findByRole("dialog");
+    fireEvent.click(document.getElementById("plugin-install-cancel") as HTMLElement);
+    expect(plugins.install).not.toHaveBeenCalled();
+    fireEvent.click(document.getElementById("plugin-update-com_example_notes") as HTMLElement);
+    await screen.findByRole("dialog");
+    fireEvent.click(document.getElementById("plugin-install-check") as HTMLElement);
+    fireEvent.click(document.getElementById("plugin-install-confirm") as HTMLElement);
+    await waitFor(() => expect(plugins.install).toHaveBeenCalledWith("preview-1"));
   });
 
   it("installs an update that adds no access directly", async () => {
@@ -188,7 +271,7 @@ describe("PluginsSettings", () => {
       install: vi.fn(async () => summary("com.example.notes", { version: "1.3.0" })),
     });
     renderCard(plugins);
-    chooseFrom("folder");
+    chooseFrom("zip");
     await waitFor(() => expect(status()).toBe("Conversation notes updated to 1.3.0."));
     expect(document.querySelector("dialog[open]")).toBeNull();
   });
@@ -202,7 +285,7 @@ describe("PluginsSettings", () => {
       added: { permissions: [], origins: ["https://api.notes.example"], contributions: [] },
     });
     renderCard(fakePlugins({ pick: vi.fn(async () => update) }));
-    chooseFrom("folder");
+    chooseFrom("zip");
     await waitFor(() => expect(dialogTitle()).toBe("Update Conversation notes?"));
     expect(document.getElementById("plugin-install-body")).toHaveAttribute("data-egress", "connects");
     expect(document.querySelector("#plugin-install-origins [data-origin]")).toHaveTextContent("https://api.notes.example");
@@ -214,7 +297,7 @@ describe("PluginsSettings", () => {
 
   it("shows the pending install in add mode and disables its actions", async () => {
     renderCard(fakePlugins({ pick: vi.fn(async () => preview()), install: vi.fn(() => new Promise<PluginSummary>(() => undefined)) }));
-    chooseFrom("folder");
+    chooseFrom("zip");
     await waitFor(() => expect(dialogTitle()).toBe("Add Table tools?"));
     fireEvent.click(document.getElementById("plugin-install-check") as HTMLElement);
     fireEvent.click(document.getElementById("plugin-install-confirm") as HTMLElement);
@@ -226,7 +309,7 @@ describe("PluginsSettings", () => {
   it("shows the pending install in update mode and disables its actions", async () => {
     const update = preview({ kind: "update", requiresApproval: true, manifest: { ...preview().manifest, id: "com.example.notes", name: "Conversation notes", version: "1.3.0" } });
     renderCard(fakePlugins({ pick: vi.fn(async () => update), install: vi.fn(() => new Promise<PluginSummary>(() => undefined)) }));
-    chooseFrom("folder");
+    chooseFrom("zip");
     await waitFor(() => expect(dialogTitle()).toBe("Update Conversation notes?"));
     fireEvent.click(document.getElementById("plugin-install-check") as HTMLElement);
     fireEvent.click(document.getElementById("plugin-install-confirm") as HTMLElement);
@@ -238,7 +321,7 @@ describe("PluginsSettings", () => {
   it("shows an update failure in the consent body and keeps it open to retry", async () => {
     const update = preview({ kind: "update", requiresApproval: true, manifest: { ...preview().manifest, id: "com.example.notes", name: "Conversation notes", version: "1.3.0" } });
     renderCard(fakePlugins({ pick: vi.fn(async () => update), install: vi.fn(async () => Promise.reject(new Error("boom"))) }));
-    chooseFrom("folder");
+    chooseFrom("zip");
     await waitFor(() => expect(dialogTitle()).toBe("Update Conversation notes?"));
     fireEvent.click(document.getElementById("plugin-install-check") as HTMLElement);
     fireEvent.click(document.getElementById("plugin-install-confirm") as HTMLElement);
@@ -255,7 +338,7 @@ describe("PluginsSettings", () => {
       manifest: { ...preview().manifest, id: "com.example.notes", name: "Conversation notes", version: "1.3.0", permissions: ["media:read"] },
     });
     renderCard(fakePlugins({ pick: vi.fn(async () => update) }));
-    chooseFrom("folder");
+    chooseFrom("zip");
     await waitFor(() => expect(dialogTitle()).toBe("Update Conversation notes?"));
     expect(document.getElementById("plugin-install-reads")).toHaveTextContent("Images up to 1 MB in conversations it can read.");
     expect(document.getElementById("plugin-install-reads")).not.toHaveTextContent("5 MB");
@@ -265,14 +348,14 @@ describe("PluginsSettings", () => {
     const icon = "data:image/png;base64,iVBORw0KGgo=";
     const update = preview({ kind: "update", requiresApproval: true, manifest: { ...preview().manifest, id: "com.example.notes", name: "Conversation notes", version: "1.3.0" } });
     renderCard(fakePlugins({ plugins: [{ ...notes, iconDataUrl: icon }, digest, quick], pick: vi.fn(async () => update) }));
-    chooseFrom("folder");
+    chooseFrom("zip");
     await waitFor(() => expect(dialogTitle()).toBe("Update Conversation notes?"));
     expect(document.querySelector("#plugin-install-identity img")).toHaveAttribute("src", icon);
   });
 
   it("uses the sends notice when the plugin reads messages and can connect", async () => {
     renderCard(fakePlugins({ pick: vi.fn(async () => preview({ manifest: { ...preview().manifest, origins: ["https://x.example"] } })) }));
-    chooseFrom("folder");
+    chooseFrom("zip");
     await waitFor(() => expect(document.getElementById("plugin-install-body")).toHaveAttribute("data-egress", "sends"));
     expect(document.getElementById("plugin-install-warning")).toHaveTextContent("This plugin can send what it reads to the internet");
   });
@@ -280,7 +363,7 @@ describe("PluginsSettings", () => {
   it("closes consent without an alert when native approval is declined", async () => {
     const install = vi.fn(async () => Promise.reject(Object.assign(new Error("cancelled"), { code: "plugin-approval-declined" })));
     renderCard(fakePlugins({ pick: vi.fn(async () => preview()), install }));
-    chooseFrom("folder");
+    chooseFrom("zip");
     await waitFor(() => expect(dialogTitle()).toBe("Add Table tools?"));
     fireEvent.click(document.getElementById("plugin-install-check") as HTMLElement);
     fireEvent.click(document.getElementById("plugin-install-confirm") as HTMLElement);
@@ -292,7 +375,7 @@ describe("PluginsSettings", () => {
     const pick = vi.fn(async () => preview());
     const install = vi.fn(async () => Promise.reject(Object.assign(new Error("expired"), { code: "plugin-preview-expired" })));
     renderCard(fakePlugins({ pick, install }));
-    chooseFrom("folder");
+    chooseFrom("zip");
     await waitFor(() => expect(dialogTitle()).toBe("Add Table tools?"));
     fireEvent.click(document.getElementById("plugin-install-check") as HTMLElement);
     fireEvent.click(document.getElementById("plugin-install-confirm") as HTMLElement);
@@ -303,7 +386,7 @@ describe("PluginsSettings", () => {
 
   it("shows host copy, not the raw bridge message, when the package is not a plugin", async () => {
     renderCard(fakePlugins({ pick: vi.fn(async () => Promise.reject(Object.assign(new Error("raw validator text"), { code: "plugin-invalid-package" }))) }));
-    chooseFrom("folder");
+    chooseFrom("zip");
     expect(await screen.findByText(/This isn't a Peppy plugin/)).toHaveAttribute("id", "plugins-error");
     expect(screen.queryByText(/raw validator text/)).toBeNull();
   });
@@ -329,7 +412,7 @@ describe("PluginsSettings", () => {
 
   it("maps a downgrade to the newer-version copy", async () => {
     renderCard(fakePlugins({ pick: vi.fn(async () => Promise.reject(Object.assign(new Error("raw"), { code: "plugin-downgrade" }))) }));
-    chooseFrom("folder");
+    chooseFrom("zip");
     expect(await screen.findByText("A newer version of this plugin is already added. Peppy can't replace it with an older one.")).toHaveAttribute("id", "plugins-error");
   });
 
@@ -396,19 +479,12 @@ describe("PluginsSettings", () => {
     renderCard(plugins);
     fireEvent.click(document.getElementById("plugins-add") as HTMLElement);
     expect(document.getElementById("plugins-add")).toHaveAttribute("aria-expanded", "true");
-    expect(screen.getByRole("menuitem", { name: "Choose folder…" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Developer folder…" })).toBeNull();
     expect(screen.getByRole("menuitem", { name: "Choose ZIP…" })).toBeInTheDocument();
     fireEvent.click(document.getElementById("plugins-add-zip") as HTMLElement);
     await waitFor(() => expect(plugins.pick).toHaveBeenCalledWith("zip"));
     expect(plugins.pick).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(dialogTitle()).toBe("Add Table tools?"));
-  });
-
-  it("passes folder when Choose folder is picked", async () => {
-    const plugins = fakePlugins();
-    renderCard(plugins);
-    chooseFrom("folder");
-    await waitFor(() => expect(plugins.pick).toHaveBeenCalledWith("folder"));
   });
 
   it("closes the source menu with Escape and returns focus to Add plugin", () => {
@@ -444,7 +520,7 @@ describe("PluginsSettings", () => {
     expect(dialogTitle()).toBe("Conversation notes");
   });
 
-  it("updates from a folder in details: the details modal closes and consent opens", async () => {
+  it("updates from a ZIP in details: the details modal closes and consent opens", async () => {
     const update = preview({
       kind: "update",
       requiresApproval: true,
@@ -455,9 +531,9 @@ describe("PluginsSettings", () => {
     renderCard(plugins);
     fireEvent.click(document.getElementById("plugin-details-open-com_example_notes") as HTMLElement);
     await waitFor(() => expect(dialogTitle()).toBe("Conversation notes"));
-    fireEvent.click(document.getElementById("plugin-details-update-folder") as HTMLElement);
+    fireEvent.click(document.getElementById("plugin-details-update-zip") as HTMLElement);
     await waitFor(() => expect(dialogTitle()).toBe("Update Conversation notes?"));
-    expect(plugins.pick).toHaveBeenCalledWith("folder");
+    expect(plugins.pick).toHaveBeenCalledWith("zip");
     expect(document.querySelectorAll("dialog[open]")).toHaveLength(1);
   });
 
@@ -526,7 +602,7 @@ describe("GitHub link", () => {
   it("lists folder, ZIP and GitHub link in the add menu, and arrow keys and End reach the link", () => {
     renderCard(fakePlugins());
     fireEvent.click(document.getElementById("plugins-add") as HTMLElement);
-    expect(screen.getAllByRole("menuitem").map(item => item.id)).toEqual(["plugins-add-folder", "plugins-add-zip", "plugins-add-link"]);
+    expect(screen.getAllByRole("menuitem").map(item => item.id)).toEqual(["plugins-add-zip", "plugins-add-link"]);
     const menu = screen.getByRole("menu", { name: "Add plugin from" });
     document.getElementById("plugins-add-zip")?.focus();
     fireEvent.keyDown(menu, { key: "ArrowDown" });
@@ -928,7 +1004,7 @@ describe("plugin details updates", () => {
     });
     expect(source).toHaveTextContent("github.com/mattv8/peppy-plugins#whatsapp");
     fireEvent.click(source);
-    expect(bridgeMock.openExternalUrl).toHaveBeenCalledWith("https://github.com/mattv8/peppy-plugins");
+    expect(bridgeMock.bridge.open_external_url).toHaveBeenCalledWith("https://github.com/mattv8/peppy-plugins");
   });
 
   it("says a folder or ZIP plugin is never checked, with no switch and no Check now", () => {
@@ -1034,7 +1110,7 @@ describe("plugin details updates", () => {
 
   it("shows the About copy for link and folder updates and the empty state's three sources", () => {
     const { unmount } = renderCard(fakePlugins({ plugins: [] }));
-    expect(document.getElementById("plugins-empty")).toHaveTextContent("No plugins yet. Add one from a folder, a ZIP file or a GitHub link.");
+    expect(document.getElementById("plugins-empty")).toHaveTextContent("No plugins yet.");
     unmount();
     renderCard(fakePlugins());
     fireEvent.click(document.getElementById("plugins-help-open") as HTMLElement);
@@ -1067,14 +1143,12 @@ describe("fix round", () => {
     expect(alertTexts()).toEqual([]);
   });
 
-  it("ignores Update from folder and ZIP while a link update runs", async () => {
+  it("ignores Update from ZIP while a link update runs", async () => {
     const plugins = fakePlugins({ plugins: [linked], fetchUpdate: vi.fn(() => new Promise<InstallPreview | null>(() => undefined)) });
     renderCard(plugins);
     openDetails("com_example_notes");
     fireEvent.click(document.getElementById("plugin-details-update") as HTMLElement);
-    await waitFor(() => expect(document.getElementById("plugin-details-update-folder")).toHaveAttribute("aria-disabled", "true"));
-    expect(document.getElementById("plugin-details-update-zip")).toHaveAttribute("aria-disabled", "true");
-    fireEvent.click(document.getElementById("plugin-details-update-folder") as HTMLElement);
+    await waitFor(() => expect(document.getElementById("plugin-details-update-zip")).toHaveAttribute("aria-disabled", "true"));
     fireEvent.click(document.getElementById("plugin-details-update-zip") as HTMLElement);
     expect(plugins.pick).not.toHaveBeenCalled();
   });

@@ -96,6 +96,7 @@ describe("pluginErrorText", () => {
     ["plugin-repo-not-found", "Peppy couldn't find this repository. Check the link, and that the repository is public."],
     ["plugin-release-not-found", "This repository has no release of this plugin. Check the name after #."],
     ["plugin-release-asset-missing", "The newest release doesn't include the plugin's ZIP file. Ask the plugin's author to fix the release."],
+    ["plugin-release-signature-missing", "This release doesn't provide a usable plugin signature (.sig). Ask the plugin's author to fix the release."],
     ["plugin-checksum-mismatch", "The download didn't match the checksum in the release, so Peppy didn't use it. Try again later, or tell the plugin's author."],
     ["plugin-download-failed", "Couldn't reach GitHub. Check your connection and try again."],
     ["plugin-rate-limited", "GitHub is limiting requests from this network. Try again in an hour."],

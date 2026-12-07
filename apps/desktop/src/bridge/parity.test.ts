@@ -20,7 +20,8 @@ const NATIVE_ONLY_INTEGRATIONS = [
   "open_mcp_oauth_redirect", "open_media_viewer", "plugin_action", "plugin_cancel_download",
   "plugin_check_updates", "plugin_fetch_update", "plugin_install", "plugin_pick_package",
   "plugin_reload", "plugin_remove", "plugin_render", "plugin_resolve_link", "plugin_set_enabled",
-  "plugin_set_update_checks", "plugins_list", "release_notification_reply_restore",
+  "plugin_set_update_checks", "plugins_developer_folders_status", "plugins_list",
+  "plugins_set_developer_folders", "release_notification_reply_restore",
   "set_diagnostics_enabled", "set_notification_quick_reply", "set_notification_sound",
   "subscribe_drafts", "subscribe_launch_progress", "subscribe_plugins_changed",
 ];

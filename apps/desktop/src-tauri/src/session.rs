@@ -630,6 +630,8 @@ pub struct Session {
     workers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     pub notifier: Notifier,
     pub mismatch: AtomicBool,
+    /// Latest profile observed by a completed unlock attempt, guarded by read_authority_gate.
+    unlock_observation: Mutex<Option<VaultSummary>>,
     /// Wakes the live loop to run a requested contact-projection repair snapshot now.
     pub repair_wake: Notify,
     /// One fenced repair snapshot per session (or per manual request) while the latch is set.
@@ -1107,6 +1109,7 @@ pub(crate) fn open_session_with_progress(
         workers: Mutex::new(Vec::new()),
         notifier,
         mismatch: AtomicBool::new(false),
+        unlock_observation: Mutex::new(None),
         abandoned_snapshot: Mutex::new(None),
         replay_target_high_water: Mutex::new(None),
         replay_page_in_flight: AtomicBool::new(false),
@@ -1556,6 +1559,7 @@ impl Session {
         self.mismatch.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
     pub(crate) fn set_mismatch(&self, mismatch: bool) {
         let changed = {
             let _gate = self
@@ -1565,6 +1569,39 @@ impl Session {
             self.mismatch.swap(mismatch, Ordering::AcqRel) != mismatch
         };
         if mismatch {
+            self.plugin_fence.trip();
+        }
+        if changed {
+            self.live_context_wake.notify_one();
+        }
+    }
+
+    pub(crate) fn set_mismatch_for_vault(&self, observed: &VaultSummary) {
+        let (accepted, changed) = {
+            let _gate = self
+                .read_authority_gate
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let status = self.status.lock().unwrap_or_else(|p| p.into_inner());
+            let mut prior = self
+                .unlock_observation
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if status
+                .vault
+                .as_ref()
+                .is_some_and(|vault| vault.epoch > observed.epoch)
+                || prior
+                    .as_ref()
+                    .is_some_and(|previous| previous.epoch > observed.epoch)
+            {
+                (false, false)
+            } else {
+                *prior = Some(observed.clone());
+                (true, !self.mismatch.swap(true, Ordering::AcqRel))
+            }
+        };
+        if accepted {
             self.plugin_fence.trip();
         }
         if changed {
@@ -2193,6 +2230,23 @@ impl Session {
 
     pub(crate) fn try_lock_read_authority(&self) -> Result<std::sync::MutexGuard<'_, ()>, ()> {
         self.read_authority_gate.try_lock().map_err(|_| ())
+    }
+
+    pub(crate) fn activate_epoch_if_newer(&self, epoch: u32) -> BridgeResult<()> {
+        let _gate = self
+            .read_authority_gate
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if self
+            .client
+            .key_status()
+            .map_err(core_error)?
+            .active_epoch
+            .is_some_and(|active| active < epoch)
+        {
+            self.client.activate_epoch(epoch).map_err(core_error)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn mark_all_read_authorized<P>(
@@ -4011,6 +4065,7 @@ impl Session {
         );
     }
 
+    #[cfg(test)]
     pub(crate) fn set_security_status(&self, update: impl FnOnce(&mut NetStatus)) {
         {
             let _gate = self
@@ -4020,6 +4075,57 @@ impl Session {
             self.set_status(update);
         }
         self.live_context_wake.notify_one();
+    }
+
+    /// Publishes only a non-regressing authenticated server vault observation.
+    pub(crate) fn publish_vault_summary(&self, candidate: VaultSummary) {
+        {
+            let _gate = self
+                .read_authority_gate
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            self.set_status(|status| {
+                if status
+                    .vault
+                    .as_ref()
+                    .is_none_or(|current| candidate.epoch > current.epoch || candidate == *current)
+                {
+                    status.vault = Some(candidate);
+                }
+            });
+        }
+        self.live_context_wake.notify_one();
+    }
+
+    /// A verified older profile must not clear a mismatch from a newer observation.
+    pub(crate) fn clear_mismatch_after_verified_unlock(&self, verified: &VaultSummary) {
+        let changed = {
+            let _gate = self
+                .read_authority_gate
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let current = self.status.lock().unwrap_or_else(|p| p.into_inner());
+            let mut observed = self
+                .unlock_observation
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let current_allows = current
+                .vault
+                .as_ref()
+                .is_none_or(|vault| vault.epoch < verified.epoch || vault == verified)
+                && observed
+                    .as_ref()
+                    .is_none_or(|prior| prior.epoch < verified.epoch || prior == verified);
+            if current_allows {
+                *observed = Some(verified.clone());
+                self.mismatch.swap(false, Ordering::AcqRel)
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.live_context_wake.notify_one();
+        }
     }
 }
 

@@ -161,6 +161,8 @@ export const renewHostedSession = () => "__TAURI_INTERNALS__" in window
 export const tauriBridge: DesktopBridge = {
   launch_progress: () => invoke("launch_progress"),
   plugins_list: () => invoke("plugins_list"),
+  plugins_developer_folders_status: () => invoke("plugins_developer_folders_status"),
+  plugins_set_developer_folders: enabled => invoke("plugins_set_developer_folders", { enabled }),
   plugin_pick_package: source => invoke("plugin_pick_package", { source }),
   plugin_install: previewId => invoke("plugin_install", { previewId }),
   plugin_set_enabled: (id, enabled) => invoke("plugin_set_enabled", { id, enabled }),

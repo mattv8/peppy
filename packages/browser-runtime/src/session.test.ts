@@ -12,6 +12,7 @@ import { deferred as createDeferred } from "./test-support/deferred.js";
 
 const encoder = new TextEncoder();
 const id = "123e4567-e89b-12d3-a456-426614174000";
+const signingFixture = { signature: "signature", signer: "b".repeat(64), publisherKey: "public key" };
 const cipherPath = `client.db.media/cipher/${id}.ppss`;
 const previewIds = Array.from({ length: 24 }, (_, index) => `123e4567-e89b-12d3-a456-${String(index + 1).padStart(12, "0")}`);
 
@@ -179,6 +180,533 @@ function rememberedUnlock() {
 
 describe("BrowserSession", () => {
   afterEach(() => { vi.useRealTimers(); });
+
+  it("snapshots signing evidence before queued storage and returns it on authenticated open", async () => {
+    const fs = new MemoryFs();
+    const store = new IndexedDbCheckpointStore(`session-${crypto.randomUUID()}`);
+    const core = new TrustedCore();
+    const session = await BrowserSession.boot(sessionOptions(core, fs, store));
+    fs.seedDatabase();
+    await session.enroll({}, "token", "passphrase");
+    const gate = deferred();
+    const commit = store.commit.bind(store);
+    let blocking = true;
+    vi.spyOn(store, "commit").mockImplementation(async checkpoint => { if (blocking) { blocking = false; await gate.promise; } return commit(checkpoint); });
+    const first = session.mutate("mutate", {});
+    await vi.waitFor(() => expect(store.commit).toHaveBeenCalled());
+    const signing = { signature: "signature", signer: "b".repeat(64), publisherKey: "public key", extra: "not forwarded" };
+    const expected = { signature: signing.signature, signer: signing.signer, publisherKey: signing.publisherKey };
+    vi.spyOn(core, "invoke").mockImplementation(async request => {
+      if (request.command === "_worker_store_plugin_archive") {
+        expect(request.args.signing).toEqual(expected);
+        fs.writeFile(`/peppy/plugin-archive-output/${request.args.slot}.ppss`, new Uint8Array([8]));
+        return { installId: id, objectId: id, ciphertextBytes: 1, retainedIds: [] };
+      }
+      if (request.command === "_worker_open_plugin_archive") {
+        fs.writeFile(`/peppy/plugin-archive-checked-output/${request.args.slot}.zip`, new Uint8Array([1]));
+        return { plaintextBytes: 1, sha256: "a".repeat(64), pluginId: "org.example", signing: expected };
+      }
+      return TrustedCore.prototype.invoke.call(core, request);
+    });
+    const writing = session.storePluginArchive({ pluginId: "org.example", sha256: "a".repeat(64), bytes: new Uint8Array([1]), signing });
+    signing.signature = "changed";
+    signing.signer = "c".repeat(64);
+    signing.publisherKey = "changed";
+    gate.release();
+    await first;
+    await writing;
+    await expect(session.openPluginArchive({ installId: id, objectId: id })).resolves.toEqual({ bytes: new Uint8Array([1]), sha256: "a".repeat(64), pluginId: "org.example", signing: expected });
+  });
+
+  it.each([
+    { pluginId: "org.example", signing: { ...signingFixture, signature: "" } },
+    { pluginId: "org.example", signing: { ...signingFixture, signature: "é".repeat(65) } },
+    { pluginId: "org.example", signing: { ...signingFixture, signer: "A".repeat(64) } },
+    { pluginId: "org.example", signing: { ...signingFixture, publisherKey: null } },
+    { pluginId: "org.example", signing: { ...signingFixture, publisherKey: "é".repeat(2049) } },
+    { pluginId: "pro.peppy.whatsapp", signing: signingFixture },
+  ])("rejects invalid signing metadata before staging: %#", async input => {
+    const fs = new MemoryFs();
+    const core = new TrustedCore();
+    const session = await BrowserSession.boot(sessionOptions(core, fs, new IndexedDbCheckpointStore(`session-${crypto.randomUUID()}`)));
+    fs.seedDatabase();
+    await session.enroll({}, "token", "passphrase");
+    await expect(session.storePluginArchive({ ...input, sha256: "a".repeat(64), bytes: new Uint8Array([1]) })).rejects.toMatchObject({ code: "cancelled" });
+    expect(core.commands).not.toContain("_worker_store_plugin_archive");
+  });
+
+  it.each([
+    { pluginId: "org.example", signing: undefined },
+    { pluginId: "ORG.example", signing: signingFixture },
+    { pluginId: "org.example", signing: { ...signingFixture, publisherKey: null } },
+    { pluginId: "pro.peppy.whatsapp", signing: signingFixture },
+    { pluginId: "org.example", signing: { ...signingFixture, signature: "é".repeat(65) } },
+    { pluginId: "org.example", signing: { ...signingFixture, signer: "B".repeat(64) } },
+    { pluginId: "org.example", signing: signingFixture, extra: "unexpected" },
+    { pluginId: "org.example", signing: { ...signingFixture, extra: "unexpected" } },
+    { pluginId: "org.example", signing: { signature: "signature", signer: "b".repeat(64) } },
+  ])("rejects malformed authenticated signing evidence before reading plaintext: %#", async evidence => {
+    const store = new IndexedDbCheckpointStore(`session-${crypto.randomUUID()}`);
+    await store.commit({ ...checkpoint(0), pluginArchives: { added: [{ id, ciphertext: new Uint8Array([8]) }], retainedIds: [] } });
+    const fs = new MemoryFs();
+    const core = new TrustedCore();
+    const session = await BrowserSession.boot(sessionOptions(core, fs, store));
+    await session.unlock("passphrase");
+    vi.spyOn(core, "invoke").mockImplementation(async request => {
+      if (request.command !== "_worker_open_plugin_archive") return TrustedCore.prototype.invoke.call(core, request);
+      fs.writeFile(`/peppy/plugin-archive-checked-output/${request.args.slot}.zip`, new Uint8Array([1]));
+      return { plaintextBytes: 1, sha256: "a".repeat(64), ...evidence };
+    });
+    const read = vi.spyOn(fs, "readFile");
+    await expect(session.openPluginArchive({ installId: id, objectId: id })).rejects.toBeInstanceOf(CheckpointError);
+    expect(read.mock.calls.some(([path]) => path.includes("plugin-archive-checked-output"))).toBe(false);
+    expect(fs.readdir("/peppy/plugin-archive-checked-output")).toEqual([".", ".."]);
+  });
+
+  it("accepts the explicit official selector and preserves the prior object after failed commit", async () => {
+    const store = new IndexedDbCheckpointStore(`session-${crypto.randomUUID()}`);
+    await store.commit({ ...checkpoint(0), pluginArchives: { added: [{ id, ciphertext: new Uint8Array([8]) }], retainedIds: [] } });
+    const fs = new MemoryFs();
+    const core = new TrustedCore();
+    const session = await BrowserSession.boot(sessionOptions(core, fs, store));
+    await session.unlock("passphrase");
+    const generation = session.generation;
+    const newId = "123e4567-e89b-12d3-a456-426614174001";
+    const official = { ...signingFixture, publisherKey: null };
+    vi.spyOn(core, "invoke").mockImplementation(async request => {
+      if (request.command !== "_worker_store_plugin_archive") return TrustedCore.prototype.invoke.call(core, request);
+      expect(request.args.signing).toEqual(official);
+      fs.writeFile(`/peppy/plugin-archive-output/${request.args.slot}.ppss`, new Uint8Array([9]));
+      return { installId: newId, objectId: newId, ciphertextBytes: 1, retainedIds: [id] };
+    });
+    vi.spyOn(store, "commit").mockRejectedValueOnce(new CheckpointError("storage-unavailable"));
+    await expect(session.storePluginArchive({ pluginId: "pro.peppy.whatsapp", sha256: "a".repeat(64), bytes: new Uint8Array([1]), signing: official })).rejects.toBeInstanceOf(CheckpointError);
+    await expect(store.readPluginArchive(id, generation)).resolves.toEqual(new Uint8Array([8]));
+    await expect(store.readPluginArchive(newId, generation)).rejects.toBeInstanceOf(CheckpointError);
+  });
+
+  it("returns explicit official signing evidence from an authenticated read", async () => {
+    const store = new IndexedDbCheckpointStore(`session-${crypto.randomUUID()}`);
+    await store.commit({ ...checkpoint(0), pluginArchives: { added: [{ id, ciphertext: new Uint8Array([8]) }], retainedIds: [] } });
+    const fs = new MemoryFs();
+    const core = new TrustedCore();
+    const session = await BrowserSession.boot(sessionOptions(core, fs, store));
+    await session.unlock("passphrase");
+    const signing = { ...signingFixture, publisherKey: null };
+    vi.spyOn(core, "invoke").mockImplementation(async request => {
+      if (request.command !== "_worker_open_plugin_archive") return TrustedCore.prototype.invoke.call(core, request);
+      fs.writeFile(`/peppy/plugin-archive-checked-output/${request.args.slot}.zip`, new Uint8Array([1]));
+      return { plaintextBytes: 1, sha256: "a".repeat(64), pluginId: "pro.peppy.whatsapp", signing };
+    });
+    await expect(session.openPluginArchive({ installId: id, objectId: id })).resolves.toEqual({ bytes: new Uint8Array([1]), sha256: "a".repeat(64), pluginId: "pro.peppy.whatsapp", signing });
+  });
+
+  it("lazily opens a committed archive without advancing its generation", async () => {
+    const store = new IndexedDbCheckpointStore(`session-${crypto.randomUUID()}`);
+    await store.commit({ ...checkpoint(0), pluginArchives: { added: [{ id, ciphertext: new Uint8Array([8, 9]) }], retainedIds: [] } });
+    const fs = new MemoryFs();
+    const core = new TrustedCore();
+    const session = await BrowserSession.boot(sessionOptions(core, fs, store));
+    await session.unlock("passphrase");
+    const generation = session.generation;
+    const commit = vi.spyOn(store, "commit");
+    const readFile = fs.readFile.bind(fs);
+    let temporary: Uint8Array | undefined;
+    vi.spyOn(fs, "readFile").mockImplementation(path => {
+      const bytes = readFile(path);
+      if (path.includes("plugin-archive-checked-output")) temporary = bytes;
+      return bytes;
+    });
+    vi.spyOn(core, "invoke").mockImplementation(async request => {
+      if (request.command !== "_worker_open_plugin_archive") return TrustedCore.prototype.invoke.call(core, request);
+      expect(request.args).toEqual({ slot: expect.any(String), installId: id, objectId: id });
+      expect(fs.readFile(`/peppy/plugin-archive-sealed-input/${request.args.slot}.ppss`)).toEqual(new Uint8Array([8, 9]));
+      fs.writeFile(`/peppy/plugin-archive-checked-output/${request.args.slot}.zip`, new Uint8Array([1, 2]));
+      return { plaintextBytes: 2, sha256: "a".repeat(64), pluginId: "org.example", signing: signingFixture };
+    });
+    await expect(session.openPluginArchive({ installId: id, objectId: id })).resolves.toEqual({ bytes: new Uint8Array([1, 2]), sha256: "a".repeat(64), pluginId: "org.example", signing: signingFixture });
+    expect(temporary).toEqual(new Uint8Array([0, 0]));
+    expect(session.generation).toBe(generation);
+    expect(commit).not.toHaveBeenCalled();
+    expect(fs.readdir("/peppy/plugin-archive-sealed-input")).toEqual([".", ".."]);
+    expect(fs.readdir("/peppy/plugin-archive-checked-output")).toEqual([".", ".."]);
+    await expect(dispatchBrowserRpc(session, { id: 66, command: "_worker_open_plugin_archive", args: {} })).resolves.toMatchObject({ ok: false });
+  });
+
+  it("reads the newly committed generation when queued behind archive storage", async () => {
+    const fs = new MemoryFs();
+    const store = new IndexedDbCheckpointStore(`session-${crypto.randomUUID()}`);
+    const core = new TrustedCore();
+    const session = await BrowserSession.boot(sessionOptions(core, fs, store));
+    fs.seedDatabase();
+    await session.enroll({}, "token", "passphrase");
+    const gate = deferred();
+    const commit = store.commit.bind(store);
+    vi.spyOn(store, "commit").mockImplementation(async input => { await gate.promise; return commit(input); });
+    const read = vi.spyOn(store, "readPluginArchive");
+    vi.spyOn(core, "invoke").mockImplementation(async request => {
+      if (request.command === "_worker_store_plugin_archive") {
+        fs.writeFile(`/peppy/plugin-archive-output/${request.args.slot}.ppss`, new Uint8Array([8]));
+        return { installId: id, objectId: id, ciphertextBytes: 1, retainedIds: [] };
+      }
+      if (request.command === "_worker_open_plugin_archive") {
+        fs.writeFile(`/peppy/plugin-archive-checked-output/${request.args.slot}.zip`, new Uint8Array([1]));
+        return { plaintextBytes: 1, sha256: "a".repeat(64), pluginId: "org.example", signing: signingFixture };
+      }
+      return TrustedCore.prototype.invoke.call(core, request);
+    });
+    const write = session.storePluginArchive({ pluginId: "org.example", sha256: "a".repeat(64), bytes: new Uint8Array([1]), signing: signingFixture });
+    await vi.waitFor(() => expect(store.commit).toHaveBeenCalled());
+    const opening = session.openPluginArchive({ installId: id, objectId: id });
+    gate.release();
+    await write;
+    await expect(opening).resolves.toEqual({ bytes: new Uint8Array([1]), sha256: "a".repeat(64), pluginId: "org.example", signing: signingFixture });
+    expect(read).toHaveBeenCalledWith(id, session.generation);
+  });
+
+  it("cancels an archive read after shutdown while waiting for IndexedDB without poisoning", async () => {
+    const fs = new MemoryFs();
+    const store = new IndexedDbCheckpointStore(`session-${crypto.randomUUID()}`);
+    await store.commit({ ...checkpoint(0), pluginArchives: { added: [{ id, ciphertext: new Uint8Array([8]) }], retainedIds: [] } });
+    const core = new TrustedCore();
+    const onFatal = vi.fn();
+    const session = await BrowserSession.boot(sessionOptions(core, fs, store, onFatal));
+    await session.unlock("passphrase");
+    const gate = deferred();
+    const read = store.readPluginArchive.bind(store);
+    vi.spyOn(store, "readPluginArchive").mockImplementation(async (...args) => { await gate.promise; return read(...args); });
+    const pending = session.openPluginArchive({ installId: id, objectId: id });
+    const rejected = expect(pending).rejects.toMatchObject({ code: "cancelled" });
+    await vi.waitFor(() => expect(store.readPluginArchive).toHaveBeenCalled());
+    await session.shutdown();
+    gate.release();
+    await rejected;
+    expect(onFatal).not.toHaveBeenCalled();
+    expect(core.commands).not.toContain("_worker_open_plugin_archive");
+  });
+
+  it.each(["refusal", "malformed", "partial", "shutdown"] as const)("withholds archive plaintext on %s", async failure => {
+    const store = new IndexedDbCheckpointStore(`session-${crypto.randomUUID()}`);
+    await store.commit({ ...checkpoint(0), pluginArchives: { added: [{ id, ciphertext: new Uint8Array([8]) }], retainedIds: [] } });
+    const fs = new MemoryFs();
+    const core = new TrustedCore();
+    const onFatal = vi.fn();
+    const session = await BrowserSession.boot(sessionOptions(core, fs, store, onFatal));
+    await session.unlock("passphrase");
+    const generation = session.generation;
+    const gate = deferred();
+    vi.spyOn(core, "invoke").mockImplementation(async request => {
+      if (request.command !== "_worker_open_plugin_archive") return TrustedCore.prototype.invoke.call(core, request);
+      fs.writeFile(`/peppy/plugin-archive-checked-output/${request.args.slot}.zip`, new Uint8Array([1]));
+      if (failure === "refusal") throw new CoreRejectedError("invalid-request");
+      if (failure === "shutdown") await gate.promise;
+      return { plaintextBytes: failure === "partial" ? 2 : 1, sha256: failure === "malformed" ? "BAD" : "a".repeat(64), pluginId: "org.example", signing: signingFixture };
+    });
+    const pending = session.openPluginArchive({ installId: id, objectId: id });
+    const rejected = failure === "shutdown"
+      ? expect(pending).rejects.toMatchObject({ code: "cancelled" })
+      : expect(pending).rejects.toBeInstanceOf(failure === "refusal" ? CoreRejectedError : CheckpointError);
+    if (failure === "shutdown") {
+      await vi.waitFor(() => expect(fs.readdir("/peppy/plugin-archive-checked-output")).toHaveLength(3));
+      await session.shutdown();
+      gate.release();
+    }
+    await rejected;
+    if (failure === "shutdown") expect(onFatal).not.toHaveBeenCalled();
+    expect(session.generation).toBe(generation);
+    expect(fs.readdir("/peppy/plugin-archive-sealed-input")).toEqual([".", ".."]);
+    expect(fs.readdir("/peppy/plugin-archive-checked-output")).toEqual([".", ".."]);
+  });
+
+  it("rejects malformed IDs and missing or stale archives before invoking Rust", async () => {
+    const store = new IndexedDbCheckpointStore(`session-${crypto.randomUUID()}`);
+    await store.commit(checkpoint(0));
+    const core = new TrustedCore();
+    const session = await BrowserSession.boot(sessionOptions(core, new MemoryFs(), store));
+    await session.unlock("passphrase");
+    await expect(session.openPluginArchive({ installId: "BAD", objectId: id })).rejects.toBeInstanceOf(BrowserSessionError);
+    await store.commit(checkpoint(session.generation));
+    await expect(session.openPluginArchive({ installId: id, objectId: id })).rejects.toMatchObject({ code: "storage-conflict" });
+    expect(core.commands).not.toContain("_worker_open_plugin_archive");
+  });
+
+  it("rejects a missing object and a locked session without calling Rust", async () => {
+    const store = new IndexedDbCheckpointStore(`session-${crypto.randomUUID()}`);
+    await store.commit(checkpoint(0));
+    const core = new TrustedCore();
+    const session = await BrowserSession.boot(sessionOptions(core, new MemoryFs(), store));
+    await expect(session.openPluginArchive({ installId: id, objectId: id })).rejects.toMatchObject({ code: "not-ready" });
+    await session.unlock("passphrase");
+    await expect(session.openPluginArchive({ installId: id, objectId: id })).rejects.toMatchObject({ code: "invalid-checkpoint" });
+    expect(core.commands).not.toContain("_worker_open_plugin_archive");
+  });
+
+  it("cleans a partial sealed-input write and fails closed", async () => {
+    const store = new IndexedDbCheckpointStore(`session-${crypto.randomUUID()}`);
+    await store.commit({ ...checkpoint(0), pluginArchives: { added: [{ id, ciphertext: new Uint8Array([8]) }], retainedIds: [] } });
+    const fs = new MemoryFs();
+    const core = new TrustedCore();
+    const session = await BrowserSession.boot(sessionOptions(core, fs, store));
+    await session.unlock("passphrase");
+    const write = fs.writeFile.bind(fs);
+    vi.spyOn(fs, "writeFile").mockImplementation((path, bytes) => {
+      write(path, bytes);
+      if (path.includes("plugin-archive-sealed-input")) throw new Error("partial write");
+    });
+    await expect(session.openPluginArchive({ installId: id, objectId: id })).rejects.toBeInstanceOf(RuntimeCoreError);
+    expect(fs.readdir("/peppy/plugin-archive-sealed-input")).toEqual([".", ".."]);
+    expect(fs.readdir("/peppy/plugin-archive-checked-output")).toEqual([".", ".."]);
+    expect(session.phase).toBe("closed");
+  });
+
+  it("rejects a symlinked checked output without reading it", async () => {
+    const store = new IndexedDbCheckpointStore(`session-${crypto.randomUUID()}`);
+    await store.commit({ ...checkpoint(0), pluginArchives: { added: [{ id, ciphertext: new Uint8Array([8]) }], retainedIds: [] } });
+    const fs = new MemoryFs();
+    const core = new TrustedCore();
+    const session = await BrowserSession.boot(sessionOptions(core, fs, store));
+    await session.unlock("passphrase");
+    vi.spyOn(core, "invoke").mockImplementation(async request => {
+      if (request.command !== "_worker_open_plugin_archive") return TrustedCore.prototype.invoke.call(core, request);
+      fs.symlink(`/peppy/plugin-archive-checked-output/${request.args.slot}.zip`);
+      return { plaintextBytes: 1, sha256: "a".repeat(64), pluginId: "org.example", signing: signingFixture };
+    });
+    const read = vi.spyOn(fs, "readFile");
+    await expect(session.openPluginArchive({ installId: id, objectId: id })).rejects.toBeInstanceOf(CheckpointError);
+    expect(read.mock.calls.some(([path]) => path.includes("plugin-archive-checked-output"))).toBe(false);
+    expect(fs.readdir("/peppy/plugin-archive-checked-output")).toEqual([".", ".."]);
+  });
+
+  it("snapshots archive arguments while queued and retains both committed objects", async () => {
+    const fs = new MemoryFs();
+    const store = new IndexedDbCheckpointStore(`session-${crypto.randomUUID()}`);
+    const core = new TrustedCore();
+    const session = await BrowserSession.boot(sessionOptions(core, fs, store));
+    fs.seedDatabase();
+    await session.enroll({}, "token", "passphrase");
+    const gate = deferred();
+    const commit = store.commit.bind(store);
+    let block = true;
+    vi.spyOn(store, "commit").mockImplementation(async input => { if (block) { block = false; await gate.promise; } return commit(input); });
+    const firstId = "123e4567-e89b-12d3-a456-426614174001";
+    const secondId = "123e4567-e89b-12d3-a456-426614174002";
+    let calls = 0;
+    vi.spyOn(core, "invoke").mockImplementation(async request => {
+      if (request.command !== "_worker_store_plugin_archive") return TrustedCore.prototype.invoke.call(core, request);
+      calls++;
+      const expected = calls === 1 ? 1 : 2;
+      expect(request.args.pluginId).toBe("org.example");
+      expect(request.args.sha256).toBe("a".repeat(64));
+      expect(fs.readFile(`/peppy/plugin-archive-input/${request.args.slot}.zip`)).toEqual(new Uint8Array([expected]));
+      fs.writeFile(`/peppy/plugin-archive-output/${request.args.slot}.ppss`, new Uint8Array([expected + 10]));
+      return { installId: id, objectId: calls === 1 ? firstId : secondId, ciphertextBytes: 1, retainedIds: calls === 1 ? [] : [firstId] };
+    });
+    const first = session.storePluginArchive({ pluginId: "org.example", sha256: "a".repeat(64), bytes: new Uint8Array([1]), signing: signingFixture });
+    await vi.waitFor(() => expect(calls).toBe(1));
+    const input = { pluginId: "org.example", sha256: "a".repeat(64), bytes: new Uint8Array([2]), signing: signingFixture };
+    const second = session.storePluginArchive(input);
+    input.pluginId = "org.changed";
+    input.sha256 = "b".repeat(64);
+    input.bytes[0] = 9;
+    gate.release();
+    await first;
+    await second;
+    await expect(store.readPluginArchive(firstId, session.generation)).resolves.toEqual(new Uint8Array([11]));
+    await expect(store.readPluginArchive(secondId, session.generation)).resolves.toEqual(new Uint8Array([12]));
+  });
+
+  it("removes a partially staged file when writeFile throws", async () => {
+    const fs = new MemoryFs();
+    const core = new TrustedCore();
+    const session = await BrowserSession.boot(sessionOptions(core, fs, new IndexedDbCheckpointStore(`session-${crypto.randomUUID()}`)));
+    fs.seedDatabase();
+    await session.enroll({}, "token", "passphrase");
+    const write = fs.writeFile.bind(fs);
+    vi.spyOn(fs, "writeFile").mockImplementation((path, bytes) => {
+      write(path, bytes);
+      if (path.includes("plugin-archive-input")) throw new Error("partial write");
+    });
+    await expect(session.storePluginArchive({ pluginId: "org.example", sha256: "a".repeat(64), bytes: new Uint8Array([1]), signing: signingFixture })).rejects.toBeInstanceOf(RuntimeCoreError);
+    expect(fs.readdir("/peppy/plugin-archive-input")).toEqual([".", ".."]);
+    expect(session.phase).toBe("closed");
+  });
+
+  it("does not remove a preexisting input slot", async () => {
+    const fs = new MemoryFs();
+    const core = new TrustedCore();
+    const session = await BrowserSession.boot(sessionOptions(core, fs, new IndexedDbCheckpointStore(`session-${crypto.randomUUID()}`)));
+    fs.seedDatabase();
+    await session.enroll({}, "token", "passphrase");
+    fs.mkdir("/peppy/plugin-archive-input");
+    fs.writeFile(`/peppy/plugin-archive-input/${id}.zip`, new Uint8Array([7]));
+    const uuid = vi.spyOn(crypto, "randomUUID").mockReturnValue(id);
+    try {
+      await expect(session.storePluginArchive({ pluginId: "org.example", sha256: "a".repeat(64), bytes: new Uint8Array([1]), signing: signingFixture })).rejects.toBeInstanceOf(RuntimeCoreError);
+      expect(fs.readFile(`/peppy/plugin-archive-input/${id}.zip`)).toEqual(new Uint8Array([7]));
+    } finally {
+      uuid.mockRestore();
+    }
+  });
+
+  it("fails closed when input cleanup fails", async () => {
+    const fs = new MemoryFs();
+    const core = new TrustedCore();
+    const session = await BrowserSession.boot(sessionOptions(core, fs, new IndexedDbCheckpointStore(`session-${crypto.randomUUID()}`)));
+    fs.seedDatabase();
+    await session.enroll({}, "token", "passphrase");
+    vi.spyOn(core, "invoke").mockImplementation(async request => {
+      if (request.command !== "_worker_store_plugin_archive") return TrustedCore.prototype.invoke.call(core, request);
+      throw new CoreRejectedError("invalid-request");
+    });
+    vi.spyOn(fs, "unlink").mockImplementation(() => { throw new Error("cleanup failed"); });
+    await expect(session.storePluginArchive({ pluginId: "org.example", sha256: "a".repeat(64), bytes: new Uint8Array([1]), signing: signingFixture })).rejects.toBeInstanceOf(RuntimeCoreError);
+    expect(session.phase).toBe("closed");
+  });
+
+  it("never traverses a symlinked archive input directory", async () => {
+    const fs = new MemoryFs();
+    const core = new TrustedCore();
+    const session = await BrowserSession.boot(sessionOptions(core, fs, new IndexedDbCheckpointStore(`session-${crypto.randomUUID()}`)));
+    fs.seedDatabase();
+    await session.enroll({}, "token", "passphrase");
+    fs.symlink("/peppy/plugin-archive-input");
+    const write = vi.spyOn(fs, "writeFile");
+    const unlink = vi.spyOn(fs, "unlink");
+    await expect(session.storePluginArchive({ pluginId: "org.example", sha256: "a".repeat(64), bytes: new Uint8Array([1]), signing: signingFixture })).rejects.toBeInstanceOf(RuntimeCoreError);
+    expect(write).not.toHaveBeenCalled();
+    expect(unlink).not.toHaveBeenCalled();
+  });
+
+  it("wipes queued archive copies even if a prior operation poisons the runtime", async () => {
+    const fs = new MemoryFs();
+    const store = new IndexedDbCheckpointStore(`session-${crypto.randomUUID()}`);
+    const core = new TrustedCore();
+    const session = await BrowserSession.boot(sessionOptions(core, fs, store));
+    fs.seedDatabase();
+    await session.enroll({}, "token", "passphrase");
+    const gate = deferred();
+    vi.spyOn(store, "commit").mockImplementation(async () => { await gate.promise; throw new CheckpointError("storage-unavailable"); });
+    const first = session.mutate("mutate", {});
+    const failedFirst = expect(first).rejects.toBeInstanceOf(CheckpointError);
+    await vi.waitFor(() => expect(store.commit).toHaveBeenCalled());
+    const fill = vi.spyOn(Uint8Array.prototype, "fill");
+    const second = session.storePluginArchive({ pluginId: "org.example", sha256: "a".repeat(64), bytes: new Uint8Array([17, 18, 19]), signing: signingFixture });
+    const failedSecond = expect(second).rejects.toBeInstanceOf(CheckpointError);
+    gate.release();
+    await failedFirst;
+    await failedSecond;
+    expect(fill).toHaveBeenCalledWith(0);
+    expect(fill.mock.instances.some(bytes => bytes instanceof Uint8Array && bytes.length === 3 && bytes.every(byte => byte === 0))).toBe(true);
+    fill.mockRestore();
+    expect(core.commands).not.toContain("_worker_store_plugin_archive");
+  });
+
+  it("does not return an archive receipt after shutdown during commit", async () => {
+    const fs = new MemoryFs();
+    const store = new IndexedDbCheckpointStore(`session-${crypto.randomUUID()}`);
+    const core = new TrustedCore();
+    const session = await BrowserSession.boot(sessionOptions(core, fs, store));
+    fs.seedDatabase();
+    await session.enroll({}, "token", "passphrase");
+    const gate = deferred();
+    const commit = store.commit.bind(store);
+    vi.spyOn(store, "commit").mockImplementation(async input => { await gate.promise; return commit(input); });
+    vi.spyOn(core, "invoke").mockImplementation(async request => {
+      if (request.command !== "_worker_store_plugin_archive") return TrustedCore.prototype.invoke.call(core, request);
+      fs.writeFile(`/peppy/plugin-archive-output/${request.args.slot}.ppss`, new Uint8Array([1]));
+      return { installId: id, objectId: id, ciphertextBytes: 1, retainedIds: [] };
+    });
+    const pending = session.storePluginArchive({ pluginId: "org.example", sha256: "a".repeat(64), bytes: new Uint8Array([1]), signing: signingFixture });
+    const rejected = expect(pending).rejects.toBeInstanceOf(BrowserSessionError);
+    await vi.waitFor(() => expect(store.commit).toHaveBeenCalled());
+    await session.shutdown();
+    gate.release();
+    await rejected;
+  });
+
+  it("atomically commits a private archive from the exact byte view before returning, with serialized cleanup", async () => {
+    const fs = new MemoryFs();
+    const store = new IndexedDbCheckpointStore(`session-${crypto.randomUUID()}`);
+    const core = new TrustedCore();
+    const session = await BrowserSession.boot(sessionOptions(core, fs, store));
+    fs.seedDatabase();
+    await session.enroll({}, "token", "passphrase");
+    const archiveId = "123e4567-e89b-12d3-a456-426614174001";
+    const ciphertext = encoder.encode("encrypted archive");
+    const gate = deferred();
+    const originalCommit = store.commit.bind(store);
+    const commit = vi.spyOn(store, "commit").mockImplementation(async input => { await gate.promise; return originalCommit(input); });
+    const invoke = vi.spyOn(core, "invoke").mockImplementation(async request => {
+      if (request.command !== "_worker_store_plugin_archive") return TrustedCore.prototype.invoke.call(core, request);
+      expect(request.args).toEqual({ slot: expect.any(String), pluginId: "org.example", sha256: "a".repeat(64), signing: signingFixture });
+      const slot = request.args.slot;
+      expect(fs.readFile(`/peppy/plugin-archive-input/${slot}.zip`)).toEqual(new Uint8Array([1, 2, 3]));
+      fs.writeFile(`/peppy/plugin-archive-output/${slot}.ppss`, ciphertext);
+      return { installId: id, objectId: archiveId, ciphertextBytes: ciphertext.length, retainedIds: [], extra: "not returned" };
+    });
+    let settled = false;
+    const pending = session.storePluginArchive({ pluginId: "org.example", sha256: "a".repeat(64), bytes: new Uint8Array([9, 1, 2, 3, 9]).subarray(1, 4), signing: signingFixture }).then(value => { settled = true; return value; });
+    await vi.waitFor(() => expect(commit).toHaveBeenCalledTimes(1));
+    expect(settled).toBe(false);
+    expect(fs.readdir("/peppy/plugin-archive-input")).toEqual([".", ".."]);
+    expect(fs.readdir("/peppy/plugin-archive-output")).toEqual([".", ".."]);
+    const queued = session.mutate("mutate", {});
+    expect(invoke.mock.calls.filter(([request]) => request.command === "mutate")).toHaveLength(0);
+    gate.release();
+    await expect(pending).resolves.toEqual({ installId: id, objectId: archiveId, ciphertextBytes: ciphertext.length });
+    await queued;
+    await expect(store.readPluginArchive(archiveId, session.generation)).resolves.toEqual(ciphertext);
+    await expect(dispatchBrowserRpc(session, { id: 55, command: "_worker_store_plugin_archive", args: {} })).resolves.toMatchObject({ id: 55, ok: false });
+  });
+
+  it.each(["refusal", "capture", "commit"] as const)("cleans archive slots and handles %s failure", async failure => {
+    const fs = new MemoryFs();
+    const store = new IndexedDbCheckpointStore(`session-${crypto.randomUUID()}`);
+    const core = new TrustedCore();
+    const onFatal = vi.fn();
+    const session = await BrowserSession.boot(sessionOptions(core, fs, store, onFatal));
+    fs.seedDatabase();
+    await session.enroll({}, "token", "passphrase");
+    const generation = session.generation;
+    const archiveId = "123e4567-e89b-12d3-a456-426614174001";
+    vi.spyOn(core, "invoke").mockImplementation(async request => {
+      if (request.command === "_worker_store_plugin_archive") {
+        if (failure === "refusal") throw new CoreRejectedError("invalid-request");
+        fs.writeFile(`/peppy/plugin-archive-output/${request.args.slot}.ppss`, encoder.encode("cipher"));
+        return { installId: id, objectId: archiveId, ciphertextBytes: 6, retainedIds: [] };
+      }
+      if (failure === "capture" && request.command === "_worker_checkpoint_identity") throw new Error("capture failed");
+      return TrustedCore.prototype.invoke.call(core, request);
+    });
+    if (failure === "commit") vi.spyOn(store, "commit").mockRejectedValue(new CheckpointError("storage-unavailable"));
+    await expect(session.storePluginArchive({ pluginId: "org.example", sha256: "a".repeat(64), bytes: new Uint8Array([1]), signing: signingFixture })).rejects.toBeInstanceOf(failure === "refusal" ? CoreRejectedError : CheckpointError);
+    expect(fs.readdir("/peppy/plugin-archive-input")).toEqual([".", ".."]);
+    expect(fs.readdir("/peppy/plugin-archive-output")).toEqual([".", ".."]);
+    expect(session.phase).toBe(failure === "refusal" ? "ready" : "closed");
+    expect(onFatal).toHaveBeenCalledTimes(failure === "refusal" ? 0 : 1);
+    const expectedGeneration = generation + (failure === "refusal" ? 1 : 0);
+    await expect(store.load(expectedGeneration)).resolves.toMatchObject({ kind: "present" });
+    await expect(store.readPluginArchive(archiveId, expectedGeneration)).rejects.toBeInstanceOf(CheckpointError);
+  });
+
+  it("rejects a symlink archive output before reading it and poisons the owner", async () => {
+    const fs = new MemoryFs();
+    const store = new IndexedDbCheckpointStore(`session-${crypto.randomUUID()}`);
+    const core = new TrustedCore();
+    const session = await BrowserSession.boot(sessionOptions(core, fs, store));
+    fs.seedDatabase();
+    await session.enroll({}, "token", "passphrase");
+    vi.spyOn(core, "invoke").mockImplementation(async request => {
+      if (request.command !== "_worker_store_plugin_archive") return TrustedCore.prototype.invoke.call(core, request);
+      fs.symlink(`/peppy/plugin-archive-output/${request.args.slot}.ppss`);
+      return { installId: id, objectId: id, ciphertextBytes: 1, retainedIds: [] };
+    });
+    const read = vi.spyOn(fs, "readFile");
+    await expect(session.storePluginArchive({ pluginId: "org.example", sha256: "a".repeat(64), bytes: new Uint8Array([1]), signing: signingFixture })).rejects.toBeInstanceOf(RuntimeCoreError);
+    expect(read.mock.calls.some(([path]) => path.includes("plugin-archive-output"))).toBe(false);
+    expect(fs.readdir("/peppy/plugin-archive-output")).toEqual([".", ".."]);
+    expect(session.phase).toBe("closed");
+  });
 
   it("boots fresh or restores a locked checkpoint without exposing its identity", async () => {
     const fresh = await BrowserSession.boot(sessionOptions(new TrustedCore(), new MemoryFs(), new IndexedDbCheckpointStore(`session-${crypto.randomUUID()}`)));

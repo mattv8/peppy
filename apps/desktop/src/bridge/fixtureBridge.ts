@@ -756,6 +756,8 @@ const fixturePickCycle = [
   (): InstallPreview => fixturePluginPackage(fixturePlugins[0], "same", { current: { version: fixturePlugins[0].version, permissions: fixturePlugins[0].permissions, origins: fixturePlugins[0].origins, contributes: fixturePlugins[0].contributes } }),
 ];
 let fixturePickIndex = 0;
+/** Unsigned developer folders stay off until the reviewer turns them on for this session. */
+let fixtureDeveloperFolders = false;
 const fixturePendingPreviews = new Map<string, InstallPreview>();
 let fixturePreviewSequence = 0;
 
@@ -1422,6 +1424,11 @@ export const fixtureBridge: DesktopBridge = {
   plugin_pick_package: async source => {
     const preview = source === "zip" ? structuredClone(fixtureZipPackage) : fixturePickCycle[fixturePickIndex++ % fixturePickCycle.length]();
     return fixtureStorePreview(preview);
+  },
+  plugins_developer_folders_status: async () => fixtureDeveloperFolders,
+  plugins_set_developer_folders: async enabled => {
+    fixtureDeveloperFolders = enabled;
+    return fixtureDeveloperFolders;
   },
   plugin_install: async previewId => fixturePluginInstall(previewId),
   plugin_set_enabled: async (id, enabled) => {

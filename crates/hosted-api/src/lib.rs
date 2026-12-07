@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use uuid::Uuid;
 
+pub mod plugin_releases;
 pub mod plugin_reviews;
 
 /// Rolling inactivity lifetime for hosted account sessions.

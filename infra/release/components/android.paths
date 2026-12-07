@@ -9,6 +9,7 @@ crates/hosted-api
 crates/crypto
 crates/protocol
 crates/domain
+crates/plugin-identity
 Cargo.toml
 Cargo.lock
 rust-toolchain.toml

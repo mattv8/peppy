@@ -452,6 +452,8 @@ export interface DesktopBridge {
   retryRcsMediaDownload(messageId: string, attachmentIndex: number): Promise<void>;
   /** Desktop plugins: native only. Browser and Mac App Store builds omit these methods. */
   plugins_list?(): Promise<PluginSummary[]>;
+  plugins_developer_folders_status?(): Promise<boolean>;
+  plugins_set_developer_folders?(enabled: boolean): Promise<boolean>;
   /** Resolves `null` when the person cancels the native picker. */
   plugin_pick_package?(source: "folder" | "zip"): Promise<InstallPreview | null>;
   plugin_install?(previewId: string): Promise<PluginSummary>;
