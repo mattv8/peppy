@@ -33,8 +33,42 @@ export type StorageEmptyResult = Record<string, never>;
 export type FetchMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 export type FetchRequest = { url: string, method?: FetchMethod, headers?: Record<string, string>, body?: string, };
 export type FetchResponse = { status: number, headers: Record<string, string>, bodyText: string, };
+export type RuleSet = { rules: Array<Rule>, };
+export type Rule = { id: string, trigger: Trigger, conditions: Array<Condition>, actions: Array<Action>, };
+export type Trigger = "messageReceived" | "sendDispatch";
+export type Action = "archive" | "pin" | "markSeen" | "recordMatch" | "holdSend" | "refuseSend";
+export type Condition = { "type": "address", anyOf: Array<string>, } | { "type": "bodyContains", anyOf: Array<string>, } | { "type": "timeWindow", startMinute: number, endMinute: number, weekdays: Array<Weekday>, } | { "type": "transport", anyOf: Array<RuleTransport>, };
+export type Weekday = "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";
+export type RuleTransport = "sms" | "mms" | "rcs";
+export type PhoneGateway = { gatewayId: string, label?: string, };
+export type PhoneGatewaysResult = { items: Array<PhoneGateway>, };
+export type PhoneRulesGetArgs = { gatewayId: string, };
+export type PhoneRulesStatus = "pending" | "active" | "switchedOff" | "invalid" | "overLimit";
+export type PhoneRulesGetResult = { 
+/**
+ * None when this desktop has written no rules for the plugin, or withdrew them.
+ */
+rules?: Array<Rule>, 
+/**
+ * None when no rules are written. `pending` until the phone reports on this revision.
+ */
+status?: PhoneRulesStatus, 
+/**
+ * The phone's master switch as last reported; None when unknown.
+ */
+phoneEnabled?: boolean, };
+export type PhoneRulesSetArgs = { gatewayId: string, rules: Array<Rule>, };
+export type PhoneRulesClearArgs = { gatewayId: string, };
+export type PhoneRulesWriteResult = { changed: boolean, };
+export type PhoneMatchesPageArgs = { gatewayId: string, before?: string, limit?: number, };
+export type PhoneMatch = { ruleId: string, trigger: string, outcomes: Array<string>, 
+/**
+ * Unix time in milliseconds, as the phone recorded it.
+ */
+atMs: number, messageId?: string, commandId?: string, };
+export type PhoneMatchesPageResult = { items: Array<PhoneMatch>, nextBefore?: string, };
 export type IconName = "puzzle" | "inbox" | "message-circle" | "file-text" | "languages" | "sparkles" | "bookmark" | "star" | "tag" | "calendar" | "clock" | "search" | "list" | "bell" | "user" | "users" | "phone" | "link" | "image" | "notebook-pen";
-export type Permission = "conversations:list" | "messages:read:open" | "messages:read:all" | "contacts:read" | "media:read" | "storage";
+export type Permission = "conversations:list" | "messages:read:open" | "messages:read:all" | "contacts:read" | "media:read" | "storage" | "phone:rules" | "phone:sends";
 export type Contribution = { id: string, title: string, icon?: IconName, };
 export type ConversationTabContribution = { id: string, title: string, networks?: Array<string>, };
 export type SettingsContribution = { title: string, };
@@ -84,7 +118,7 @@ export type PluginRenderResult = { "status": "ok", tree: UiTree, } | { "status":
 export type PluginActionResult = { "status": "ok", result: ActionResult, } | { "status": "stopped", reason: StopReason, } | { "status": "error", code: PluginErrorCode, message: string, };
 export type PluginState = "enabled" | "disabled" | "stopped" | "error" | "needs_approval";
 export type PermissionDelta = { permissions: Array<Permission>, origins: Array<string>, contributions: Array<string>, };
-export type InstallWarning = "unsigned" | "network_access" | "reads_all_messages" | "reads_open_conversation" | "reads_contacts" | "reads_media";
+export type InstallWarning = "unsigned" | "network_access" | "reads_all_messages" | "reads_open_conversation" | "reads_contacts" | "reads_media" | "phone_rules" | "phone_sends";
 export type InstallKind = "new" | "update" | "same";
 export type InstallCurrent = { version: string, permissions: Array<Permission>, origins: Array<string>, contributes: Contributions, };
 export type InstallLink = { url: string, tag: string, };

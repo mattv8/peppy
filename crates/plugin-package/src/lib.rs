@@ -27,6 +27,6 @@ pub use read::{read_folder, read_zip};
 pub use registry::{VerifiedRegistryPackage, verify_registry_package};
 pub use signed::{VerifiedSignedPackage, verify_signed_package};
 pub use store::{
-    GrantFreshness, InstallSource, InstalledEntry, InstalledPlugin, InstalledProvenance,
+    Approval, GrantFreshness, InstallSource, InstalledEntry, InstalledPlugin, InstalledProvenance,
     PluginStore,
 };

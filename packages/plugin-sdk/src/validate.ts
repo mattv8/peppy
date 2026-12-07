@@ -59,6 +59,8 @@ const PERMISSIONS: readonly string[] = [
   "contacts:read",
   "media:read",
   "storage",
+  "phone:rules",
+  "phone:sends",
 ];
 const ICON_NAMES: readonly string[] = [
   "puzzle",
@@ -345,6 +347,9 @@ export function validateManifest(value: unknown): string[] {
       report.add(path, "must be unique");
     }
   });
+  if (permissions?.includes("phone:sends") && !permissions.includes("phone:rules")) {
+    report.add("manifest.permissions", "phone:sends requires phone:rules");
+  }
 
   const origins = checkArray(report, value.origins, "manifest.origins", 0, 8);
   origins?.forEach((origin, index) => {

@@ -58,9 +58,22 @@ export interface PeppyFetchInit {
   body?: string;
 }
 
+/** Arguments and results of the phone rules host methods. Other methods use the untyped overload. */
+export interface PeppyPhoneHostMethods {
+  "phone.gateways": { args: Record<string, never>; result: PhoneGatewaysResult };
+  "phone.rules.get": { args: PhoneRulesGetArgs; result: PhoneRulesGetResult };
+  "phone.rules.set": { args: PhoneRulesSetArgs; result: PhoneRulesWriteResult };
+  "phone.rules.clear": { args: PhoneRulesClearArgs; result: PhoneRulesWriteResult };
+  "phone.matches.page": { args: PhoneMatchesPageArgs; result: PhoneMatchesPageResult };
+}
+
 /** `peppy.host.call` is synchronous. Failures throw `PeppyHostError`. */
 export interface PeppyHost {
-  call(method: string, args?: Json): Json;
+  call<Method extends keyof PeppyPhoneHostMethods>(
+    method: Method,
+    args: PeppyPhoneHostMethods[Method]["args"],
+  ): PeppyPhoneHostMethods[Method]["result"];
+  call<Method extends string>(method: Exclude<Method, keyof PeppyPhoneHostMethods>, args?: Json): Json;
 }
 
 export interface PeppyGlobal {

@@ -129,7 +129,22 @@ const KNOWN_HOST_METHODS = new Set([
   "storage.remove",
   "storage.keys",
   "fetch.request",
+  "phone.gateways",
+  "phone.rules.get",
+  "phone.rules.set",
+  "phone.rules.clear",
+  "phone.matches.page",
 ]);
+
+/** The handler a call is running in, and the surface and message it runs for. */
+interface CurrentCall {
+  surface: SurfaceRef;
+  conversationId?: string;
+  messageId?: string;
+  op: HandlerOp;
+}
+
+type HandlerOp = "render" | "action" | "run";
 
 const GUEST_ERROR_CODES = new Set<HarnessErrorCode>([
   "register_twice",
@@ -149,7 +164,7 @@ export function createHarness(options: HarnessOptions): PluginHarness {
   const allowedOrigins = new Set((manifest.origins ?? []).map((origin) => new URL(origin).origin));
   const granted = new Set<Permission>(manifest.permissions);
   // `as` keeps TypeScript from narrowing these to null after their closures assign them.
-  let current = null as { surface: SurfaceRef; conversationId?: string; messageId?: string } | null;
+  let current = null as CurrentCall | null;
   let registrations = 0;
   let duplicateRegistration = false;
   let registered = null as RegisteredIds | null;
@@ -221,6 +236,15 @@ export function createHarness(options: HarnessOptions): PluginHarness {
     }
     if (method.startsWith("storage.")) {
       return granted.has("storage") ? undefined : deny("storage");
+    }
+    if (method.startsWith("phone.")) {
+      if (current?.op === "render" && (method === "phone.rules.set" || method === "phone.rules.clear")) {
+        throw new HostCallError("permission_denied", `${method} is not available during render`);
+      }
+      for (const permission of requiredPhonePermissions(method, args)) {
+        if (!granted.has(permission)) return deny(permission);
+      }
+      return;
     }
     // fetch.request
     if (!isJsonRecord(args) ||
@@ -345,7 +369,7 @@ export function createHarness(options: HarnessOptions): PluginHarness {
       theme: contextOptions.theme ?? "light",
     };
     const request = JSON.stringify({ op, surface, ctx: renderContext, event });
-    current = { surface, conversationId: contextOptions.conversationId, messageId: contextOptions.messageId };
+    current = { surface, conversationId: contextOptions.conversationId, messageId: contextOptions.messageId, op };
     sandbox.__peppyHarnessArgs = request;
     let text: string;
     try {
@@ -418,6 +442,43 @@ export function createHarness(options: HarnessOptions): PluginHarness {
       return settlePopover(surface, options, invoke("run", surface, options) as ActionResult);
     },
   };
+}
+
+/**
+ * The permissions a `phone.*` call needs, checked the way the desktop broker checks them. The harness
+ * reads only the actions and conditions that decide the permissions; the host validates the rules.
+ */
+function requiredPhonePermissions(method: string, args: Json): Permission[] {
+  const required: Permission[] = ["phone:rules"];
+  if (method === "phone.matches.page") {
+    required.push("messages:read:all");
+  }
+  if (method === "phone.rules.set") {
+    const rules = isJsonRecord(args) ? args.rules : undefined;
+    if (!Array.isArray(rules)) {
+      throw new HostCallError("invalid_args", "phone.rules.set needs a rules array");
+    }
+    const needs = phoneRuleNeeds(rules);
+    if (needs.sends) required.push("phone:sends");
+    if (needs.reads) required.push("messages:read:all");
+  }
+  return required;
+}
+
+/** Whether any rule holds or refuses sends, or reads message content. Entries that are not objects add nothing. */
+function phoneRuleNeeds(rules: Json[]): { sends: boolean; reads: boolean } {
+  let sends = false;
+  let reads = false;
+  for (const rule of rules) {
+    if (!isJsonRecord(rule)) continue;
+    const actions = Array.isArray(rule.actions) ? rule.actions : [];
+    const conditions = Array.isArray(rule.conditions) ? rule.conditions : [];
+    sends ||= actions.some((action) => action === "holdSend" || action === "refuseSend");
+    reads ||=
+      actions.includes("recordMatch") ||
+      conditions.some((condition) => isJsonRecord(condition) && (condition.type === "address" || condition.type === "bodyContains"));
+  }
+  return { sends, reads };
 }
 
 /** Identifies one message action's popover: the action and the message it was opened for. */

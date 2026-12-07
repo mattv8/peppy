@@ -39,6 +39,13 @@ describe("runtime output boundaries", () => {
 });
 
 describe("validateManifest", () => {
+  it("requires phone:rules when phone:sends is granted", () => {
+    expect(validateManifest(withManifest({ permissions: ["phone:rules"] }))).toEqual([]);
+    expect(validateManifest(withManifest({ permissions: ["phone:rules", "phone:sends"] }))).toEqual([]);
+    expect(validateManifest(withManifest({ permissions: ["phone:sends"] }))).not.toEqual([]);
+    expect(validateManifest(withManifest({ permissions: ["phone:status"] }))).not.toEqual([]);
+  });
+
   it("accepts Rust semver boundaries and rejects invalid core and prerelease numbers", () => {
     for (const version of [
       "18446744073709551615.0.0",

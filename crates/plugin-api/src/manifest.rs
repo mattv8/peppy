@@ -42,6 +42,10 @@ pub enum Permission {
     MediaRead,
     #[serde(rename = "storage")]
     Storage,
+    #[serde(rename = "phone:rules")]
+    PhoneRules,
+    #[serde(rename = "phone:sends")]
+    PhoneSends,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -186,6 +190,11 @@ pub fn validate_manifest(manifest: &PluginManifest) -> Result<(), String> {
     require(
         unique_permissions.len() == manifest.permissions.len(),
         "duplicate permission",
+    )?;
+    require(
+        !manifest.permissions.contains(&Permission::PhoneSends)
+            || manifest.permissions.contains(&Permission::PhoneRules),
+        "phone:sends requires phone:rules",
     )?;
     require(manifest.origins.len() <= 8, "too many origins")?;
     require(
