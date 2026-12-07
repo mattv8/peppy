@@ -10,6 +10,9 @@ SCRIPT = ROOT / "infra/dev/copy-web-assets.sh"
 REQUIRED_ASSETS = (
     "index.html",
     "worker.js",
+    "core/plugin-worker.js",
+    "core/peppy-plugin-browser.js",
+    "core/peppy_plugin_browser.wasm",
     "core/peppy-browser-core.js",
     "core/peppy_browser_core.wasm",
 )
