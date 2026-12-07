@@ -196,7 +196,7 @@ async fn start(
     PeerAddress(peer): PeerAddress,
     Json(body): Json<LoginStartRequest>,
 ) -> ApiResult<Json<LoginStartResponse>> {
-    let context = connector_context(&state, &headers, Operation::Revoke).await?;
+    let context = connector_context(&state, &headers, Operation::Publish).await?;
     admit_login_attempt(&START_LIMITER, context.device, peer)?;
     let response: ConnectorWorkerLoginStartResponse = context
         .worker
@@ -223,7 +223,7 @@ async fn input(
     Path(login_id): Path<Uuid>,
     Json(body): Json<LoginInputRequest>,
 ) -> ApiResult<StatusCode> {
-    let context = connector_context(&state, &headers, Operation::Revoke).await?;
+    let context = connector_context(&state, &headers, Operation::Publish).await?;
     admit_login_attempt(&INPUT_LIMITER, context.device, peer)?;
     context
         .worker

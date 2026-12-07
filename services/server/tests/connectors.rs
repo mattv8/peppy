@@ -267,8 +267,131 @@ async fn handle_worker_request(State(state): State<WorkerState>, request: AxumRe
         "/internal/connector/cancel" | "/internal/connector/revoke" => {
             StatusCode::NO_CONTENT.into_response()
         }
+        "/internal/connector/login_cancel" | "/internal/connector/logout" => {
+            StatusCode::NO_CONTENT.into_response()
+        }
         _ => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+struct ReadOnlyPolicy;
+
+impl peppy_server::api::AccessPolicy for ReadOnlyPolicy {
+    fn authorize(
+        &self,
+        _principal: peppy_server::api::AccessPrincipal,
+        operation: peppy_server::api::Operation,
+    ) -> peppy_server::api::PolicyFuture<'_, bool> {
+        use peppy_server::api::Operation;
+        Box::pin(async move {
+            matches!(
+                operation,
+                Operation::Read
+                    | Operation::Sync
+                    | Operation::Export
+                    | Operation::Revoke
+                    | Operation::AttachmentDelete
+            )
+        })
+    }
+}
+
+#[tokio::test]
+async fn read_only_policy_blocks_account_link_but_allows_cleanup() {
+    let fixture = Fixture::new().await;
+    let worker = fake_worker().await;
+    sqlx::query(
+        "INSERT INTO connector_devices(vault_id,device_id,networks) VALUES($1,$2,ARRAY['fake'])",
+    )
+    .bind(fixture.vault)
+    .bind(fixture.device)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    let config = peppy_server::config::Config {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        database_url: String::new(),
+        release_identity: "connector-policy-test".into(),
+        s3: None,
+        public_api_url: None,
+        vault_attachment_quota_bytes: 1,
+        trusted_proxy_cidrs: vec![],
+        replay_retention: Duration::from_secs(1),
+        relay_url: None,
+        mcp_worker_url: None,
+        mcp_worker_token_file: None,
+        connector_worker_url: Some(worker.url.parse().unwrap()),
+        connector_worker_token_file: Some(worker.token.path().to_owned()),
+        web_client: None,
+        web_live_trusted_origin: None,
+    };
+    let server = peppy_server::ServerBuilder::new(config, fixture.pool.clone())
+        .access_policy(Arc::new(ReadOnlyPolicy))
+        .build()
+        .await
+        .unwrap();
+    let router = server.router();
+    let login = Uuid::new_v4();
+    for (path, body, worker_path) in [
+        (
+            "/v1/connectors/login/start".to_string(),
+            json!({"network":"fake","flow":"qr"}),
+            "/internal/connector/login_start",
+        ),
+        (
+            format!("/v1/connectors/login/{login}/input"),
+            json!({"fields":{"code":"1234"}}),
+            "/internal/connector/login_input",
+        ),
+    ] {
+        let reply = owner_send(router.clone(), &fixture, Method::POST, &path, Some(body)).await;
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.body);
+        assert_eq!(json_body(&reply)["code"], "operation_not_permitted");
+        assert!(worker.bodies(worker_path).await.is_empty());
+    }
+    let status = owner_send(
+        router.clone(),
+        &fixture,
+        Method::GET,
+        "/v1/connectors",
+        None,
+    )
+    .await;
+    assert_eq!(status.status, StatusCode::OK, "{}", status.body);
+    assert_eq!(worker.bodies("/internal/connector/status").await.len(), 1);
+    for (path, worker_path) in [
+        (
+            format!("/v1/connectors/login/{login}/cancel"),
+            "/internal/connector/login_cancel",
+        ),
+        (
+            "/v1/connectors/accounts/fake/account-1/logout".to_string(),
+            "/internal/connector/logout",
+        ),
+    ] {
+        let reply = owner_send(router.clone(), &fixture, Method::POST, &path, None).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+        assert_eq!(worker.bodies(worker_path).await.len(), 1);
+    }
+    let reply = owner_send(
+        router,
+        &fixture,
+        Method::POST,
+        &format!("/v1/devices/{}/revoke", fixture.device),
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+    let revoked: bool = sqlx::query_scalar(
+        "SELECT revoked_at IS NOT NULL FROM devices WHERE vault_id=$1 AND device_id=$2",
+    )
+    .bind(fixture.vault)
+    .bind(fixture.device)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert!(revoked);
+    fixture.cleanup().await;
 }
 
 /// Builds a router with the connector worker configured. The caller must hold the config lock.

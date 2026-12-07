@@ -29,6 +29,7 @@ const PASSTHROUGH_REJECTIONS: &[(&str, StatusCode)] = &[
     ("login_active", StatusCode::CONFLICT),
     // A worker serves one vault; another vault's enablement is refused.
     ("connector_in_use", StatusCode::CONFLICT),
+    ("connector_at_capacity", StatusCode::CONFLICT),
     ("login_not_found", StatusCode::NOT_FOUND),
     ("login_input_invalid", StatusCode::BAD_REQUEST),
 ];
@@ -546,6 +547,50 @@ mod tests {
                 status: 400,
                 code: None
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn capacity_conflict_is_passed_through_without_worker_detail() {
+        let (url, seen) = fake_worker(vec![
+            response(
+                "409 Conflict",
+                r#"{"code":"connector_at_capacity","detail":"private"}"#,
+            ),
+            response(
+                "409 Conflict",
+                r#"{"code":"worker_private","detail":"secret"}"#,
+            ),
+        ])
+        .await;
+        let worker = client(url);
+        let error = worker
+            .post::<_, ConnectorWorkerNetworksResponse>(WorkerPath::Prepare, &networks_body())
+            .await
+            .unwrap_err();
+        let ApiError(status, code) = map_worker_error(error);
+        assert_eq!(
+            (status, code),
+            (StatusCode::CONFLICT, "connector_at_capacity")
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        let error = worker
+            .post::<_, ConnectorWorkerNetworksResponse>(WorkerPath::Prepare, &networks_body())
+            .await
+            .unwrap_err();
+        let ApiError(status, code) = map_worker_error(error);
+        assert_eq!(
+            (status, code),
+            (StatusCode::BAD_GATEWAY, "connector_worker_rejected")
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        let ApiError(status, code) = map_worker_error(WorkerError::Rejected {
+            status: 400,
+            code: Some("connector_at_capacity".into()),
+        });
+        assert_eq!(
+            (status, code),
+            (StatusCode::BAD_GATEWAY, "connector_worker_rejected")
         );
     }
 
