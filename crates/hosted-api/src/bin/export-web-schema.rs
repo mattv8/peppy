@@ -6,7 +6,7 @@
 
 use peppy_hosted_api::{
     SessionRenewalResponse, attachments, auth_web as auth, beta_seats as beta,
-    billing_web as billing, tester_admin as testers, tester_admin_v2 as testers_v2,
+    billing_web as billing, plugin_reviews, tester_admin as testers, tester_admin_v2 as testers_v2,
 };
 use std::{path::Path, process::ExitCode};
 
@@ -61,6 +61,10 @@ struct HostedWebContracts {
     payment_method_confirm: billing::PaymentMethodConfirmRequest,
     payment_method_setup: billing::PaymentMethodSetupResponse,
     attachment_storage_status: attachments::AttachmentStorageStatusResponse,
+    plugin_reviews: plugin_reviews::AdminPluginReviewsResponse,
+    plugin_review_challenge_request: plugin_reviews::AdminPluginChallengeRequest,
+    plugin_review_challenge_response: plugin_reviews::AdminPluginChallengeResponse,
+    plugin_review_decision_request: plugin_reviews::AdminPluginDecisionRequest,
 }
 
 /// Returns the exact bytes printed by the default mode, including the trailing newline.
@@ -109,6 +113,10 @@ fn render() -> String {
         "betaSettings": beta::routes::ADMIN_SETTINGS,
         "betaRevoke": beta::routes::ADMIN_REVOKE,
         "betaReseal": beta::routes::ADMIN_RESEAL,
+        "pluginReviews": plugin_reviews::routes::REVIEWS,
+        "pluginReviewAccess": plugin_reviews::routes::ACCESS,
+        "pluginReviewChallenge": plugin_reviews::routes::CHALLENGE,
+        "pluginReviewDecide": plugin_reviews::routes::DECIDE,
     });
     format!("{}\n", serde_json::to_string_pretty(&schema).unwrap())
 }

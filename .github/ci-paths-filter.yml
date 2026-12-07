@@ -24,6 +24,7 @@ rust_desktop:
   - 'crates/plugin-api/**'
   - 'crates/plugin-package/**'
   - 'crates/plugin-runtime/**'
+  - 'crates/plugin-signature/**'
   - 'packages/plugin-sdk/**'
 
 rust_browser:
@@ -136,6 +137,7 @@ unclassified:
   - '!crates/plugin-api/**'
   - '!crates/plugin-package/**'
   - '!crates/plugin-runtime/**'
+  - '!crates/plugin-signature/**'
   - '!crates/browser-bindings/**'
   - '!crates/hosted-onboarding/**'
   - '!crates/tester-crypto/**'

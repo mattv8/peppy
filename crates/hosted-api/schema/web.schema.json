@@ -36,6 +36,322 @@
       ],
       "type": "object"
     },
+    "AdminPluginAssertion": {
+      "additionalProperties": false,
+      "properties": {
+        "authenticator_data": {
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "type": "string"
+        },
+        "client_data_json": {
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "type": "string"
+        },
+        "credential_id": {
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "type": "string"
+        },
+        "signature": {
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "credential_id",
+        "client_data_json",
+        "authenticator_data",
+        "signature"
+      ],
+      "type": "object"
+    },
+    "AdminPluginAttemptResult": {
+      "enum": [
+        "signed",
+        "published",
+        "revoked",
+        "rejected",
+        "expired",
+        "abandoned"
+      ],
+      "type": "string"
+    },
+    "AdminPluginChallengeRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "operation": {
+          "$ref": "#/$defs/AdminPluginReviewOperation"
+        },
+        "release_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "revision": {
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "release_id",
+        "revision",
+        "operation"
+      ],
+      "type": "object"
+    },
+    "AdminPluginChallengeResponse": {
+      "additionalProperties": false,
+      "properties": {
+        "challenge": {
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "type": "string"
+        },
+        "challenge_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "credential_id": {
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "type": "string"
+        },
+        "rp_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "challenge_id",
+        "challenge",
+        "credential_id",
+        "rp_id"
+      ],
+      "type": "object"
+    },
+    "AdminPluginDecisionRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "assertion": {
+          "$ref": "#/$defs/AdminPluginAssertion"
+        },
+        "challenge_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "operation": {
+          "$ref": "#/$defs/AdminPluginReviewOperation"
+        },
+        "release_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "revision": {
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "release_id",
+        "revision",
+        "operation",
+        "challenge_id",
+        "assertion"
+      ],
+      "type": "object"
+    },
+    "AdminPluginRelease": {
+      "additionalProperties": false,
+      "properties": {
+        "approval": {
+          "$ref": "#/$defs/AdminReleaseApproval"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "latest_attempt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AdminPluginAttemptResult"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "license": {
+          "type": "string"
+        },
+        "origins": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "permissions": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "revision": {
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "state": {
+          "$ref": "#/$defs/AdminPluginReleaseState"
+        },
+        "submission_reference": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "submission_reference",
+        "revision",
+        "approval",
+        "state",
+        "permissions",
+        "origins",
+        "license"
+      ],
+      "type": "object"
+    },
+    "AdminPluginReleaseState": {
+      "enum": [
+        "ready",
+        "signing",
+        "signed",
+        "publishing",
+        "published",
+        "revoking",
+        "revoked",
+        "failed"
+      ],
+      "type": "string"
+    },
+    "AdminPluginReviewOperation": {
+      "enum": [
+        "sign",
+        "publish",
+        "revoke"
+      ],
+      "type": "string"
+    },
+    "AdminPluginReviewsResponse": {
+      "additionalProperties": false,
+      "properties": {
+        "next_release_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "next_submission_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "releases": {
+          "items": {
+            "$ref": "#/$defs/AdminPluginRelease"
+          },
+          "type": "array"
+        },
+        "submissions": {
+          "items": {
+            "$ref": "#/$defs/AdminPluginSubmission"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "submissions",
+        "releases"
+      ],
+      "type": "object"
+    },
+    "AdminPluginSubmission": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "reference": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "release_url": {
+          "type": "string"
+        },
+        "source_url": {
+          "type": "string"
+        },
+        "submitted_at": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "reference",
+        "name",
+        "source_url",
+        "release_url",
+        "submitted_at"
+      ],
+      "type": "object"
+    },
+    "AdminReleaseApproval": {
+      "additionalProperties": false,
+      "description": "Exact release descriptor; field order matches the registry proof contract.",
+      "properties": {
+        "archive_sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "archive_size": {
+          "format": "uint64",
+          "maximum": 134217728,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "plugin_id": {
+          "type": "string"
+        },
+        "serial": {
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "source_commit": {
+          "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$",
+          "type": "string"
+        },
+        "source_repo_id": {
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "plugin_id",
+        "version",
+        "archive_sha256",
+        "archive_size",
+        "source_repo_id",
+        "source_commit",
+        "serial"
+      ],
+      "type": "object"
+    },
     "AttachmentStorageStatusResponse": {
       "properties": {
         "base_bytes": {
@@ -2138,6 +2454,18 @@
     "plan_catalog": {
       "$ref": "#/$defs/BillingPlans"
     },
+    "plugin_review_challenge_request": {
+      "$ref": "#/$defs/AdminPluginChallengeRequest"
+    },
+    "plugin_review_challenge_response": {
+      "$ref": "#/$defs/AdminPluginChallengeResponse"
+    },
+    "plugin_review_decision_request": {
+      "$ref": "#/$defs/AdminPluginDecisionRequest"
+    },
+    "plugin_reviews": {
+      "$ref": "#/$defs/AdminPluginReviewsResponse"
+    },
     "session": {
       "$ref": "#/$defs/WebSessionResponse"
     },
@@ -2248,7 +2576,11 @@
     "storage_pack_request",
     "payment_method_confirm",
     "payment_method_setup",
-    "attachment_storage_status"
+    "attachment_storage_status",
+    "plugin_reviews",
+    "plugin_review_challenge_request",
+    "plugin_review_challenge_response",
+    "plugin_review_decision_request"
   ],
   "title": "HostedWebContracts",
   "type": "object",
@@ -2279,6 +2611,10 @@
     "paymentMethod": "/hosted/v1/web/billing/payment-method",
     "paymentMethodConfirm": "/hosted/v1/web/billing/payment-method/confirm",
     "plans": "/hosted/v1/web/billing/plans",
+    "pluginReviewAccess": "/hosted/v1/web/admin/plugin-reviews/access",
+    "pluginReviewChallenge": "/hosted/v1/web/admin/plugin-reviews/challenge",
+    "pluginReviewDecide": "/hosted/v1/web/admin/plugin-reviews/decide",
+    "pluginReviews": "/hosted/v1/web/admin/plugin-reviews",
     "reconcile": "/hosted/v1/web/billing/reconcile",
     "resume": "/hosted/v1/web/billing/resume",
     "session": "/hosted/v1/web/session",
