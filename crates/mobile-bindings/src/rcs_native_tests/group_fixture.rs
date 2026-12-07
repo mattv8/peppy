@@ -16,6 +16,7 @@ pub(crate) const GROUP_GOOGLE_ID: &str = "synthetic-conversation";
 
 pub(crate) struct GroupFixture {
     pub(crate) gateway: Arc<NativeClient>,
+    pub(crate) gateway_device_id: String,
     pub(crate) conversation_id: ConversationId,
     pub(crate) command_id: String,
     _temp_dir: TempDir,
@@ -151,6 +152,7 @@ fn group_fixture_with_temp_dir(
 
     GroupFixture {
         gateway,
+        gateway_device_id: gateway_device_id.to_string(),
         conversation_id: draft.conversation_id,
         command_id: queued.command_id.to_string(),
         _temp_dir: temp_dir,

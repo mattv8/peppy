@@ -728,6 +728,19 @@ pub(crate) fn record_commit(
     )
 }
 
+/// Whether `attachment_index` is the command's next unfinished attachment and its upload is not yet
+/// authorized (the row is still `Pending`).
+pub(crate) fn is_next_pending_attachment(
+    conn: &Connection,
+    command_id: CommandId,
+    attachment_index: u32,
+) -> Result<bool, Error> {
+    Ok(matches!(
+        next_attachment(conn, command_id)?,
+        Some(row) if row.attachment_index == attachment_index && row.state == LedgerState::Pending
+    ))
+}
+
 /// Records the result of the current attachment's send attempt.
 ///
 /// `ok` is success only after commit. Any other committed result is `outcome_unknown`. A permit

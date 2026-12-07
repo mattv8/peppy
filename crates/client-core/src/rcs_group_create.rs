@@ -429,6 +429,16 @@ pub(crate) fn begin(
     if crate::cancellation_fenced(conn, command_id, &ctx.device_id)? {
         return Err(Error::InvalidRequest("send cancellation requested"));
     }
+    if crate::phone_rules::evaluate::send_fenced(conn, &ctx.device_id, command_id, now_ms)? {
+        return Err(Error::InvalidRequest(
+            crate::phone_rules::PHONE_RULE_HELD_REASON,
+        ));
+    }
+    // A retired command is settled. Refusing it here, as the ledger read below does, keeps the gate
+    // from writing a terminal attribution for it.
+    if crate::ledger_command_retired(conn, command_id)? {
+        return Err(Error::NotFound);
+    }
     let gate = gate(conn, command_id, conversation_id)?;
     match &gate {
         Gate::Refused(reason) => {

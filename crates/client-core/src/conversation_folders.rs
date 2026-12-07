@@ -106,68 +106,119 @@ impl Client {
         let mut guard = self.lock()?;
         ensure_recovery_complete(&guard)?;
         let (conn, ctx) = guard.parts();
-        if ctx
-            .active_epoch
-            .is_none_or(|epoch| !ctx.keys.contains_key(&epoch))
-        {
-            return Err(Error::KeysUnavailable);
-        }
+        ensure_keys(&ctx)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let archived_through_ms: Option<i64> = tx.query_row(
-            "SELECT MAX(t) FROM (SELECT sort_at_ms AS t FROM messages WHERE effective_conversation_id=?1 UNION ALL SELECT sent_at_ms FROM network_messages WHERE conversation_id=?1 AND ?2)",
-            params![conversation_id.to_string(), include_networks],
-            |row| row.get(0),
-        )?;
-        let Some(archived_through_ms) = archived_through_ms else {
-            return Err(Error::InvalidRequest("conversation folder"));
-        };
-        let archived_through_ms =
-            (folder == ConversationFolder::Archived).then_some(archived_through_ms);
-        let clock = get_meta(&tx, CLOCK)?
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(0);
-        let existing: Option<i64> = tx
-            .query_row(
-                "SELECT MAX(logical_revision) FROM conversation_folders WHERE COALESCE((SELECT target_id FROM conversation_merges WHERE source_id=conversation_folders.conversation_id),conversation_id)=?",
-                [conversation_id.to_string()],
-                |row| row.get(0),
-            )?;
-        let base_revision = clock.max(
-            existing
-                .and_then(|value| u64::try_from(value).ok())
-                .unwrap_or(0),
-        );
-        if base_revision >= i64::MAX as u64 - 1 {
-            return Err(Error::InvalidRequest("conversation folder revision"));
-        }
-        let revision = base_revision + 1;
-        set_meta(&tx, CLOCK, &revision.to_string())?;
-        let (_, sequence) = enqueue(
-            &tx,
-            &ctx,
-            EnvelopePurpose::Event,
-            None,
-            None,
-            &PrivatePayload::ConversationFolder {
-                conversation_id,
-                folder,
-                archived_through_ms,
-                logical_revision: revision,
-                writer_device_id: ctx.device_id.to_string(),
-            },
-        )?;
-        apply(
-            &tx,
+        write_folder(&tx, &ctx, conversation_id, folder, include_networks)?;
+        Ok(tx.commit()?)
+    }
+}
+
+/// Moves a conversation to Archived inside the caller's transaction, only when its current survivor
+/// is in the Inbox. The folder is read in that transaction, so a change made after a rule planned
+/// its effect is never overwritten. True when it moved.
+pub(crate) fn archive_in(
+    tx: &Transaction<'_>,
+    ctx: &Ctx<'_>,
+    conversation_id: ConversationId,
+) -> Result<bool, Error> {
+    ensure_keys(ctx)?;
+    let survivor = conversation_merge::survivor(tx, conversation_id)?;
+    if current_folder(tx, survivor)? != ConversationFolder::Inbox {
+        return Ok(false);
+    }
+    write_folder(tx, ctx, survivor, ConversationFolder::Archived, true)?;
+    Ok(true)
+}
+
+pub(crate) fn ensure_keys(ctx: &Ctx<'_>) -> Result<(), Error> {
+    if ctx
+        .active_epoch
+        .is_none_or(|epoch| !ctx.keys.contains_key(&epoch))
+    {
+        return Err(Error::KeysUnavailable);
+    }
+    Ok(())
+}
+
+/// The effective folder of a conversation, read the way the conversation list reads it.
+fn current_folder(
+    conn: &Connection,
+    conversation_id: ConversationId,
+) -> Result<ConversationFolder, Error> {
+    let latest = "COALESCE((SELECT MAX(sort_at_ms) FROM messages WHERE effective_conversation_id=?1),(SELECT MAX(sent_at_ms) FROM network_messages WHERE conversation_id=?1))";
+    let folder: String = conn.query_row(
+        &format!(
+            "SELECT {} FROM (SELECT 1) LEFT JOIN conversation_folders f ON f.conversation_id=({})",
+            effective_folder_sql(latest),
+            winner_sql("?1")
+        ),
+        [conversation_id.to_string()],
+        |row| row.get(0),
+    )?;
+    ConversationFolder::from_db(&folder)
+}
+
+/// Writes a folder event for one conversation inside the caller's transaction: enqueues it and
+/// applies it locally with the same revision rules as every other folder write.
+fn write_folder(
+    tx: &Transaction<'_>,
+    ctx: &Ctx<'_>,
+    conversation_id: ConversationId,
+    folder: ConversationFolder,
+    include_networks: bool,
+) -> Result<(), Error> {
+    let archived_through_ms: Option<i64> = tx.query_row(
+        "SELECT MAX(t) FROM (SELECT sort_at_ms AS t FROM messages WHERE effective_conversation_id=?1 UNION ALL SELECT sent_at_ms FROM network_messages WHERE conversation_id=?1 AND ?2)",
+        params![conversation_id.to_string(), include_networks],
+        |row| row.get(0),
+    )?;
+    let Some(archived_through_ms) = archived_through_ms else {
+        return Err(Error::InvalidRequest("conversation folder"));
+    };
+    let archived_through_ms =
+        (folder == ConversationFolder::Archived).then_some(archived_through_ms);
+    let clock = get_meta(tx, CLOCK)?
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    let existing: Option<i64> = tx.query_row(
+        "SELECT MAX(logical_revision) FROM conversation_folders WHERE COALESCE((SELECT target_id FROM conversation_merges WHERE source_id=conversation_folders.conversation_id),conversation_id)=?",
+        [conversation_id.to_string()],
+        |row| row.get(0),
+    )?;
+    let base_revision = clock.max(
+        existing
+            .and_then(|value| u64::try_from(value).ok())
+            .unwrap_or(0),
+    );
+    if base_revision >= i64::MAX as u64 - 1 {
+        return Err(Error::InvalidRequest("conversation folder revision"));
+    }
+    let revision = base_revision + 1;
+    set_meta(tx, CLOCK, &revision.to_string())?;
+    let (_, sequence) = enqueue(
+        tx,
+        ctx,
+        EnvelopePurpose::Event,
+        None,
+        None,
+        &PrivatePayload::ConversationFolder {
             conversation_id,
             folder,
             archived_through_ms,
-            revision,
-            &ctx.device_id.to_string(),
-            &ctx.device_id.to_string(),
-            sequence,
-        )?;
-        Ok(tx.commit()?)
-    }
+            logical_revision: revision,
+            writer_device_id: ctx.device_id.to_string(),
+        },
+    )?;
+    apply(
+        tx,
+        conversation_id,
+        folder,
+        archived_through_ms,
+        revision,
+        &ctx.device_id.to_string(),
+        &ctx.device_id.to_string(),
+        sequence,
+    )
 }
 
 #[cfg(test)]
@@ -1489,5 +1540,50 @@ mod tests {
         };
         assert!(insert("other").is_err());
         assert!(insert("spam").is_ok());
+    }
+
+    #[test]
+    fn archive_leaves_a_conversation_that_moved_to_spam_where_it_is() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let vault_id = VaultId::new();
+        let profile = KeyProfile::new(vault_id.0, 1).unwrap();
+        let root = derive_root_key("correct horse battery staple", &profile).unwrap();
+        let header = create_vault_check_header(&root, profile.clone()).unwrap();
+        let client = Client::open(
+            ClientConfig {
+                database_path: dir.path().join("folder-guard.db"),
+                vault_id,
+                device_id: DeviceId::new(),
+            },
+            DatabaseKey::new(&[9; 32]).unwrap(),
+        )
+        .unwrap();
+        client
+            .unlock(&profile, &header, "correct horse battery staple")
+            .unwrap();
+        let conversation = client
+            .capture_incoming(IncomingSms {
+                conversation_id: None,
+                sender_address: "+15555550100".into(),
+                body: "guard".into(),
+                provider_message_id: Some("folder-guard".into()),
+                imported: false,
+            })
+            .unwrap()
+            .conversation_id;
+        client
+            .set_conversation_folder(conversation, ConversationFolder::Spam)
+            .unwrap();
+
+        {
+            let mut store = client.lock().unwrap();
+            let (conn, ctx) = store.parts();
+            let tx = conn.transaction().unwrap();
+            assert!(!archive_in(&tx, &ctx, conversation).unwrap());
+        }
+        assert_eq!(
+            client.conversation_pin_state(conversation).unwrap().1,
+            ConversationFolder::Spam
+        );
     }
 }

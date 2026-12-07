@@ -1708,3 +1708,146 @@ fn group_eligibility_follows_the_live_lifecycle_without_injected_projections() {
         Some(RcsEligibility::NotEligible)
     );
 }
+
+/// A not-RCS group whose route the gateway lists as a carrier probe at the stale time.
+fn not_rcs_probe() -> (Group, CommandId, i64) {
+    let mut group = Group::new(true);
+    let (conversation, command) = group.send(&[ALEX, SAM]);
+    let now = now_ms();
+    group
+        .gateway
+        .begin_rcs_group_create(conversation, command, now)
+        .unwrap();
+    group
+        .gateway
+        .commit_rcs_group_create(command, r#"{"code":"not_rcs"}"#)
+        .unwrap();
+    let stale = now + 31_000;
+    let probes = group
+        .gateway
+        .pending_group_carrier_route_at(SUBSCRIPTION, stale)
+        .unwrap();
+    assert_eq!(probes.probes.len(), 1);
+    assert_eq!(probes.probes[0].command_id, command);
+    (group, command, stale)
+}
+
+/// A fresh observation of the probe's chat on the probe's SIM, at the next route context revision.
+fn fresh_observation(at: i64) -> RcsMappingObservation {
+    let mut fresh = observation(&[ALEX, SAM], at);
+    fresh.context_revision = 2;
+    fresh.carrier_binding.route_context_revision = 2;
+    fresh.native_evidence.lifetime.context_revision = 2;
+    fresh
+}
+
+fn stored_route_context(group: &Group) -> String {
+    gateway_connection(&group.gateway_database)
+        .query_row(
+            "SELECT v FROM metadata WHERE k='rcs_mapping_context_v1'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+}
+
+/// The gateway's own phone rule set refuses sends to `member`, as the desktop would have written it.
+fn refuse_member_on_gateway(group: &Group, member: &str) {
+    let now = now_ms();
+    group.gateway.publish_phone_rules_capability(now).unwrap();
+    let rules: peppy_phone_rules::RuleSet = serde_json::from_value(json!({"rules": [{
+        "id": "refuse-member",
+        "trigger": "sendDispatch",
+        "conditions": [{"type": "address", "anyOf": [member]}],
+        "actions": ["refuseSend"]
+    }]}))
+    .unwrap();
+    group
+        .gateway
+        .set_phone_rule_set(
+            group.gateway_device,
+            "dev.peppy.rules",
+            "Rules",
+            &rules,
+            now,
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_proven_not_rcs_route_verifies_with_a_fresh_observation_and_no_rule() {
+    let (group, command, stale) = not_rcs_probe();
+
+    assert!(
+        group
+            .gateway
+            .verify_group_carrier_route(command, &fresh_observation(stale), stale)
+            .unwrap()
+    );
+}
+
+#[test]
+fn a_held_proven_route_reports_the_hold_and_persists_no_route_context() {
+    let (group, command, stale) = not_rcs_probe();
+    refuse_member_on_gateway(&group, ALEX);
+    let before = stored_route_context(&group);
+
+    assert!(matches!(
+        group
+            .gateway
+            .verify_group_carrier_route(command, &fresh_observation(stale), stale),
+        Err(Error::InvalidRequest("held by phone rule"))
+    ));
+    assert_eq!(stored_route_context(&group), before);
+}
+
+#[test]
+fn a_held_route_on_the_wrong_sim_is_not_current_and_not_held() {
+    let (group, command, stale) = not_rcs_probe();
+    refuse_member_on_gateway(&group, ALEX);
+    let before = stored_route_context(&group);
+    let mut wrong_sim = fresh_observation(stale);
+    wrong_sim.selected_sim_id = "android-subscription-8".into();
+    wrong_sim.carrier_binding.carrier_route_id = "android-subscription-8".into();
+    wrong_sim.carrier_binding.android_subscription_id = 8;
+
+    assert!(
+        !group
+            .gateway
+            .verify_group_carrier_route(command, &wrong_sim, stale)
+            .unwrap()
+    );
+    assert_eq!(stored_route_context(&group), before);
+}
+
+#[test]
+fn a_held_route_with_an_incomplete_observation_is_not_current_and_not_held() {
+    let (group, command, stale) = not_rcs_probe();
+    refuse_member_on_gateway(&group, ALEX);
+    let mut incomplete = fresh_observation(stale);
+    incomplete.native_evidence.current_settings_sims.clear();
+
+    assert!(
+        !group
+            .gateway
+            .verify_group_carrier_route(command, &incomplete, stale)
+            .unwrap()
+    );
+}
+
+#[test]
+fn a_retired_probe_with_a_matching_rule_is_not_current_and_not_held() {
+    let (group, command, stale) = not_rcs_probe();
+    refuse_member_on_gateway(&group, ALEX);
+    group
+        .gateway
+        .retire_unattempted_commands_from_producers(&[group.sender.device_id().unwrap()])
+        .unwrap();
+
+    assert!(
+        !group
+            .gateway
+            .verify_group_carrier_route(command, &fresh_observation(stale), stale)
+            .unwrap()
+    );
+}

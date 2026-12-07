@@ -1,6 +1,7 @@
 //! Generated native facade for the shared SQLCipher client. Native hosts own
 //! transport, scheduling, carrier effects, and secure persistence.
 
+use peppy_client_core::phone_rules::PHONE_RULE_HELD_REASON;
 use peppy_client_core::{
     AttachmentInfo, AttachmentRetentionClass, AttachmentRetentionState, AttachmentState,
     AttachmentUseKind, AttachmentUseOperationKind, AttachmentUseResponse, AttachmentUseState,
@@ -29,6 +30,7 @@ mod account_access;
 mod attachment_retention;
 mod hosted;
 pub mod newenrollment;
+mod phone_rules;
 mod rcs_native;
 mod rcs_receive;
 #[cfg(test)]
@@ -637,6 +639,8 @@ pub enum NativePermitState {
     MediaUnavailable,
     Historical,
     CancellationRequested,
+    /// A phone rule holds or refuses this command. Nothing was sent.
+    RuleHeld,
     RestoreGuarded,
     RouteUnavailable,
     UnknownRoute,
@@ -980,11 +984,14 @@ pub enum MobileBindingsError {
     LockPoisoned,
     #[error("group members changed")]
     GroupMembersChanged,
+    #[error("held by a phone rule")]
+    RuleHeld,
 }
 
 impl From<CoreError> for MobileBindingsError {
     fn from(value: CoreError) -> Self {
         match value {
+            CoreError::InvalidRequest(reason) if reason == PHONE_RULE_HELD_REASON => Self::RuleHeld,
             CoreError::InvalidDatabaseKey => Self::InvalidDatabaseKey,
             CoreError::WrongDatabaseKey => Self::WrongDatabaseKey,
             CoreError::Database => Self::Database,
@@ -1038,6 +1045,20 @@ mod draft_sync_error_tests {
         assert!(matches!(
             MobileBindingsError::from(CoreError::DraftNotSynced),
             MobileBindingsError::Conflict
+        ));
+    }
+
+    #[test]
+    fn a_phone_rule_hold_maps_to_rule_held_and_other_invalid_requests_stay_invalid() {
+        assert!(matches!(
+            MobileBindingsError::from(CoreError::InvalidRequest(
+                peppy_client_core::phone_rules::PHONE_RULE_HELD_REASON
+            )),
+            MobileBindingsError::RuleHeld
+        ));
+        assert!(matches!(
+            MobileBindingsError::from(CoreError::InvalidRequest("invalid command id")),
+            MobileBindingsError::InvalidRequest
         ));
     }
 }
@@ -1496,6 +1517,7 @@ fn permit_view(decision: PermitDecision) -> NativePermit {
                 PermitBlock::MediaUnavailable => NativePermitState::MediaUnavailable,
                 PermitBlock::Historical => NativePermitState::Historical,
                 PermitBlock::CancellationRequested => NativePermitState::CancellationRequested,
+                PermitBlock::RuleHeld => NativePermitState::RuleHeld,
                 PermitBlock::RestoreGuarded => NativePermitState::RestoreGuarded,
                 PermitBlock::RouteUnavailable => NativePermitState::RouteUnavailable,
                 PermitBlock::UnknownRoute => NativePermitState::UnknownRoute,
@@ -4815,6 +4837,7 @@ mod tests {
                 PermitBlock::CancellationRequested,
                 NativePermitState::CancellationRequested,
             ),
+            (PermitBlock::RuleHeld, NativePermitState::RuleHeld),
             (
                 PermitBlock::GroupRefused(SendRefusalReason::UpdateRequired),
                 NativePermitState::GroupUpdateRequired,
