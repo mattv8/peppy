@@ -830,6 +830,9 @@ button.message-reply-context:focus-visible { outline: 2px solid var(--peppy-focu
 .message-row[data-sender-gutter] > .message-meta,
 .message-row[data-sender-gutter] > .message-cancellation-notice,
 .message-row[data-sender-gutter][data-message-group] > [data-message-row] { margin-left: var(--message-sender-indent); }
+/* The cap belongs to the row wrapper, so a media status resolves it like a text row's status. */
+.message-row[data-message-group] > [data-message-row] { max-width: min(76%, 620px); }
+.message-row[data-message-group] > [data-message-row] > [data-message-meta] > .message-meta { max-width: none; }
 .message-meta-status {
   display: flex;
   align-items: center;
