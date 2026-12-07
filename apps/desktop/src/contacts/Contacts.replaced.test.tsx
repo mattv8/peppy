@@ -135,9 +135,11 @@ it("closes Recently deleted and returns focus to its trigger", async () => {
 
 it("moves focus from a vanished row's lookup switch to the replacement", async () => {
   const { replacement, refresh } = await setup();
-  document.getElementById("contacts-book-use-switch-old")!.focus();
+  const lookupSwitch = document.getElementById("contacts-book-use-switch-old")!;
+  lookupSwitch.focus();
+  expect(lookupSwitch).toHaveFocus();
   await refresh([replacement]);
-  expect(document.querySelector('button[data-book-id="new"]')).toHaveFocus();
+  await waitFor(() => expect(document.querySelector('button[data-book-id="new"]')).toHaveFocus());
 });
 
 it("does not move surviving focus after a replacement", async () => {
