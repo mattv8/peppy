@@ -132,13 +132,15 @@ internal object SyncDiagnostics {
         }
     }
 
-    internal fun <T> measurePhase(phase: Long, errorKind: (Throwable) -> Long = { 0 }, block: () -> T): T {
+    /** A failure for which [skipRecord] is true is rethrown without a phase record; every other failure is recorded. */
+    internal fun <T> measurePhase(phase: Long, errorKind: (Throwable) -> Long = { 0 }, skipRecord: (Throwable) -> Boolean = { false }, block: () -> T): T {
         val current = configuration
         if (!current.acceptsCurrentThread()) return block()
         val start = current.clock(); val startCpu = current.cpuMs()
         return try {
             block().also { record(SyncTraceEvent.GATEWAY_PHASE, SyncTraceField.PHASE to phase, SyncTraceField.DURATION_MS to (current.clock() - start), SyncTraceField.CPU_MS to (current.cpuMs() - startCpu), SyncTraceField.SUCCESS to 1) }
         } catch (error: Throwable) {
+            if (skipRecord(error)) throw error
             record(SyncTraceEvent.GATEWAY_PHASE, SyncTraceField.PHASE to phase, SyncTraceField.DURATION_MS to (current.clock() - start), SyncTraceField.CPU_MS to (current.cpuMs() - startCpu), SyncTraceField.SUCCESS to 0, SyncTraceField.CORE_ERROR to errorKind(error))
             throw error
         }

@@ -4,10 +4,14 @@ import dev.peppy.mobile.GatewayAuthException
 import dev.peppy.mobile.GatewaySync
 import dev.peppy.mobile.CarrierDispatchPass
 import dev.peppy.mobile.RcsSendWake
+import dev.peppy.mobile.phoneRulesPass
+import dev.peppy.mobile.phoneRulesPhase
+import dev.peppy.mobile.gateway.RevokedRoster
 import dev.peppy.mobile.StaleGatewaySessionException
 import dev.peppy.mobile.LoopbackHttpServer
 import dev.peppy.mobile.NotificationMirrorService
 import dev.peppy.mobile.account.isAccountPolicyDenial
+import dev.peppy.mobile.diagnostics.BackgroundDiagnostics
 import dev.peppy.mobile.diagnostics.SyncDiagnostics
 import dev.peppy.mobile.diagnostics.SyncTraceEvent
 import dev.peppy.mobile.diagnostics.SyncTraceField
@@ -36,7 +40,12 @@ import org.robolectric.annotation.Config
 import uniffi.peppy_mobile_bindings.NativeClient
 import uniffi.peppy_mobile_bindings.NativeClientInterface
 import uniffi.peppy_mobile_bindings.NativeIncomingSms
+import uniffi.peppy_mobile_bindings.InternalException
 import uniffi.peppy_mobile_bindings.MobileBindingsException
+import uniffi.peppy_mobile_bindings.NativePhoneRuleEntry
+import uniffi.peppy_mobile_bindings.NativePhoneRulesOverview
+import uniffi.peppy_mobile_bindings.NativePhoneRulesReport
+import dev.peppy.mobile.PassRevocationWiring
 import uniffi.peppy_mobile_bindings.NativePermitState
 import uniffi.peppy_mobile_bindings.NativeRawSnapshotRecord
 import uniffi.peppy_mobile_bindings.NativeSnapshotManifestEntry
@@ -183,6 +192,8 @@ class GatewaySyncTest : GatewayTestBase() {
         processPendingSendCancellations: () -> Boolean = { false },
         publishNotificationDismissalStatus: () -> Unit = {},
         notificationDismissals: () -> Unit = {},
+        messagingApp: () -> Unit = {},
+        phoneRules: () -> Boolean = { false },
     ) = GatewaySync(
         client, GatewayHttp(server.origin, TEST_TOKEN), state, deviceId,
         dispatch = dispatch,
@@ -190,6 +201,8 @@ class GatewaySyncTest : GatewayTestBase() {
         media = media,
         contacts = contacts,
         contactPhotos = contactPhotos,
+        messagingApp = messagingApp,
+        phoneRules = phoneRules,
         sessionCurrent = sessionCurrent,
         commitSessionState = commitSessionState,
         effectPermitted = effectPermitted,
@@ -724,6 +737,313 @@ class GatewaySyncTest : GatewayTestBase() {
 
         assertTrue(phases.indexOf("apply") < phases.indexOf("cancellation"))
         assertTrue(phases.indexOf("cancellation") < phases.indexOf("dispatch"))
+    }
+
+    @Test
+    fun phoneRulesRunAfterMessagingAppAndBeforeUpload() {
+        val client = live()
+        val phases = mutableListOf<String>()
+        val recordingClient = object : NativeClientInterface by client {
+            override fun pendingOutboxJsonBatch(maxEnvelopes: ULong) = client.pendingOutboxJsonBatch(maxEnvelopes).also { phases += "upload" }
+        }
+
+        sync(
+            recordingClient,
+            messagingApp = { phases += "messaging" },
+            phoneRules = { phases += "rules"; false },
+            dispatch = { phases += "dispatch"; DispatchSummary(0, 0, 0, false) },
+        ).run()
+
+        assertTrue(phases.indexOf("messaging") < phases.indexOf("rules"))
+        assertTrue(phases.indexOf("rules") < phases.indexOf("upload"))
+        assertTrue(phases.indexOf("rules") < phases.indexOf("dispatch"))
+    }
+
+    @Test
+    fun aFailingPhoneRulesPhaseDoesNotBlockUploadOrDispatch() {
+        val client = live()
+        val phases = mutableListOf<String>()
+        val recordingClient = object : NativeClientInterface by client {
+            override fun pendingOutboxJsonBatch(maxEnvelopes: ULong) = client.pendingOutboxJsonBatch(maxEnvelopes).also { phases += "upload" }
+        }
+
+        val records = mutableListOf<String>()
+        val result = SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, records::add) {
+            sync(
+                recordingClient,
+                phoneRules = { phases += "rules"; throw MobileBindingsException.Database() },
+                dispatch = { phases += "dispatch"; DispatchSummary(0, 0, 0, false) },
+            ).run()
+        }
+
+        assertTrue(phases.contains("upload"))
+        assertTrue(phases.contains("dispatch"))
+        assertNull(result.failure)
+        val phaseRecord = records.single {
+            val fields = it.split(" ")
+            fields.contains("event=${SyncTraceEvent.GATEWAY_PHASE.code}") &&
+                fields.contains("${SyncTraceField.PHASE.code}=${BackgroundDiagnostics.PHONE_RULES_PHASE}")
+        }
+        assertTrue(phaseRecord.split(" ").contains("${SyncTraceField.SUCCESS.code}=0"))
+        assertTrue(phaseRecord.split(" ").contains("${SyncTraceField.CORE_ERROR.code}=9"))
+    }
+
+    private fun recordingUploadClient(client: NativeClientInterface, phases: MutableList<String>) =
+        object : NativeClientInterface by client {
+            override fun pendingOutboxJsonBatch(maxEnvelopes: ULong) = client.pendingOutboxJsonBatch(maxEnvelopes).also { phases += "upload" }
+        }
+
+    /** One fixture per call: a failure in the optional phone-rules phase must not end the pass. */
+    private fun assertOptionalPhaseFailureIsIsolated(failure: Throwable) {
+        val client = live()
+        val phases = mutableListOf<String>()
+        val result = sync(
+            recordingUploadClient(client, phases),
+            phoneRules = { phases += "rules"; throw failure },
+            dispatch = { phases += "dispatch"; DispatchSummary(0, 0, 0, false) },
+        ).run()
+
+        assertNull(result.failure)
+        assertFalse(result.more)
+        assertTrue(phases.contains("upload"))
+        assertTrue(phases.contains("dispatch"))
+    }
+
+    /** A live client whose phone-rules, fence, retirement and upload reads are recorded, everything else real. */
+    private fun passClient(client: NativeClientInterface, phases: MutableList<String>, entries: Boolean, fence: Boolean = false) =
+        object : NativeClientInterface by client {
+            override fun phoneRulesOverview(nowMs: Long) =
+                NativePhoneRulesOverview(true, if (entries) listOf(NativePhoneRuleEntry("plugin", "Plugin", "writer", 1uL, true, "active", emptyList(), 0uL, 0uL, 0uL, null, false)) else emptyList())
+            override fun phoneRulesFenceAny(nowMs: Long) = fence
+            override fun retireUnattemptedCommandsFromProducers(producers: List<String>): UInt {
+                phases += "retire:${producers.joinToString()}"
+                return 0u
+            }
+            override fun pendingOutboxJsonBatch(maxEnvelopes: ULong) = client.pendingOutboxJsonBatch(maxEnvelopes).also { phases += "upload" }
+        }
+
+    @Test
+    fun theWorkerCompositionReadsTheRosterOnceAndRetiresBeforeTheRulesUploadAndDispatch() {
+        val client = live()
+        val phases = mutableListOf<String>()
+        var reads = 0
+        val passClient = passClient(client, phases, entries = true)
+        val wiring = PassRevocationWiring(passClient, { reads++; RevokedRoster.Checked(listOf("writer")) }, permitted = { true }, nowMs = { 1L })
+        sync(
+            passClient,
+            phoneRules = { wiring.phoneRules { phases += "rules"; false } },
+            dispatch = { wiring.dispatchRetirement(listed = true); phases += "dispatch"; DispatchSummary(0, 0, 0, false) },
+        ).run()
+
+        assertEquals(1, reads)
+        assertTrue(phases.indexOf("retire:writer") < phases.indexOf("rules"))
+        assertTrue(phases.indexOf("rules") < phases.indexOf("upload"))
+        assertTrue(phases.indexOf("upload") < phases.indexOf("dispatch"))
+    }
+
+    @Test
+    fun theWorkerCompositionWithAnUnreadableRosterRetiresNothingRunsNoRulesAndStillUploadsAndDispatches() {
+        val client = live()
+        val phases = mutableListOf<String>()
+        val passClient = passClient(client, phases, entries = true)
+        val wiring = PassRevocationWiring(passClient, { RevokedRoster.Unavailable }, permitted = { true }, nowMs = { 1L })
+        val result = sync(
+            passClient,
+            phoneRules = { wiring.phoneRules { phases += "rules"; false } },
+            dispatch = { wiring.dispatchRetirement(listed = true); phases += "dispatch"; DispatchSummary(0, 0, 0, false) },
+        ).run()
+
+        assertFalse(phases.any { it.startsWith("retire:") })
+        assertFalse(phases.contains("rules"))
+        assertTrue(phases.contains("upload"))
+        assertTrue(phases.contains("dispatch"))
+        assertNull(result.failure)
+    }
+
+    @Test
+    fun aHeldCommandWithAnEmptyListingRetiresThroughTheDispatchPathInOneRead() {
+        val client = live()
+        val phases = mutableListOf<String>()
+        var reads = 0
+        val passClient = passClient(client, phases, entries = false, fence = true)
+        val wiring = PassRevocationWiring(passClient, { reads++; RevokedRoster.Checked(listOf("writer")) }, permitted = { true }, nowMs = { 1L })
+
+        wiring.dispatchRetirement(listed = false)
+
+        assertEquals(1, reads)
+        assertEquals(listOf("retire:writer"), phases)
+    }
+
+    @Test
+    fun aRevokedWriterIsRetiredBeforeTheRulesPassAndBeforeTheUploadAndDispatch() {
+        val client = live()
+        val phases = mutableListOf<String>()
+        sync(
+            recordingUploadClient(client, phases),
+            phoneRules = {
+                phoneRulesPhase(
+                    hasEntries = { true },
+                    roster = { RevokedRoster.Checked(listOf("writer")) },
+                    retire = { phases += "retire" },
+                    rules = { phases += "rules"; false },
+                )
+            },
+            dispatch = { phases += "dispatch"; DispatchSummary(0, 0, 0, false) },
+        ).run()
+
+        assertTrue(phases.indexOf("retire") < phases.indexOf("rules"))
+        assertTrue(phases.indexOf("rules") < phases.indexOf("upload"))
+        assertTrue(phases.indexOf("upload") < phases.indexOf("dispatch"))
+    }
+
+    @Test
+    fun aThrowingRetirementSkipsTheRulesPassRecordsItAndStillUploadsAndDispatches() {
+        val client = live()
+        val phases = mutableListOf<String>()
+        val records = mutableListOf<String>()
+        val result = SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, records::add) {
+            sync(
+                recordingUploadClient(client, phases),
+                phoneRules = {
+                    phoneRulesPhase(
+                        hasEntries = { true },
+                        roster = { RevokedRoster.Checked(listOf("writer")) },
+                        retire = { throw IllegalStateException("retirement") },
+                        rules = { phases += "rules"; false },
+                    )
+                },
+                dispatch = { phases += "dispatch"; DispatchSummary(0, 0, 0, false) },
+            ).run()
+        }
+
+        assertFalse(phases.contains("rules"))
+        assertTrue(phases.contains("upload"))
+        assertTrue(phases.contains("dispatch"))
+        assertNull(result.failure)
+        val phaseRecord = records.single {
+            val fields = it.split(" ")
+            fields.contains("event=${SyncTraceEvent.GATEWAY_PHASE.code}") &&
+                fields.contains("${SyncTraceField.PHASE.code}=${BackgroundDiagnostics.PHONE_RULES_PHASE}")
+        }
+        assertTrue(phaseRecord.split(" ").contains("${SyncTraceField.CORE_ERROR.code}=10"))
+    }
+
+    @Test
+    fun anUnreadableRosterSkipsTheRulesPassRecordsItAndStillUploadsAndDispatches() {
+        val client = live()
+        val phases = mutableListOf<String>()
+        val records = mutableListOf<String>()
+        val result = SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, records::add) {
+            sync(
+                recordingUploadClient(client, phases),
+                phoneRules = {
+                    phoneRulesPhase(
+                        hasEntries = { true },
+                        roster = { RevokedRoster.Unavailable },
+                        retire = { phases += "retire" },
+                        rules = { phases += "rules"; false },
+                    )
+                },
+                dispatch = { phases += "dispatch"; DispatchSummary(0, 0, 0, false) },
+            ).run()
+        }
+
+        assertFalse(phases.contains("rules"))
+        assertFalse(phases.contains("retire"))
+        assertTrue(phases.contains("upload"))
+        assertTrue(phases.contains("dispatch"))
+        assertNull(result.failure)
+        assertFalse(result.more)
+        val phaseRecord = records.single {
+            val fields = it.split(" ")
+            fields.contains("event=${SyncTraceEvent.GATEWAY_PHASE.code}") &&
+                fields.contains("${SyncTraceField.PHASE.code}=${BackgroundDiagnostics.PHONE_RULES_PHASE}")
+        }
+        assertTrue(phaseRecord.split(" ").contains("${SyncTraceField.SUCCESS.code}=0"))
+        assertTrue(phaseRecord.split(" ").contains("${SyncTraceField.CORE_ERROR.code}=10"))
+    }
+
+    @Test
+    fun aCancelledPassWithAnUnreadableRosterRecordsNoPhoneRulesFailureAndRunsNoLaterPhase() {
+        val client = live()
+        val phases = mutableListOf<String>()
+        var permitted = true
+        val passClient = passClient(client, phases, entries = true)
+        val wiring = PassRevocationWiring(
+            passClient,
+            loadRoster = { permitted = false; RevokedRoster.Unavailable },
+            permitted = { permitted },
+            nowMs = { 1L },
+        )
+        val records = mutableListOf<String>()
+        val failure = runCatching {
+            SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, records::add) {
+                sync(
+                    passClient,
+                    phoneRules = { wiring.phoneRules { phases += "rules"; false } },
+                    dispatch = { phases += "dispatch"; DispatchSummary(0, 0, 0, false) },
+                ).run()
+            }
+        }.exceptionOrNull()
+
+        assertTrue(failure is CancellationException)
+        assertFalse(phases.contains("rules"))
+        assertFalse(phases.contains("upload"))
+        assertFalse(phases.contains("dispatch"))
+        assertTrue(records.none {
+            val fields = it.split(" ")
+            fields.contains("${SyncTraceField.PHASE.code}=${BackgroundDiagnostics.PHONE_RULES_PHASE}")
+        })
+    }
+
+    @Test
+    fun aNonBindingExceptionInTheOptionalPhaseDoesNotAbortTheSync() {
+        assertOptionalPhaseFailureIsIsolated(IllegalStateException("bug"))
+    }
+
+    @Test
+    fun aUniffiInternalExceptionInTheOptionalPhaseDoesNotAbortTheSync() {
+        assertOptionalPhaseFailureIsIsolated(InternalException("ffi"))
+    }
+
+    @Test
+    fun aFailedNoticeReadDoesNotStopTheLaterPhases() {
+        val client = live()
+        val phases = mutableListOf<String>()
+        val result = sync(
+            recordingUploadClient(client, phases),
+            phoneRules = {
+                phases += "rules"
+                phoneRulesPass(
+                    run = { NativePhoneRulesReport(0u, 0u, 0u, 0u, 0u, more = true, progressed = true) },
+                    notices = { throw MobileBindingsException.Database() },
+                    post = {},
+                )
+            },
+            dispatch = { phases += "dispatch"; DispatchSummary(0, 0, 0, false) },
+        ).run()
+
+        assertNull(result.failure)
+        assertFalse(result.more)
+        assertTrue(phases.contains("upload"))
+        assertTrue(phases.contains("dispatch"))
+    }
+
+    @Test
+    fun cancellationFromTheOptionalPhasePropagates() {
+        val client = live()
+        val failure = runCatching {
+            sync(client, phoneRules = { throw CancellationException("cancelled") }).run()
+        }.exceptionOrNull()
+
+        assertTrue(failure is CancellationException)
+    }
+
+    @Test
+    fun phoneRulesMoreRequestsAnotherPassOnlyWhenItReturnsMore() {
+        val client = live()
+        assertFalse(sync(client, phoneRules = { false }).run().more)
+        assertTrue(sync(client, phoneRules = { true }).run().more)
     }
 
     @Test

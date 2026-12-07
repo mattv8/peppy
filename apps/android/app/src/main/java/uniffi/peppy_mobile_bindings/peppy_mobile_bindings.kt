@@ -1257,6 +1257,22 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_unlock(
     ): Int
+    external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_mark_phone_rule_entry_opened(
+    ): Int
+    external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_phone_rules_fence_any(
+    ): Int
+    external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_phone_rules_overview(
+    ): Int
+    external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_publish_phone_rules_capability(
+    ): Int
+    external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_run_phone_rules(
+    ): Int
+    external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_phone_rule_entry_enabled(
+    ): Int
+    external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_phone_rules_master_enabled(
+    ): Int
+    external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_take_phone_rules_notices(
+    ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_demand_rcs_media_retry_for_attachment(
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_admit_rcs_media_download(
@@ -1897,6 +1913,22 @@ internal object UniffiLib {
     ): Byte
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_unlock(`ptr`: Long,`profileJson`: RustBuffer.ByValue,`headerJson`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_mark_phone_rule_entry_opened(`ptr`: Long,`pluginId`: RustBuffer.ByValue,`writerDeviceId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_phone_rules_fence_any(`ptr`: Long,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_phone_rules_overview(`ptr`: Long,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_publish_phone_rules_capability(`ptr`: Long,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_run_phone_rules(`ptr`: Long,`nowMs`: Long,`utcOffsetMinutes`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_phone_rule_entry_enabled(`ptr`: Long,`pluginId`: RustBuffer.ByValue,`writerDeviceId`: RustBuffer.ByValue,`enabled`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_phone_rules_master_enabled(`ptr`: Long,`enabled`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_take_phone_rules_notices(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_demand_rcs_media_retry_for_attachment(`ptr`: Long,`messageId`: RustBuffer.ByValue,`attachmentIndex`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_admit_rcs_media_download(`ptr`: Long,`messageId`: RustBuffer.ByValue,`attachmentIndex`: Int,`availableBytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -3267,6 +3299,30 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_unlock() and 0xFFFF) != 27497) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_mark_phone_rule_entry_opened() and 0xFFFF) != 33655) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_phone_rules_fence_any() and 0xFFFF) != 64362) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_phone_rules_overview() and 0xFFFF) != 21542) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_publish_phone_rules_capability() and 0xFFFF) != 17488) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_run_phone_rules() and 0xFFFF) != 32329) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_phone_rule_entry_enabled() and 0xFFFF) != 60138) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_phone_rules_master_enabled() and 0xFFFF) != 64974) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_take_phone_rules_notices() and 0xFFFF) != 63044) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_demand_rcs_media_retry_for_attachment() and 0xFFFF) != 46694) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -3783,6 +3839,29 @@ public object FfiConverterUInt: FfiConverter<UInt, Int> {
 
     override fun write(value: UInt, buf: ByteBuffer) {
         buf.putInt(value.toInt())
+    }
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterInt: FfiConverter<Int, Int> {
+    override fun lift(value: Int): Int {
+        return value
+    }
+
+    override fun read(buf: ByteBuffer): Int {
+        return buf.getInt()
+    }
+
+    override fun lower(value: Int): Int {
+        return value
+    }
+
+    override fun allocationSize(value: Int) = 4UL
+
+    override fun write(value: Int, buf: ByteBuffer) {
+        buf.putInt(value)
     }
 }
 
@@ -4665,6 +4744,26 @@ public interface NativeClientInterface {
     fun `swallowedRetirementMoreRemains`(): kotlin.Boolean
     
     fun `unlock`(`profileJson`: kotlin.String, `headerJson`: kotlin.String, `passphrase`: kotlin.String)
+    
+    fun `markPhoneRuleEntryOpened`(`pluginId`: kotlin.String, `writerDeviceId`: kotlin.String)
+    
+    /**
+     * True while a phone rule holds or refuses a command that is still unattempted, so a
+     * revoked producer's retirement must run even when no pending send is listed.
+     */
+    fun `phoneRulesFenceAny`(`nowMs`: kotlin.Long): kotlin.Boolean
+    
+    fun `phoneRulesOverview`(`nowMs`: kotlin.Long): NativePhoneRulesOverview
+    
+    fun `publishPhoneRulesCapability`(`nowMs`: kotlin.Long): kotlin.Boolean
+    
+    fun `runPhoneRules`(`nowMs`: kotlin.Long, `utcOffsetMinutes`: kotlin.Int): NativePhoneRulesReport
+    
+    fun `setPhoneRuleEntryEnabled`(`pluginId`: kotlin.String, `writerDeviceId`: kotlin.String, `enabled`: kotlin.Boolean)
+    
+    fun `setPhoneRulesMasterEnabled`(`enabled`: kotlin.Boolean)
+    
+    fun `takePhoneRulesNotices`(): List<NativePhoneRulesNotice>
     
     /**
      * Desktop and UI callers address an original attachment index; core derives the authenticated
@@ -8333,6 +8432,130 @@ open class NativeClient: Disposable, AutoCloseable, NativeClientInterface
 }
     }
     
+    
+
+    
+    @Throws(MobileBindingsException::class)override fun `markPhoneRuleEntryOpened`(`pluginId`: kotlin.String, `writerDeviceId`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(MobileBindingsException) { _status ->
+    UniffiLib.uniffi_peppy_mobile_bindings_fn_method_nativeclient_mark_phone_rule_entry_opened(
+        it,
+        
+        FfiConverterString.lower(`pluginId`),
+        FfiConverterString.lower(`writerDeviceId`),_status)
+}
+    }
+    
+    
+
+    
+    /**
+     * True while a phone rule holds or refuses a command that is still unattempted, so a
+     * revoked producer's retirement must run even when no pending send is listed.
+     */
+    @Throws(MobileBindingsException::class)override fun `phoneRulesFenceAny`(`nowMs`: kotlin.Long): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCallWithError(MobileBindingsException) { _status ->
+    UniffiLib.uniffi_peppy_mobile_bindings_fn_method_nativeclient_phone_rules_fence_any(
+        it,
+        
+        FfiConverterLong.lower(`nowMs`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(MobileBindingsException::class)override fun `phoneRulesOverview`(`nowMs`: kotlin.Long): NativePhoneRulesOverview {
+            return FfiConverterTypeNativePhoneRulesOverview.lift(
+    callWithHandle {
+    uniffiRustCallWithError(MobileBindingsException) { _status ->
+    UniffiLib.uniffi_peppy_mobile_bindings_fn_method_nativeclient_phone_rules_overview(
+        it,
+        
+        FfiConverterLong.lower(`nowMs`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(MobileBindingsException::class)override fun `publishPhoneRulesCapability`(`nowMs`: kotlin.Long): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCallWithError(MobileBindingsException) { _status ->
+    UniffiLib.uniffi_peppy_mobile_bindings_fn_method_nativeclient_publish_phone_rules_capability(
+        it,
+        
+        FfiConverterLong.lower(`nowMs`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(MobileBindingsException::class)override fun `runPhoneRules`(`nowMs`: kotlin.Long, `utcOffsetMinutes`: kotlin.Int): NativePhoneRulesReport {
+            return FfiConverterTypeNativePhoneRulesReport.lift(
+    callWithHandle {
+    uniffiRustCallWithError(MobileBindingsException) { _status ->
+    UniffiLib.uniffi_peppy_mobile_bindings_fn_method_nativeclient_run_phone_rules(
+        it,
+        
+        FfiConverterLong.lower(`nowMs`),
+        FfiConverterInt.lower(`utcOffsetMinutes`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(MobileBindingsException::class)override fun `setPhoneRuleEntryEnabled`(`pluginId`: kotlin.String, `writerDeviceId`: kotlin.String, `enabled`: kotlin.Boolean)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(MobileBindingsException) { _status ->
+    UniffiLib.uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_phone_rule_entry_enabled(
+        it,
+        
+        FfiConverterString.lower(`pluginId`),
+        FfiConverterString.lower(`writerDeviceId`),
+        FfiConverterBoolean.lower(`enabled`),_status)
+}
+    }
+    
+    
+
+    
+    @Throws(MobileBindingsException::class)override fun `setPhoneRulesMasterEnabled`(`enabled`: kotlin.Boolean)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(MobileBindingsException) { _status ->
+    UniffiLib.uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_phone_rules_master_enabled(
+        it,
+        
+        FfiConverterBoolean.lower(`enabled`),_status)
+}
+    }
+    
+    
+
+    
+    @Throws(MobileBindingsException::class)override fun `takePhoneRulesNotices`(): List<NativePhoneRulesNotice> {
+            return FfiConverterSequenceTypeNativePhoneRulesNotice.lift(
+    callWithHandle {
+    uniffiRustCallWithError(MobileBindingsException) { _status ->
+    UniffiLib.uniffi_peppy_mobile_bindings_fn_method_nativeclient_take_phone_rules_notices(
+        it,
+        _status)
+}
+    }
+    )
+    }
     
 
     
@@ -15680,6 +15903,352 @@ public object FfiConverterTypeNativePhoneReadEffect: FfiConverterRustBuffer<Nati
 
 
 
+data class NativePhoneRule (
+    var `id`: kotlin.String
+    , 
+    var `trigger`: NativePhoneRuleTrigger
+    , 
+    var `actions`: List<NativePhoneRuleAction>
+    , 
+    var `addresses`: List<kotlin.String>
+    , 
+    var `phrases`: List<kotlin.String>
+    , 
+    var `window`: NativePhoneRuleWindow?
+    , 
+    var `transports`: List<NativePhoneRuleTransport>
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativePhoneRule: FfiConverterRustBuffer<NativePhoneRule> {
+    override fun read(buf: ByteBuffer): NativePhoneRule {
+        return NativePhoneRule(
+            FfiConverterString.read(buf),
+            FfiConverterTypeNativePhoneRuleTrigger.read(buf),
+            FfiConverterSequenceTypeNativePhoneRuleAction.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterOptionalTypeNativePhoneRuleWindow.read(buf),
+            FfiConverterSequenceTypeNativePhoneRuleTransport.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: NativePhoneRule) = (
+            FfiConverterString.allocationSize(value.`id`) +
+            FfiConverterTypeNativePhoneRuleTrigger.allocationSize(value.`trigger`) +
+            FfiConverterSequenceTypeNativePhoneRuleAction.allocationSize(value.`actions`) +
+            FfiConverterSequenceString.allocationSize(value.`addresses`) +
+            FfiConverterSequenceString.allocationSize(value.`phrases`) +
+            FfiConverterOptionalTypeNativePhoneRuleWindow.allocationSize(value.`window`) +
+            FfiConverterSequenceTypeNativePhoneRuleTransport.allocationSize(value.`transports`)
+    )
+
+    override fun write(value: NativePhoneRule, buf: ByteBuffer) {
+            FfiConverterString.write(value.`id`, buf)
+            FfiConverterTypeNativePhoneRuleTrigger.write(value.`trigger`, buf)
+            FfiConverterSequenceTypeNativePhoneRuleAction.write(value.`actions`, buf)
+            FfiConverterSequenceString.write(value.`addresses`, buf)
+            FfiConverterSequenceString.write(value.`phrases`, buf)
+            FfiConverterOptionalTypeNativePhoneRuleWindow.write(value.`window`, buf)
+            FfiConverterSequenceTypeNativePhoneRuleTransport.write(value.`transports`, buf)
+    }
+}
+
+
+
+data class NativePhoneRuleEntry (
+    var `pluginId`: kotlin.String
+    , 
+    var `pluginName`: kotlin.String
+    , 
+    var `writerDeviceId`: kotlin.String
+    , 
+    var `logicalRevision`: kotlin.ULong
+    , 
+    var `enabled`: kotlin.Boolean
+    , 
+    /**
+     * `active`, `switched_off`, `invalid` or `over_limit`.
+     */
+    var `status`: kotlin.String
+    , 
+    var `rules`: List<NativePhoneRule>
+    , 
+    var `organized7d`: kotlin.ULong
+    , 
+    var `held7d`: kotlin.ULong
+    , 
+    var `refused7d`: kotlin.ULong
+    , 
+    var `changedAtMs`: kotlin.Long?
+    , 
+    var `unopenedSendPower`: kotlin.Boolean
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativePhoneRuleEntry: FfiConverterRustBuffer<NativePhoneRuleEntry> {
+    override fun read(buf: ByteBuffer): NativePhoneRuleEntry {
+        return NativePhoneRuleEntry(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterSequenceTypeNativePhoneRule.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterOptionalLong.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: NativePhoneRuleEntry) = (
+            FfiConverterString.allocationSize(value.`pluginId`) +
+            FfiConverterString.allocationSize(value.`pluginName`) +
+            FfiConverterString.allocationSize(value.`writerDeviceId`) +
+            FfiConverterULong.allocationSize(value.`logicalRevision`) +
+            FfiConverterBoolean.allocationSize(value.`enabled`) +
+            FfiConverterString.allocationSize(value.`status`) +
+            FfiConverterSequenceTypeNativePhoneRule.allocationSize(value.`rules`) +
+            FfiConverterULong.allocationSize(value.`organized7d`) +
+            FfiConverterULong.allocationSize(value.`held7d`) +
+            FfiConverterULong.allocationSize(value.`refused7d`) +
+            FfiConverterOptionalLong.allocationSize(value.`changedAtMs`) +
+            FfiConverterBoolean.allocationSize(value.`unopenedSendPower`)
+    )
+
+    override fun write(value: NativePhoneRuleEntry, buf: ByteBuffer) {
+            FfiConverterString.write(value.`pluginId`, buf)
+            FfiConverterString.write(value.`pluginName`, buf)
+            FfiConverterString.write(value.`writerDeviceId`, buf)
+            FfiConverterULong.write(value.`logicalRevision`, buf)
+            FfiConverterBoolean.write(value.`enabled`, buf)
+            FfiConverterString.write(value.`status`, buf)
+            FfiConverterSequenceTypeNativePhoneRule.write(value.`rules`, buf)
+            FfiConverterULong.write(value.`organized7d`, buf)
+            FfiConverterULong.write(value.`held7d`, buf)
+            FfiConverterULong.write(value.`refused7d`, buf)
+            FfiConverterOptionalLong.write(value.`changedAtMs`, buf)
+            FfiConverterBoolean.write(value.`unopenedSendPower`, buf)
+    }
+}
+
+
+
+data class NativePhoneRuleWindow (
+    var `startMinute`: kotlin.UShort
+    , 
+    var `endMinute`: kotlin.UShort
+    , 
+    var `weekdays`: List<NativePhoneRuleWeekday>
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativePhoneRuleWindow: FfiConverterRustBuffer<NativePhoneRuleWindow> {
+    override fun read(buf: ByteBuffer): NativePhoneRuleWindow {
+        return NativePhoneRuleWindow(
+            FfiConverterUShort.read(buf),
+            FfiConverterUShort.read(buf),
+            FfiConverterSequenceTypeNativePhoneRuleWeekday.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: NativePhoneRuleWindow) = (
+            FfiConverterUShort.allocationSize(value.`startMinute`) +
+            FfiConverterUShort.allocationSize(value.`endMinute`) +
+            FfiConverterSequenceTypeNativePhoneRuleWeekday.allocationSize(value.`weekdays`)
+    )
+
+    override fun write(value: NativePhoneRuleWindow, buf: ByteBuffer) {
+            FfiConverterUShort.write(value.`startMinute`, buf)
+            FfiConverterUShort.write(value.`endMinute`, buf)
+            FfiConverterSequenceTypeNativePhoneRuleWeekday.write(value.`weekdays`, buf)
+    }
+}
+
+
+
+data class NativePhoneRulesNotice (
+    var `pluginId`: kotlin.String
+    , 
+    var `writerDeviceId`: kotlin.String
+    , 
+    var `canHold`: kotlin.Boolean
+    , 
+    var `canRefuse`: kotlin.Boolean
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativePhoneRulesNotice: FfiConverterRustBuffer<NativePhoneRulesNotice> {
+    override fun read(buf: ByteBuffer): NativePhoneRulesNotice {
+        return NativePhoneRulesNotice(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: NativePhoneRulesNotice) = (
+            FfiConverterString.allocationSize(value.`pluginId`) +
+            FfiConverterString.allocationSize(value.`writerDeviceId`) +
+            FfiConverterBoolean.allocationSize(value.`canHold`) +
+            FfiConverterBoolean.allocationSize(value.`canRefuse`)
+    )
+
+    override fun write(value: NativePhoneRulesNotice, buf: ByteBuffer) {
+            FfiConverterString.write(value.`pluginId`, buf)
+            FfiConverterString.write(value.`writerDeviceId`, buf)
+            FfiConverterBoolean.write(value.`canHold`, buf)
+            FfiConverterBoolean.write(value.`canRefuse`, buf)
+    }
+}
+
+
+
+data class NativePhoneRulesOverview (
+    var `masterEnabled`: kotlin.Boolean
+    , 
+    var `entries`: List<NativePhoneRuleEntry>
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativePhoneRulesOverview: FfiConverterRustBuffer<NativePhoneRulesOverview> {
+    override fun read(buf: ByteBuffer): NativePhoneRulesOverview {
+        return NativePhoneRulesOverview(
+            FfiConverterBoolean.read(buf),
+            FfiConverterSequenceTypeNativePhoneRuleEntry.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: NativePhoneRulesOverview) = (
+            FfiConverterBoolean.allocationSize(value.`masterEnabled`) +
+            FfiConverterSequenceTypeNativePhoneRuleEntry.allocationSize(value.`entries`)
+    )
+
+    override fun write(value: NativePhoneRulesOverview, buf: ByteBuffer) {
+            FfiConverterBoolean.write(value.`masterEnabled`, buf)
+            FfiConverterSequenceTypeNativePhoneRuleEntry.write(value.`entries`, buf)
+    }
+}
+
+
+
+data class NativePhoneRulesReport (
+    var `messagesScanned`: kotlin.UInt
+    , 
+    var `messagesMatched`: kotlin.UInt
+    , 
+    var `sendsHeld`: kotlin.UInt
+    , 
+    var `sendsRefused`: kotlin.UInt
+    , 
+    var `recordsPublished`: kotlin.UInt
+    , 
+    var `more`: kotlin.Boolean
+    , 
+    var `progressed`: kotlin.Boolean
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativePhoneRulesReport: FfiConverterRustBuffer<NativePhoneRulesReport> {
+    override fun read(buf: ByteBuffer): NativePhoneRulesReport {
+        return NativePhoneRulesReport(
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: NativePhoneRulesReport) = (
+            FfiConverterUInt.allocationSize(value.`messagesScanned`) +
+            FfiConverterUInt.allocationSize(value.`messagesMatched`) +
+            FfiConverterUInt.allocationSize(value.`sendsHeld`) +
+            FfiConverterUInt.allocationSize(value.`sendsRefused`) +
+            FfiConverterUInt.allocationSize(value.`recordsPublished`) +
+            FfiConverterBoolean.allocationSize(value.`more`) +
+            FfiConverterBoolean.allocationSize(value.`progressed`)
+    )
+
+    override fun write(value: NativePhoneRulesReport, buf: ByteBuffer) {
+            FfiConverterUInt.write(value.`messagesScanned`, buf)
+            FfiConverterUInt.write(value.`messagesMatched`, buf)
+            FfiConverterUInt.write(value.`sendsHeld`, buf)
+            FfiConverterUInt.write(value.`sendsRefused`, buf)
+            FfiConverterUInt.write(value.`recordsPublished`, buf)
+            FfiConverterBoolean.write(value.`more`, buf)
+            FfiConverterBoolean.write(value.`progressed`, buf)
+    }
+}
+
+
+
 /**
  * Parsed, account-bound Play billing context. `available` means a new Play
  * purchase may begin, not merely that existing Play metadata can be restored.
@@ -18231,6 +18800,12 @@ sealed class MobileBindingsException: kotlin.Exception() {
             get() = ""
     }
     
+    class RuleHeld(
+        ) : MobileBindingsException() {
+        override val message
+            get() = ""
+    }
+    
 
     
 
@@ -18274,6 +18849,7 @@ public object FfiConverterTypeMobileBindingsError : FfiConverterRustBuffer<Mobil
             22 -> MobileBindingsException.SnapshotTooLarge()
             23 -> MobileBindingsException.LockPoisoned()
             24 -> MobileBindingsException.GroupMembersChanged()
+            25 -> MobileBindingsException.RuleHeld()
             else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
         }
     }
@@ -18376,6 +18952,10 @@ public object FfiConverterTypeMobileBindingsError : FfiConverterRustBuffer<Mobil
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4UL
             )
+            is MobileBindingsException.RuleHeld -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+            )
         }
     }
 
@@ -18475,6 +19055,10 @@ public object FfiConverterTypeMobileBindingsError : FfiConverterRustBuffer<Mobil
             }
             is MobileBindingsException.GroupMembersChanged -> {
                 buf.putInt(24)
+                Unit
+            }
+            is MobileBindingsException.RuleHeld -> {
+                buf.putInt(25)
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
@@ -20190,6 +20774,10 @@ enum class NativePermitState {
     MEDIA_UNAVAILABLE,
     HISTORICAL,
     CANCELLATION_REQUESTED,
+    /**
+     * A phone rule holds or refuses this command. Nothing was sent.
+     */
+    RULE_HELD,
     RESTORE_GUARDED,
     ROUTE_UNAVAILABLE,
     UNKNOWN_ROUTE,
@@ -20259,6 +20847,152 @@ public object FfiConverterTypeNativePhoneReadTransport: FfiConverterRustBuffer<N
     override fun allocationSize(value: NativePhoneReadTransport) = 4UL
 
     override fun write(value: NativePhoneReadTransport, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class NativePhoneRuleAction {
+    
+    ARCHIVE,
+    PIN,
+    MARK_SEEN,
+    RECORD_MATCH,
+    HOLD_SEND,
+    REFUSE_SEND;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativePhoneRuleAction: FfiConverterRustBuffer<NativePhoneRuleAction> {
+    override fun read(buf: ByteBuffer) = try {
+        NativePhoneRuleAction.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: NativePhoneRuleAction) = 4UL
+
+    override fun write(value: NativePhoneRuleAction, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class NativePhoneRuleTransport {
+    
+    SMS,
+    MMS,
+    RCS;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativePhoneRuleTransport: FfiConverterRustBuffer<NativePhoneRuleTransport> {
+    override fun read(buf: ByteBuffer) = try {
+        NativePhoneRuleTransport.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: NativePhoneRuleTransport) = 4UL
+
+    override fun write(value: NativePhoneRuleTransport, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class NativePhoneRuleTrigger {
+    
+    MESSAGE_RECEIVED,
+    SEND_DISPATCH;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativePhoneRuleTrigger: FfiConverterRustBuffer<NativePhoneRuleTrigger> {
+    override fun read(buf: ByteBuffer) = try {
+        NativePhoneRuleTrigger.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: NativePhoneRuleTrigger) = 4UL
+
+    override fun write(value: NativePhoneRuleTrigger, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class NativePhoneRuleWeekday {
+    
+    MON,
+    TUE,
+    WED,
+    THU,
+    FRI,
+    SAT,
+    SUN;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativePhoneRuleWeekday: FfiConverterRustBuffer<NativePhoneRuleWeekday> {
+    override fun read(buf: ByteBuffer) = try {
+        NativePhoneRuleWeekday.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: NativePhoneRuleWeekday) = 4UL
+
+    override fun write(value: NativePhoneRuleWeekday, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
     }
 }
@@ -21905,6 +22639,38 @@ public object FfiConverterOptionalTypeNativePendingVaultRequest: FfiConverterRus
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeNativePhoneRuleWindow: FfiConverterRustBuffer<NativePhoneRuleWindow?> {
+    override fun read(buf: ByteBuffer): NativePhoneRuleWindow? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeNativePhoneRuleWindow.read(buf)
+    }
+
+    override fun allocationSize(value: NativePhoneRuleWindow?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeNativePhoneRuleWindow.allocationSize(value)
+        }
+    }
+
+    override fun write(value: NativePhoneRuleWindow?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeNativePhoneRuleWindow.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypeNativeRcsEligibilityProjection: FfiConverterRustBuffer<NativeRcsEligibilityProjection?> {
     override fun read(buf: ByteBuffer): NativeRcsEligibilityProjection? {
         if (buf.get().toInt() == 0) {
@@ -23153,6 +23919,90 @@ public object FfiConverterSequenceTypeNativePhoneReadEffect: FfiConverterRustBuf
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypeNativePhoneRule: FfiConverterRustBuffer<List<NativePhoneRule>> {
+    override fun read(buf: ByteBuffer): List<NativePhoneRule> {
+        val len = buf.getInt()
+        return List<NativePhoneRule>(len) {
+            FfiConverterTypeNativePhoneRule.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<NativePhoneRule>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeNativePhoneRule.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<NativePhoneRule>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeNativePhoneRule.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeNativePhoneRuleEntry: FfiConverterRustBuffer<List<NativePhoneRuleEntry>> {
+    override fun read(buf: ByteBuffer): List<NativePhoneRuleEntry> {
+        val len = buf.getInt()
+        return List<NativePhoneRuleEntry>(len) {
+            FfiConverterTypeNativePhoneRuleEntry.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<NativePhoneRuleEntry>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeNativePhoneRuleEntry.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<NativePhoneRuleEntry>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeNativePhoneRuleEntry.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeNativePhoneRulesNotice: FfiConverterRustBuffer<List<NativePhoneRulesNotice>> {
+    override fun read(buf: ByteBuffer): List<NativePhoneRulesNotice> {
+        val len = buf.getInt()
+        return List<NativePhoneRulesNotice>(len) {
+            FfiConverterTypeNativePhoneRulesNotice.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<NativePhoneRulesNotice>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeNativePhoneRulesNotice.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<NativePhoneRulesNotice>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeNativePhoneRulesNotice.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceTypeNativeProviderRowRef: FfiConverterRustBuffer<List<NativeProviderRowRef>> {
     override fun read(buf: ByteBuffer): List<NativeProviderRowRef> {
         val len = buf.getInt()
@@ -23479,6 +24329,90 @@ public object FfiConverterSequenceTypeNativeSnapshotManifestEntry: FfiConverterR
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeNativeSnapshotManifestEntry.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeNativePhoneRuleAction: FfiConverterRustBuffer<List<NativePhoneRuleAction>> {
+    override fun read(buf: ByteBuffer): List<NativePhoneRuleAction> {
+        val len = buf.getInt()
+        return List<NativePhoneRuleAction>(len) {
+            FfiConverterTypeNativePhoneRuleAction.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<NativePhoneRuleAction>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeNativePhoneRuleAction.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<NativePhoneRuleAction>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeNativePhoneRuleAction.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeNativePhoneRuleTransport: FfiConverterRustBuffer<List<NativePhoneRuleTransport>> {
+    override fun read(buf: ByteBuffer): List<NativePhoneRuleTransport> {
+        val len = buf.getInt()
+        return List<NativePhoneRuleTransport>(len) {
+            FfiConverterTypeNativePhoneRuleTransport.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<NativePhoneRuleTransport>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeNativePhoneRuleTransport.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<NativePhoneRuleTransport>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeNativePhoneRuleTransport.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeNativePhoneRuleWeekday: FfiConverterRustBuffer<List<NativePhoneRuleWeekday>> {
+    override fun read(buf: ByteBuffer): List<NativePhoneRuleWeekday> {
+        val len = buf.getInt()
+        return List<NativePhoneRuleWeekday>(len) {
+            FfiConverterTypeNativePhoneRuleWeekday.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<NativePhoneRuleWeekday>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeNativePhoneRuleWeekday.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<NativePhoneRuleWeekday>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeNativePhoneRuleWeekday.write(it, buf)
         }
     }
 }

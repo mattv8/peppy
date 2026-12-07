@@ -151,6 +151,106 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
             WorkManagerTestInitHelper.closeWorkDatabase()
         }
     }
+    @Test fun `a held native send arms no blocked-send retry and schedules no gateway pass`() {
+        installEngine(StatusHandle(UNLINKED_STATUS))
+        WorkManagerTestInitHelper.initializeTestWorkManager(context, Configuration.Builder().setExecutor(SynchronousExecutor()).build())
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            nativeSendExecution = { _, _ -> RcsNativeSendOutcome.HELD },
+            eligibilityPortFactory = { CountingEligibilityPort() },
+        )
+        val controller = createService()
+        try {
+            val service = controller.get()
+            val sharedTasks = mutableListOf<() -> Unit>()
+            val groupTasks = mutableListOf<() -> Unit>()
+            GoogleMessagesLinkService::class.java.getDeclaredField("blockedSendRetry").apply { isAccessible = true }
+                .set(service, BlockedSendRetry({ _, task -> sharedTasks += task }, { true }, {}))
+            GoogleMessagesLinkService::class.java.getDeclaredField("groupBlockedSendRetry").apply { isAccessible = true }
+                .set(service, BlockedSendRetry({ _, task -> groupTasks += task }, { true }, {}))
+            val records = mutableListOf<String>()
+            val send = GoogleMessagesLinkService::class.java.getDeclaredMethod("runNativeRcsSend", RcsNativeCommand::class.java)
+                .apply { isAccessible = true }
+            SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, records::add) {
+                send.invoke(service, RcsNativeCommand("held", "chat", "+15550100"))
+            }
+            assertTrue(sharedTasks.isEmpty())
+            assertTrue(groupTasks.isEmpty())
+            assertTrue(records.none { it.startsWith("event=${SyncTraceEvent.GATEWAY_ENQUEUE.code} ") })
+        } finally {
+            controller.destroy()
+            WorkManagerTestInitHelper.closeWorkDatabase()
+        }
+    }
+
+    @Test fun `a held group route probe spends no probe budget, arms no retry and hands off nothing`() {
+        installEngine(StatusHandle(UNLINKED_STATUS))
+        WorkManagerTestInitHelper.initializeTestWorkManager(context, Configuration.Builder().setExecutor(SynchronousExecutor()).build())
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            nativeSendExecution = { _, _ -> RcsNativeSendOutcome.HELD },
+            eligibilityPortFactory = { CountingEligibilityPort() },
+        )
+        val controller = createService()
+        try {
+            val service = controller.get()
+            val sharedTasks = mutableListOf<() -> Unit>()
+            val groupTasks = mutableListOf<() -> Unit>()
+            GoogleMessagesLinkService::class.java.getDeclaredField("blockedSendRetry").apply { isAccessible = true }
+                .set(service, BlockedSendRetry({ _, task -> sharedTasks += task }, { true }, {}))
+            GoogleMessagesLinkService::class.java.getDeclaredField("groupBlockedSendRetry").apply { isAccessible = true }
+                .set(service, BlockedSendRetry({ _, task -> groupTasks += task }, { true }, {}))
+            val send = GoogleMessagesLinkService::class.java.getDeclaredMethod("runNativeRcsSend", RcsNativeCommand::class.java)
+                .apply { isAccessible = true }
+            send.invoke(service, RcsNativeCommand("group", "chat", "", "sim"))
+
+            val budget = GoogleMessagesLinkService::class.java.getDeclaredField("groupCarrierRouteBudget")
+                .apply { isAccessible = true }.get(service) as GroupCarrierRouteBudget
+            repeat(3) { assertTrue(budget.spend("group")) }
+            assertFalse(budget.spend("group"))
+            assertFalse((GoogleMessagesLinkService::class.java.getDeclaredField("carrierHandoffRequested")
+                .apply { isAccessible = true }.get(service) as AtomicBoolean).get())
+            assertTrue(sharedTasks.isEmpty())
+            assertTrue(groupTasks.isEmpty())
+        } finally {
+            controller.destroy()
+            WorkManagerTestInitHelper.closeWorkDatabase()
+        }
+    }
+
+    @Test fun `a held native send is a no-op on the retry backoff, not progress`() {
+        installEngine(StatusHandle(UNLINKED_STATUS))
+        WorkManagerTestInitHelper.initializeTestWorkManager(context, Configuration.Builder().setExecutor(SynchronousExecutor()).build())
+        val outcomes = mutableListOf(RcsNativeSendOutcome.REFUSED, RcsNativeSendOutcome.HELD, RcsNativeSendOutcome.REFUSED)
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            nativeSendExecution = { _, _ -> outcomes.removeAt(0) },
+            eligibilityPortFactory = { CountingEligibilityPort() },
+        )
+        val controller = createService()
+        try {
+            val service = controller.get()
+            val delays = mutableListOf<Long>()
+            val sharedTasks = mutableListOf<() -> Unit>()
+            GoogleMessagesLinkService::class.java.getDeclaredField("blockedSendRetry").apply { isAccessible = true }
+                .set(service, BlockedSendRetry({ delay, task -> delays += delay; sharedTasks += task }, { true }, {}))
+            val send = GoogleMessagesLinkService::class.java.getDeclaredMethod("runNativeRcsSend", RcsNativeCommand::class.java)
+                .apply { isAccessible = true }
+            val records = mutableListOf<String>()
+            val command = RcsNativeCommand("held", "chat", "+15550100")
+            SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, records::add) {
+                send.invoke(service, command)
+                sharedTasks.removeAt(0).invoke()
+                send.invoke(service, command)
+                assertTrue(sharedTasks.isEmpty())
+                send.invoke(service, command)
+            }
+
+            assertEquals(listOf(15_000L, 30_000L), delays)
+            assertTrue(records.none { it.startsWith("event=${SyncTraceEvent.GATEWAY_ENQUEUE.code} ") })
+        } finally {
+            controller.destroy()
+            WorkManagerTestInitHelper.closeWorkDatabase()
+        }
+    }
+
     @Test fun `group refusal does not rearm readiness on persistent failure`() {
         installEngine(StatusHandle(UNLINKED_STATUS))
         val controller = createService()

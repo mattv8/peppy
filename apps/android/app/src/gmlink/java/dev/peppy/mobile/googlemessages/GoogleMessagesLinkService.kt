@@ -154,17 +154,16 @@ class GoogleMessagesLinkService : Service() {
                 NativeGateway.open(applicationContext)
                     ?.let { client ->
                         val cached = cachedProducerRetirement(applicationContext, client)
-                        var checked = false
-                        val retire = { checked = true; cached() }
-                        retireText = retire
-                        runPendingGroupCreates(client, retire)
-                        if (checked) retire()
+                        retireText = cached
+                        runPendingGroupCreates(client, cached)
                         val pending = client.pendingCommands()
                         val pendingIds = pending.map { it.commandId }.toSet()
                         carrierProofWakes.retainPendingCommands(pendingIds)
                         val candidates = revocationCheckedCandidates(
                             read = { gatewayPendingNativeRcsCommands(client) },
-                            retire = retire,
+                            retire = cached,
+                            client = client,
+                            nowMs = deps.currentTimeMillis(),
                         ).map { RcsNativeCommand(it.commandId, it.conversationId, it.recipient) }
                         groupCarrierRouteBudget.retainPending(pendingIds)
                         val allCandidates = try {
@@ -213,14 +212,13 @@ class GoogleMessagesLinkService : Service() {
                 NativeGateway.open(applicationContext)
                     ?.let { client ->
                         val cached = cachedProducerRetirement(applicationContext, client)
-                        var checked = false
-                        val retire = { checked = true; cached() }
-                        retireMedia = retire
-                        runPendingGroupCreates(client, retire)
-                        if (checked) retire()
+                        retireMedia = cached
+                        runPendingGroupCreates(client, cached)
                         revocationCheckedCandidates(
                             read = { gatewayPendingRcsMediaCommands(client, deps.currentTimeMillis()) },
-                            retire = retire,
+                            retire = cached,
+                            client = client,
+                            nowMs = deps.currentTimeMillis(),
                         )
                     }
                     .orEmpty()
@@ -352,6 +350,8 @@ class GoogleMessagesLinkService : Service() {
         // still wait: keep one retry armed, as for a refusal.
         when (outcome) {
             RcsNativeSendOutcome.REFUSED, RcsNativeSendOutcome.CARRIER_ONLY -> blockedSendRetry.refused()
+            // A phone rule hold waits: it neither arms the retry nor counts as progress.
+            RcsNativeSendOutcome.HELD -> Unit
             else -> blockedSendRetry.progressed()
         }
         publishNativeRcsEligibility(command.conversationId)
@@ -605,6 +605,8 @@ class GoogleMessagesLinkService : Service() {
                 }
             },
             retire = retire,
+            client = client,
+            nowMs = deps.currentTimeMillis(),
         )
         // The link handle is opened only when a group text is actually waiting.
         if (groupCommands.isEmpty()) return

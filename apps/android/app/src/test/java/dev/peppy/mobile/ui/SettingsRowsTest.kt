@@ -1,5 +1,6 @@
 package dev.peppy.mobile.ui
 
+import android.content.Context
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
@@ -24,6 +25,7 @@ import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -48,6 +50,9 @@ import org.robolectric.annotation.Config
 class SettingsRowsTest {
     private val compose = createComposeRule()
     @get:Rule val rules: RuleChain = RuleChain.outerRule(ComposeTestActivityRule()).around(compose)
+    private val context: Context = ApplicationProvider.getApplicationContext()
+    private val LONG_WRAPPING_LABEL = "Marks it as read, pins and archives the conversation, then tells the plugin each time it happens " +
+        "and keeps the conversation in the inbox for later review by the person who set the rule up."
     private val badges = listOf(
         BadgeSpec("This device", "badge-device"),
         BadgeSpec("Phone gateway", "badge-gateway"),
@@ -244,6 +249,90 @@ class SettingsRowsTest {
         assertEquals(4 - moreText.drop(1).toInt(), shown)
         assertTrue(shown < badges.size)
         compose.onNodeWithTag("badges").assert(hasContentDescription(badges.joinToString(", ") { it.text }))
+    }
+
+    @Test fun textRowKeepsTheInfoNextToTheLabelInsideTheRow() {
+        compose.setContent {
+            MaterialTheme {
+                Box(Modifier.width(400.dp)) {
+                    TextRow(
+                        "text-row",
+                        "Holds the text",
+                        "When you send a text on weekdays between 22:00 and 02:30 the next day. Held texts go out soon after 02:30.",
+                        info = InfoSpec("Holds the text", "Scope note.", "text-row-info"),
+                    )
+                }
+            }
+        }
+        val gap = with(compose.density) { 8.dp.toPx() }
+        val row = compose.onNodeWithTag("text-row", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        val label = compose.onNodeWithText("Holds the text", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        val info = compose.onNodeWithTag("text-row-info", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        val iconLeft = info.left + with(compose.density) { 12.dp.toPx() }
+        assertTrue(iconLeft >= label.right)
+        assertTrue(iconLeft - label.right <= gap)
+        assertTrue(info.top >= row.top && info.bottom <= row.bottom)
+    }
+
+    /**
+     * Sweeps the row width so that, at some widths, the wrapped label fills the row. At every width the 48dp
+     * touch target (the (i) IconButton, not its 24dp icon) must lie inside the row.
+     */
+    @Test fun textRowInfoTargetStaysInsideTheRowAtEveryWidth() {
+        val width = mutableStateOf(200.dp)
+        compose.setContent {
+            MaterialTheme {
+                Box(Modifier.width(width.value)) {
+                    TextRow(
+                        "text-row",
+                        LONG_WRAPPING_LABEL,
+                        "Short summary.",
+                        info = InfoSpec("Marks it as read", "Scope note.", "text-row-info"),
+                    )
+                }
+            }
+        }
+        for (dp in 120..300 step 2) {
+            compose.runOnIdle { width.value = dp.dp }
+            compose.waitForIdle()
+            val row = compose.onNodeWithTag("text-row", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+            val target = compose.onNodeWithTag("text-row-info", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+            val message = "width=${dp}dp"
+            assertTrue(message, target.right <= row.right + 0.5f)
+            assertTrue(message, target.left >= row.left - 0.5f)
+            assertTrue(message, target.top >= row.top && target.bottom <= row.bottom)
+        }
+    }
+
+    @Test fun textRowIsOneTalkBackStopForLabelAndSummaryAndTheInfoIsItsOwn() {
+        compose.setContent {
+            MaterialTheme {
+                TextRow(
+                    "text-row",
+                    "Holds the text",
+                    "Summary sentence here.",
+                    info = InfoSpec("Holds the text", "Scope note.", "text-row-info"),
+                )
+            }
+        }
+        compose.onNode(hasContentDescription("Holds the text. Summary sentence here."), useUnmergedTree = true).fetchSemanticsNode()
+        assertTrue(compose.onAllNodesWithText("Summary sentence here.", useUnmergedTree = true).fetchSemanticsNodes().isEmpty())
+        compose.onNodeWithTag("text-row-info", useUnmergedTree = true).assert(hasContentDescription("More about Holds the text"))
+    }
+
+    @Test fun overflowBadgeTextComesFromTheCatalogByDefault() {
+        compose.setContent {
+            MaterialTheme {
+                Box(Modifier.width(120.dp)) {
+                    NavigationRow("nav", "Devices", onClick = {}, badges = badges)
+                }
+            }
+        }
+        val more = placedNodes("nav-badges-more").single().children.first().config[SemanticsProperties.Text].single().text
+        assertEquals(
+            context.getString(R.string.peppy_devices_badges_more, badges.size - badges.count { placed(it.tag) }),
+            more,
+        )
     }
 
     @Test fun singleLineBadgesShowEveryBadgeWhenWide() {

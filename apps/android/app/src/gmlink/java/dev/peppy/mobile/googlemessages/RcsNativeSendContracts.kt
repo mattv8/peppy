@@ -60,6 +60,9 @@ internal enum class RcsNativeGroupVerification { Proven, MembersChanged, Refused
 /** Core refused a group send because the roster or member revision changed. Nothing was sent. */
 internal class RcsNativeMembersChanged : IllegalStateException("group members changed")
 
+/** A phone rule holds the command. Core admitted nothing; the command waits and nothing fails. */
+internal class RcsNativeRuleHeld : IllegalStateException("held by a phone rule")
+
 internal sealed interface RcsNativeRevokeResult {
     data object Revoked : RcsNativeRevokeResult
     data object Late : RcsNativeRevokeResult
@@ -93,6 +96,8 @@ internal sealed interface RcsNativeBeginResult {
     data class Committed(val handle: RcsNativeCommittedHandle) : RcsNativeBeginResult
     /** Core refused the group begin because the roster changed. Core paused the group; nothing was admitted. */
     data object MembersChanged : RcsNativeBeginResult
+    /** A phone rule holds the command before admission. Nothing was admitted, so it waits. */
+    data object RuleHeld : RcsNativeBeginResult
     data object DurabilityUnknown : RcsNativeBeginResult
 }
 
@@ -141,4 +146,5 @@ internal fun interface RcsNativeCoreLeaseFactory {
     fun groupMemberDigest(conversationId: String): String? = null
 }
 
-internal enum class RcsNativeSendOutcome { REFUSED, SUBMITTED, CARRIER_ONLY, OUTCOME_UNKNOWN, MEMBERS_CHANGED }
+/** [HELD] is a phone rule's hold: the command waits, so it is neither refused nor failed. */
+internal enum class RcsNativeSendOutcome { REFUSED, SUBMITTED, CARRIER_ONLY, OUTCOME_UNKNOWN, MEMBERS_CHANGED, HELD }

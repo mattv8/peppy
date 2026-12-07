@@ -19,6 +19,23 @@ class GroupCarrierRouteBudgetTest {
         assertFalse(budget.admits("b"))
     }
 
+    @Test fun `a fully refunded probe holds no slot in a bounded map`() {
+        val budget = budget(credits = 2, cap = 1)
+        assertTrue(budget.spend("a"))
+        budget.refund("a")
+        assertTrue(budget.admits("b"))
+        assertTrue(budget.spend("b"))
+    }
+
+    @Test fun `a refunded probe gives its credit back`() {
+        val budget = budget()
+        assertTrue(budget.spend("a"))
+        budget.refund("a")
+        assertTrue(budget.spend("a"))
+        assertTrue(budget.spend("a"))
+        assertFalse(budget.spend("a"))
+    }
+
     @Test fun `spend consumes a credit and stamps every probe`() {
         val budget = budget()
         assertTrue(budget.spend("a"))

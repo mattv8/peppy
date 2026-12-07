@@ -113,6 +113,7 @@ internal class RcsNativeSendCoordinator(
             val commitHandle = when (began) {
                 RcsNativeBeginResult.KnownRefused -> return trace.refused("begin_refused")
                 RcsNativeBeginResult.MembersChanged -> return RcsNativeSendOutcome.MEMBERS_CHANGED
+                RcsNativeBeginResult.RuleHeld -> return RcsNativeSendOutcome.HELD
                 RcsNativeBeginResult.DurabilityUnknown -> return recordOutcomeUnknown(lease)
                 is RcsNativeBeginResult.Committed -> began.handle
             }
@@ -137,6 +138,9 @@ internal class RcsNativeSendCoordinator(
                 RcsNativeCommitResult.MembersChanged -> recordMembersChanged(lease)
                 RcsNativeCommitResult.OutcomeUnknown -> recordOutcomeUnknown(lease)
             }
+        } catch (_: RcsNativeRuleHeld) {
+            // Prepare was held before any admission or Google call; the ticket is revoked in finally.
+            return RcsNativeSendOutcome.HELD
         } catch (_: RcsNativeMembersChanged) {
             // Prepare refused a group before any ticket was bound or any Google call was made.
             return if (command.carrierRouteSubscriptionId != null) RcsNativeSendOutcome.REFUSED else RcsNativeSendOutcome.MEMBERS_CHANGED
@@ -161,6 +165,7 @@ internal class RcsNativeSendCoordinator(
             RcsNativeSendOutcome.CARRIER_ONLY -> if (reason == "carrier_route") reason else "refused"
             RcsNativeSendOutcome.MEMBERS_CHANGED -> "members_changed"
             RcsNativeSendOutcome.OUTCOME_UNKNOWN -> "outcome_unknown"
+            RcsNativeSendOutcome.HELD -> "rule_held"
             RcsNativeSendOutcome.REFUSED -> reason ?: "refused"
         }
         recordGoogleMessagesLinkEvent(GROUP_SEND_KIND, code, 0L)
@@ -172,6 +177,7 @@ internal class RcsNativeSendCoordinator(
             RcsNativeSendOutcome.CARRIER_ONLY -> "carrier_only"
             RcsNativeSendOutcome.OUTCOME_UNKNOWN -> "outcome_unknown"
             RcsNativeSendOutcome.MEMBERS_CHANGED -> "refused"
+            RcsNativeSendOutcome.HELD -> "rule_held"
             RcsNativeSendOutcome.REFUSED -> reason ?: "refused"
         }
         recordGoogleMessagesLinkEvent(DIRECT_SEND_KIND, code, 0L)

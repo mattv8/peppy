@@ -30,7 +30,11 @@ import dev.peppy.mobile.diagnostics.SyncDiagnostics
 import dev.peppy.mobile.diagnostics.SyncTraceEvent
 import dev.peppy.mobile.diagnostics.SyncTraceField
 import dev.peppy.mobile.gateway.GatewayHttp
-import dev.peppy.mobile.gateway.retireRevokedProducers
+import dev.peppy.mobile.gateway.PassRevokedRoster
+import dev.peppy.mobile.gateway.RevokedRoster
+import dev.peppy.mobile.gateway.loadRevokedRoster
+import dev.peppy.mobile.gateway.retireRevokedForDispatch
+import dev.peppy.mobile.gateway.retireRevokedWriters
 import dev.peppy.mobile.gateway.GatewayPolicyHost
 import dev.peppy.mobile.gateway.GatewayStateStore
 import dev.peppy.mobile.gateway.GatewayTransportException
@@ -42,6 +46,8 @@ import dev.peppy.mobile.gateway.RecoveryReason
 import dev.peppy.mobile.gateway.ServerReachabilityState
 import dev.peppy.mobile.gateway.SyncPhase
 import dev.peppy.mobile.messagingapp.MessagingAppSync
+import dev.peppy.mobile.pluginrules.PluginRulesNotifier
+import dev.peppy.mobile.pluginrules.toPluginRulesNotice
 import dev.peppy.mobile.mms.AndroidMmsCarrier
 import dev.peppy.mobile.mms.MMS_ACCOUNT_PAUSED_REASON
 import dev.peppy.mobile.mms.MmsDispatcher
@@ -60,6 +66,7 @@ import dev.peppy.mobile.sms.SmsDispatcher
 import dev.peppy.mobile.sms.smsReadGranted
 import dev.peppy.mobile.telephony.SimRoutes
 import java.io.IOException
+import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -69,6 +76,8 @@ import org.json.JSONException
 import org.json.JSONObject
 import uniffi.peppy_mobile_bindings.MobileBindingsException
 import uniffi.peppy_mobile_bindings.NativeClientInterface
+import uniffi.peppy_mobile_bindings.NativePhoneRulesNotice
+import uniffi.peppy_mobile_bindings.NativePhoneRulesReport
 import uniffi.peppy_mobile_bindings.NativeIngestState
 import uniffi.peppy_mobile_bindings.NativeRawSnapshotRecord
 import uniffi.peppy_mobile_bindings.NativeSnapshotManifestEntry
@@ -360,6 +369,8 @@ class GatewaySync(
     private val cleanupMmsCiphertext: () -> Unit = {},
     /** Bounded archive/blocklist reconciliation with the companion messaging app. */
     private val messagingApp: () -> Unit = {},
+    /** Phone rules pass (message rules, send settlement, notices); true only when it changed something and more remains. */
+    private val phoneRules: () -> Boolean = { false },
     /** Fences transport completions from a vault/device binding replaced while the pass was active. */
     private val sessionCurrent: () -> Boolean = { true },
     /** Atomically validates the session and applies a short preference-only commit. */
@@ -385,7 +396,7 @@ class GatewaySync(
     private val elapsedMs: () -> Long = { SystemClock.elapsedRealtime() },
 ) {
     private enum class GatewayPhase(val code: Long) {
-        RECOVERY_WITHDRAW(1), CAPABILITIES(2), COMPACTION_CAPABILITY(3), BOOTSTRAP(4), BOOTSTRAP_DRAIN(5), DRAIN_BEFORE_RECEIVE(6), RECEIVE(7), DRAIN_AFTER_RECEIVE(8), SEND_CANCELLATIONS(23), RETIRE_SWALLOWED(24), CONTACT_REPAIR(9), NOTIFICATION_RECONCILE(10), NOTIFICATION_DISMISSAL_STATUS(26), NOTIFICATION_DISMISSALS(11), NOTIFICATION_MARK_READS(25), NOTIFICATION_PHONE_READS(21), NOTIFICATION_TEST_DISMISSALS(12), CONTACTS(13), MEDIA(14), CONTACT_PHOTOS(15), UPLOAD(16), DISPATCH(17), FINAL_CONTACT_PHOTOS(18), FINAL_UPLOAD(19), MMS_CLEANUP(BackgroundDiagnostics.MMS_CLEANUP_PHASE), MESSAGING_APP(22),
+        RECOVERY_WITHDRAW(1), CAPABILITIES(2), COMPACTION_CAPABILITY(3), BOOTSTRAP(4), BOOTSTRAP_DRAIN(5), DRAIN_BEFORE_RECEIVE(6), RECEIVE(7), DRAIN_AFTER_RECEIVE(8), SEND_CANCELLATIONS(23), RETIRE_SWALLOWED(24), CONTACT_REPAIR(9), NOTIFICATION_RECONCILE(10), NOTIFICATION_DISMISSAL_STATUS(26), NOTIFICATION_DISMISSALS(11), NOTIFICATION_MARK_READS(25), NOTIFICATION_PHONE_READS(21), NOTIFICATION_TEST_DISMISSALS(12), CONTACTS(13), MEDIA(14), CONTACT_PHOTOS(15), UPLOAD(16), DISPATCH(17), FINAL_CONTACT_PHOTOS(18), FINAL_UPLOAD(19), MMS_CLEANUP(BackgroundDiagnostics.MMS_CLEANUP_PHASE), MESSAGING_APP(22), PHONE_RULES(BackgroundDiagnostics.PHONE_RULES_PHASE),
     }
     class PassResult(
         val more: Boolean,
@@ -521,6 +532,7 @@ class GatewaySync(
             SyncPhase.RECOVERY_REQUIRED -> Unit
         }
         if (mayEmit()) phase(GatewayPhase.MESSAGING_APP) { messagingApp(); false }
+        if (mayEmit()) optionalPhase(GatewayPhase.PHONE_RULES) { phoneRules() }
         if (mayEmit()) phase(GatewayPhase.UPLOAD) { upload() }
         if (mayEmit()) phase(GatewayPhase.DISPATCH) {
             dispatch().also { carrierOnlyProofBlocked += it.carrierOnlyProofBlocked; proofBlockedCommandIds.addAll(it.proofBlockedCommandIds) }.moreRemaining
@@ -540,7 +552,7 @@ class GatewaySync(
     private fun phase(phase: GatewayPhase, block: () -> Boolean) {
         try {
             ensureEffectsPermitted()
-            if (SyncDiagnostics.measurePhase(phase.code, ::gatewayErrorKind, block)) more = true
+            if (SyncDiagnostics.measurePhase(phase.code, ::gatewayErrorKind, block = block)) more = true
         } catch (error: GatewayAuthException) {
             throw error
         } catch (_: GatewayAccountPausedException) {
@@ -559,18 +571,32 @@ class GatewaySync(
         }
     }
 
-    private fun ensureEffectsPermitted() {
-        if (!effectPermitted()) throw CancellationException("gateway pass cancelled")
+    /**
+     * A phase that can never fail the pass. measurePhase records an ordinary failure as this phase's own record, so the
+     * pass goes on and nothing is retried on its account. A cancellation is rethrown without any phase record, since a
+     * cancelled pass is not a phase failure. Auth stays fatal; a JVM Error is not caught at all.
+     */
+    private fun optionalPhase(phase: GatewayPhase, block: () -> Boolean) {
+        try {
+            ensureEffectsPermitted()
+            if (SyncDiagnostics.measurePhase(
+                    phase.code,
+                    ::gatewayErrorKind,
+                    skipRecord = { it is CancellationException },
+                    block = block,
+                )
+            ) more = true
+        } catch (error: GatewayAuthException) {
+            throw error
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            // Recorded by measurePhase; an optional phase neither sets the pass failure nor asks for a retry.
+        }
     }
 
-    private fun gatewayErrorKind(error: Throwable): Long = when (error) {
-        is MobileBindingsException.SnapshotTooLarge -> 5
-        is MobileBindingsException.InvalidRequest -> 3
-        is MobileBindingsException.Conflict -> 4
-        is MobileBindingsException -> 9
-        is IOException -> 1
-        is JSONException, is NumberFormatException -> 2
-        else -> 10
+    private fun ensureEffectsPermitted() {
+        if (!effectPermitted()) throw CancellationException("gateway pass cancelled")
     }
 
     private fun publish(report: JSONObject) {
@@ -1156,6 +1182,7 @@ class GatewaySyncWorker(context: Context, params: WorkerParameters) : CoroutineW
         // Not enrolled, database unopenable, or shared vault locked: nothing can be synced yet.
         val session = NativeGateway.session(applicationContext) ?: return Result.success()
         session.client.publishSendCancellationCapability(true)
+        republishPhoneRulesCapability { session.client.publishPhoneRulesCapability(System.currentTimeMillis()) }
         val sendGranted = ContextCompat.checkSelfPermission(applicationContext, Manifest.permission.SEND_SMS) ==
             PackageManager.PERMISSION_GRANTED
         val routes = SimRoutes.current()
@@ -1172,15 +1199,20 @@ class GatewaySyncWorker(context: Context, params: WorkerParameters) : CoroutineW
             binding?.let { ServerReachabilityState.recordResponse(it, response) }
         }
         val carrierDispatch = CarrierDispatchPass()
+        // One `/v1/devices` read per gateway pass at most; the phone-rules phase and dispatch share it.
+        val revocations = PassRevocationWiring(
+            session.client,
+            loadRoster = { loadRevokedRoster(applicationContext) },
+            permitted = { job?.isActive != false },
+            nowMs = System::currentTimeMillis,
+        )
         val sync = GatewaySync(
             client = session.client,
             http = gatewayHttp,
             state = GatewayStateStore(applicationContext),
             deviceId = session.deviceId,
             dispatch = {
-                if (session.client.pendingCommands().isNotEmpty()) {
-                    retireRevokedProducers(applicationContext, session.client)
-                }
+                revocations.dispatchRetirement(listed = session.client.pendingCommands().isNotEmpty())
                 carrierDispatch.dispatch(
                     { MmsDispatcher(applicationContext, session.client, AndroidMmsCarrier(applicationContext), routes, sendGranted, mmsEnabled,
                         currentRoutes = SimRoutes::current, mayIssueEffect = { job?.isActive != false }).dispatch(proofBlockedSink = carrierDispatch.proofBlocked) },
@@ -1225,6 +1257,7 @@ class GatewaySyncWorker(context: Context, params: WorkerParameters) : CoroutineW
                 BackgroundDiagnostics.mmsCleanup(result.marked.toLong(), result.unlinked.toLong(), result.pendingUnlink.toLong())
             },
             messagingApp = { MessagingAppSync.forGateway(applicationContext, session.client).run() },
+            phoneRules = { revocations.phoneRules { runPhoneRules(applicationContext, session.client) } },
             sessionCurrent = { NativeGateway.isCurrent(applicationContext, session) },
             commitSessionState = { commit -> NativeGateway.commitForSession(applicationContext, session, commit) },
             effectPermitted = { job?.isActive != false },
@@ -1291,6 +1324,144 @@ private data class GatewayWorkerDiagnostic(val parent: Long, val requestTrace: L
         return if (unavailable || now < timestamp) arrayOf(SyncTraceField.UNAVAILABLE to 1L)
         else arrayOf(SyncTraceField.DELAY_MS to (now - timestamp))
     }
+}
+
+/** Diagnostics core-error code of a failed gateway phase, shared by every phase and by the phone-rules helpers. */
+private fun gatewayErrorKind(error: Throwable): Long = when (error) {
+    is MobileBindingsException.SnapshotTooLarge -> 5
+    is MobileBindingsException.InvalidRequest -> 3
+    is MobileBindingsException.Conflict -> 4
+    is MobileBindingsException -> 9
+    is IOException -> 1
+    is JSONException, is NumberFormatException -> 2
+    else -> 10
+}
+
+/**
+ * Republishes this phone's phone-rules capability before the gateway sync is built. Cancellation is rethrown; any other
+ * [Exception] is recorded as one phase record and the pass continues. A JVM [Error] is not caught here.
+ */
+internal fun republishPhoneRulesCapability(publish: () -> Unit) {
+    try {
+        publish()
+    } catch (error: CancellationException) {
+        throw error
+    } catch (error: Exception) {
+        recordPhoneRulesFailure(error)
+    }
+}
+
+/** The revoked roster could not be read, so this gateway pass does not run the phone rules. It is recorded as the phase's failure. */
+internal class PhoneRulesRosterUnavailable : Exception("phone rules roster unavailable")
+
+/**
+ * The phone-rules phase. A phone with no rule entries reads no roster and runs the rules pass as before. With entries,
+ * a readable roster first retires the revoked writers' unattempted commands (which also forgets their rule sets), then
+ * the rules pass runs. An unreadable roster skips the rules pass: the phase fails, so the pass goes on without it.
+ * [permitted] is the pass's own cancellation check. The roster is a network wait, so it is checked again after the
+ * roster arrives and after retirement; a cancelled pass throws cancellation, never the unavailable record.
+ */
+internal fun phoneRulesPhase(
+    hasEntries: () -> Boolean,
+    roster: () -> RevokedRoster,
+    retire: (List<String>) -> Unit,
+    permitted: () -> Boolean = { true },
+    rules: () -> Boolean,
+): Boolean {
+    if (!hasEntries()) return rules()
+    val known = roster()
+    ensurePermitted(permitted)
+    return when (known) {
+        is RevokedRoster.Checked -> {
+            retireRevokedWriters(known.revokedIds, retire)
+            ensurePermitted(permitted)
+            rules()
+        }
+        RevokedRoster.Unavailable -> throw PhoneRulesRosterUnavailable()
+    }
+}
+
+private fun ensurePermitted(permitted: () -> Boolean) {
+    if (!permitted()) throw CancellationException("gateway pass cancelled")
+}
+
+/**
+ * The phone-rules and dispatch revocation work of one gateway pass. It owns the pass's single roster read: the
+ * phone-rules phase and the dispatch retirement share it, and neither outlives the pass.
+ */
+internal class PassRevocationWiring(
+    private val client: NativeClientInterface,
+    loadRoster: () -> RevokedRoster,
+    private val permitted: () -> Boolean,
+    private val nowMs: () -> Long,
+) {
+    private val roster = PassRevokedRoster(loadRoster)
+
+    /**
+     * The phone-rules phase. The entry check goes through the overview because no cheaper existence read is exported:
+     * the overview builds views and runs bookkeeping, so the check is not free and runs once per LIVE pass.
+     */
+    fun phoneRules(rules: () -> Boolean): Boolean = phoneRulesPhase(
+        hasEntries = { client.phoneRulesOverview(nowMs()).entries.isNotEmpty() },
+        roster = roster::get,
+        retire = { client.retireUnattemptedCommandsFromProducers(it) },
+        permitted = permitted,
+        rules = rules,
+    )
+
+    /** Dispatch's revoked-writer retirement, behaving as before for a roster that could not be read. */
+    fun dispatchRetirement(listed: Boolean) {
+        retireRevokedForDispatch(roster, listed, client, nowMs()) { client.retireUnattemptedCommandsFromProducers(it) }
+    }
+}
+
+/** Runs the phone-rules pass and posts its notices. Asks for another pass only when it changed something and more remains. */
+private fun runPhoneRules(context: Context, client: NativeClientInterface): Boolean {
+    val nowMs = System.currentTimeMillis()
+    val utcOffsetMinutes = TimeZone.getDefault().getOffset(nowMs) / 60_000
+    return phoneRulesPass(
+        run = { client.runPhoneRules(nowMs, utcOffsetMinutes) },
+        notices = { client.takePhoneRulesNotices() },
+        post = { PluginRulesNotifier.post(context, it.toPluginRulesNotice()) },
+    )
+}
+
+/**
+ * One phone-rules pass: the core pass, then its notices. A failing notice read ends this pass's notices (the phase
+ * guard records it) without touching the rest of the gateway pass.
+ */
+internal fun phoneRulesPass(
+    run: () -> NativePhoneRulesReport,
+    notices: () -> List<NativePhoneRulesNotice>,
+    post: (NativePhoneRulesNotice) -> Unit,
+): Boolean {
+    val report = run()
+    postPhoneRulesNotices(notices(), post)
+    return phoneRulesWantsAnotherPass(report)
+}
+
+internal fun phoneRulesWantsAnotherPass(report: NativePhoneRulesReport): Boolean = report.more && report.progressed
+
+/** Posts each notice on its own: a notice that fails to post is recorded and never drops the rest. */
+internal fun postPhoneRulesNotices(notices: List<NativePhoneRulesNotice>, post: (NativePhoneRulesNotice) -> Unit) {
+    notices.forEach { notice ->
+        try {
+            post(notice)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            recordPhoneRulesFailure(error)
+        }
+    }
+}
+
+private fun recordPhoneRulesFailure(error: Throwable) {
+    SyncDiagnostics.record(
+        SyncTraceEvent.GATEWAY_PHASE,
+        SyncTraceField.PHASE to BackgroundDiagnostics.PHONE_RULES_PHASE,
+        SyncTraceField.SUCCESS to 0,
+        SyncTraceField.CORE_ERROR to gatewayErrorKind(error),
+    )
 }
 
 private fun GatewaySyncWorker.gatewayDiagnosticMetadata(): GatewayWorkerDiagnostic {

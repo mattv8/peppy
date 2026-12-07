@@ -10,7 +10,9 @@ internal object CarrierWaitReason {
     const val PREPARATION_FAILED = 7; const val ROUTE_CHANGED = 8; const val EFFECT_NOT_PERMITTED = 9
     const val PERMIT_INVALID = 10
     const val PROOF_BLOCKED = 22
-    const val SIZE = 30
+    /** A phone rule holds or refuses this command. Waiting, never refused, and never proof-blocked. */
+    const val RULE_HELD = 29
+    const val SIZE = 31
     fun permit(state: NativePermitState): Int = when (state) {
         NativePermitState.PERMIT -> PERMIT_INVALID
         NativePermitState.ALREADY_ATTEMPTED -> 11
@@ -31,12 +33,14 @@ internal object CarrierWaitReason {
         NativePermitState.GROUP_CREATE_UNCONFIRMED -> 26
         NativePermitState.GROUP_CREATE_NOT_RCS -> 27
         NativePermitState.GROUP_CREATE_PENDING -> 28
+        NativePermitState.RULE_HELD -> RULE_HELD
     }
 }
 
 /** Numeric, phase-level summaries for background work. */
 internal object BackgroundDiagnostics {
     const val MMS_CLEANUP_PHASE = 20L
+    const val PHONE_RULES_PHASE = 27L
 
     fun carrierDispatch(transport: Int, submitted: Int, refused: Int, waiting: Int, reasons: IntArray) {
         if (!SyncDiagnostics.enabled) return

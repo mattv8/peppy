@@ -60,7 +60,7 @@ import dev.peppy.mobile.R
 import dev.peppy.mobile.ui.theme.PeppyColorScheme
 import dev.peppy.mobile.ui.theme.PeppyTokens
 
-internal data class InfoSpec(val title: String, val body: String, val tag: String)
+internal data class InfoSpec(val title: String, val body: String, val tag: String, val topic: String? = null)
 
 internal enum class BadgeTone { NEUTRAL, SUCCESS, WARNING }
 
@@ -122,6 +122,9 @@ internal fun NavigationRow(
     summary: String? = null,
     attention: String? = null,
     info: InfoSpec? = null,
+    badges: List<BadgeSpec> = emptyList(),
+    labelMaxLines: Int = Int.MAX_VALUE,
+    summaryMaxLines: Int = Int.MAX_VALUE,
 ) {
     NavRow(
         tag = tag,
@@ -131,7 +134,10 @@ internal fun NavigationRow(
         icon = icon,
         summary = summary,
         info = info,
-        attention = attention,
+        attention = if (badges.isEmpty()) attention else null,
+        badges = badges,
+        labelMaxLines = labelMaxLines,
+        summaryMaxLines = summaryMaxLines,
         trailingIcon = Icons.AutoMirrored.Filled.KeyboardArrowRight,
         trailingSize = 24.dp,
     )
@@ -171,6 +177,9 @@ private fun NavRow(
     summary: String?,
     info: InfoSpec?,
     attention: String?,
+    badges: List<BadgeSpec> = emptyList(),
+    labelMaxLines: Int = Int.MAX_VALUE,
+    summaryMaxLines: Int = Int.MAX_VALUE,
     trailingIcon: ImageVector,
     trailingSize: Dp,
 ) {
@@ -197,7 +206,7 @@ private fun NavRow(
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
             ) {
                 leading()
-                NavLabel(tag, label, summary, labelAttention, Modifier.weight(1f))
+                NavLabel(tag, label, summary, labelAttention, badges, labelMaxLines, summaryMaxLines, Modifier.weight(1f))
                 trailing()
             }
         } else {
@@ -234,7 +243,7 @@ private fun NavRow(
                             horizontalArrangement = Arrangement.spacedBy(16.dp),
                         ) {
                             leading()
-                            NavLabel(tag, label, summary, labelAttention, Modifier)
+                            NavLabel(tag, label, summary, labelAttention, badges, labelMaxLines, summaryMaxLines, Modifier)
                         }
                         InfoButton(info.title, info.title, info.body, info.tag)
                     }
@@ -257,12 +266,71 @@ private fun TrailingIcon(icon: ImageVector, iconSize: Dp, tag: String) {
 }
 
 @Composable
-private fun NavLabel(tag: String, label: String, summary: String?, attention: String?, modifier: Modifier) {
-    Column(modifier.padding(vertical = if (summary != null || attention != null) 8.dp else 0.dp)) {
-        Text(label, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
-        summary?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+private fun NavLabel(
+    tag: String,
+    label: String,
+    summary: String?,
+    attention: String?,
+    badges: List<BadgeSpec>,
+    labelMaxLines: Int,
+    summaryMaxLines: Int,
+    modifier: Modifier,
+) {
+    Column(modifier.padding(vertical = if (summary != null || attention != null || badges.isNotEmpty()) 8.dp else 0.dp)) {
+        Text(
+            label,
+            style = MaterialTheme.typography.bodyLarge,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = labelMaxLines,
+            overflow = TextOverflow.Ellipsis,
+        )
+        summary?.let {
+            Text(
+                it,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = summaryMaxLines,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
         attention?.let { PeppyBadge(BadgeSpec(it, "$tag-attention", BadgeTone.WARNING)) }
+        if (badges.isNotEmpty()) {
+            SingleLineBadges(badges, badgeOverflowText(), "$tag-badges", Modifier.padding(top = 4.dp))
+        }
     }
+}
+
+/**
+ * A non-clickable row whose summary is a sentence. Label and summary read as one stop; the (i), when present, follows the
+ * label block as its own stop, the same arrangement as [NavRow].
+ */
+@Composable
+internal fun TextRow(tag: String, label: String, summary: String, info: InfoSpec? = null) {
+    Column(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(vertical = 8.dp).testTag(tag)) {
+        val labelRowModifier = if (info == null) Modifier else Modifier.heightIn(min = 48.dp).padding(end = 12.dp)
+        Row(labelRowModifier, verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                label,
+                Modifier.weight(1f, fill = false).semantics { contentDescription = "$label. $summary" },
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            info?.let { InfoTargetFootprint { InfoButton(it.topic ?: it.title, it.title, it.body, it.tag) } }
+        }
+        Text(
+            summary,
+            Modifier.clearAndSetSemantics {},
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+/** The "+N" overflow text for collapsed badges, from the shared catalog. */
+@Composable
+internal fun badgeOverflowText(): (Int) -> String {
+    val template = stringResource(R.string.peppy_devices_badges_more)
+    return { hidden -> String.format(template, hidden) }
 }
 
 @Composable

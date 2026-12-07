@@ -125,6 +125,8 @@ internal object GoogleMessagesLinkDiagnosticReason {
         ("group_send" to "classification_failed") to 116L,
         ("group_send" to "mapping_failed") to 117L,
         ("group_send" to "route_recheck_failed") to 118L,
+        ("group_send" to "rule_held") to 464L,
+        ("direct_send" to "rule_held") to 465L,
         ("native_prepare" to "invalid_request") to 119L,
         ("native_prepare" to "busy") to 120L,
         ("native_prepare" to "link_unavailable") to 121L,

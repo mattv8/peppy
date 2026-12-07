@@ -151,6 +151,28 @@ class SmsDispatcherTest : GatewayTestBase() {
     }
 
     @Test
+    fun ruleHeldPermitWaitsWithoutRefusalProofBlockOrCarrierCall() {
+        val client = enrollAndUnlock()
+        val held = queueCommand(client, route, "held")
+        queueCommand(client, route, "second")
+        val ruleHeld = object : NativeClientInterface by client {
+            override fun beginSendAttempt(commandId: String) =
+                if (commandId == held) NativePermit(NativePermitState.RULE_HELD, null, null) else client.beginSendAttempt(commandId)
+        }
+        val carrier = FakeCarrier(partSize = 1)
+        val proofSink = mutableSetOf<String>()
+
+        val summary = SmsDispatcher(context, ruleHeld, carrier, routes, true).dispatch(proofBlockedSink = proofSink)
+
+        assertEquals(1, summary.waiting)
+        assertEquals(1, summary.submitted)
+        assertEquals(0, summary.carrierOnlyProofBlocked)
+        assertTrue(summary.proofBlockedCommandIds.isEmpty())
+        assertTrue(proofSink.isEmpty())
+        assertEquals("only the command behind the held one reaches the carrier", 1, carrier.calls.size)
+    }
+
+    @Test
     fun proofObservedBeforeSameDispatchErrorReachesWake() {
         val client = enrollAndUnlock()
         val first = queueCommand(client, route, "first")

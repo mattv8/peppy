@@ -127,7 +127,11 @@ internal class NativeRcsCoreLease(
         requireOpen()
         check(!prepared) { "native RCS preparation already used" }
         prepared = true
-        val native = port.prepare(commandId, clock.wallTimeMs())
+        val native = try {
+            port.prepare(commandId, clock.wallTimeMs())
+        } catch (_: MobileBindingsException.RuleHeld) {
+            throw RcsNativeRuleHeld()
+        }
         val facts = try {
             native.factsJson()
         } catch (failure: Throwable) {
@@ -158,7 +162,11 @@ internal class NativeRcsCoreLease(
 
     override fun verifyGroupCarrierRoute(commandId: String, exactObservationJson: String): Boolean {
         requireOpen()
-        return port.verifyGroupCarrierRoute(commandId, exactObservationJson, clock.wallTimeMs())
+        return try {
+            port.verifyGroupCarrierRoute(commandId, exactObservationJson, clock.wallTimeMs())
+        } catch (_: MobileBindingsException.RuleHeld) {
+            throw RcsNativeRuleHeld()
+        }
     }
 
     override fun classifyGroupTarget(conversationId: String, exactSnapshotJson: String): RcsNativeTarget {
@@ -271,6 +279,9 @@ internal class NativeRcsCoreLease(
             } catch (_: MobileBindingsException.GroupMembersChanged) {
                 // Core paused the group and admitted nothing; this is a definite refusal, not an unknown outcome.
                 RcsNativeBeginResult.MembersChanged
+            } catch (_: MobileBindingsException.RuleHeld) {
+                // A phone rule holds the command before admission: it waits, and it is never a refusal.
+                RcsNativeBeginResult.RuleHeld
             } catch (_: MobileBindingsException.InvalidRequest) {
                 // Binding contract: this begin error is before any committed attempt.
                 RcsNativeBeginResult.KnownRefused

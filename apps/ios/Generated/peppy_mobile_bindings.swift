@@ -513,6 +513,22 @@ fileprivate struct FfiConverterUInt32: FfiConverterPrimitive {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterInt32: FfiConverterPrimitive {
+    typealias FfiType = Int32
+    typealias SwiftType = Int32
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Int32 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: Int32, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterUInt64: FfiConverterPrimitive {
     typealias FfiType = UInt64
     typealias SwiftType = UInt64
@@ -1271,6 +1287,26 @@ public protocol NativeClientProtocol: AnyObject, Sendable {
     func swallowedRetirementMoreRemains() throws  -> Bool
     
     func unlock(profileJson: String, headerJson: String, passphrase: String) throws 
+    
+    func markPhoneRuleEntryOpened(pluginId: String, writerDeviceId: String) throws 
+    
+    /**
+     * True while a phone rule holds or refuses a command that is still unattempted, so a
+     * revoked producer's retirement must run even when no pending send is listed.
+     */
+    func phoneRulesFenceAny(nowMs: Int64) throws  -> Bool
+    
+    func phoneRulesOverview(nowMs: Int64) throws  -> NativePhoneRulesOverview
+    
+    func publishPhoneRulesCapability(nowMs: Int64) throws  -> Bool
+    
+    func runPhoneRules(nowMs: Int64, utcOffsetMinutes: Int32) throws  -> NativePhoneRulesReport
+    
+    func setPhoneRuleEntryEnabled(pluginId: String, writerDeviceId: String, enabled: Bool) throws 
+    
+    func setPhoneRulesMasterEnabled(enabled: Bool) throws 
+    
+    func takePhoneRulesNotices() throws  -> [NativePhoneRulesNotice]
     
     /**
      * Desktop and UI callers address an original attachment index; core derives the authenticated
@@ -3825,6 +3861,90 @@ open func unlock(profileJson: String, headerJson: String, passphrase: String)thr
         FfiConverterString.lower(passphrase),uniffiCallStatus
     )
 }
+}
+    
+open func markPhoneRuleEntryOpened(pluginId: String, writerDeviceId: String)throws   {try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_method_nativeclient_mark_phone_rule_entry_opened(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(pluginId),
+        FfiConverterString.lower(writerDeviceId),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * True while a phone rule holds or refuses a command that is still unattempted, so a
+     * revoked producer's retirement must run even when no pending send is listed.
+     */
+open func phoneRulesFenceAny(nowMs: Int64)throws  -> Bool  {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_method_nativeclient_phone_rules_fence_any(
+            self.uniffiCloneHandle(),
+        FfiConverterInt64.lower(nowMs),uniffiCallStatus
+    )
+})
+}
+    
+open func phoneRulesOverview(nowMs: Int64)throws  -> NativePhoneRulesOverview  {
+    return try  FfiConverterTypeNativePhoneRulesOverview_lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_method_nativeclient_phone_rules_overview(
+            self.uniffiCloneHandle(),
+        FfiConverterInt64.lower(nowMs),uniffiCallStatus
+    )
+})
+}
+    
+open func publishPhoneRulesCapability(nowMs: Int64)throws  -> Bool  {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_method_nativeclient_publish_phone_rules_capability(
+            self.uniffiCloneHandle(),
+        FfiConverterInt64.lower(nowMs),uniffiCallStatus
+    )
+})
+}
+    
+open func runPhoneRules(nowMs: Int64, utcOffsetMinutes: Int32)throws  -> NativePhoneRulesReport  {
+    return try  FfiConverterTypeNativePhoneRulesReport_lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_method_nativeclient_run_phone_rules(
+            self.uniffiCloneHandle(),
+        FfiConverterInt64.lower(nowMs),
+        FfiConverterInt32.lower(utcOffsetMinutes),uniffiCallStatus
+    )
+})
+}
+    
+open func setPhoneRuleEntryEnabled(pluginId: String, writerDeviceId: String, enabled: Bool)throws   {try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_phone_rule_entry_enabled(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(pluginId),
+        FfiConverterString.lower(writerDeviceId),
+        FfiConverterBool.lower(enabled),uniffiCallStatus
+    )
+}
+}
+    
+open func setPhoneRulesMasterEnabled(enabled: Bool)throws   {try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_phone_rules_master_enabled(
+            self.uniffiCloneHandle(),
+        FfiConverterBool.lower(enabled),uniffiCallStatus
+    )
+}
+}
+    
+open func takePhoneRulesNotices()throws  -> [NativePhoneRulesNotice]  {
+    return try  FfiConverterSequenceTypeNativePhoneRulesNotice.lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_method_nativeclient_take_phone_rules_notices(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
 }
     
     /**
@@ -10615,6 +10735,428 @@ public func FfiConverterTypeNativePhoneReadEffect_lower(_ value: NativePhoneRead
 }
 
 
+public struct NativePhoneRule: Equatable, Hashable {
+    public var id: String
+    public var trigger: NativePhoneRuleTrigger
+    public var actions: [NativePhoneRuleAction]
+    public var addresses: [String]
+    public var phrases: [String]
+    public var window: NativePhoneRuleWindow?
+    public var transports: [NativePhoneRuleTransport]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String, trigger: NativePhoneRuleTrigger, actions: [NativePhoneRuleAction], addresses: [String], phrases: [String], window: NativePhoneRuleWindow?, transports: [NativePhoneRuleTransport]) {
+        self.id = id
+        self.trigger = trigger
+        self.actions = actions
+        self.addresses = addresses
+        self.phrases = phrases
+        self.window = window
+        self.transports = transports
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension NativePhoneRule: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativePhoneRule: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativePhoneRule {
+        return
+            try NativePhoneRule(
+                id: FfiConverterString.read(from: &buf), 
+                trigger: FfiConverterTypeNativePhoneRuleTrigger.read(from: &buf), 
+                actions: FfiConverterSequenceTypeNativePhoneRuleAction.read(from: &buf), 
+                addresses: FfiConverterSequenceString.read(from: &buf), 
+                phrases: FfiConverterSequenceString.read(from: &buf), 
+                window: FfiConverterOptionTypeNativePhoneRuleWindow.read(from: &buf), 
+                transports: FfiConverterSequenceTypeNativePhoneRuleTransport.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: NativePhoneRule, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterTypeNativePhoneRuleTrigger.write(value.trigger, into: &buf)
+        FfiConverterSequenceTypeNativePhoneRuleAction.write(value.actions, into: &buf)
+        FfiConverterSequenceString.write(value.addresses, into: &buf)
+        FfiConverterSequenceString.write(value.phrases, into: &buf)
+        FfiConverterOptionTypeNativePhoneRuleWindow.write(value.window, into: &buf)
+        FfiConverterSequenceTypeNativePhoneRuleTransport.write(value.transports, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativePhoneRule_lift(_ buf: RustBuffer) throws -> NativePhoneRule {
+    return try FfiConverterTypeNativePhoneRule.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativePhoneRule_lower(_ value: NativePhoneRule) -> RustBuffer {
+    return FfiConverterTypeNativePhoneRule.lower(value)
+}
+
+
+public struct NativePhoneRuleEntry: Equatable, Hashable {
+    public var pluginId: String
+    public var pluginName: String
+    public var writerDeviceId: String
+    public var logicalRevision: UInt64
+    public var enabled: Bool
+    /**
+     * `active`, `switched_off`, `invalid` or `over_limit`.
+     */
+    public var status: String
+    public var rules: [NativePhoneRule]
+    public var organized7d: UInt64
+    public var held7d: UInt64
+    public var refused7d: UInt64
+    public var changedAtMs: Int64?
+    public var unopenedSendPower: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(pluginId: String, pluginName: String, writerDeviceId: String, logicalRevision: UInt64, enabled: Bool, 
+        /**
+         * `active`, `switched_off`, `invalid` or `over_limit`.
+         */status: String, rules: [NativePhoneRule], organized7d: UInt64, held7d: UInt64, refused7d: UInt64, changedAtMs: Int64?, unopenedSendPower: Bool) {
+        self.pluginId = pluginId
+        self.pluginName = pluginName
+        self.writerDeviceId = writerDeviceId
+        self.logicalRevision = logicalRevision
+        self.enabled = enabled
+        self.status = status
+        self.rules = rules
+        self.organized7d = organized7d
+        self.held7d = held7d
+        self.refused7d = refused7d
+        self.changedAtMs = changedAtMs
+        self.unopenedSendPower = unopenedSendPower
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension NativePhoneRuleEntry: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativePhoneRuleEntry: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativePhoneRuleEntry {
+        return
+            try NativePhoneRuleEntry(
+                pluginId: FfiConverterString.read(from: &buf), 
+                pluginName: FfiConverterString.read(from: &buf), 
+                writerDeviceId: FfiConverterString.read(from: &buf), 
+                logicalRevision: FfiConverterUInt64.read(from: &buf), 
+                enabled: FfiConverterBool.read(from: &buf), 
+                status: FfiConverterString.read(from: &buf), 
+                rules: FfiConverterSequenceTypeNativePhoneRule.read(from: &buf), 
+                organized7d: FfiConverterUInt64.read(from: &buf), 
+                held7d: FfiConverterUInt64.read(from: &buf), 
+                refused7d: FfiConverterUInt64.read(from: &buf), 
+                changedAtMs: FfiConverterOptionInt64.read(from: &buf), 
+                unopenedSendPower: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: NativePhoneRuleEntry, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.pluginId, into: &buf)
+        FfiConverterString.write(value.pluginName, into: &buf)
+        FfiConverterString.write(value.writerDeviceId, into: &buf)
+        FfiConverterUInt64.write(value.logicalRevision, into: &buf)
+        FfiConverterBool.write(value.enabled, into: &buf)
+        FfiConverterString.write(value.status, into: &buf)
+        FfiConverterSequenceTypeNativePhoneRule.write(value.rules, into: &buf)
+        FfiConverterUInt64.write(value.organized7d, into: &buf)
+        FfiConverterUInt64.write(value.held7d, into: &buf)
+        FfiConverterUInt64.write(value.refused7d, into: &buf)
+        FfiConverterOptionInt64.write(value.changedAtMs, into: &buf)
+        FfiConverterBool.write(value.unopenedSendPower, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativePhoneRuleEntry_lift(_ buf: RustBuffer) throws -> NativePhoneRuleEntry {
+    return try FfiConverterTypeNativePhoneRuleEntry.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativePhoneRuleEntry_lower(_ value: NativePhoneRuleEntry) -> RustBuffer {
+    return FfiConverterTypeNativePhoneRuleEntry.lower(value)
+}
+
+
+public struct NativePhoneRuleWindow: Equatable, Hashable {
+    public var startMinute: UInt16
+    public var endMinute: UInt16
+    public var weekdays: [NativePhoneRuleWeekday]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(startMinute: UInt16, endMinute: UInt16, weekdays: [NativePhoneRuleWeekday]) {
+        self.startMinute = startMinute
+        self.endMinute = endMinute
+        self.weekdays = weekdays
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension NativePhoneRuleWindow: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativePhoneRuleWindow: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativePhoneRuleWindow {
+        return
+            try NativePhoneRuleWindow(
+                startMinute: FfiConverterUInt16.read(from: &buf), 
+                endMinute: FfiConverterUInt16.read(from: &buf), 
+                weekdays: FfiConverterSequenceTypeNativePhoneRuleWeekday.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: NativePhoneRuleWindow, into buf: inout [UInt8]) {
+        FfiConverterUInt16.write(value.startMinute, into: &buf)
+        FfiConverterUInt16.write(value.endMinute, into: &buf)
+        FfiConverterSequenceTypeNativePhoneRuleWeekday.write(value.weekdays, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativePhoneRuleWindow_lift(_ buf: RustBuffer) throws -> NativePhoneRuleWindow {
+    return try FfiConverterTypeNativePhoneRuleWindow.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativePhoneRuleWindow_lower(_ value: NativePhoneRuleWindow) -> RustBuffer {
+    return FfiConverterTypeNativePhoneRuleWindow.lower(value)
+}
+
+
+public struct NativePhoneRulesNotice: Equatable, Hashable {
+    public var pluginId: String
+    public var writerDeviceId: String
+    public var canHold: Bool
+    public var canRefuse: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(pluginId: String, writerDeviceId: String, canHold: Bool, canRefuse: Bool) {
+        self.pluginId = pluginId
+        self.writerDeviceId = writerDeviceId
+        self.canHold = canHold
+        self.canRefuse = canRefuse
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension NativePhoneRulesNotice: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativePhoneRulesNotice: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativePhoneRulesNotice {
+        return
+            try NativePhoneRulesNotice(
+                pluginId: FfiConverterString.read(from: &buf), 
+                writerDeviceId: FfiConverterString.read(from: &buf), 
+                canHold: FfiConverterBool.read(from: &buf), 
+                canRefuse: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: NativePhoneRulesNotice, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.pluginId, into: &buf)
+        FfiConverterString.write(value.writerDeviceId, into: &buf)
+        FfiConverterBool.write(value.canHold, into: &buf)
+        FfiConverterBool.write(value.canRefuse, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativePhoneRulesNotice_lift(_ buf: RustBuffer) throws -> NativePhoneRulesNotice {
+    return try FfiConverterTypeNativePhoneRulesNotice.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativePhoneRulesNotice_lower(_ value: NativePhoneRulesNotice) -> RustBuffer {
+    return FfiConverterTypeNativePhoneRulesNotice.lower(value)
+}
+
+
+public struct NativePhoneRulesOverview: Equatable, Hashable {
+    public var masterEnabled: Bool
+    public var entries: [NativePhoneRuleEntry]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(masterEnabled: Bool, entries: [NativePhoneRuleEntry]) {
+        self.masterEnabled = masterEnabled
+        self.entries = entries
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension NativePhoneRulesOverview: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativePhoneRulesOverview: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativePhoneRulesOverview {
+        return
+            try NativePhoneRulesOverview(
+                masterEnabled: FfiConverterBool.read(from: &buf), 
+                entries: FfiConverterSequenceTypeNativePhoneRuleEntry.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: NativePhoneRulesOverview, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.masterEnabled, into: &buf)
+        FfiConverterSequenceTypeNativePhoneRuleEntry.write(value.entries, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativePhoneRulesOverview_lift(_ buf: RustBuffer) throws -> NativePhoneRulesOverview {
+    return try FfiConverterTypeNativePhoneRulesOverview.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativePhoneRulesOverview_lower(_ value: NativePhoneRulesOverview) -> RustBuffer {
+    return FfiConverterTypeNativePhoneRulesOverview.lower(value)
+}
+
+
+public struct NativePhoneRulesReport: Equatable, Hashable {
+    public var messagesScanned: UInt32
+    public var messagesMatched: UInt32
+    public var sendsHeld: UInt32
+    public var sendsRefused: UInt32
+    public var recordsPublished: UInt32
+    public var more: Bool
+    public var progressed: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(messagesScanned: UInt32, messagesMatched: UInt32, sendsHeld: UInt32, sendsRefused: UInt32, recordsPublished: UInt32, more: Bool, progressed: Bool) {
+        self.messagesScanned = messagesScanned
+        self.messagesMatched = messagesMatched
+        self.sendsHeld = sendsHeld
+        self.sendsRefused = sendsRefused
+        self.recordsPublished = recordsPublished
+        self.more = more
+        self.progressed = progressed
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension NativePhoneRulesReport: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativePhoneRulesReport: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativePhoneRulesReport {
+        return
+            try NativePhoneRulesReport(
+                messagesScanned: FfiConverterUInt32.read(from: &buf), 
+                messagesMatched: FfiConverterUInt32.read(from: &buf), 
+                sendsHeld: FfiConverterUInt32.read(from: &buf), 
+                sendsRefused: FfiConverterUInt32.read(from: &buf), 
+                recordsPublished: FfiConverterUInt32.read(from: &buf), 
+                more: FfiConverterBool.read(from: &buf), 
+                progressed: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: NativePhoneRulesReport, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.messagesScanned, into: &buf)
+        FfiConverterUInt32.write(value.messagesMatched, into: &buf)
+        FfiConverterUInt32.write(value.sendsHeld, into: &buf)
+        FfiConverterUInt32.write(value.sendsRefused, into: &buf)
+        FfiConverterUInt32.write(value.recordsPublished, into: &buf)
+        FfiConverterBool.write(value.more, into: &buf)
+        FfiConverterBool.write(value.progressed, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativePhoneRulesReport_lift(_ buf: RustBuffer) throws -> NativePhoneRulesReport {
+    return try FfiConverterTypeNativePhoneRulesReport.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativePhoneRulesReport_lower(_ value: NativePhoneRulesReport) -> RustBuffer {
+    return FfiConverterTypeNativePhoneRulesReport.lower(value)
+}
+
+
 /**
  * Parsed, account-bound Play billing context. `available` means a new Play
  * purchase may begin, not merely that existing Play metadata can be restored.
@@ -13767,6 +14309,7 @@ enum MobileBindingsError: Swift.Error, Equatable, Hashable, Foundation.Localized
     case SnapshotTooLarge
     case LockPoisoned
     case GroupMembersChanged
+    case RuleHeld
 
     
 
@@ -13820,6 +14363,7 @@ public struct FfiConverterTypeMobileBindingsError: FfiConverterRustBuffer {
         case 22: return .SnapshotTooLarge
         case 23: return .LockPoisoned
         case 24: return .GroupMembersChanged
+        case 25: return .RuleHeld
 
          default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -13926,6 +14470,10 @@ public struct FfiConverterTypeMobileBindingsError: FfiConverterRustBuffer {
         
         case .GroupMembersChanged:
             writeInt(&buf, Int32(24))
+        
+        
+        case .RuleHeld:
+            writeInt(&buf, Int32(25))
         
         }
     }
@@ -16512,6 +17060,10 @@ public enum NativePermitState: Equatable, Hashable {
     case mediaUnavailable
     case historical
     case cancellationRequested
+    /**
+     * A phone rule holds or refuses this command. Nothing was sent.
+     */
+    case ruleHeld
     case restoreGuarded
     case routeUnavailable
     case unknownRoute
@@ -16563,27 +17115,29 @@ public struct FfiConverterTypeNativePermitState: FfiConverterRustBuffer {
         
         case 8: return .cancellationRequested
         
-        case 9: return .restoreGuarded
+        case 9: return .ruleHeld
         
-        case 10: return .routeUnavailable
+        case 10: return .restoreGuarded
         
-        case 11: return .unknownRoute
+        case 11: return .routeUnavailable
         
-        case 12: return .mappingUnproven
+        case 12: return .unknownRoute
         
-        case 13: return .carrierOnlyProofUnavailable
+        case 13: return .mappingUnproven
         
-        case 14: return .groupMembersChanged
+        case 14: return .carrierOnlyProofUnavailable
         
-        case 15: return .groupUpdateRequired
+        case 15: return .groupMembersChanged
         
-        case 16: return .groupWithdrawn
+        case 16: return .groupUpdateRequired
         
-        case 17: return .groupCreateUnconfirmed
+        case 17: return .groupWithdrawn
         
-        case 18: return .groupCreateNotRcs
+        case 18: return .groupCreateUnconfirmed
         
-        case 19: return .groupCreatePending
+        case 19: return .groupCreateNotRcs
+        
+        case 20: return .groupCreatePending
         
         default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -16625,48 +17179,52 @@ public struct FfiConverterTypeNativePermitState: FfiConverterRustBuffer {
             writeInt(&buf, Int32(8))
         
         
-        case .restoreGuarded:
+        case .ruleHeld:
             writeInt(&buf, Int32(9))
         
         
-        case .routeUnavailable:
+        case .restoreGuarded:
             writeInt(&buf, Int32(10))
         
         
-        case .unknownRoute:
+        case .routeUnavailable:
             writeInt(&buf, Int32(11))
         
         
-        case .mappingUnproven:
+        case .unknownRoute:
             writeInt(&buf, Int32(12))
         
         
-        case .carrierOnlyProofUnavailable:
+        case .mappingUnproven:
             writeInt(&buf, Int32(13))
         
         
-        case .groupMembersChanged:
+        case .carrierOnlyProofUnavailable:
             writeInt(&buf, Int32(14))
         
         
-        case .groupUpdateRequired:
+        case .groupMembersChanged:
             writeInt(&buf, Int32(15))
         
         
-        case .groupWithdrawn:
+        case .groupUpdateRequired:
             writeInt(&buf, Int32(16))
         
         
-        case .groupCreateUnconfirmed:
+        case .groupWithdrawn:
             writeInt(&buf, Int32(17))
         
         
-        case .groupCreateNotRcs:
+        case .groupCreateUnconfirmed:
             writeInt(&buf, Int32(18))
         
         
-        case .groupCreatePending:
+        case .groupCreateNotRcs:
             writeInt(&buf, Int32(19))
+        
+        
+        case .groupCreatePending:
+            writeInt(&buf, Int32(20))
         
         }
     }
@@ -16751,6 +17309,340 @@ public func FfiConverterTypeNativePhoneReadTransport_lift(_ buf: RustBuffer) thr
 #endif
 public func FfiConverterTypeNativePhoneReadTransport_lower(_ value: NativePhoneReadTransport) -> RustBuffer {
     return FfiConverterTypeNativePhoneReadTransport.lower(value)
+}
+
+
+
+
+public enum NativePhoneRuleAction: Equatable, Hashable {
+    
+    case archive
+    case pin
+    case markSeen
+    case recordMatch
+    case holdSend
+    case refuseSend
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension NativePhoneRuleAction: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativePhoneRuleAction: FfiConverterRustBuffer {
+    typealias SwiftType = NativePhoneRuleAction
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativePhoneRuleAction {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .archive
+        
+        case 2: return .pin
+        
+        case 3: return .markSeen
+        
+        case 4: return .recordMatch
+        
+        case 5: return .holdSend
+        
+        case 6: return .refuseSend
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: NativePhoneRuleAction, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .archive:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .pin:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .markSeen:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .recordMatch:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .holdSend:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .refuseSend:
+            writeInt(&buf, Int32(6))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativePhoneRuleAction_lift(_ buf: RustBuffer) throws -> NativePhoneRuleAction {
+    return try FfiConverterTypeNativePhoneRuleAction.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativePhoneRuleAction_lower(_ value: NativePhoneRuleAction) -> RustBuffer {
+    return FfiConverterTypeNativePhoneRuleAction.lower(value)
+}
+
+
+
+
+public enum NativePhoneRuleTransport: Equatable, Hashable {
+    
+    case sms
+    case mms
+    case rcs
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension NativePhoneRuleTransport: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativePhoneRuleTransport: FfiConverterRustBuffer {
+    typealias SwiftType = NativePhoneRuleTransport
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativePhoneRuleTransport {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .sms
+        
+        case 2: return .mms
+        
+        case 3: return .rcs
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: NativePhoneRuleTransport, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .sms:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .mms:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .rcs:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativePhoneRuleTransport_lift(_ buf: RustBuffer) throws -> NativePhoneRuleTransport {
+    return try FfiConverterTypeNativePhoneRuleTransport.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativePhoneRuleTransport_lower(_ value: NativePhoneRuleTransport) -> RustBuffer {
+    return FfiConverterTypeNativePhoneRuleTransport.lower(value)
+}
+
+
+
+
+public enum NativePhoneRuleTrigger: Equatable, Hashable {
+    
+    case messageReceived
+    case sendDispatch
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension NativePhoneRuleTrigger: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativePhoneRuleTrigger: FfiConverterRustBuffer {
+    typealias SwiftType = NativePhoneRuleTrigger
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativePhoneRuleTrigger {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .messageReceived
+        
+        case 2: return .sendDispatch
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: NativePhoneRuleTrigger, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .messageReceived:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .sendDispatch:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativePhoneRuleTrigger_lift(_ buf: RustBuffer) throws -> NativePhoneRuleTrigger {
+    return try FfiConverterTypeNativePhoneRuleTrigger.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativePhoneRuleTrigger_lower(_ value: NativePhoneRuleTrigger) -> RustBuffer {
+    return FfiConverterTypeNativePhoneRuleTrigger.lower(value)
+}
+
+
+
+
+public enum NativePhoneRuleWeekday: Equatable, Hashable {
+    
+    case mon
+    case tue
+    case wed
+    case thu
+    case fri
+    case sat
+    case sun
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension NativePhoneRuleWeekday: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativePhoneRuleWeekday: FfiConverterRustBuffer {
+    typealias SwiftType = NativePhoneRuleWeekday
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativePhoneRuleWeekday {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .mon
+        
+        case 2: return .tue
+        
+        case 3: return .wed
+        
+        case 4: return .thu
+        
+        case 5: return .fri
+        
+        case 6: return .sat
+        
+        case 7: return .sun
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: NativePhoneRuleWeekday, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .mon:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .tue:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .wed:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .thu:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .fri:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .sat:
+            writeInt(&buf, Int32(6))
+        
+        
+        case .sun:
+            writeInt(&buf, Int32(7))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativePhoneRuleWeekday_lift(_ buf: RustBuffer) throws -> NativePhoneRuleWeekday {
+    return try FfiConverterTypeNativePhoneRuleWeekday.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativePhoneRuleWeekday_lower(_ value: NativePhoneRuleWeekday) -> RustBuffer {
+    return FfiConverterTypeNativePhoneRuleWeekday.lower(value)
 }
 
 
@@ -19269,6 +20161,30 @@ fileprivate struct FfiConverterOptionTypeNativePendingVaultRequest: FfiConverter
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeNativePhoneRuleWindow: FfiConverterRustBuffer {
+    typealias SwiftType = NativePhoneRuleWindow?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeNativePhoneRuleWindow.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeNativePhoneRuleWindow.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeNativeRcsEligibilityProjection: FfiConverterRustBuffer {
     typealias SwiftType = NativeRcsEligibilityProjection?
 
@@ -20301,6 +21217,81 @@ fileprivate struct FfiConverterSequenceTypeNativePhoneReadEffect: FfiConverterRu
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeNativePhoneRule: FfiConverterRustBuffer {
+    typealias SwiftType = [NativePhoneRule]
+
+    public static func write(_ value: [NativePhoneRule], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeNativePhoneRule.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [NativePhoneRule] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [NativePhoneRule]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeNativePhoneRule.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeNativePhoneRuleEntry: FfiConverterRustBuffer {
+    typealias SwiftType = [NativePhoneRuleEntry]
+
+    public static func write(_ value: [NativePhoneRuleEntry], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeNativePhoneRuleEntry.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [NativePhoneRuleEntry] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [NativePhoneRuleEntry]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeNativePhoneRuleEntry.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeNativePhoneRulesNotice: FfiConverterRustBuffer {
+    typealias SwiftType = [NativePhoneRulesNotice]
+
+    public static func write(_ value: [NativePhoneRulesNotice], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeNativePhoneRulesNotice.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [NativePhoneRulesNotice] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [NativePhoneRulesNotice]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeNativePhoneRulesNotice.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeNativeProviderRowRef: FfiConverterRustBuffer {
     typealias SwiftType = [NativeProviderRowRef]
 
@@ -20593,6 +21584,81 @@ fileprivate struct FfiConverterSequenceTypeNativeSnapshotManifestEntry: FfiConve
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeNativeSnapshotManifestEntry.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeNativePhoneRuleAction: FfiConverterRustBuffer {
+    typealias SwiftType = [NativePhoneRuleAction]
+
+    public static func write(_ value: [NativePhoneRuleAction], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeNativePhoneRuleAction.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [NativePhoneRuleAction] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [NativePhoneRuleAction]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeNativePhoneRuleAction.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeNativePhoneRuleTransport: FfiConverterRustBuffer {
+    typealias SwiftType = [NativePhoneRuleTransport]
+
+    public static func write(_ value: [NativePhoneRuleTransport], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeNativePhoneRuleTransport.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [NativePhoneRuleTransport] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [NativePhoneRuleTransport]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeNativePhoneRuleTransport.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeNativePhoneRuleWeekday: FfiConverterRustBuffer {
+    typealias SwiftType = [NativePhoneRuleWeekday]
+
+    public static func write(_ value: [NativePhoneRuleWeekday], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeNativePhoneRuleWeekday.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [NativePhoneRuleWeekday] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [NativePhoneRuleWeekday]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeNativePhoneRuleWeekday.read(from: &buf))
         }
         return seq
     }
@@ -22295,6 +23361,30 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_unlock() != 27497) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_mark_phone_rule_entry_opened() != 33655) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_phone_rules_fence_any() != 64362) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_phone_rules_overview() != 21542) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_publish_phone_rules_capability() != 17488) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_run_phone_rules() != 32329) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_phone_rule_entry_enabled() != 60138) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_phone_rules_master_enabled() != 64974) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_take_phone_rules_notices() != 63044) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_demand_rcs_media_retry_for_attachment() != 46694) {

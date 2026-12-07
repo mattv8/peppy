@@ -1,5 +1,6 @@
 package dev.peppy.mobile.googlemessages
 
+import dev.peppy.mobile.diagnostics.SyncDiagnostics
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -9,6 +10,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import uniffi.peppy_mobile_bindings.MobileBindingsException
 import uniffi.peppy_mobile_bindings.NativeGroupClassification
 import uniffi.peppy_mobile_bindings.NativeGroupCreateBegin
 import uniffi.peppy_mobile_bindings.NativeGroupCreateOutcome
@@ -166,6 +168,20 @@ class RcsGroupReconcileTest {
         assertEquals(0, go.calls.size)
     }
 
+    @Test fun `a held group create runs no Go create, reconciles nothing and records no begin failure`() {
+        val core = FakeCreate(null, beginFailure = MobileBindingsException.RuleHeld())
+        val go = FakeGoCreate("{\"code\":\"created_rcs_group\"}")
+        var reconciles = 0
+        val records = mutableListOf<String>()
+        SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, records::add) {
+            assertNull(RcsGroupCreateCoordinator(core, go::create, { reconciles++; true }, FixedClock).create("conversation", "command"))
+        }
+        assertEquals(0, go.calls.size)
+        assertEquals(emptyList<Pair<String, String>>(), core.commits)
+        assertEquals(0, reconciles)
+        assertTrue(records.isEmpty())
+    }
+
     private fun snapshot(complete: Boolean) = JSONObject()
         .put("code", "conversation_candidate_snapshot")
         .put("complete", complete)
@@ -189,7 +205,10 @@ class RcsGroupReconcileTest {
         }
     }
 
-    private class FakeCreate(private val begin: NativeGroupCreateBegin?) : RcsGroupCreateCore {
+    private class FakeCreate(
+        private val begin: NativeGroupCreateBegin?,
+        private val beginFailure: Throwable? = null,
+    ) : RcsGroupCreateCore {
         var createState: NativeGroupCreateState = NativeGroupCreateState.NotRequested
         var stateFailure = false
         var beginCalls = 0
@@ -205,6 +224,7 @@ class RcsGroupReconcileTest {
         var settleFailure: Throwable? = null
         override fun begin(conversationId: String, commandId: String, nowMs: Long): NativeGroupCreateBegin {
             beginCalls++
+            beginFailure?.let { throw it }
             return begin ?: throw IllegalStateException("group create not permitted")
         }
         override fun commit(commandId: String, resultJson: String): NativeGroupCreateOutcome {

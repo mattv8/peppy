@@ -97,6 +97,27 @@ class GroupCarrierRouteWiringTest {
         assertEquals(listOf("carrier_route_budget"), records)
     }
 
+    @Test fun `a held first probe does not occupy the only tracked slot for a second command`() {
+        val budget = GroupCarrierRouteBudget({ 0L }, maxTracked = 1)
+        var executed = 0
+        runGroupCarrierRoute(RcsNativeCommand("first", "chat", "", "sim"), budget, { RcsNativeSendOutcome.HELD }, { }, { })
+        runGroupCarrierRoute(RcsNativeCommand("second", "chat", "", "sim"), budget, { executed++; RcsNativeSendOutcome.REFUSED }, { }, { })
+
+        assertEquals(1, executed)
+    }
+
+    @Test fun `a held route probe restores its probe budget and arms no retry or handoff`() {
+        val budget = GroupCarrierRouteBudget({ 0L })
+        var urgent = 0
+        var retries = 0
+        val command = RcsNativeCommand("group", "chat", "", "sim")
+        runGroupCarrierRoute(command, budget, { RcsNativeSendOutcome.HELD }, { urgent++ }, { retries++ })
+        assertEquals(0, urgent)
+        assertEquals(0, retries)
+        repeat(3) { assertTrue(budget.spend("group")) }
+        assertFalse(budget.spend("group"))
+    }
+
     @Test fun `route success requests handoff without retry`() {
         val budget = GroupCarrierRouteBudget({ 0L })
         var urgent = 0

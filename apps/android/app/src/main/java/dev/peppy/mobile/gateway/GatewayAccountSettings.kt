@@ -51,6 +51,14 @@ import dev.peppy.mobile.attachments.AttachmentStorageLoad
 import dev.peppy.mobile.attachments.AttachmentStorageSettingsController
 import dev.peppy.mobile.attachments.AttachmentStorageUiState
 import dev.peppy.mobile.attachments.AttachmentStoragePage
+import dev.peppy.mobile.pluginrules.PluginRulesAccountRow
+import dev.peppy.mobile.pluginrules.PluginRulesHost
+import dev.peppy.mobile.pluginrules.PluginRulesOpenRequests
+import dev.peppy.mobile.pluginrules.PluginRulesPort
+import dev.peppy.mobile.pluginrules.PluginRulesRoute
+import dev.peppy.mobile.pluginrules.PluginRulesScreen
+import dev.peppy.mobile.pluginrules.pluginRulesHasEntry
+import dev.peppy.mobile.security.rememberDeviceAuthenticator
 import dev.peppy.mobile.ui.BadgeSpec
 import dev.peppy.mobile.ui.ExternalLinkRow
 import dev.peppy.mobile.ui.HeroBanner
@@ -81,6 +89,7 @@ internal fun GatewayAccountSettings(
     attachmentStorageLoader: (Context, GatewayAccountHost.AttachmentStorageScope) -> AttachmentStorageLoad? = GatewayAccountHost::loadAttachmentStorage,
     thirdPartyNoticesLoader: (Context) -> ThirdPartyNotices? = { AssetThirdPartyNotices.openOrNull(it.assets) },
     readOnlyState: StateFlow<Boolean> = AccountAccessState.readOnly,
+    pluginRulesPort: PluginRulesPort = PluginRulesHost.port,
 ) {
     val context = LocalContext.current
     val resources = LocalResources.current
@@ -92,6 +101,18 @@ internal fun GatewayAccountSettings(
     var devicesOpen by remember { mutableStateOf(false) }
     var storageOpen by remember { mutableStateOf(false) }
     var aboutRoute by remember { mutableStateOf<AboutRoute>(AboutRoute.Closed) }
+    var pluginRulesRoute by remember { mutableStateOf<PluginRulesRoute>(PluginRulesRoute.Closed) }
+    val pluginRulesAuthenticator = rememberDeviceAuthenticator(
+        title = stringResource(R.string.peppy_plugin_rules_auth_title),
+        description = stringResource(R.string.peppy_plugin_rules_auth_body),
+    )
+    val pluginRulesOpen by PluginRulesOpenRequests.state.collectAsState()
+    LaunchedEffect(pluginRulesOpen) {
+        val key = pluginRulesOpen ?: return@LaunchedEffect
+        PluginRulesOpenRequests.consume()
+        val exists = pluginRulesHasEntry(pluginRulesPort, key, System.currentTimeMillis())
+        pluginRulesRoute = if (exists) PluginRulesRoute.Entry(key) else PluginRulesRoute.Plugins
+    }
     var thirdPartyNotices by remember { mutableStateOf<ThirdPartyNotices?>(null) }
     var storageBusy by remember { mutableStateOf(false) }
     val attachmentStorageController = remember { AttachmentStorageSettingsController() }
@@ -190,6 +211,14 @@ internal fun GatewayAccountSettings(
                 }
                 AboutRoute.Closed -> Unit
             }
+        } else if (pluginRulesRoute != PluginRulesRoute.Closed) {
+            PluginRulesScreen(
+                route = pluginRulesRoute,
+                port = pluginRulesPort,
+                devices = account?.devices,
+                authenticator = pluginRulesAuthenticator,
+                onRouteChange = { pluginRulesRoute = it },
+            )
         } else if (account == null) {
             HeroBanner(
                 stringResource(R.string.peppy_toggle_android_account_offline_title),
@@ -205,6 +234,7 @@ internal fun GatewayAccountSettings(
                     onOpenSettings = onOpenSettings,
                     onOpenGuides = { openUri(context, GUIDES_URL, failureSetter = { failure = it }) },
                     onOpenAbout = { aboutRoute = AboutRoute.About },
+                    pluginRulesRow = { PluginRulesAccountRow(pluginRulesPort, onOpen = { pluginRulesRoute = PluginRulesRoute.Plugins }) },
                 )
             }
         } else if (devicesOpen) {
@@ -305,6 +335,7 @@ internal fun GatewayAccountSettings(
                     onOpenSettings = onOpenSettings,
                     onOpenGuides = { openUri(context, GUIDES_URL, failureSetter = { failure = it }) },
                     onOpenAbout = { aboutRoute = AboutRoute.About },
+                    pluginRulesRow = { PluginRulesAccountRow(pluginRulesPort, onOpen = { pluginRulesRoute = PluginRulesRoute.Plugins }) },
                 )
                 AccountError(failure)
             }
@@ -313,7 +344,12 @@ internal fun GatewayAccountSettings(
 }
 
 @Composable
-private fun AppGroup(onOpenSettings: () -> Unit, onOpenGuides: () -> Unit, onOpenAbout: () -> Unit) {
+private fun AppGroup(
+    onOpenSettings: () -> Unit,
+    onOpenGuides: () -> Unit,
+    onOpenAbout: () -> Unit,
+    pluginRulesRow: @Composable () -> Unit = {},
+) {
     SettingsGroup(tag = "account-app-group", title = stringResource(R.string.peppy_account_group_app)) {
         NavigationRow(
             tag = "account-settings-row",
@@ -321,6 +357,7 @@ private fun AppGroup(onOpenSettings: () -> Unit, onOpenGuides: () -> Unit, onOpe
             onClick = onOpenSettings,
             icon = Icons.Default.Settings,
         )
+        pluginRulesRow()
         ExternalLinkRow(
             tag = "account-guides-row",
             label = stringResource(R.string.peppy_guides),

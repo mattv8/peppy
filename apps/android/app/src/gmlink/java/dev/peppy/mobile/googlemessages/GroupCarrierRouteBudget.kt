@@ -25,6 +25,16 @@ internal class GroupCarrierRouteBudget(
         return true
     }
 
+    /**
+     * Gives back one debit of a probe that a phone rule held: a hold is not an attempt that failed. Once the probe is
+     * fully credited again it holds no slot, so its entry is dropped; a partly spent entry keeps its real debits.
+     */
+    @Synchronized fun refund(commandId: String) {
+        val entry = entries[commandId] ?: return
+        entry.credits += 1
+        if (entry.credits >= initialCredits) entries.remove(commandId)
+    }
+
     @Synchronized fun proofBlocked(commandIds: Set<String>) {
         val now = elapsedMs()
         commandIds.forEach { id ->

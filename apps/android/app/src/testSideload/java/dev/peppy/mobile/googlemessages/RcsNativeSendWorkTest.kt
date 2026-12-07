@@ -5,6 +5,7 @@ import org.junit.Test
 import dev.peppy.mobile.gateway.revocationCheckedCandidates
 import dev.peppy.mobile.gateway.cachedProducerRetirement
 import java.util.concurrent.Executor
+import uniffi.peppy_mobile_bindings.NativeClientInterface
 
 class RcsNativeSendWorkTest {
     @Test fun `new command after group work is retired using cached roster`() {
@@ -14,9 +15,9 @@ class RcsNativeSendWorkTest {
             load = { loads += 1; listOf("revoked") },
             retire = { ids -> if ("revoked" in ids) pending = emptyList() },
         )
-        assertEquals(emptyList<RcsNativeCommand>(), revocationCheckedCandidates({ pending }, retire))
+        assertEquals(emptyList<RcsNativeCommand>(), revocationCheckedCandidates({ pending }, retire, quietClient(), 1L))
         pending = listOf(command("arrived-after-group-create"))
-        assertEquals(emptyList<RcsNativeCommand>(), revocationCheckedCandidates({ pending }, retire))
+        assertEquals(emptyList<RcsNativeCommand>(), revocationCheckedCandidates({ pending }, retire, quietClient(), 1L))
         assertEquals(1, loads)
     }
 
@@ -34,6 +35,8 @@ class RcsNativeSendWorkTest {
                         pending = emptyList()
                         true
                     },
+                    client = quietClient(),
+                    nowMs = 1L,
                 )
             },
             execute = { goSendEffects += 1 },
@@ -50,11 +53,15 @@ class RcsNativeSendWorkTest {
         assertEquals(emptyList<RcsNativeCommand>(), revocationCheckedCandidates(
             read = { emptyList<RcsNativeCommand>() },
             retire = { lookups += 1; true },
+            client = quietClient(),
+            nowMs = 1L,
         ))
         val candidate = command("one")
         assertEquals(listOf(candidate), revocationCheckedCandidates(
             read = { listOf(candidate) },
             retire = { lookups += 1; false },
+            client = quietClient(),
+            nowMs = 1L,
         ))
         assertEquals(1, lookups)
     }
@@ -185,6 +192,16 @@ class RcsNativeSendWorkTest {
     }
 
     private fun command(id: String) = RcsNativeCommand(id, "conversation-$id", "recipient-$id")
+
+    /** A client whose fence reports nothing held, so these tests keep the listing-only retirement rule. */
+    private fun quietClient(): NativeClientInterface =
+        java.lang.reflect.Proxy.newProxyInstance(
+            NativeClientInterface::class.java.classLoader,
+            arrayOf(NativeClientInterface::class.java),
+        ) { _, method, _ ->
+            check(method.name == "phoneRulesFenceAny") { "unexpected ${method.name}" }
+            false
+        } as NativeClientInterface
 
     private class QueueExecutor : Executor {
         private val tasks = ArrayDeque<Runnable>()
