@@ -2,6 +2,7 @@
 //! unavailable in App Store builds. The work runs in `lifecycle::Host`, off the async workers.
 use super::data_source::{PluginDataSource, SessionDataSource};
 use super::lifecycle::Activation;
+use super::phone::PluginPhoneRules;
 use crate::distribution::Distribution;
 use crate::error::{BridgeError, BridgeResult};
 use crate::session::Session;
@@ -134,6 +135,21 @@ pub async fn plugins_list(
     let host = Arc::clone(&state.plugins);
     let activation = activation(&state, session);
     blocking(move || host.list(&activation)).await
+}
+
+/// Which phones hold rule sets this desktop wrote, per plugin. Reading it also retries any phone
+/// withdrawal that is still due, so a call can publish withdrawals.
+#[tauri::command]
+pub async fn plugin_phone_rules(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> BridgeResult<Vec<PluginPhoneRules>> {
+    crate::require_main(window.label())?;
+    let operation = admit(&state)?;
+    let session = state.require_session_admitted(&operation).await?;
+    let host = Arc::clone(&state.plugins);
+    let activation = activation(&state, session);
+    blocking(move || host.phone_rules(&activation)).await
 }
 
 #[tauri::command]

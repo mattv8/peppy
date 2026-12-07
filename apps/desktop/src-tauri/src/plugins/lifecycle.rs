@@ -7,11 +7,13 @@
 //! the instance; a result is published only while both are still current, checked after the guest
 //! returns and again after the image rewrite.
 use super::assets;
-use super::broker::{Broker, Identity, InstanceSpec};
+use super::broker::{Broker, CallPhase, Identity, InstanceSpec};
 use super::commands::check_admission;
 use super::data_source::{PluginDataSource, SessionDataSource};
-use super::dto::PluginSafeMessage;
+use super::dto::{safe_dialog_text, PluginSafeMessage};
 use super::links::{self, LinkClient, LinkError, ResolvedRelease, SigningMetadata, Staged};
+use super::permissions::Grants;
+use super::phone::{self, PhoneRulesPort, PhoneWriteGates, SessionPhoneRules};
 use super::storage::{self, PluginStorage};
 use super::updates::{self, Available, UpdateState};
 use crate::distribution::Distribution;
@@ -21,20 +23,22 @@ use crate::session::Session;
 use crate::sync::blocking;
 use peppy_client_core::KeyProfile;
 use peppy_plugin_api::{
-    ActionResult, CallContext, HostDispatcher, InstallPreview, PluginActionResult, PluginErrorCode,
-    PluginRenderResult, PluginState, PluginSummary, RenderContext, StopReason, SurfaceKind,
-    UiEvent,
+    ActionResult, CallContext, HostDispatcher, InstallPreview, Permission, PluginActionResult,
+    PluginErrorCode, PluginRenderResult, PluginState, PluginSummary, RenderContext, StopReason,
+    SurfaceKind, UiEvent,
 };
 use peppy_plugin_api::{InstallKind, InstallLink, PluginSource, PluginUpdate};
 use peppy_plugin_package::{
-    iso_utc, GitHubLink, GrantFreshness, InstallSource, InstalledEntry, InstalledProvenance,
-    PackageError, PackageFile, PluginLink, PluginStore,
+    iso_utc, Approval, GitHubLink, GrantFreshness, InstallSource, InstalledEntry,
+    InstalledProvenance, PackageError, PackageFile, PluginLink, PluginStore,
 };
 use peppy_plugin_runtime::{PluginSandbox, RuntimeFailure, SandboxSpec};
 use sha2::{Digest, Sha256};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::io::Read;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -129,6 +133,8 @@ pub(crate) enum Point {
     Admitted,
     Guest,
     Rewritten,
+    /// A lifecycle path is about to take a plugin's write gate. Tests use it as a latch.
+    Settling,
 }
 
 type Hook = Arc<dyn Fn(Point) + Send + Sync>;
@@ -179,16 +185,6 @@ fn downgrade_authority(session: &Session) -> BridgeResult<DowngradeAuthority> {
         active_epoch: keys.active_epoch.ok_or_else(stale_plugin)?,
         vault,
     })
-}
-
-fn safe_dialog_text(value: &str) -> String {
-    value.chars().map(|c| {
-        if c.is_control() || matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
-            ' '
-        } else {
-            c
-        }
-    }).collect()
 }
 
 fn read_regular_bounded(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
@@ -257,6 +253,8 @@ fn permission_text(permission: &peppy_plugin_api::Permission) -> &'static str {
         Permission::ContactsRead => "Read contacts",
         Permission::MediaRead => "Read media",
         Permission::Storage => "Store plugin data",
+        Permission::PhoneRules => "Organize texts your phone receives",
+        Permission::PhoneSends => "Hold or refuse texts your phone sends",
     }
 }
 
@@ -464,6 +462,9 @@ struct HostState {
     /// Test seam: the data source the broker reads from, in place of the live session.
     #[cfg(test)]
     test_data: Option<Arc<dyn PluginDataSource>>,
+    /// Test seam: the phone-rules vault, in place of the live session.
+    #[cfg(test)]
+    test_phone: Option<Arc<dyn PhoneRulesPort>>,
     /// Counts teardowns. An admission or ticket is valid only for the generation it captured.
     generation: u64,
     developer_folders: bool,
@@ -473,6 +474,15 @@ struct HostState {
     session: Option<Weak<Session>>,
     keys: Option<Keys>,
     broker: Option<Arc<Broker>>,
+    /// Shared by every broker this host builds, so a rebuild keeps each plugin's write gate.
+    phone_gates: Arc<PhoneWriteGates>,
+    /// The test hook, copied from `Host` so settlement can report its points.
+    hook: Option<Hook>,
+    /// Set when a host is built and when a settlement fails. Cleared by a reconciliation that
+    /// completes without error.
+    phone_due: bool,
+    /// Whether the last settlement or reconciliation failed. Logged once per transition into failure.
+    phone_failed: bool,
     store: Option<PluginStore>,
     reserved_previews: BTreeSet<String>,
     slots: BTreeMap<String, Slot>,
@@ -515,6 +525,76 @@ struct Running {
     identity: Identity,
     sandbox: Arc<PluginSandbox>,
     files: Arc<Vec<PackageFile>>,
+    /// Held for each sandbox call, so the broker's call phase belongs to one call at a time.
+    turn: Arc<Mutex<()>>,
+}
+
+/// Runs one sandbox call of `running` in `phase`. Calls to one plugin run one at a time, so the
+/// phase the broker reads is this call's. The phase returns to `Render` even if the call unwinds.
+fn run_turn<T>(
+    broker: &Broker,
+    running: &Running,
+    phase: CallPhase,
+    call: impl FnOnce() -> T,
+) -> T {
+    let _turn = running.turn.lock().unwrap_or_else(PoisonError::into_inner);
+    broker.set_phase(running.instance, phase);
+    let _render_again = RenderAgain { broker, running };
+    call()
+}
+
+/// Returns a running instance's call phase to `Render` when it is dropped.
+struct RenderAgain<'a> {
+    broker: &'a Broker,
+    running: &'a Running,
+}
+
+impl Drop for RenderAgain<'_> {
+    fn drop(&mut self) {
+        self.broker
+            .set_phase(self.running.instance, CallPhase::Render);
+    }
+}
+
+/// The grants a plugin keeps phone rules under, from one registry answer. `Ok(None)` when the
+/// registry says it is not installed, not approved or disabled. `Err` when it could not say.
+fn grants_of(answer: Result<Approval, PackageError>) -> Result<Option<Grants>, ()> {
+    match answer {
+        Ok(Approval::Approved { manifest }) => Ok(Some(manifest.permissions)),
+        Ok(_) => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+/// Each installed plugin's phones that hold a live set, with the gateway list read once for all.
+fn read_phone_rules(
+    port: &dyn PhoneRulesPort,
+    ids: &[String],
+) -> BridgeResult<Vec<phone::PluginPhoneRules>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let gateways = port.gateways().map_err(|_| unavailable())?;
+    let mut summaries = Vec::new();
+    for plugin_id in ids {
+        let phones = phone::phones_of(port, &gateways, plugin_id).map_err(|_| unavailable())?;
+        if !phones.is_empty() {
+            summaries.push(phone::PluginPhoneRules {
+                plugin_id: plugin_id.clone(),
+                phones,
+            });
+        }
+    }
+    Ok(summaries)
+}
+
+/// The refusal for a mutation that would give a plugin authority while its old phone rules are
+/// still not withdrawn. The user retries, and nothing has changed.
+fn phone_rules_pending() -> BridgeError {
+    BridgeError::new(
+        "plugin-phone-rules-pending",
+        "Peppy couldn't finish removing this plugin's phone rules. Try again in a moment.",
+    )
 }
 
 /// A call admitted under one generation, for one running instance of one broker. Instance ids
@@ -955,12 +1035,18 @@ impl Host {
 
     #[cfg(test)]
     pub(crate) fn set_hook(&self, hook: Option<Hook>) {
+        self.lock().hook = hook.clone();
         *self.hook.lock().unwrap_or_else(PoisonError::into_inner) = hook;
     }
 
     #[cfg(test)]
     pub(crate) fn set_test_data(&self, data: Arc<dyn PluginDataSource>) {
         self.lock().test_data = Some(data);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_phone(&self, port: Arc<dyn PhoneRulesPort>) {
+        self.lock().test_phone = Some(port);
     }
 
     #[cfg(test)]
@@ -978,7 +1064,8 @@ impl Host {
         self.lock().teardown();
     }
 
-    /// Brings the host up for `activation`'s session and runs `op` under the same lock.
+    /// Brings the host up for `activation`'s session and runs `op` under the same lock. Reconciles
+    /// due phone sets first. Plugin admission does not come through here.
     fn with_host<T>(
         &self,
         activation: &Activation,
@@ -986,6 +1073,7 @@ impl Host {
     ) -> BridgeResult<T> {
         let mut state = self.lock();
         state.ensure(activation, &self.this)?;
+        state.reconcile_phone();
         op(&mut state)
     }
 
@@ -1060,6 +1148,32 @@ impl Host {
             .is_some_and(|broker| broker.discloses(instance, conversation_id))
     }
 
+    /// The rule sets this desktop wrote, per installed plugin, for plugins with at least one phone.
+    /// The vault is read after the host lock is released. The result, success or error, is held
+    /// until one final check of the generation and the session's liveness. A failed check returns
+    /// the stale error whatever the read returned.
+    pub(crate) fn phone_rules(
+        &self,
+        activation: &Activation,
+    ) -> BridgeResult<Vec<phone::PluginPhoneRules>> {
+        let (generation, port, ids) = self.with_host(activation, |state| {
+            let ids: Vec<String> = state
+                .store_ref()?
+                .list()
+                .map_err(package_error)?
+                .into_iter()
+                .map(|entry| entry.manifest.id)
+                .collect();
+            Ok((state.generation, state.phone_port(&activation.session), ids))
+        })?;
+        let read = read_phone_rules(port.as_ref(), &ids);
+        let current = self.lock().generation == generation && is_live(&activation.session);
+        if !current {
+            return Err(stale_plugin());
+        }
+        read
+    }
+
     pub(crate) fn list(&self, activation: &Activation) -> BridgeResult<Vec<PluginSummary>> {
         self.with_host(activation, |state| {
             let entries = state.store_ref()?.list().map_err(package_error)?;
@@ -1109,7 +1223,23 @@ impl Host {
             }
             if accepted {
                 state.developer_folders = true;
-                for id in state.enabled_ids()? {
+                let enabled = state.enabled_ids()?;
+                // Turning developer folders on gives their authority back, which is a regrant: each
+                // developer-folder plugin's live sets are decided under its gate before it starts. A
+                // refusal leaves the switch off, since nothing was regranted.
+                for id in &enabled {
+                    let developer = state
+                        .store_ref()?
+                        .developer_folder_installed(id)
+                        .unwrap_or(true);
+                    if developer {
+                        if let Err(error) = state.clear_before_regrant(id) {
+                            state.developer_folders = false;
+                            return Err(error);
+                        }
+                    }
+                }
+                for id in enabled {
                     if !matches!(state.slots.get(&id), Some(Slot::Running(_)))
                         && state.store_ref()?.load_developer_folder(&id).is_ok()
                     {
@@ -1141,9 +1271,13 @@ impl Host {
                         .then_some(id.clone())
                 })
                 .collect();
+            // Every developer-folder plugin loses its authority at once. Their instances retire here, and
+            // reconciliation is armed before any withdrawal, so each set is settled under its gate.
+            state.phone_due = true;
             for id in running {
                 state.stop(&id);
             }
+            state.reconcile_phone();
             Ok(false)
         })?;
         self.notify_changed();
@@ -1187,6 +1321,7 @@ impl Host {
         if state.generation != ticket || !state.session_is_live() {
             return Err(stale_plugin());
         }
+        state.reconcile_phone();
         let value = op(&mut state)?;
         if state.generation != ticket {
             return Err(stale_plugin());
@@ -1396,30 +1531,24 @@ impl Host {
                 }
             }
             let id = &ticket.preview.manifest.id;
-            let mut retired = false;
-            let store = state.store.as_mut().ok_or_else(unavailable)?;
-            // The store transaction rejects changes to the authenticated preview baseline.
+            // Any install gives the plugin authority again, so the regrant check runs first.
+            state.clear_before_regrant(id)?;
+            // The source the approval named. The store's transaction refuses a change to the
+            // authenticated preview baseline, so the record's own link is not read here: a damaged
+            // installed plugin has no readable link, and its repair must still be able to commit.
             let previous = ticket.source_before.as_ref().map(|url| PluginLink {
                 url: url.clone(),
                 check_updates: ticket.source_checks,
             });
             let source = install_source(&ticket.preview, previous.as_ref());
-            let slots = &mut state.slots;
-            let broker = &state.broker;
-            let before_write = || {
-                retired = true;
-                if let Some(Slot::Running(running)) = slots.remove(id) {
-                    if let Some(broker) = broker {
-                        broker.retire(running.instance);
-                    }
+            // Both install forms retire the running instance through the shared mutation wrapper.
+            let (entry, retired) = state.registry_mutation(id, |store, retire| {
+                if ticket.downgrade_from.is_some() {
+                    store.install_approved_local_downgrade(&ticket.preview.preview_id, retire)
+                } else {
+                    store.install_with_source(&ticket.preview.preview_id, source, retire)
                 }
-            };
-            let entry = if ticket.downgrade_from.is_some() {
-                store.install_approved_local_downgrade(&ticket.preview.preview_id, before_write)
-            } else {
-                store.install_with_source(&ticket.preview.preview_id, source, before_write)
-            }
-            .map_err(package_error)?;
+            })?;
             if previous.as_ref().map(|link| &link.url) != entry.link.as_ref().map(|link| &link.url)
             {
                 state.cancel_automatic(id);
@@ -1453,18 +1582,12 @@ impl Host {
         enabled: bool,
     ) -> BridgeResult<PluginSummary> {
         self.mutate(activation, |state| {
-            let store = state.store.as_mut().ok_or_else(unavailable)?;
-            let slots = &mut state.slots;
-            let broker = &state.broker;
-            store
-                .set_enabled_with(plugin_id, enabled, || {
-                    if let Some(Slot::Running(running)) = slots.remove(plugin_id) {
-                        if let Some(broker) = broker {
-                            broker.retire(running.instance);
-                        }
-                    }
-                })
-                .map_err(package_error)?;
+            if enabled {
+                state.clear_before_regrant(plugin_id)?;
+            }
+            state.registry_mutation(plugin_id, |store, retire| {
+                store.set_enabled_with(plugin_id, enabled, retire)
+            })?;
             let entry = state.entry(plugin_id)?;
             if entry.enabled && entry.approved {
                 state.start(plugin_id);
@@ -1480,7 +1603,12 @@ impl Host {
     ) -> BridgeResult<PluginSummary> {
         self.mutate(activation, |state| {
             let entry = state.entry(plugin_id)?;
-            state.stop(plugin_id);
+            // The running instance is retired without any registry change. It still goes through the
+            // shared wrapper, so reconciliation is armed and the plugin's sets settle under its gate.
+            state.registry_mutation(plugin_id, |_store, retire| {
+                retire();
+                Ok::<(), PackageError>(())
+            })?;
             if entry.enabled && entry.approved {
                 state.start(plugin_id);
             }
@@ -1492,18 +1620,9 @@ impl Host {
         self.mutate(activation, |state| {
             state.entry(plugin_id)?;
             state.cancel_automatic(plugin_id);
-            let store = state.store.as_mut().ok_or_else(unavailable)?;
-            let slots = &mut state.slots;
-            let broker = &state.broker;
-            store
-                .remove_with(plugin_id, || {
-                    if let Some(Slot::Running(running)) = slots.remove(plugin_id) {
-                        if let Some(broker) = broker {
-                            broker.retire(running.instance);
-                        }
-                    }
-                })
-                .map_err(package_error)?;
+            state.registry_mutation(plugin_id, |store, retire| {
+                store.remove_with(plugin_id, retire)
+            })?;
             if let Some(updates) = state.updates.as_mut() {
                 updates.forget(plugin_id);
                 let _ = updates.save();
@@ -2197,7 +2316,13 @@ impl Host {
         if let Some(conversation) = &context.conversation_id {
             self.disclose(&admission, conversation);
         }
-        let result = admission.running.sandbox.render(GENERATION, context);
+        let sandbox = Arc::clone(&admission.running.sandbox);
+        let result = run_turn(
+            &admission.broker,
+            &admission.running,
+            CallPhase::Render,
+            || sandbox.render(GENERATION, context),
+        );
         self.pause(Point::Guest);
         if let PluginRenderResult::Stopped { reason } = result {
             return Ok(if self.stop_if_current(plugin_id, &admission, reason) {
@@ -2265,10 +2390,15 @@ impl Host {
             self.disclose(&admission, conversation);
         }
         let sandbox = Arc::clone(&admission.running.sandbox);
-        let result = match event {
-            Some(event) => sandbox.action(GENERATION, context, event),
-            None => sandbox.run(GENERATION, context),
-        };
+        let result = run_turn(
+            &admission.broker,
+            &admission.running,
+            CallPhase::Action,
+            || match event {
+                Some(event) => sandbox.action(GENERATION, context, event),
+                None => sandbox.run(GENERATION, context),
+            },
+        );
         self.pause(Point::Guest);
         if let PluginActionResult::Stopped { reason } = result {
             return Ok(if self.stop_if_current(plugin_id, &admission, reason) {
@@ -2383,7 +2513,13 @@ impl HostState {
         )
         .map_err(package_error)?;
         self.session = Some(Arc::downgrade(&activation.session));
-        self.broker = Some(Arc::new(Broker::new(self.data_source(activation))));
+        self.broker = Some(Arc::new(
+            Broker::new(self.data_source(activation)).with_phone(
+                self.phone_port(&activation.session),
+                Arc::clone(&self.phone_gates),
+            ),
+        ));
+        self.phone_due = true;
         self.keys = Some(Keys {
             plugins_root: activation.plugins_root.clone(),
             binding,
@@ -2413,6 +2549,264 @@ impl HostState {
             self.start(&plugin_id);
         }
         Ok(())
+    }
+
+    /// The vault behind phone rules: the test seam, or the session's client.
+    fn phone_port(&self, session: &Arc<Session>) -> Arc<dyn PhoneRulesPort> {
+        #[cfg(test)]
+        {
+            if let Some(port) = &self.test_phone {
+                return Arc::clone(port);
+            }
+        }
+        Arc::new(SessionPhoneRules::new(Arc::clone(session)))
+    }
+
+    /// Reports a settlement point to the test hook. Does nothing in production.
+    fn pause(&self, point: Point) {
+        if let Some(hook) = &self.hook {
+            hook(point);
+        }
+    }
+
+    /// The one wrapper for a registry mutation that may retire the plugin's instance. Reconciliation
+    /// is armed before the mutation. Once the retirement may have run, the plugin is settled under its
+    /// gate before control leaves this function: whether the mutation returns, returns an error, or
+    /// unwinds. A settlement that itself unwinds is discarded, so the mutation's own result, or its own
+    /// unwind, is what the caller sees. Returns the result and whether the instance was retired.
+    fn registry_mutation<T>(
+        &mut self,
+        plugin_id: &str,
+        mutation: impl FnOnce(&mut PluginStore, &mut dyn FnMut()) -> Result<T, PackageError>,
+    ) -> BridgeResult<(T, bool)> {
+        self.phone_due = true;
+        let store = self.store.as_mut().ok_or_else(unavailable)?;
+        let retired = Cell::new(false);
+        let slots = &mut self.slots;
+        let broker = &self.broker;
+        let mut retire = || {
+            retired.set(true);
+            if let Some(Slot::Running(running)) = slots.remove(plugin_id) {
+                if let Some(broker) = broker {
+                    broker.retire(running.instance);
+                }
+            }
+        };
+        let outcome = catch_unwind(AssertUnwindSafe(|| mutation(store, &mut retire)));
+        let retired = retired.get();
+        if retired && catch_unwind(AssertUnwindSafe(|| self.settle_current(plugin_id))).is_err() {
+            // The caught panic keeps the store outcome. It is still a failed cleanup: log it once.
+            self.record_phone_failure();
+        }
+        match outcome {
+            Ok(result) => Ok((result.map_err(package_error)?, retired)),
+            Err(payload) => resume_unwind(payload),
+        }
+    }
+
+    /// Records a failed settlement, scan or refusal. Returns `true` only on the transition into
+    /// failure, the one time it is logged, as a fixed code with nothing about the plugin. The latch
+    /// is cleared only by a complete reconciliation pass (`phone_sweep_completed`). The log write
+    /// cannot panic, so logging never replaces the outcome in hand.
+    fn record_phone_failure(&mut self) -> bool {
+        let entered = !self.phone_failed;
+        self.phone_failed = true;
+        if entered {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
+                "peppy: plugin phone rules cleanup failed: plugin-phone-rules-pending"
+            );
+        }
+        entered
+    }
+
+    /// Clears the failure latch after a reconciliation pass completes without error.
+    fn phone_sweep_completed(&mut self) {
+        self.phone_failed = false;
+    }
+
+    /// The grants a plugin keeps phone rules under, read from the registry now. `Ok(None)` means the
+    /// registry says it is not installed or not approved. `Err` means it could not say.
+    fn authority(&self, plugin_id: &str) -> Result<Option<Grants>, ()> {
+        let answer = self.store_ref().map_err(|_| ())?.approval(plugin_id);
+        self.grants_for(plugin_id, answer)
+    }
+
+    /// The grants a plugin keeps phone rules under, from the registry's answer for it. Switching
+    /// developer folders off de-authorizes every developer-folder plugin, whatever the registry says.
+    /// A failed read of the record is unknown, like any other failed read.
+    fn grants_for(
+        &self,
+        plugin_id: &str,
+        answer: Result<Approval, PackageError>,
+    ) -> Result<Option<Grants>, ()> {
+        let granted = grants_of(answer)?;
+        if granted.is_some()
+            && !self.developer_folders
+            && self
+                .store_ref()
+                .map_err(|_| ())?
+                .developer_folder_installed(plugin_id)
+                .map_err(|_| ())?
+        {
+            return Ok(None);
+        }
+        Ok(granted)
+    }
+
+    /// Settles `plugin_id` against the registry's current state, under its gate. A failure is recorded.
+    fn settle_current(&mut self, plugin_id: &str) -> Result<(), ()> {
+        let Some(session) = self.session.as_ref().and_then(Weak::upgrade) else {
+            self.record_phone_failure();
+            return Err(());
+        };
+        let port = self.phone_port(&session);
+        self.pause(Point::Settling);
+        let gates = Arc::clone(&self.phone_gates);
+        let settled = gates.serialize(plugin_id, || {
+            let granted = self.authority(plugin_id)?;
+            phone::settle(port.as_ref(), plugin_id, granted.as_ref()).map_err(|_| ())
+        });
+        if settled.is_err() {
+            self.record_phone_failure();
+        }
+        settled
+    }
+
+    /// Before a mutation that gives `plugin_id` authority again (enable, install, update), decides
+    /// under the plugin's gate what its live sets owe. A refusal, or a withdrawal that fails, arms
+    /// reconciliation and refuses the mutation, which has then changed nothing.
+    fn clear_before_regrant(&mut self, plugin_id: &str) -> BridgeResult<()> {
+        let Some(session) = self.session.as_ref().and_then(Weak::upgrade) else {
+            return Ok(());
+        };
+        let port = self.phone_port(&session);
+        self.pause(Point::Settling);
+        let gates = Arc::clone(&self.phone_gates);
+        let decision = gates.serialize(plugin_id, || {
+            self.regrant_decision(port.as_ref(), plugin_id)
+        });
+        match decision {
+            Ok(()) => Ok(()),
+            Err(()) => {
+                self.phone_due = true;
+                self.record_phone_failure();
+                Err(phone_rules_pending())
+            }
+        }
+    }
+
+    /// One decision for a regrant of `plugin_id`, made under its gate from one scan of this desktop's
+    /// written sets. A live row for a plugin the registry positively does not authorize is withdrawn
+    /// directly, without reading gateways or bodies. Otherwise each row is kept or withdrawn against
+    /// the approved grants. `Err` refuses the regrant.
+    fn regrant_decision(&self, port: &dyn PhoneRulesPort, plugin_id: &str) -> Result<(), ()> {
+        let Ok(written) = port.written() else {
+            return self.scan_failure();
+        };
+        let rows: Vec<String> = written
+            .into_iter()
+            .filter(|(_, owner)| owner == plugin_id)
+            .map(|(gateway, _)| gateway)
+            .collect();
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let granted = match self.authority(plugin_id) {
+            Ok(granted) => granted,
+            // An unknown approval is no known debt. The settlement after the mutation decides.
+            Err(()) => return Ok(()),
+        };
+        // A grant without phone:rules authorizes none of the rows, so they are withdrawn directly.
+        let granted = granted.filter(|grants| grants.contains(&Permission::PhoneRules));
+        let Some(granted) = granted else {
+            for gateway in rows {
+                port.withdraw(&gateway, plugin_id).map_err(|_| ())?;
+            }
+            return Ok(());
+        };
+        let Ok(gateways) = port.gateways() else {
+            return Err(());
+        };
+        for gateway in rows {
+            let known = gateways.iter().any(|known| known.id == gateway);
+            let Ok(stored) = port.stored(&gateway, plugin_id) else {
+                return Err(());
+            };
+            if !phone::keeps_set(known, stored.as_ref(), Some(&granted)) {
+                port.withdraw(&gateway, plugin_id).map_err(|_| ())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The outcome of a regrant whose initial scan could not be read: refused only while cleanup is owed.
+    fn scan_failure(&self) -> Result<(), ()> {
+        if self.phone_due {
+            Err(())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Withdraws every live set this desktop wrote that its plugin no longer authorizes. It runs only
+    /// from host entry points that are not plugin admission, and it never fails its caller. The flag is
+    /// cleared only when a whole pass completes without error, so a failure, or a panic midway, leaves
+    /// reconciliation due.
+    fn reconcile_phone(&mut self) {
+        if !self.phone_due {
+            return;
+        }
+        let Some(session) = self.session.as_ref().and_then(Weak::upgrade) else {
+            return;
+        };
+        let port = self.phone_port(&session);
+        let Ok(written) = port.written() else {
+            self.record_phone_failure();
+            return;
+        };
+        let plugins: BTreeSet<String> = written
+            .into_iter()
+            .map(|(_, plugin_id)| plugin_id)
+            .collect();
+        let ids: Vec<&str> = plugins.iter().map(String::as_str).collect();
+        let answers = match self
+            .store_ref()
+            .and_then(|store| store.approvals(&ids).map_err(package_error))
+        {
+            Ok(answers) => answers,
+            Err(_) => {
+                self.record_phone_failure();
+                return;
+            }
+        };
+        let mut settled = true;
+        for (plugin_id, answer) in plugins.iter().zip(answers) {
+            settled &= self
+                .settle_granted(port.as_ref(), plugin_id, self.grants_for(plugin_id, answer))
+                .is_ok();
+        }
+        self.phone_due = !settled;
+        if settled {
+            self.phone_sweep_completed();
+        } else {
+            self.record_phone_failure();
+        }
+    }
+
+    /// Settles `plugin_id` under its gate against grants read earlier in the same pass.
+    fn settle_granted(
+        &self,
+        port: &dyn PhoneRulesPort,
+        plugin_id: &str,
+        granted: Result<Option<Grants>, ()>,
+    ) -> Result<(), ()> {
+        granted.and_then(|granted| {
+            self.phone_gates.serialize(plugin_id, || {
+                phone::settle(port, plugin_id, granted.as_ref()).map_err(|_| ())
+            })
+        })
     }
 
     /// Fences every instance, drops the sandboxes and forgets the session. Every teardown moves the
@@ -2524,6 +2918,7 @@ impl HostState {
         ));
         let identity = Identity {
             plugin_id: plugin_id.to_owned(),
+            plugin_name: manifest.name.clone(),
             binding: keys.binding.clone(),
             tree_hash: installed.tree_hash.clone(),
             grant_revision: 0,
@@ -2555,6 +2950,7 @@ impl HostState {
                 identity,
                 sandbox: Arc::new(sandbox),
                 files: Arc::new(installed.files),
+                turn: Arc::new(Mutex::new(())),
             }),
             Err(failure) => {
                 broker.retire(instance);
@@ -2657,7 +3053,10 @@ mod tests {
     use super::*;
     use crate::secure_store::MemoryStore;
     use crate::tests::{fixture_at, open, unlock, Fixture};
-    use peppy_plugin_api::{CallContext, HostErrorCode, SurfaceKind, SurfaceRef, Theme, UiEvent};
+    use peppy_plugin_api::{
+        CallContext, HostError, HostErrorCode, SurfaceKind, SurfaceRef, Theme, UiEvent,
+    };
+    use serde_json::{json, Value};
     use std::sync::atomic::{AtomicUsize, Ordering as Order};
     use std::sync::Barrier;
     use std::thread;
@@ -2707,6 +3106,7 @@ peppy.register({
     fn identity() -> Identity {
         Identity {
             plugin_id: PLUGIN.to_owned(),
+            plugin_name: "Race".to_owned(),
             binding: "vault-a".to_owned(),
             tree_hash: "a".repeat(64),
             grant_revision: 0,
@@ -2814,9 +3214,895 @@ peppy.register({
     }
 
     fn install_with(h: &Harness, main: &str, permissions: &str) {
+        let approval = approved_package(h, main, permissions);
+        h.host.commit_install(approval).unwrap();
+    }
+
+    use std::sync::mpsc;
+
+    /// The longest any test waits on another thread before it fails.
+    const HARNESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// A call paused after the broker admitted it. It reports on `admitted`, then waits for
+    /// `release`. The test holds the other ends of both channels.
+    struct Pause {
+        admitted: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+    }
+
+    struct PauseHandle {
+        admitted: mpsc::Receiver<()>,
+        release: mpsc::Sender<()>,
+    }
+
+    fn pause_pair() -> (Pause, PauseHandle) {
+        let (admitted_tx, admitted_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        (
+            Pause {
+                admitted: admitted_tx,
+                release: release_rx,
+            },
+            PauseHandle {
+                admitted: admitted_rx,
+                release: release_tx,
+            },
+        )
+    }
+
+    impl Pause {
+        /// Reports the call as admitted, then holds it until released. A missing release fails the test.
+        fn hold(self) {
+            let _ = self.admitted.send(());
+            self.release
+                .recv_timeout(HARNESS_TIMEOUT)
+                .expect("the test released the held call");
+        }
+    }
+
+    /// A vault that keeps the live sets it is given and counts writes and withdrawals. It can be
+    /// made to fail, and it can hold one write or one gateway read after the broker admitted it.
+    #[derive(Default)]
+    struct Vault {
+        gateways: Mutex<Vec<phone::Gateway>>,
+        /// Live sets by gateway and plugin. `None` is a set this desktop cannot decode.
+        live: Mutex<Vec<(String, String, Option<peppy_phone_rules::RuleSet>)>>,
+        writes: Mutex<u32>,
+        withdraw_everywhere_calls: Mutex<u32>,
+        withdrawn: Mutex<Vec<(String, String)>>,
+        failing: std::sync::atomic::AtomicBool,
+        failing_written: std::sync::atomic::AtomicBool,
+        failing_stored: std::sync::atomic::AtomicBool,
+        gateway_reads: Mutex<u32>,
+        stored_reads: Mutex<u32>,
+        panic_on_withdraw: std::sync::atomic::AtomicBool,
+        pause_next_write: Mutex<Option<Pause>>,
+        pause_next_withdraw: Mutex<Option<Pause>>,
+        pause_next_gateways: Mutex<Option<Pause>>,
+    }
+
+    impl Vault {
+        fn with_gateway(gateway: &str) -> Self {
+            Self {
+                gateways: Mutex::new(vec![phone::Gateway {
+                    id: gateway.to_owned(),
+                    label: None,
+                }]),
+                ..Self::default()
+            }
+        }
+
+        fn seed(&self, gateway: &str, plugin_id: &str, rules: peppy_phone_rules::RuleSet) {
+            self.live
+                .lock()
+                .unwrap()
+                .push((gateway.to_owned(), plugin_id.to_owned(), Some(rules)));
+        }
+
+        /// A live set this desktop cannot decode.
+        fn seed_inert(&self, gateway: &str, plugin_id: &str) {
+            self.live
+                .lock()
+                .unwrap()
+                .push((gateway.to_owned(), plugin_id.to_owned(), None));
+        }
+
+        fn live_sets(&self) -> Vec<(String, String)> {
+            self.live
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(gateway, plugin, _)| (gateway.clone(), plugin.clone()))
+                .collect()
+        }
+
+        fn writes(&self) -> u32 {
+            *self.writes.lock().unwrap()
+        }
+
+        fn calls(&self) -> u32 {
+            *self.withdraw_everywhere_calls.lock().unwrap()
+        }
+
+        fn withdrawn(&self) -> Vec<(String, String)> {
+            self.withdrawn.lock().unwrap().clone()
+        }
+
+        fn set_failing(&self, failing: bool) {
+            self.failing
+                .store(failing, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn is_failing(&self) -> bool {
+            self.failing.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn set_failing_stored(&self, failing: bool) {
+            self.failing_stored
+                .store(failing, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// The gateway and stored-set reads made so far, in that order.
+        fn reads(&self) -> (u32, u32) {
+            (
+                *self.gateway_reads.lock().unwrap(),
+                *self.stored_reads.lock().unwrap(),
+            )
+        }
+
+        fn reset_reads(&self) {
+            *self.gateway_reads.lock().unwrap() = 0;
+            *self.stored_reads.lock().unwrap() = 0;
+        }
+
+        fn set_failing_written(&self, failing: bool) {
+            self.failing_written
+                .store(failing, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn set_panic_on_withdraw(&self, panic: bool) {
+            self.panic_on_withdraw
+                .store(panic, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl PhoneRulesPort for Vault {
+        fn gateways(&self) -> Result<Vec<phone::Gateway>, peppy_plugin_api::HostError> {
+            *self.gateway_reads.lock().unwrap() += 1;
+            let pause = self.pause_next_gateways.lock().unwrap().take();
+            if let Some(pause) = pause {
+                pause.hold();
+            }
+            Ok(self.gateways.lock().unwrap().clone())
+        }
+
+        fn stored(
+            &self,
+            gateway: &str,
+            plugin_id: &str,
+        ) -> Result<Option<phone::StoredRules>, peppy_plugin_api::HostError> {
+            *self.stored_reads.lock().unwrap() += 1;
+            if self
+                .failing_stored
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(peppy_plugin_api::HostError {
+                    code: peppy_plugin_api::HostErrorCode::Unavailable,
+                    message: "locked".to_owned(),
+                });
+            }
+            Ok(self
+                .live
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(g, p, _)| g == gateway && p == plugin_id)
+                .map(|(_, _, rules)| phone::StoredRules {
+                    rules: rules.clone(),
+                    withdrawn: false,
+                    status: None,
+                    phone_enabled: Some(true),
+                }))
+        }
+
+        fn write(
+            &self,
+            gateway: &str,
+            plugin_id: &str,
+            _: &str,
+            rules: &peppy_phone_rules::RuleSet,
+        ) -> Result<bool, peppy_plugin_api::HostError> {
+            let pause = self.pause_next_write.lock().unwrap().take();
+            if let Some(pause) = pause {
+                pause.hold();
+            }
+            *self.writes.lock().unwrap() += 1;
+            let mut live = self.live.lock().unwrap();
+            live.retain(|(g, p, _)| !(g == gateway && p == plugin_id));
+            live.push((
+                gateway.to_owned(),
+                plugin_id.to_owned(),
+                Some(rules.clone()),
+            ));
+            Ok(true)
+        }
+
+        fn withdraw(
+            &self,
+            gateway: &str,
+            plugin_id: &str,
+        ) -> Result<bool, peppy_plugin_api::HostError> {
+            let pause = self.pause_next_withdraw.lock().unwrap().take();
+            if let Some(pause) = pause {
+                pause.hold();
+            }
+            self.withdrawn
+                .lock()
+                .unwrap()
+                .push((gateway.to_owned(), plugin_id.to_owned()));
+            if self.is_failing() {
+                return Err(peppy_plugin_api::HostError {
+                    code: peppy_plugin_api::HostErrorCode::Unavailable,
+                    message: "locked".to_owned(),
+                });
+            }
+            let mut live = self.live.lock().unwrap();
+            let before = live.len();
+            live.retain(|(g, p, _)| !(g == gateway && p == plugin_id));
+            Ok(live.len() != before)
+        }
+
+        fn withdraw_everywhere(&self, plugin_id: &str) -> Result<u32, peppy_plugin_api::HostError> {
+            *self.withdraw_everywhere_calls.lock().unwrap() += 1;
+            if self
+                .panic_on_withdraw
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                panic!("the vault unwound");
+            }
+            if self.is_failing() {
+                return Err(peppy_plugin_api::HostError {
+                    code: peppy_plugin_api::HostErrorCode::Unavailable,
+                    message: "locked".to_owned(),
+                });
+            }
+            let mut live = self.live.lock().unwrap();
+            let before = live.len();
+            live.retain(|(_, p, _)| p != plugin_id);
+            Ok(u32::try_from(before - live.len()).unwrap_or(u32::MAX))
+        }
+
+        fn written(&self) -> Result<Vec<(String, String)>, peppy_plugin_api::HostError> {
+            if self
+                .failing_written
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(peppy_plugin_api::HostError {
+                    code: peppy_plugin_api::HostErrorCode::Unavailable,
+                    message: "locked".to_owned(),
+                });
+            }
+            Ok(self.live_sets())
+        }
+
+        fn matches(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&phone::MatchCursor>,
+            _: u32,
+        ) -> Result<Vec<phone::MatchRow>, peppy_plugin_api::HostError> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn phone_harness() -> (Harness, Arc<Vault>) {
+        let h = harness();
+        let vault = Arc::new(Vault::with_gateway("gw-a"));
+        h.host.set_test_phone(vault.clone());
+        install_with(&h, MAIN_JS, r#"["phone:rules"]"#);
+        (h, vault)
+    }
+
+    fn night_rule() -> Value {
+        json!({
+            "id": "archive-night",
+            "trigger": "messageReceived",
+            "conditions": [{ "type": "timeWindow", "startMinute": 60, "endMinute": 120 }],
+            "actions": ["archive"]
+        })
+    }
+
+    fn night_set() -> peppy_phone_rules::RuleSet {
+        let rules = serde_json::from_value(json!([night_rule()])).unwrap();
+        peppy_phone_rules::RuleSet { rules }
+    }
+
+    /// A rule set that holds sends, so it needs `phone:sends` as well as `phone:rules`.
+    fn holding_set() -> peppy_phone_rules::RuleSet {
+        let rules = serde_json::from_value(json!([{
+            "id": "archive-night",
+            "trigger": "messageReceived",
+            "conditions": [{ "type": "timeWindow", "startMinute": 60, "endMinute": 120 }],
+            "actions": ["holdSend"]
+        }]))
+        .unwrap();
+        peppy_phone_rules::RuleSet { rules }
+    }
+
+    fn set_args() -> Value {
+        json!({ "gatewayId": "gw-a", "rules": [night_rule()] })
+    }
+
+    fn running_instance_of(host: &Host) -> u64 {
+        match host.lock().slots.get(PLUGIN) {
+            Some(Slot::Running(running)) => running.instance,
+            _ => panic!("plugin is not running"),
+        }
+    }
+
+    fn broker_of_host(host: &Host) -> Arc<Broker> {
+        Arc::clone(host.lock().broker.as_ref().expect("a broker is built"))
+    }
+
+    fn running_instance(h: &Harness) -> u64 {
+        running_instance_of(&h.host)
+    }
+
+    fn broker_of(h: &Harness) -> Arc<Broker> {
+        broker_of_host(&h.host)
+    }
+
+    fn plugin_ctx(instance: u64) -> CallContext {
+        CallContext {
+            plugin_id: PLUGIN.to_owned(),
+            instance,
+            generation: 0,
+            surface: None,
+            conversation_id: None,
+            message_id: None,
+        }
+    }
+
+    /// A receiver that fires each time a lifecycle path reaches the point where it takes a plugin's
+    /// gate, which is after any retirement that path makes.
+    fn settling_latch(h: &Harness) -> mpsc::Receiver<()> {
+        let (tx, rx) = mpsc::channel();
+        h.host.set_hook(Some(Arc::new(move |point: Point| {
+            if point == Point::Settling {
+                let _ = tx.send(());
+            }
+        })));
+        rx
+    }
+
+    /// Admits `method` from the running instance and holds it inside the vault write. Then runs
+    /// `action` on another thread, waits until the action reaches its gate, and releases the write.
+    /// Every wait is bounded. Returns the admitted instance.
+    fn race_write_against(
+        h: &Harness,
+        vault: &Vault,
+        method: &str,
+        args: Value,
+        action: impl FnOnce(&Host, &Activation) + Send + 'static,
+    ) -> u64 {
+        let instance = running_instance(h);
+        let broker = broker_of(h);
+        broker.set_phase(instance, CallPhase::Action);
+        let (pause, handle) = pause_pair();
+        *vault.pause_next_write.lock().unwrap() = Some(pause);
+        let (writer_tx, writer_rx) = mpsc::channel();
+        let writer = Arc::clone(&broker);
+        let method = method.to_owned();
+        thread::spawn(move || {
+            let _ = writer_tx.send(writer.call(&plugin_ctx(instance), &method, args));
+        });
+        handle
+            .admitted
+            .recv_timeout(HARNESS_TIMEOUT)
+            .expect("the write was admitted");
+        let settling = settling_latch(h);
+        let (done_tx, done_rx) = mpsc::channel();
+        let host = Arc::clone(&h.host);
+        let activation = h.activation.clone();
+        thread::spawn(move || {
+            action(host.as_ref(), &activation);
+            let _ = done_tx.send(());
+        });
+        settling
+            .recv_timeout(HARNESS_TIMEOUT)
+            .expect("the lifecycle action reached its gate");
+        handle.release.send(()).unwrap();
+        let _ = writer_rx
+            .recv_timeout(HARNESS_TIMEOUT)
+            .expect("the write finished");
+        done_rx
+            .recv_timeout(HARNESS_TIMEOUT)
+            .expect("the lifecycle action finished");
+        instance
+    }
+
+    /// Admits `method` from the running instance and holds it before the write gate, inside the
+    /// gateway read. Runs `action` while it is held, then releases the call and returns its result.
+    fn held_call_then(
+        h: &Harness,
+        vault: &Vault,
+        method: &str,
+        args: Value,
+        action: impl FnOnce(&Host, &Activation),
+    ) -> Result<Value, HostError> {
+        let instance = running_instance(h);
+        let broker = broker_of(h);
+        broker.set_phase(instance, CallPhase::Action);
+        let (pause, handle) = pause_pair();
+        *vault.pause_next_gateways.lock().unwrap() = Some(pause);
+        let (result_tx, result_rx) = mpsc::channel();
+        let method = method.to_owned();
+        thread::spawn(move || {
+            let _ = result_tx.send(broker.call(&plugin_ctx(instance), &method, args));
+        });
+        handle
+            .admitted
+            .recv_timeout(HARNESS_TIMEOUT)
+            .expect("the call was admitted");
+        action(h.host.as_ref(), &h.activation);
+        handle.release.send(()).unwrap();
+        result_rx
+            .recv_timeout(HARNESS_TIMEOUT)
+            .expect("the held call finished")
+    }
+
+    #[test]
+    fn disabling_waits_for_an_admitted_write_and_leaves_no_live_set() {
+        let (h, vault) = phone_harness();
+        let old = race_write_against(
+            &h,
+            &vault,
+            "phone.rules.set",
+            set_args(),
+            |host, activation| {
+                host.set_enabled(activation, PLUGIN, false).unwrap();
+            },
+        );
+        assert!(vault.live_sets().is_empty());
+        let stale = broker_of(&h)
+            .call(
+                &plugin_ctx(old),
+                "phone.rules.clear",
+                json!({ "gatewayId": "gw-a" }),
+            )
+            .unwrap_err();
+        assert_eq!(stale.code, HostErrorCode::Stale);
+
+        h.host.set_enabled(&h.activation, PLUGIN, true).unwrap();
+        let replacement = running_instance(&h);
+        let broker = broker_of(&h);
+        broker.set_phase(replacement, CallPhase::Action);
+        broker
+            .call(&plugin_ctx(replacement), "phone.rules.set", set_args())
+            .unwrap();
+        assert_eq!(
+            vault.live_sets(),
+            vec![("gw-a".to_owned(), PLUGIN.to_owned())],
+            "the replacement instance's write survives"
+        );
+    }
+
+    #[test]
+    fn removing_waits_for_an_admitted_write_and_a_replacement_write_survives() {
+        let (h, vault) = phone_harness();
+        let old = race_write_against(
+            &h,
+            &vault,
+            "phone.rules.set",
+            set_args(),
+            |host, activation| {
+                host.remove(activation, PLUGIN).unwrap();
+            },
+        );
+        assert!(vault.live_sets().is_empty());
+        let stale = broker_of(&h)
+            .call(
+                &plugin_ctx(old),
+                "phone.rules.clear",
+                json!({ "gatewayId": "gw-a" }),
+            )
+            .unwrap_err();
+        assert_eq!(stale.code, HostErrorCode::Stale);
+
+        install_with(&h, MAIN_JS, r#"["phone:rules"]"#);
+        let replacement = running_instance(&h);
+        let broker = broker_of(&h);
+        broker.set_phase(replacement, CallPhase::Action);
+        broker
+            .call(&plugin_ctx(replacement), "phone.rules.set", set_args())
+            .unwrap();
+        assert_eq!(
+            vault.live_sets(),
+            vec![("gw-a".to_owned(), PLUGIN.to_owned())]
+        );
+    }
+
+    #[test]
+    fn an_update_that_drops_phone_rules_waits_for_an_admitted_write_and_leaves_no_live_set() {
+        let (h, vault) = phone_harness();
+        let approval = approved_package(&h, MAIN_JS, "[]");
+        race_write_against(&h, &vault, "phone.rules.set", set_args(), move |host, _| {
+            host.commit_install(approval).unwrap();
+        });
+        assert!(vault.live_sets().is_empty());
+    }
+
+    #[test]
+    fn a_write_held_past_admission_cannot_land_after_its_instance_is_retired() {
+        let (h, vault) = phone_harness();
+        let result = held_call_then(
+            &h,
+            &vault,
+            "phone.rules.set",
+            set_args(),
+            |host, activation| {
+                host.set_enabled(activation, PLUGIN, false).unwrap();
+            },
+        );
+        assert_eq!(result.unwrap_err().code, HostErrorCode::Stale);
+        assert_eq!(
+            vault.writes(),
+            0,
+            "the check under the gate refused the write"
+        );
+        assert!(vault.live_sets().is_empty());
+    }
+
+    #[test]
+    fn a_held_clear_cannot_withdraw_a_replacement_instances_set() {
+        let (h, vault) = phone_harness();
+        let result = held_call_then(
+            &h,
+            &vault,
+            "phone.rules.clear",
+            json!({ "gatewayId": "gw-a" }),
+            |host, activation| {
+                host.set_enabled(activation, PLUGIN, false).unwrap();
+                host.set_enabled(activation, PLUGIN, true).unwrap();
+                let replacement = running_instance_of(host);
+                let broker = broker_of_host(host);
+                broker.set_phase(replacement, CallPhase::Action);
+                broker
+                    .call(&plugin_ctx(replacement), "phone.rules.set", set_args())
+                    .unwrap();
+            },
+        );
+        assert_eq!(result.unwrap_err().code, HostErrorCode::Stale);
+        assert_eq!(
+            vault.live_sets(),
+            vec![("gw-a".to_owned(), PLUGIN.to_owned())]
+        );
+        assert_eq!(vault.writes(), 1);
+    }
+
+    #[test]
+    fn a_panicking_action_returns_the_phase_to_render() {
+        let h = harness();
+        install(&h);
+        let running = match h.host.lock().slots.get(PLUGIN) {
+            Some(Slot::Running(running)) => running.clone(),
+            _ => panic!("plugin is not running"),
+        };
+        let broker = broker_of(&h);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_turn(&broker, &running, CallPhase::Action, || -> () {
+                panic!("the guest unwound")
+            })
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(broker.phase_of(running.instance), Some(CallPhase::Render));
+    }
+
+    #[test]
+    fn disabling_a_plugin_withdraws_its_rule_sets() {
+        let (h, vault) = phone_harness();
+        assert_eq!(vault.calls(), 0, "installing with phone:rules keeps sets");
+        h.host.set_enabled(&h.activation, PLUGIN, false).unwrap();
+        assert_eq!(vault.calls(), 1);
+    }
+
+    #[test]
+    fn removing_a_plugin_withdraws_its_rule_sets() {
+        let (h, vault) = phone_harness();
+        h.host.remove(&h.activation, PLUGIN).unwrap();
+        assert_eq!(vault.calls(), 1);
+    }
+
+    #[test]
+    fn a_failed_withdrawal_does_not_fail_the_action_and_stays_due_until_one_attempt_completes() {
+        let (h, vault) = phone_harness();
+        vault.seed("gw-a", PLUGIN, night_set());
+        vault.set_failing(true);
+        h.host
+            .set_enabled(&h.activation, PLUGIN, false)
+            .expect("disabling still completes while the vault refuses");
+        assert_eq!(vault.calls(), 1);
+        assert!(h.host.lock().phone_due);
+
+        h.host.list(&h.activation).unwrap();
+        assert_eq!(vault.calls(), 2, "the next attempt runs and fails again");
+        assert!(h.host.lock().phone_due);
+
+        vault.set_failing(false);
+        h.host.list(&h.activation).unwrap();
+        assert_eq!(vault.calls(), 3, "the attempt that succeeds");
+        assert!(vault.live_sets().is_empty());
+        assert!(
+            !h.host.lock().phone_due,
+            "one clean attempt clears the flag"
+        );
+
+        h.host.list(&h.activation).unwrap();
+        assert_eq!(vault.calls(), 3, "nothing is due once an attempt completes");
+    }
+
+    #[test]
+    fn a_due_withdrawal_is_retried_by_the_settings_read() {
+        let (h, vault) = phone_harness();
+        vault.seed("gw-a", "com.example.gone", night_set());
+        h.host.retire();
+        h.host.phone_rules(&h.activation).unwrap();
+        assert_eq!(vault.calls(), 1);
+        assert!(vault.live_sets().is_empty());
+        assert!(!h.host.lock().phone_due);
+    }
+
+    #[test]
+    fn a_due_withdrawal_is_retried_by_a_lifecycle_mutation() {
+        let (h, vault) = phone_harness();
+        vault.seed("gw-a", "com.example.gone", night_set());
+        h.host.retire();
+        h.host.reload(&h.activation, PLUGIN).unwrap();
+        assert_eq!(vault.calls(), 1);
+        assert!(vault.live_sets().is_empty());
+    }
+
+    #[test]
+    fn a_host_built_by_an_admission_defers_reconciliation_to_a_later_entry_point() {
+        let (h, vault) = phone_harness();
+        vault.seed("gw-a", "com.example.gone", night_set());
+        h.host.retire();
+        let _ = h.host.render(&h.activation, PLUGIN, view(None));
+        assert_eq!(vault.calls(), 0, "admission does not reconcile");
+        assert!(h.host.lock().phone_due);
+        h.host.list(&h.activation).unwrap();
+        assert_eq!(vault.calls(), 1);
+    }
+
+    #[test]
+    fn a_set_for_a_removed_plugin_is_withdrawn_when_the_host_loads() {
+        let (h, vault) = phone_harness();
+        vault.seed("gw-a", "com.example.gone", night_set());
+        h.host.retire();
+        h.host.list(&h.activation).unwrap();
+        assert_eq!(vault.calls(), 1);
+        assert!(vault.live_sets().is_empty());
+    }
+
+    #[test]
+    fn a_set_on_a_gateway_that_is_gone_is_withdrawn_when_the_host_loads() {
+        let (h, vault) = phone_harness();
+        vault.seed("gw-gone", PLUGIN, night_set());
+        h.host.retire();
+        h.host.list(&h.activation).unwrap();
+        assert_eq!(
+            vault.withdrawn(),
+            vec![("gw-gone".to_owned(), PLUGIN.to_owned())]
+        );
+        assert!(vault.live_sets().is_empty());
+    }
+
+    #[test]
+    fn an_enabled_granted_plugins_set_is_left_alone_when_the_host_loads() {
+        let (h, vault) = phone_harness();
+        vault.seed("gw-a", PLUGIN, night_set());
+        h.host.retire();
+        h.host.list(&h.activation).unwrap();
+        assert_eq!(vault.calls(), 0);
+        assert!(vault.withdrawn().is_empty());
+        assert_eq!(
+            vault.live_sets(),
+            vec![("gw-a".to_owned(), PLUGIN.to_owned())]
+        );
+    }
+
+    #[test]
+    fn enabling_is_refused_while_an_old_withdrawal_still_fails() {
+        let (h, vault) = phone_harness();
+        vault.seed("gw-a", PLUGIN, night_set());
+        vault.set_failing(true);
+        h.host
+            .set_enabled(&h.activation, PLUGIN, false)
+            .expect("disabling completes");
+        let error = h.host.set_enabled(&h.activation, PLUGIN, true).unwrap_err();
+        assert_eq!(error.code, "plugin-phone-rules-pending");
+        assert!(!h
+            .host
+            .lock()
+            .enabled_ids()
+            .unwrap()
+            .contains(&PLUGIN.to_owned()));
+        assert_eq!(
+            vault.live_sets(),
+            vec![("gw-a".to_owned(), PLUGIN.to_owned())]
+        );
+    }
+
+    #[test]
+    fn enabling_withdraws_the_old_set_first_once_the_vault_recovers() {
+        let (h, vault) = phone_harness();
+        vault.seed("gw-a", PLUGIN, night_set());
+        vault.set_failing(true);
+        h.host
+            .set_enabled(&h.activation, PLUGIN, false)
+            .expect("disabling completes");
+        assert!(h.host.set_enabled(&h.activation, PLUGIN, true).is_err());
+        vault.set_failing(false);
+        h.host.set_enabled(&h.activation, PLUGIN, true).unwrap();
+        assert!(vault.live_sets().is_empty());
+        assert!(matches!(
+            h.host.lock().slots.get(PLUGIN),
+            Some(Slot::Running(_))
+        ));
+    }
+
+    #[test]
+    fn an_update_of_an_enabled_granted_plugin_is_not_refused_and_keeps_its_set() {
+        let (h, vault) = phone_harness();
+        vault.seed("gw-a", PLUGIN, night_set());
+        install_with(&h, MAIN_JS, r#"["phone:rules","storage"]"#);
+        assert_eq!(vault.calls(), 0);
+        assert_eq!(
+            vault.live_sets(),
+            vec![("gw-a".to_owned(), PLUGIN.to_owned())]
+        );
+    }
+
+    /// Secrets whose grant reads can be made to fail, as a credential store does when unavailable.
+    struct FlakySecrets {
+        inner: Arc<dyn SecretStore>,
+        failing: std::sync::atomic::AtomicBool,
+        /// Grant reads that fail before the others do, counted down one per read.
+        failing_gets: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FlakySecrets {
+        fn fail_next_gets(&self, count: usize) {
+            self.failing_gets
+                .store(count, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl SecretStore for FlakySecrets {
+        fn get(&self, account: &str) -> BridgeResult<Option<zeroize::Zeroizing<Vec<u8>>>> {
+            if account.starts_with("plugins.grant.v1.") {
+                let budget = self.failing_gets.load(std::sync::atomic::Ordering::SeqCst);
+                let counted_down = budget > 0;
+                if counted_down {
+                    self.failing_gets
+                        .store(budget - 1, std::sync::atomic::Ordering::SeqCst);
+                }
+                if counted_down || self.failing.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(BridgeError::new(
+                        "secure-store-unavailable",
+                        "The credential store is unavailable.",
+                    ));
+                }
+            }
+            self.inner.get(account)
+        }
+
+        fn set(&self, account: &str, secret: &[u8]) -> BridgeResult<()> {
+            self.inner.set(account, secret)
+        }
+    }
+
+    #[test]
+    fn an_unreadable_grant_keeps_the_set_and_leaves_reconciliation_due() {
+        let (h, vault) = phone_harness();
+        vault.seed("gw-a", PLUGIN, night_set());
+        h.host.retire();
+        let flaky = Arc::new(FlakySecrets {
+            inner: Arc::clone(&h.activation.secrets),
+            failing: std::sync::atomic::AtomicBool::new(false),
+            failing_gets: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let grants = Activation {
+            secrets: flaky.clone(),
+            ..h.activation.clone()
+        };
+        // The host is built while the grant store reads, then its grant reads start to fail.
+        h.host.list(&grants).unwrap();
+        flaky
+            .failing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        h.host.lock().phone_due = true;
+        h.host.list(&grants).unwrap();
+        assert!(
+            h.host.lock().phone_due,
+            "an unreadable grant is not a revocation"
+        );
+        assert_eq!(vault.calls(), 0);
+        assert_eq!(
+            vault.live_sets(),
+            vec![("gw-a".to_owned(), PLUGIN.to_owned())]
+        );
+
+        flaky
+            .failing
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        h.host.list(&grants).unwrap();
+        assert!(!h.host.lock().phone_due);
+        assert_eq!(
+            vault.calls(),
+            0,
+            "nothing is withdrawn once the lookup works"
+        );
+        assert_eq!(
+            vault.live_sets(),
+            vec![("gw-a".to_owned(), PLUGIN.to_owned())]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_remove_that_fails_after_its_index_write_still_settles_and_returns_the_store_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let (h, vault) = phone_harness();
+        // The store renames the plugin folder into `.staging` after it writes the index. A read-only
+        // staging folder makes that rename fail, so the remove fails after its index write.
+        let staging = h
+            .activation
+            .plugins_root
+            .join(binding_key(&h.session))
+            .join(".staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let outcome = Arc::new(Mutex::new(None));
+        let recorded = Arc::clone(&outcome);
+        race_write_against(
+            &h,
+            &vault,
+            "phone.rules.set",
+            set_args(),
+            move |host, activation| {
+                let error = host.remove(activation, PLUGIN).unwrap_err();
+                *recorded.lock().unwrap() = Some(error.code.to_string());
+            },
+        );
+        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(outcome.lock().unwrap().as_deref(), Some("plugin-storage"));
+        assert!(
+            vault.live_sets().is_empty(),
+            "no live set survives the failed remove"
+        );
+        assert!(h.host.lock().phone_due);
+
+        h.host.list(&h.activation).unwrap();
+        assert!(!h.host.lock().phone_due);
+        assert!(vault.live_sets().is_empty());
+    }
+
+    /// Admits the approval for installing the plugin with `main` and `permissions`, without committing.
+    fn approved_package(h: &Harness, main: &str, permissions: &str) -> AuthorizedInstall {
+        approved_package_version(h, "1.0.0", main, permissions)
+    }
+
+    fn approved_package_version(
+        h: &Harness,
+        version: &str,
+        main: &str,
+        permissions: &str,
+    ) -> AuthorizedInstall {
         let package = h.fixture.dir.path().join("package.zip");
         let manifest = format!(
-            r#"{{"id":"com.example.race","name":"Race","version":"1.0.0","apiVersion":1,"main":"main.js","permissions":{permissions},"origins":[],"contributes":{{"views":[{{"id":"inbox","title":"Inbox"}}],"messageActions":[{{"id":"translate","title":"Translate"}}]}}}}"#
+            r#"{{"id":"com.example.race","name":"Race","version":"{version}","apiVersion":1,"main":"main.js","permissions":{permissions},"origins":[],"contributes":{{"views":[{{"id":"inbox","title":"Inbox"}}],"messageActions":[{{"id":"translate","title":"Translate"}}]}}}}"#
         );
         let bytes = plugin_zip_manifest(&manifest, main);
         write_signed_zip(&package, &bytes, 1);
@@ -2825,7 +4111,1092 @@ peppy.register({
             .host
             .preview(&h.activation, ticket, &package, true)
             .unwrap();
-        h.host.install(&h.activation, &preview.preview_id).unwrap();
+        h.host
+            .prepare_install(&h.activation, &preview.preview_id)
+            .unwrap()
+            .resolve_confirmation(true)
+            .unwrap()
+    }
+
+    /// A harness with a phone vault and no installed plugin, for developer-folder installs.
+    fn developer_phone_harness() -> (Harness, Arc<Vault>) {
+        let h = harness();
+        let vault = Arc::new(Vault::with_gateway("gw-a"));
+        h.host.set_test_phone(vault.clone());
+        (h, vault)
+    }
+
+    /// Switches developer folders on and previews an unsigned developer folder with `permissions`.
+    fn developer_preview(h: &Harness, permissions: &str) -> InstallPreview {
+        let setting = h.host.developer_setting_ticket(&h.activation).unwrap();
+        assert!(h.host.finish_developer_enable(setting, true).unwrap());
+        let folder = h.fixture.dir.path().join("developer");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("peppy-plugin.json"),
+            format!(r#"{{"id":"com.example.race","name":"Race","version":"1.0.0","apiVersion":1,"main":"main.js","permissions":{permissions},"origins":[],"contributes":{{"views":[{{"id":"inbox","title":"Inbox"}}],"messageActions":[{{"id":"translate","title":"Translate"}}]}}}}"#),
+        )
+        .unwrap();
+        std::fs::write(folder.join("main.js"), MAIN_JS).unwrap();
+        let ticket = h.host.developer_picker_ticket(&h.activation).unwrap();
+        h.host
+            .preview_developer_folder(&h.activation, ticket, &folder)
+            .unwrap()
+    }
+
+    /// Switches developer folders on and installs an unsigned developer folder with `permissions`.
+    fn developer_install(h: &Harness, permissions: &str) {
+        let preview = developer_preview(h, permissions);
+        let approval = h
+            .host
+            .prepare_install(&h.activation, &preview.preview_id)
+            .unwrap()
+            .resolve_confirmation(true)
+            .unwrap();
+        h.host.commit_install(approval).unwrap();
+    }
+
+    #[test]
+    fn switching_developer_folders_off_withdraws_the_phone_rules_of_developer_plugins() {
+        let (h, vault) = developer_phone_harness();
+        developer_install(&h, r#"["phone:rules","phone:sends","messages:read:all"]"#);
+        vault.seed("gw-a", PLUGIN, night_set());
+        h.host.disable_developer_folders(&h.activation).unwrap();
+        assert_eq!(
+            vault.calls(),
+            1,
+            "every developer-folder plugin loses its authority at once"
+        );
+        assert!(vault.live_sets().is_empty());
+        assert!(!h.host.lock().phone_due);
+    }
+
+    #[test]
+    fn switching_developer_folders_on_withdraws_a_live_set_the_grant_does_not_cover() {
+        let (h, vault) = developer_phone_harness();
+        developer_install(&h, r#"["phone:rules"]"#);
+        h.host.disable_developer_folders(&h.activation).unwrap();
+        // A set left behind while the switch was off must be decided again when the switch is turned on.
+        // A set that holds sends needs phone:sends, which this grant lacks.
+        vault.seed("gw-a", PLUGIN, holding_set());
+        let setting = h.host.developer_setting_ticket(&h.activation).unwrap();
+        assert!(h.host.finish_developer_enable(setting, true).unwrap());
+        assert_eq!(
+            vault.withdrawn(),
+            vec![("gw-a".to_owned(), PLUGIN.to_owned())],
+            "the regrant check withdraws what the approved grant does not cover"
+        );
+        assert!(vault.live_sets().is_empty());
+    }
+
+    #[test]
+    fn switching_developer_folders_on_keeps_a_live_set_the_grant_covers() {
+        let (h, vault) = developer_phone_harness();
+        developer_install(&h, r#"["phone:rules","phone:sends","messages:read:all"]"#);
+        h.host.disable_developer_folders(&h.activation).unwrap();
+        vault.seed("gw-a", PLUGIN, night_set());
+        let calls = vault.calls();
+        let setting = h.host.developer_setting_ticket(&h.activation).unwrap();
+        assert!(h.host.finish_developer_enable(setting, true).unwrap());
+        assert_eq!(vault.calls(), calls, "a covered set is kept");
+        assert_eq!(
+            vault.live_sets(),
+            vec![("gw-a".to_owned(), PLUGIN.to_owned())]
+        );
+    }
+
+    #[test]
+    fn reloading_a_plugin_arms_reconciliation_for_the_instance_it_retires() {
+        let (h, _vault) = phone_harness();
+        install_with(&h, MAIN_JS, r#"["phone:rules"]"#);
+        h.host.list(&h.activation).unwrap();
+        assert!(!h.host.lock().phone_due, "the list settles the host");
+        h.host.reload(&h.activation, PLUGIN).unwrap();
+        assert!(
+            h.host.lock().phone_due,
+            "the retired instance's sets are owed a settlement"
+        );
+    }
+
+    #[test]
+    fn a_grant_change_that_drops_phone_rules_withdraws_all_on_reinstall() {
+        let (h, vault) = phone_harness();
+        install_with(&h, MAIN_JS, "[]");
+        assert_eq!(vault.calls(), 1);
+    }
+
+    /// A vault read that can fail, and can retire the host or cancel the session from inside the read,
+    /// as a teardown overlapping the read would.
+    struct Probe {
+        host: Weak<Host>,
+        session: Arc<Session>,
+        free_reads: Mutex<Vec<bool>>,
+        retire_on_read: std::sync::atomic::AtomicBool,
+        cancel_on_read: std::sync::atomic::AtomicBool,
+        fail_reads: std::sync::atomic::AtomicBool,
+    }
+
+    impl Probe {
+        fn for_harness(h: &Harness) -> Self {
+            Self {
+                host: Arc::downgrade(&h.host),
+                session: Arc::clone(&h.session),
+                free_reads: Mutex::new(Vec::new()),
+                retire_on_read: std::sync::atomic::AtomicBool::new(false),
+                cancel_on_read: std::sync::atomic::AtomicBool::new(false),
+                fail_reads: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+
+        fn read(&self) -> Result<(), peppy_plugin_api::HostError> {
+            if let Some(host) = self.host.upgrade() {
+                let free = host.state.try_lock().is_ok();
+                self.free_reads.lock().unwrap().push(free);
+                if free
+                    && self
+                        .retire_on_read
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    host.retire();
+                }
+            }
+            if self
+                .cancel_on_read
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                self.session.cancel.cancel();
+            }
+            if self.fail_reads.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(peppy_plugin_api::HostError {
+                    code: peppy_plugin_api::HostErrorCode::Unavailable,
+                    message: "locked".to_owned(),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    impl PhoneRulesPort for Probe {
+        fn gateways(&self) -> Result<Vec<phone::Gateway>, peppy_plugin_api::HostError> {
+            self.read()?;
+            Ok(vec![phone::Gateway {
+                id: "gw-a".to_owned(),
+                label: None,
+            }])
+        }
+
+        fn stored(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<phone::StoredRules>, peppy_plugin_api::HostError> {
+            self.read()?;
+            Ok(None)
+        }
+
+        fn write(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &peppy_phone_rules::RuleSet,
+        ) -> Result<bool, peppy_plugin_api::HostError> {
+            Ok(true)
+        }
+
+        fn withdraw(&self, _: &str, _: &str) -> Result<bool, peppy_plugin_api::HostError> {
+            Ok(true)
+        }
+
+        fn withdraw_everywhere(&self, _: &str) -> Result<u32, peppy_plugin_api::HostError> {
+            Ok(0)
+        }
+
+        fn written(&self) -> Result<Vec<(String, String)>, peppy_plugin_api::HostError> {
+            Ok(Vec::new())
+        }
+
+        fn matches(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&phone::MatchCursor>,
+            _: u32,
+        ) -> Result<Vec<phone::MatchRow>, peppy_plugin_api::HostError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn phone_rules_reads_the_vault_outside_the_host_lock() {
+        let h = harness();
+        install(&h);
+        let probe = Arc::new(Probe::for_harness(&h));
+        h.host.set_test_phone(probe.clone());
+        h.host.phone_rules(&h.activation).unwrap();
+        let free = probe.free_reads.lock().unwrap().clone();
+        assert!(!free.is_empty());
+        assert!(free.iter().all(|free| *free));
+    }
+
+    #[test]
+    fn a_phone_rules_read_that_straddles_a_teardown_is_stale() {
+        let h = harness();
+        install(&h);
+        let probe = Arc::new(Probe::for_harness(&h));
+        probe
+            .retire_on_read
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        h.host.set_test_phone(probe.clone());
+        assert_eq!(
+            h.host.phone_rules(&h.activation).unwrap_err().code,
+            "plugin-stale"
+        );
+    }
+
+    #[test]
+    fn a_vault_error_overlapping_a_teardown_is_stale() {
+        let h = harness();
+        install(&h);
+        let probe = Arc::new(Probe::for_harness(&h));
+        probe
+            .retire_on_read
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        probe
+            .fail_reads
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        h.host.set_test_phone(probe.clone());
+        assert_eq!(
+            h.host.phone_rules(&h.activation).unwrap_err().code,
+            "plugin-stale"
+        );
+    }
+
+    #[test]
+    fn a_session_cancelled_before_the_fence_trips_is_stale() {
+        let h = harness();
+        install(&h);
+        let probe = Arc::new(Probe::for_harness(&h));
+        probe
+            .cancel_on_read
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        h.host.set_test_phone(probe.clone());
+        assert_eq!(
+            h.host.phone_rules(&h.activation).unwrap_err().code,
+            "plugin-stale"
+        );
+    }
+
+    /// The first file called `name` under `folder`, searching subfolders.
+    #[cfg(unix)]
+    fn find_named_file(folder: &std::path::Path, name: &str) -> std::path::PathBuf {
+        let mut pending = vec![folder.to_path_buf()];
+        while let Some(current) = pending.pop() {
+            for entry in std::fs::read_dir(&current).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.file_name().is_some_and(|file| file == name) {
+                    return path;
+                }
+            }
+        }
+        panic!("no {name} under {}", folder.display());
+    }
+
+    fn gates_of(h: &Harness) -> Arc<phone::PhoneWriteGates> {
+        Arc::clone(&h.host.lock().phone_gates)
+    }
+
+    #[test]
+    fn a_mutation_that_retires_then_fails_is_settled_and_reports_its_own_error() {
+        let (h, vault) = phone_harness();
+        vault.seed("gw-a", PLUGIN, night_set());
+        let gates = gates_of(&h);
+        let before = gates.arrivals_for(PLUGIN);
+        let result = {
+            let mut state = h.host.lock();
+            state.registry_mutation::<()>(PLUGIN, |store, retire| {
+                retire();
+                store.set_enabled(PLUGIN, false)?;
+                Err(peppy_plugin_package::PackageError::Invalid(
+                    "sentinel".to_owned(),
+                ))
+            })
+        };
+        assert_eq!(result.unwrap_err().code, "plugin-invalid-package");
+        assert!(
+            vault.live_sets().is_empty(),
+            "the disabled plugin's set is withdrawn"
+        );
+        assert!(
+            gates.arrivals_for(PLUGIN) > before,
+            "the gate was taken after retirement"
+        );
+        assert!(h.host.lock().phone_due);
+    }
+
+    #[test]
+    fn a_mutation_that_retires_then_panics_is_settled_and_its_panic_resumes() {
+        let (h, vault) = phone_harness();
+        vault.seed("gw-a", PLUGIN, night_set());
+        let gates = gates_of(&h);
+        let before = gates.arrivals_for(PLUGIN);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut state = h.host.lock();
+            state.registry_mutation::<()>(PLUGIN, |store, retire| {
+                retire();
+                store.set_enabled(PLUGIN, false).unwrap();
+                panic!("the store unwound");
+            })
+        }));
+        let payload = unwound.expect_err("the original unwind resumes");
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"the store unwound"));
+        assert!(vault.live_sets().is_empty());
+        assert!(
+            gates.arrivals_for(PLUGIN) > before,
+            "the gate was taken after retirement"
+        );
+        assert!(h.host.lock().phone_due);
+    }
+
+    #[test]
+    fn a_mutation_that_fails_before_retiring_keeps_an_authorized_set() {
+        let (h, vault) = phone_harness();
+        vault.seed("gw-a", PLUGIN, night_set());
+        let gates = gates_of(&h);
+        let before = gates.arrivals_for(PLUGIN);
+        let result = h.host.lock().registry_mutation::<()>(PLUGIN, |_, _| {
+            Err(peppy_plugin_package::PackageError::Invalid(
+                "early".to_owned(),
+            ))
+        });
+        assert_eq!(result.unwrap_err().code, "plugin-invalid-package");
+        assert_eq!(
+            vault.live_sets(),
+            vec![("gw-a".to_owned(), PLUGIN.to_owned())]
+        );
+        assert_eq!(
+            gates.arrivals_for(PLUGIN),
+            before,
+            "nothing retired, nothing settles"
+        );
+        assert!(matches!(
+            h.host.lock().slots.get(PLUGIN),
+            Some(Slot::Running(_))
+        ));
+        assert!(h.host.lock().phone_due);
+    }
+
+    #[test]
+    fn a_disable_is_held_at_the_gate_until_the_gate_is_released() {
+        let (h, vault) = phone_harness();
+        let gates = gates_of(&h);
+        let gate = gates.gate_for_test(PLUGIN);
+        let held = gate.lock().unwrap_or_else(PoisonError::into_inner);
+        let (arrivals_tx, arrivals_rx) = mpsc::channel();
+        gates.watch_arrivals(arrivals_tx);
+        let (released_tx, released_rx) = mpsc::channel::<()>();
+        let gate_was_unavailable = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let recorded = Arc::clone(&gate_was_unavailable);
+        gates.watch_inside(move |inside: &Mutex<()>| {
+            // Only after the test has released its own guard is the witness meaningful.
+            let _ = released_rx.recv_timeout(HARNESS_TIMEOUT);
+            recorded.store(
+                inside.try_lock().is_err(),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        });
+        let (done_tx, done_rx) = mpsc::channel();
+        let host = Arc::clone(&h.host);
+        let activation = h.activation.clone();
+        thread::spawn(move || {
+            let _ = done_tx.send(host.set_enabled(&activation, PLUGIN, false).is_ok());
+        });
+        assert_eq!(
+            arrivals_rx
+                .recv_timeout(HARNESS_TIMEOUT)
+                .expect("the disable reached its gate"),
+            PLUGIN
+        );
+        assert_eq!(vault.calls(), 0, "the held gate keeps the withdrawal back");
+        assert!(
+            done_rx.try_recv().is_err(),
+            "the disable waits while the gate is held"
+        );
+        drop(held);
+        released_tx.send(()).unwrap();
+        assert!(done_rx
+            .recv_timeout(HARNESS_TIMEOUT)
+            .expect("the disable finished after release"));
+        assert_eq!(vault.calls(), 1);
+        assert!(
+            gate_was_unavailable.load(std::sync::atomic::Ordering::SeqCst),
+            "inside the gated call the gate's own mutex is held"
+        );
+    }
+
+    #[test]
+    fn a_cancellation_that_lands_while_a_write_is_queued_at_the_gate_is_refused_under_it() {
+        let (h, vault) = phone_harness();
+        let gates = gates_of(&h);
+        let instance = running_instance(&h);
+        let broker = broker_of(&h);
+        broker.set_phase(instance, CallPhase::Action);
+        let gate = gates.gate_for_test(PLUGIN);
+        let held = gate.lock().unwrap_or_else(PoisonError::into_inner);
+        let (arrivals_tx, arrivals_rx) = mpsc::channel();
+        gates.watch_arrivals(arrivals_tx);
+        let (write_tx, write_rx) = mpsc::channel();
+        let writing = Arc::clone(&broker);
+        thread::spawn(move || {
+            let _ =
+                write_tx.send(writing.call(&plugin_ctx(instance), "phone.rules.set", set_args()));
+        });
+        assert_eq!(
+            arrivals_rx
+                .recv_timeout(HARNESS_TIMEOUT)
+                .expect("the write queued at the gate"),
+            PLUGIN
+        );
+        h.host.retire();
+        drop(held);
+        let result = write_rx
+            .recv_timeout(HARNESS_TIMEOUT)
+            .expect("the write finished");
+        assert_eq!(result.unwrap_err().code, HostErrorCode::Stale);
+        assert_eq!(
+            vault.writes(),
+            0,
+            "the check under the gate refused the write"
+        );
+        assert!(vault.live_sets().is_empty());
+    }
+
+    #[test]
+    fn a_due_withdrawal_is_retried_by_the_guarded_mutation_of_a_ticket_prepared_earlier() {
+        let (h, vault) = phone_harness();
+        vault.seed("gw-a", "com.example.gone", night_set());
+        vault.set_failing(true);
+        h.host.lock().phone_due = true;
+        let approval = approved_package(&h, MAIN_JS, r#"["phone:rules"]"#);
+        assert!(h.host.lock().phone_due, "the ticket's own pass failed too");
+        vault.set_failing(false);
+        h.host.commit_install(approval).unwrap();
+        assert!(!vault
+            .live_sets()
+            .iter()
+            .any(|(_, plugin)| plugin == "com.example.gone"));
+    }
+
+    #[test]
+    fn an_undecodable_set_is_kept_with_all_three_phone_permissions() {
+        let (h, vault) = phone_harness();
+        install_with(
+            &h,
+            MAIN_JS,
+            r#"["phone:rules","phone:sends","messages:read:all"]"#,
+        );
+        vault.seed_inert("gw-a", PLUGIN);
+        h.host.retire();
+        h.host.list(&h.activation).unwrap();
+        assert_eq!(vault.calls(), 0);
+        assert_eq!(
+            vault.live_sets(),
+            vec![("gw-a".to_owned(), PLUGIN.to_owned())]
+        );
+    }
+
+    #[test]
+    fn an_undecodable_set_is_withdrawn_when_the_grant_lacks_phone_sends_without_any_update() {
+        let (h, vault) = phone_harness();
+        vault.seed_inert("gw-a", PLUGIN);
+        h.host.retire();
+        h.host.list(&h.activation).unwrap();
+        assert_eq!(
+            vault.withdrawn(),
+            vec![("gw-a".to_owned(), PLUGIN.to_owned())]
+        );
+        assert!(vault.live_sets().is_empty());
+    }
+
+    #[test]
+    fn an_update_that_fails_before_committing_leaves_an_all_three_set_in_place() {
+        let (h, vault) = phone_harness();
+        install_with(
+            &h,
+            MAIN_JS,
+            r#"["phone:rules","phone:sends","messages:read:all"]"#,
+        );
+        vault.seed_inert("gw-a", PLUGIN);
+        let result = h.host.lock().registry_mutation::<()>(PLUGIN, |_, retire| {
+            retire();
+            Err(peppy_plugin_package::PackageError::Invalid(
+                "no commit".to_owned(),
+            ))
+        });
+        assert_eq!(result.unwrap_err().code, "plugin-invalid-package");
+        assert_eq!(vault.calls(), 0);
+        assert_eq!(
+            vault.live_sets(),
+            vec![("gw-a".to_owned(), PLUGIN.to_owned())]
+        );
+    }
+
+    #[test]
+    fn an_update_that_commits_without_phone_sends_is_withdrawn_by_the_next_due_sweep() {
+        let (h, vault) = phone_harness();
+        install_with(
+            &h,
+            MAIN_JS,
+            r#"["phone:rules","phone:sends","messages:read:all"]"#,
+        );
+        vault.seed_inert("gw-a", PLUGIN);
+        vault.set_failing(true);
+        install_with(&h, MAIN_JS, r#"["phone:rules","messages:read:all"]"#);
+        assert!(
+            h.host.lock().phone_due,
+            "the failed withdrawal leaves a sweep due"
+        );
+        assert_eq!(
+            vault.live_sets(),
+            vec![("gw-a".to_owned(), PLUGIN.to_owned())]
+        );
+        vault.set_failing(false);
+        h.host.phone_rules(&h.activation).unwrap();
+        assert!(vault.live_sets().is_empty());
+    }
+
+    #[test]
+    fn an_unknown_approval_keeps_an_undecodable_set_and_leaves_reconciliation_due() {
+        let (h, vault) = phone_harness();
+        install_with(
+            &h,
+            MAIN_JS,
+            r#"["phone:rules","phone:sends","messages:read:all"]"#,
+        );
+        vault.seed_inert("gw-a", PLUGIN);
+        let (grants, flaky) = unreadable_grants(&h, false);
+        h.host.retire();
+        h.host.list(&grants).unwrap();
+        flaky
+            .failing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        h.host.lock().phone_due = true;
+        h.host.list(&grants).unwrap();
+        flaky
+            .failing
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            h.host.lock().phone_due,
+            "an unknown approval is not a revocation"
+        );
+        assert_eq!(vault.calls(), 0);
+        assert_eq!(
+            vault.live_sets(),
+            vec![("gw-a".to_owned(), PLUGIN.to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_known_debt_of_a_plugin_that_is_not_approved_is_withdrawn_without_gateway_or_body_reads() {
+        let (h, vault) = phone_harness();
+        h.host.set_enabled(&h.activation, PLUGIN, false).unwrap();
+        h.host.list(&h.activation).unwrap();
+        vault.seed("gw-a", PLUGIN, night_set());
+        vault.reset_reads();
+        h.host.lock().clear_before_regrant(PLUGIN).unwrap();
+        assert_eq!(vault.reads(), (0, 0), "no gateway and no stored-set read");
+        assert!(vault.live_sets().is_empty());
+        assert_eq!(
+            vault.withdrawn(),
+            vec![("gw-a".to_owned(), PLUGIN.to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_supporting_read_that_fails_after_the_scan_refuses_and_arms_reconciliation() {
+        let (h, vault) = phone_harness();
+        h.host.list(&h.activation).unwrap();
+        assert!(!h.host.lock().phone_due);
+        vault.seed("gw-a", PLUGIN, night_set());
+        vault.set_failing_stored(true);
+        let error = h.host.lock().clear_before_regrant(PLUGIN).unwrap_err();
+        assert_eq!(error.code, "plugin-phone-rules-pending");
+        assert!(
+            h.host.lock().phone_due,
+            "a refused regrant arms reconciliation"
+        );
+        assert_eq!(
+            vault.live_sets(),
+            vec![("gw-a".to_owned(), PLUGIN.to_owned())]
+        );
+        vault.set_failing_stored(false);
+    }
+
+    #[test]
+    fn a_failed_withdrawal_in_the_precheck_refuses_and_a_later_settings_read_retries_it() {
+        let (h, vault) = phone_harness();
+        h.host.set_enabled(&h.activation, PLUGIN, false).unwrap();
+        h.host.list(&h.activation).unwrap();
+        vault.seed("gw-a", PLUGIN, night_set());
+        vault.set_failing(true);
+        let error = h.host.set_enabled(&h.activation, PLUGIN, true).unwrap_err();
+        assert_eq!(error.code, "plugin-phone-rules-pending");
+        assert!(
+            h.host.lock().phone_due,
+            "a failed precheck withdrawal arms reconciliation"
+        );
+        vault.set_failing(false);
+        h.host.phone_rules(&h.activation).unwrap();
+        assert!(vault.live_sets().is_empty());
+    }
+
+    #[test]
+    fn the_failure_log_latch_is_cleared_only_by_a_complete_sweep() {
+        let (h, _vault) = phone_harness();
+        let mut state = h.host.lock();
+        assert!(state.record_phone_failure(), "the first failure is logged");
+        state.clear_before_regrant(PLUGIN).unwrap();
+        assert!(
+            !state.record_phone_failure(),
+            "a successful precheck does not clear the latch"
+        );
+        state.phone_sweep_completed();
+        assert!(state.record_phone_failure(), "a complete sweep clears it");
+    }
+
+    #[test]
+    fn an_early_scan_failure_of_a_reconciliation_sets_the_latch() {
+        let (h, vault) = phone_harness();
+        h.host.lock().phone_due = true;
+        vault.set_failing_written(true);
+        h.host.list(&h.activation).unwrap();
+        assert!(
+            !h.host.lock().record_phone_failure(),
+            "the failed scan was already logged"
+        );
+    }
+
+    #[test]
+    fn a_settlement_panic_does_not_replace_the_outcome_of_the_mutation() {
+        let (h, vault) = phone_harness();
+        vault.seed("gw-a", PLUGIN, night_set());
+        vault.set_panic_on_withdraw(true);
+        h.host
+            .set_enabled(&h.activation, PLUGIN, false)
+            .expect("the disable's own outcome stands");
+        vault.set_panic_on_withdraw(false);
+        assert!(h.host.lock().phone_due);
+        assert!(
+            !h.host.lock().record_phone_failure(),
+            "the caught settlement panic is already in the failure latch"
+        );
+        assert!(!h
+            .host
+            .lock()
+            .enabled_ids()
+            .unwrap()
+            .contains(&PLUGIN.to_owned()));
+    }
+
+    #[test]
+    fn a_store_panic_is_resumed_even_when_its_settlement_also_panics() {
+        let (h, vault) = phone_harness();
+        vault.seed("gw-a", PLUGIN, night_set());
+        vault.set_panic_on_withdraw(true);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut state = h.host.lock();
+            state.registry_mutation::<()>(PLUGIN, |store, retire| {
+                retire();
+                store.set_enabled(PLUGIN, false).unwrap();
+                panic!("the store unwound");
+            })
+        }));
+        vault.set_panic_on_withdraw(false);
+        let payload = unwound.expect_err("the store's unwind is resumed");
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"the store unwound"));
+        assert!(h.host.lock().phone_due);
+    }
+
+    #[test]
+    fn a_clear_held_in_its_gated_withdrawal_cannot_remove_a_replacement_instances_set() {
+        let (h, vault) = phone_harness();
+        vault.seed("gw-a", PLUGIN, night_set());
+        h.host.list(&h.activation).unwrap();
+        assert!(
+            !h.host.lock().phone_due,
+            "due is clean, so the reload below does not wait"
+        );
+        let gates = gates_of(&h);
+        let old = running_instance(&h);
+        let broker = broker_of(&h);
+        broker.set_phase(old, CallPhase::Action);
+        let (pause, handle) = pause_pair();
+        *vault.pause_next_withdraw.lock().unwrap() = Some(pause);
+        let (clear_tx, clear_rx) = mpsc::channel();
+        let clearing = Arc::clone(&broker);
+        thread::spawn(move || {
+            let _ = clear_tx.send(clearing.call(
+                &plugin_ctx(old),
+                "phone.rules.clear",
+                json!({ "gatewayId": "gw-a" }),
+            ));
+        });
+        handle
+            .admitted
+            .recv_timeout(HARNESS_TIMEOUT)
+            .expect("the clear is inside its gated withdrawal");
+        // The reload retires the old instance, then settles under the gate, so it waits behind the clear.
+        let (reload_arrivals_tx, reload_arrivals_rx) = mpsc::channel();
+        gates.watch_arrivals(reload_arrivals_tx);
+        let (reload_tx, reload_rx) = mpsc::channel();
+        let reloading = Arc::clone(&h.host);
+        let activation = h.activation.clone();
+        thread::spawn(move || {
+            let _ = reload_tx.send(reloading.reload(&activation, PLUGIN).is_ok());
+        });
+        assert_eq!(
+            reload_arrivals_rx
+                .recv_timeout(HARNESS_TIMEOUT)
+                .expect("the reload reached the gate"),
+            PLUGIN
+        );
+        assert!(
+            reload_rx.try_recv().is_err(),
+            "the reload waits while the clear holds the gate"
+        );
+        handle.release.send(()).unwrap();
+        let _ = clear_rx
+            .recv_timeout(HARNESS_TIMEOUT)
+            .expect("the clear finished");
+        assert!(reload_rx
+            .recv_timeout(HARNESS_TIMEOUT)
+            .expect("the reload finished"));
+        let replacement = running_instance(&h);
+        assert_ne!(old, replacement, "a new instance replaced the retired one");
+        broker.set_phase(replacement, CallPhase::Action);
+        let (write_tx, write_rx) = mpsc::channel();
+        let writing = Arc::clone(&broker);
+        thread::spawn(move || {
+            let _ = write_tx.send(writing.call(
+                &plugin_ctx(replacement),
+                "phone.rules.set",
+                set_args(),
+            ));
+        });
+        write_rx
+            .recv_timeout(HARNESS_TIMEOUT)
+            .expect("the replacement's write finished")
+            .unwrap();
+        assert_eq!(
+            vault.live_sets(),
+            vec![("gw-a".to_owned(), PLUGIN.to_owned())],
+            "the replacement's set survives the retired instance's clear"
+        );
+        assert_eq!(vault.writes(), 1);
+    }
+
+    #[test]
+    fn an_undecodable_set_is_withdrawn_when_phone_rules_is_lost() {
+        let (h, vault) = phone_harness();
+        vault.seed_inert("gw-a", PLUGIN);
+        install_with(&h, MAIN_JS, "[]");
+        assert_eq!(vault.calls(), 1);
+        assert!(vault.live_sets().is_empty());
+    }
+
+    #[test]
+    fn a_regrant_with_nothing_owed_proceeds() {
+        let (h, _vault) = phone_harness();
+        h.host.set_enabled(&h.activation, PLUGIN, false).unwrap();
+        h.host.set_enabled(&h.activation, PLUGIN, true).unwrap();
+    }
+
+    #[test]
+    fn a_regrant_is_refused_when_the_scan_fails_while_cleanup_is_due() {
+        let (h, vault) = phone_harness();
+        h.host.set_enabled(&h.activation, PLUGIN, false).unwrap();
+        vault.set_failing_written(true);
+        let error = h.host.set_enabled(&h.activation, PLUGIN, true).unwrap_err();
+        assert_eq!(error.code, "plugin-phone-rules-pending");
+        assert!(!h
+            .host
+            .lock()
+            .enabled_ids()
+            .unwrap()
+            .contains(&PLUGIN.to_owned()));
+    }
+
+    #[test]
+    fn a_regrant_is_not_refused_when_the_scan_fails_and_nothing_is_due() {
+        let (h, vault) = phone_harness();
+        h.host.set_enabled(&h.activation, PLUGIN, false).unwrap();
+        h.host.list(&h.activation).unwrap();
+        assert!(!h.host.lock().phone_due);
+        vault.set_failing_written(true);
+        h.host.set_enabled(&h.activation, PLUGIN, true).unwrap();
+    }
+
+    /// A grant store that can be made unreadable after the host was built from it.
+    fn unreadable_grants(h: &Harness, failing: bool) -> (Activation, Arc<FlakySecrets>) {
+        let flaky = Arc::new(FlakySecrets {
+            inner: Arc::clone(&h.activation.secrets),
+            failing: std::sync::atomic::AtomicBool::new(failing),
+            failing_gets: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let activation = Activation {
+            secrets: flaky.clone(),
+            ..h.activation.clone()
+        };
+        (activation, flaky)
+    }
+
+    #[test]
+    fn an_unknown_approval_with_a_live_set_proceeds_and_keeps_the_set_when_the_commit_covers_it() {
+        let (h, vault) = phone_harness();
+        let (grants, flaky) = unreadable_grants(&h, false);
+        h.host.retire();
+        h.host.list(&grants).unwrap();
+        vault.seed_inert("gw-a", PLUGIN);
+        let approval = approved_package(
+            &h,
+            MAIN_JS,
+            r#"["phone:rules","phone:sends","messages:read:all"]"#,
+        );
+        // The pre-check's approval read is the first grant read after the package was prepared.
+        flaky.fail_next_gets(1);
+        h.host
+            .commit_install(approval)
+            .expect("an unknown approval is not a known debt, so the regrant proceeds");
+        assert_eq!(vault.calls(), 0);
+        assert!(vault.withdrawn().is_empty());
+        assert_eq!(
+            vault.live_sets(),
+            vec![("gw-a".to_owned(), PLUGIN.to_owned())]
+        );
+    }
+
+    #[test]
+    fn an_unknown_approval_with_a_live_set_withdraws_it_when_the_commit_lacks_a_needed_permission()
+    {
+        let (h, vault) = phone_harness();
+        let (grants, flaky) = unreadable_grants(&h, false);
+        h.host.retire();
+        h.host.list(&grants).unwrap();
+        vault.seed_inert("gw-a", PLUGIN);
+        let approval = approved_package(&h, MAIN_JS, r#"["phone:rules","storage"]"#);
+        flaky.fail_next_gets(1);
+        h.host
+            .commit_install(approval)
+            .expect("the regrant proceeds");
+        assert_eq!(
+            vault.withdrawn(),
+            vec![("gw-a".to_owned(), PLUGIN.to_owned())],
+            "the post-commit settlement sees the committed grant lacks phone:sends and messages:read:all"
+        );
+        assert!(vault.live_sets().is_empty());
+    }
+
+    #[test]
+    fn a_grant_without_phone_rules_withdraws_its_live_rows_without_gateway_or_stored_reads() {
+        let (h, vault) = phone_harness();
+        install_with(&h, MAIN_JS, "[]");
+        vault.seed("gw-a", PLUGIN, night_set());
+        vault.reset_reads();
+        h.host.lock().clear_before_regrant(PLUGIN).unwrap();
+        assert_eq!(vault.reads(), (0, 0), "no gateway and no stored-set read");
+        assert!(vault.live_sets().is_empty());
+        assert_eq!(
+            vault.withdrawn(),
+            vec![("gw-a".to_owned(), PLUGIN.to_owned())]
+        );
+    }
+
+    /// The store's index file for the harness session, as the store lays it out on disk.
+    fn index_file(h: &Harness) -> std::path::PathBuf {
+        h.activation
+            .plugins_root
+            .join(binding_key(&h.session))
+            .join(".registry")
+            .join("index.json")
+    }
+
+    #[test]
+    fn a_stale_disabled_record_withdraws_nothing_and_stays_due() {
+        let (h, vault) = phone_harness();
+        install_with(&h, MAIN_JS, r#"["phone:rules"]"#);
+        h.host
+            .set_enabled(&h.activation, PLUGIN, false)
+            .expect("the plugin is disabled");
+        let stale_disabled = std::fs::read(index_file(&h)).unwrap();
+        let update = approved_package_version(&h, "1.1.0", MAIN_JS, r#"["phone:rules"]"#);
+        h.host.commit_install(update).unwrap();
+        // The newer enabled record is anchored; the old signed disable is written back over it.
+        vault.seed("gw-a", PLUGIN, night_set());
+        std::fs::write(index_file(&h), &stale_disabled).unwrap();
+        let calls_before = vault.calls();
+        let withdrawn_before = vault.withdrawn().len();
+        h.host.list(&h.activation).unwrap();
+        assert_eq!(
+            vault.calls(),
+            calls_before,
+            "a stale disable is not proof, so nothing is withdrawn"
+        );
+        assert_eq!(vault.withdrawn().len(), withdrawn_before);
+        assert_eq!(
+            vault.live_sets(),
+            vec![("gw-a".to_owned(), PLUGIN.to_owned())]
+        );
+        assert!(h.host.lock().phone_due, "the unknown state stays due");
+    }
+
+    #[test]
+    fn an_interrupted_update_with_a_stale_pointer_withdraws_nothing_and_recovers_in_place() {
+        let (h, vault) = phone_harness();
+        vault.seed("gw-a", PLUGIN, night_set());
+        // The store's pointer file for the plugin; the desktop does not depend on its name otherwise.
+        let pointer = h
+            .activation
+            .plugins_root
+            .join(binding_key(&h.session))
+            .join(PLUGIN)
+            .join("current.json");
+        let stale = std::fs::read(&pointer).unwrap();
+        let approval = approved_package_version(&h, "1.1.0", MAIN_JS, r#"["phone:rules"]"#);
+        h.host.commit_install(approval).unwrap();
+        let committed = std::fs::read(&pointer).unwrap();
+        // The update committed its anchor and index, then the pointer switch was lost.
+        std::fs::write(&pointer, &stale).unwrap();
+        // The store repairs a stale pointer when it is opened, so the unknown state is observed in the
+        // open session, before any rebuild.
+        h.host.list(&h.activation).unwrap();
+        assert_eq!(vault.calls(), 0, "an unknown approval withdraws nothing");
+        assert!(vault.withdrawn().is_empty());
+        assert_eq!(
+            vault.live_sets(),
+            vec![("gw-a".to_owned(), PLUGIN.to_owned())]
+        );
+        assert!(h.host.lock().phone_due, "the unknown state stays due");
+        // The recovery completes the pointer switch.
+        std::fs::write(&pointer, &committed).unwrap();
+        h.host.list(&h.activation).unwrap();
+        assert!(!h.host.lock().phone_due);
+        assert_eq!(
+            vault.live_sets(),
+            vec![("gw-a".to_owned(), PLUGIN.to_owned())]
+        );
+        assert!(vault.withdrawn().is_empty());
+    }
+
+    #[test]
+    fn a_regrant_is_not_refused_as_unknown_when_no_set_is_live() {
+        let (h, _vault) = phone_harness();
+        let (grants, flaky) = unreadable_grants(&h, false);
+        h.host.retire();
+        h.host.list(&grants).unwrap();
+        let approval = approved_package(&h, MAIN_JS, r#"["phone:rules","storage"]"#);
+        flaky
+            .failing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let result = h.host.commit_install(approval);
+        flaky
+            .failing
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(result
+            .as_ref()
+            .err()
+            .is_none_or(|error| error.code != "plugin-phone-rules-pending"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_plugin_keeps_its_set_while_a_removed_plugins_set_is_withdrawn_in_the_same_pass(
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        let (h, vault) = phone_harness();
+        vault.seed("gw-a", PLUGIN, night_set());
+        vault.seed("gw-a", "com.example.gone", night_set());
+        let tree = h
+            .host
+            .lock()
+            .store_ref()
+            .unwrap()
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.manifest.id == PLUGIN)
+            .unwrap()
+            .tree_hash;
+        let version = h
+            .activation
+            .plugins_root
+            .join(binding_key(&h.session))
+            .join(PLUGIN)
+            .join("versions")
+            .join(tree);
+        let main = find_named_file(&version, "main.js");
+        std::fs::set_permissions(&main, std::fs::Permissions::from_mode(0o000)).unwrap();
+        h.host.retire();
+        h.host.list(&h.activation).unwrap();
+        std::fs::set_permissions(&main, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            vault.calls(),
+            1,
+            "only the removed plugin's set is withdrawn"
+        );
+        assert_eq!(
+            vault.live_sets(),
+            vec![("gw-a".to_owned(), PLUGIN.to_owned())]
+        );
+        assert!(
+            h.host.lock().phone_due,
+            "the unreadable plugin keeps reconciliation due"
+        );
+        h.host.list(&h.activation).unwrap();
+        assert!(!h.host.lock().phone_due);
+        assert_eq!(
+            vault.live_sets(),
+            vec![("gw-a".to_owned(), PLUGIN.to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_reconciliation_that_unwinds_midway_leaves_reconciliation_due() {
+        let (h, vault) = phone_harness();
+        vault.seed("gw-a", "com.example.gone", night_set());
+        h.host.retire();
+        vault.set_panic_on_withdraw(true);
+        let unwound =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.host.list(&h.activation)));
+        vault.set_panic_on_withdraw(false);
+        assert!(unwound.is_err());
+        assert!(
+            h.host.lock().phone_due,
+            "a pass that did not complete stays due"
+        );
+    }
+
+    #[test]
+    fn an_empty_settings_read_does_not_touch_the_vault() {
+        let h = harness();
+        let probe = Arc::new(Probe::for_harness(&h));
+        probe
+            .fail_reads
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        h.host.set_test_phone(probe.clone());
+        assert!(h.host.phone_rules(&h.activation).unwrap().is_empty());
+        assert!(probe.free_reads.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_phone_cleanup_failure_is_logged_once_per_transition_into_failure() {
+        let h = harness();
+        let mut state = h.host.lock();
+        assert!(state.record_phone_failure());
+        assert!(!state.record_phone_failure());
+        state.phone_sweep_completed();
+        assert!(state.record_phone_failure());
     }
 
     fn view(conversation: Option<&str>) -> RenderContext {
@@ -3099,6 +5470,16 @@ peppy.register({
     #[test]
     fn approval_text_removes_control_and_direction_overrides() {
         assert_eq!(safe_dialog_text("name\n\u{202e}suffix"), "name  suffix");
+    }
+
+    #[test]
+    fn approval_text_describes_phone_permissions() {
+        let h = harness();
+        // Folder packages preview only as developer folders.
+        let preview = developer_preview(&h, r#"["phone:rules","phone:sends"]"#);
+        let text = approval_message(&preview, None);
+        assert!(text.contains("Organize texts your phone receives"));
+        assert!(text.contains("Hold or refuse texts your phone sends"));
     }
 
     #[test]

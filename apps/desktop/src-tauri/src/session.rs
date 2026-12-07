@@ -2745,6 +2745,80 @@ impl Session {
         Ok(page.items)
     }
 
+    /// Phone-rule reads and writes for plugin host methods (`plugins::phone`). Each is a thin
+    /// call over the client; the broker decides who may ask.
+    pub(crate) fn phone_rule_gateways(
+        &self,
+    ) -> Result<Vec<peppy_client_core::DeviceId>, peppy_client_core::Error> {
+        self.client.phone_rule_gateways()
+    }
+
+    /// The live sets this desktop wrote, as `(gateway, plugin id)`.
+    pub(crate) fn phone_rule_sets_written(
+        &self,
+    ) -> Result<Vec<(peppy_client_core::DeviceId, String)>, peppy_client_core::Error> {
+        self.client.phone_rule_sets_written()
+    }
+
+    pub(crate) fn phone_rule_gateway_names(&self) -> std::collections::HashMap<String, String> {
+        self.gateways()
+            .0
+            .into_iter()
+            .map(|gateway| (gateway.id, gateway.name))
+            .collect()
+    }
+
+    pub(crate) fn phone_rule_set(
+        &self,
+        gateway: peppy_client_core::DeviceId,
+        plugin_id: &str,
+    ) -> Result<Option<peppy_client_core::phone_rules::PhoneRuleSetView>, peppy_client_core::Error>
+    {
+        self.client.phone_rule_set(gateway, plugin_id)
+    }
+
+    pub(crate) fn set_phone_rule_set(
+        &self,
+        gateway: peppy_client_core::DeviceId,
+        plugin_id: &str,
+        plugin_name: &str,
+        rules: &peppy_phone_rules::RuleSet,
+        now_ms: i64,
+    ) -> Result<peppy_client_core::phone_rules::PhoneRuleWrite, peppy_client_core::Error> {
+        self.client
+            .set_phone_rule_set(gateway, plugin_id, plugin_name, rules, now_ms)
+    }
+
+    pub(crate) fn withdraw_phone_rule_set(
+        &self,
+        gateway: peppy_client_core::DeviceId,
+        plugin_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, peppy_client_core::Error> {
+        self.client
+            .withdraw_phone_rule_set(gateway, plugin_id, now_ms)
+    }
+
+    pub(crate) fn withdraw_phone_rule_sets(
+        &self,
+        plugin_id: &str,
+        now_ms: i64,
+    ) -> Result<u32, peppy_client_core::Error> {
+        self.client.withdraw_phone_rule_sets(plugin_id, now_ms)
+    }
+
+    pub(crate) fn phone_rule_matches(
+        &self,
+        gateway: peppy_client_core::DeviceId,
+        plugin_id: &str,
+        before: Option<(i64, uuid::Uuid)>,
+        limit: u32,
+    ) -> Result<Vec<peppy_client_core::phone_rules::PhoneRuleMatchRecord>, peppy_client_core::Error>
+    {
+        self.client
+            .phone_rule_matches(gateway, plugin_id, before, limit)
+    }
+
     /// Whether an attachment is part of a message in any conversation. Orphans and contact photos
     /// are not.
     pub(crate) fn attachment_in_any_message(&self, id: &str) -> BridgeResult<bool> {

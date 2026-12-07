@@ -18,7 +18,7 @@ const NATIVE_ONLY_INTEGRATIONS = [
   "get_notification_sound", "hydrate_media_preview", "launch_progress",
   "notification_reply_recoveries", "open_emoji_picker", "open_external_url",
   "open_mcp_oauth_redirect", "open_media_viewer", "plugin_action", "plugin_cancel_download",
-  "plugin_check_updates", "plugin_fetch_update", "plugin_install", "plugin_pick_package",
+  "plugin_check_updates", "plugin_fetch_update", "plugin_install", "plugin_phone_rules", "plugin_pick_package",
   "plugin_reload", "plugin_remove", "plugin_render", "plugin_resolve_link", "plugin_set_enabled",
   "plugin_set_update_checks", "plugins_developer_folders_status", "plugins_list",
   "plugins_set_developer_folders", "release_notification_reply_restore",

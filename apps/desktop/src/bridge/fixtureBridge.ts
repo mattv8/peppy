@@ -1421,6 +1421,7 @@ export const fixtureBridge: DesktopBridge = {
   enrollment_confirm_computer: async () => ({ stage: "computer_finishing", awaitingOwner: false, computerClaimant: true }),
   enrollment_cancel_computer: async () => undefined,
   plugins_list: async () => fixturePlugins.map(clonePlugin),
+  plugin_phone_rules: async () => [],
   plugin_pick_package: async source => {
     const preview = source === "zip" ? structuredClone(fixtureZipPackage) : fixturePickCycle[fixturePickIndex++ % fixturePickCycle.length]();
     return fixtureStorePreview(preview);

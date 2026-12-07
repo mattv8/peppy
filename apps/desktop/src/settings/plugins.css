@@ -70,10 +70,11 @@
 .plugin-danger-row small { color: var(--peppy-text-secondary); font-size: 12px; }
 .plugin-detail-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .plugin-facts { display: grid; gap: 4px; margin: 0; }
-.plugin-facts > div { display: grid; grid-template-columns: minmax(72px, max-content) minmax(0, 1fr); gap: 12px; }
+.plugin-facts > div { display: grid; grid-template-columns: minmax(72px, max-content) minmax(0, 1fr); column-gap: 12px; row-gap: 4px; }
 .plugin-facts dt { color: var(--peppy-text-secondary); font-size: 12px; }
 .plugin-facts dd { margin: 0; overflow-wrap: anywhere; font-size: 12px; }
 .plugin-facts dd[data-plugin-id-value] { font-family: var(--peppy-font-mono); }
+.plugin-facts dd[data-phone-id] { grid-column: 2; }
 
 
 /* Host additions for the rules above */

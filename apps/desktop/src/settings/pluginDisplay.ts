@@ -1,5 +1,5 @@
 import type { ComponentType } from "react";
-import { Database, Globe, Image as ImageIcon, List, MessageSquare, MessageSquareText, Settings, Users, errorCode } from "@peppy/desktop-ui";
+import { Archive, Database, Globe, Image as ImageIcon, List, MessageSquare, MessageSquareText, Settings, Timer, Users, errorCode } from "@peppy/desktop-ui";
 import { pluginIcon } from "@peppy/desktop-ui/plugin-ui";
 import type { Contributions, Permission, PermissionDelta } from "@peppy/generated/plugins";
 import { networkNamesText } from "../connectors/connectorDisplay";
@@ -71,6 +71,12 @@ function conversationKinds(networks: string[]): string {
   }));
 }
 
+/** The phone permissions act on the phone, not on this computer. They render in their own group, rules then sends. */
+const PHONE_ROWS: Record<"phone:rules" | "phone:sends", { icon: GrantIcon; title: string; detail: string }> = {
+  "phone:rules": { icon: Archive, title: "Organize texts you receive", detail: "Archive, pin or mark them as read, and see when that happened." },
+  "phone:sends": { icon: Timer, title: "Hold or refuse texts you send", detail: "Hold them for up to 5 hours, or stop them so they're never sent." },
+};
+
 /** Reads for the egress notice: every read grant except saved data, plus any message action. */
 const readsMessagesOrContacts = (source: GrantSource): boolean =>
   source.permissions.some(permission => permission !== "storage") || (source.contributes.messageActions?.length ?? 0) > 0;
@@ -84,7 +90,7 @@ export function egressLevel(source: GrantSource): Egress {
 }
 
 /** The rows for "It can read", "It can connect to" and "It adds", in the order of ux.md §3.3. */
-export function grantLists(source: GrantSource, added?: PermissionDelta): { reads: GrantRow[]; origins: GrantRow[]; adds: GrantRow[] } {
+export function grantLists(source: GrantSource, added?: PermissionDelta): { reads: GrantRow[]; origins: GrantRow[]; adds: GrantRow[]; phone: GrantRow[] } {
   const newPermission = (permission: string) => added?.permissions.includes(permission as Permission) ?? false;
   const reads: GrantRow[] = [];
   for (const key of READ_ORDER) {
@@ -104,7 +110,10 @@ export function grantLists(source: GrantSource, added?: PermissionDelta): { read
   for (const action of contributes.composerActions ?? []) adds.push({ key: `composerActions:${action.id}`, icon: pluginIcon(action.icon), title: `A button in the message box: ${action.title}`, isNew: added?.contributions.includes(`composerActions:${action.id}`) ?? false });
   for (const view of contributes.views ?? []) adds.push({ key: `views:${view.id}`, icon: pluginIcon(view.icon), title: `A view in the navigation: ${view.title}`, isNew: added?.contributions.includes(`views:${view.id}`) ?? false });
   if (contributes.settings) adds.push({ key: "settings:settings", icon: Settings, title: "A section in Settings", isNew: added?.contributions.includes("settings:settings") ?? false });
-  return { reads, origins, adds };
+  const phone: GrantRow[] = (["phone:rules", "phone:sends"] as const)
+    .filter(permission => source.permissions.includes(permission))
+    .map(permission => ({ key: permission, ...PHONE_ROWS[permission], isNew: newPermission(permission) }));
+  return { reads, origins, adds, phone };
 }
 
 /** Plugin icons arrive as data URLs; anything else is not drawn (the Puzzle piece is used instead). */

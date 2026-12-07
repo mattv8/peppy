@@ -164,6 +164,12 @@ export function PluginInstallConsent({ preview, install, installedIconDataUrl, o
         <GrantGroup title="It can read" headingId="plugin-install-reads-title" listId="plugin-install-reads" rows={grants.reads} empty="Nothing from your messages or contacts." />
         <GrantGroup title="It can connect to" headingId="plugin-install-origins-title" listId="plugin-install-origins" rows={grants.origins} empty="Nothing. It can't connect to the internet." />
         <GrantGroup title="It adds" headingId="plugin-install-adds-title" listId="plugin-install-adds" rows={grants.adds} />
+        {grants.phone.length > 0 && (
+          <>
+            <GrantGroup title="On your phone, it can" headingId="plugin-install-phone-title" listId="plugin-install-phone" rows={grants.phone} />
+            <p id="plugin-install-phone-note" className="plugin-modal-note">Your phone follows this plugin's rules without asking. You can turn them off on the phone, in Account, then Plugin rules.</p>
+          </>
+        )}
         <p id="plugin-install-never" className="plugin-modal-note">Plugins can't send messages, and they never see one-time codes or your phone's notifications.</p>
         <label className="settings-check">
           <input id="plugin-install-check" type="checkbox" checked={checked} disabled={installing} onChange={event => setChecked(event.target.checked)} />

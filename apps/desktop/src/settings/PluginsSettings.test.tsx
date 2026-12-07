@@ -2,12 +2,13 @@ import "@testing-library/jest-dom/vitest";
 import { readFileSync } from "node:fs";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { PluginPhoneRules } from "@peppy/desktop-ui/bridge-contracts";
 import type { InstallPreview, PluginSummary } from "@peppy/generated/plugins";
 import type { PluginSettingsRequest, PluginsApi } from "./PluginsSettings";
 import { PluginSettingsSection, PluginsSettings } from "./PluginsSettings";
 
 const bridgeMock = vi.hoisted(() => ({
-  bridge: { open_external_url: vi.fn(async (_url: string) => undefined) } as { open_external_url: ReturnType<typeof vi.fn<(url: string) => Promise<undefined>>>; plugins_developer_folders_status?: () => Promise<boolean>; plugins_set_developer_folders?: (enabled: boolean) => Promise<boolean> },
+  bridge: { open_external_url: vi.fn(async (_url: string) => undefined), plugin_phone_rules: vi.fn(async (): Promise<PluginPhoneRules[]> => []) } as { open_external_url: ReturnType<typeof vi.fn<(url: string) => Promise<undefined>>>; plugin_phone_rules: ReturnType<typeof vi.fn<() => Promise<PluginPhoneRules[]>>>; plugins_developer_folders_status?: () => Promise<boolean>; plugins_set_developer_folders?: (enabled: boolean) => Promise<boolean> },
 }));
 vi.mock("../bridge/bridge", () => ({ bridge: bridgeMock.bridge }));
 
@@ -90,14 +91,29 @@ function fakePlugins(overrides: Partial<PluginsApi> = {}): PluginsApi {
   } as PluginsApi;
 }
 
+const deferred = <T,>() => {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => {
+    resolve = done;
+  });
+  return { promise, resolve };
+};
+
 const renderCard = (plugins: PluginsApi, props: { locked?: boolean; pluginRequest?: PluginSettingsRequest } = {}) => render(<PluginsSettings plugins={plugins} locked={props.locked ?? false} pluginRequest={props.pluginRequest} />);
 /** Opens the Add plugin source menu and picks one source, as the person does. */
-const chooseFrom = (source: "zip") => {
+const chooseFrom = (source: "folder" | "zip") => {
   fireEvent.click(document.getElementById("plugins-add") as HTMLElement);
   fireEvent.click(document.getElementById(`plugins-add-${source}`) as HTMLElement);
 };
 const status = () => document.getElementById("plugins-status")?.textContent ?? "";
 const dialogTitle = () => document.querySelector("dialog[open] h2")?.textContent ?? "";
+
+it("spaces fact columns 12px apart and fact rows 4px apart", () => {
+  const rule = readFileSync("src/settings/plugins.css", "utf8").match(/\.plugin-facts > div \{([^}]*)\}/)?.[1] ?? "";
+  expect(rule).toMatch(/column-gap:\s*12px/);
+  expect(rule).toMatch(/row-gap:\s*4px/);
+  expect(rule).not.toMatch(/(^|[\s;])gap:/);
+});
 
 it("hides developer folders without host support", () => {
   renderCard(fakePlugins());
@@ -181,6 +197,7 @@ afterEach(() => {
   cleanup();
   delete bridgeMock.bridge.plugins_developer_folders_status;
   delete bridgeMock.bridge.plugins_set_developer_folders;
+  bridgeMock.bridge.plugin_phone_rules.mockResolvedValue([]);
 });
 
 describe("PluginsSettings", () => {
@@ -198,6 +215,90 @@ describe("PluginsSettings", () => {
     expect(document.getElementById("plugin-reload-com_example_notes")).toBeNull();
     expect(document.querySelector("#plugin-row-org_sample_quickreplies [data-plugin-badge='off']")).toBeInTheDocument();
     expect(document.getElementById("plugin-details-open-com_example_notes")).toHaveAccessibleName("Conversation notes details");
+  });
+
+  it("marks a plugin whose rules this computer wrote on a phone, and not the others", async () => {
+    bridgeMock.bridge.plugin_phone_rules.mockResolvedValueOnce([{ pluginId: "com.example.notes", phones: [{ gatewayId: "gw-pixel", label: "Pixel 8", status: "running" }] }]);
+    renderCard(fakePlugins());
+    await waitFor(() => expect(document.querySelector("#plugin-row-com_example_notes [data-plugin-badge='phone']")).toHaveTextContent("Rules on a phone"));
+    expect(document.querySelector("#plugin-row-org_sample_digest [data-plugin-badge='phone']")).toBeNull();
+  });
+
+  it("re-reads the phone rules when details opens, so a rule set written since the list loaded shows there", async () => {
+    renderCard(fakePlugins());
+    await waitFor(() => expect(bridgeMock.bridge.plugin_phone_rules).toHaveBeenCalled());
+    const reads = bridgeMock.bridge.plugin_phone_rules.mock.calls.length;
+    bridgeMock.bridge.plugin_phone_rules.mockResolvedValue([{ pluginId: "com.example.notes", phones: [{ gatewayId: "gw-pixel", label: "Pixel 8", status: "running" }] }]);
+    openDetails("com_example_notes");
+    await waitFor(() => expect(document.querySelector("#plugin-details-facts [data-phone-id='gw-pixel']")).toBeInTheDocument());
+    expect(bridgeMock.bridge.plugin_phone_rules.mock.calls.length).toBe(reads + 1);
+  });
+
+  it("keeps the newer phone rules when an older read for another plugin lands last", async () => {
+    const older = deferred<PluginPhoneRules[]>();
+    const newer = deferred<PluginPhoneRules[]>();
+    renderCard(fakePlugins());
+    await waitFor(() => expect(bridgeMock.bridge.plugin_phone_rules).toHaveBeenCalled());
+    bridgeMock.bridge.plugin_phone_rules.mockImplementationOnce(() => older.promise);
+    openDetails("com_example_notes");
+    fireEvent.click(document.getElementById("plugin-details-close") as HTMLElement);
+    bridgeMock.bridge.plugin_phone_rules.mockImplementationOnce(() => newer.promise);
+    openDetails("org_sample_digest");
+    await act(async () => newer.resolve([{ pluginId: "org.sample.digest", phones: [{ gatewayId: "gw-digest", label: "Pixel 8", status: "running" }] }]));
+    await waitFor(() => expect(document.querySelector("#plugin-details-facts [data-phone-id='gw-digest']")).toBeInTheDocument());
+    await act(async () => older.resolve([{ pluginId: "com.example.notes", phones: [{ gatewayId: "gw-notes", label: "Galaxy Tab", status: "running" }] }]));
+    expect(document.querySelector("#plugin-details-facts [data-phone-id='gw-digest']")).toBeInTheDocument();
+    expect(document.querySelector("#plugin-details-facts [data-phone-id='gw-notes']")).toBeNull();
+  });
+
+  it("gives each phone its own line in the details, so an invalid phone does not hide a running one", async () => {
+    bridgeMock.bridge.plugin_phone_rules.mockResolvedValue([{ pluginId: "com.example.notes", phones: [
+      { gatewayId: "gw-pixel", label: "Pixel 8", status: "invalid" },
+      { gatewayId: "gw-tab", label: "Galaxy Tab", status: "running" },
+    ] }]);
+    renderCard(fakePlugins());
+    openDetails("com_example_notes");
+    await waitFor(() => expect(document.querySelector("#plugin-details-facts [data-phone-id='gw-tab']")).toBeInTheDocument());
+    const invalid = document.querySelector("#plugin-details-facts [data-phone-id='gw-pixel']");
+    expect(invalid).toHaveAttribute("data-phone-status", "invalid");
+    expect(invalid?.textContent).toBe("Pixel 8 couldn't use these rules. Update this plugin.");
+    const running = document.querySelector("#plugin-details-facts [data-phone-id='gw-tab']");
+    expect(running).toHaveAttribute("data-phone-status", "running");
+    expect(running?.textContent).toBe("Running on Galaxy Tab");
+  });
+
+  it("words off, pending and running phones, and names an unnamed phone generically", async () => {
+    bridgeMock.bridge.plugin_phone_rules.mockResolvedValue([{ pluginId: "com.example.notes", phones: [
+      { gatewayId: "gw-off", label: "Pixel 8", status: "off" },
+      { gatewayId: "gw-wait", label: null, status: "pending" },
+      { gatewayId: "gw-bad", label: null, status: "invalid" },
+      { gatewayId: "gw-on", label: null, status: "running" },
+    ] }]);
+    renderCard(fakePlugins());
+    openDetails("com_example_notes");
+    await waitFor(() => expect(document.querySelector("#plugin-details-facts [data-phone-id='gw-on']")).toBeInTheDocument());
+    const lines = Array.from(document.querySelectorAll("#plugin-details-facts [data-phone-id]"));
+    expect(lines.map(line => line.textContent)).toEqual([
+      "Your phone couldn't use these rules. Update this plugin.",
+      "Not running on Pixel 8. Check Plugin rules on that phone.",
+      "Sent to your phone, not confirmed yet",
+      "Running on a phone",
+    ]);
+  });
+
+  it("orders phone lines invalid, off, pending, running, keeping the received order within each status", async () => {
+    bridgeMock.bridge.plugin_phone_rules.mockResolvedValue([{ pluginId: "com.example.notes", phones: [
+      { gatewayId: "gw-run-1", label: "Pixel 8", status: "running" },
+      { gatewayId: "gw-bad", label: "Galaxy Tab", status: "invalid" },
+      { gatewayId: "gw-wait", label: "Pixel 6", status: "pending" },
+      { gatewayId: "gw-off", label: "Pixel 4", status: "off" },
+      { gatewayId: "gw-run-2", label: "Pixel 9", status: "running" },
+    ] }]);
+    renderCard(fakePlugins());
+    openDetails("com_example_notes");
+    await waitFor(() => expect(document.querySelector("#plugin-details-facts [data-phone-id='gw-run-2']")).toBeInTheDocument());
+    const lines = Array.from(document.querySelectorAll("#plugin-details-facts [data-phone-id]"));
+    expect(lines.map(line => line.getAttribute("data-phone-id"))).toEqual(["gw-bad", "gw-off", "gw-wait", "gw-run-1", "gw-run-2"]);
   });
 
   it("turns a plugin off through its switch and reports the result", async () => {
@@ -422,6 +523,61 @@ describe("PluginsSettings", () => {
     fireEvent.click(document.getElementById("plugin-add-again-org_sample_contacts") as HTMLElement);
     expect(screen.getByRole("menuitem", { name: "Choose ZIP…" })).toBeInTheDocument();
     expect(document.getElementById("plugin-details-open-org_sample_contacts")).toBeInTheDocument();
+  });
+
+  it("lists the phone rules then sends in consent, with the phone note after them, and no phone note without phone access", async () => {
+    bridgeMock.bridge.plugins_developer_folders_status = vi.fn(async () => true);
+    bridgeMock.bridge.plugins_set_developer_folders = vi.fn(async enabled => enabled);
+    renderCard(fakePlugins({ pick: vi.fn(async () => preview({ manifest: { ...preview().manifest, permissions: ["phone:sends", "phone:rules"] } })) }));
+    // The developer-folder source is offered only while the host confirms developer folders are on.
+    await screen.findByRole("switch", { name: "Run unsigned plugin folders" });
+    chooseFrom("folder");
+    await waitFor(() => expect(dialogTitle()).toBe("Add Table tools?"));
+    expect(Array.from(document.querySelectorAll("#plugin-install-phone b")).map(label => label.textContent)).toEqual(["Organize texts you receive", "Hold or refuse texts you send"]);
+    expect(document.getElementById("plugin-install-phone-note")).toHaveTextContent("Your phone follows this plugin's rules without asking. You can turn them off on the phone, in Account, then Plugin rules.");
+    expect(document.getElementById("plugin-install-phone")?.closest(".plugin-modal-group")?.nextElementSibling).toBe(document.getElementById("plugin-install-phone-note"));
+    cleanup();
+    renderCard(fakePlugins({ pick: vi.fn(async () => preview()) }));
+    await screen.findByRole("switch", { name: "Run unsigned plugin folders" });
+    chooseFrom("folder");
+    await waitFor(() => expect(dialogTitle()).toBe("Add Table tools?"));
+    expect(document.getElementById("plugin-install-phone-note")).toBeNull();
+  });
+
+  it("says a turned-off plugin with phone access removes its phone rules, whether or not the phone list has any yet", async () => {
+    const off = summary("org.sample.quickreplies", { name: "Quick replies", version: "0.9.0", state: "disabled", description: "Short answers.", permissions: ["phone:rules", "storage"] });
+    renderCard(fakePlugins({ plugins: [off] }));
+    openDetails("org_sample_quickreplies");
+    await waitFor(() => expect(document.getElementById("plugin-details-body")).toHaveAttribute("data-details-mode", "view"));
+    expect(document.querySelector("#plugin-details-body .plugin-modal-note")?.textContent).toBe("Turned off. Its views and buttons are hidden, and any rules it set on your phones are removed.");
+    cleanup();
+    renderCard(fakePlugins({ plugins: [quick] }));
+    openDetails("org_sample_quickreplies");
+    await waitFor(() => expect(document.getElementById("plugin-details-body")).toHaveAttribute("data-details-mode", "view"));
+    expect(document.querySelector("#plugin-details-body .plugin-modal-note")?.textContent).toBe("Turned off. Its views and buttons are hidden.");
+  });
+
+  it("keys the remove confirmation's rule clause on the phone permission, not on a phone list that may be empty", async () => {
+    const phoned = summary("com.example.phone", { name: "Phone helper", permissions: ["phone:rules", "storage"] });
+    const { unmount } = renderCard(fakePlugins({ plugins: [phoned] }), { pluginRequest: { pluginId: "com.example.phone", mode: "remove", nonce: 3 } });
+    await waitFor(() => expect(dialogTitle()).toBe("Remove Phone helper?"));
+    expect(document.getElementById("plugin-remove-confirm-text")?.textContent).toBe("Peppy deletes Phone helper and the data it saved on this computer. Its view and buttons go away, and any rules it set on your phones are removed. This can't be undone.");
+    unmount();
+    renderCard(fakePlugins({ plugins: [quick] }), { pluginRequest: { pluginId: "org.sample.quickreplies", mode: "remove", nonce: 4 } });
+    await waitFor(() => expect(dialogTitle()).toBe("Remove Quick replies?"));
+    expect(document.getElementById("plugin-remove-confirm-text")?.textContent).toBe("Peppy deletes Quick replies and the data it saved on this computer. Its view and buttons go away. This can't be undone.");
+  });
+
+  it("states the phone note in details for a plugin with phone access, and omits it otherwise", async () => {
+    const phoned = summary("com.example.phone", { name: "Phone helper", permissions: ["phone:rules", "phone:sends"] });
+    renderCard(fakePlugins({ plugins: [phoned, notes] }));
+    openDetails("com_example_phone");
+    await waitFor(() => expect(document.getElementById("plugin-details-phone-note")).toHaveTextContent("Your phone follows this plugin's rules without asking. You can turn them off on the phone, in Account, then Plugin rules."));
+    cleanup();
+    renderCard(fakePlugins({ plugins: [notes] }));
+    openDetails("com_example_notes");
+    await waitFor(() => expect(document.getElementById("plugin-details-body")).toHaveAttribute("data-details-mode", "view"));
+    expect(document.getElementById("plugin-details-phone-note")).toBeNull();
   });
 
   it("does not repeat aria-checked on the switch", () => {

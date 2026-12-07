@@ -17,6 +17,26 @@ pub(super) fn host_error(code: HostErrorCode, message: &str) -> HostError {
     }
 }
 
+/// Replaces control and bidirectional-format characters with spaces. The approval dialog and the
+/// phone show a plugin name through this one function, so both show the same text.
+pub(super) fn safe_dialog_text(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(
+                    c,
+                    '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+            {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 /// The plugin-visible fields of a message, already read from the session.
 struct MessageSource {
     pub id: String,
@@ -375,5 +395,24 @@ pub(in crate::plugins) mod redaction_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod sanitiser_tests {
+    use super::safe_dialog_text;
+
+    #[test]
+    fn dialog_text_replaces_controls_and_direction_marks_and_keeps_letters() {
+        assert_eq!(safe_dialog_text("a\u{061c}b"), "a b");
+        assert_eq!(safe_dialog_text("\u{200e}x\u{200f}"), " x ");
+        assert_eq!(safe_dialog_text("n\u{0001}m"), "n m");
+        assert_eq!(
+            safe_dialog_text("\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}"),
+            "     "
+        );
+        assert_eq!(safe_dialog_text("\u{2066}\u{2067}\u{2068}\u{2069}"), "    ");
+        assert_eq!(safe_dialog_text("שלום"), "שלום");
+        assert_eq!(safe_dialog_text("مرحبا"), "مرحبا");
     }
 }

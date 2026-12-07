@@ -72,6 +72,7 @@ fn a_rebound_second_answer_is_never_asked_for_or_dialled() {
         .register(InstanceSpec {
             identity: Identity {
                 plugin_id: PLUGIN.to_owned(),
+                plugin_name: "Notes".to_owned(),
                 binding: "vault-a".to_owned(),
                 tree_hash: "a".repeat(64),
                 grant_revision: 3,
