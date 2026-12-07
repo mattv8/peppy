@@ -249,6 +249,8 @@ Code locations:
 - `crates/plugin-api`: contracts, validators and the generator for `packages/generated/src/plugins.ts`.
 - `crates/plugin-package`: archive reading, staging, tree hashing and the registry.
 - `crates/plugin-runtime`: the sandbox. Its guest is a Boa build for `wasm32-wasip1` (`crates/plugin-runtime/guest`).
+- `crates/phone-rules`: the phone rule vocabulary, validator and matcher, shared by the desktop and the phone core.
+- `crates/client-core/src/phone_rules/`: the phone's rule records, evaluation and gateway pass.
 - `apps/desktop/src-tauri/src/plugins/`: bridge commands, DTOs and the data source.
 - `apps/desktop/src/plugins/` and `apps/desktop/src/settings/PluginsSettings.tsx`: the renderer side.
 - `packages/plugin-sdk`: the author kit (`peppy-plugin` CLI, harness and types). See its [README](packages/plugin-sdk/README.md).
@@ -267,6 +269,15 @@ PEPPY_PLUGIN_ZIP=/path/to/whatsapp.zip cargo test -p peppy-plugin-runtime --test
 ```
 
 Contract generation. `just contracts-check` runs `generate-plugin-contracts --check`, which fails when the Rust contracts and the generated TypeScript differ.
+
+Phone rules tests. These cover the vocabulary, the phone core's rule records, sends and gateway pass, and the desktop's phone-rule plugin tests:
+
+```sh
+cargo test -p peppy-phone-rules --locked
+cargo test -p peppy-client-core --lib phone_rules --locked
+cargo test -p peppy-client-core --test phone_rules_records --test phone_rules_sends --test phone_rules_gateway --locked
+cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked plugins
+```
 
 ## Network connectors
 

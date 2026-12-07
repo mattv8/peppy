@@ -250,11 +250,16 @@ tab next changes.
   heading semantics. Only the danger zone is a card, with a 1dp error border,
   error-surface fill and 8dp corners.
 - Row types:
-  - Navigation: trailing chevron.
+  - Navigation: trailing chevron. `NavigationRow` can show a badge line under
+    the label; when it does, the attention badge is not shown.
   - External link: trailing open-in-new icon, announced as "Opens in your
     browser".
   - Toggle (`SettingToggleRow`): the whole row toggles.
   - Status (`DetailsStatusRow`): label left, value right.
+  - Text (`TextRow`): a label with a summary below it, not clickable. An info
+    button, when present, sits on the label row after the label. The label and
+    summary are one TalkBack stop; the info button is its own stop and stays
+    inside the row. Use it for a sentence such as a plugin rule.
   - Action: compact button at the row end.
   - Destructive: consequence, then a compact error-filled button below it.
 - Rows are at least 48dp tall, or 56dp with a summary line. They have no
@@ -310,8 +315,9 @@ tab next changes.
   Status unknown. Row actions (Rename, Remove, Disconnect) sit in an overflow
   menu.
 - Account tab layout: a Devices group; a Plan and storage group (hosted only);
-  an App group (Settings, Guides, About). Add phone and Connect computer are
-  Account-tab only and gated as described in [Enrollment](#enrollment).
+  an App group (Settings, Plugin rules when any exist, Guides, About). Add
+  phone and Connect computer are Account-tab only and gated as described in
+  [Enrollment](#enrollment).
   Settings has a Sync group, an Advanced row and a Danger zone; when locked, a
   Plan group replaces Sync and the Danger zone has only account deletion.
   Advanced has Connection, Custom relay (self-hosted) and Diagnostics.

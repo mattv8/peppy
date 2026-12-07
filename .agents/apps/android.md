@@ -110,6 +110,79 @@ After the connected grant/readback flow, Peppy attempts to turn Wireless debuggi
 
 Evidence boundary: a Pixel 7 on Android 17 with Google Messages 20261020 showed archive toggles reflected in `threads.archived` within seconds, and blocking a number added it to `com.android.blockednumber` and set the thread `archived=1`. The emulator instrumentation test covers only the AppOp path, and `just android-smoke` excludes it, so it runs only when started by hand on a suitable emulator. Carrier and other-OEM behavior is unestablished.
 
+## Plugin rules
+
+Desktop plugins configure a fixed rule vocabulary. The phone never installs or runs plugin code. The Rust core in [`crates/client-core/src/phone_rules/`](../../crates/client-core/src/phone_rules/) is the only evaluator. The vocabulary, validator and matcher are in [`crates/phone-rules`](../../crates/phone-rules/), which the desktop shares. The desktop side is in [desktop.md](desktop.md#desktop-plugins).
+
+Trust:
+
+- Any vault device can write a rule set. The phone cannot tell a plugin's rule set from one another vault device wrote. Do not describe a rule set as authenticated to a plugin.
+- The desktop broker is the plugin boundary. The phone's protections are the fixed vocabulary, no sends by rule, local switches that no record can turn back on, and the on-phone list.
+- A newer revision of a switched-off entry stays off. Core cannot detect a database rollback, so a rolled-back phone forgets a switch-off.
+
+Gateway pass:
+
+- The phase `PHONE_RULES` (gateway phase 27) runs only in a LIVE pass with no outbox rejection, after `MESSAGING_APP` and before `UPLOAD`. It is optional. An ordinary exception from it is recorded as the phase's own record with a fixed numeric code, and it neither fails the pass nor asks for another. Cancellation is rethrown without a phase record. A JVM `Error` is not caught.
+- The phase asks for another pass only when the core reports durable progress and more work remains.
+- A pass reads the device roster (`GET /v1/devices`) at most once. The rules phase and dispatch share that read, and the phase reads it only when the phone has at least one plugin rule entry. When the roster lists revoked devices, their never-attempted commands are retired and their rule sets are forgotten before the core's rules pass. When the roster cannot be read, the core's rules pass does not run in that pass, and the phase is recorded with code 10. Dispatch retires nothing and proceeds when the roster cannot be read.
+
+Held commands:
+
+- A held command waits. It is never a refusal, failure, retry, wake, budget spend or progress. SMS and MMS begin-attempt results report `NativePermitState.RULE_HELD`. The native RCS send, RCS media upload, group create and group carrier-route verification throw the bindings error `RuleHeld`, mapped from the core's one held-reason constant (`PHONE_RULE_HELD_REASON`). A new send-path binding call needs the same handling.
+- Diagnostics: wait reason 29, link reasons 464 (`group_send/rule_held`) and 465 (`direct_send/rule_held`), and phase 27. These are fixed numbers and carry no plugin, rule or message data.
+- RCS media is gated in the core before upload authority is given. The next-attachment read returns nothing for a held command, the Pending-to-Uploading step returns the hold, and a `failed` outcome for an attachment that was never authorized is held. An upload authorized before the rule arrived is not recalled, and its later send is still fenced.
+
+Message pass:
+
+- Each matched candidate is applied in one transaction that re-checks that its rule entry is still the active winning record, applies the effects, records the outcome and advances the cursor.
+- A message with a detected one-time code is skipped by every rule.
+- `archive` acts only on a conversation in Inbox.
+- A candidate is an incoming message captured by this device, not `imported`, and within 24 hours of the pass time. A pass handles at most 20 candidates and reports whether more remain.
+
+Send rules:
+
+- A send rule gives one read-only verdict: Proceed, Hold or Refuse, with Refuse winning. Every admission site that checks `cancellation_fenced` also checks the verdict and admits nothing unless it is Proceed. A new admission site or listing needs the same check.
+- The pending-command listings (`pending_commands`, `pending_native_rcs_commands`, `pending_rcs_media_commands`) leave out commands whose verdict is not Proceed. Nothing downstream treats a held command as work to retry.
+- A refusal retires a never-attempted command as `FailedBeforeSubmission`. There is no new `SendRefusalReason`, because older clients cannot decode an unknown reason. The explanation is in the `phone_rule_match` record.
+- Settlement retires only a command with no attempt row, no admitted or attempted RCS media row, that is not historical, is in the active epoch and is not restore-guarded.
+- Hold windows are capped at 300 minutes, because `CARRIER_LATE_SEND_LIMIT_MS` (6 hours) still fails late carrier commands. A held text goes out on the first gateway pass after its window ends, up to about 15 minutes later. Nothing new is scheduled for it.
+- When the gateway drops commands from revoked producers, it also drops the rule sets those producers wrote.
+
+Battery and scheduling:
+
+- No new worker, service, receiver, alarm, wakelock, periodic work or enqueue cause. Switching an entry in the UI enqueues no pass.
+- The phase asks for another pass only when it made durable progress.
+- The capability is published when none exists for the active key epoch, and otherwise at most once per 24 hours (`PHONE_RULES_REPUBLISH_FLOOR_MS`). The state record follows the same floor while the phone has an entry. Both come from an existing pass, never from a timer of their own.
+
+Compatibility:
+
+- Four new `PrivatePayload` kinds: `phone_rules_capability`, `phone_rule_set`, `phone_rule_state` and `phone_rule_match`. They use Event purpose.
+- No `DECODER_REVISION` bump; it remains `17`. A device that updates later relies on the 24-hour republish. Desktops write a rule set only for a gateway whose capability they hold.
+- Status and outcome values are plain strings, and the rule set is untyped JSON on the wire.
+- No compaction keys yet. Volume is bounded at the source: a state record only on change or at the 24-hour floor, and at most 200 match records for each (plugin, writer) per UTC day. Each (gateway, plugin, writer) keeps its newest 500 match records. These records stay in the vault's replay and snapshot set.
+
+UI:
+
+- One page from the Account tab's App group, shown as "Plugin rules" when any exist. It lists rules and switches. It cannot edit a rule.
+- Turning a switch on needs device authentication ([DeviceAuthGate](../../apps/android/app/src/main/java/dev/peppy/mobile/security/DeviceAuthGate.kt)). Turning one off needs none.
+- The notification appears once per entry, when the core first reports that the entry can hold or refuse texts. It carries no plugin-supplied text.
+- Every sentence comes from the catalog. The plugin supplies only its name and literal condition values, shown as plain text.
+- Diagnostics record fixed numeric counters only. No plugin id, name, rule id, address or text reaches a diagnostics record or log line.
+
+Rules for editing these pages:
+
+- An over-limit entry still shows its rules: `isReadable` is true for every status except invalid.
+- The entry title keeps the last known plugin name and wraps it with `BidiFormatter.unicodeWrap`.
+- Strings are looked up through the compile-time key map in `AndroidPluginRuleCopy`, not `getIdentifier`. A test requires every `KEY_*` constant to resolve to a non-empty string.
+- A rule row is a `TextRow`: the label and the info button share one row, and the summary sits below. The label and summary are one TalkBack stop. The info button is its own stop, and its 48dp target stays inside the row.
+- `LOCK_REQUIRED` clears at `ON_STOP`, not on resume, so the message stays through the resume that follows the failed attempt.
+- `markOpened` runs only for a powered, unopened entry, keyed on that state. An archive-only entry is never marked, and an entry that gains the power while the page is open is marked once.
+- The notification tap is delivered only through the non-exported `PluginRulesNotificationEntry` activity-alias. The exported launcher ignores the entry extra. Each entry's `PendingIntent` has its own identity, a data URI built from the entry key.
+
+iOS stores and merges the records through the shared core. It has no plugin-rules UI, and no iOS code calls the capability publication. Its generated Swift has not been compiled for this change.
+
+Evidence boundary: the Rust core's phone-rules modules and the `phone_rules_records`, `phone_rules_sends` and `phone_rules_gateway` integration tests, the mobile bindings, and the desktop Tauri crate's plugin tests ran. JVM and Robolectric tests ran for the gateway phase, the SMS and MMS dispatchers, the Google Messages link, the Plugin rules pages, the notifier and its tap routing. Lint and a debug build passed. Not run: the Rust-native verifier (`infra/compose/verify-android-native.sh`) and the Swift compile. Nothing ran on a real phone, carrier or app store, so the notification tap and alias launch, carrier hold timing, and roster behaviour on a live server are unverified on a device.
+
 ## Google Messages link (GitHub release APK)
 
 The Google Messages link runs libgm in the native Android host on the gateway phone. The GitHub release APK and the Play build both carry it. Trusted CI builds the GitHub release APK with `-PpeppyDistribution=direct -PpeppyGoogleMessagesLink=true` and `verifySideloadGoogleMessagesLink`, and the Play bundle with `-PpeppyDistribution=play -PpeppyGoogleMessagesLink=true` and `verifyReleaseGoogleMessagesLink` (`build-artifacts.yml`). CI development builds exclude it. Owner-approved 2026-11-09: `NATIVE_RCS_ENABLED` gates the native send executor, eligibility publication, and the receive coordinator together. Tests can force it with `nativeRcsSendExecutorEnabledForTest`. The link's UI is the "Google Messages (RCS)" card at the top of the SMS tab, with a "Google Messages" details page opened by "Manage link", not Sync details or Advanced features. It supports one-to-one and group text send and receive, group creation from Peppy, and typing indicators in one-to-one chats and groups, both directions (implemented, not verified on a phone). M5 media work is in progress; do not describe it as released, phone-verified, or a complete receive lifecycle.
