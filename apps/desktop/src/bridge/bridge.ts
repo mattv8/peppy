@@ -497,6 +497,8 @@ export const MISSING_HOST_METHOD_NAMES = [
   "enrollment_cancel_computer",
   "plugins_list",
   "plugin_pick_package",
+  "plugins_developer_folders_status",
+  "plugins_set_developer_folders",
   "plugin_install",
   "plugin_set_enabled",
   "plugin_reload",
