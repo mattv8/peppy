@@ -268,3 +268,117 @@ fn registry_install_survives_reopen_but_never_falls_back_to_a_generic_package() 
     let verified = verify_registry_package(&bytes, &approval, &renewed, &key, now, 0).unwrap();
     assert!(store.preview_registry_package(verified, &key).is_err());
 }
+
+/// A registry install of `com.example.plugin` in a fresh store, with its approval and status.
+fn installed_registry(
+    root: &std::path::Path,
+    anchors: &ProtectedAnchors,
+) -> (PluginStore, SigningKey, PublisherKey, SignedReleaseStatus) {
+    let bytes = archive("com.example.plugin", "1.2.3");
+    let (signing, key, approval, mut status) = fixture(&bytes);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    status.status.issued_at = now;
+    status.status.expires_at = now + 900;
+    status.signature = sign(&signing, status.status.digest().unwrap());
+    let verified = verify_registry_package(&bytes, &approval, &status, &key, now, 0).unwrap();
+    let mut store =
+        PluginStore::open_protected(root, "binding", [5; 32], Box::new(anchors.clone())).unwrap();
+    let preview = store.preview_registry_package(verified, &key).unwrap();
+    store.install(&preview.preview_id).unwrap();
+    (store, signing, key, status)
+}
+
+fn registry_index(root: &std::path::Path) -> std::path::PathBuf {
+    root.join("binding/.registry/index.json")
+}
+
+#[test]
+fn a_registry_install_is_approved_while_the_registry_says_so() {
+    let root = tempfile::tempdir().unwrap();
+    let anchors = ProtectedAnchors::default();
+    let (store, _, _, _) = installed_registry(root.path(), &anchors);
+    match store.approval("com.example.plugin").unwrap() {
+        peppy_plugin_package::Approval::Approved { manifest } => {
+            assert_eq!(manifest.id, "com.example.plugin");
+        }
+        other => panic!("expected an approved registry install, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_revoked_registry_install_is_not_approved() {
+    let root = tempfile::tempdir().unwrap();
+    let anchors = ProtectedAnchors::default();
+    let (mut store, signing, key, status) = installed_registry(root.path(), &anchors);
+    let mut revoked = status.clone();
+    revoked.status.generation += 1;
+    revoked.status.published = false;
+    revoked.signature = sign(&signing, revoked.status.digest().unwrap());
+    assert!(
+        store
+            .load_registry("com.example.plugin", &revoked, &key)
+            .is_err()
+    );
+    let answer = store.approval("com.example.plugin");
+    assert!(
+        matches!(answer, Ok(peppy_plugin_package::Approval::NotApproved)),
+        "{answer:?}"
+    );
+}
+
+#[test]
+fn a_disabled_registry_install_is_not_approved() {
+    let root = tempfile::tempdir().unwrap();
+    let anchors = ProtectedAnchors::default();
+    let (mut store, _, _, _) = installed_registry(root.path(), &anchors);
+    store.set_enabled("com.example.plugin", false).unwrap();
+    assert!(matches!(
+        store.approval("com.example.plugin").unwrap(),
+        peppy_plugin_package::Approval::NotApproved
+    ));
+}
+
+#[test]
+fn a_removed_registry_install_is_not_installed_and_its_tombstone_is_not_a_grant() {
+    let root = tempfile::tempdir().unwrap();
+    let anchors = ProtectedAnchors::default();
+    let (mut store, _, _, _) = installed_registry(root.path(), &anchors);
+    store.remove("com.example.plugin").unwrap();
+    assert!(matches!(
+        store.approval("com.example.plugin").unwrap(),
+        peppy_plugin_package::Approval::NotInstalled
+    ));
+}
+
+#[test]
+fn a_registry_tombstone_beside_an_index_entry_is_unknown() {
+    let root = tempfile::tempdir().unwrap();
+    let anchors = ProtectedAnchors::default();
+    let (mut store, _, _, _) = installed_registry(root.path(), &anchors);
+    let before_removal = std::fs::read(registry_index(root.path())).unwrap();
+    store.remove("com.example.plugin").unwrap();
+    // The removal's tombstone is the anchor; an index that still holds the entry conflicts with it.
+    std::fs::write(registry_index(root.path()), before_removal).unwrap();
+    assert!(store.approval("com.example.plugin").is_err());
+}
+
+#[test]
+fn a_registry_anchor_without_its_index_key_is_unknown() {
+    let root = tempfile::tempdir().unwrap();
+    let anchors = ProtectedAnchors::default();
+    let (store, _, _, _) = installed_registry(root.path(), &anchors);
+    let mut index: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(registry_index(root.path())).unwrap()).unwrap();
+    index["plugins"]
+        .as_object_mut()
+        .unwrap()
+        .remove("com.example.plugin");
+    std::fs::write(registry_index(root.path()), index.to_string()).unwrap();
+    assert!(
+        store.approval("com.example.plugin").is_err(),
+        "a registry anchor that names a record is not proof that the plugin was removed"
+    );
+}
