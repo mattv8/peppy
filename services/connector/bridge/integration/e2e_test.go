@@ -309,28 +309,51 @@ func TestSessionEndLaunchesFreshProcess(t *testing.T) {
 	}
 }
 
-// TestLegacyAccountMovesIntoPluginDir: an index written by the 0.1.0 image at the state root is
-// moved into the plugin's accounts directory on its first lease, and the network reports its
-// account connected.
-func TestLegacyAccountMovesIntoPluginDir(t *testing.T) {
+// TestPluginLoginLeavesOldHostIndex: current login and logout do not modify old host files.
+func TestPluginLoginLeavesOldHostIndex(t *testing.T) {
 	b := newBridge(t)
 	b.seedLegacyIndex(map[string]string{"fake-legacy": "Legacy account"})
 	legacy := filepath.Join(b.state, dbFile("account", fakeNetwork, "_index"))
 	if !fileExists(t, legacy) {
 		t.Fatal("the legacy index was not written")
 	}
+	oldFiles := make(map[string][]byte)
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		path := legacy + suffix
+		if suffix != "" {
+			if err := os.WriteFile(path, []byte("old host sidecar "+suffix), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldFiles[path] = data
+	}
 
 	b.start(t)
 	w := b.connect(nil)
-	state := await(w, forAccount("fake-legacy")).body
-	if state.State != "connected" {
-		t.Fatalf("legacy account state %q, want connected", state.State)
-	}
-	if fileExists(t, legacy) {
-		t.Fatal("the legacy index is still in the state root")
+	account := loginFake(t, w)
+	accountFile := filepath.Join(b.accountsDir(), dbFile("account", fakeNetwork, account))
+	if !fileExists(t, accountFile) {
+		t.Fatal("login did not promote the plugin account")
 	}
 	if !fileExists(t, filepath.Join(b.accountsDir(), dbFile("account", fakeNetwork, "_index"))) {
-		t.Fatal("the legacy index did not move into the plugin accounts directory")
+		t.Fatal("login did not create the plugin index")
+	}
+	w.send(protocol.Logout{Network: fakeNetwork, AccountID: account})
+	if state := await(w, forAccount(account)).body; state.State != "logged_out" {
+		t.Fatalf("state %q after logout, want logged_out", state.State)
+	}
+	if fileExists(t, accountFile) {
+		t.Fatal("plugin account survived logout")
+	}
+	for path, want := range oldFiles {
+		got, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("old host file %s changed: %v", path, err)
+		}
 	}
 }
 

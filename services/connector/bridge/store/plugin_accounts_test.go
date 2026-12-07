@@ -17,7 +17,7 @@ func TestPluginLeasesAndPromotion(t *testing.T) {
 	ctx := context.Background()
 	k := NewKeyring(make([]byte, 32))
 	defer k.Close()
-	s, err := OpenPluginAccounts(t.TempDir(), "", k)
+	s, err := OpenPluginAccounts(t.TempDir(), k)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,153 +79,11 @@ func TestOpenDatabaseDoesNotCreate(t *testing.T) {
 	}
 }
 
-func TestPluginMigrationResumes(t *testing.T) {
-	ctx := context.Background()
-	legacy, dest := t.TempDir(), t.TempDir()
-	k := NewKeyring(make([]byte, 32))
-	defer k.Close()
-	old, err := OpenAccounts(legacy, k)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := old.OpenAccount(ctx, "test", "account"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := old.OpenPending(ctx, "test", "login"); err != nil {
-		t.Fatal(err)
-	}
-	old.(interface{ Close() error }).Close()
-	s, err := OpenPluginAccounts(dest, legacy, k)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	concrete := s.(*pluginAccounts)
-	path := concrete.dbPath(accountKind, "test", "account")
-	oldPath := filepath.Join(legacy, filepath.Base(path))
-	oldPending := concrete.dbPath(pendingKind, "test", "login")
-	oldPending = filepath.Join(legacy, filepath.Base(oldPending))
-	if err := os.WriteFile(path+"-journal", []byte("already moved"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	lease, err := s.LeaseAccount(ctx, "test", "account")
-	if err != nil {
-		t.Fatal(err)
-	}
-	clear(lease.Key)
-	if _, err := os.Stat(oldPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("legacy account remains: %v", err)
-	}
-	if _, err := os.Stat(path + "-journal"); err != nil {
-		t.Fatalf("moved sidecar lost: %v", err)
-	}
-	pending, err := s.LeasePending(ctx, "test", "login")
-	if err != nil {
-		t.Fatal(err)
-	}
-	clear(pending.Key)
-	if _, err := os.Stat(oldPending); err != nil {
-		t.Fatalf("legacy pending migrated: %v", err)
-	}
-}
-
-func TestPluginDeleteLegacyAndPartialMigration(t *testing.T) {
-	for _, partial := range []bool{false, true} {
-		t.Run(fmt.Sprint(partial), func(t *testing.T) {
-			ctx := context.Background()
-			legacy, dir := t.TempDir(), t.TempDir()
-			k := NewKeyring(make([]byte, 32))
-			defer k.Close()
-			old, err := OpenAccounts(legacy, k)
-			if err != nil {
-				t.Fatal(err)
-			}
-			db, err := old.OpenAccount(ctx, "test", "account")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := db.Exec("CREATE TABLE credentials (id INTEGER)"); err != nil {
-				t.Fatal(err)
-			}
-			old.(interface{ Close() error }).Close()
-			store, err := OpenPluginAccounts(dir, legacy, k)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer store.Close()
-			s := store.(*pluginAccounts)
-			path := s.dbPath(accountKind, "test", "account")
-			oldPath := filepath.Join(legacy, filepath.Base(path))
-			for _, suffix := range []string{"-wal", "-shm", "-journal"} {
-				target := oldPath + suffix
-				if partial {
-					target = path + suffix
-				}
-				if err := os.WriteFile(target, []byte("sidecar"), 0600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if err := store.DeleteAccount(ctx, "test", "account"); err != nil {
-				t.Fatal(err)
-			}
-			for _, base := range []string{path, oldPath} {
-				for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
-					if _, err := os.Stat(base + suffix); !errors.Is(err, os.ErrNotExist) {
-						t.Fatalf("file remains: %s: %v", base+suffix, err)
-					}
-				}
-			}
-			lease, err := store.LeaseAccount(ctx, "test", "account")
-			if err != nil {
-				t.Fatal(err)
-			}
-			fresh, err := OpenDatabase(lease.Path, lease.Key)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer fresh.Close()
-			var count int
-			if err := fresh.DB.QueryRow("SELECT count(*) FROM sqlite_master WHERE name='credentials'").Scan(&count); err != nil || count != 0 {
-				t.Fatalf("credentials restored: %d %v", count, err)
-			}
-		})
-	}
-}
-
-func TestPluginPromotionRejectsLegacyAccount(t *testing.T) {
-	ctx := context.Background()
-	legacy, dir := t.TempDir(), t.TempDir()
-	k := NewKeyring(make([]byte, 32))
-	defer k.Close()
-	old, err := OpenAccounts(legacy, k)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := old.OpenAccount(ctx, "test", "account"); err != nil {
-		t.Fatal(err)
-	}
-	old.(interface{ Close() error }).Close()
-	s, err := OpenPluginAccounts(dir, legacy, k)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	pending, err := s.LeasePending(ctx, "test", "login")
-	if err != nil {
-		t.Fatal(err)
-	}
-	clear(pending.Key)
-	if err := s.PromotePending(ctx, "test", "login", "account"); !errors.Is(err, ErrAccountExists) {
-		t.Fatalf("promotion: %v", err)
-	}
-}
-
 func TestPluginAccountAllocationLimit(t *testing.T) {
 	ctx := context.Background()
 	k := NewKeyring(make([]byte, 32))
 	defer k.Close()
-	legacy := t.TempDir()
-	s, err := OpenPluginAccounts(t.TempDir(), legacy, k)
+	s, err := OpenPluginAccounts(t.TempDir(), k)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,22 +114,13 @@ func TestPluginAccountAllocationLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	clear(lease.Key)
-	migratedPath := p.dbPath(accountKind, "test", "migrated")
-	if err := os.WriteFile(filepath.Join(legacy, filepath.Base(migratedPath)), nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	migrated, err := s.LeaseAccount(ctx, "test", "migrated")
-	if err != nil {
-		t.Fatalf("migration at capacity: %v", err)
-	}
-	clear(migrated.Key)
 }
 
 func TestPluginAccountLimitWithUnrelatedFiles(t *testing.T) {
 	ctx := context.Background()
 	k := NewKeyring(make([]byte, 32))
 	defer k.Close()
-	store, err := OpenPluginAccounts(t.TempDir(), "", k)
+	store, err := OpenPluginAccounts(t.TempDir(), k)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -307,7 +156,7 @@ func TestPluginAccountOperationsAfterClose(t *testing.T) {
 	ctx := context.Background()
 	k := NewKeyring(make([]byte, 32))
 	defer k.Close()
-	s, err := OpenPluginAccounts(t.TempDir(), "", k)
+	s, err := OpenPluginAccounts(t.TempDir(), k)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -346,7 +195,7 @@ func TestPluginPromotionRollbackOwnership(t *testing.T) {
 	ctx := context.Background()
 	k := NewKeyring(make([]byte, 32))
 	defer k.Close()
-	s, err := OpenPluginAccounts(t.TempDir(), "", k)
+	s, err := OpenPluginAccounts(t.TempDir(), k)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -411,7 +260,7 @@ func TestPluginPromotionRollbackAfterRenameFailure(t *testing.T) {
 	ctx := context.Background()
 	k := NewKeyring(make([]byte, 32))
 	defer k.Close()
-	accounts, err := OpenPluginAccounts(t.TempDir(), "", k)
+	accounts, err := OpenPluginAccounts(t.TempDir(), k)
 	if err != nil {
 		t.Fatal(err)
 	}
