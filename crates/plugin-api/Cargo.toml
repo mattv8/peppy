@@ -7,6 +7,7 @@ publish = false
 license.workspace = true
 
 [dependencies]
+peppy-phone-rules = { workspace = true, features = ["ts"] }
 peppy-plugin-identity.workspace = true
 semver.workspace = true
 serde.workspace = true

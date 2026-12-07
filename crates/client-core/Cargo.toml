@@ -113,6 +113,7 @@ path = "tests/send_cancellation_projections.rs"
 base64.workspace = true
 peppy-crypto.workspace = true
 peppy-domain.workspace = true
+peppy-phone-rules.workspace = true
 peppy-protocol.workspace = true
 # Matches SQLx 0.8's libsqlite3-sys 0.30 links dependency in this workspace.
 rusqlite = { version = "=0.32.1", features = ["bundled-sqlcipher"] }
@@ -124,7 +125,7 @@ sha2.workspace = true
 thiserror.workspace = true
 unicode-normalization = "0.1"
 unicode-segmentation = "1.13"
-uuid.workspace = true
+uuid = { workspace = true, features = ["v5"] }
 zeroize.workspace = true
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 phonenumber = { path = "../../vendor/phonenumber", version = "=0.3.10" }
