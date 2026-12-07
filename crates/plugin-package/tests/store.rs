@@ -311,6 +311,44 @@ fn update_that_only_changes_code_does_not_need_approval() {
 }
 
 #[test]
+fn phone_permissions_add_their_own_install_warnings() {
+    let fx = Fixture::new();
+    let mut store = fx.store("binding-a");
+    let rules_only = fx.folder("rules-only", &manifest("1.0.0", &["phone:rules"], &[]));
+    let preview = store.preview_folder(&rules_only).expect("preview");
+    assert!(preview.warnings.contains(&InstallWarning::PhoneRules));
+    assert!(!preview.warnings.contains(&InstallWarning::PhoneSends));
+
+    let with_sends = fx.folder(
+        "with-sends",
+        &manifest("1.0.0", &["phone:rules", "phone:sends"], &[]),
+    );
+    let preview = store.preview_folder(&with_sends).expect("preview");
+    assert!(preview.warnings.contains(&InstallWarning::PhoneRules));
+    assert!(preview.warnings.contains(&InstallWarning::PhoneSends));
+}
+
+#[test]
+fn update_adding_phone_sends_requires_approval() {
+    let fx = Fixture::new();
+    let mut store = fx.store("binding-a");
+    let v1 = fx.folder("sends1", &manifest("1.0.0", &["phone:rules"], &[]));
+    let p1 = store.preview_folder(&v1).expect("preview");
+    store.install(&p1.preview_id).expect("install");
+
+    let v2 = fx.folder(
+        "sends2",
+        &manifest("1.1.0", &["phone:rules", "phone:sends"], &[]),
+    );
+    let p2 = store.preview_folder(&v2).expect("preview update");
+    assert_eq!(p2.kind, InstallKind::Update);
+    assert!(p2.requires_approval);
+    assert_eq!(p2.added.permissions, vec![Permission::PhoneSends]);
+    assert!(p2.removed.permissions.is_empty());
+    assert!(p2.warnings.contains(&InstallWarning::PhoneSends));
+}
+
+#[test]
 fn update_removing_a_permission_reports_removed_without_approval() {
     let fx = Fixture::new();
     let mut store = fx.store("binding-a");

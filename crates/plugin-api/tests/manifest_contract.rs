@@ -41,6 +41,17 @@ fn valid_manifest_round_trips_without_changes() {
 }
 
 #[test]
+fn phone_sends_requires_phone_rules() {
+    assert!(accepts(set("permissions", json!(["phone:rules"]))));
+    assert!(accepts(set(
+        "permissions",
+        json!(["phone:rules", "phone:sends"])
+    )));
+    assert!(!accepts(set("permissions", json!(["phone:sends"]))));
+    assert!(!accepts(set("permissions", json!(["phone:status"]))));
+}
+
+#[test]
 fn unknown_fields_are_rejected_at_every_level() {
     assert!(!accepts(|m| m["unexpected"] = json!(true)));
     assert!(!accepts(|m| m["contributes"]["unexpected"] = json!(true)));

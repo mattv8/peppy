@@ -100,6 +100,8 @@ pub enum InstallWarning {
     ReadsOpenConversation,
     ReadsContacts,
     ReadsMedia,
+    PhoneRules,
+    PhoneSends,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

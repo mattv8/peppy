@@ -333,3 +333,121 @@ describe("host call limits (contracts-plugins.md §8)", () => {
     expect(tree.root.text).toBe("limit_exceeded");
   });
 });
+
+describe("phone rules host calls", () => {
+  const sendsRule = { id: "hold", trigger: "sendDispatch", conditions: [{ type: "timeWindow", startMinute: 0, endMinute: 300, weekdays: [] }], actions: ["holdSend"] };
+  const refuseRule = { id: "refuse", trigger: "sendDispatch", conditions: [{ type: "transport", anyOf: ["sms"] }], actions: ["refuseSend"] };
+  const addressRule = { id: "bank", trigger: "messageReceived", conditions: [{ type: "address", anyOf: ["My Bank"] }], actions: ["archive"] };
+  const bodyRule = { id: "code", trigger: "messageReceived", conditions: [{ type: "bodyContains", anyOf: ["statement ready"] }], actions: ["pin"] };
+  const recordRule = { id: "night", trigger: "messageReceived", conditions: [{ type: "timeWindow", startMinute: 0, endMinute: 60, weekdays: [] }], actions: ["recordMatch"] };
+  const organiseRule = { id: "quiet", trigger: "messageReceived", conditions: [{ type: "timeWindow", startMinute: 1320, endMinute: 360, weekdays: [] }], actions: ["archive", "markSeen"] };
+
+  /** A view whose render and action both try one host call and report its outcome. */
+  function callSource(method: string, args: Json): string {
+    return `function attempt() {
+      try { peppy.host.call(${JSON.stringify(method)}, ${JSON.stringify(args)}); return "allowed"; }
+      catch (error) { return error.code; }
+    }
+    peppy.register({ views: { inbox: {
+      render() { return peppy.ui.tree(peppy.ui.text(attempt())); },
+      action() { return { kind: "notice", tone: "info", text: attempt() }; }
+    } } });`;
+  }
+
+  /** Runs one call from an action, where rule writes are allowed, and reports the outcome and host calls. */
+  function outcome(permissions: string[], method: string, args: Json) {
+    const calls: string[] = [];
+    const harness = createHarness({
+      manifest: { ...manifest, permissions: permissions as PluginManifest["permissions"] },
+      source: callSource(method, args),
+      host: (name) => {
+        calls.push(name);
+        return {};
+      },
+    });
+    const result = harness.action({ kind: "view", id: "inbox" }, { type: "click", id: "try" });
+    const text = result.kind === "notice" ? result.text : "";
+    return { rendered: text, calls };
+  }
+
+  it.each<[string, Json]>([
+    ["phone.gateways", {}],
+    ["phone.rules.get", { gatewayId: "g" }],
+    ["phone.rules.set", { gatewayId: "g", rules: [organiseRule] }],
+    ["phone.rules.clear", { gatewayId: "g" }],
+    ["phone.matches.page", { gatewayId: "g" }],
+  ])("%s needs phone:rules", (method, args) => {
+    expect(outcome([], method, args)).toEqual({ rendered: "permission_denied", calls: [] });
+  });
+
+  it("phone.matches.page also needs messages:read:all", () => {
+    expect(outcome(["phone:rules"], "phone.matches.page", { gatewayId: "g" }).rendered).toBe("permission_denied");
+    expect(outcome(["phone:rules", "messages:read:all"], "phone.matches.page", { gatewayId: "g" }).rendered).toBe("allowed");
+  });
+
+  it("an organising rule set needs phone:rules alone", () => {
+    expect(outcome(["phone:rules"], "phone.rules.set", { gatewayId: "g", rules: [organiseRule] }).rendered).toBe("allowed");
+  });
+
+  it.each<[string, Json]>([
+    ["holdSend", sendsRule],
+    ["refuseSend", refuseRule],
+  ])("a rule set that uses %s needs phone:sends", (_action, rule) => {
+    const args = { gatewayId: "g", rules: [rule] };
+    expect(outcome(["phone:rules"], "phone.rules.set", args).rendered).toBe("permission_denied");
+    expect(outcome(["phone:rules", "phone:sends"], "phone.rules.set", args).rendered).toBe("allowed");
+  });
+
+  it.each<[string, Json]>([
+    ["address", addressRule],
+    ["bodyContains", bodyRule],
+    ["recordMatch", recordRule],
+  ])("a rule set with %s needs messages:read:all", (_kind, rule) => {
+    const args = { gatewayId: "g", rules: [rule] };
+    expect(outcome(["phone:rules"], "phone.rules.set", args).rendered).toBe("permission_denied");
+    expect(outcome(["phone:rules", "messages:read:all"], "phone.rules.set", args).rendered).toBe("allowed");
+  });
+
+  it("refuses phone.rules.set and phone.rules.clear during render before the host", () => {
+    const all: string[] = ["phone:rules", "phone:sends", "messages:read:all"];
+    const args = { gatewayId: "g", rules: [sendsRule] };
+    const render = (method: string, value: Json) => {
+      const calls: string[] = [];
+      const harness = createHarness({
+        manifest: { ...manifest, permissions: all as PluginManifest["permissions"] },
+        source: `peppy.register({ views: { inbox: { render() {
+          try { peppy.host.call(${JSON.stringify(method)}, ${JSON.stringify(value)}); }
+          catch (error) { return peppy.ui.tree(peppy.ui.text(error.code)); }
+          return peppy.ui.tree(peppy.ui.text("allowed"));
+        }, action() { return { kind: "none" }; } } } });`,
+        host: (name) => {
+          calls.push(name);
+          return {};
+        },
+      });
+      return { text: (harness.render({ kind: "view", id: "inbox" }).root as { text: string }).text, calls };
+    };
+    expect(render("phone.rules.set", args)).toEqual({ text: "permission_denied", calls: [] });
+    expect(render("phone.rules.clear", { gatewayId: "g" })).toEqual({ text: "permission_denied", calls: [] });
+    expect(render("phone.rules.get", { gatewayId: "g" })).toEqual({ text: "allowed", calls: ["phone.rules.get"] });
+  });
+
+  it("lets an action write rules, and passes the call to the host", () => {
+    const args = { gatewayId: "g", rules: [sendsRule] };
+    const calls: Array<{ method: string; args: Json }> = [];
+    const harness = createHarness({
+      manifest: { ...manifest, permissions: ["phone:rules", "phone:sends"] },
+      source: callSource("phone.rules.set", args),
+      host: (method, value) => {
+        calls.push({ method, args: value });
+        return { changed: true };
+      },
+    });
+    expect(harness.action({ kind: "view", id: "inbox" }, { type: "click", id: "save" })).toEqual({ kind: "notice", tone: "info", text: "allowed" });
+    expect(calls).toEqual([{ method: "phone.rules.set", args }]);
+  });
+
+  it("refuses rules that are not an array before the host", () => {
+    expect(outcome(["phone:rules"], "phone.rules.set", { gatewayId: "g", rules: "hold" })).toEqual({ rendered: "invalid_args", calls: [] });
+  });
+});

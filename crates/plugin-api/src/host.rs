@@ -1,7 +1,10 @@
+use crate::manifest::Permission;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use ts_rs::TS;
+
+pub use peppy_phone_rules::{Action, Condition, Rule, RuleSet, RuleTransport, Trigger, Weekday};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -322,4 +325,127 @@ pub struct FetchResponse {
     #[ts(type = "Record<string, string>")]
     pub headers: BTreeMap<String, String>,
     pub body_text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PhoneGateway {
+    pub gateway_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PhoneGatewaysResult {
+    pub items: Vec<PhoneGateway>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PhoneRulesGetArgs {
+    pub gateway_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum PhoneRulesStatus {
+    Pending,
+    Active,
+    SwitchedOff,
+    Invalid,
+    OverLimit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PhoneRulesGetResult {
+    /// None when this desktop has written no rules for the plugin, or withdrew them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub rules: Option<Vec<Rule>>,
+    /// None when no rules are written. `pending` until the phone reports on this revision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub status: Option<PhoneRulesStatus>,
+    /// The phone's master switch as last reported; None when unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub phone_enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PhoneRulesSetArgs {
+    pub gateway_id: String,
+    pub rules: Vec<Rule>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PhoneRulesClearArgs {
+    pub gateway_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PhoneRulesWriteResult {
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PhoneMatchesPageArgs {
+    pub gateway_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub before: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PhoneMatch {
+    pub rule_id: String,
+    pub trigger: String,
+    pub outcomes: Vec<String>,
+    /// Unix time in milliseconds, as the phone recorded it.
+    #[ts(type = "number")]
+    pub at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub command_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PhoneMatchesPageResult {
+    pub items: Vec<PhoneMatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub next_before: Option<String>,
+}
+
+/// Permissions a rule set needs beyond `phone:rules`: `phone:sends` when a rule holds or
+/// refuses sends; `messages:read:all` when a rule has an `address` or `bodyContains`
+/// condition or the `recordMatch` action.
+pub fn phone_rules_required_permissions(rules: &RuleSet) -> Vec<Permission> {
+    let mut required = Vec::new();
+    if rules.gates_sends() {
+        required.push(Permission::PhoneSends);
+    }
+    let records = rules
+        .rules
+        .iter()
+        .any(|rule| rule.actions.contains(&Action::RecordMatch));
+    if rules.reads_content() || records {
+        required.push(Permission::MessagesReadAll);
+    }
+    required
 }

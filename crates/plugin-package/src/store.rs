@@ -56,6 +56,12 @@ pub trait GrantFreshness: Send + Sync {
 const STAGING_DIR: &str = ".staging";
 const REGISTRY_DIR: &str = ".registry";
 const VERSIONS_DIR: &str = "versions";
+
+#[cfg(test)]
+thread_local! {
+    /// Registry index reads made on this thread, so tests can count what a batch read costs.
+    pub(crate) static INDEX_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
 const JOURNAL_FILE: &str = "successor.json";
 // An index can contain many grants; individual pointer and journal records are much smaller.
 const MAX_INDEX_BYTES: u64 = 8 * 1024 * 1024;
@@ -83,6 +89,16 @@ enum SuccessorChange {
 struct SealedSuccessor {
     successor: Successor,
     mac: String,
+}
+
+/// What the registry authoritatively says about one plugin. Only `Approved` authorizes anything.
+/// `NotInstalled` and `NotApproved` need positive evidence. Every other failure is an `Err`, which
+/// means the answer is unknown.
+#[derive(Debug, Clone)]
+pub enum Approval {
+    NotInstalled,
+    NotApproved,
+    Approved { manifest: Box<PluginManifest> },
 }
 
 /// An installed plugin as the registry records it.
@@ -599,6 +615,108 @@ impl PluginStore {
             .iter()
             .filter_map(|(id, record)| self.describe(id, record))
             .collect())
+    }
+
+    /// What the registry says about one plugin now. Unlike `list`, a read that fails is an error,
+    /// never a plugin reported as unapproved, so a transient fault cannot look like a revocation.
+    pub fn approval(&self, id: &str) -> Result<Approval> {
+        let _lock = lock_shared(&self.binding_dir())?;
+        let index = self.read_index_strict()?;
+        self.approval_in(&index, id)
+    }
+
+    /// `approval` for several plugins from one registry read. Answers keep the order of `ids`.
+    pub fn approvals(&self, ids: &[&str]) -> Result<Vec<Result<Approval>>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _lock = lock_shared(&self.binding_dir())?;
+        let index = self.read_index_strict()?;
+        Ok(ids.iter().map(|id| self.approval_in(&index, id)).collect())
+    }
+
+    /// Answers for one plugin from an index that was read in full. Only these states prove "no
+    /// authority": no key for the id with no live anchor; an authenticated, current record that is
+    /// disabled or revoked; an authenticated current record whose tree the store accepts. Every other
+    /// state is unknown, including a record that fails authentication or names another id, an anchor
+    /// that is missing or does not match the record's provenance, a pointer that is missing, malformed
+    /// or names another tree, a developer-folder record that also has a signer, and every read failure.
+    fn approval_in(&self, index: &Index, id: &str) -> Result<Approval> {
+        let Some(record) = index.plugins.get(id) else {
+            return self.absent_key_answer(id);
+        };
+        if check_plugin_id(id).is_err() || record.plugin_id != id {
+            return Err(unreadable_entry());
+        }
+        // The anchor is the provenance-aware one `record_anchor` computes. A signed record is proof only
+        // while the anchor and the pointer still agree with it, whatever its enabled flag says.
+        if !self.auth.record_is_authentic(record) || !self.is_fresh(id, record) {
+            return Err(unreadable_entry());
+        }
+        match self.pointer_tree_checked(id)? {
+            Some(tree) if tree == record.tree_hash => {}
+            _ => return Err(unreadable_entry()),
+        }
+        if record.registry.is_none()
+            && record.developer_folder == Some(true)
+            && !is_developer_folder_shape(record)
+        {
+            return Err(unreadable_entry());
+        }
+        // A revoked registry grant and a disabled record are both written by an authenticated successor
+        // that moved the anchor in the same commit, so with the anchor and pointer agreeing they are current.
+        if record.registry.as_ref().is_some_and(|grant| grant.revoked) || !record.enabled {
+            return Ok(Approval::NotApproved);
+        }
+        // Registry installs also need a current signed status to run. Approval cannot check its expiry,
+        // so `load_registry` stays the gate that runs them.
+        let package = self.validated_tree(id, record)?;
+        Ok(Approval::Approved {
+            manifest: Box::new(package.manifest),
+        })
+    }
+
+    /// The answer for an id with no key in an index that was read in full. A plugin is not installed
+    /// only when no live anchor names it: no anchor, an empty anchor left by a removal, or a registry
+    /// tombstone for this same id. Any other anchor is an install or removal that has not finished
+    /// (the anchor moves before the index), so it is unknown.
+    fn absent_key_answer(&self, id: &str) -> Result<Approval> {
+        if check_plugin_id(id).is_err() {
+            return Ok(Approval::NotInstalled);
+        }
+        let anchor = match &self.freshness {
+            Some(freshness) => freshness.get(id)?,
+            None => None,
+        };
+        match anchor.as_deref() {
+            None | Some([]) => Ok(Approval::NotInstalled),
+            Some(value) if value.starts_with(REGISTRY_TOMBSTONE_PREFIX) => {
+                if read_registry_tombstone(value)?.approval.plugin_id == id {
+                    Ok(Approval::NotInstalled)
+                } else {
+                    Err(unreadable_entry())
+                }
+            }
+            Some(_) => Err(unreadable_entry()),
+        }
+    }
+
+    /// Whether the authenticated, current record for `id` is an unsigned developer-folder install.
+    /// The host uses this to withdraw a developer folder's authority when developer folders are off.
+    pub fn developer_folder_installed(&self, id: &str) -> Result<bool> {
+        check_plugin_id(id)?;
+        let _lock = lock_shared(&self.binding_dir())?;
+        let index = self.read_index_strict()?;
+        let Some(record) = index.plugins.get(id) else {
+            return Ok(false);
+        };
+        if record.plugin_id != id
+            || !self.auth.record_is_authentic(record)
+            || !self.is_fresh(id, record)
+        {
+            return Err(unreadable_entry());
+        }
+        Ok(record.registry.is_none() && is_developer_folder_shape(record))
     }
 
     /// The installed files of one approved plugin, verified against the approved tree hash.
@@ -1267,11 +1385,24 @@ impl PluginStore {
     }
 
     fn read_index(&self) -> Result<Index> {
+        #[cfg(test)]
+        INDEX_READS.with(|reads| reads.set(reads.get() + 1));
         let path = self.index_path();
         match self.read_registry_entry(INDEX_FILE, MAX_INDEX_BYTES)? {
             Some(bytes) => parse_index(&bytes, &path),
             None => Ok(Index::default()),
         }
+    }
+
+    /// The index for a strict lookup. Unlike `read_index`, a missing index file is an error: an empty
+    /// registry must not be mistaken for proof that every plugin was removed.
+    fn read_index_strict(&self) -> Result<Index> {
+        #[cfg(test)]
+        INDEX_READS.with(|reads| reads.set(reads.get() + 1));
+        let bytes = open_dir_chain(&self.root, &[&self.binding, REGISTRY_DIR])
+            .map_err(PackageError::from)
+            .and_then(|dir| read_bounded_entry(&dir, INDEX_FILE, MAX_INDEX_BYTES))?;
+        parse_index(&bytes, &self.index_path())
     }
 
     fn read_registry_entry(&self, name: &str, max_bytes: u64) -> Result<Option<Vec<u8>>> {
@@ -1299,6 +1430,28 @@ impl PluginStore {
         let pointer: Pointer = serde_json::from_slice(&bytes).ok()?;
         (pointer.plugin_id == id && self.auth.pointer_is_authentic(&pointer))
             .then_some(pointer.tree_hash)
+    }
+
+    /// The tree hash the pointer names. A missing or unreadable-as-pointer file is `None`; any
+    /// other read failure is an error.
+    fn pointer_tree_checked(&self, id: &str) -> Result<Option<String>> {
+        let read = open_dir_chain(&self.root, &[&self.binding, id])
+            .map_err(PackageError::from)
+            .and_then(|dir| read_bounded_entry(&dir, POINTER_FILE, MAX_POINTER_BYTES));
+        let bytes = match read {
+            Ok(bytes) => bytes,
+            Err(PackageError::Storage(error)) if error.kind() == ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let Ok(pointer) = serde_json::from_slice::<Pointer>(&bytes) else {
+            return Ok(None);
+        };
+        Ok(
+            (pointer.plugin_id == id && self.auth.pointer_is_authentic(&pointer))
+                .then_some(pointer.tree_hash),
+        )
     }
 
     /// Whether the record authenticates and the pointer names its version.
@@ -1465,6 +1618,13 @@ impl PluginStore {
     fn pointer_path(&self, id: &str) -> PathBuf {
         self.plugin_dir(id).join(POINTER_FILE)
     }
+}
+
+/// The error for a registry entry that is authenticated but cannot be read back.
+fn unreadable_entry() -> PackageError {
+    PackageError::Storage(std::io::Error::other(
+        "the registry entry could not be read",
+    ))
 }
 
 const REGISTRY_ANCHOR_PREFIX: &[u8] = b"registry:";
@@ -1705,6 +1865,8 @@ fn warnings_for(manifest: &PluginManifest) -> Vec<InstallWarning> {
             Permission::MessagesReadOpen => InstallWarning::ReadsOpenConversation,
             Permission::ContactsRead => InstallWarning::ReadsContacts,
             Permission::MediaRead => InstallWarning::ReadsMedia,
+            Permission::PhoneRules => InstallWarning::PhoneRules,
+            Permission::PhoneSends => InstallWarning::PhoneSends,
             Permission::ConversationsList | Permission::Storage => continue,
         };
         warnings.push(warning);
@@ -2325,6 +2487,514 @@ mod commit_tests {
             };
             assert_eq!(reopened.list().unwrap()[0].link, Some(expected_link));
         }
+    }
+
+    /// Freshness whose reads can be made to fail, as a credential store does when it is unavailable.
+    #[derive(Clone, Default)]
+    struct FlakyFreshness {
+        inner: Freshness,
+        failing: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl GrantFreshness for FlakyFreshness {
+        fn get(&self, id: &str) -> std::io::Result<Option<Vec<u8>>> {
+            if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(std::io::Error::other("credential store unavailable"));
+            }
+            self.inner.get(id)
+        }
+
+        fn set(&self, id: &str, value: &[u8]) -> std::io::Result<()> {
+            self.inner.set(id, value)
+        }
+    }
+
+    #[test]
+    fn approval_reports_a_failed_read_as_an_error_not_as_a_revocation() {
+        let root = tempfile::tempdir().unwrap();
+        let sources = tempfile::tempdir().unwrap();
+        let freshness = FlakyFreshness::default();
+        let mut store =
+            PluginStore::open_protected(root.path(), "binding-a", KEY, Box::new(freshness.clone()))
+                .unwrap();
+        let preview = store
+            .preview_folder(&folder(sources.path(), "1.0.0", "body"))
+            .unwrap();
+        store.install(&preview.preview_id).unwrap();
+        assert!(matches!(
+            store.approval(ID).unwrap(),
+            super::Approval::Approved { .. }
+        ));
+        assert!(matches!(
+            store.approval("com.example.absent").unwrap(),
+            super::Approval::NotInstalled
+        ));
+        freshness
+            .failing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(store.approval(ID).is_err());
+        freshness
+            .failing
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(
+            store.approval(ID).unwrap(),
+            super::Approval::Approved { .. }
+        ));
+    }
+
+    #[test]
+    fn approvals_answers_each_plugin_from_one_registry_read() {
+        let root = tempfile::tempdir().unwrap();
+        let sources = tempfile::tempdir().unwrap();
+        let mut store = PluginStore::open_protected(
+            root.path(),
+            "binding-a",
+            KEY,
+            Box::new(FlakyFreshness::default()),
+        )
+        .unwrap();
+        let preview = store
+            .preview_folder(&folder(sources.path(), "1.0.0", "body"))
+            .unwrap();
+        store.install(&preview.preview_id).unwrap();
+        let answers = store.approvals(&[ID, "com.example.absent"]).unwrap();
+        assert_eq!(answers.len(), 2);
+        assert!(matches!(
+            answers[0].as_ref().unwrap(),
+            super::Approval::Approved { .. }
+        ));
+        assert!(matches!(
+            answers[1].as_ref().unwrap(),
+            super::Approval::NotInstalled
+        ));
+    }
+
+    /// The first file called `name` under `dir`, searching folders too.
+    #[cfg(unix)]
+    fn find_named_file(dir: &Path, name: &str) -> PathBuf {
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(folder) = pending.pop() {
+            for entry in fs::read_dir(&folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.file_name().is_some_and(|file| file == name) {
+                    return path;
+                }
+            }
+        }
+        panic!("no {name} under {}", dir.display());
+    }
+
+    /// Makes the installed `main.js` of `id` unopenable, or readable again.
+    #[cfg(unix)]
+    fn set_installed_main_readable(store: &PluginStore, id: &str, tree: &str, readable: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        let version = store.version_dir(id, tree).unwrap();
+        let main = find_named_file(&version, "main.js");
+        let mode = if readable { 0o644 } else { 0o000 };
+        fs::set_permissions(&main, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn approval_reports_an_installed_file_that_cannot_be_opened_as_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        let sources = tempfile::tempdir().unwrap();
+        let mut store = PluginStore::open_protected(
+            root.path(),
+            "binding-a",
+            KEY,
+            Box::new(Freshness::default()),
+        )
+        .unwrap();
+        let preview = store
+            .preview_folder(&folder(sources.path(), "1.0.0", "body"))
+            .unwrap();
+        store.install(&preview.preview_id).unwrap();
+        set_installed_main_readable(&store, ID, &preview.tree_hash, false);
+        let unknown = store.approval(ID);
+        set_installed_main_readable(&store, ID, &preview.tree_hash, true);
+        assert!(
+            unknown.is_err(),
+            "an unopenable file is unknown, not unapproved"
+        );
+        assert!(matches!(
+            store.approval(ID).unwrap(),
+            super::Approval::Approved { .. }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn approval_reports_a_missing_executable_under_an_intact_record_as_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        let sources = tempfile::tempdir().unwrap();
+        let mut store = PluginStore::open_protected(
+            root.path(),
+            "binding-a",
+            KEY,
+            Box::new(Freshness::default()),
+        )
+        .unwrap();
+        let preview = store
+            .preview_folder(&folder(sources.path(), "1.0.0", "body"))
+            .unwrap();
+        store.install(&preview.preview_id).unwrap();
+        let version = store.version_dir(ID, &preview.tree_hash).unwrap();
+        fs::remove_file(find_named_file(&version, "main.js")).unwrap();
+        assert!(
+            store.approval(ID).is_err(),
+            "a missing file under an intact record is unknown, not unapproved"
+        );
+    }
+
+    #[test]
+    fn approval_of_a_disabled_plugin_is_not_approved() {
+        let root = tempfile::tempdir().unwrap();
+        let sources = tempfile::tempdir().unwrap();
+        let mut store = PluginStore::open_protected(
+            root.path(),
+            "binding-a",
+            KEY,
+            Box::new(Freshness::default()),
+        )
+        .unwrap();
+        let preview = store
+            .preview_folder(&folder(sources.path(), "1.0.0", "body"))
+            .unwrap();
+        store.install(&preview.preview_id).unwrap();
+        store.set_enabled(ID, false).unwrap();
+        assert!(matches!(
+            store.approval(ID).unwrap(),
+            super::Approval::NotApproved
+        ));
+    }
+
+    #[test]
+    fn approval_of_a_healthy_plugin_carries_its_grants() {
+        let root = tempfile::tempdir().unwrap();
+        let sources = tempfile::tempdir().unwrap();
+        let mut store = PluginStore::open_protected(
+            root.path(),
+            "binding-a",
+            KEY,
+            Box::new(Freshness::default()),
+        )
+        .unwrap();
+        let preview = store
+            .preview_folder(&folder(sources.path(), "1.0.0", "body"))
+            .unwrap();
+        store.install(&preview.preview_id).unwrap();
+        match store.approval(ID).unwrap() {
+            super::Approval::Approved { manifest, .. } => {
+                assert!(
+                    manifest
+                        .permissions
+                        .contains(&peppy_plugin_api::Permission::Storage)
+                );
+            }
+            other => panic!("expected an approved plugin, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_old_disabled_record_behind_a_newer_anchor_is_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        let sources = tempfile::tempdir().unwrap();
+        let (mut store, _, _) = store_with_one_plugin(root.path(), sources.path());
+        store.set_enabled(ID, false).unwrap();
+        let old_disabled = fs::read(index_file(root.path())).unwrap();
+        store.set_enabled(ID, true).unwrap();
+        fs::write(index_file(root.path()), &old_disabled).unwrap();
+        assert!(
+            store.approval(ID).is_err(),
+            "a signed disable that the protected anchor has moved past is not proof"
+        );
+    }
+
+    #[test]
+    fn an_old_disabled_record_with_a_conflicting_pointer_is_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        let sources = tempfile::tempdir().unwrap();
+        let (mut store, freshness, _) = store_with_one_plugin(root.path(), sources.path());
+        store.set_enabled(ID, false).unwrap();
+        let old_disabled = fs::read(index_file(root.path())).unwrap();
+        let old_anchor: serde_json::Value = serde_json::from_slice(&old_disabled).unwrap();
+        let old_mac = old_anchor["plugins"][ID]["mac"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let preview = store
+            .preview_folder(&folder(sources.path(), "1.1.0", "new"))
+            .unwrap();
+        store.install(&preview.preview_id).unwrap();
+        // The disabled record and its anchor are restored, while the pointer names the newer tree.
+        fs::write(index_file(root.path()), &old_disabled).unwrap();
+        freshness
+            .0
+            .lock()
+            .unwrap()
+            .insert(ID.to_owned(), old_mac.into_bytes());
+        assert!(store.approval(ID).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_current_disabled_record_is_not_approved_even_when_a_file_cannot_be_opened() {
+        let root = tempfile::tempdir().unwrap();
+        let sources = tempfile::tempdir().unwrap();
+        let (mut store, _, tree) = store_with_one_plugin(root.path(), sources.path());
+        store.set_enabled(ID, false).unwrap();
+        let version = store.version_dir(ID, &tree).unwrap();
+        let main = find_named_file(&version, "main.js");
+        set_installed_main_readable(&store, ID, &tree, false);
+        let answer = store.approval(ID);
+        set_installed_main_readable(&store, ID, &tree, true);
+        assert!(matches!(answer.unwrap(), super::Approval::NotApproved));
+        assert!(main.exists());
+    }
+
+    #[test]
+    fn an_invalid_id_present_as_a_key_is_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        let sources = tempfile::tempdir().unwrap();
+        let (store, _, _) = store_with_one_plugin(root.path(), sources.path());
+        let mut index: serde_json::Value =
+            serde_json::from_slice(&fs::read(index_file(root.path())).unwrap()).unwrap();
+        let record = index["plugins"][ID].clone();
+        index["plugins"]["not a valid id"] = record;
+        fs::write(index_file(root.path()), index.to_string()).unwrap();
+        assert!(
+            store.approval("not a valid id").is_err(),
+            "a key that is present is not proof of absence"
+        );
+    }
+
+    #[test]
+    fn an_anchor_without_its_index_key_is_unknown_not_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let sources = tempfile::tempdir().unwrap();
+        let (store, _, _) = store_with_one_plugin(root.path(), sources.path());
+        let mut index: serde_json::Value =
+            serde_json::from_slice(&fs::read(index_file(root.path())).unwrap()).unwrap();
+        index["plugins"].as_object_mut().unwrap().remove(ID);
+        fs::write(index_file(root.path()), index.to_string()).unwrap();
+        assert!(
+            store.approval(ID).is_err(),
+            "an interrupted install leaves its anchor before the key, which is not proof of removal"
+        );
+    }
+
+    #[test]
+    fn a_developer_folder_install_is_approved_by_the_registry_store() {
+        let root = tempfile::tempdir().unwrap();
+        let sources = tempfile::tempdir().unwrap();
+        let freshness = Freshness::default();
+        let mut store =
+            PluginStore::open_protected(root.path(), "binding-a", KEY, Box::new(freshness.clone()))
+                .unwrap();
+        let preview = store
+            .preview_developer_folder(&folder(sources.path(), "1.0.0", "dev"))
+            .unwrap();
+        store.install(&preview.preview_id).unwrap();
+        assert!(matches!(
+            store.approval(ID).unwrap(),
+            super::Approval::Approved { .. }
+        ));
+    }
+
+    #[test]
+    fn developer_folder_installed_answers_only_for_developer_folder_records() {
+        let root = tempfile::tempdir().unwrap();
+        let sources = tempfile::tempdir().unwrap();
+        let (store, _, _) = store_with_one_plugin(root.path(), sources.path());
+        assert!(
+            !store.developer_folder_installed(ID).unwrap(),
+            "an unsigned folder installed by preview_folder is not a developer folder"
+        );
+        assert!(
+            !store
+                .developer_folder_installed("com.example.absent")
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn a_developer_folder_record_that_also_has_a_signer_is_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        let sources = tempfile::tempdir().unwrap();
+        let freshness = Freshness::default();
+        let mut store =
+            PluginStore::open_protected(root.path(), "binding-a", KEY, Box::new(freshness.clone()))
+                .unwrap();
+        let preview = store
+            .preview_developer_folder(&folder(sources.path(), "1.0.0", "dev"))
+            .unwrap();
+        store.install(&preview.preview_id).unwrap();
+        let mut index: serde_json::Value =
+            serde_json::from_slice(&fs::read(index_file(root.path())).unwrap()).unwrap();
+        let mut record: crate::grant::Record =
+            serde_json::from_value(index["plugins"][ID].clone()).unwrap();
+        record.signer = Some("not-a-developer-folder".into());
+        let sealed = store.auth.seal_record(&record);
+        freshness
+            .0
+            .lock()
+            .unwrap()
+            .insert(ID.to_owned(), sealed.mac.clone().unwrap().into_bytes());
+        index["plugins"][ID] = serde_json::to_value(&sealed).unwrap();
+        fs::write(index_file(root.path()), index.to_string()).unwrap();
+        assert!(
+            store.approval(ID).is_err(),
+            "a developer-folder record with a signer matches neither provenance, so it is not proof"
+        );
+    }
+
+    #[test]
+    fn an_empty_batch_reads_no_registry_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let store = PluginStore::open_protected(
+            root.path(),
+            "binding-a",
+            KEY,
+            Box::new(Freshness::default()),
+        )
+        .unwrap();
+        assert!(
+            store.approvals(&[]).unwrap().is_empty(),
+            "no index file is needed for no ids"
+        );
+    }
+
+    /// The on-disk index file of the test binding.
+    fn index_file(root: &Path) -> PathBuf {
+        root.join("binding-a")
+            .join(super::REGISTRY_DIR)
+            .join(crate::grant::INDEX_FILE)
+    }
+
+    /// A store with one installed plugin, and the freshness it anchors to.
+    fn store_with_one_plugin(root: &Path, sources: &Path) -> (PluginStore, Freshness, String) {
+        let freshness = Freshness::default();
+        let mut store =
+            PluginStore::open_protected(root, "binding-a", KEY, Box::new(freshness.clone()))
+                .unwrap();
+        let preview = store
+            .preview_folder(&folder(sources, "1.0.0", "old"))
+            .unwrap();
+        store.install(&preview.preview_id).unwrap();
+        (store, freshness, preview.tree_hash)
+    }
+
+    #[test]
+    fn a_stale_authentic_pointer_beside_an_anchored_successor_is_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        let sources = tempfile::tempdir().unwrap();
+        let (mut store, _, _) = store_with_one_plugin(root.path(), sources.path());
+        let stale_pointer = fs::read(store.pointer_path(ID)).unwrap();
+        let preview = store
+            .preview_folder(&folder(sources.path(), "1.1.0", "new"))
+            .unwrap();
+        store.install(&preview.preview_id).unwrap();
+        fs::write(store.pointer_path(ID), &stale_pointer).unwrap();
+        assert!(
+            store.approval(ID).is_err(),
+            "a pointer naming another tree is an interrupted update, not a revocation"
+        );
+    }
+
+    #[test]
+    fn an_anchor_updated_before_the_index_is_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        let sources = tempfile::tempdir().unwrap();
+        let (mut store, _, _) = store_with_one_plugin(root.path(), sources.path());
+        let index_before = fs::read(index_file(root.path())).unwrap();
+        let preview = store
+            .preview_folder(&folder(sources.path(), "1.1.0", "new"))
+            .unwrap();
+        store.install(&preview.preview_id).unwrap();
+        fs::write(index_file(root.path()), &index_before).unwrap();
+        assert!(store.approval(ID).is_err());
+    }
+
+    #[test]
+    fn a_missing_anchor_is_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        let sources = tempfile::tempdir().unwrap();
+        let (store, freshness, _) = store_with_one_plugin(root.path(), sources.path());
+        freshness.0.lock().unwrap().remove(ID);
+        assert!(store.approval(ID).is_err());
+    }
+
+    #[test]
+    fn a_tampered_record_is_unknown_not_unapproved() {
+        let root = tempfile::tempdir().unwrap();
+        let sources = tempfile::tempdir().unwrap();
+        let (store, _, _) = store_with_one_plugin(root.path(), sources.path());
+        let mut index: serde_json::Value =
+            serde_json::from_slice(&fs::read(index_file(root.path())).unwrap()).unwrap();
+        index["plugins"][ID]["enabled"] = json!(false);
+        fs::write(index_file(root.path()), index.to_string()).unwrap();
+        assert!(store.approval(ID).is_err());
+    }
+
+    #[test]
+    fn a_missing_index_file_is_unknown_for_an_installed_id() {
+        let root = tempfile::tempdir().unwrap();
+        let sources = tempfile::tempdir().unwrap();
+        let (store, _, _) = store_with_one_plugin(root.path(), sources.path());
+        fs::remove_file(index_file(root.path())).unwrap();
+        assert!(
+            store.approval(ID).is_err(),
+            "no index file is not proof of absence"
+        );
+    }
+
+    #[test]
+    fn an_index_without_the_key_is_not_installed() {
+        let root = tempfile::tempdir().unwrap();
+        let sources = tempfile::tempdir().unwrap();
+        let (store, _, _) = store_with_one_plugin(root.path(), sources.path());
+        assert!(matches!(
+            store.approval("com.example.absent").unwrap(),
+            super::Approval::NotInstalled
+        ));
+        assert!(matches!(
+            store.approval("not a valid plugin id").unwrap(),
+            super::Approval::NotInstalled
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn approvals_reads_the_index_once_and_keeps_each_answer_separate() {
+        let root = tempfile::tempdir().unwrap();
+        let sources = tempfile::tempdir().unwrap();
+        let mut store = PluginStore::open_protected(
+            root.path(),
+            "binding-a",
+            KEY,
+            Box::new(Freshness::default()),
+        )
+        .unwrap();
+        let preview = store
+            .preview_folder(&folder(sources.path(), "1.0.0", "body"))
+            .unwrap();
+        store.install(&preview.preview_id).unwrap();
+        set_installed_main_readable(&store, ID, &preview.tree_hash, false);
+        super::INDEX_READS.with(|reads| reads.set(0));
+        let answers = store.approvals(&[ID, "com.example.absent", ID]);
+        let reads = super::INDEX_READS.with(|reads| reads.get());
+        set_installed_main_readable(&store, ID, &preview.tree_hash, true);
+        let answers = answers.unwrap();
+        assert_eq!(reads, 1, "one index read for every plugin in the batch");
+        assert!(answers[0].is_err());
+        assert!(matches!(
+            answers[1].as_ref().unwrap(),
+            super::Approval::NotInstalled
+        ));
+        assert!(answers[2].is_err());
     }
 
     #[test]

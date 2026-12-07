@@ -105,6 +105,8 @@ Each id matches `^[a-z][a-z0-9-]{0,31}$` and is unique within its kind. Icon nam
 | `contacts:read` | `contacts.search`. Shows a warning at install. |
 | `media:read` | `media.read` for raster attachments up to 1 MiB decoded. Shows a warning at install. |
 | `storage` | `peppy.storage` (encrypted per plugin, 5 MiB total, values up to 64 KiB). |
+| `phone:rules` | `phone.*` host methods for the gateway phone's rules. Shows a warning at install. See [Phone rules](#phone-rules). |
+| `phone:sends` | Rules that hold or refuse texts before they are sent. Requires `phone:rules`. Shows a warning at install. |
 
 `origins` lets `peppy.fetch` call those hosts over HTTPS. Install shows a network warning, because a plugin can send what it reads to a declared address.
 
@@ -196,8 +198,100 @@ Ids (`button`, `textInput`, `select`, `switch`, `form`) match `^[A-Za-z0-9_-]{1,
 | `storage.remove` | `storage` | `{ key }` | `{}` |
 | `storage.keys` | `storage` | `{}` | `{ keys }` |
 | `fetch.request` | the URL's origin is in `origins` | `{ url, method?, headers?, body? }` | `{ status, headers, bodyText }` |
+| `phone.gateways` | `phone:rules` | `{}` | `{ items: [{ gatewayId, label? }] }` |
+| `phone.rules.get` | `phone:rules` | `{ gatewayId }` | `{ rules?, status?, phoneEnabled? }`. `rules` is absent when this computer has no rule set on that phone, including after a withdrawal. |
+| `phone.rules.set` | `phone:rules`, plus `phone:sends` or `messages:read:all` when the rules need them | `{ gatewayId, rules }` | `{ changed }`. Refused during `render`. |
+| `phone.rules.clear` | `phone:rules` | `{ gatewayId }` | `{ changed }`. Refused during `render`. |
+| `phone.matches.page` | `phone:rules` and `messages:read:all` | `{ gatewayId, before?, limit?: 1–100 (default 50) }` | `{ items, nextBefore? }`. Each item has `ruleId`, `trigger`, `outcomes`, `atMs` and optional `messageId` and `commandId`. |
 
 Shortcuts: `peppy.storage.get/set/remove/keys` and `peppy.fetch(url, { method, headers, body })`.
+
+## Phone rules
+
+Phone rules let a plugin sort incoming texts on a gateway phone. They can also hold or refuse texts that the phone is about to send. The phone runs the rules. Plugin code never runs on the phone.
+
+Rules are fixed JSON, not code. The phone checks each rule set against the limits below. A set it rejects is reported as invalid, and it runs nothing.
+
+### What the phone does and does not do
+
+- It never runs plugin code.
+- It never sends a text. A rule can hold or refuse a send, but it cannot start one.
+- It never acts on a text that carries a one-time code.
+- It never moves a conversation out of Spam or Archived.
+- A hold window lasts at most 5 hours (300 minutes).
+- A held text goes out on the phone's first sync after its window ends. That can take up to about 15 minutes.
+- A carrier text that is still unsent 6 hours after the gateway received it fails as late, as it would without a rule.
+
+### Permissions
+
+- `phone:rules` lets the plugin write rule sets. On its own, it gives the plugin nothing derived from messages.
+- `phone:sends` lets a rule hold or refuse texts. It requires `phone:rules`.
+- A rule set also needs `messages:read:all` when a rule has an `address` or `bodyContains` condition, or the `recordMatch` action. `phone.matches.page` needs `messages:read:all` too. The phone writes a match record only for a rule that has `recordMatch`.
+
+The harness applies the same permission checks, so a test shows the refusals that these permissions cause.
+
+### Rule JSON
+
+A rule set is an object with a `rules` array. Each rule has an `id`, a `trigger`, one to four `conditions` (at most one of each type) and one to four distinct `actions`. A `transport` condition (`sms`, `mms` or `rcs`) is allowed only on a `sendDispatch` rule.
+
+A `messageReceived` rule runs when an incoming text arrives. It can use `archive`, `pin`, `markSeen` and `recordMatch`:
+
+```json
+{
+  "id": "bank-statements",
+  "trigger": "messageReceived",
+  "conditions": [
+    { "type": "address", "anyOf": ["My Bank"] },
+    { "type": "bodyContains", "anyOf": ["statement ready"] }
+  ],
+  "actions": ["archive", "markSeen", "recordMatch"]
+}
+```
+
+A `sendDispatch` rule runs before a text is sent. It must use exactly one of `holdSend` or `refuseSend`, and a `holdSend` rule needs a `timeWindow` of 1 to 300 minutes:
+
+```json
+{
+  "id": "hold-early-weekend",
+  "trigger": "sendDispatch",
+  "conditions": [
+    { "type": "timeWindow", "startMinute": 0, "endMinute": 300, "weekdays": ["sat", "sun"] },
+    { "type": "transport", "anyOf": ["sms", "mms"] }
+  ],
+  "actions": ["holdSend"]
+}
+```
+
+Times are minutes after local midnight, so `480` is 08:00. A window may cross midnight. An empty `weekdays` list means every day.
+
+### Limits
+
+| What | Limit |
+|---|---|
+| Rules in one rule set | 32 |
+| Conditions in one rule | 4, at most one of each type |
+| Actions in one rule | 4 |
+| Entries in an `address` condition | 200, each up to 64 characters |
+| Phrases in a `bodyContains` condition | 16, each 2 to 120 characters |
+| Serialized rule set | 32 KiB (32,768 bytes) |
+| Hold window | 1 to 300 minutes |
+| Body text that `bodyContains` checks | the first 4,000 characters |
+| Rule writes | 10 per minute for each plugin |
+| Rule sets a phone runs | 16. Any others report `over_limit`. |
+| Match records kept | 500 for each plugin, gateway and writing computer |
+
+### Ownership and switches
+
+- Each computer keeps its own rule sets. `phone.rules.get` returns only the rules this computer wrote.
+- An unchanged rule set writes nothing.
+- The host withdraws the rule sets this computer wrote for a plugin when the plugin is disabled or removed, when it is no longer approved, when an update or grant change leaves it without a permission its rule set needs, and when this computer can no longer read a rule set it wrote. Such a set is kept only while the plugin holds `phone:rules`, `phone:sends` and `messages:read:all`.
+- After a withdrawal, `phone.rules.get` returns no `rules`. The plugin should set its rules again when it is ready.
+- The phone lists each plugin's rules as one entry for each computer that wrote them, and its owner can switch an entry off. A switched-off entry stays off when a newer rule set is written, until someone switches it on at the phone.
+- A write does not change the phone's master switch. `phone.rules.get` reports that switch as `phoneEnabled`.
+
+```js
+const result = peppy.host.call("phone.rules.set", { gatewayId, rules });
+```
 
 Error codes: `permission_denied`, `invalid_args`, `not_found`, `stale`, `limit_exceeded`, `unavailable`.
 
