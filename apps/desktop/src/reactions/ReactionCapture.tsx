@@ -30,6 +30,12 @@ export function ReactionCapture({ route, platform, coarse, openPicker, writesPau
   const nativePicker = Boolean(openPicker);
   const hint = pickerHint({ platform, coarse, nativePicker, failed });
   const sentence = route === "text" ? " Sends as a text message." : "";
+  const routine = `${hint}${sentence}`;
+  // A visible launch failure already states its recovery, so the hidden hint keeps only the SMS disclosure.
+  const showPickerFailure = failed && !invalid;
+  const visibleCopy = invalid ? INVALID_CAPTURE_COPY : showPickerFailure ? hint : undefined;
+  const hiddenHint = showPickerFailure ? sentence.trim() : routine;
+  const describedBy = [visibleCopy && "message-reaction-capture-error", hiddenHint && "message-reaction-capture-hint", writesPaused && "update-paused-description"];
 
   useEffect(() => {
     const field = input.current;
@@ -84,7 +90,7 @@ export function ReactionCapture({ route, platform, coarse, openPicker, writesPau
         type="text"
         placeholder="Emoji"
         aria-label="Emoji reaction"
-        aria-describedby={writesPaused ? "message-reaction-capture-hint update-paused-description" : "message-reaction-capture-hint"}
+        aria-describedby={describedBy.filter(Boolean).join(" ")}
         aria-disabled={writesPaused || undefined}
         readOnly={writesPaused}
         aria-invalid={invalid || undefined}
@@ -97,6 +103,7 @@ export function ReactionCapture({ route, platform, coarse, openPicker, writesPau
         onKeyDown={onKeyDown}
       />
     </div>
-    <p id="message-reaction-capture-hint" data-reaction-capture-hint={failed ? "failed" : undefined}>{invalid ? INVALID_CAPTURE_COPY : `${hint}${sentence}`}</p>
+    {hiddenHint && <p id="message-reaction-capture-hint" className="sr-only">{hiddenHint}</p>}
+    {visibleCopy && <p id="message-reaction-capture-error" data-reaction-capture-hint={failed ? "failed" : undefined}>{visibleCopy}</p>}
   </div>;
 }

@@ -245,6 +245,10 @@ export function MessageReactionLayer({ reaction, barRef, messages, reactionSuppo
     const labelNode = message.sender === "other" ? row?.querySelector<HTMLElement>(".message-sender-label") : null;
     const listRect = list.getBoundingClientRect();
     const metrics = barMetrics({ coarse, listWidth: listRect.width, capture: mode === "capture", canReply: replyOffered });
+    const captureBar = mode === "capture" && !notice
+      ? barRef.current?.querySelector<HTMLElement>('#message-reaction-bar[data-reaction-mode="capture"]')
+      : null;
+    const captureHeight = captureBar?.getBoundingClientRect().height || captureBar?.offsetHeight;
     const visual = window.visualViewport;
     const viewport = visual ? { top: visual.offsetTop, bottom: visual.offsetTop + visual.height } : { top: 0, bottom: window.innerHeight };
     setQuickCount(metrics.quick || QUICK_REACTIONS.length);
@@ -258,12 +262,12 @@ export function MessageReactionLayer({ reaction, barRef, messages, reactionSuppo
       label: labelNode?.getBoundingClientRect(),
       chipsBottom: row?.querySelector<HTMLElement>(".reaction-badges:not(.reaction-badges-overlay)")?.getBoundingClientRect().bottom,
       width: metrics.width,
-      height: metrics.height,
+      height: captureHeight || metrics.height,
       touch: coarse,
       reach: measureReach(anchor),
       allowCover: target.origin !== "pointer" || mode === "capture",
     }));
-  }, [replyOffered, coarse, message, mode, target]);
+  }, [barRef, replyOffered, coarse, message, mode, notice, target]);
 
   useLayoutEffect(() => { measure(); }, [measure]);
 
@@ -286,6 +290,13 @@ export function MessageReactionLayer({ reaction, barRef, messages, reactionSuppo
     const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(schedule);
     if (list) observer?.observe(list);
     if (content) observer?.observe(content);
+    const captureBar = !hidden && mode === "capture" && !notice
+      ? barRef.current?.querySelector<HTMLElement>('#message-reaction-bar[data-reaction-mode="capture"]')
+      : null;
+    if (captureBar) {
+      observer?.observe(captureBar);
+      schedule();
+    }
     const visual = window.visualViewport;
     visual?.addEventListener("resize", schedule);
     visual?.addEventListener("scroll", schedule);
@@ -298,7 +309,7 @@ export function MessageReactionLayer({ reaction, barRef, messages, reactionSuppo
       visual?.removeEventListener("scroll", schedule);
       window.removeEventListener("resize", schedule);
     };
-  }, [measure, target]);
+  }, [barRef, hidden, measure, mode, notice, target]);
 
   // The ring marks the slide under the bar, and only in a run of more than one photo.
   useEffect(() => {
