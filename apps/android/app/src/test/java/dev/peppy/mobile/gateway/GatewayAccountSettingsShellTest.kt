@@ -183,6 +183,8 @@ class GatewayAccountSettingsShellTest : GatewayTestBase() {
             compose.waitUntil { compose.onAllNodesWithTag("attachment-storage-row").fetchSemanticsNodes().isNotEmpty() }
             compose.onNodeWithTag("attachment-storage-row").performScrollTo().performClick()
             compose.waitUntil(10_000) { statusRequests.get() == 1 }
+            // The request is counted when the server receives it, before the page shows its answer.
+            compose.waitUntil(10_000) { compose.onAllNodesWithTag("attachment-storage-capacity-notice").fetchSemanticsNodes().isNotEmpty() }
             compose.onNodeWithTag("attachment-storage-capacity-notice").fetchSemanticsNode()
             compose.onNodeWithTag("attachment-storage-cause").fetchSemanticsNode()
             compose.onNodeWithTag("attachment-storage-capacity-notice-action").performScrollTo().performClick()
