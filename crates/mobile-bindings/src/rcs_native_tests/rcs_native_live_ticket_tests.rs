@@ -267,6 +267,17 @@ fn same_live_go_ticket_accepts_media_without_a_caption() {
 fn one_command_sends_two_media_indexes_with_distinct_permits_and_only_one_caption() {
     let fixture =
         one_to_one_media_fixture_with("caption first", 2, "android-subscription-7", Some(1_000));
+    let parent = with_client(&fixture.gateway.client, |core| {
+        Ok(core
+            .pending_commands()?
+            .into_iter()
+            .find(|command| command.command_id.to_string() == fixture.command_id)
+            .unwrap()
+            .message
+            .record
+            .message_id)
+    })
+    .unwrap();
     let media_candidates =
         gateway_pending_rcs_media_commands(fixture.gateway.clone(), 1_000).unwrap();
     assert!(
@@ -280,7 +291,6 @@ fn one_command_sends_two_media_indexes_with_distinct_permits_and_only_one_captio
             .iter()
             .any(|candidate| candidate.command_id == fixture.command_id)
     );
-
     let mut tmp_ids = Vec::new();
     let mut bodies = Vec::new();
     for expected_index in 0..2 {
@@ -334,6 +344,25 @@ fn one_command_sends_two_media_indexes_with_distinct_permits_and_only_one_captio
             1_001,
         )
         .unwrap();
+        with_client(&fixture.gateway.client, |core| {
+            assert_eq!(
+                core.rcs_media_outgoing_status(parent, expected_index)?
+                    .unwrap()
+                    .state,
+                peppy_client_core::RcsMediaSyncState::Sending
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert!(matches!(
+            gateway_issue_rcs_media_permit(
+                fixture.gateway.clone(),
+                fixture.command_id.clone(),
+                expected_index,
+                1_001,
+            ),
+            Err(MobileBindingsError::InvalidRequest)
+        ));
     }
 
     assert_ne!(tmp_ids[0], tmp_ids[1]);
@@ -353,6 +382,19 @@ fn one_command_sends_two_media_indexes_with_distinct_permits_and_only_one_captio
             .iter()
             .any(|candidate| candidate.command_id == fixture.command_id)
     );
+    fixture.gateway.pending_outbox_json_batch(100).unwrap();
+    with_client(&fixture.gateway.client, |core| {
+        for index in 0..2 {
+            assert_eq!(
+                core.rcs_media_outgoing_status(parent, index)?
+                    .unwrap()
+                    .state,
+                peppy_client_core::RcsMediaSyncState::OutcomeUnknown
+            );
+        }
+        Ok(())
+    })
+    .unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -362,15 +404,76 @@ fn one_command_sends_two_media_indexes_with_distinct_permits_and_only_one_captio
         let conversation = fixture.conversation_id.parse().unwrap();
         let owner = core.begin_rcs_link_ownership(conversation, 0)?;
         let before = core.messages(conversation)?.len();
-        let parent = core
-            .messages(conversation)?
-            .into_iter()
-            .find(|message| message.payload.record.attachments.len() == 2)
-            .unwrap()
-            .payload
-            .record
-            .message_id;
         for (index, tmp_id) in tmp_ids.iter().enumerate() {
+            if index == 0 {
+                let caption = serde_json::json!({
+                    "google_message_id": "caption-only-echo",
+                    "google_conversation_id": "conversation-local",
+                    "direction": "outgoing",
+                    "body": bodies[index],
+                    "sent_at_ms": now + 1_000,
+                    "status": "sent",
+                    "tmp_id": tmp_id,
+                    "rcs_reported": true,
+                    "e2ee_reported": null,
+                    "attachments": []
+                });
+                let outcome = fixture
+                    .gateway
+                    .gateway_ingest_go_rcs_record_json(
+                        fixture.conversation_id.clone(),
+                        owner.ownership_generation,
+                        caption.to_string(),
+                    )
+                    .unwrap();
+                assert_eq!(outcome.status_outcome.as_deref(), Some("status_unchanged"));
+                assert_eq!(
+                    core.rcs_media_outgoing_status(parent, 0)?.unwrap().state,
+                    peppy_client_core::RcsMediaSyncState::OutcomeUnknown
+                );
+                let media = serde_json::json!({
+                    "google_message_id": "media-echo-0",
+                    "google_conversation_id": "conversation-local",
+                    "direction": "outgoing",
+                    "body": bodies[index],
+                    "sent_at_ms": now + 1_000,
+                    "status": "",
+                    "tmp_id": tmp_id,
+                    "rcs_reported": true,
+                    "e2ee_reported": null,
+                    "attachments": [{
+                        "index": 0, "mime": "image/jpeg", "size": 12,
+                        "name": "echo.jpg", "media_ref": "private-echo-reference",
+                        "too_large": false
+                    }]
+                });
+                let outcome = fixture
+                    .gateway
+                    .gateway_ingest_go_rcs_record_json(
+                        fixture.conversation_id.clone(),
+                        owner.ownership_generation,
+                        media.to_string(),
+                    )
+                    .unwrap();
+                assert_eq!(outcome.record_outcome, "outgoing_matched");
+                assert_eq!(
+                    core.rcs_media_outgoing_status(parent, 0)?.unwrap().state,
+                    peppy_client_core::RcsMediaSyncState::OutcomeUnknown
+                );
+                let mut receipt = media;
+                receipt["tmp_id"] = serde_json::Value::Null;
+                receipt["status"] = serde_json::json!("delivered");
+                let outcome = fixture
+                    .gateway
+                    .gateway_ingest_go_rcs_record_json(
+                        fixture.conversation_id.clone(),
+                        owner.ownership_generation,
+                        receipt.to_string(),
+                    )
+                    .unwrap();
+                assert_eq!(outcome.record_outcome, "duplicate");
+                assert_eq!(outcome.status_outcome.as_deref(), Some("status_applied"));
+            }
             let record = peppy_client_core::RcsProjectedRecord {
                 google_message_id: format!("media-echo-{index}"),
                 google_conversation_id: "conversation-local".into(),
@@ -404,7 +507,11 @@ fn one_command_sends_two_media_indexes_with_distinct_permits_and_only_one_captio
                     owner.ownership_generation,
                     record.clone()
                 )?,
-                peppy_client_core::RcsReceiveOutcome::OutgoingMatched
+                if index == 0 {
+                    peppy_client_core::RcsReceiveOutcome::Duplicate
+                } else {
+                    peppy_client_core::RcsReceiveOutcome::OutgoingMatched
+                }
             );
             assert_eq!(
                 core.ingest_rcs_receive_observation(
@@ -415,6 +522,16 @@ fn one_command_sends_two_media_indexes_with_distinct_permits_and_only_one_captio
                     peppy_client_core::RcsObservationProvenance::Historical
                 )?,
                 peppy_client_core::RcsReceiveOutcome::Duplicate
+            );
+            assert_eq!(
+                core.rcs_media_outgoing_status(parent, index as u32)?
+                    .unwrap()
+                    .state,
+                if index == 0 {
+                    peppy_client_core::RcsMediaSyncState::Sent
+                } else {
+                    peppy_client_core::RcsMediaSyncState::OutcomeUnknown
+                }
             );
             assert!(matches!(
                 core.apply_rcs_projected_status(
@@ -430,7 +547,17 @@ fn one_command_sends_two_media_indexes_with_distinct_permits_and_only_one_captio
                 peppy_client_core::RcsReceiveOutcome::StatusApplied
                     | peppy_client_core::RcsReceiveOutcome::StatusUnchanged
             ));
+            assert_eq!(
+                core.rcs_media_outgoing_status(parent, index as u32)?
+                    .unwrap()
+                    .state,
+                peppy_client_core::RcsMediaSyncState::Sent
+            );
             if index == 0 {
+                assert_eq!(
+                    core.rcs_media_outgoing_status(parent, 1)?.unwrap().state,
+                    peppy_client_core::RcsMediaSyncState::OutcomeUnknown
+                );
                 assert!(
                     core.rcs_message_status(parent)?.is_none(),
                     "one delivered slot must not mark the album delivered"
@@ -743,6 +870,17 @@ fn uploaded_media_reference(attachment: &NativeRcsMediaAttachment) -> String {
 }
 
 fn run_live_media_ticket(fixture: Fixture, go_test: &str, expected_body: &str) {
+    let message_id = with_client(&fixture.gateway.client, |core| {
+        Ok(core
+            .pending_commands()?
+            .into_iter()
+            .find(|command| command.command_id.to_string() == fixture.command_id)
+            .unwrap()
+            .message
+            .record
+            .message_id)
+    })
+    .unwrap();
     let (child, mut reader, mut writer) = launch_live_ticket(go_test);
     write_frame(
         &mut writer,
@@ -869,6 +1007,25 @@ fn run_live_media_ticket(fixture: Fixture, go_test: &str, expected_body: &str) {
         begin.now_ms,
     )
     .unwrap();
+    with_client(&fixture.gateway.client, |core| {
+        assert_eq!(
+            core.rcs_media_outgoing_status(message_id, attachment.attachment_index)?
+                .unwrap()
+                .state,
+            peppy_client_core::RcsMediaSyncState::Sending
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert!(matches!(
+        gateway_issue_rcs_media_permit(
+            fixture.gateway.clone(),
+            fixture.command_id.clone(),
+            attachment.attachment_index,
+            begin.now_ms,
+        ),
+        Err(MobileBindingsError::InvalidRequest)
+    ));
     let output = child.wait_with_output().unwrap();
     assert!(
         output.status.success(),
