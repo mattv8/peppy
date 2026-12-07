@@ -54,7 +54,8 @@ impl BrowserCore {
             return Err(invalid());
         }
         let mut digest = [0u8; 32];
-        for (i, pair) in input.sha256.as_bytes().chunks_exact(2).enumerate() {
+        let (pairs, _) = input.sha256.as_bytes().as_chunks::<2>();
+        for (i, pair) in pairs.iter().enumerate() {
             let nibble = |value: u8| {
                 if value <= b'9' {
                     value - b'0'
