@@ -2333,6 +2333,481 @@ fn outgoing_tmp_echo_binds_existing_message_and_replays_after_reopen() {
 }
 
 #[test]
+fn media_status_requires_a_media_observation_before_receipt() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let config = config(&directory, "client", &vault);
+    let client = unlocked(&config, &vault);
+    let conversation = ConversationId::new();
+    let owner = client.begin_rcs_link_ownership(conversation, 0).unwrap();
+    let source = directory.path().join("photo.jpg");
+    std::fs::write(&source, b"test photo").unwrap();
+    let attachment = client
+        .prepare_attachment(&source, "image/jpeg", "photo.jpg")
+        .unwrap();
+    let queued = client
+        .queue_mms(
+            OutgoingMms {
+                conversation_id: conversation,
+                recipients: vec!["peer-local".into()],
+                body: "caption".into(),
+                attachment_ids: vec![attachment.attachment_id],
+                subject: None,
+            },
+            GatewayRoute::Carrier {
+                gateway_device_id: config.device_id,
+                subscription_id: "sim-local".into(),
+            },
+        )
+        .unwrap();
+    let connection = database(&config);
+    connection.execute(
+        "INSERT INTO rcs_media_send_ledger(command_id,attachment_index,attachment_id,state,tmp_id) VALUES(?,0,?,'committed','media-tmp')",
+        params![queued.command_id.to_string(), attachment.attachment_id.to_string()],
+    ).unwrap();
+    connection.execute(
+        "INSERT INTO rcs_media_tmp_dedup(google_tmp_id,command_id,attachment_index) VALUES('media-tmp',?,0)",
+        [queued.command_id.to_string()],
+    ).unwrap();
+    connection
+        .execute(
+            "INSERT INTO metadata(k,v) VALUES(?,?)",
+            params![
+                format!("rcs-media-target:{}:0", queued.command_id),
+                "provider-conversation"
+            ],
+        )
+        .unwrap();
+    // This synthetic media slot represents a claimed receive lane for this Google conversation.
+    connection
+        .execute(
+            "INSERT INTO metadata(k,v) VALUES(?,?)",
+            params![
+                format!("rcs_link_owner_google:{conversation}"),
+                "provider-conversation"
+            ],
+        )
+        .unwrap();
+    connection.execute(
+        "INSERT INTO rcs_media_send_status(message_id,attachment_index,state) VALUES(?,0,'sending')",
+        [queued.message_id.to_string()],
+    ).unwrap();
+    drop(connection);
+
+    let mut receipt = status(RcsProjectedStatus::Read);
+    receipt.tmp_id = Some("media-tmp".into());
+    assert_eq!(
+        client
+            .apply_rcs_projected_status(conversation, owner.ownership_generation, receipt.clone())
+            .unwrap(),
+        RcsReceiveOutcome::StatusUnchanged
+    );
+    assert_eq!(status_rank(&config, queued.message_id), None);
+    let mut unknown = receipt.clone();
+    unknown.google_message_id = "unknown-id".into();
+    unknown.tmp_id = None;
+    assert_eq!(
+        client
+            .apply_rcs_projected_status(conversation, owner.ownership_generation, unknown)
+            .unwrap(),
+        RcsReceiveOutcome::Rejected(RcsReceiveCode::IdentityConflict)
+    );
+
+    let mut caption = record("caption");
+    caption.google_message_id = "caption-id".into();
+    caption.direction = Direction::Outgoing;
+    caption.tmp_id = Some("media-tmp".into());
+    caption.rcs_reported = false;
+    caption.e2ee_reported = None;
+    assert_eq!(
+        client
+            .ingest_rcs_projected_record(conversation, owner.ownership_generation, caption.clone())
+            .unwrap(),
+        RcsReceiveOutcome::OutgoingMatched
+    );
+    caption.tmp_id = None;
+    assert_eq!(
+        client
+            .ingest_rcs_projected_record(conversation, owner.ownership_generation, caption)
+            .unwrap(),
+        RcsReceiveOutcome::Duplicate
+    );
+    receipt.google_message_id = "caption-id".into();
+    receipt.tmp_id = None;
+    assert_eq!(
+        client
+            .apply_rcs_projected_status(conversation, owner.ownership_generation, receipt.clone())
+            .unwrap(),
+        RcsReceiveOutcome::StatusUnchanged
+    );
+    assert_eq!(status_rank(&config, queued.message_id), Some(0));
+
+    let mut media = record("caption");
+    media.google_message_id = "media-id".into();
+    media.direction = Direction::Outgoing;
+    media.tmp_id = Some("media-tmp".into());
+    media.rcs_reported = false;
+    media.e2ee_reported = None;
+    media.attachments.push(RcsIncomingAttachment {
+        original_index: 0,
+        media_type: "image/jpeg".into(),
+        display_name: "photo.jpg".into(),
+        plaintext_bytes: 10,
+        too_large: false,
+        media_ref: "opaque-media".into(),
+    });
+    let mut old_media = media.clone();
+    old_media.sent_at_ms = Some(0);
+    assert_eq!(
+        client
+            .ingest_rcs_receive_observation(
+                conversation,
+                owner.ownership_generation,
+                old_media,
+                None,
+                RcsObservationProvenance::Historical
+            )
+            .unwrap(),
+        RcsReceiveOutcome::Rejected(RcsReceiveCode::ProviderFloor)
+    );
+    assert_eq!(
+        client
+            .ingest_rcs_projected_record(
+                conversation,
+                owner.ownership_generation + 1,
+                media.clone()
+            )
+            .unwrap(),
+        RcsReceiveOutcome::Rejected(RcsReceiveCode::OwnershipStale)
+    );
+    let mut wrong_conversation = media.clone();
+    wrong_conversation.google_conversation_id = "wrong-conversation".into();
+    assert_eq!(
+        client
+            .ingest_rcs_projected_record(
+                conversation,
+                owner.ownership_generation,
+                wrong_conversation
+            )
+            .unwrap(),
+        RcsReceiveOutcome::Rejected(RcsReceiveCode::IdentityConflict)
+    );
+    let mut media_caption = media.clone();
+    media_caption.attachments.clear();
+    assert_eq!(
+        client
+            .ingest_rcs_projected_record(conversation, owner.ownership_generation, media_caption)
+            .unwrap(),
+        RcsReceiveOutcome::OutgoingMatched
+    );
+    let mut invalid_media = media.clone();
+    invalid_media.attachments[0].plaintext_bytes = 0;
+    assert_eq!(
+        client
+            .ingest_rcs_projected_record(conversation, owner.ownership_generation, invalid_media)
+            .unwrap(),
+        RcsReceiveOutcome::Duplicate
+    );
+    let mut unproven_media_status = receipt.clone();
+    unproven_media_status.google_message_id = "media-id".into();
+    assert_eq!(
+        client
+            .apply_rcs_projected_status(
+                conversation,
+                owner.ownership_generation,
+                unproven_media_status
+            )
+            .unwrap(),
+        RcsReceiveOutcome::StatusUnchanged
+    );
+    assert_eq!(
+        client
+            .ingest_rcs_projected_record(conversation, owner.ownership_generation, media.clone())
+            .unwrap(),
+        RcsReceiveOutcome::Duplicate
+    );
+    let mut conflicting = media.clone();
+    conflicting.google_message_id = "other-media-id".into();
+    assert_eq!(
+        client
+            .ingest_rcs_projected_record(conversation, owner.ownership_generation, conflicting)
+            .unwrap(),
+        RcsReceiveOutcome::Rejected(RcsReceiveCode::IdentityConflict)
+    );
+    let second = client
+        .queue_mms(
+            OutgoingMms {
+                conversation_id: conversation,
+                recipients: vec!["peer-local".into()],
+                body: String::new(),
+                attachment_ids: vec![attachment.attachment_id],
+                subject: None,
+            },
+            GatewayRoute::Carrier {
+                gateway_device_id: config.device_id,
+                subscription_id: "sim-local".into(),
+            },
+        )
+        .unwrap();
+    let connection = database(&config);
+    connection.execute(
+        "INSERT INTO rcs_media_send_ledger(command_id,attachment_index,attachment_id,state,tmp_id) VALUES(?,0,?,'committed','other-tmp')",
+        params![second.command_id.to_string(), attachment.attachment_id.to_string()],
+    ).unwrap();
+    connection.execute(
+        "INSERT INTO rcs_media_tmp_dedup(google_tmp_id,command_id,attachment_index) VALUES('other-tmp',?,0)",
+        [second.command_id.to_string()],
+    ).unwrap();
+    connection
+        .execute(
+            "INSERT INTO metadata(k,v) VALUES(?,?)",
+            params![
+                format!("rcs-media-target:{}:0", second.command_id),
+                "provider-conversation"
+            ],
+        )
+        .unwrap();
+    drop(connection);
+    let mut reused_provider = media.clone();
+    reused_provider.tmp_id = Some("other-tmp".into());
+    assert_eq!(
+        client
+            .ingest_rcs_projected_record(conversation, owner.ownership_generation, reused_provider)
+            .unwrap(),
+        RcsReceiveOutcome::Rejected(RcsReceiveCode::IdentityConflict)
+    );
+    assert_eq!(
+        client
+            .ingest_rcs_projected_record(conversation, owner.ownership_generation, media)
+            .unwrap(),
+        RcsReceiveOutcome::Duplicate
+    );
+    receipt.google_message_id = "media-id".into();
+    let mut wrong_tmp = receipt.clone();
+    wrong_tmp.tmp_id = Some("wrong-tmp".into());
+    assert_eq!(
+        client
+            .apply_rcs_projected_status(conversation, owner.ownership_generation, wrong_tmp)
+            .unwrap(),
+        RcsReceiveOutcome::StatusUnchanged
+    );
+    assert_eq!(
+        client
+            .apply_rcs_projected_status(conversation, owner.ownership_generation, receipt.clone())
+            .unwrap(),
+        RcsReceiveOutcome::StatusApplied
+    );
+    assert_eq!(
+        client
+            .apply_rcs_projected_status(conversation, owner.ownership_generation, receipt)
+            .unwrap(),
+        RcsReceiveOutcome::StatusUnchanged
+    );
+}
+
+#[test]
+fn late_media_proof_preserves_unmatched_capture_identity() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let config = config(&directory, "late-media", &vault);
+    let client = unlocked(&config, &vault);
+    let conversation = ConversationId::new();
+    let owner = client.begin_rcs_link_ownership(conversation, 0).unwrap();
+    let source = directory.path().join("photo.jpg");
+    std::fs::write(&source, b"test photo").unwrap();
+    let attachment = client
+        .prepare_attachment(&source, "image/jpeg", "photo.jpg")
+        .unwrap();
+    let queued = client
+        .queue_mms(
+            OutgoingMms {
+                conversation_id: conversation,
+                recipients: vec!["peer-local".into()],
+                body: "original".into(),
+                attachment_ids: vec![attachment.attachment_id],
+                subject: None,
+            },
+            GatewayRoute::Carrier {
+                gateway_device_id: config.device_id,
+                subscription_id: "sim".into(),
+            },
+        )
+        .unwrap();
+    let db = database(&config);
+    db.execute("INSERT INTO rcs_media_send_ledger(command_id,attachment_index,attachment_id,state,tmp_id) VALUES(?,0,?,'committed','late-tmp')", params![queued.command_id.to_string(), attachment.attachment_id.to_string()]).unwrap();
+    db.execute("INSERT INTO rcs_media_tmp_dedup(google_tmp_id,command_id,attachment_index) VALUES('late-tmp',?,0)", [queued.command_id.to_string()]).unwrap();
+    db.execute("INSERT INTO rcs_media_send_status(message_id,attachment_index,state) VALUES(?,0,'sending')", [queued.message_id.to_string()]).unwrap();
+    db.execute(
+        "INSERT INTO metadata(k,v) VALUES(?,?)",
+        params![
+            format!("rcs-media-target:{}:0", queued.command_id),
+            "provider-conversation"
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO metadata(k,v) VALUES(?,?)",
+        params![
+            format!("rcs_link_owner_google:{conversation}"),
+            "provider-conversation"
+        ],
+    )
+    .unwrap();
+    drop(db);
+
+    let mut incompatible = record("incoming");
+    incompatible.google_message_id = "incompatible".into();
+    assert_eq!(
+        client
+            .ingest_rcs_projected_record(
+                conversation,
+                owner.ownership_generation,
+                incompatible.clone()
+            )
+            .unwrap(),
+        RcsReceiveOutcome::Inserted
+    );
+    incompatible.direction = Direction::Outgoing;
+    incompatible.tmp_id = Some("late-tmp".into());
+    incompatible.attachments = vec![RcsIncomingAttachment {
+        original_index: 0,
+        media_type: "image/jpeg".into(),
+        display_name: "photo.jpg".into(),
+        plaintext_bytes: 10,
+        too_large: false,
+        media_ref: "ref".into(),
+    }];
+    assert_eq!(
+        client
+            .ingest_rcs_projected_record(conversation, owner.ownership_generation, incompatible)
+            .unwrap(),
+        RcsReceiveOutcome::Rejected(RcsReceiveCode::IdentityConflict)
+    );
+
+    let mut capture = record("first observation");
+    capture.google_message_id = "late-id".into();
+    capture.direction = Direction::Outgoing;
+    assert_eq!(
+        client
+            .ingest_rcs_projected_record(conversation, owner.ownership_generation, capture.clone())
+            .unwrap(),
+        RcsReceiveOutcome::UnmatchedOutgoing
+    );
+    let before = client.messages(conversation).unwrap();
+    let captured = before
+        .iter()
+        .find(|item| item.payload.body == "first observation")
+        .unwrap()
+        .payload
+        .clone();
+    let next_epoch = Vault::epoch(vault.id, 2);
+    client
+        .unlock(&next_epoch.profile, &next_epoch.header, PASSPHRASE)
+        .unwrap();
+    client.activate_epoch(2).unwrap();
+    drop(client);
+    let client = unlocked(&config, &next_epoch);
+    assert_eq!(client.key_status().unwrap().unlocked_epochs, vec![2]);
+    let mut media = capture.clone();
+    media.tmp_id = Some("late-tmp".into());
+    media.attachments = vec![RcsIncomingAttachment {
+        original_index: 0,
+        media_type: "image/jpeg".into(),
+        display_name: "photo.jpg".into(),
+        plaintext_bytes: 10,
+        too_large: false,
+        media_ref: "ref".into(),
+    }];
+    let other_provider = serde_json::to_string(&("provider-conversation", "other-proof")).unwrap();
+    let db = database(&config);
+    db.execute(
+        "INSERT INTO rcs_message_identities(google_message_id,google_conversation_id,conversation_id,ownership_generation,message_id) VALUES('other-proof','provider-conversation',?,?,?)",
+        params![conversation.to_string(), owner.ownership_generation, captured.record.message_id.to_string()],
+    ).unwrap();
+    db.execute(
+        "INSERT INTO metadata(k,v) VALUES(?,?)",
+        params![
+            format!("rcs-media-proof-provider:{other_provider}"),
+            "another-slot"
+        ],
+    )
+    .unwrap();
+    drop(db);
+    assert_eq!(
+        client
+            .ingest_rcs_projected_record(conversation, owner.ownership_generation, media.clone())
+            .unwrap(),
+        RcsReceiveOutcome::Rejected(RcsReceiveCode::IdentityConflict)
+    );
+    let db = database(&config);
+    db.execute(
+        "DELETE FROM rcs_message_identities WHERE google_message_id='other-proof'",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "DELETE FROM metadata WHERE k=?",
+        [format!("rcs-media-proof-provider:{other_provider}")],
+    )
+    .unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE rcs_mirror_ids SET conflicted=1 WHERE mirror_id='late-id' AND conversation_id=? AND source='link'",
+            [conversation.to_string()],
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+    assert_eq!(
+        client
+            .ingest_rcs_projected_record(conversation, owner.ownership_generation, media.clone())
+            .unwrap(),
+        RcsReceiveOutcome::Rejected(RcsReceiveCode::IdentityConflict)
+    );
+    let db = database(&config);
+    assert_eq!(
+        db.execute(
+            "UPDATE rcs_mirror_ids SET conflicted=0 WHERE mirror_id='late-id' AND conversation_id=? AND source='link'",
+            [conversation.to_string()],
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+    assert_eq!(
+        client
+            .ingest_rcs_projected_record(conversation, owner.ownership_generation, media)
+            .unwrap(),
+        RcsReceiveOutcome::Duplicate
+    );
+    assert_eq!(
+        client
+            .ingest_rcs_projected_record(conversation, owner.ownership_generation, capture)
+            .unwrap(),
+        RcsReceiveOutcome::Duplicate
+    );
+    let mut receipt = status(RcsProjectedStatus::Sent);
+    receipt.google_message_id = "late-id".into();
+    assert_eq!(
+        client
+            .apply_rcs_projected_status(conversation, owner.ownership_generation, receipt)
+            .unwrap(),
+        RcsReceiveOutcome::StatusApplied
+    );
+    let after = client.messages(conversation).unwrap();
+    assert_eq!(before.len(), after.len());
+    assert_eq!(
+        after
+            .iter()
+            .find(|item| item.payload.record.message_id == captured.record.message_id)
+            .unwrap()
+            .payload,
+        captured
+    );
+}
+
+#[test]
 fn matched_echo_status_replicates_without_provider_identifiers() {
     let directory = tempfile::TempDir::new().unwrap();
     let vault = Vault::new();

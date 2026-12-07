@@ -3079,5 +3079,74 @@ fn native_media_reply_names_the_target_only_on_its_first_image() {
         gateway
             .record_rcs_media_outcome(queued.command_id, index, "ok")
             .unwrap();
+        gateway
+            .record_rcs_media_outcome(queued.command_id, index, "ok")
+            .unwrap();
     }
+    let state = |client: &Client, index| {
+        let id: String = encrypted_connection(&gateway_config)
+            .query_row(
+                "SELECT message_id FROM commands WHERE command_id=?",
+                [queued.command_id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        client
+            .rcs_media_outgoing_status(id.parse().unwrap(), index)
+            .unwrap()
+            .unwrap()
+            .state
+    };
+    assert_eq!(state(&gateway, 0), RcsMediaSyncState::Sending);
+    assert_eq!(state(&gateway, 1), RcsMediaSyncState::Sending);
+    assert_eq!(gateway.expire_rcs_media_confirmations_at(999).unwrap(), 0);
+    encrypted_connection(&gateway_config)
+        .execute(
+            "INSERT INTO metadata(k,v) VALUES('rcs-media-confirm:bogus:0','1')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        gateway.expire_rcs_media_confirmations_at(120_999).unwrap(),
+        0
+    );
+    drop(gateway);
+    let gateway = unlocked(&gateway_config, &vault);
+    let unsealed_before: i64 = encrypted_connection(&gateway_config)
+        .query_row(
+            "SELECT COUNT(*) FROM outbox WHERE state='unsealed'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        gateway.expire_rcs_media_confirmations_at(121_000).unwrap(),
+        2
+    );
+    let unsealed_after: i64 = encrypted_connection(&gateway_config)
+        .query_row(
+            "SELECT COUNT(*) FROM outbox WHERE state='unsealed'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(unsealed_after >= unsealed_before + 2);
+    assert_eq!(state(&gateway, 0), RcsMediaSyncState::OutcomeUnknown);
+    assert_eq!(state(&gateway, 1), RcsMediaSyncState::OutcomeUnknown);
+    gateway
+        .record_rcs_media_outcome(queued.command_id, 0, "ok")
+        .unwrap();
+    assert_eq!(state(&gateway, 0), RcsMediaSyncState::OutcomeUnknown);
+    assert_eq!(
+        gateway.expire_rcs_media_confirmations_at(121_001).unwrap(),
+        0
+    );
+    let accepted: i64 = encrypted_connection(&gateway_config)
+        .query_row(
+            "SELECT COUNT(*) FROM rcs_media_send_ledger WHERE command_id=? AND state='accepted'",
+            [queued.command_id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(accepted, 2);
 }

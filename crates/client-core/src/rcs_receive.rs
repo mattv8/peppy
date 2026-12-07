@@ -2,9 +2,9 @@ use crate::conversation_merge;
 use crate::rcs_media;
 use crate::rcs_mirror::{MirrorKey, MirrorSource};
 use crate::{
-    Client, ConversationId, Ctx, DeviceId, Direction, EnvelopePurpose, Error, Inserted, MessageId,
-    MessagePayload, MessageRecord, PrivatePayload, RcsMessageStatus, Transport, enqueue, get_meta,
-    insert_message, next_source_sequence, set_meta,
+    Client, CommandId, ConversationId, Ctx, DeviceId, Direction, EnvelopePurpose, Error, Inserted,
+    MessageId, MessagePayload, MessageRecord, PrivatePayload, RcsMessageStatus, Transport, enqueue,
+    get_meta, insert_message, json, next_source_sequence, set_meta,
 };
 use peppy_crypto::compaction_hmac;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -763,11 +763,22 @@ impl Client {
         {
             return Ok(RcsReceiveOutcome::Rejected(RcsReceiveCode::ProviderFloor));
         }
+        let media_routing_tmp = if record.direction == Direction::Outgoing {
+            record.tmp_id.clone().or(get_meta(
+                &tx,
+                &rcs_media::echo_identity_key(
+                    &record.google_conversation_id,
+                    &record.google_message_id,
+                )?,
+            )?)
+        } else {
+            None
+        };
         if record.direction == Direction::Outgoing
-            && let Some(tmp_id) = record.tmp_id.as_deref()
+            && let Some(tmp_id) = media_routing_tmp.as_deref()
             && rcs_media::attachment_for_tmp_id(&tx, tmp_id)?.is_some()
         {
-            let Some((_, _, message_id)) = rcs_media::echo_slot(
+            let Some((command, index, message_id)) = rcs_media::echo_slot(
                 &tx,
                 ctx.device_id,
                 conversation_id,
@@ -779,27 +790,94 @@ impl Client {
                     RcsReceiveCode::IdentityConflict,
                 ));
             };
-            let identity = record_identity(
+            if media_receive_route_closed(
                 &tx,
+                ctx.device_id,
                 conversation_id,
-                ownership_generation,
-                &record.google_message_id,
                 &record.google_conversation_id,
-                Some(message_id),
-                true,
-            )?;
-            if let RcsIdentityOutcome::Rejected(code) = identity {
-                return Ok(RcsReceiveOutcome::Rejected(code));
+            )? {
+                return Ok(RcsReceiveOutcome::Rejected(
+                    RcsReceiveCode::ConversationUnproven,
+                ));
             }
-            record_link_report(&tx, &mirror_ids(&record), conversation_id, message_id)?;
-            set_meta(
-                &tx,
-                &rcs_media::echo_identity_key(
+            let legacy_key = rcs_media::echo_identity_key(
+                &record.google_conversation_id,
+                &record.google_message_id,
+            )?;
+            if get_meta(&tx, &legacy_key)?.is_some_and(|existing| existing != tmp_id) {
+                return Ok(RcsReceiveOutcome::Rejected(
+                    RcsReceiveCode::IdentityConflict,
+                ));
+            }
+            // The legacy echo key routes captions; only a real media record creates receipt proof.
+            if record.tmp_id.as_deref() == Some(tmp_id)
+                && media_manifest_proves_echo(&record.attachments)
+            {
+                let provider_key = media_proof_provider_key(
                     &record.google_conversation_id,
                     &record.google_message_id,
-                )?,
-                tmp_id,
-            )?;
+                )?;
+                let slot_key = media_proof_slot_key(command, index);
+                let provider = json(&(&record.google_conversation_id, &record.google_message_id))?;
+                let existing_provider = get_meta(&tx, &provider_key)?;
+                let existing_slot = get_meta(&tx, &slot_key)?;
+                if existing_provider
+                    .as_deref()
+                    .is_some_and(|value| value != tmp_id)
+                    || existing_slot
+                        .as_deref()
+                        .is_some_and(|value| value != provider)
+                {
+                    return Ok(RcsReceiveOutcome::Rejected(
+                        RcsReceiveCode::IdentityConflict,
+                    ));
+                }
+                if existing_provider.is_none() {
+                    set_meta(&tx, &provider_key, tmp_id)?;
+                }
+                if existing_slot.is_none() {
+                    set_meta(&tx, &slot_key, &provider)?;
+                }
+            }
+            let existing = linked_message(&tx, &record)?;
+            let capture = if let Some(existing) = existing.filter(|id| *id != message_id) {
+                let provider_key = media_proof_provider_key(
+                    &record.google_conversation_id,
+                    &record.google_message_id,
+                )?;
+                let provider = json(&(&record.google_conversation_id, &record.google_message_id))?;
+                if get_meta(&tx, &provider_key)?.as_deref() != Some(tmp_id)
+                    || get_meta(&tx, &media_proof_slot_key(command, index))?.as_deref()
+                        != Some(provider.as_str())
+                    || !is_unmatched_media_capture(&tx, &ctx, conversation_id, &record, existing)?
+                {
+                    return Ok(RcsReceiveOutcome::Rejected(
+                        RcsReceiveCode::IdentityConflict,
+                    ));
+                }
+                true
+            } else {
+                false
+            };
+            let identity = if capture {
+                RcsIdentityOutcome::Duplicate
+            } else {
+                let identity = record_identity(
+                    &tx,
+                    conversation_id,
+                    ownership_generation,
+                    &record.google_message_id,
+                    &record.google_conversation_id,
+                    Some(message_id),
+                    true,
+                )?;
+                if let RcsIdentityOutcome::Rejected(code) = identity {
+                    return Ok(RcsReceiveOutcome::Rejected(code));
+                }
+                record_link_report(&tx, &mirror_ids(&record), conversation_id, message_id)?;
+                identity
+            };
+            set_meta(&tx, &legacy_key, tmp_id)?;
             apply_reported_facts(
                 &tx,
                 &ctx,
@@ -1043,16 +1121,27 @@ impl Client {
                 RcsReceiveCode::ConversationUnproven,
             ));
         }
-        let media_tmp = application.tmp_id.clone().or(get_meta(
+        let proof_tmp = get_meta(
             &tx,
-            &rcs_media::echo_identity_key(
+            &media_proof_provider_key(
                 &application.google_conversation_id,
                 &application.google_message_id,
             )?,
-        )?);
-        if let Some(tmp_id) = media_tmp
-            && rcs_media::attachment_for_tmp_id(&tx, &tmp_id)?.is_some()
-        {
+        )?;
+        if let Some(tmp_id) = proof_tmp {
+            if application
+                .tmp_id
+                .as_deref()
+                .is_some_and(|supplied| supplied != tmp_id)
+                || media_receive_route_closed(
+                    &tx,
+                    ctx.device_id,
+                    conversation_id,
+                    &application.google_conversation_id,
+                )?
+            {
+                return Ok(RcsReceiveOutcome::StatusUnchanged);
+            }
             let Some((command, index, id)) = rcs_media::echo_slot(
                 &tx,
                 ctx.device_id,
@@ -1061,29 +1150,17 @@ impl Client {
                 &tmp_id,
             )?
             else {
-                return Ok(RcsReceiveOutcome::Rejected(
-                    RcsReceiveCode::IdentityConflict,
-                ));
+                return Ok(RcsReceiveOutcome::StatusUnchanged);
             };
-            if let RcsIdentityOutcome::Rejected(code) = record_identity(
-                &tx,
-                conversation_id,
-                ownership_generation,
-                &application.google_message_id,
+            let provider = json(&(
                 &application.google_conversation_id,
-                Some(id),
-                true,
-            )? {
-                return Ok(RcsReceiveOutcome::Rejected(code));
+                &application.google_message_id,
+            ))?;
+            if get_meta(&tx, &media_proof_slot_key(command, index))?.as_deref()
+                != Some(provider.as_str())
+            {
+                return Ok(RcsReceiveOutcome::StatusUnchanged);
             }
-            set_meta(
-                &tx,
-                &rcs_media::echo_identity_key(
-                    &application.google_conversation_id,
-                    &application.google_message_id,
-                )?,
-                &tmp_id,
-            )?;
             let (receipt_changed, aggregate) =
                 rcs_media::apply_echo_receipt(&tx, &ctx, command, index, id, application.status)?;
             let aggregate_changed = if let Some(status) = aggregate
@@ -1112,6 +1189,24 @@ impl Client {
             } else {
                 RcsReceiveOutcome::StatusUnchanged
             });
+        }
+        let legacy_tmp = get_meta(
+            &tx,
+            &rcs_media::echo_identity_key(
+                &application.google_conversation_id,
+                &application.google_message_id,
+            )?,
+        )?;
+        if legacy_tmp.is_some()
+            || application
+                .tmp_id
+                .as_deref()
+                .map(|tmp| rcs_media::attachment_for_tmp_id(&tx, tmp))
+                .transpose()?
+                .flatten()
+                .is_some()
+        {
+            return Ok(RcsReceiveOutcome::StatusUnchanged);
         }
         let mut message_id: Option<String> = tx.query_row(
             "SELECT message_id FROM rcs_message_identities WHERE google_message_id=? AND google_conversation_id=? AND conversation_id=?",
@@ -1161,6 +1256,14 @@ impl Client {
                 RcsReceiveCode::IdentityConflict,
             ));
         };
+        let media_message: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM commands c JOIN rcs_media_send_ledger l ON l.command_id=c.command_id WHERE c.message_id=?)",
+            [&message_id],
+            |row| row.get(0),
+        )?;
+        if media_message {
+            return Ok(RcsReceiveOutcome::StatusUnchanged);
+        }
         let message_id: MessageId = message_id.parse().map_err(|_| Error::Database)?;
         let status = match application.status {
             RcsProjectedStatus::Sending => RcsMessageStatus::Sending,
@@ -1998,6 +2101,138 @@ fn validate_provider_row(row: &RcsProviderRow) -> Result<(), Error> {
         return Err(Error::InvalidRequest("invalid RCS provider row"));
     }
     Ok(())
+}
+
+fn media_proof_provider_key(
+    google_conversation: &str,
+    google_message: &str,
+) -> Result<String, Error> {
+    Ok(format!(
+        "rcs-media-proof-provider:{}",
+        json(&(google_conversation, google_message))?
+    ))
+}
+
+fn media_receive_route_closed(
+    conn: &Connection,
+    device: DeviceId,
+    conversation: ConversationId,
+    google_conversation: &str,
+) -> Result<bool, Error> {
+    if get_meta(conn, &link_owner_google_key(conversation))?.as_deref() != Some(google_conversation)
+    {
+        return Ok(true);
+    }
+    if let Some(mapping) = crate::rcs_group::group_mapping(conn, conversation)? {
+        return Ok(!mapping.state.receives()
+            || mapping.gateway_device_id != device
+            || mapping.google_conversation_id != google_conversation);
+    }
+    one_to_one_receive_closed(conn, conversation, Some(google_conversation))
+}
+
+fn is_unmatched_media_capture(
+    conn: &Connection,
+    ctx: &Ctx<'_>,
+    conversation: ConversationId,
+    record: &RcsProjectedRecord,
+    message_id: MessageId,
+) -> Result<bool, Error> {
+    let mirror = MirrorKey {
+        mirror_id: &record.google_message_id,
+        conversation_id: conversation,
+        source: MirrorSource::Link,
+    };
+    if crate::rcs_mirror::message(conn, mirror)? != Some(message_id) {
+        return Ok(false);
+    }
+    let Some(message) = rcs_media::load_message(conn, message_id)? else {
+        return Ok(false);
+    };
+    if message.record.conversation_id != conversation
+        || message.source_device_id != ctx.device_id
+        || message.direction != Direction::Outgoing
+        || message.transport != Transport::Rcs
+        || !message.rcs_capture
+    {
+        return Ok(false);
+    }
+    let identity_is_uncommanded: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM rcs_message_identities WHERE google_message_id=? AND google_conversation_id=? AND conversation_id=? AND message_id=?) AND NOT EXISTS(SELECT 1 FROM commands WHERE message_id=?)",
+        params![record.google_message_id, record.google_conversation_id, conversation.to_string(), message_id.to_string(), message_id.to_string()],
+        |row| row.get(0),
+    )?;
+    if !identity_is_uncommanded {
+        return Ok(false);
+    }
+    let mut query = conn.prepare(
+        "SELECT google_conversation_id,google_message_id FROM rcs_message_identities WHERE message_id=? AND NOT (google_conversation_id=? AND google_message_id=?)",
+    )?;
+    let other_identities = query.query_map(
+        params![
+            message_id.to_string(),
+            record.google_conversation_id,
+            record.google_message_id
+        ],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    )?;
+    for identity in other_identities {
+        let (google_conversation, google_message) = identity?;
+        if get_meta(
+            conn,
+            &media_proof_provider_key(&google_conversation, &google_message)?,
+        )?
+        .is_some()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn media_proof_slot_key(command: CommandId, index: u32) -> String {
+    format!("rcs-media-proof-slot:{command}:{index}")
+}
+
+fn media_manifest_proves_echo(attachments: &[RcsIncomingAttachment]) -> bool {
+    let [attachment] = attachments else {
+        return false;
+    };
+    attachment.original_index == 0
+        && !attachment.media_type.is_empty()
+        && attachment.media_type.len() <= 255
+        && !attachment.display_name.is_empty()
+        && attachment.display_name.len() <= 1024
+        && attachment.plaintext_bytes > 0
+        && attachment.plaintext_bytes <= i64::MAX as u64
+        && (attachment.too_large || !attachment.media_ref.is_empty())
+}
+
+#[cfg(test)]
+mod media_echo_manifest_tests {
+    use super::{RcsIncomingAttachment, media_manifest_proves_echo};
+
+    #[test]
+    fn too_large_manifest_needs_one_nonempty_slot_but_no_download_reference() {
+        let attachment = RcsIncomingAttachment {
+            original_index: 0,
+            media_type: "image/jpeg".into(),
+            display_name: "photo.jpg".into(),
+            plaintext_bytes: 100,
+            too_large: true,
+            media_ref: String::new(),
+        };
+        assert!(media_manifest_proves_echo(std::slice::from_ref(
+            &attachment
+        )));
+        assert!(!media_manifest_proves_echo(&[
+            attachment.clone(),
+            attachment.clone()
+        ]));
+        let mut empty = attachment;
+        empty.plaintext_bytes = 0;
+        assert!(!media_manifest_proves_echo(&[empty]));
+    }
 }
 
 /// Every id Google gives one chat message. Its copy in the phone's store carries one of them.

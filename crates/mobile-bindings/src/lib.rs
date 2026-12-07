@@ -3849,6 +3849,13 @@ impl NativeClient {
             return Ok(Vec::new());
         }
         with_client(&self.client, |client| {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|duration| i64::try_from(duration.as_millis()).ok());
+            if let Some(now_ms) = now_ms {
+                client.expire_rcs_media_confirmations_at(now_ms)?;
+            }
             client.seal_pending_batch(limit.min(MAX_SEAL_BATCH))?;
             client.pending_outbox_batch(limit)
         })
