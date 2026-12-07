@@ -8273,6 +8273,7 @@ pub fn run() {
             connectors::connector_accounts,
             connectors::connector_logout,
             plugins::commands::plugins_list,
+            plugins::commands::plugin_phone_rules,
             plugins::commands::plugins_developer_folders_status,
             plugins::commands::plugins_set_developer_folders,
             plugins::commands::plugin_pick_package,

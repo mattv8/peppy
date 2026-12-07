@@ -203,6 +203,7 @@
     "allow-plugin-cancel-download",
     "allow-plugin-check-updates",
     "allow-plugin-set-update-checks",
+    "allow-plugin-phone-rules",
     {
       "identifier": "opener:allow-open-url",
       "allow": [

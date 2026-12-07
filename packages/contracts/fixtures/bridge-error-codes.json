@@ -164,6 +164,7 @@
   "plugin-link-invalid",
   "plugin-not-found",
   "plugin-not-link",
+  "plugin-phone-rules-pending",
   "plugin-preview-expired",
   "plugin-rate-limited",
   "plugin-release-asset-missing",

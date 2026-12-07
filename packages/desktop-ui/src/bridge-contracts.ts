@@ -253,6 +253,14 @@ export const readAccountAccess = async (bridge: { account_access?(): Promise<Acc
   }
 };
 
+export type PluginPhoneRulesStatus = "running" | "off" | "invalid" | "pending";
+
+/** One phone that holds a rule set this desktop wrote. `label` is null when the phone's name is unknown. */
+export type PluginPhoneRulesEntry = { gatewayId: string; label: string | null; status: PluginPhoneRulesStatus };
+
+/** The phones holding this desktop's rule sets for one plugin. */
+export type PluginPhoneRules = { pluginId: string; phones: PluginPhoneRulesEntry[] };
+
 export interface DesktopBridge {
   load_state(conversationId?: string, historyFromMessageId?: string, options?: { metadataOnly?: boolean }): Promise<DesktopSnapshot>;
   search_local(input: LocalSearchRequest): Promise<LocalSearchPage>;
@@ -452,6 +460,8 @@ export interface DesktopBridge {
   retryRcsMediaDownload(messageId: string, attachmentIndex: number): Promise<void>;
   /** Desktop plugins: native only. Browser and Mac App Store builds omit these methods. */
   plugins_list?(): Promise<PluginSummary[]>;
+  /** Which phones hold rule sets this desktop wrote, per plugin. Read-only. */
+  plugin_phone_rules?(): Promise<PluginPhoneRules[]>;
   plugins_developer_folders_status?(): Promise<boolean>;
   plugins_set_developer_folders?(enabled: boolean): Promise<boolean>;
   /** Resolves `null` when the person cancels the native picker. */

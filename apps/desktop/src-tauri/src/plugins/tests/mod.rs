@@ -8,4 +8,5 @@ mod external_package;
 mod host_responsiveness;
 mod hostile_trees;
 mod no_html_sink;
+mod phone_rules;
 mod resolver_policy;

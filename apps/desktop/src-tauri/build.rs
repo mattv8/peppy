@@ -196,6 +196,7 @@ const COMMANDS: &[&str] = &[
     "plugin_cancel_download",
     "plugin_check_updates",
     "plugin_set_update_checks",
+    "plugin_phone_rules",
 ];
 
 fn main() {

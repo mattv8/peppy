@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type KeyboardEvent, type RefObject } from 
 import { ExternalLink, Info, Lock, Modal, Plus, Puzzle, TriangleAlert, errorCode } from "@peppy/desktop-ui";
 import { PluginSurface, stopReasonText } from "@peppy/desktop-ui/plugin-ui";
 import type { InstallPreview, PluginSummary } from "@peppy/generated/plugins";
+import type { PluginPhoneRules, PluginPhoneRulesEntry, PluginPhoneRulesStatus } from "@peppy/desktop-ui/bridge-contracts";
 import { bridge } from "../bridge/bridge";
 import type { usePlugins } from "../plugins/usePlugins";
 import { GrantGroup, PluginInstallConsent, linkRepoName } from "./PluginInstallConsent";
@@ -99,8 +100,13 @@ function sameCopy(preview: InstallPreview): string {
 const omitKey = <T,>(record: Readonly<Record<string, T>>, key: string): Record<string, T> =>
   Object.fromEntries(Object.entries(record).filter(([id]) => id !== key));
 
+/** The phones that hold this computer's rule sets for one plugin. */
+const phonesOf = (rules: PluginPhoneRules[], pluginId: string): PluginPhoneRulesEntry[] => rules.find(entry => entry.pluginId === pluginId)?.phones ?? [];
+
 type PluginRowProps = {
   plugin: PluginSummary;
+  /** This computer has written phone rules for the plugin. */
+  phoneRules: boolean;
   busy: boolean;
   updating: boolean;
   /** The host can check and install updates; without it the badge and Update button stay hidden. */
@@ -116,7 +122,7 @@ type PluginRowProps = {
   onUpdateCancel(plugin: PluginSummary): void;
 };
 
-function PluginRow({ plugin, busy, updating, canUpdate, rowError, quietError, onToggle, onReload, onDetails, onAddAgain, onUpdate, onUpdateCancel }: PluginRowProps) {
+function PluginRow({ plugin, phoneRules, busy, updating, canUpdate, rowError, quietError, onToggle, onReload, onDetails, onAddAgain, onUpdate, onUpdateCancel }: PluginRowProps) {
   const dom = pluginDomId(plugin.id);
   const stopped = isStopped(plugin);
   const approval = plugin.state === "needs_approval";
@@ -140,6 +146,7 @@ function PluginRow({ plugin, busy, updating, canUpdate, rowError, quietError, on
           {stopped && <span data-plugin-badge="stopped">Stopped</span>}
           {approval && <span data-plugin-badge="approval">Needs approval</span>}
           {!on && !approval && <span data-plugin-badge="off">Off</span>}
+          {phoneRules && <span data-plugin-badge="phone">Rules on a phone</span>}
         </span>
         {stopped || approval ? (
           <p id={statusId} className="plugin-row-status" data-plugin-status>
@@ -325,6 +332,8 @@ function PluginUpdates({ plugin, updating, checking, note, checkFailed, error, o
 
 type PluginDetailsModalProps = {
   plugin: PluginSummary;
+  /** The phones holding this computer's rule sets for the plugin. Empty when there are none. */
+  phones: PluginPhoneRulesEntry[];
   mode: "view" | "remove";
   fromFrame: boolean;
   opener: RefObject<HTMLElement | null>;
@@ -347,9 +356,44 @@ type PluginDetailsModalProps = {
   onClose(): void;
 };
 
+/** The line for one phone's rules. Every status has its own copy; a new status fails to compile here. */
+const phoneRulesText = ({ label, status }: PluginPhoneRulesEntry): string => {
+  switch (status) {
+    case "running":
+      return `Running on ${label ?? "a phone"}`;
+    case "off":
+      return `Not running on ${label ?? "your phone"}. Check Plugin rules on that phone.`;
+    case "pending":
+      return `Sent to ${label ?? "your phone"}, not confirmed yet`;
+    case "invalid":
+      return `${label ?? "Your phone"} couldn't use these rules. Update this plugin.`;
+    default: {
+      const unhandled: never = status;
+      return unhandled;
+    }
+  }
+};
+
+/** Lines that need attention come first; within one rank the received order holds. */
+const PHONE_RULES_RANK: Record<PluginPhoneRulesStatus, number> = { invalid: 0, off: 1, pending: 2, running: 3 };
+
+/** The Phone rules fact: one line per phone, most urgent first. A phone that could not use its rules is a warning that asks for an update. */
+function PhoneRulesFact({ phones }: { phones: PluginPhoneRulesEntry[] }) {
+  return (
+    <div>
+      <dt>Phone rules</dt>
+      {[...phones].sort((a, b) => PHONE_RULES_RANK[a.status] - PHONE_RULES_RANK[b.status]).map(phone => (
+        <dd key={phone.gatewayId} data-phone-id={phone.gatewayId} data-phone-status={phone.status}>
+          {phone.status === "invalid" ? <span className="plugin-row-status"><TriangleAlert size={12} aria-hidden /><span>{phoneRulesText(phone)}</span></span> : phoneRulesText(phone)}
+        </dd>
+      ))}
+    </div>
+  );
+}
+
 /** The details modal. Remove changes this dialog in place; it never opens a second one. */
 function PluginDetailsModal(props: PluginDetailsModalProps) {
-  const { plugin, mode, fromFrame, opener, addRef, removing, removeError, reloadError, updatesSupported, developerFolders, update, onReload, onUpdate, onLinkUpdate, onUpdateCancel, onCheckNow, onToggleChecks, onRemoveOpen, onRemoveCancel, onRemove, onClose } = props;
+  const { plugin, phones, mode, fromFrame, opener, addRef, removing, removeError, reloadError, updatesSupported, developerFolders, update, onReload, onUpdate, onLinkUpdate, onUpdateCancel, onCheckNow, onToggleChecks, onRemoveOpen, onRemoveCancel, onRemove, onClose } = props;
   const cancelRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     if (mode === "remove") cancelRef.current?.focus();
@@ -378,7 +422,7 @@ function PluginDetailsModal(props: PluginDetailsModalProps) {
       >
         <div id="plugin-details-body" className="plugin-modal-body" data-plugin-id={plugin.id} data-details-mode="remove">
           <div id="plugin-remove-confirm">
-            <p id="plugin-remove-confirm-text">{`Peppy deletes ${plugin.name} and the data it saved on this computer. Its view and buttons go away. This can't be undone.`}</p>
+            <p id="plugin-remove-confirm-text">{`Peppy deletes ${plugin.name} and the data it saved on this computer. Its view and buttons go away${plugin.permissions.includes("phone:rules") ? ", and any rules it set on your phones are removed" : ""}. This can't be undone.`}</p>
           </div>
           {removeError && <p className="settings-error" role="alert">{removeError}</p>}
         </div>
@@ -404,16 +448,23 @@ function PluginDetailsModal(props: PluginDetailsModalProps) {
           <small>{identity}</small>
         </div>
         {isStopped(plugin) && <p className="plugin-row-status"><TriangleAlert size={12} aria-hidden /><span>{`Stopped. ${stoppedReason(plugin)}`}</span></p>}
-        {off && <p className="plugin-modal-note">Turned off. Its views and buttons are hidden.</p>}
+        {off && <p className="plugin-modal-note">{`Turned off. Its views and buttons are hidden${plugin.permissions.includes("phone:rules") ? ", and any rules it set on your phones are removed" : ""}.`}</p>}
         <dl id="plugin-details-facts" className="plugin-facts">
           <div><dt>Plugin ID</dt><dd data-plugin-id-value>{plugin.id}</dd></div>
           <div><dt>Version</dt><dd>{plugin.version}</dd></div>
           {plugin.author && <div><dt>Author</dt><dd>{plugin.author}</dd></div>}
           <SourceFact source={plugin.source} />
+          {phones.length > 0 && <PhoneRulesFact phones={phones} />}
         </dl>
         <GrantGroup title="It can read" headingId="plugin-details-reads-title" listId="plugin-details-reads" rows={grants.reads} empty="Nothing from your messages or contacts." />
         <GrantGroup title="It can connect to" headingId="plugin-details-origins-title" listId="plugin-details-origins" rows={grants.origins} empty="Nothing. It can't connect to the internet." />
         <GrantGroup title="It adds" headingId="plugin-details-adds-title" listId="plugin-details-adds" rows={grants.adds} />
+        {grants.phone.length > 0 && (
+          <>
+            <GrantGroup title="On your phone, it can" headingId="plugin-details-phone-title" listId="plugin-details-phone" rows={grants.phone} />
+            <p id="plugin-details-phone-note" className="plugin-modal-note">Your phone follows this plugin's rules without asking. You can turn them off on the phone, in Account, then Plugin rules.</p>
+          </>
+        )}
         {reloadError && <p className="settings-error" role="alert">{reloadError}</p>}
         <div className="plugin-detail-actions">
           {!off && (
@@ -526,6 +577,27 @@ export function PluginsSettings({ plugins, locked, pluginRequest }: PluginsSetti
   /** One plugin dialog at a time: a queued approval waits while the link dialog is open, such as during Choose again. */
   const consent = locked || linkDialog ? undefined : consentQueue[0];
   const sourceMenuRef = useRef<HTMLDivElement>(null);
+  const [phoneRules, setPhoneRules] = useState<PluginPhoneRules[]>([]);
+
+  /** Which phones hold this computer's rule sets. Re-read when the plugin list changes or details opens; a locked app has none to show. */
+  useEffect(() => {
+    if (locked) {
+      setPhoneRules([]);
+      return;
+    }
+    let current = true;
+    void bridge.plugin_phone_rules?.().then(
+      rules => {
+        if (current) setPhoneRules(rules);
+      },
+      () => {
+        if (current) setPhoneRules([]);
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [plugins.plugins, locked, details?.pluginId]);
 
   useEffect(() => {
     if (!bridge.plugins_developer_folders_status || !bridge.plugins_set_developer_folders || locked) {
@@ -880,6 +952,7 @@ export function PluginsSettings({ plugins, locked, pluginRequest }: PluginsSetti
               <PluginRow
                 key={plugin.id}
                 plugin={plugin}
+                phoneRules={phonesOf(phoneRules, plugin.id).length > 0}
                 busy={busyIds.has(plugin.id)}
                 updating={Boolean(updates[plugin.id])}
                 canUpdate={updatesSupported}
@@ -983,6 +1056,7 @@ export function PluginsSettings({ plugins, locked, pluginRequest }: PluginsSetti
       {details && detailsPlugin && detailsUpdate && (
         <PluginDetailsModal
           plugin={detailsPlugin}
+          phones={phonesOf(phoneRules, detailsPlugin.id)}
           mode={details.mode}
           fromFrame={details.fromFrame}
           opener={detailsOpener}

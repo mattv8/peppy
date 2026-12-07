@@ -161,6 +161,7 @@ export const renewHostedSession = () => "__TAURI_INTERNALS__" in window
 export const tauriBridge: DesktopBridge = {
   launch_progress: () => invoke("launch_progress"),
   plugins_list: () => invoke("plugins_list"),
+  plugin_phone_rules: () => invoke("plugin_phone_rules"),
   plugins_developer_folders_status: () => invoke("plugins_developer_folders_status"),
   plugins_set_developer_folders: enabled => invoke("plugins_set_developer_folders", { enabled }),
   plugin_pick_package: source => invoke("plugin_pick_package", { source }),
@@ -496,6 +497,7 @@ export const MISSING_HOST_METHOD_NAMES = [
   "enrollment_confirm_computer",
   "enrollment_cancel_computer",
   "plugins_list",
+  "plugin_phone_rules",
   "plugin_pick_package",
   "plugins_developer_folders_status",
   "plugins_set_developer_folders",

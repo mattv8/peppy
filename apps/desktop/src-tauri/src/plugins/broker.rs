@@ -3,15 +3,19 @@
 //! and each blocking or await boundary checks it, so a revoked call performs no side effect and
 //! returns `stale`. Each call runs under one absolute deadline on a runtime the broker owns.
 use super::data_source::PluginDataSource;
-use super::dto::host_error;
+use super::dto::{host_error, safe_dialog_text};
 use super::fetch::{self, PinnedResolver, Resolver, FETCH_DEADLINE_CAP};
 use super::permissions::{self, Grants};
+use super::phone::{self, MatchCursor, NoPhoneRules, PhoneRulesPort, PhoneWriteGates, WriteBudget};
 use super::storage::PluginStorage;
+use peppy_phone_rules::{validate_rule_set, RuleSet};
 use peppy_plugin_api::{
-    CallContext, ContactsSearchArgs, ContextCurrentResult, ConversationsListArgs, FetchRequest,
-    FetchResponse, HostDispatcher, HostError, HostErrorCode, MediaReadArgs, MessagesPageArgs,
-    Permission, StorageEmptyResult, StorageKeyArgs, StorageKeysResult, StorageSetArgs,
-    StorageValueResult,
+    phone_rules_required_permissions, CallContext, ContactsSearchArgs, ContextCurrentResult,
+    ConversationsListArgs, FetchRequest, FetchResponse, HostDispatcher, HostError, HostErrorCode,
+    MediaReadArgs, MessagesPageArgs, Permission, PhoneGateway, PhoneGatewaysResult,
+    PhoneMatchesPageArgs, PhoneMatchesPageResult, PhoneRulesClearArgs, PhoneRulesGetArgs,
+    PhoneRulesSetArgs, PhoneRulesWriteResult, StorageEmptyResult, StorageKeyArgs,
+    StorageKeysResult, StorageSetArgs, StorageValueResult,
 };
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -25,15 +29,27 @@ use tokio::sync::{oneshot, watch};
 const DEFAULT_CONVERSATION_LIMIT: u32 = 50;
 const DEFAULT_MESSAGE_LIMIT: u32 = 50;
 const DEFAULT_CONTACT_LIMIT: u32 = 20;
+const DEFAULT_PHONE_MATCH_LIMIT: u32 = 50;
 const MAX_SEARCH_CHARS: usize = 100;
 
 /// What a loaded plugin instance is, as the host recorded it when it was loaded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identity {
     pub plugin_id: String,
+    /// The manifest's name, copied from the installed package. Plugin code cannot change it.
+    pub plugin_name: String,
     pub binding: String,
     pub tree_hash: String,
     pub grant_revision: u64,
+}
+
+/// The kind of call a running instance is serving. The lifecycle sets it around each sandbox
+/// call; between calls it is `Render`, so an instance that never announced itself is treated
+/// as rendering and refused every write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallPhase {
+    Render,
+    Action,
 }
 
 pub struct InstanceSpec {
@@ -124,6 +140,7 @@ struct Instance {
     spec: InstanceSpec,
     lease: Arc<Lease>,
     disclosed: Disclosed,
+    phase: CallPhase,
 }
 
 #[derive(Default)]
@@ -131,14 +148,19 @@ struct Table {
     generation: u64,
     next_instance: u64,
     instances: HashMap<u64, Instance>,
+    /// Phone-rule writes per plugin id. Kept here, not on the instance, so a reload of the plugin
+    /// cannot reset the window; a new broker (a new session) starts with empty budgets.
+    writes: HashMap<String, WriteBudget>,
 }
 
 /// A copy of one instance's grants, taken at the fence. No lock is held while a call runs.
 struct Active {
+    plugin_name: String,
     permissions: Grants,
     origins: Vec<String>,
     storage: Arc<PluginStorage>,
     lease: Arc<Lease>,
+    phase: CallPhase,
 }
 
 /// A current-thread runtime owned by the broker. It runs on its own thread; dropping the broker
@@ -174,6 +196,8 @@ impl FetchRuntime {
 pub struct Broker {
     data: Arc<dyn PluginDataSource>,
     resolver: Arc<dyn Resolver>,
+    phone: Arc<dyn PhoneRulesPort>,
+    phone_gates: Arc<PhoneWriteGates>,
     runtime: Option<FetchRuntime>,
     table: Mutex<Table>,
 }
@@ -191,9 +215,37 @@ impl Broker {
         Self {
             data,
             resolver,
+            phone: Arc::new(NoPhoneRules),
+            phone_gates: Arc::default(),
             runtime: FetchRuntime::start(),
             table: Mutex::new(Table::default()),
         }
+    }
+
+    /// The vault behind the `phone.*` host methods, and the write gates it shares with the host.
+    /// Without a vault, every phone call is unavailable.
+    pub fn with_phone(
+        mut self,
+        phone: Arc<dyn PhoneRulesPort>,
+        gates: Arc<PhoneWriteGates>,
+    ) -> Self {
+        self.phone = phone;
+        self.phone_gates = gates;
+        self
+    }
+
+    /// Records what kind of call `instance` is serving from now on.
+    pub fn set_phase(&self, instance: u64, phase: CallPhase) {
+        let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = table.instances.get_mut(&instance) {
+            entry.phase = phase;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn phase_of(&self, instance: u64) -> Option<CallPhase> {
+        let table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+        table.instances.get(&instance).map(|entry| entry.phase)
     }
 
     /// Records a loaded instance under the current generation and returns its instance id.
@@ -212,6 +264,7 @@ impl Broker {
                 spec,
                 lease,
                 disclosed: Disclosed::default(),
+                phase: CallPhase::Render,
             },
         );
         Some(instance)
@@ -291,10 +344,12 @@ impl Broker {
             _ => return Err(stale()),
         };
         Ok(Active {
+            plugin_name: entry.spec.identity.plugin_name.clone(),
             permissions: entry.spec.permissions.clone(),
             origins: entry.spec.origins.clone(),
             storage: Arc::clone(&entry.spec.storage),
             lease: Arc::clone(&entry.lease),
+            phase: entry.phase,
         })
     }
 
@@ -393,7 +448,136 @@ impl Broker {
                 guard(active, deadline)?;
                 to_value(self.fetch(prepared, &active.lease, deadline)?)
             }
+            "phone.gateways" => {
+                permissions::require(&active.permissions, Permission::PhoneRules)?;
+                let _: NoArgs = parse(args)?;
+                guard(active, deadline)?;
+                to_value(PhoneGatewaysResult {
+                    items: self
+                        .phone
+                        .gateways()?
+                        .into_iter()
+                        .map(|gateway| PhoneGateway {
+                            gateway_id: gateway.id,
+                            label: gateway.label,
+                        })
+                        .collect(),
+                })
+            }
+            "phone.rules.get" => {
+                permissions::require(&active.permissions, Permission::PhoneRules)?;
+                let args: PhoneRulesGetArgs = parse(args)?;
+                self.require_gateway(&args.gateway_id)?;
+                guard(active, deadline)?;
+                let stored = self.phone.stored(&args.gateway_id, &ctx.plugin_id)?;
+                to_value(phone::rules_result(stored))
+            }
+            "phone.rules.set" => {
+                permissions::require(&active.permissions, Permission::PhoneRules)?;
+                refuse_during_render(active)?;
+                let args: PhoneRulesSetArgs = parse(args)?;
+                let rules = RuleSet { rules: args.rules };
+                validate_rule_set(&rules).map_err(|error| invalid(&error.to_string()))?;
+                phone::require_permissions(
+                    &active.permissions,
+                    &phone_rules_required_permissions(&rules),
+                )?;
+                self.spend_write(&ctx.plugin_id)?;
+                self.require_gateway(&args.gateway_id)?;
+                let changed = self.gated_write(active, &ctx.plugin_id, deadline, || {
+                    self.phone.write(
+                        &args.gateway_id,
+                        &ctx.plugin_id,
+                        &safe_dialog_text(&active.plugin_name),
+                        &rules,
+                    )
+                })?;
+                to_value(PhoneRulesWriteResult { changed })
+            }
+            "phone.rules.clear" => {
+                permissions::require(&active.permissions, Permission::PhoneRules)?;
+                refuse_during_render(active)?;
+                let args: PhoneRulesClearArgs = parse(args)?;
+                self.spend_write(&ctx.plugin_id)?;
+                self.require_gateway(&args.gateway_id)?;
+                let changed = self.gated_write(active, &ctx.plugin_id, deadline, || {
+                    self.phone.withdraw(&args.gateway_id, &ctx.plugin_id)
+                })?;
+                to_value(PhoneRulesWriteResult { changed })
+            }
+            "phone.matches.page" => {
+                permissions::require(&active.permissions, Permission::PhoneRules)?;
+                permissions::require(&active.permissions, Permission::MessagesReadAll)?;
+                let args: PhoneMatchesPageArgs = parse(args)?;
+                let limit = bounded(args.limit, DEFAULT_PHONE_MATCH_LIMIT, 1, 100)?;
+                let before = args
+                    .before
+                    .as_deref()
+                    .map(MatchCursor::decode)
+                    .transpose()?;
+                self.require_gateway(&args.gateway_id)?;
+                guard(active, deadline)?;
+                let rows =
+                    self.phone
+                        .matches(&args.gateway_id, &ctx.plugin_id, before.as_ref(), limit)?;
+                let next_before = (rows.len() == limit as usize)
+                    .then(|| rows.last().map(page_cursor))
+                    .flatten();
+                to_value(PhoneMatchesPageResult {
+                    items: rows.into_iter().map(|row| row.record).collect(),
+                    next_before,
+                })
+            }
             _ => Err(invalid("The host method is unknown.")),
+        }
+    }
+
+    /// `not_found` unless `gateway_id` is a gateway this desktop holds a capability for.
+    fn require_gateway(&self, gateway_id: &str) -> Result<(), HostError> {
+        let known = self
+            .phone
+            .gateways()?
+            .iter()
+            .any(|gateway| gateway.id == gateway_id);
+        if known {
+            Ok(())
+        } else {
+            Err(host_error(
+                HostErrorCode::NotFound,
+                "That phone is not available.",
+            ))
+        }
+    }
+
+    /// Runs one phone write under the plugin's gate, after the lease check. Lifecycle settlement
+    /// takes the same gate, so a write that passed the check finishes before settlement reads the
+    /// vault, and a write that gets the gate after a revocation fails the check. Nothing run here
+    /// waits for the host lock or the plugin's turn.
+    fn gated_write<T>(
+        &self,
+        active: &Active,
+        plugin_id: &str,
+        deadline: Instant,
+        write: impl FnOnce() -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        self.phone_gates
+            .serialize(plugin_id, || -> Result<T, HostError> {
+                guard(active, deadline)?;
+                write()
+            })
+    }
+
+    /// Takes one write from the plugin's budget, or refuses with `limit_exceeded`.
+    fn spend_write(&self, plugin_id: &str) -> Result<(), HostError> {
+        let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+        let budget = table.writes.entry(plugin_id.to_owned()).or_default();
+        if budget.spend(Instant::now()) {
+            Ok(())
+        } else {
+            Err(host_error(
+                HostErrorCode::LimitExceeded,
+                "Too many rule changes. Try again in a minute.",
+            ))
         }
     }
 
@@ -440,6 +624,25 @@ impl HostDispatcher for Broker {
         self.active(ctx)?;
         outcome
     }
+}
+
+/// Phone rules are written only from an action, never while a view renders.
+fn refuse_during_render(active: &Active) -> Result<(), HostError> {
+    match active.phase {
+        CallPhase::Render => Err(host_error(
+            HostErrorCode::PermissionDenied,
+            "Phone rules can be set only from an action.",
+        )),
+        CallPhase::Action => Ok(()),
+    }
+}
+
+fn page_cursor(row: &phone::MatchRow) -> String {
+    MatchCursor {
+        at_ms: row.record.at_ms,
+        match_id: row.match_id,
+    }
+    .encode()
 }
 
 /// Checks the lease and the absolute deadline before a side effect.
@@ -514,6 +717,7 @@ mod tests {
     fn identity() -> Identity {
         Identity {
             plugin_id: PLUGIN.to_owned(),
+            plugin_name: "Notes".to_owned(),
             binding: "vault-a".to_owned(),
             tree_hash: "a".repeat(64),
             grant_revision: 3,

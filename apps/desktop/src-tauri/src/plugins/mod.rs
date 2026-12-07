@@ -13,6 +13,7 @@ mod fetch;
 pub(crate) mod lifecycle;
 pub(crate) mod links;
 mod permissions;
+mod phone;
 mod storage;
 #[cfg(test)]
 mod tests;

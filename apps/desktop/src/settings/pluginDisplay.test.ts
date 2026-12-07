@@ -34,6 +34,26 @@ describe("egressLevel", () => {
   });
 });
 
+describe("grantLists phone group", () => {
+  const base = { origins: [], contributes: {} };
+
+  it("lists no phone rows without a phone permission", () => {
+    expect(grantLists({ ...base, permissions: ["storage"] }).phone).toEqual([]);
+  });
+
+  it("lists rules then sends in their own group, and marks a newly added one", () => {
+    const source = { ...base, permissions: ["phone:sends", "phone:rules"] as const };
+    const phone = grantLists({ ...source, permissions: [...source.permissions] }, { permissions: ["phone:sends"], origins: [], contributions: [] }).phone;
+    expect(phone.map(row => row.title)).toEqual(["Organize texts you receive", "Hold or refuse texts you send"]);
+    expect(phone.map(row => row.isNew)).toEqual([false, true]);
+  });
+
+  it("says what each phone permission lets the plugin do", () => {
+    const phone = grantLists({ ...base, permissions: ["phone:rules", "phone:sends"] }).phone;
+    expect(phone.map(row => row.detail)).toEqual(["Archive, pin or mark them as read, and see when that happened.", "Hold them for up to 5 hours, or stop them so they're never sent."]);
+  });
+});
+
 describe("grantLists", () => {
   it("describes restricted conversation kinds and marks network changes", () => {
     const source = { permissions: [], origins: [], contributes: { conversationTabs: [{ id: "info", title: "Chat info", networks: ["whatsapp"] }] } };

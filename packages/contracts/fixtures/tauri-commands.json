@@ -488,6 +488,10 @@
     "args": ["previewId"]
   },
   {
+    "command": "plugin_phone_rules",
+    "args": []
+  },
+  {
     "command": "plugin_pick_package",
     "args": ["source"]
   },
