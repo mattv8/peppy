@@ -138,6 +138,9 @@ This reference records non-obvious Peppy domain constraints.
   proven to own the conversation's link is staged, not quarantined. SMS/MMS
   reactions are ordinary outgoing texts, never sent to groups. See
   [reactions](../crates/client-core/src/reactions.rs).
+- A phone rule may hold or refuse a never-attempted command before any permit.
+  It never creates a command, attempt or permit. A command with an attempt or
+  admitted media is past gating. See [plugin rules](apps/android.md#plugin-rules).
 
 ## Protocol contracts
 
@@ -401,7 +404,8 @@ This reference records non-obvious Peppy domain constraints.
   [gateway state](../apps/android/app/src/main/java/dev/peppy/mobile/gateway/GatewayState.kt)
   and [gateway pass](../apps/android/app/src/main/java/dev/peppy/mobile/GatewayWork.kt).
 - The pass order is receive/apply, contacts, media, contact photos,
-  messaging app (blocklist, unblock requests, archive), upload, dispatch. The contact-photo phase asks the core which tracked photos an
+  messaging app (blocklist, unblock requests, archive), plugin rules, upload,
+  dispatch. The contact-photo phase asks the core which tracked photos an
   unsealed outbox row still references (`outbox_contact_photos`, filled at
   enqueue from the same slots `resolve_payload` seals). Never reintroduce a
   text scan of `outbox.plain` for that question; with a multi-day backlog it
