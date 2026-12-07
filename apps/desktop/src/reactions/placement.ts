@@ -132,7 +132,7 @@ function barWidth(coarse: boolean, quick: number, replySegment: number): number 
  */
 export function barMetrics({ coarse, listWidth, capture = false, canReply = true }: BarMetricsInput): BarMetrics {
   const height = coarse ? 48 : 32;
-  if (capture) return { width: CAPTURE_WIDTH, height: coarse ? 104 : 88, quick: 0, compactReply: false };
+  if (capture) return { width: CAPTURE_WIDTH, height: coarse ? 54 : 38, quick: 0, compactReply: false };
   if (!canReply) {
     const quick = QUICK_CHOICES.find((count) => barWidth(coarse, count, 0) + LIST_INSET <= listWidth) ?? MINIMAL_QUICK;
     return { width: barWidth(coarse, quick, 0), height, quick, compactReply: false };

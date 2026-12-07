@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MessageView, ReactionRoute } from "@peppy/desktop-ui/bridge-contracts";
 import { MessageReactionLayer, type MessagePluginActions } from "./ReactionLayer";
+import { ReactionCapture, type ReactionCaptureProps } from "./ReactionCapture";
 import type { ReactionTarget, ReactionTargetControls } from "./useReactionTarget";
 
 // jsdom lays out nothing, so every rect is zero and the real placement would hide the bar.
@@ -27,6 +28,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
   list.remove();
   mockedPlacement.left = 16;
 });
@@ -276,5 +278,66 @@ describe("reaction bar Reply", () => {
     fireEvent.click(reply);
     expect(onReply).not.toHaveBeenCalled();
     expect(reaction.close).not.toHaveBeenCalled();
+  });
+});
+
+describe("emoji capture help text", () => {
+  function renderCapture(props: Partial<ReactionCaptureProps> = {}) {
+    return render(<ReactionCapture route="text" platform="macos" coarse={false} onCommit={vi.fn()} onBack={vi.fn()} announce={vi.fn()} {...props} />);
+  }
+
+  it("keeps the routine help visually hidden but described by the field", () => {
+    renderCapture();
+    const hint = document.getElementById("message-reaction-capture-hint")!;
+    const input = screen.getByRole("textbox", { name: "Emoji reaction" });
+    expect(hint).toHaveClass("sr-only");
+    expect(hint).toHaveTextContent("Sends as a text message.");
+    expect(input.getAttribute("aria-describedby")).toBe("message-reaction-capture-hint");
+    expect(document.getElementById("message-reaction-capture-error")).toBeNull();
+  });
+
+  it("shows invalid feedback visibly while the SMS disclosure stays hidden and described", () => {
+    const announce = vi.fn();
+    renderCapture({ announce });
+    const input = screen.getByRole("textbox", { name: "Emoji reaction" });
+    fireEvent.input(input, { target: { value: "text" } });
+    const error = document.getElementById("message-reaction-capture-error")!;
+    const hint = document.getElementById("message-reaction-capture-hint")!;
+    expect(error).toHaveTextContent("Pick an emoji, not text.");
+    expect(error).not.toHaveClass("sr-only");
+    expect(hint).toHaveClass("sr-only");
+    expect(hint).toHaveTextContent("Sends as a text message.");
+    expect(error).not.toHaveTextContent("Sends as a text message.");
+    expect(input).toHaveAttribute("aria-invalid", "true");
+    expect(input.getAttribute("aria-describedby")?.split(" ")).toEqual(["message-reaction-capture-error", "message-reaction-capture-hint"]);
+    expect(announce).toHaveBeenCalledWith("Pick an emoji, not text.");
+  });
+
+  it("shows native picker launch recovery visibly when the panel fails to open", async () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => { frames.push(callback); return frames.length; });
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+    const openPicker = vi.fn(() => Promise.reject(new Error("no panel")));
+    renderCapture({ openPicker, platform: "linux" });
+    frames.forEach((callback) => callback(0));
+    await vi.waitFor(() => expect(document.getElementById("message-reaction-capture-error")).toHaveTextContent("Couldn't open the emoji panel."));
+    const error = document.getElementById("message-reaction-capture-error")!;
+    expect(error).not.toHaveClass("sr-only");
+    expect(error).toHaveAttribute("data-reaction-capture-hint", "failed");
+  });
+
+  it("states the launch recovery once in the field description and once in the DOM, keeping the SMS disclosure", async () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => { frames.push(callback); return frames.length; });
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+    const recovery = "Couldn't open the emoji panel.";
+    renderCapture({ openPicker: vi.fn(() => Promise.reject(new Error("no panel"))), platform: "linux", route: "text" });
+    frames.forEach((callback) => callback(0));
+    await vi.waitFor(() => expect(document.getElementById("message-reaction-capture-error")).toHaveTextContent(recovery));
+    const input = screen.getByRole("textbox", { name: "Emoji reaction" });
+    const description = input.getAttribute("aria-describedby")!.split(" ").map((id) => document.getElementById(id)?.textContent ?? "").join(" ");
+    expect(description.split(recovery)).toHaveLength(2);
+    expect(description).toContain("Sends as a text message.");
+    expect(document.body.textContent!.split(recovery)).toHaveLength(2);
   });
 });

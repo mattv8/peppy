@@ -140,9 +140,20 @@ describe("barMetrics", () => {
     expect(barMetrics({ coarse: false, listWidth: 771, canReply: false })).toEqual({ width: 212, height: 32, quick: 6, compactReply: false });
   });
 
-  it("sizes the capture panel the same for both pointers, with a taller coarse panel", () => {
-    expect(barMetrics({ coarse: false, listWidth: 771, capture: true }).width).toBe(248);
-    expect(barMetrics({ coarse: true, listWidth: 771, capture: true }).height).toBe(104);
+  it("uses compact capture dimensions for fine and coarse pointers", () => {
+    expect(barMetrics({ coarse: false, listWidth: 771, capture: true })).toEqual({ width: 248, height: 38, quick: 0, compactReply: false });
+    expect(barMetrics({ coarse: true, listWidth: 771, capture: true })).toEqual({ width: 248, height: 54, quick: 0, compactReply: false });
+  });
+
+  it.each([false, true])("keeps compact capture above the composer (coarse: %s)", (coarse) => {
+    const metrics = barMetrics({ coarse, listWidth: 400, capture: true });
+    const placed = placeReactionBar({
+      ...base, ...metrics, touch: coarse, allowCover: true,
+      anchor: { top: 690, bottom: 720, left: 100, right: 300 },
+    });
+    expect(placed).not.toBeNull();
+    expect(placed!.top + metrics.height).toBeLessThanOrEqual(696);
+    expect(metrics.height).toBe(coarse ? 54 : 38);
   });
 
   it.each([
