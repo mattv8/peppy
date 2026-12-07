@@ -274,11 +274,13 @@ func helloName(t *testing.T, w *worker) string {
 	return w.hello.Networks[0].Name
 }
 
+// The in-process servers temporarily change the process-wide socket umask, so these fixture cases
+// must not run in parallel: overlapping umask changes make 0700 directories fail with EACCES.
+
 // TestUpdateSwitchesAtSessionBoundary: 1.0.0 is installed; 1.1.0 is published; the check at Run
 // start stages it while a session is active; the boundary tick ends the idle session; the worker
 // reconnects to the 1.1.0 process.
 func TestUpdateSwitchesAtSessionBoundary(t *testing.T) {
-	t.Parallel()
 	b := newBridge(t)
 	hub := newHub(t)
 	hub.publish("1.0.0", fakePackage)
@@ -314,7 +316,6 @@ func TestUpdateSwitchesAtSessionBoundary(t *testing.T) {
 // TestCrashingUpdateRollsBack: 1.0.0 is healthy and becomes lastGood; a 1.1.0 whose Start exits is
 // switched to; the failed start marks it bad; the bridge returns to 1.0.0, and the worker works.
 func TestCrashingUpdateRollsBack(t *testing.T) {
-	t.Parallel()
 	b := newBridge(t)
 	hub := newHub(t)
 	hub.publish("1.0.0", fakePackage)
@@ -367,7 +368,6 @@ func TestCrashingUpdateRollsBack(t *testing.T) {
 // TestUnauthenticatedDownloadIsNotSticky: a 1.1.0 with a wrong signature is not installed and not
 // marked bad; with the correct signature published, the next check installs it.
 func TestUnauthenticatedDownloadIsNotSticky(t *testing.T) {
-	t.Parallel()
 	b := newBridge(t)
 	hub := newHub(t)
 	hub.publish("1.0.0", fakePackage)
