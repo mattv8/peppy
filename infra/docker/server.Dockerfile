@@ -31,7 +31,7 @@ RUN apt-get update \
     && npm install --global corepack@0.36.0 \
     && COREPACK_HOME=/root/.cache/corepack corepack enable \
     && COREPACK_HOME=/root/.cache/corepack corepack prepare "pnpm@${PNPM_VERSION}" --activate \
-    && rustup target add wasm32-unknown-emscripten
+    && rustup target add wasm32-unknown-emscripten wasm32-wasip1
 ENV EMSDK=/opt/emsdk \
     EM_CONFIG=/opt/emsdk/.emscripten \
     EM_CACHE=/opt/emsdk/upstream/emscripten/cache \
@@ -51,9 +51,11 @@ COPY packages/generated ./packages/generated
 COPY packages/mobile-design ./packages/mobile-design
 COPY packages/plugin-sdk ./packages/plugin-sdk
 COPY packages/typescript-ast ./packages/typescript-ast
+# The plugin worker compiles its locked WASI guest offline.
 RUN --mount=type=cache,id=peppy-browser-core-${BUILDARCH},target=/src/target/browser-core \
     --mount=type=cache,id=peppy-pnpm-${BUILDARCH},target=/root/.cache/pnpm \
-    CARGO_TARGET_DIR=/src/target/browser-core \
+    cargo fetch --locked --manifest-path crates/plugin-runtime/guest/Cargo.toml \
+    && CARGO_TARGET_DIR=/src/target/browser-core \
     bash infra/build/build-web-client.sh
 
 FROM --platform=$BUILDPLATFORM debian:bookworm-slim@sha256:3783cc01769c7b2b1b83a5c5ad96c815348e28ed7da68e2e3687004faa906251 AS web-assets
