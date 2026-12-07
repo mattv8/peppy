@@ -278,6 +278,24 @@ impl Broker {
         }
     }
 
+    /// Unloads every instance of `plugin_id`, whether or not its runtime slot is still running. Each
+    /// lease is cancelled before its entry leaves the table, so a call that has not passed its check
+    /// is refused, and a call that has passed it finishes under the plugin's gate.
+    pub fn retire_plugin(&self, plugin_id: &str) {
+        let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+        let retired: Vec<u64> = table
+            .instances
+            .iter()
+            .filter(|(_, entry)| entry.spec.identity.plugin_id == plugin_id)
+            .map(|(instance, _)| *instance)
+            .collect();
+        for instance in retired {
+            if let Some(entry) = table.instances.remove(&instance) {
+                entry.lease.cancel();
+            }
+        }
+    }
+
     /// Records that the host disclosed `conversation_id` to `instance`.
     pub(crate) fn disclose(&self, instance: u64, conversation_id: &str) {
         self.disclose_all(instance, std::iter::once(conversation_id));

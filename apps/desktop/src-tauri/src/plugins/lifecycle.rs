@@ -30,7 +30,7 @@ use peppy_plugin_api::{
 use peppy_plugin_api::{InstallKind, InstallLink, PluginSource, PluginUpdate};
 use peppy_plugin_package::{
     iso_utc, Approval, GitHubLink, GrantFreshness, InstallSource, InstalledEntry,
-    InstalledProvenance, PackageError, PackageFile, PluginLink, PluginStore,
+    InstalledProvenance, PackageError, PackageFile, PluginLink, PluginStore, RegistryBatch,
 };
 use peppy_plugin_runtime::{PluginSandbox, RuntimeFailure, SandboxSpec};
 use sha2::{Digest, Sha256};
@@ -553,16 +553,6 @@ impl Drop for RenderAgain<'_> {
     fn drop(&mut self) {
         self.broker
             .set_phase(self.running.instance, CallPhase::Render);
-    }
-}
-
-/// The grants a plugin keeps phone rules under, from one registry answer. `Ok(None)` when the
-/// registry says it is not installed, not approved or disabled. `Err` when it could not say.
-fn grants_of(answer: Result<Approval, PackageError>) -> Result<Option<Grants>, ()> {
-    match answer {
-        Ok(Approval::Approved { manifest }) => Ok(Some(manifest.permissions)),
-        Ok(_) => Ok(None),
-        Err(_) => Err(()),
     }
 }
 
@@ -1221,30 +1211,21 @@ impl Host {
             if state.developer_epoch != ticket.1 {
                 return Err(stale_plugin());
             }
-            if accepted {
-                state.developer_folders = true;
-                let enabled = state.enabled_ids()?;
-                // Turning developer folders on gives their authority back, which is a regrant: each
-                // developer-folder plugin's live sets are decided under its gate before it starts. A
-                // refusal leaves the switch off, since nothing was regranted.
-                for id in &enabled {
-                    let developer = state
-                        .store_ref()?
-                        .developer_folder_installed(id)
-                        .unwrap_or(true);
-                    if developer {
-                        if let Err(error) = state.clear_before_regrant(id) {
-                            state.developer_folders = false;
-                            return Err(error);
-                        }
-                    }
-                }
-                for id in enabled {
-                    if !matches!(state.slots.get(&id), Some(Slot::Running(_)))
-                        && state.store_ref()?.load_developer_folder(&id).is_ok()
-                    {
-                        state.start(&id);
-                    }
+            if !accepted {
+                return Ok(state.developer_folders);
+            }
+            // Every check runs against the switch still off. A row a developer plugin holds now is a debt
+            // of that state, so a known debt is withdrawn first; a withdrawal that fails refuses.
+            let enabled = state.developer_regrant_preflight()?;
+            // The flag is published last. Nothing fallible runs after this line.
+            state.developer_folders = true;
+            for id in enabled {
+                let loads = state
+                    .store_ref()
+                    .map(|store| store.load_developer_folder(&id).is_ok())
+                    .unwrap_or(false);
+                if !matches!(state.slots.get(&id), Some(Slot::Running(_))) && loads {
+                    state.start(&id);
                 }
             }
             Ok(state.developer_folders)
@@ -2630,29 +2611,27 @@ impl HostState {
     /// registry says it is not installed or not approved. `Err` means it could not say.
     fn authority(&self, plugin_id: &str) -> Result<Option<Grants>, ()> {
         let answer = self.store_ref().map_err(|_| ())?.approval(plugin_id);
-        self.grants_for(plugin_id, answer)
+        self.grants_for(answer)
     }
 
-    /// The grants a plugin keeps phone rules under, from the registry's answer for it. Switching
-    /// developer folders off de-authorizes every developer-folder plugin, whatever the registry says.
-    /// A failed read of the record is unknown, like any other failed read.
-    fn grants_for(
-        &self,
-        plugin_id: &str,
-        answer: Result<Approval, PackageError>,
-    ) -> Result<Option<Grants>, ()> {
-        let granted = grants_of(answer)?;
-        if granted.is_some()
-            && !self.developer_folders
-            && self
-                .store_ref()
-                .map_err(|_| ())?
-                .developer_folder_installed(plugin_id)
-                .map_err(|_| ())?
-        {
-            return Ok(None);
+    /// The grants a plugin keeps phone rules under, from one registry answer, which carries the
+    /// provenance of the record it was verified from. Switching developer folders off
+    /// de-authorizes every developer-folder plugin, whatever the registry says.
+    fn grants_for(&self, answer: Result<Approval, PackageError>) -> Result<Option<Grants>, ()> {
+        match answer {
+            Ok(Approval::Approved {
+                manifest,
+                provenance,
+            }) => {
+                if provenance == InstalledProvenance::DeveloperFolder && !self.developer_folders {
+                    Ok(None)
+                } else {
+                    Ok(Some(manifest.permissions))
+                }
+            }
+            Ok(_) => Ok(None),
+            Err(_) => Err(()),
         }
-        Ok(granted)
     }
 
     /// Settles `plugin_id` against the registry's current state, under its gate. A failure is recorded.
@@ -2672,6 +2651,30 @@ impl HostState {
             self.record_phone_failure();
         }
         settled
+    }
+
+    /// The checks that decide whether developer folders may come on. They run while the switch is still
+    /// off, so every developer-folder row is decided against the state it was written under: a known debt
+    /// is withdrawn, and a withdrawal that fails refuses. Changes no flag. Returns the enabled plugins to
+    /// start once the flag is published.
+    fn developer_regrant_preflight(&mut self) -> BridgeResult<Vec<String>> {
+        let enabled = self.enabled_ids()?;
+        let session = self
+            .session
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .ok_or_else(stale_plugin)?;
+        let port = self.phone_port(&session);
+        let rows = port.written().map_err(|_| phone_rules_pending())?;
+        let owners: BTreeSet<String> = rows.into_iter().map(|(_, owner)| owner).collect();
+        let owner_refs: Vec<&str> = owners.iter().map(String::as_str).collect();
+        let batch = self
+            .registry_batch(&owner_refs)
+            .map_err(|_| unavailable())?;
+        for plugin_id in &batch.developer_folders {
+            self.clear_before_regrant(plugin_id)?;
+        }
+        Ok(enabled)
     }
 
     /// Before a mutation that gives `plugin_id` authority again (enable, install, update), decides
@@ -2762,29 +2765,41 @@ impl HostState {
             return;
         };
         let port = self.phone_port(&session);
-        let Ok(written) = port.written() else {
+        // The owners of live rows, when the phone can say which they are. A failed scan keeps the pass
+        // due, but the developer drain below does not depend on the rows, so it still runs.
+        let written = port.written();
+        let owners: BTreeSet<String> = written
+            .as_ref()
+            .map(|rows| rows.iter().map(|(_, owner)| owner.clone()).collect())
+            .unwrap_or_default();
+        let owner_refs: Vec<&str> = owners.iter().map(String::as_str).collect();
+        let Ok(batch) = self.registry_batch(&owner_refs) else {
             self.record_phone_failure();
             return;
         };
-        let plugins: BTreeSet<String> = written
-            .into_iter()
-            .map(|(_, plugin_id)| plugin_id)
-            .collect();
-        let ids: Vec<&str> = plugins.iter().map(String::as_str).collect();
-        let answers = match self
-            .store_ref()
-            .and_then(|store| store.approvals(&ids).map_err(package_error))
-        {
-            Ok(answers) => answers,
-            Err(_) => {
-                self.record_phone_failure();
-                return;
-            }
+        let mut settled = written.is_ok();
+        // While developer folders are off, every developer-folder plugin is drained, whether or not it
+        // holds rows yet. Its instances retire first, then it settles under its gate, so a write that
+        // is already inside that gate finishes before the sweep reads the phone.
+        let drained: Vec<String> = if self.developer_folders {
+            Vec::new()
+        } else {
+            batch.developer_folders
         };
-        let mut settled = true;
-        for (plugin_id, answer) in plugins.iter().zip(answers) {
+        for plugin_id in &drained {
+            self.stop(plugin_id);
+            if let Some(broker) = &self.broker {
+                broker.retire_plugin(plugin_id);
+            }
+        }
+        for (plugin_id, answer) in owners.iter().zip(batch.answers) {
             settled &= self
-                .settle_granted(port.as_ref(), plugin_id, self.grants_for(plugin_id, answer))
+                .settle_granted(port.as_ref(), plugin_id, self.grants_for(answer))
+                .is_ok();
+        }
+        for plugin_id in drained.iter().filter(|id| !owners.contains(*id)) {
+            settled &= self
+                .settle_granted(port.as_ref(), plugin_id, Ok(None))
                 .is_ok();
         }
         self.phone_due = !settled;
@@ -2795,13 +2810,31 @@ impl HostState {
         }
     }
 
-    /// Settles `plugin_id` under its gate against grants read earlier in the same pass.
+    /// The registry's answers for `owners` and its developer-folder records, from one read. A missing
+    /// index counts as a registry with no developer folders only when no row is owed for `owners`:
+    /// with no rows there is nothing to withdraw, so a missing index can hide no debt.
+    fn registry_batch(&self, owners: &[&str]) -> Result<RegistryBatch, ()> {
+        let store = self.store_ref().map_err(|_| ())?;
+        match store.batch(owners) {
+            Ok(batch) => Ok(batch),
+            Err(PackageError::Storage(error))
+                if owners.is_empty() && error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Ok(RegistryBatch::default())
+            }
+            Err(_) => Err(()),
+        }
+    }
+
+    /// Settles `plugin_id` under its gate, against grants read earlier in the same pass. The settling
+    /// point is reported before the gate is taken, so a test can wait for a sweep to reach it.
     fn settle_granted(
         &self,
         port: &dyn PhoneRulesPort,
         plugin_id: &str,
         granted: Result<Option<Grants>, ()>,
     ) -> Result<(), ()> {
+        self.pause(Point::Settling);
         granted.and_then(|granted| {
             self.phone_gates.serialize(plugin_id, || {
                 phone::settle(port, plugin_id, granted.as_ref()).map_err(|_| ())
@@ -4100,9 +4133,20 @@ peppy.register({
         main: &str,
         permissions: &str,
     ) -> AuthorizedInstall {
+        approved_package_for(h, PLUGIN, version, main, permissions)
+    }
+
+    /// A signed install of plugin `id`, previewed and confirmed.
+    fn approved_package_for(
+        h: &Harness,
+        id: &str,
+        version: &str,
+        main: &str,
+        permissions: &str,
+    ) -> AuthorizedInstall {
         let package = h.fixture.dir.path().join("package.zip");
         let manifest = format!(
-            r#"{{"id":"com.example.race","name":"Race","version":"{version}","apiVersion":1,"main":"main.js","permissions":{permissions},"origins":[],"contributes":{{"views":[{{"id":"inbox","title":"Inbox"}}],"messageActions":[{{"id":"translate","title":"Translate"}}]}}}}"#
+            r#"{{"id":"{id}","name":"Race","version":"{version}","apiVersion":1,"main":"main.js","permissions":{permissions},"origins":[],"contributes":{{"views":[{{"id":"inbox","title":"Inbox"}}],"messageActions":[{{"id":"translate","title":"Translate"}}]}}}}"#
         );
         let bytes = plugin_zip_manifest(&manifest, main);
         write_signed_zip(&package, &bytes, 1);
@@ -4126,15 +4170,15 @@ peppy.register({
         (h, vault)
     }
 
-    /// Switches developer folders on and previews an unsigned developer folder with `permissions`.
-    fn developer_preview(h: &Harness, permissions: &str) -> InstallPreview {
+    /// Switches developer folders on and previews an unsigned developer folder `id` with `permissions`.
+    fn developer_preview_as(h: &Harness, id: &str, permissions: &str) -> InstallPreview {
         let setting = h.host.developer_setting_ticket(&h.activation).unwrap();
         assert!(h.host.finish_developer_enable(setting, true).unwrap());
-        let folder = h.fixture.dir.path().join("developer");
+        let folder = h.fixture.dir.path().join(format!("developer-{id}"));
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(
             folder.join("peppy-plugin.json"),
-            format!(r#"{{"id":"com.example.race","name":"Race","version":"1.0.0","apiVersion":1,"main":"main.js","permissions":{permissions},"origins":[],"contributes":{{"views":[{{"id":"inbox","title":"Inbox"}}],"messageActions":[{{"id":"translate","title":"Translate"}}]}}}}"#),
+            format!(r#"{{"id":"{id}","name":"Race","version":"1.0.0","apiVersion":1,"main":"main.js","permissions":{permissions},"origins":[],"contributes":{{"views":[{{"id":"inbox","title":"Inbox"}}],"messageActions":[{{"id":"translate","title":"Translate"}}]}}}}"#),
         )
         .unwrap();
         std::fs::write(folder.join("main.js"), MAIN_JS).unwrap();
@@ -4142,6 +4186,22 @@ peppy.register({
         h.host
             .preview_developer_folder(&h.activation, ticket, &folder)
             .unwrap()
+    }
+
+    fn developer_preview(h: &Harness, permissions: &str) -> InstallPreview {
+        developer_preview_as(h, PLUGIN, permissions)
+    }
+
+    /// Switches developer folders on and installs an unsigned developer folder `id`.
+    fn developer_install_as(h: &Harness, id: &str, permissions: &str) {
+        let preview = developer_preview_as(h, id, permissions);
+        let approval = h
+            .host
+            .prepare_install(&h.activation, &preview.preview_id)
+            .unwrap()
+            .resolve_confirmation(true)
+            .unwrap();
+        h.host.commit_install(approval).unwrap();
     }
 
     /// Switches developer folders on and installs an unsigned developer folder with `permissions`.
@@ -4189,20 +4249,222 @@ peppy.register({
         assert!(vault.live_sets().is_empty());
     }
 
+    /// The `ui` reason-free refusal code a switch-on gets while a known withdrawal still fails.
+    const PHONE_RULES_PENDING: &str = "plugin-phone-rules-pending";
+
     #[test]
-    fn switching_developer_folders_on_keeps_a_live_set_the_grant_covers() {
+    fn switching_developer_folders_on_withdraws_a_set_left_while_off_before_publishing_the_flag() {
         let (h, vault) = developer_phone_harness();
         developer_install(&h, r#"["phone:rules","phone:sends","messages:read:all"]"#);
         h.host.disable_developer_folders(&h.activation).unwrap();
+        // A covered set left behind while the switch was off is an old-state debt: it is withdrawn
+        // before the flag is published, not kept because the grant would cover it now.
         vault.seed("gw-a", PLUGIN, night_set());
-        let calls = vault.calls();
         let setting = h.host.developer_setting_ticket(&h.activation).unwrap();
         assert!(h.host.finish_developer_enable(setting, true).unwrap());
-        assert_eq!(vault.calls(), calls, "a covered set is kept");
+        assert!(
+            vault.live_sets().is_empty(),
+            "the old-state check withdraws the set"
+        );
         assert_eq!(
-            vault.live_sets(),
+            vault.withdrawn(),
             vec![("gw-a".to_owned(), PLUGIN.to_owned())]
         );
+        assert!(h.host.developer_folders_status(&h.activation).unwrap());
+    }
+
+    #[test]
+    fn a_failed_switch_off_withdrawal_refuses_switching_on_while_it_still_fails() {
+        let (h, vault) = developer_phone_harness();
+        developer_install(&h, r#"["phone:rules","phone:sends","messages:read:all"]"#);
+        vault.seed("gw-a", PLUGIN, night_set());
+        vault.set_failing(true);
+        h.host.disable_developer_folders(&h.activation).unwrap();
+        assert_eq!(vault.live_sets().len(), 1, "the withdrawal failed");
+        assert!(h.host.lock().phone_due, "the owed withdrawal stays due");
+        let setting = h.host.developer_setting_ticket(&h.activation).unwrap();
+        let refused = h.host.finish_developer_enable(setting, true);
+        assert_eq!(
+            refused.unwrap_err().code,
+            PHONE_RULES_PENDING,
+            "the old set is still owed, so the switch-on is refused"
+        );
+        assert!(
+            !h.host.developer_folders_status(&h.activation).unwrap(),
+            "the flag is still off"
+        );
+        assert!(h.host.lock().phone_due);
+    }
+
+    #[test]
+    fn a_failed_switch_off_withdrawal_is_withdrawn_before_switching_on_once_the_vault_recovers() {
+        let (h, vault) = developer_phone_harness();
+        developer_install(&h, r#"["phone:rules","phone:sends","messages:read:all"]"#);
+        vault.seed("gw-a", PLUGIN, night_set());
+        vault.set_failing(true);
+        h.host.disable_developer_folders(&h.activation).unwrap();
+        vault.set_failing(false);
+        let setting = h.host.developer_setting_ticket(&h.activation).unwrap();
+        assert!(h.host.finish_developer_enable(setting, true).unwrap());
+        assert!(
+            vault.live_sets().is_empty(),
+            "the old set is withdrawn first"
+        );
+        assert!(h.host.developer_folders_status(&h.activation).unwrap());
+        assert!(!h.host.lock().phone_due);
+    }
+
+    #[test]
+    fn a_precheck_error_leaves_the_switch_off() {
+        let (h, vault) = developer_phone_harness();
+        developer_install(&h, r#"["phone:rules","phone:sends","messages:read:all"]"#);
+        h.host.disable_developer_folders(&h.activation).unwrap();
+        // A live row the registry can no longer be read for: the precheck cannot decide it.
+        vault.seed("gw-a", PLUGIN, night_set());
+        std::fs::remove_file(
+            h.activation
+                .plugins_root
+                .join(binding_key(&h.session))
+                .join(".registry")
+                .join("index.json"),
+        )
+        .unwrap();
+        let setting = h.host.developer_setting_ticket(&h.activation).unwrap();
+        assert!(
+            h.host.finish_developer_enable(setting, true).is_err(),
+            "an unreadable registry refuses the switch-on"
+        );
+        assert!(!h.host.developer_folders_status(&h.activation).unwrap());
+    }
+
+    #[test]
+    fn a_switch_off_drains_a_developer_write_admitted_before_its_first_row_with_an_empty_vault() {
+        let (h, vault) = developer_phone_harness();
+        developer_install(&h, r#"["phone:rules","phone:sends","messages:read:all"]"#);
+        // No row exists yet: the write is held after admission, inside its gate, before it inserts.
+        race_write_against(
+            &h,
+            &vault,
+            "phone.rules.set",
+            set_args(),
+            |host, activation| {
+                host.disable_developer_folders(activation).unwrap();
+            },
+        );
+        assert!(
+            vault.live_sets().is_empty(),
+            "the released write lands before the drain, and the drain removes it"
+        );
+        assert!(!h.host.developer_folders_status(&h.activation).unwrap());
+    }
+
+    #[test]
+    fn a_switch_off_drains_a_developer_write_whose_instance_already_stopped() {
+        let (h, vault) = developer_phone_harness();
+        developer_install(&h, r#"["phone:rules","phone:sends","messages:read:all"]"#);
+        race_write_against(
+            &h,
+            &vault,
+            "phone.rules.set",
+            set_args(),
+            |host, activation| {
+                // The action timed out and its runtime slot stopped; the admitted write is still in flight.
+                host.lock().stop(PLUGIN);
+                host.disable_developer_folders(activation).unwrap();
+            },
+        );
+        assert!(vault.live_sets().is_empty());
+    }
+
+    #[test]
+    fn a_developer_executor_that_survives_a_teardown_is_drained_by_the_rebuilt_host() {
+        let (h, vault) = developer_phone_harness();
+        developer_install(&h, r#"["phone:rules","phone:sends","messages:read:all"]"#);
+        let instance = running_instance(&h);
+        let broker = broker_of(&h);
+        broker.set_phase(instance, CallPhase::Action);
+        let (pause, handle) = pause_pair();
+        *vault.pause_next_write.lock().unwrap() = Some(pause);
+        let (writer_tx, writer_rx) = mpsc::channel();
+        let writer = Arc::clone(&broker);
+        thread::spawn(move || {
+            let _ =
+                writer_tx.send(writer.call(&plugin_ctx(instance), "phone.rules.set", set_args()));
+        });
+        handle
+            .admitted
+            .recv_timeout(HARNESS_TIMEOUT)
+            .expect("the old executor's write was admitted");
+        // Teardown: developer mode goes off with the old host, and the rebuilt host defaults to off.
+        h.host.retire();
+        let settling = settling_latch(&h);
+        let (listed_tx, listed_rx) = mpsc::channel();
+        let host = Arc::clone(&h.host);
+        let activation = h.activation.clone();
+        thread::spawn(move || {
+            let _ = listed_tx.send(host.list(&activation).is_ok());
+        });
+        settling
+            .recv_timeout(HARNESS_TIMEOUT)
+            .expect("the rebuilt host's drain reached the gate");
+        handle.release.send(()).unwrap();
+        let _ = writer_rx
+            .recv_timeout(HARNESS_TIMEOUT)
+            .expect("the old write finished");
+        assert!(listed_rx
+            .recv_timeout(HARNESS_TIMEOUT)
+            .expect("the rebuilt host finished listing"));
+        assert!(vault.live_sets().is_empty());
+        assert!(!h.host.developer_folders_status(&h.activation).unwrap());
+    }
+
+    #[test]
+    fn a_switch_off_drains_every_developer_plugin() {
+        let (h, vault) = developer_phone_harness();
+        developer_install(&h, r#"["phone:rules","phone:sends","messages:read:all"]"#);
+        developer_install_as(
+            &h,
+            "com.example.second",
+            r#"["phone:rules","phone:sends","messages:read:all"]"#,
+        );
+        vault.seed("gw-a", PLUGIN, night_set());
+        vault.seed("gw-a", "com.example.second", night_set());
+        h.host.disable_developer_folders(&h.activation).unwrap();
+        assert!(vault.live_sets().is_empty());
+        assert_eq!(vault.calls(), 2, "one withdrawal per developer plugin");
+    }
+
+    #[test]
+    fn a_switch_off_leaves_a_signed_plugin_running_and_its_sets_in_place() {
+        let (h, vault) = developer_phone_harness();
+        let signed = "com.example.signed";
+        h.host
+            .commit_install(approved_package_for(
+                &h,
+                signed,
+                "1.0.0",
+                MAIN_JS,
+                r#"["phone:rules"]"#,
+            ))
+            .unwrap();
+        developer_install(&h, r#"["phone:rules","phone:sends","messages:read:all"]"#);
+        vault.seed("gw-a", PLUGIN, night_set());
+        vault.seed("gw-a", signed, night_set());
+        let signed_instance = match h.host.lock().slots.get(signed) {
+            Some(Slot::Running(running)) => running.instance,
+            _ => panic!("the signed plugin is running"),
+        };
+        h.host.disable_developer_folders(&h.activation).unwrap();
+        assert_eq!(
+            vault.live_sets(),
+            vec![("gw-a".to_owned(), signed.to_owned())],
+            "only the developer plugin's set is withdrawn"
+        );
+        assert_eq!(vault.calls(), 1);
+        assert!(matches!(
+            h.host.lock().slots.get(signed),
+            Some(Slot::Running(running)) if running.instance == signed_instance
+        ));
     }
 
     #[test]

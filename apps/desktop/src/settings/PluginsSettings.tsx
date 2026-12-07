@@ -380,7 +380,7 @@ const PHONE_RULES_RANK: Record<PluginPhoneRulesStatus, number> = { invalid: 0, o
 /** The Phone rules fact: one line per phone, most urgent first. A phone that could not use its rules is a warning that asks for an update. */
 function PhoneRulesFact({ phones }: { phones: PluginPhoneRulesEntry[] }) {
   return (
-    <div>
+    <div id="plugin-details-phone-rules">
       <dt>Phone rules</dt>
       {[...phones].sort((a, b) => PHONE_RULES_RANK[a.status] - PHONE_RULES_RANK[b.status]).map(phone => (
         <dd key={phone.gatewayId} data-phone-id={phone.gatewayId} data-phone-status={phone.status}>

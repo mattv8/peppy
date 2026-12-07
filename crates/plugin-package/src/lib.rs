@@ -28,5 +28,5 @@ pub use registry::{VerifiedRegistryPackage, verify_registry_package};
 pub use signed::{VerifiedSignedPackage, verify_signed_package};
 pub use store::{
     Approval, GrantFreshness, InstallSource, InstalledEntry, InstalledPlugin, InstalledProvenance,
-    PluginStore,
+    PluginStore, RegistryBatch,
 };
