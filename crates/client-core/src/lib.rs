@@ -336,6 +336,8 @@ pub const MAX_APPLY_BATCH: usize = 1_000;
 const RCS_METADATA_SUPERSEDE_PAGES: usize = 4;
 /// Outbox rows sealed implicitly by enqueue/unlock/import/upload; use `seal_pending_batch` for more.
 pub const MAX_SEAL_BATCH: usize = 256;
+const RCS_MEDIA_CONFIRMATION_TIMEOUT_MS: i64 = 120_000;
+const RCS_MEDIA_CONFIRMATION_BATCH: i64 = 100;
 /// Maximum messages returned by one bounded history query.
 pub const MAX_HISTORY_PAGE: usize = 500;
 /// Legacy originals at or below this plaintext size remain eager downloads.
@@ -6822,7 +6824,25 @@ impl Client {
         let mut store = self.lock()?;
         let (conn, ctx) = store.parts();
         let tx = conn.transaction()?;
+        let permit_at_ms = (code == "ok")
+            .then(|| rcs_media::ledger_rows(&tx, command_id))
+            .transpose()?
+            .and_then(|rows| {
+                rows.into_iter().find(|row| {
+                    row.attachment_index == attachment_index
+                        && row.state == rcs_media::LedgerState::Committed
+                })
+            })
+            .map(|row| row.permit_at_ms.ok_or(Error::Database))
+            .transpose()?;
         let report = rcs_media::record_outcome(&tx, command_id, attachment_index, code)?;
+        if let Some(permit_at_ms) = permit_at_ms {
+            set_meta(
+                &tx,
+                &rcs_media::confirmation_key(command_id, attachment_index),
+                &permit_at_ms.to_string(),
+            )?;
+        }
         if report.publish_current {
             emit_rcs_media_state(
                 &tx,
@@ -6844,6 +6864,97 @@ impl Client {
             )?;
         }
         Ok(tx.commit()?)
+    }
+
+    /// Expires locally pending media confirmations at a caller-supplied Unix time.
+    pub fn expire_rcs_media_confirmations_at(&self, now_ms: i64) -> Result<usize, Error> {
+        if now_ms < 0 {
+            return Err(Error::InvalidRequest("RCS media confirmation time"));
+        }
+        let mut store = self.lock()?;
+        let (conn, ctx) = store.parts();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !ctx
+            .active_epoch
+            .is_some_and(|epoch| ctx.keys.contains_key(&epoch))
+            || restore_guarded(&tx)?
+            || active_generation(&tx)?.is_some()
+        {
+            return Ok(0);
+        }
+        let cutoff = now_ms
+            .checked_sub(RCS_MEDIA_CONFIRMATION_TIMEOUT_MS)
+            .unwrap_or(-1);
+        let entries = {
+            let mut query = tx.prepare(
+                "SELECT k FROM metadata WHERE k GLOB 'rcs-media-confirm:*' AND CAST(v AS INTEGER)<=? ORDER BY k LIMIT ?",
+            )?;
+            let rows = query.query_map(params![cutoff, RCS_MEDIA_CONFIRMATION_BATCH], |row| {
+                row.get::<_, String>(0)
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut changed = 0;
+        for key in entries {
+            let slot = key
+                .strip_prefix("rcs-media-confirm:")
+                .and_then(|suffix| suffix.split_once(':'))
+                .and_then(|(command, index)| {
+                    Some((
+                        parse::<CommandId>(command).ok()?,
+                        index.parse::<u32>().ok()?,
+                    ))
+                });
+            if let Some((command, index)) = slot {
+                let row: Option<(String, Option<i64>, Option<String>)> = tx.query_row(
+                    "SELECT l.state,l.permit_at_ms,c.message_id FROM rcs_media_send_ledger l LEFT JOIN commands c ON c.command_id=l.command_id AND c.gateway_device_id=? WHERE l.command_id=? AND l.attachment_index=?",
+                    params![ctx.device_id.to_string(), command.to_string(), index],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                ).optional()?;
+                if let Some((state, Some(permit), Some(message))) = row
+                    && state == "accepted"
+                {
+                    if permit > cutoff {
+                        set_meta(&tx, &key, &permit.to_string())?;
+                        continue;
+                    }
+                    if let Ok(message) = parse::<MessageId>(&message)
+                        && rcs_media::outgoing_status_authorized(
+                            &tx,
+                            ctx.device_id,
+                            message,
+                            index,
+                        )?
+                    {
+                        let updated = tx.execute(
+                    "UPDATE rcs_media_send_status SET state='outcome_unknown',reason=NULL WHERE message_id=? AND attachment_index=? AND state='sending' AND EXISTS (SELECT 1 FROM rcs_media_send_ledger WHERE command_id=? AND attachment_index=? AND state='accepted' AND permit_at_ms<=?)",
+                    params![message.to_string(), index, command.to_string(), index, cutoff],
+                )?;
+                        if updated != 0 {
+                            enqueue_without_sealing(
+                                &tx,
+                                &ctx,
+                                EnvelopePurpose::Event,
+                                None,
+                                None,
+                                &PrivatePayload::RcsMediaState {
+                                    message_id: message,
+                                    attachment_index: index,
+                                    state: RcsMediaSyncState::OutcomeUnknown,
+                                    reason: None,
+                                    attachment: None,
+                                    metadata: None,
+                                },
+                            )?;
+                            changed += 1;
+                        }
+                    }
+                }
+            }
+            tx.execute("DELETE FROM metadata WHERE k=?", [key])?;
+        }
+        tx.commit()?;
+        Ok(changed)
     }
 
     pub fn record_rcs_media_commit(

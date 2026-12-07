@@ -240,6 +240,7 @@ pub(crate) fn echo_slot(
     };
     if !ledger_rows(conn, command)?.iter().any(|row| {
         row.attachment_index == index
+            && row.tmp_id.as_deref() == Some(tmp_id)
             && matches!(
                 row.state,
                 LedgerState::Committed | LedgerState::Accepted | LedgerState::OutcomeUnknown
@@ -292,7 +293,19 @@ pub(crate) fn apply_echo_receipt(
     message: MessageId,
     status: RcsProjectedStatus,
 ) -> Result<(bool, Option<RcsMessageStatus>), Error> {
+    let key = format!("rcs-media-verified-receipt:{command}:{index}");
+    let previous = get_meta(conn, &key)?
+        .map(|value| value.parse::<u8>().map_err(|_| Error::Database))
+        .transpose()?
+        .unwrap_or(0);
     if status == RcsProjectedStatus::Failed {
+        if previous >= 2 {
+            return Ok((false, None));
+        }
+        conn.execute(
+            "DELETE FROM metadata WHERE k=?",
+            [confirmation_key(command, index)],
+        )?;
         let ledger_changed = conn.execute(
             "UPDATE rcs_media_send_ledger SET state='outcome_unknown' WHERE command_id=? AND attachment_index=? AND state='committed'",
             params![command.to_string(), index],
@@ -322,11 +335,6 @@ pub(crate) fn apply_echo_receipt(
         params![message.to_string(), index],
         |row| row.get(0),
     )?;
-    let key = format!("rcs-media-receipt:{command}:{index}");
-    let previous = get_meta(conn, &key)?
-        .map(|value| value.parse::<u8>().map_err(|_| Error::Database))
-        .transpose()?
-        .unwrap_or(0);
     let receipt_changed = (!failed
         || matches!(
             status,
@@ -335,8 +343,12 @@ pub(crate) fn apply_echo_receipt(
         && rank > previous;
     if receipt_changed {
         set_meta(conn, &key, &rank.to_string())?;
+        conn.execute(
+            "DELETE FROM metadata WHERE k=?",
+            [confirmation_key(command, index)],
+        )?;
     }
-    let ledger_changed = if failed {
+    let ledger_changed = if failed && rank == 1 {
         0
     } else {
         conn.execute(
@@ -346,14 +358,26 @@ pub(crate) fn apply_echo_receipt(
     };
     let mut changed = receipt_changed || ledger_changed != 0;
     if ledger_changed != 0 {
-        changed |= conn.execute("UPDATE rcs_media_send_status SET state='sent',reason=NULL WHERE message_id=? AND attachment_index=? AND state IN ('sending','outcome_unknown')", params![message.to_string(), index])? != 0;
-        enqueue_state_checkpoint(conn, ctx, message, index)?;
+        conn.execute(
+            "DELETE FROM rcs_google_media_refs WHERE command_id=? AND attachment_index=?",
+            params![command.to_string(), index],
+        )?;
+    }
+    if receipt_changed {
+        let projection_changed = conn.execute("UPDATE rcs_media_send_status SET state='sent',reason=NULL WHERE message_id=? AND attachment_index=? AND (state IN ('sending','outcome_unknown') OR (state='send_failed' AND ? >= 2))", params![message.to_string(), index, rank])?;
+        changed |= projection_changed != 0;
+        if projection_changed != 0 {
+            enqueue_state_checkpoint(conn, ctx, message, index)?;
+        }
     }
     let mut minimum = 3;
     for row in ledger_rows(conn, command)? {
         let current = get_meta(
             conn,
-            &format!("rcs-media-receipt:{command}:{}", row.attachment_index),
+            &format!(
+                "rcs-media-verified-receipt:{command}:{}",
+                row.attachment_index
+            ),
         )?
         .map(|value| value.parse::<u8>().map_err(|_| Error::Database))
         .transpose()?
@@ -378,6 +402,10 @@ pub(crate) fn apply_echo_receipt(
             }
         },
     ))
+}
+
+pub(crate) fn confirmation_key(command: CommandId, index: u32) -> String {
+    format!("rcs-media-confirm:{command}:{index}")
 }
 
 pub(crate) fn ledger_rows(
@@ -718,6 +746,23 @@ pub(crate) fn record_outcome(
         .into_iter()
         .find(|row| row.attachment_index == attachment_index)
     {
+        if row.state == LedgerState::Accepted {
+            decide_outcome(LedgerState::Committed, code)?;
+            return Ok(OutcomeReport {
+                sync: RcsMediaSyncState::Sending,
+                reason: None,
+                refused_indexes: vec![],
+                publish_current: false,
+            });
+        }
+        if row.state == LedgerState::OutcomeUnknown && code == "ok" {
+            return Ok(OutcomeReport {
+                sync: RcsMediaSyncState::OutcomeUnknown,
+                reason: None,
+                refused_indexes: vec![],
+                publish_current: false,
+            });
+        }
         if row.state == LedgerState::OutcomeUnknown
             && failed_projection(tx, command_id, attachment_index)?
         {
@@ -746,7 +791,7 @@ pub(crate) fn record_outcome(
                 sync,
                 reason: None,
                 refused_indexes: vec![],
-                publish_current: true,
+                publish_current: false,
             });
         }
     }
@@ -772,7 +817,7 @@ pub(crate) fn record_outcome(
     }
     let members_changed = code == "members_changed";
     let sync = match next {
-        LedgerState::Accepted => RcsMediaSyncState::Sent,
+        LedgerState::Accepted => RcsMediaSyncState::Sending,
         LedgerState::OutcomeUnknown => RcsMediaSyncState::OutcomeUnknown,
         LedgerState::Refused if members_changed => RcsMediaSyncState::MembersChanged,
         LedgerState::Refused => RcsMediaSyncState::NotSent,
@@ -787,7 +832,7 @@ pub(crate) fn record_outcome(
         sync,
         reason,
         refused_indexes,
-        publish_current: true,
+        publish_current: next != LedgerState::Accepted,
     })
 }
 
@@ -1892,6 +1937,8 @@ fn apply_authorized_state(
             && current != RcsMediaSyncState::Sending.code()
             && !(current == RcsMediaSyncState::OutcomeUnknown.code()
                 && state == RcsMediaSyncState::Sent)
+            && !(current == RcsMediaSyncState::SendFailed.code()
+                && state == RcsMediaSyncState::Sent)
     }) {
         return Ok(None);
     }
@@ -2017,7 +2064,7 @@ fn delete_staged_state(
 /// normally composed by another device. Bind the status to the received command and its durable
 /// per-index ledger rather than incorrectly treating the composer as the gateway. This also
 /// deliberately accepts group messages whose compose transport remained MMS under D5.
-fn outgoing_status_authorized(
+pub(crate) fn outgoing_status_authorized(
     conn: &Connection,
     producer: DeviceId,
     message_id: MessageId,
@@ -2406,6 +2453,195 @@ mod tests {
     }
 
     #[test]
+    fn echo_slot_requires_tmp_id_to_match_current_ledger_row() {
+        let (_dir, client, device) = client();
+        let mut message = rcs_message(device, Direction::Outgoing);
+        let attachment = AttachmentId::new();
+        message.record.attachments.push(AttachmentReference {
+            attachment_id: attachment,
+            pending: true,
+        });
+        let command = CommandId::new();
+        let mut store = client.lock().unwrap();
+        let conn = &mut store.conn;
+        insert_message(conn, &message).unwrap();
+        record_command(conn, command, message.record.message_id, device).unwrap();
+        let tx = conn.transaction().unwrap();
+        let plan = plan_expansion("", &[attachment]).unwrap();
+        materialize(&tx, command, &plan).unwrap();
+        tx.execute(
+            "UPDATE rcs_media_send_ledger SET state='accepted' WHERE command_id=?",
+            [command.to_string()],
+        )
+        .unwrap();
+        bind_echo_target(&tx, command, 0, "google-conversation").unwrap();
+        let tmp_id = &plan[0].tmp_id;
+        assert_eq!(
+            echo_slot(
+                &tx,
+                device,
+                message.record.conversation_id,
+                "google-conversation",
+                tmp_id
+            )
+            .unwrap(),
+            Some((command, 0, message.record.message_id))
+        );
+        tx.execute(
+            "UPDATE rcs_media_send_ledger SET tmp_id='different' WHERE command_id=?",
+            [command.to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            echo_slot(
+                &tx,
+                device,
+                message.record.conversation_id,
+                "google-conversation",
+                tmp_id
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn expiry_is_guarded_bounded_and_resumes_after_reopen() {
+        let (_dir, client, device) = client();
+        let config = client.lock().unwrap().config.clone();
+        let profile = KeyProfile::new(config.vault_id.0, 1).unwrap();
+        let passphrase = "correct horse battery staple";
+        let root = derive_root_key(passphrase, &profile).unwrap();
+        let header = peppy_crypto::create_vault_check_header(&root, profile.clone()).unwrap();
+        {
+            let mut store = client.lock().unwrap();
+            let tx = store.conn.transaction().unwrap();
+            for sequence in 1..=101 {
+                let mut message = rcs_message(device, Direction::Outgoing);
+                message.record.source_sequence = SourceSequence(sequence);
+                message.provider_message_id = None;
+                let attachment = AttachmentId::new();
+                message.record.attachments.push(AttachmentReference {
+                    attachment_id: attachment,
+                    pending: true,
+                });
+                let command = CommandId::new();
+                insert_message(&tx, &message).unwrap();
+                record_command(&tx, command, message.record.message_id, device).unwrap();
+                materialize(&tx, command, &plan_expansion("", &[attachment]).unwrap()).unwrap();
+                tx.execute("UPDATE rcs_media_send_ledger SET state='accepted',permit_at_ms=1000 WHERE command_id=?", [command.to_string()]).unwrap();
+                tx.execute("INSERT INTO rcs_media_send_status(message_id,attachment_index,state) VALUES(?,0,'sending')", [message.record.message_id.to_string()]).unwrap();
+                set_meta(&tx, &confirmation_key(command, 0), "1000").unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        assert_eq!(
+            client.expire_rcs_media_confirmations_at(121_000).unwrap(),
+            0
+        );
+        client.unlock(&profile, &header, passphrase).unwrap();
+        {
+            let store = client.lock().unwrap();
+            set_meta(&store.conn, "restore_guard", "1").unwrap();
+        }
+        assert_eq!(
+            client.expire_rcs_media_confirmations_at(121_000).unwrap(),
+            0
+        );
+        {
+            let store = client.lock().unwrap();
+            store
+                .conn
+                .execute("DELETE FROM metadata WHERE k='restore_guard'", [])
+                .unwrap();
+        }
+        let sentinel = {
+            let mut store = client.lock().unwrap();
+            let (conn, ctx) = store.parts();
+            let message: String = conn
+                .query_row("SELECT id FROM messages LIMIT 1", [], |row| row.get(0))
+                .unwrap();
+            enqueue_without_sealing(
+                conn,
+                &ctx,
+                EnvelopePurpose::Event,
+                None,
+                None,
+                &PrivatePayload::RcsMediaState {
+                    message_id: parse(&message).unwrap(),
+                    attachment_index: 0,
+                    state: RcsMediaSyncState::Sending,
+                    reason: None,
+                    attachment: None,
+                    metadata: None,
+                },
+            )
+            .unwrap()
+            .0
+        };
+        assert_eq!(
+            client.expire_rcs_media_confirmations_at(121_000).unwrap(),
+            100
+        );
+        {
+            let store = client.lock().unwrap();
+            let pending: i64 = store
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM metadata WHERE k GLOB 'rcs-media-confirm:*'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let unsealed: i64 = store
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM outbox WHERE state='unsealed'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(pending, 1);
+            assert!(unsealed >= 101);
+            let sentinel_state: String = store
+                .conn
+                .query_row(
+                    "SELECT state FROM outbox WHERE envelope_id=?",
+                    [sentinel.to_string()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(sentinel_state, "unsealed");
+        }
+        drop(client);
+        let reopened = Client::open(config, DatabaseKey::new(&[11; 32]).unwrap()).unwrap();
+        assert_eq!(
+            reopened.expire_rcs_media_confirmations_at(121_000).unwrap(),
+            0
+        );
+        reopened.unlock(&profile, &header, passphrase).unwrap();
+        assert_eq!(
+            reopened.expire_rcs_media_confirmations_at(121_000).unwrap(),
+            1
+        );
+        assert_eq!(
+            reopened.expire_rcs_media_confirmations_at(121_000).unwrap(),
+            0
+        );
+        assert!(reopened.seal_pending_batch(MAX_SEAL_BATCH).unwrap() >= 1);
+        let store = reopened.lock().unwrap();
+        let remaining: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM metadata WHERE k GLOB 'rcs-media-confirm:*'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
     fn happy_path_runs_every_transition_then_accepts_and_drops_the_reference() {
         let mut conn = ledger();
         let (command, _) = command_with(&mut conn, 1);
@@ -2423,10 +2659,25 @@ mod tests {
         step(&mut conn, |tx| record_commit(tx, command, 0)).unwrap();
         assert_eq!(state_of(&conn, command, 0), "committed");
         let report = step(&mut conn, |tx| record_outcome(tx, command, 0, "ok")).unwrap();
-        assert_eq!(report.sync, RcsMediaSyncState::Sent);
+        assert_eq!(report.sync, RcsMediaSyncState::Sending);
+        assert!(!report.publish_current);
         assert_eq!(state_of(&conn, command, 0), "accepted");
         assert!(!ref_exists(&conn, command, 0));
         assert_eq!(next_attachment(&conn, command).unwrap(), None);
+    }
+
+    #[test]
+    fn late_ok_after_unknown_does_not_open_the_next_slot() {
+        let mut conn = ledger();
+        let (command, _) = command_with(&mut conn, 2);
+        drive_to_reference_ready(&mut conn, command, 0, 1);
+        step(&mut conn, |tx| issue_permit(tx, command, 0, 2)).unwrap();
+        step(&mut conn, |tx| record_commit(tx, command, 0)).unwrap();
+        step(&mut conn, |tx| record_outcome(tx, command, 0, "failed")).unwrap();
+        let report = step(&mut conn, |tx| record_outcome(tx, command, 0, "ok")).unwrap();
+        assert!(!report.publish_current);
+        assert_eq!(state_of(&conn, command, 0), "outcome_unknown");
+        assert_eq!(state_of(&conn, command, 1), "pending");
     }
 
     #[test]
@@ -3444,6 +3695,362 @@ mod tests {
             .unwrap(),
             Some(QuarantineReason::InvalidPayload)
         );
+    }
+
+    #[test]
+    fn receipt_confirms_an_already_accepted_slot() {
+        let (_dir, client, device) = client();
+        let mut message = rcs_message(device, Direction::Outgoing);
+        let attachment = AttachmentId::new();
+        message.record.attachments.push(AttachmentReference {
+            attachment_id: attachment,
+            pending: true,
+        });
+        let command = CommandId::new();
+        let mut store = client.lock().unwrap();
+        let (conn, ctx) = store.parts();
+        insert_message(conn, &message).unwrap();
+        record_command(conn, command, message.record.message_id, device).unwrap();
+        let plan = plan_expansion("", &[attachment]).unwrap();
+        let tx = conn.transaction().unwrap();
+        materialize(&tx, command, &plan).unwrap();
+        tx.execute(
+            "UPDATE rcs_media_send_ledger SET state='accepted' WHERE command_id=?",
+            [command.to_string()],
+        )
+        .unwrap();
+        emit_rcs_media_state(&tx, &ctx, command, 0, RcsMediaSyncState::Sending, None).unwrap();
+        set_meta(&tx, &confirmation_key(command, 0), "1").unwrap();
+        apply_echo_receipt(
+            &tx,
+            &ctx,
+            command,
+            0,
+            message.record.message_id,
+            RcsProjectedStatus::Sent,
+        )
+        .unwrap();
+        let state: String = tx
+            .query_row(
+                "SELECT state FROM rcs_media_send_status WHERE message_id=? AND attachment_index=0",
+                [message.record.message_id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "sent");
+        assert_eq!(get_meta(&tx, &confirmation_key(command, 0)).unwrap(), None);
+        assert!(
+            !apply_echo_receipt(
+                &tx,
+                &ctx,
+                command,
+                0,
+                message.record.message_id,
+                RcsProjectedStatus::Sent
+            )
+            .unwrap()
+            .0
+        );
+        assert!(
+            apply_echo_receipt(
+                &tx,
+                &ctx,
+                command,
+                0,
+                message.record.message_id,
+                RcsProjectedStatus::Failed
+            )
+            .unwrap()
+            .0
+        );
+        assert!(
+            apply_echo_receipt(
+                &tx,
+                &ctx,
+                command,
+                0,
+                message.record.message_id,
+                RcsProjectedStatus::Delivered
+            )
+            .unwrap()
+            .0
+        );
+        assert!(
+            !apply_echo_receipt(
+                &tx,
+                &ctx,
+                command,
+                0,
+                message.record.message_id,
+                RcsProjectedStatus::Failed
+            )
+            .unwrap()
+            .0
+        );
+        let state: String = tx
+            .query_row(
+                "SELECT state FROM rcs_media_send_status WHERE message_id=? AND attachment_index=0",
+                [message.record.message_id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "sent");
+    }
+
+    #[test]
+    fn verified_receipt_before_ack_does_not_create_marker_or_checkpoint() {
+        let (_dir, client, device) = client();
+        let mut message = rcs_message(device, Direction::Outgoing);
+        let attachment = AttachmentId::new();
+        message.record.attachments.push(AttachmentReference {
+            attachment_id: attachment,
+            pending: true,
+        });
+        let command = CommandId::new();
+        let before;
+        {
+            let mut store = client.lock().unwrap();
+            let (conn, ctx) = store.parts();
+            insert_message(conn, &message).unwrap();
+            record_command(conn, command, message.record.message_id, device).unwrap();
+            let tx = conn.transaction().unwrap();
+            materialize(&tx, command, &plan_expansion("", &[attachment]).unwrap()).unwrap();
+            mark_uploading(&tx, command, 0).unwrap();
+            mark_reference_ready(&tx, command, 0, "{\"media_id\":\"m\"}", 1_000).unwrap();
+            assert_eq!(
+                issue_permit(&tx, command, 0, 1_000).unwrap(),
+                PermitDecision::Issued
+            );
+            record_commit(&tx, command, 0).unwrap();
+            emit_rcs_media_state(&tx, &ctx, command, 0, RcsMediaSyncState::Sending, None).unwrap();
+            apply_echo_receipt(
+                &tx,
+                &ctx,
+                command,
+                0,
+                message.record.message_id,
+                RcsProjectedStatus::Sent,
+            )
+            .unwrap();
+            before = tx
+                .query_row("SELECT COUNT(*) FROM outbox", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        client.record_rcs_media_outcome(command, 0, "ok").unwrap();
+        let store = client.lock().unwrap();
+        assert_eq!(
+            get_meta(&store.conn, &confirmation_key(command, 0)).unwrap(),
+            None
+        );
+        let after: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(after, before);
+        assert_eq!(state_of(&store.conn, command, 0), "accepted");
+    }
+
+    #[test]
+    fn legacy_album_receipt_does_not_count_as_verified_evidence() {
+        let (_dir, client, device) = client();
+        let mut message = rcs_message(device, Direction::Outgoing);
+        let attachments = [AttachmentId::new(), AttachmentId::new()];
+        for attachment_id in attachments {
+            message.record.attachments.push(AttachmentReference {
+                attachment_id,
+                pending: true,
+            });
+        }
+        let command = CommandId::new();
+        let mut store = client.lock().unwrap();
+        let (conn, ctx) = store.parts();
+        insert_message(conn, &message).unwrap();
+        record_command(conn, command, message.record.message_id, device).unwrap();
+        let tx = conn.transaction().unwrap();
+        materialize(&tx, command, &plan_expansion("", &attachments).unwrap()).unwrap();
+        tx.execute(
+            "UPDATE rcs_media_send_ledger SET state='accepted' WHERE command_id=?",
+            [command.to_string()],
+        )
+        .unwrap();
+        for index in 0..2 {
+            emit_rcs_media_state(&tx, &ctx, command, index, RcsMediaSyncState::Sending, None)
+                .unwrap();
+        }
+        set_meta(&tx, &format!("rcs-media-receipt:{command}:0"), "3").unwrap();
+        let (_, aggregate) = apply_echo_receipt(
+            &tx,
+            &ctx,
+            command,
+            1,
+            message.record.message_id,
+            RcsProjectedStatus::Read,
+        )
+        .unwrap();
+        assert_eq!(aggregate, None);
+        let old_slot: String = tx
+            .query_row(
+                "SELECT state FROM rcs_media_send_status WHERE message_id=? AND attachment_index=0",
+                [message.record.message_id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_slot, "sending");
+        let (_, aggregate) = apply_echo_receipt(
+            &tx,
+            &ctx,
+            command,
+            0,
+            message.record.message_id,
+            RcsProjectedStatus::Read,
+        )
+        .unwrap();
+        assert_eq!(aggregate, Some(RcsMessageStatus::Read));
+        assert_eq!(
+            get_meta(&tx, &format!("rcs-media-receipt:{command}:0"))
+                .unwrap()
+                .as_deref(),
+            Some("3")
+        );
+    }
+
+    #[test]
+    fn legacy_read_does_not_block_verified_failure() {
+        let (_dir, client, device) = client();
+        let mut message = rcs_message(device, Direction::Outgoing);
+        let attachment = AttachmentId::new();
+        message.record.attachments.push(AttachmentReference {
+            attachment_id: attachment,
+            pending: true,
+        });
+        let command = CommandId::new();
+        let mut store = client.lock().unwrap();
+        let (conn, ctx) = store.parts();
+        insert_message(conn, &message).unwrap();
+        record_command(conn, command, message.record.message_id, device).unwrap();
+        let tx = conn.transaction().unwrap();
+        materialize(&tx, command, &plan_expansion("", &[attachment]).unwrap()).unwrap();
+        tx.execute(
+            "UPDATE rcs_media_send_ledger SET state='accepted' WHERE command_id=?",
+            [command.to_string()],
+        )
+        .unwrap();
+        emit_rcs_media_state(&tx, &ctx, command, 0, RcsMediaSyncState::Sent, None).unwrap();
+        set_meta(&tx, &format!("rcs-media-receipt:{command}:0"), "3").unwrap();
+        assert!(
+            apply_echo_receipt(
+                &tx,
+                &ctx,
+                command,
+                0,
+                message.record.message_id,
+                RcsProjectedStatus::Failed
+            )
+            .unwrap()
+            .0
+        );
+        let state: String = tx
+            .query_row(
+                "SELECT state FROM rcs_media_send_status WHERE message_id=? AND attachment_index=0",
+                [message.record.message_id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "send_failed");
+        assert_eq!(
+            get_meta(&tx, &format!("rcs-media-receipt:{command}:0"))
+                .unwrap()
+                .as_deref(),
+            Some("3")
+        );
+    }
+
+    #[test]
+    fn newer_sent_supersedes_failure_without_older_failure_replay() {
+        let (_producer_dir, producer, device) = client();
+        let mut message = rcs_message(device, Direction::Outgoing);
+        message.record.attachments.push(AttachmentReference {
+            attachment_id: AttachmentId::new(),
+            pending: true,
+        });
+        let command = CommandId::new();
+        let delivered_state = {
+            let mut store = producer.lock().unwrap();
+            let (conn, ctx) = store.parts();
+            insert_message(conn, &message).unwrap();
+            record_command(conn, command, message.record.message_id, device).unwrap();
+            let tx = conn.transaction().unwrap();
+            materialize(
+                &tx,
+                command,
+                &plan_expansion("", &[message.record.attachments[0].attachment_id]).unwrap(),
+            )
+            .unwrap();
+            tx.execute(
+                "UPDATE rcs_media_send_ledger SET state='accepted' WHERE command_id=?",
+                [command.to_string()],
+            )
+            .unwrap();
+            emit_rcs_media_state(&tx, &ctx, command, 0, RcsMediaSyncState::SendFailed, None)
+                .unwrap();
+            apply_echo_receipt(
+                &tx,
+                &ctx,
+                command,
+                0,
+                message.record.message_id,
+                RcsProjectedStatus::Delivered,
+            )
+            .unwrap();
+            let plain: Vec<u8> = tx
+                .query_row(
+                    "SELECT plain FROM outbox ORDER BY seq DESC LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let PrivatePayload::RcsMediaState { state, .. } = decode(&plain).unwrap() else {
+                panic!("expected media checkpoint")
+            };
+            assert_eq!(state, RcsMediaSyncState::Sent);
+            state
+        };
+        let (_replica_dir, replica, _) = client();
+        let store = replica.lock().unwrap();
+        let conn = &store.conn;
+        insert_message(conn, &message).unwrap();
+        record_command(conn, command, message.record.message_id, device).unwrap();
+        for (sequence, state) in [
+            (10, RcsMediaSyncState::SendFailed),
+            (11, delivered_state),
+            (9, RcsMediaSyncState::SendFailed),
+        ] {
+            apply_authenticated_state(
+                conn,
+                device,
+                sequence,
+                message.record.message_id,
+                0,
+                state,
+                None,
+                StateContent {
+                    attachment: None,
+                    metadata: None,
+                },
+            )
+            .unwrap();
+        }
+        let state: String = conn
+            .query_row(
+                "SELECT state FROM rcs_media_send_status WHERE message_id=? AND attachment_index=0",
+                [message.record.message_id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "sent");
     }
 
     #[test]

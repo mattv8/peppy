@@ -2481,7 +2481,7 @@ fn unlocked_claim_client() -> (tempfile::TempDir, Client, ConversationId, Client
 
 #[test]
 fn claim_changed_google_id_begins_a_fenced_generation() {
-    let (_directory, client, conversation, config) = unlocked_claim_client();
+    let (directory, client, conversation, config) = unlocked_claim_client();
     verify_claim_mapping(&client, conversation, 1);
     let first = claimed(
         client
@@ -2520,6 +2520,94 @@ fn claim_changed_google_id_begins_a_fenced_generation() {
     assert!(
         matches!(outcome, RcsMappingOutcome::Mapped(_)),
         "{outcome:?}"
+    );
+    let source = directory.path().join("remap-photo.jpg");
+    std::fs::write(&source, b"picture").unwrap();
+    let attachment = client
+        .prepare_attachment(&source, "image/jpeg", "photo.jpg")
+        .unwrap();
+    let queued = client
+        .queue_mms(
+            OutgoingMms {
+                conversation_id: conversation,
+                recipients: vec![CLAIM_PARTICIPANT.into()],
+                body: String::new(),
+                attachment_ids: vec![attachment.attachment_id],
+                subject: None,
+            },
+            GatewayRoute::Carrier {
+                gateway_device_id: config.device_id,
+                subscription_id: "sim".into(),
+            },
+        )
+        .unwrap();
+    let db = sqlcipher(&config.database_path);
+    db.execute(
+        "INSERT INTO rcs_media_send_ledger(command_id,attachment_index,attachment_id,state,tmp_id) VALUES(?,0,?,'committed','remap-tmp')",
+        rusqlite::params![queued.command_id.to_string(), attachment.attachment_id.to_string()],
+    ).unwrap();
+    db.execute(
+        "INSERT INTO rcs_media_tmp_dedup(google_tmp_id,command_id,attachment_index) VALUES('remap-tmp',?,0)",
+        [queued.command_id.to_string()],
+    ).unwrap();
+    db.execute(
+        "INSERT INTO rcs_media_send_status(message_id,attachment_index,state) VALUES(?,0,'sending')",
+        [queued.message_id.to_string()],
+    ).unwrap();
+    db.execute(
+        "INSERT INTO metadata(k,v) VALUES(?,?)",
+        rusqlite::params![
+            format!("rcs-media-target:{}:0", queued.command_id),
+            CLAIM_GOOGLE_ID_TWO
+        ],
+    )
+    .unwrap();
+    drop(db);
+    let mut media = historical_record("remap-media", now_ms());
+    media.google_conversation_id = CLAIM_GOOGLE_ID_TWO.into();
+    media.direction = Direction::Outgoing;
+    media.tmp_id = Some("remap-tmp".into());
+    media.attachments = vec![RcsIncomingAttachment {
+        original_index: 0,
+        media_type: "image/jpeg".into(),
+        display_name: "photo.jpg".into(),
+        plaintext_bytes: 7,
+        too_large: false,
+        media_ref: "ref".into(),
+    }];
+    assert_eq!(
+        client
+            .ingest_rcs_projected_record(conversation, first.ownership_generation, media.clone())
+            .unwrap(),
+        RcsReceiveOutcome::Rejected(RcsReceiveCode::ConversationUnproven)
+    );
+    let db = sqlcipher(&config.database_path);
+    let provider = serde_json::to_string(&(CLAIM_GOOGLE_ID_TWO, "remap-media")).unwrap();
+    db.execute(
+        "INSERT INTO metadata(k,v) VALUES(?,?)",
+        rusqlite::params![format!("rcs-media-proof-provider:{provider}"), "remap-tmp"],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO metadata(k,v) VALUES(?,?)",
+        rusqlite::params![
+            format!("rcs-media-proof-slot:{}:0", queued.command_id),
+            provider
+        ],
+    )
+    .unwrap();
+    drop(db);
+    let status = RcsStatusApplication {
+        google_message_id: "remap-media".into(),
+        google_conversation_id: CLAIM_GOOGLE_ID_TWO.into(),
+        tmp_id: None,
+        status: RcsProjectedStatus::Sent,
+    };
+    assert_eq!(
+        client
+            .apply_rcs_projected_status(conversation, first.ownership_generation, status.clone())
+            .unwrap(),
+        RcsReceiveOutcome::StatusUnchanged
     );
     assert_eq!(
         client.rcs_receive_context(CLAIM_GOOGLE_ID_TWO).unwrap(),
@@ -2560,6 +2648,18 @@ fn claim_changed_google_id_begins_a_fenced_generation() {
     request.mapping_revision = 2;
     request.expected_context_revision = 2;
     let second = claimed(client.claim_rcs_link_ownership(request).unwrap());
+    assert_eq!(
+        client
+            .ingest_rcs_projected_record(conversation, second.ownership_generation, media)
+            .unwrap(),
+        RcsReceiveOutcome::OutgoingMatched
+    );
+    assert_eq!(
+        client
+            .apply_rcs_projected_status(conversation, second.ownership_generation, status)
+            .unwrap(),
+        RcsReceiveOutcome::StatusApplied
+    );
     assert!(second.ownership_generation > first.ownership_generation);
     assert!(second.proof_time_ms >= before - 15 * 60 * 1_000);
     assert_eq!(
