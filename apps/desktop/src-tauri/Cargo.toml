@@ -69,6 +69,7 @@ peppy-plugin-api = { path = "../../../crates/plugin-api", version = "0.1.0" }
 peppy-plugin-package = { path = "../../../crates/plugin-package", version = "0.1.0" }
 peppy-plugin-signature = { path = "../../../crates/plugin-signature", version = "0.1.0" }
 peppy-plugin-runtime = { path = "../../../crates/plugin-runtime", version = "0.1.0" }
+peppy-phone-rules = { path = "../../../crates/phone-rules", version = "0.1.0" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 cocoa = "0.26"
