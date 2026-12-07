@@ -6,6 +6,7 @@ import type { MergedReactionBadge, OwnReactionChip, OwnChipState } from "./merge
 import { ReactionIssuePopover, type IssueFocus } from "./ReactionIssuePopover";
 import "./reactions.css";
 import "./reaction-chips.css";
+import { ownTextChipKey } from "./useSeenBadges";
 
 export type ActorName = (actor: { sender: MessageView["sender"]; senderAddress?: string; senderName?: string }) => string;
 
@@ -69,7 +70,11 @@ function ReactionChip({ messageId, badge, label, chipRef, writesPaused, onActiva
   onActivate(badge: MergedReactionBadge, anchor: HTMLElement): void;
 }) {
   const registryKey = JSON.stringify([messageId, badge.emoji]);
-  const registerChip = useCallback((node: HTMLElement | null) => { chipRef?.(registryKey, node); }, [chipRef, registryKey]);
+  const ownKey = badge.own?.source === "text" ? ownTextChipKey(messageId, badge.emoji) : undefined;
+  const registerChip = useCallback((node: HTMLElement | null) => {
+    chipRef?.(registryKey, node);
+    if (ownKey) chipRef?.(ownKey, node);
+  }, [chipRef, registryKey, ownKey]);
   const ref = chipRef ? registerChip : undefined;
   const own = badge.own;
   if (!own) return <span ref={ref} className="reaction-badge" data-reaction-emoji={badge.emoji} data-reaction-source={badge.source} role="img" aria-label={label}>

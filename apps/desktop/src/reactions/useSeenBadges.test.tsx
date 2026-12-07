@@ -1,6 +1,6 @@
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { useSeenBadges, type SeenBadgeObservation } from "./useSeenBadges";
+import { ownTextChipKey, useSeenBadges, type SeenBadgeObservation } from "./useSeenBadges";
 
 class ControlledObserver {
   static instances: ControlledObserver[] = [];
@@ -31,7 +31,7 @@ function setup(overrides: Partial<SeenBadgeObservation> = {}) {
     canRecord: () => true, badges: [{ key: "chip", reactionIds: ["old"] }], onSeen: vi.fn(), ...overrides,
   };
   const hook = renderHook((props: SeenBadgeObservation) => useSeenBadges(props), { initialProps: input });
-  act(() => hook.result.current("chip", node));
+  act(() => hook.result.current.register("chip", node));
   return { ...hook, node, input };
 }
 
@@ -49,6 +49,66 @@ afterEach(() => {
 });
 
 describe("useSeenBadges", () => {
+  it("measures newly supplied own chips before paint without delivering receipts", () => {
+    const root = document.createElement("div");
+    const node = document.createElement("span");
+    root.append(node);
+    vi.spyOn(root, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 100, 100));
+    vi.spyOn(node, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 70, 20, 20));
+    const input: SeenBadgeObservation = {
+      root, obscuredBottom: 20, enabled: true, canRecord: () => true, badges: [], onSeen: vi.fn(),
+      prepaintOwnTextBadges: [],
+    };
+    const { result, rerender } = renderHook((props: SeenBadgeObservation) => useSeenBadges(props), { initialProps: input });
+    act(() => result.current.register(ownTextChipKey("target", "👍"), node));
+    rerender({ ...input, prepaintOwnTextBadges: [{ key: ownTextChipKey("target", "👍"), reactionIds: ["echo"] }] });
+    expect(result.current.visibleOwnTextReactionIds.has("echo")).toBe(true);
+    expect(input.onSeen).not.toHaveBeenCalled();
+    expect(node.getBoundingClientRect).toHaveBeenCalledTimes(1);
+    vi.mocked(node.getBoundingClientRect).mockReturnValue(new DOMRect(0, 200, 20, 20));
+    act(() => root.dispatchEvent(new Event("scroll")));
+    rerender({ ...input, enabled: false, prepaintOwnTextBadges: [{ key: ownTextChipKey("target", "👍"), reactionIds: ["echo"] }] });
+    expect(result.current.visibleOwnTextReactionIds.has("echo")).toBe(true);
+    expect(node.getBoundingClientRect).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["below half under composer", new DOMRect(0, 71, 20, 20), true, false],
+    ["outside viewport", new DOMRect(-11, 0, 20, 20), true, false],
+    ["half in viewport", new DOMRect(-10, 0, 20, 20), true, true],
+    ["zero area", new DOMRect(0, 0, 0, 20), true, false],
+    ["outside root", new DOMRect(0, 0, 20, 20), false, false],
+  ])("applies geometry: %s", (_name, rect, contained, expected) => {
+    const root = document.createElement("div");
+    const node = document.createElement("span");
+    if (contained) root.append(node);
+    vi.spyOn(root, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 100, 100));
+    vi.spyOn(node, "getBoundingClientRect").mockReturnValue(rect);
+    const input: SeenBadgeObservation = {
+      root, obscuredBottom: 20, enabled: true, canRecord: () => true, badges: [], onSeen: vi.fn(),
+    };
+    const { result, rerender } = renderHook((props: SeenBadgeObservation) => useSeenBadges(props), { initialProps: input });
+    act(() => result.current.register(ownTextChipKey("t", "e"), node));
+    rerender({ ...input, prepaintOwnTextBadges: [{ key: ownTextChipKey("t", "e"), reactionIds: ["id"] }] });
+    expect(result.current.visibleOwnTextReactionIds.has("id")).toBe(expected);
+  });
+
+  it.each(["disabled", "hidden", "live gate"])("does not prepaint while %s", (gate) => {
+    if (gate === "hidden") vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    const root = document.createElement("div");
+    const node = document.createElement("span");
+    root.append(node);
+    vi.spyOn(root, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 100, 100));
+    const measure = vi.spyOn(node, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 20, 20));
+    const input: SeenBadgeObservation = {
+      root, obscuredBottom: 0, enabled: gate !== "disabled", canRecord: () => gate !== "live gate", badges: [], onSeen: vi.fn(),
+    };
+    const { result, rerender } = renderHook((props: SeenBadgeObservation) => useSeenBadges(props), { initialProps: input });
+    act(() => result.current.register(ownTextChipKey("t", "e"), node));
+    rerender({ ...input, prepaintOwnTextBadges: [{ key: ownTextChipKey("t", "e"), reactionIds: ["id"] }] });
+    expect(result.current.visibleOwnTextReactionIds.size).toBe(0);
+    expect(measure).not.toHaveBeenCalled();
+  });
   it("requires half of the chip, not the enclosing bubble, and delivers once", () => {
     const { node, input } = setup();
     const observer = latestObserver();
@@ -190,7 +250,7 @@ describe("useSeenBadges", () => {
     rerender({ ...input, root: document.createElement("div"), badges: [{ key: "chip", reactionIds: ["replacement"] }] });
     const priorNodeObserver = latestObserver();
     const replacement = document.createElement("span");
-    act(() => result.current("chip", replacement));
+    act(() => result.current.register("chip", replacement));
     act(() => old.emit(node, 1));
     act(() => priorNodeObserver.emit(node, 1));
     act(() => latestObserver().emit(node, 1));
@@ -205,7 +265,7 @@ describe("useSeenBadges", () => {
       { key: "other", reactionIds: ["shared", "new"] },
     ] });
     const other = document.createElement("span");
-    act(() => result.current("other", other));
+    act(() => result.current.register("other", other));
     const observer = latestObserver();
     const entries: IntersectionObserverEntry[] = [];
     const originalCallback = observer.callback;
