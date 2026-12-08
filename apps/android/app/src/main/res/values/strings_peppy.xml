@@ -657,7 +657,6 @@
     <string name="peppy_production_pairing_sas_label">Verification code</string>
     <string name="peppy_production_pairing_unlocked">Unlock this owner device before adding another device.</string>
     <string name="peppy_production_secure_storage_failed">Secure storage is unavailable. Setup has stopped to protect your keys and existing data.</string>
-    <string name="peppy_production_retry_sync">Retry sync</string>
     <string name="peppy_production_network_failed">Could not reach Peppy. Check your connection and try again.</string>
     <string name="peppy_owner_phone_section_title">Phone</string>
     <string name="peppy_owner_phone_nav_title">Add phone</string>
@@ -910,7 +909,6 @@
     <string name="peppy_permissions_sms_disclosure">With SMS sync enabled, Peppy imports existing and new sent and received messages available in Android\'s SMS storage. They may include verification codes or bank alerts. Peppy encrypts copies for your vault, stores them on your configured server and shares them with your authorized vault devices. SMS access may also let Peppy read your SIM phone number and sync an encrypted copy for group MMS recipient matching, even if MMS capture is off. Send SMS lets this phone send texts queued by those devices. Contact sync is a separate opt-in feature; Peppy does not read call logs or replace your default SMS app. Carrier SMS itself is not end-to-end encrypted.</string>
     <string name="peppy_permissions_notifications">Notifications</string>
     <string name="peppy_permissions_battery">Background activity</string>
-    <string name="peppy_permissions_ios_note">This iPhone supports contact sync. Carrier messaging and notification mirroring are unavailable.</string>
     <string name="peppy_permissions_android_note">Peppy works alongside your default messaging app. SMS and MMS are not end-to-end encrypted by the carrier.</string>
     <string name="peppy_permissions_skip">Set up later</string>
     <string name="peppy_permissions_done">Done</string>
@@ -988,7 +986,6 @@
     <string name="peppy_enrollment_invite_request_headline">Request a vault</string>
     <string name="peppy_enrollment_invite_request_body">Paste the invite link you received, then enter a display name so the admin can identify your request.</string>
     <string name="peppy_enrollment_invite_link_label">Invite link</string>
-    <string name="peppy_enrollment_invite_link_placeholder">https://…</string>
     <string name="peppy_enrollment_invite_link_hint">Paste the full link from the admin.</string>
     <string name="peppy_enrollment_display_name_label">Your name</string>
     <string name="peppy_enrollment_display_name_hint">How you appear to the admin while approving. Not your username.</string>

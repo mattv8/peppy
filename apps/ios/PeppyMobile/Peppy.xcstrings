@@ -6561,16 +6561,6 @@
         }
       }
     },
-    "peppy.production_retry_sync": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Retry sync"
-          }
-        }
-      }
-    },
     "peppy.production_network_failed": {
       "localizations": {
         "en": {
@@ -9091,16 +9081,6 @@
         }
       }
     },
-    "peppy.permissions_ios_note": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "This iPhone supports contact sync. Carrier messaging and notification mirroring are unavailable."
-          }
-        }
-      }
-    },
     "peppy.permissions_android_note": {
       "localizations": {
         "en": {
@@ -9867,16 +9847,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Invite link"
-          }
-        }
-      }
-    },
-    "peppy.enrollment_invite_link_placeholder": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "https://…"
           }
         }
       }
