@@ -2,6 +2,9 @@ import { vi } from "vitest";
 import { canonicalRecipientAddress } from "@peppy/desktop-ui";
 import { conversationWireDefaults } from "./conversationWireDefaults";
 import { bridge, type ContactBookView, type ConversationView, type DesktopSnapshot, type Draft, type DraftInput, type GatewayView, type SendDraftInput } from "../bridge/bridge";
+import type { GroupView } from "@peppy/desktop-ui/bridge-contracts";
+import { dismissMemberChange, type MemberChangeOutcome, requestMemberChange, settleMemberChange, setRoster } from "../bridge/fixtureGroupMemberChanges";
+import type { MemberChangeRequest, MemberChangeResult } from "../group/memberChangeTypes";
 
 const APP_HOST_RECIPIENT_PATTERN = /^\+[1-9]\d{6,14}$/;
 
@@ -43,6 +46,7 @@ class IssuedDraftMap extends Map<string, Draft> {
 
 export function createHost() {
   let created = 0;
+  let memberChangeCount = 0;
   /** Every draft ID this host has issued, or seen enter its draft map: none is handed out again. */
   const issuedDraftIds = new Set<string>();
   /** The issue sequence of each minted draft, the order native `local_order` gives; a seeded draft has none. */
@@ -184,6 +188,38 @@ export function createHost() {
           preview: "full",
         },
       };
+    },
+    /** Group member changes: refusals come back synchronously; an accepted request is a sending row (see groupMemberChanges.ts). */
+    requestGroupMemberChange(input: MemberChangeRequest & { conversationId: string }): MemberChangeResult {
+      host.memberChangeRequests.push(input);
+      const group = host.groupOf(input.conversationId);
+      if (!group) return { accepted: false, reason: "group_unavailable" };
+      return requestMemberChange(group, input, `member-change-${++memberChangeCount}`);
+    },
+    /** Drives an outcome the native core would report later; the roster is not touched. */
+    settleGroupMemberChange(requestId: string, outcome: MemberChangeOutcome): void {
+      const group = host.groupWithChange(requestId);
+      if (group) settleMemberChange(group, requestId, outcome);
+    },
+    dismissGroupMemberChange(requestId: string): void {
+      host.dismissedMemberChanges.push(requestId);
+      const group = host.groupWithChange(requestId);
+      if (group) dismissMemberChange(group, requestId);
+    },
+    /** A roster snapshot for the conversation, with its member revision. */
+    setGroupRoster(conversationId: string, members: string[], memberRevision: string): void {
+      const group = host.groupOf(conversationId);
+      if (group) setRoster(group, members, memberRevision);
+    },
+    setGroupCanChangeMembers(conversationId: string, canChangeMembers: boolean): void {
+      const group = host.groupOf(conversationId);
+      if (group) group.canChangeMembers = canChangeMembers;
+    },
+    groupOf(conversationId: string): GroupView | undefined {
+      return host.conversations.find((conversation) => conversation.id === conversationId)?.group;
+    },
+    groupWithChange(requestId: string): GroupView | undefined {
+      return host.conversations.map((conversation) => conversation.group).find((group) => group?.memberChanges.some((change) => change.requestId === requestId));
     },
     save(input: DraftInput): Draft {
       if (host.failSaves) throw host.failSaves;
@@ -526,13 +562,8 @@ export function installAppHost(
   vi.spyOn(bridge, "discard_draft").mockImplementation(async (input) => host.discard(input));
   vi.spyOn(bridge, "begin_compose_intent").mockImplementation(async input => host.beginComposeIntent(input));
   vi.spyOn(bridge, "end_compose_intent").mockImplementation(async input => host.endComposeIntent(input));
-  vi.spyOn(bridge, "request_group_member_change").mockImplementation(async input => {
-    host.memberChangeRequests.push(input);
-    return { accepted: true, requestId: "fixture-member-change" };
-  });
-  vi.spyOn(bridge, "dismiss_group_member_change").mockImplementation(async requestId => {
-    host.dismissedMemberChanges.push(requestId);
-  });
+  vi.spyOn(bridge, "request_group_member_change").mockImplementation(async input => host.requestGroupMemberChange(input));
+  vi.spyOn(bridge, "dismiss_group_member_change").mockImplementation(async requestId => host.dismissGroupMemberChange(requestId));
   vi.spyOn(bridge, "pick_attachments").mockResolvedValue([
     {
       id: "file-1",

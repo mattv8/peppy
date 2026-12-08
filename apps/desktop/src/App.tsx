@@ -1,6 +1,7 @@
 import { UPDATE_SEND_FAILURE, UPDATE_SEND_REASON, UPDATE_STATUS_TERM } from "@peppy/desktop-ui";
 import { UPDATE_PAUSED_DESCRIPTION } from "@peppy/desktop-ui";
 import { COMPOSER_TEXTAREA_ID, ReplyChip } from "@peppy/desktop-ui";
+import { ActionMenu } from "@peppy/desktop-ui";
 import { isWritesPaused, useDelayedWritesPaused } from "./shell/updatePaused";
 import {
   Component,
@@ -186,6 +187,8 @@ import { useTypingDisplay } from "./typing/useTypingDisplay";
 import { useTypingSender } from "./typing/useTypingSender";
 import { peppyCopy } from "./generated/peppyCopy";
 import { GroupDetailsDialog } from "./group/GroupDetailsDialog";
+import type { SettlingMember } from "./group/memberChangeRows";
+import type { MemberChangeRequest, MemberChangeResult } from "./group/memberChangeTypes";
 import { GroupNameField } from "./group/GroupNameField";
 import { groupComposerStatusItems } from "./group/groupComposerStatus";
 import { composerStatusItems } from "./composer/composerStatusModel";
@@ -983,6 +986,14 @@ type RailCloseTrigger = "control" | "header";
 /** A rail close whose host end succeeded. It finishes on the refreshed snapshot once that no longer reports the intent; `refusal` is shown if it does not. */
 type RailClosePending = { conversationId: string; sessionId: number | undefined; focus: "header" | "composer"; announcement: string; refusal: string; returnedName?: string };
 /** A conversation is a group for header purposes: several participants, or a group projection (an RCS-only group has no MMS participants). */
+/** The rail's live announcement: `sequence` changes on every announcement, so a repeated line replaces its node. */
+type RailAnnouncement = { text: string; sequence: number };
+function RailAnnouncer({ announcement }: { announcement: RailAnnouncement }) {
+  return <p id="recipient-panel-announcer" className="sr-only" role="status">
+    {announcement.text && <span key={announcement.sequence}>{announcement.text}</span>}
+  </p>;
+}
+
 const isGroupForHeader = (conversation?: Pick<ConversationView, "participants" | "group">) => (conversation?.participants?.length ?? 0) > 1 || Boolean(conversation?.group);
 /** Whether a group conversation can take the add-people button: a group with history that is not withdrawn and not a network conversation. Its state is not limited to live or paused: unlinked and proving groups pass too, and the send path decides what they can do. */
 const headerAddPeopleAvailable = (conversation?: Pick<ConversationView, "participants" | "group" | "draftOnly" | "source">) =>
@@ -2400,7 +2411,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   const addPeopleStartingRef = useRef(false);
   /** A rail close requested while the destination is still settling; it runs once the destination settles. */
   const queuedRailCloseRef = useRef<RailCloseTrigger | null>(null);
-  const [railAnnouncement, setRailAnnouncement] = useState("");
+  const [railAnnouncement, setRailAnnouncement] = useState<RailAnnouncement>({ text: "", sequence: 0 });
   const recipientInputRef = useRef<HTMLInputElement>(null);
   const [latestCommitUnsettled, setLatestCommitUnsettled] = useState(false);
   const latestCommitUnsettledRef = useRef(false);
@@ -2447,6 +2458,13 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   const [groupDetailsOpen, setGroupDetailsOpen] = useState(false);
   const [groupNotice, setGroupNotice] = useState<GroupComposerNotice | null>(null);
   const groupDetailsButtonRef = useRef<HTMLButtonElement>(null);
+  /** The details dialog was opened from the add-people menu: it focuses the add field and returns focus to the header button. */
+  const [groupDetailsFromAdd, setGroupDetailsFromAdd] = useState(false);
+  const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const [addMenuFocusLast, setAddMenuFocusLast] = useState(false);
+  const addPeopleButtonRef = useRef<HTMLButtonElement>(null);
+  /** The member change whose roster update is settling: "Updating…" names it after its request has gone. */
+  const [memberSettling, setMemberSettling] = useState<(SettlingMember & { conversationId: string }) | null>(null);
   const [deleteConfirmationId, setDeleteConfirmationId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [pendingPinId, setPendingPinId] = useState<string | null>(null);
@@ -4413,14 +4431,8 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       : names.join(", ");
     return fillCopy(peppyCopy.group_add_people_announce_new, { names: listed });
   };
-  /* A repeated announcement is a real change to the live region: clear it first, then set the text on a later task. */
-  const railAnnounceTimerRef = useRef<number | undefined>(undefined);
-  const announceRail = (text: string) => {
-    window.clearTimeout(railAnnounceTimerRef.current);
-    setRailAnnouncement("");
-    railAnnounceTimerRef.current = window.setTimeout(() => setRailAnnouncement(text), 0);
-  };
-  useEffect(() => () => window.clearTimeout(railAnnounceTimerRef.current), []);
+  /* Every announcement gets a new sequence, so a repeated line is a new node in the live region (see RailAnnouncer). */
+  const announceRail = (text: string) => setRailAnnouncement(previous => ({ text, sequence: previous.sequence + 1 }));
   /* A refused close explains only the conversation and rail it refused: leaving that conversation, or the rail going away, drops the explanation. */
   useEffect(() => {
     setCloseRefusal(undefined);
@@ -4599,6 +4611,40 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   const headerGroupAddable = headerAddPeopleAvailable(active) && !headPanel && !revoked;
   const addPeopleShown = addPeopleActive || headerGroupAddable;
   const addPeopleLocked = !snapshot || snapshot.encryption.state === "locked" || Boolean(appLock?.locked);
+  /* A capable group's header button opens a menu; a session keeps the rail toggle. */
+  const addMenuMode = headerGroupAddable && Boolean(active?.group?.canChangeMembers) && !addPeopleActive;
+  const groupMemberChanges = active?.group?.memberChanges ?? [];
+  /* Send waits while this device has a change to the active group in flight, or its roster update is still settling. */
+  const memberSendHold = Boolean(active?.group && (active.group.memberChangeSettling || groupMemberChanges.some(change => change.state === "sending")));
+  /* The owning phone is certain only when the account has one phone. The gateway list has one entry per SIM, so phones are counted by id; the rcs status is per phone (gatewayId), so the health read is the phone's. With two or more phones, no pre-check: the draft's route is not the owner, and a request to an unreachable owner ends as not_done. */
+  const phoneIds = new Set(snapshot?.gateways.map(gateway => gateway.id));
+  const soleGatewayId = phoneIds.size === 1 ? [...phoneIds][0] : undefined;
+  const soleGatewayStatus = soleGatewayId ? snapshot?.rcsStatus?.gateways.find(gateway => gateway.gatewayId === soleGatewayId) : undefined;
+  const groupLinkUnhealthy = soleGatewayStatus !== undefined && !(soleGatewayStatus.state === "linked" && soleGatewayStatus.current && soleGatewayStatus.healthy);
+  const settlingMember = memberSettling && memberSettling.conversationId === active?.id ? { member: memberSettling.member, action: memberSettling.action } : undefined;
+  useEffect(() => {
+    const sending = active?.group?.memberChanges.find(change => change.state === "sending");
+    if (active && sending) setMemberSettling({ conversationId: active.id, member: sending.member, action: sending.action });
+  }, [active?.id, active?.group?.memberChanges]);
+  const openGroupDetails = (fromAdd: boolean) => {
+    setGroupDetailsFromAdd(fromAdd);
+    setGroupDetailsOpen(true);
+  };
+  /* The roster refresh is awaited before the answer returns, so the dialog's pending state covers the snapshot that carries the change. A rejected call still refreshes, then rethrows. */
+  const requestGroupMemberChange = async (conversationId: string, request: MemberChangeRequest): Promise<MemberChangeResult> => {
+    try {
+      const result = await bridge.request_group_member_change({ conversationId, ...request });
+      if (result.accepted) setMemberSettling({ conversationId, member: request.member, action: request.action });
+      return result;
+    } finally {
+      await refresh(conversationId).catch(reportRefresh(""));
+    }
+  };
+  /* A failed dismiss keeps the row and shows nothing: the refresh reports what the snapshot now says. */
+  const dismissGroupMemberChange = (conversationId: string, requestId: string) => {
+    void bridge.dismiss_group_member_change(requestId).catch(() => undefined).then(() => refresh(conversationId)).catch(reportRefresh(""));
+  };
+
   /* A session never survives a lock: a lock that lands while the intent is being set ends it. */
   useEffect(() => {
     if (addPeopleSession && addPeopleLocked) endComposeSession();
@@ -4609,6 +4655,9 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       : active.group?.state === "paused" ? { text: peppyCopy.group_notice_paused, describedBy: "header-add-people-reason" }
         : groupMembers(active).length === 0 ? { text: peppyCopy.group_details_members_empty, describedBy: "header-add-people-reason" }
           : undefined;
+  /* The add-people menu belongs to the conversation it opened on, and closes when writes pause. */
+  useEffect(() => { setAddMenuOpen(false); }, [active?.id]);
+  useEffect(() => { if (addPeopleReason) setAddMenuOpen(false); }, [addPeopleReason?.text]);
   const edit = (patch: Partial<DraftContent>) => {
     if (!slotKey || deletingId === slotKey || resolvingDraftConflict) return;
     autoAcknowledgeDraftSyncNotice();
@@ -4978,7 +5027,8 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   };
 
   const send = async (options: GroupSendOptions = {}) => {
-    if (sendingRef.current || !slotKey || groupLeft || effectivePendingRecipient || (!active && !legacyNewConversation)) return;
+    // A change to the group is in flight or settling: a message would be queued against the old roster, from any send path.
+    if (sendingRef.current || !slotKey || groupLeft || effectivePendingRecipient || memberSendHold || (!active && !legacyNewConversation)) return;
     if (isWritesPaused(snapshotRef.current)) {
       setComposerNotice(slotKey, UPDATE_SEND_FAILURE, "warning");
       return;
@@ -6257,8 +6307,14 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     canResend: active?.group?.state === "live" || active?.group?.state === "paused",
     checking: active?.group?.state === "paused",
     writesPaused: isWritesPaused(snapshot),
+    memberChangeHold: memberSendHold,
+    memberChanges: active?.group ? {
+      unsettled: memberSendHold,
+      failed: groupMemberChanges.flatMap(change => change.state === "sending" ? [] : [{ member: change.member, action: change.action, state: change.state }]),
+    } : undefined,
+    onReviewMembers: !composerConversation && active?.group ? () => openGroupDetails(false) : undefined,
     onResend: () => void send({ expectedMemberRevision: composerGroupNotice?.kind === "members-changed" ? composerGroupNotice.memberRevision : undefined }),
-    onReview: () => setGroupDetailsOpen(true),
+    onReview: () => openGroupDetails(false),
     onCreateAgain: () => void send({ groupCreateConfirmDuplicate: true }),
     onStartNewMms: () => void startGroupMmsDraft(active ? groupMembers(active) : []),
   }).map(item => effectivePendingRecipient ? {
@@ -6489,13 +6545,13 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       <Composer
         draft={content.text}
         attachments={attachments}
-        sendSupported={Boolean(slotKey) && (Boolean(active) || legacyNewConversation) && draftHydrated && !draftSubscriptionError && !unavailableReason && !sending && !resolvingDraftConflict && !isWritesPaused(snapshot) && features.send && !networkBlock}
+        sendSupported={Boolean(slotKey) && (Boolean(active) || legacyNewConversation) && draftHydrated && !draftSubscriptionError && !unavailableReason && !sending && !resolvingDraftConflict && !isWritesPaused(snapshot) && !memberSendHold && features.send && !networkBlock}
         hideSmsCounter={rcsRoute.current || rcsBlock.kind !== "none"}
         replySlot={replySlot}
         counterPrefix={replyTarget?.quote ? replyCounterPrefix(replyTarget.quote) : undefined}
         onEscapeWhenEmpty={replyTarget && active ? () => cancelReply(replyTarget.selection) : undefined}
         typingSendState={typingSender.state}
-        unavailableReason={isWritesPaused(snapshot) ? UPDATE_SEND_REASON : networkBlock ? networkBlock : resolvingDraftConflict ? "resolving draft conflict…" : sending ? "sending…" : draftSubscriptionError ? "draft updates unavailable; retry setup" : composerReadOnly ? "draft is loading" : composerUnavailableReason}
+        unavailableReason={isWritesPaused(snapshot) ? UPDATE_SEND_REASON : networkBlock ? networkBlock : resolvingDraftConflict ? "resolving draft conflict…" : sending ? "sending…" : memberSendHold ? peppyCopy.composer_status_member_change_sending : draftSubscriptionError ? "draft updates unavailable; retry setup" : composerReadOnly ? "draft is loading" : composerUnavailableReason}
         readOnly={composerReadOnly || resolvingDraftConflict || groupLeft}
         placeholder={composerReadOnly ? "Loading draft…" : active?.source ? networkComposerPlaceholder(title ?? active.name, active.source.label) : undefined}
         onDraftChange={(text) => { typingSender.noteInput(text); edit({ text }); }}
@@ -6851,7 +6907,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
           aria-label="Conversation"
           ref={paneRef}
         >
-          <p id="recipient-panel-announcer" className="sr-only" role="status">{railAnnouncement}</p>
+          <RailAnnouncer announcement={railAnnouncement} />
           {!headPanel && <AppTitlebar
             isComposer platform={platform} title={revoked ? "Peppy" : title}
             viewSwitch={revoked ? undefined : <ConversationViewTabs value={conversationTab} onChange={setConversationTab} extraTabs={pluginConversationTabs} />}
@@ -7110,7 +7166,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
           data-mobile-list={showingMobileConversationList || undefined}
           ref={paneRef}
         >
-          <p id="recipient-panel-announcer" className="sr-only" role="status">{railAnnouncement}</p>
+          <RailAnnouncer announcement={railAnnouncement} />
           {activeView === "conversations" && <header id="thread-pane-header">
             {activeDisplay && (
               <TonePicker id="thread-tone-picker" seed={activeDisplay.avatar.seed} value={toneOverrides[activeDisplay.avatar.seed]} automaticIndex={paletteIndex(activeDisplay.avatar.seed)} disabled={!snapshot || snapshot.encryption.state === "locked" || Boolean(appLock?.locked) || isWritesPaused(snapshot)} disabledReason={isWritesPaused(snapshot) ? UPDATE_PAUSED_DESCRIPTION : undefined} describedBy={isWritesPaused(snapshot) ? "update-paused-description" : undefined} pending={Boolean(pendingToneSeeds[activeDisplay.avatar.seed])} error={toneErrors[activeDisplay.avatar.seed]} onSelect={(index) => { void saveTone(activeDisplay.avatar.seed, index); }} renderTrigger={(props) => <button {...props} id="thread-contact-avatar" aria-label="Change conversation color"><ContactAvatar {...activeDisplay.avatar} toneOverrides={toneOverrides} size={36} /></button>} />
@@ -7126,19 +7182,52 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
             <div id="conversation-header-actions" className="header-actions" hidden={revoked}>
               {addPeopleShown && <button
                 id="header-add-people"
+                ref={addPeopleButtonRef}
                 type="button"
                 aria-label={peppyCopy.group_add_people_label}
                 title={addPeopleReason?.text ?? peppyCopy.group_add_people_label}
-                aria-expanded={addPeopleActive}
-                aria-controls={addPeopleActive ? "draft-recipients" : undefined}
+                aria-haspopup={addMenuMode ? "menu" : undefined}
+                aria-expanded={addMenuMode ? addMenuOpen : addPeopleActive}
+                aria-controls={addMenuMode ? (addMenuOpen ? "header-add-people-menu" : undefined) : (addPeopleActive ? "draft-recipients" : undefined)}
                 aria-describedby={addPeopleReason?.describedBy}
                 aria-disabled={addPeopleReason ? true : undefined}
                 disabled={addPeopleLocked}
-                onClick={() => { if (!addPeopleReason) activateAddPeopleButton(); }}
+                onClick={() => {
+                  if (addPeopleReason) return;
+                  if (addMenuMode) setAddMenuOpen(open => !open);
+                  else activateAddPeopleButton();
+                }}
+                onKeyDown={addMenuMode && !addPeopleReason ? (event) => {
+                  if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+                  event.preventDefault();
+                  setAddMenuFocusLast(event.key === "ArrowUp");
+                  setAddMenuOpen(true);
+                } : undefined}
               >
                 <UserPlus size={16} aria-hidden />
               </button>}
               {addPeopleShown && addPeopleReason?.describedBy === "header-add-people-reason" && <span id="header-add-people-reason" className="sr-only">{addPeopleReason.text}</span>}
+              {addMenuMode && addMenuOpen && addPeopleButtonRef.current && <ActionMenu
+                id="header-add-people-menu"
+                label={peppyCopy.group_add_menu_label}
+                entries={[
+                  { action: "this-group", label: peppyCopy.group_add_menu_this_group, Icon: UserPlus, opensDialog: true },
+                  "separator",
+                  { action: "new-group", label: peppyCopy.group_add_menu_new_group, Icon: MessageSquarePlus },
+                ]}
+                anchor={{ kind: "button", element: addPeopleButtonRef.current }}
+                trigger={addPeopleButtonRef.current}
+                noteId="header-add-people-menu-note"
+                focusLast={addMenuFocusLast}
+                restoreFocusOnEscape
+                itemAttribute="data-add-people-action"
+                onSelect={(item) => {
+                  setAddMenuOpen(false);
+                  if (item.action === "this-group") openGroupDetails(true);
+                  else void startAddPeopleSession();
+                }}
+                onDismiss={() => setAddMenuOpen(false)}
+              />}
               {active && isGroupForHeader(active) && active.group && !headPanel && <button
                 id="header-group-details"
                 ref={groupDetailsButtonRef}
@@ -7148,7 +7237,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
                 aria-haspopup="dialog"
                 aria-expanded={groupDetailsOpen}
                 disabled={Boolean(appLock?.locked)}
-                onClick={() => setGroupDetailsOpen(true)}
+                onClick={() => openGroupDetails(false)}
               >
                 <Info size={16} aria-hidden />
               </button>}
@@ -7206,7 +7295,19 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
             toneSeed={activeDisplay.avatar.seed}
             onOpenContact={(address) => openSender(address)}
             onDismiss={() => setGroupDetailsOpen(false)}
-            opener={groupDetailsButtonRef}
+            opener={groupDetailsFromAdd ? addPeopleButtonRef : groupDetailsButtonRef}
+            focusAddField={groupDetailsFromAdd}
+            changes={!addPeopleLocked && (active.group.canChangeMembers || active.group.memberChanges.length > 0 || active.group.memberChangeSettling) ? {
+              memberChanges: active.group.memberChanges,
+              settling: active.group.memberChangeSettling,
+              settlingMember,
+              canChange: active.group.canChangeMembers,
+              writesPaused: isWritesPaused(snapshot),
+              linkUnhealthy: groupLinkUnhealthy,
+              searchContacts: searchRecipientSuggestions,
+              onRequest: (request) => requestGroupMemberChange(active.id, request),
+              onDismiss: (requestId) => dismissGroupMemberChange(active.id, requestId),
+            } : undefined}
           />}
           {senderUnblockConfirmation && <SenderUnblockConfirmation
             name={senderUnblockConfirmation.name}

@@ -1783,6 +1783,51 @@ button.message-reply-context:focus-visible { outline: 2px solid var(--peppy-focu
 .group-member-text { display: grid; min-width: 0; }
 .group-member-text bdi { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .group-member-text small { overflow: hidden; color: var(--peppy-text-secondary); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+#group-member-add { display: grid; gap: 6px; min-width: 0; }
+.group-member-add-label { color: var(--peppy-text-secondary); font-size: 12px; }
+.group-member-add-row { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px; min-width: 0; }
+.group-member-add-row .recipient-chip-input { flex: 1 1 200px; min-width: 0; }
+#group-member-add-submit { flex: 0 0 auto; }
+@media (max-width: 399px) { #group-member-add-submit { flex-basis: 100%; } }
+#group-member-change-note, #group-member-add-error { margin: 0; font-size: 12px; }
+#group-member-change-note { color: var(--peppy-text-secondary); }
+#group-member-add-error { color: var(--peppy-error); }
+#group-members-list .group-member-line { display: flex; min-width: 0; align-items: center; gap: 4px; }
+#group-members-list .group-member-line > .group-member-row { flex: 1 1 auto; }
+.group-member-row[data-static] { cursor: default; }
+.group-member-row[data-static]:hover { background: transparent; }
+.group-member-change-badge { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 4px; box-sizing: border-box; height: 20px; padding: 0 8px; border: 1px solid var(--peppy-error); border-radius: 999px; color: var(--peppy-text-secondary); font-size: 11px; white-space: nowrap; }
+.group-member-change-badge[data-member-change-state="sending"],
+.group-member-change-badge[data-member-change-state="settling"] { border: 1px dashed var(--peppy-border-strong); }
+.group-member-change-badge[data-member-change-state="unknown"] { border: 1px dotted var(--peppy-warning); }
+.group-member-change-spinner { animation: group-member-spin 1s linear infinite; }
+@keyframes group-member-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .group-member-change-spinner { animation: none; } }
+.group-member-remove { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; box-sizing: border-box; width: 28px; height: 28px; padding: 0; border: 0; border-radius: var(--peppy-control-radius); background: transparent; color: var(--peppy-text-secondary); }
+.group-member-remove:hover { background: var(--peppy-surface-hover); }
+.group-member-remove:focus-visible { outline: 2px solid var(--peppy-focus); outline-offset: 1px; }
+.group-member-remove[aria-disabled="true"] { opacity: 0.55; cursor: not-allowed; }
+.group-member-remove[aria-disabled="true"]:hover { background: transparent; }
+#group-member-add-submit[aria-disabled="true"], #group-member-remove-confirm[aria-disabled="true"] { opacity: 0.55; cursor: not-allowed; }
+#group-member-remove-confirmation { display: grid; gap: 6px; margin: 2px 0 4px 32px; padding: 8px; border-radius: var(--peppy-control-radius); background: var(--peppy-surface-active); }
+#group-member-remove-confirmation p { margin: 0; font-size: 12px; }
+.group-member-remove-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+/* The change detail sits on its own line under the row: it wraps, and reading it never opens the contact. */
+.group-member-detail { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; min-width: 0; margin: 0 0 2px 32px; }
+.group-member-detail .link-button { font-size: 11px; }
+.group-member-detail small { min-width: 0; color: var(--peppy-text-secondary); font-size: 11px; white-space: normal; overflow-wrap: anywhere; }
+@media (pointer: coarse) {
+  .group-member-remove { width: 36px; height: 36px; }
+}
+@media (pointer: coarse) and (max-width: 640px) {
+  .group-member-remove { width: 44px; height: 44px; }
+}
+@media (forced-colors: active) {
+  .group-member-change-badge { border-color: CanvasText; color: CanvasText; }
+  .group-member-remove { border: 1px solid CanvasText; color: CanvasText; }
+  .group-member-remove[aria-disabled="true"], #group-member-add-submit[aria-disabled="true"], #group-member-remove-confirm[aria-disabled="true"] { color: GrayText; border-color: GrayText; }
+  #group-member-add-error { color: CanvasText; }
+}
 #new-group-name-row { display: flex; min-width: 0; flex: 1 1 100%; align-items: center; gap: 8px; color: var(--peppy-text-secondary); font-size: 12px; }
 #new-group-name { min-width: 0; flex: 1 1 auto; height: var(--peppy-control-height); box-sizing: border-box; padding: 0 8px; border: 1px solid var(--peppy-border); border-radius: var(--peppy-control-radius); background: var(--peppy-surface-editor); color: var(--peppy-text-primary); font: inherit; }
 #new-group-name:focus-visible { outline: 2px solid var(--peppy-focus); outline-offset: -2px; }
