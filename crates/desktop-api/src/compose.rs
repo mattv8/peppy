@@ -1,6 +1,7 @@
 //! Shared local draft composition policy for native and browser hosts.
 use crate::{
     DraftView, GatewayAvailability, GatewayView, SendRecoveryKind, SendResultView, draft_view,
+    group::GroupRefusalView,
     group_refusal_view,
     mms_plan::{MmsImage, MmsPlan, MmsPlanError, plan_mms},
     send_recovery_view,
@@ -8,7 +9,8 @@ use crate::{
 use peppy_client_core::{
     AttachmentId, Client, CommandId, ComposeDraft, ComposeDraftUpdate, ComposeSendOptions,
     ConversationId, DeviceId, Direction, DraftId, DraftSendParts, Error as CoreError, GatewayRoute,
-    GroupDraftSend, Message, MessageId, SendRefusalReason, Transport, compose_transport,
+    GroupDraftSend, GroupLinkState, Message, MessageId, SendRefusalReason, Transport,
+    compose_transport,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -69,6 +71,23 @@ pub struct DiscardDraftInput {
     pub id: String,
     pub conversation_id: String,
     pub expected_revision: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BeginComposeIntentInput {
+    pub conversation_id: String,
+    pub recipient_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EndComposeIntentInput {
+    pub id: String,
+    pub conversation_id: String,
+    pub expected_revision: String,
+    #[serde(default)]
+    pub return_to_conversation_id: Option<String>,
 }
 
 pub enum ComposeError {
@@ -393,13 +412,81 @@ pub fn discard_draft(client: &Client, input: &DiscardDraftInput) -> Result<(), C
         .map_err(ComposeError::Core)
 }
 
+pub fn begin_compose_intent(
+    client: &Client,
+    input: &BeginComposeIntentInput,
+) -> Result<DraftView, ComposeError> {
+    let conversation = ConversationId::from_str(&input.conversation_id)
+        .map_err(|_| ui("invalid-draft", "The conversation ID is invalid."))?;
+    let recipients = input
+        .recipient_ids
+        .iter()
+        .map(|value| normalize_recipient(value))
+        .collect::<Result<Vec<_>, _>>()?;
+    client
+        .begin_compose_intent(conversation, recipients)
+        .map(|draft| draft_view(&draft))
+        .map_err(ComposeError::Core)
+}
+
+pub fn end_compose_intent(
+    client: &Client,
+    input: &EndComposeIntentInput,
+) -> Result<DraftView, ComposeError> {
+    let draft_id = DraftId::from_str(&input.id)
+        .map_err(|_| ui("invalid-draft", "The draft ID is invalid."))?;
+    let conversation = ConversationId::from_str(&input.conversation_id)
+        .map_err(|_| ui("invalid-draft", "The conversation ID is invalid."))?;
+    let expected = revision(&input.expected_revision)?;
+    let return_to = input
+        .return_to_conversation_id
+        .as_deref()
+        .map(|id| {
+            ConversationId::from_str(id)
+                .map_err(|_| ui("invalid-draft", "The conversation ID is invalid."))
+        })
+        .transpose()?;
+    validate_draft_source(client, draft_id, &conversation.to_string())?;
+    client
+        .end_compose_intent(draft_id, expected, return_to)
+        .map(|draft| draft_view(&draft))
+        .map_err(ComposeError::Core)
+}
+
 pub fn send_draft(
     client: &Client,
     input: &DraftInput,
     gateways: Option<&[GatewayView]>,
 ) -> Result<SendResultView, ComposeError> {
-    let prepared = prepare_draft_send(client, input, gateways)?;
+    let (prepared, roster_check) = prepare_draft_send_with_roster(client, input, gateways)?;
+    if let RosterCheck::Stale(roster) = roster_check {
+        let group = GroupRefusalView {
+            members: roster.members,
+            member_revision: roster.member_revision.to_string(),
+        };
+        return Ok(members_changed_refusal(
+            revision(&prepared.expected_revision)?,
+            Some(group),
+        ));
+    }
     queue_prepared_draft_send(client, &prepared, gateways)
+}
+
+/// A live group's roster and the member revision it was read at, from one group view.
+struct GroupRoster {
+    members: Vec<String>,
+    member_revision: u64,
+}
+
+/// What a draft send did with a live group's roster.
+enum RosterCheck {
+    /// No live mapped group, a compose intent, or no member expectation: recipients are unchanged.
+    NotApplied,
+    /// The expectation equals the roster read in this call, which replaces the recipients.
+    Substituted(GroupRoster),
+    /// The expectation differs from the roster read in this call: recipients are unchanged, and a
+    /// local send refuses with this roster.
+    Stale(GroupRoster),
 }
 
 /// Input of the explicit "Send again" command: the original message and the route to copy it to.
@@ -571,11 +658,25 @@ pub fn send_draft_accepted(
 
 /// Validates a stored draft and persists canonical route/recipient fields before a host creates
 /// a remote send intent. The returned input must be used for both intent creation and acceptance.
+/// For a live group with a non-compose draft, the outcome depends on `expected_member_revision`:
+/// matching the group's current revision uses the current roster; a different one keeps the
+/// stored recipients (or the derived ones when none are stored) and the local send refuses with
+/// `members_changed`; an absent one keeps them too, with no refusal. A malformed expectation is an
+/// error. The remote path gets only the recipients and the expectation, never a refusal.
 pub fn prepare_draft_send(
     client: &Client,
     input: &DraftInput,
     gateways: Option<&[GatewayView]>,
 ) -> Result<DraftInput, ComposeError> {
+    prepare_draft_send_with_roster(client, input, gateways).map(|(prepared, _)| prepared)
+}
+
+/// Prepares a send and reports what it did with the group roster.
+fn prepare_draft_send_with_roster(
+    client: &Client,
+    input: &DraftInput,
+    gateways: Option<&[GatewayView]>,
+) -> Result<(DraftInput, RosterCheck), ComposeError> {
     let draft_id = DraftId::from_str(&input.id)
         .map_err(|_| ui("invalid-draft", "Save the draft before sending it."))?;
     let expected = revision(&input.expected_revision)?;
@@ -628,10 +729,29 @@ pub fn prepare_draft_send(
     let route = parse_route(gateway_id, sim_id)?;
     let (derived_recipients, latest_transport) =
         conversation_context(client, stored.conversation_id)?;
-    let recipients = if stored.recipients.is_empty() {
-        derived_recipients
-    } else {
-        stored.recipients.clone()
+    let group = client
+        .group_view(stored.conversation_id)
+        .map_err(ComposeError::Core)?;
+    let mapped_group = group
+        .as_ref()
+        .is_some_and(|group| is_group_route_live(group.state));
+    let roster_check = match group.as_ref() {
+        Some(group)
+            if mapped_group
+                && !client
+                    .compose_draft_is_new(draft_id)
+                    .map_err(ComposeError::Core)? =>
+        {
+            check_roster(group, input.expected_member_revision.as_deref())?
+        }
+        _ => RosterCheck::NotApplied,
+    };
+    let recipients = match &roster_check {
+        RosterCheck::Substituted(roster) => roster.members.clone(),
+        RosterCheck::NotApplied | RosterCheck::Stale(_) if stored.recipients.is_empty() => {
+            derived_recipients
+        }
+        RosterCheck::NotApplied | RosterCheck::Stale(_) => stored.recipients.clone(),
     };
     if recipients.is_empty() {
         return Err(ui(
@@ -671,10 +791,10 @@ pub fn prepare_draft_send(
     check_attachments(client, &attachment_ids)?;
     let rcs_media_route = !attachment_info.is_empty()
         && (latest_transport == Some(Transport::Rcs)
-            || group_route_live(client, stored.conversation_id)?
+            || mapped_group
             || group_creation_media_route(
                 client,
-                stored.conversation_id,
+                group.as_ref(),
                 gateway_id,
                 recipients.len(),
                 input.group_create_confirm_duplicate.unwrap_or(false),
@@ -756,20 +876,43 @@ pub fn prepare_draft_send(
     client
         .resolve_compose_draft_for_send(draft_id, revision)
         .map_err(ComposeError::Core)?;
-    Ok(DraftInput {
-        id: draft_id.to_string(),
-        conversation_id: stored.conversation_id.to_string(),
-        text: stored.text,
-        recipient_ids: recipients,
-        attachment_ids,
-        gateway_id: Some(gateway_id.to_owned()),
-        sim_id: Some(sim_id.to_owned()),
-        expected_revision: revision.to_string(),
-        group_name: input.group_name.clone(),
-        expected_member_revision: input.expected_member_revision.clone(),
-        group_create_confirm_duplicate: input.group_create_confirm_duplicate,
-        reply_to: input.reply_to.clone(),
-    })
+    Ok((
+        DraftInput {
+            id: draft_id.to_string(),
+            conversation_id: stored.conversation_id.to_string(),
+            text: stored.text,
+            recipient_ids: recipients,
+            attachment_ids,
+            gateway_id: Some(gateway_id.to_owned()),
+            sim_id: Some(sim_id.to_owned()),
+            expected_revision: revision.to_string(),
+            group_name: input.group_name.clone(),
+            expected_member_revision: input.expected_member_revision.clone(),
+            group_create_confirm_duplicate: input.group_create_confirm_duplicate,
+            reply_to: input.reply_to.clone(),
+        },
+        roster_check,
+    ))
+}
+
+/// Compares the caller's member expectation with the roster read in this call. An absent
+/// expectation or a non-matching one never substitutes; a malformed one is an error.
+fn check_roster(
+    group: &peppy_client_core::GroupView,
+    expected: Option<&str>,
+) -> Result<RosterCheck, ComposeError> {
+    let Some(expected) = expected else {
+        return Ok(RosterCheck::NotApplied);
+    };
+    let roster = GroupRoster {
+        members: group.members.clone(),
+        member_revision: group.member_revision,
+    };
+    if revision(expected)? == roster.member_revision {
+        Ok(RosterCheck::Substituted(roster))
+    } else {
+        Ok(RosterCheck::Stale(roster))
+    }
 }
 
 fn queue_prepared_draft_send(
@@ -813,7 +956,9 @@ fn queue_prepared_draft_send(
         .send_compose_draft_with_options(draft_id, revision, options)
         .map(|_| ());
     if matches!(sent, Err(CoreError::GroupMembersChanged)) {
-        return members_changed_refusal(client, stored.conversation_id, revision);
+        let group =
+            group_refusal_view(client, stored.conversation_id).map_err(ComposeError::Core)?;
+        return Ok(members_changed_refusal(revision, group));
     }
     if let Err(source) = &sent
         && is_reply_target_refusal(source)
@@ -856,18 +1001,17 @@ fn group_route_live(
     Ok(client
         .group_view(conversation_id)
         .map_err(ComposeError::Core)?
-        .is_some_and(|view| {
-            matches!(
-                view.state,
-                peppy_client_core::GroupLinkState::Live | peppy_client_core::GroupLinkState::Paused
-            )
-        }))
+        .is_some_and(|view| is_group_route_live(view.state)))
+}
+
+fn is_group_route_live(state: GroupLinkState) -> bool {
+    matches!(state, GroupLinkState::Live | GroupLinkState::Paused)
 }
 
 /// Advisory compose policy only. The gateway still owns the one-use create and send permits.
 fn group_creation_media_route(
     client: &Client,
-    conversation: ConversationId,
+    group: Option<&peppy_client_core::GroupView>,
     gateway_id: &str,
     recipient_count: usize,
     confirm_duplicate: bool,
@@ -875,13 +1019,9 @@ fn group_creation_media_route(
     if recipient_count < 2 {
         return Ok(false);
     }
-    if client
-        .group_view(conversation)
-        .map_err(ComposeError::Core)?
-        .is_some_and(|view| {
-            !view.can_create && !(confirm_duplicate && view.create_needs_confirmation)
-        })
-    {
+    if group.is_some_and(|view| {
+        !view.can_create && !(confirm_duplicate && view.create_needs_confirmation)
+    }) {
         return Ok(false);
     }
     let gateway = DeviceId::from_str(gateway_id)
@@ -909,21 +1049,17 @@ fn group_send(input: &DraftInput) -> Result<GroupDraftSend, ComposeError> {
 }
 
 /// A group send refused before anything was queued: the draft is kept at `revision`, and the
-/// refusal carries the group's current members so the composer can show them.
-fn members_changed_refusal(
-    client: &Client,
-    conversation_id: ConversationId,
-    revision: u64,
-) -> Result<SendResultView, ComposeError> {
-    Ok(SendResultView {
+/// refusal carries the members the send was checked against so the composer can show them.
+fn members_changed_refusal(revision: u64, group: Option<GroupRefusalView>) -> SendResultView {
+    SendResultView {
         accepted: false,
         status: "failed-before-submit",
         reason: Some(SendRefusalReason::MembersChanged.code().to_owned()),
         revision: Some(revision.to_string()),
         parts: None,
-        group: group_refusal_view(client, conversation_id).map_err(ComposeError::Core)?,
+        group,
         refused_attachment_ids: None,
-    })
+    }
 }
 
 /// The group fields to persist with a remote draft-send intent: present for a send to two or
@@ -965,7 +1101,10 @@ pub fn prepared_draft_send_parts(
     if let Ok(conversation) = ConversationId::from_str(&input.conversation_id)
         && group_creation_media_route(
             client,
-            conversation,
+            client
+                .group_view(conversation)
+                .map_err(ComposeError::Core)?
+                .as_ref(),
             gateway_id,
             input.recipient_ids.len(),
             input.group_create_confirm_duplicate.unwrap_or(false),
@@ -1203,6 +1342,398 @@ mod tests {
                 },
             )
             .unwrap()
+    }
+
+    #[test]
+    fn compose_intent_adapters_normalize_and_check_draft_ownership() {
+        let fixture = fixture();
+        let captured = fixture
+            .client
+            .capture_incoming(IncomingSms {
+                conversation_id: None,
+                sender_address: "+14155552671".into(),
+                body: "history".into(),
+                provider_message_id: Some("intent-adapter".into()),
+                imported: false,
+            })
+            .unwrap();
+        let begin = BeginComposeIntentInput {
+            conversation_id: captured.conversation_id.to_string(),
+            recipient_ids: vec!["+1 (415) 555-2671".into()],
+        };
+        let draft = begin_compose_intent(&fixture.client, &begin).ok().unwrap();
+        assert_eq!(draft.recipient_ids, ["+14155552671"]);
+        let mut end = EndComposeIntentInput {
+            id: draft.id,
+            conversation_id: ConversationId::new().to_string(),
+            expected_revision: draft.revision,
+            return_to_conversation_id: None,
+        };
+        assert!(matches!(
+            end_compose_intent(&fixture.client, &end),
+            Err(ComposeError::Ui {
+                code: "invalid-draft",
+                ..
+            })
+        ));
+        end.conversation_id = captured.conversation_id.to_string();
+        let result = end_compose_intent(&fixture.client, &end).ok().unwrap();
+        assert_eq!(result.recipient_ids, ["+14155552671"]);
+        assert_eq!(result.revision, end.expected_revision);
+        assert!(
+            !fixture
+                .client
+                .compose_draft_is_new(result.id.parse().unwrap())
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn group_member_change_adapter_rejects_invalid_input_and_returns_refusals() {
+        use crate::group_member_change::{
+            GroupMemberChangeInput, dismiss_group_member_change, request_group_member_change,
+        };
+        let fixture = fixture();
+        let mut input = GroupMemberChangeInput {
+            conversation_id: "bad".into(),
+            action: "add".into(),
+            member: "+14155552673".into(),
+        };
+        assert!(matches!(
+            request_group_member_change(&fixture.client, &input),
+            Err(ComposeError::Ui {
+                code: "invalid-request",
+                ..
+            })
+        ));
+        input.conversation_id = ConversationId::new().to_string();
+        input.action = "invalid".into();
+        assert!(matches!(
+            request_group_member_change(&fixture.client, &input),
+            Err(ComposeError::Ui {
+                code: "invalid-request",
+                ..
+            })
+        ));
+        input.action = "remove".into();
+        let refusal = request_group_member_change(&fixture.client, &input)
+            .ok()
+            .unwrap();
+        assert!(!refusal.accepted);
+        assert_eq!(refusal.reason.as_deref(), Some("group_unavailable"));
+        assert_eq!(
+            serde_json::to_value(refusal).unwrap(),
+            serde_json::json!({"accepted": false, "reason": "group_unavailable"})
+        );
+        assert!(matches!(
+            dismiss_group_member_change(&fixture.client, "bad"),
+            Err(ComposeError::Ui {
+                code: "invalid-request",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn end_compose_intent_returns_historyless_draft_to_origin() {
+        let fixture = fixture();
+        let captured = fixture
+            .client
+            .capture_incoming(IncomingSms {
+                conversation_id: None,
+                sender_address: "+14155552671".into(),
+                body: "history".into(),
+                provider_message_id: Some("intent-return".into()),
+                imported: false,
+            })
+            .unwrap();
+        let draft = saved_draft(&fixture.client, vec!["+14155552672"]);
+        let result = end_compose_intent(
+            &fixture.client,
+            &EndComposeIntentInput {
+                id: draft.draft_id.to_string(),
+                conversation_id: draft.conversation_id.to_string(),
+                expected_revision: draft.revision.to_string(),
+                return_to_conversation_id: Some(captured.conversation_id.to_string()),
+            },
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(result.conversation_id, captured.conversation_id.to_string());
+        assert_eq!(result.text, draft.text);
+        assert!(result.recipient_ids.is_empty());
+        assert!(
+            !fixture
+                .client
+                .compose_draft_is_new(result.id.parse().unwrap())
+                .unwrap()
+        );
+    }
+
+    const OLD_ROSTER: [&str; 2] = ["+14155552671", "+14155552672"];
+    const NEW_ROSTER: [&str; 3] = ["+14155552671", "+14155552672", "+14155552673"];
+
+    fn group_snapshot(members: &[&str], revision: u64) -> String {
+        use serde_json::json;
+        let participants = std::iter::once(("+14155550100", true))
+            .chain(members.iter().map(|member| (*member, false)))
+            .map(|(number, own)| {
+                json!({
+                    "participant_id": format!("p-{number}"), "identifier_type": 1,
+                    "raw_number": number, "formatted_number": number,
+                    "participant_id_present": true, "number_present": true,
+                    "visible": true, "self": own, "canonical_address": number,
+                    "canonical_address_present": true, "display_name": ""
+                })
+            })
+            .collect::<Vec<_>>();
+        json!({
+            "code": "conversation_candidate_snapshot", "snapshot_token": format!("1:2:{revision}"),
+            "generation": 1, "stream_epoch": 2, "revision": revision,
+            "run_incarnation": "run", "pairing_evidence_id": "pairing", "complete": true,
+            "conversations": [{
+                "google_conversation_id": "group", "conversation_type": 2,
+                "conversation_status": 1, "classification": "eligible", "group": true,
+                "visible_non_self_count": members.len(), "last_message_ms": 1000,
+                "participants": participants, "name": "Group", "is_group_chat": true,
+                "read_only": false, "invisible_participant_count": 0, "member_digest": "digest"
+            }]
+        })
+        .to_string()
+    }
+
+    /// A live RCS group whose reply draft still holds `OLD_ROSTER`, after the group changed to
+    /// `NEW_ROSTER` in a later snapshot. Returns the saved draft before any send preparation.
+    fn stale_roster_draft() -> (Fixture, ConversationId, ComposeDraft) {
+        let fixture = fixture_for_device(GATEWAY_ID.parse().unwrap());
+        let client = &fixture.client;
+        let conversation = ConversationId::new();
+        client
+            .queue_mms(
+                peppy_client_core::OutgoingMms {
+                    conversation_id: conversation,
+                    recipients: OLD_ROSTER.iter().map(|s| (*s).into()).collect(),
+                    body: "history".into(),
+                    attachment_ids: vec![],
+                    subject: None,
+                },
+                parse_route(GATEWAY_ID, "sim").ok().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            client
+                .ingest_group_candidates(&group_snapshot(&OLD_ROSTER, 1), 1000)
+                .unwrap()
+                .linked,
+            1
+        );
+        let draft = client.create_compose_draft(Some(conversation)).unwrap();
+        let draft = client
+            .save_compose_draft(
+                draft.draft_id,
+                draft.revision,
+                ComposeDraftUpdate {
+                    group_name: None,
+                    text: "reply".into(),
+                    recipients: OLD_ROSTER.iter().map(|s| (*s).into()).collect(),
+                    attachment_ids: vec![],
+                    route: None,
+                },
+            )
+            .unwrap();
+        assert!(!client.compose_draft_is_new(draft.draft_id).unwrap());
+        client
+            .ingest_group_candidates(&group_snapshot(&NEW_ROSTER, 2), 1001)
+            .unwrap();
+        (fixture, conversation, draft)
+    }
+
+    #[test]
+    fn reply_draft_uses_roster_after_group_snapshot_changes() {
+        let (fixture, conversation, draft) = stale_roster_draft();
+        let client = &fixture.client;
+        let new = NEW_ROSTER;
+        client.publish_group_member_change_capability(true).unwrap();
+        let request = crate::group_member_change::request_group_member_change(
+            client,
+            &crate::group_member_change::GroupMemberChangeInput {
+                conversation_id: conversation.to_string(),
+                action: "add".into(),
+                member: "+14155552674".into(),
+            },
+        )
+        .ok()
+        .unwrap();
+        assert!(request.accepted);
+        assert!(request.reason.is_none());
+        let request_id = request.request_id.unwrap();
+        let projection = crate::group::conversation_group_view(client, conversation)
+            .unwrap()
+            .unwrap();
+        assert!(projection.can_change_members);
+        assert_eq!(projection.member_changes[0].request_id, request_id);
+        assert_eq!(projection.member_changes[0].action, "add");
+        assert_eq!(projection.member_changes[0].state, "sending");
+        assert!(projection.member_change_settling);
+        assert!(matches!(
+            crate::group_member_change::dismiss_group_member_change(client, &request_id),
+            Err(ComposeError::Core(_))
+        ));
+        let db = rusqlite::Connection::open(fixture._directory.path().join("compose.db")).unwrap();
+        db.execute_batch(
+            "PRAGMA key = \"x'0707070707070707070707070707070707070707070707070707070707070707'\";",
+        )
+        .unwrap();
+        db.execute("UPDATE group_member_change_requests SET state='not_done', refusal='busy' WHERE request_id=?", [&request_id]).unwrap();
+        crate::group_member_change::dismiss_group_member_change(client, &request_id)
+            .ok()
+            .unwrap();
+        assert!(
+            client
+                .own_group_member_changes(conversation)
+                .unwrap()
+                .is_empty()
+        );
+        let removal = crate::group_member_change::request_group_member_change(
+            client,
+            &crate::group_member_change::GroupMemberChangeInput {
+                conversation_id: conversation.to_string(),
+                action: "remove".into(),
+                member: new[2].into(),
+            },
+        )
+        .ok()
+        .unwrap();
+        assert!(removal.accepted);
+        let changes = crate::group::conversation_group_view(client, conversation)
+            .unwrap()
+            .unwrap()
+            .member_changes;
+        assert_eq!(changes[0].action, "remove");
+        let mut limited = gateway(GatewayAvailability::Connected);
+        limited.mms_max_recipients = Some(2);
+        assert!(matches!(
+            prepare_draft_send(
+                client,
+                &with_current_roster(client, conversation, input(&draft)),
+                Some(&[limited])
+            ),
+            Err(ComposeError::Ui {
+                code: "mms-too-many-recipients",
+                ..
+            })
+        ));
+        let prepared_input = prepared(prepare_draft_send(
+            client,
+            &with_current_roster(client, conversation, input(&draft)),
+            Some(&[gateway(GatewayAvailability::Connected)]),
+        ));
+        assert_eq!(prepared_input.recipient_ids, new);
+        assert_eq!(prepared_input.id, draft.draft_id.to_string());
+        assert_eq!(prepared_input.conversation_id, conversation.to_string());
+        let stored = client.compose_draft(draft.draft_id).unwrap().unwrap();
+        assert_eq!(stored.recipients, new);
+        assert_eq!(
+            prepared_input.expected_revision,
+            stored.revision.to_string()
+        );
+        assert_eq!(stored.revision, draft.revision + 1);
+        let roster = client.group_view(conversation).unwrap().unwrap();
+        let messages_before = client.messages(conversation).unwrap().len();
+        let mut stale = input(&stored);
+        stale.expected_member_revision = Some("0".into());
+        let refused = send_draft(
+            client,
+            &stale,
+            Some(&[gateway(GatewayAvailability::Connected)]),
+        )
+        .ok()
+        .unwrap();
+        assert!(!refused.accepted);
+        assert_eq!(refused.reason.as_deref(), Some("members_changed"));
+        assert_eq!(refused.revision, Some(stored.revision.to_string()));
+        assert_eq!(
+            refused.group,
+            Some(GroupRefusalView {
+                members: new.iter().map(|s| (*s).to_owned()).collect(),
+                member_revision: roster.member_revision.to_string(),
+            })
+        );
+        assert_eq!(
+            client.messages(conversation).unwrap().len(),
+            messages_before
+        );
+
+        let members = (0..21)
+            .map(|n| format!("+1415555{n:04}"))
+            .collect::<Vec<_>>();
+        let twenty = members[..20].iter().map(String::as_str).collect::<Vec<_>>();
+        client
+            .ingest_group_candidates(&group_snapshot(&twenty, 3), 1002)
+            .unwrap();
+        let updated = client.compose_draft(draft.draft_id).unwrap().unwrap();
+        let at_limit = prepared(prepare_draft_send(
+            client,
+            &with_current_roster(client, conversation, input(&updated)),
+            Some(&[gateway(GatewayAvailability::Connected)]),
+        ));
+        assert_eq!(at_limit.recipient_ids.len(), 20);
+        let twenty_one = members.iter().map(String::as_str).collect::<Vec<_>>();
+        client
+            .ingest_group_candidates(&group_snapshot(&twenty_one, 4), 1003)
+            .unwrap();
+        let updated = client.compose_draft(draft.draft_id).unwrap().unwrap();
+        assert!(matches!(
+            prepare_draft_send(
+                client,
+                &with_current_roster(client, conversation, input(&updated)),
+                Some(&[gateway(GatewayAvailability::Connected)])
+            ),
+            Err(ComposeError::Ui {
+                code: "invalid-recipient",
+                ..
+            })
+        ));
+        client
+            .ingest_group_candidates(&group_snapshot(&new, 5), 1004)
+            .unwrap();
+        client
+            .record_rcs_link_lifecycle(
+                peppy_client_core::RcsCapabilityState::Linked,
+                true,
+                true,
+                true,
+                1004,
+                1004,
+            )
+            .unwrap();
+        client
+            .record_rcs_link_lifecycle(
+                peppy_client_core::RcsCapabilityState::Unlinked,
+                false,
+                false,
+                false,
+                1005,
+                1005,
+            )
+            .unwrap();
+        client
+            .record_rcs_explicit_unlink_completed(1005, 1005)
+            .unwrap();
+        let stored = client.compose_draft(draft.draft_id).unwrap().unwrap();
+        let mut limited = gateway(GatewayAvailability::Connected);
+        limited.mms_max_recipients = Some(2);
+        assert!(matches!(
+            prepare_draft_send(
+                client,
+                &with_current_roster(client, conversation, input(&stored)),
+                Some(&[limited])
+            ),
+            Err(ComposeError::Ui {
+                code: "mms-too-many-recipients",
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -1840,12 +2371,7 @@ mod tests {
 
     #[test]
     fn members_changed_refusal_keeps_the_draft_revision_and_reason() {
-        let fixture = fixture();
-        let conversation_id = ConversationId::new();
-
-        let refused = members_changed_refusal(&fixture.client, conversation_id, 7)
-            .ok()
-            .expect("refusal view");
+        let refused = members_changed_refusal(7, None);
 
         assert!(!refused.accepted);
         assert_eq!(refused.status, "failed-before-submit");
@@ -1877,5 +2403,422 @@ mod tests {
         assert_eq!(view.name.as_deref(), Some("Weekend"));
         assert_eq!(view.members.len(), 2);
         assert!(view.can_create);
+    }
+
+    #[test]
+    fn stale_member_revision_is_refused_locally_before_queueing() {
+        let (fixture, conversation, draft) = stale_roster_draft();
+        let client = &fixture.client;
+        let current = client.group_view(conversation).unwrap().unwrap();
+        let messages_before = client.messages(conversation).unwrap().len();
+        let mut stale = input(&draft);
+        stale.expected_member_revision = Some("0".into());
+
+        let refused = send_draft(
+            client,
+            &stale,
+            Some(&[gateway(GatewayAvailability::Connected)]),
+        )
+        .ok()
+        .unwrap();
+
+        assert!(!refused.accepted);
+        assert_eq!(refused.status, "failed-before-submit");
+        assert_eq!(refused.reason.as_deref(), Some("members_changed"));
+        let saved = client.compose_draft(draft.draft_id).unwrap().unwrap();
+        assert_eq!(refused.revision, Some(saved.revision.to_string()));
+        assert_eq!(
+            refused.group,
+            Some(GroupRefusalView {
+                members: NEW_ROSTER.iter().map(|s| (*s).to_owned()).collect(),
+                member_revision: current.member_revision.to_string(),
+            })
+        );
+        assert_eq!(
+            client.messages(conversation).unwrap().len(),
+            messages_before
+        );
+
+        let mut follow_up = input(&saved);
+        follow_up.expected_member_revision = refused
+            .group
+            .as_ref()
+            .map(|group| group.member_revision.clone());
+        let sent = send_draft(
+            client,
+            &follow_up,
+            Some(&[gateway(GatewayAvailability::Connected)]),
+        )
+        .ok()
+        .unwrap();
+        assert!(sent.accepted);
+        assert_eq!(sent_reply_recipients(client, conversation), NEW_ROSTER);
+    }
+
+    #[test]
+    fn substituted_roster_sends_with_a_matching_member_revision() {
+        let (fixture, conversation, draft) = stale_roster_draft();
+        let client = &fixture.client;
+        let current = client.group_view(conversation).unwrap().unwrap();
+        let mut matching = input(&draft);
+        matching.expected_member_revision = Some(current.member_revision.to_string());
+
+        let prepared = prepared(prepare_draft_send(
+            client,
+            &matching,
+            Some(&[gateway(GatewayAvailability::Connected)]),
+        ));
+        assert_eq!(prepared.recipient_ids, NEW_ROSTER);
+        assert_eq!(
+            client
+                .compose_draft(draft.draft_id)
+                .unwrap()
+                .unwrap()
+                .recipients,
+            NEW_ROSTER
+        );
+
+        matching.expected_revision = prepared.expected_revision;
+        let sent = send_draft(
+            client,
+            &matching,
+            Some(&[gateway(GatewayAvailability::Connected)]),
+        )
+        .ok()
+        .unwrap();
+
+        assert!(sent.accepted);
+        assert_eq!(sent.reason, None);
+        assert_eq!(sent_reply_recipients(client, conversation), NEW_ROSTER);
+    }
+
+    /// The request carrying the group's current member revision, as a composer that saw the roster sends it.
+    fn with_current_roster(
+        client: &Client,
+        conversation: ConversationId,
+        mut request: DraftInput,
+    ) -> DraftInput {
+        request.expected_member_revision = Some(
+            client
+                .group_view(conversation)
+                .unwrap()
+                .unwrap()
+                .member_revision
+                .to_string(),
+        );
+        request
+    }
+
+    /// Recipients of the most recent reply sent from `stale_roster_draft`.
+    fn sent_reply_recipients(client: &Client, conversation: ConversationId) -> Vec<String> {
+        client
+            .messages(conversation)
+            .unwrap()
+            .into_iter()
+            .rev()
+            .find(|message| message.payload.body == "reply")
+            .expect("a reply was queued")
+            .payload
+            .recipients
+    }
+
+    #[test]
+    fn absent_member_revision_keeps_the_stored_recipients() {
+        let (fixture, conversation, draft) = stale_roster_draft();
+        let client = &fixture.client;
+        let gateways = [gateway(GatewayAvailability::Connected)];
+
+        let prepared = prepared(prepare_draft_send(client, &input(&draft), Some(&gateways)));
+        assert_eq!(prepared.recipient_ids, OLD_ROSTER);
+        assert_eq!(
+            client
+                .compose_draft(draft.draft_id)
+                .unwrap()
+                .unwrap()
+                .recipients,
+            OLD_ROSTER
+        );
+
+        let stored = client.compose_draft(draft.draft_id).unwrap().unwrap();
+        let sent = send_draft(client, &input(&stored), Some(&gateways))
+            .ok()
+            .unwrap();
+        assert!(sent.accepted);
+        assert_eq!(sent.reason, None);
+        assert_eq!(sent_reply_recipients(client, conversation), OLD_ROSTER);
+    }
+
+    #[test]
+    fn prepare_passes_a_stale_member_revision_through_for_gateway_admission() {
+        let (fixture, conversation, draft) = stale_roster_draft();
+        let client = &fixture.client;
+        let mut stale = input(&draft);
+        stale.expected_member_revision = Some("0".into());
+
+        let prepared = prepared(prepare_draft_send(
+            client,
+            &stale,
+            Some(&[gateway(GatewayAvailability::Connected)]),
+        ));
+
+        assert_eq!(prepared.conversation_id, conversation.to_string());
+        assert_eq!(prepared.recipient_ids, OLD_ROSTER);
+        assert_eq!(prepared.expected_member_revision.as_deref(), Some("0"));
+        assert_eq!(
+            client
+                .compose_draft(draft.draft_id)
+                .unwrap()
+                .unwrap()
+                .recipients,
+            OLD_ROSTER
+        );
+    }
+
+    #[test]
+    fn compose_intent_draft_is_not_refused_by_the_roster_check() {
+        let (fixture, conversation, _) = stale_roster_draft();
+        let client = &fixture.client;
+        let intent = client
+            .begin_compose_intent(
+                conversation,
+                NEW_ROSTER.iter().map(|s| (*s).to_owned()).collect(),
+            )
+            .unwrap();
+        let saved = client
+            .save_compose_draft(
+                intent.draft_id,
+                intent.revision,
+                ComposeDraftUpdate {
+                    group_name: None,
+                    text: "intent".into(),
+                    recipients: NEW_ROSTER.iter().map(|s| (*s).to_owned()).collect(),
+                    attachment_ids: vec![],
+                    route: None,
+                },
+            )
+            .unwrap();
+        assert!(client.compose_draft_is_new(saved.draft_id).unwrap());
+        let mut stale = input(&saved);
+        stale.expected_member_revision = Some("0".into());
+
+        let result = send_draft(
+            client,
+            &stale,
+            Some(&[gateway(GatewayAvailability::Connected)]),
+        );
+
+        assert!(!matches!(
+            &result,
+            Ok(sent) if sent.reason.as_deref() == Some("members_changed")
+        ));
+    }
+
+    /// Moves a new draft from its own conversation into `captured`'s, which leaves its old ID
+    /// redirected to the origin conversation.
+    fn redirected_draft(
+        client: &Client,
+        captured: &ConversationId,
+    ) -> (ComposeDraft, ComposeDraft) {
+        let origin = client
+            .save_new_compose_draft(ComposeDraftUpdate {
+                group_name: None,
+                text: "kept".into(),
+                recipients: vec!["+14155552672".into()],
+                attachment_ids: vec![],
+                route: None,
+            })
+            .unwrap();
+        let moved = client
+            .save_compose_draft(
+                origin.draft_id,
+                origin.revision,
+                ComposeDraftUpdate {
+                    group_name: None,
+                    text: "kept".into(),
+                    recipients: vec!["+14155552671".into()],
+                    attachment_ids: vec![],
+                    route: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(moved.conversation_id, *captured);
+        assert_ne!(origin.conversation_id, *captured);
+        assert!(client.compose_draft(origin.draft_id).unwrap().is_none());
+        (origin, moved)
+    }
+
+    fn history_conversation(client: &Client) -> ConversationId {
+        client
+            .capture_incoming(IncomingSms {
+                conversation_id: None,
+                sender_address: "+14155552671".into(),
+                body: "history".into(),
+                provider_message_id: Some("intent-redirect".into()),
+                imported: false,
+            })
+            .unwrap()
+            .conversation_id
+    }
+
+    #[test]
+    fn end_compose_intent_refuses_a_redirected_id_from_another_conversation() {
+        let fixture = fixture();
+        let client = &fixture.client;
+        let captured = history_conversation(client);
+        let (origin, moved) = redirected_draft(client, &captured);
+        let before = client.compose_draft(moved.draft_id).unwrap();
+
+        let refused = end_compose_intent(
+            client,
+            &EndComposeIntentInput {
+                id: origin.draft_id.to_string(),
+                conversation_id: captured.to_string(),
+                expected_revision: origin.revision.to_string(),
+                return_to_conversation_id: None,
+            },
+        );
+
+        assert!(matches!(
+            refused,
+            Err(ComposeError::Ui {
+                code: "invalid-draft",
+                ..
+            })
+        ));
+        assert_eq!(client.compose_draft(moved.draft_id).unwrap(), before);
+    }
+
+    #[test]
+    fn end_compose_intent_reaches_core_for_a_redirected_id_of_its_origin() {
+        let fixture = fixture();
+        let client = &fixture.client;
+        let captured = history_conversation(client);
+        let (origin, moved) = redirected_draft(client, &captured);
+
+        let result = end_compose_intent(
+            client,
+            &EndComposeIntentInput {
+                id: origin.draft_id.to_string(),
+                conversation_id: origin.conversation_id.to_string(),
+                expected_revision: origin.revision.to_string(),
+                return_to_conversation_id: None,
+            },
+        );
+
+        assert!(matches!(
+            result,
+            Err(ComposeError::Core(CoreError::DraftMoved {
+                draft_id,
+                conversation_id,
+                ..
+            })) if draft_id == moved.draft_id && conversation_id == captured
+        ));
+    }
+
+    /// A conversation whose only history is one media message to `OLD_ROSTER`, marked as RCS-sent,
+    /// with no carrier group history, linked to a live group by a snapshot of `OLD_ROSTER`.
+    fn rcs_only_group() -> (Fixture, ConversationId) {
+        let fixture = fixture_for_device(GATEWAY_ID.parse().unwrap());
+        let client = &fixture.client;
+        let conversation = ConversationId::new();
+        let source = fixture._directory.path().join("history.bin");
+        std::fs::write(&source, b"media").unwrap();
+        let attachment = client
+            .prepare_attachment(&source, "image/jpeg", "photo.jpg")
+            .unwrap();
+        let queued = client
+            .queue_mms(
+                peppy_client_core::OutgoingMms {
+                    conversation_id: conversation,
+                    recipients: OLD_ROSTER.iter().map(|s| (*s).into()).collect(),
+                    body: "history".into(),
+                    attachment_ids: vec![attachment.attachment_id],
+                    subject: None,
+                },
+                parse_route(GATEWAY_ID, "sim").ok().unwrap(),
+            )
+            .unwrap();
+        let db = rusqlite::Connection::open(fixture._directory.path().join("compose.db")).unwrap();
+        db.execute_batch(
+            "PRAGMA key = \"x'0707070707070707070707070707070707070707070707070707070707070707'\";",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO rcs_media_send_status(message_id,attachment_index,state) VALUES(?,0,'sent')",
+            [queued.message_id.to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            conversation_context(client, conversation).ok().unwrap().1,
+            Some(Transport::Rcs)
+        );
+        assert_eq!(
+            client
+                .ingest_group_candidates(&group_snapshot(&OLD_ROSTER, 1), 1000)
+                .unwrap()
+                .linked,
+            1
+        );
+        (fixture, conversation)
+    }
+
+    /// A reply draft to the group with no stored recipients, as the composer opens it.
+    fn empty_reply(client: &Client, conversation: ConversationId) -> ComposeDraft {
+        let draft = client.create_compose_draft(Some(conversation)).unwrap();
+        client
+            .save_compose_draft(
+                draft.draft_id,
+                draft.revision,
+                ComposeDraftUpdate {
+                    group_name: None,
+                    text: "reply".into(),
+                    recipients: vec![],
+                    attachment_ids: vec![],
+                    route: None,
+                },
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn rcs_only_group_reply_follows_the_composers_revision() {
+        let (fixture, conversation) = rcs_only_group();
+        let client = &fixture.client;
+        let gateways = [gateway(GatewayAvailability::Connected)];
+        assert_eq!(
+            client.group_view(conversation).unwrap().unwrap().state,
+            GroupLinkState::Live
+        );
+
+        // The composer saw revision 1 (OLD_ROSTER) and sends with it: the current roster is used.
+        let draft = empty_reply(client, conversation);
+        let shown = client.group_view(conversation).unwrap().unwrap();
+        let mut matching = input(&draft);
+        matching.expected_member_revision = Some(shown.member_revision.to_string());
+        let first = prepared(prepare_draft_send(client, &matching, Some(&gateways)));
+        assert_eq!(first.recipient_ids, OLD_ROSTER);
+        matching.expected_revision = first.expected_revision.clone();
+        let sent = send_draft(client, &matching, Some(&gateways)).ok().unwrap();
+        assert!(sent.accepted);
+        assert_eq!(sent_reply_recipients(client, conversation), OLD_ROSTER);
+
+        // The roster changes; a composer that saw the new revision sends to the new roster.
+        client
+            .ingest_group_candidates(&group_snapshot(&NEW_ROSTER, 2), 1001)
+            .unwrap();
+        let draft = empty_reply(client, conversation);
+        let shown = client.group_view(conversation).unwrap().unwrap();
+        let mut current = input(&draft);
+        current.expected_member_revision = Some(shown.member_revision.to_string());
+        let fresh = prepared(prepare_draft_send(client, &current, Some(&gateways)));
+        assert_eq!(fresh.recipient_ids, NEW_ROSTER);
+
+        // Absent expectation: no substitution. The draft has no stored recipients, so production
+        // derives them from the conversation's history (the last message's recipients, i.e. the
+        // roster the history was sent to), not from the current group roster.
+        let draft = empty_reply(client, conversation);
+        let absent = prepared(prepare_draft_send(client, &input(&draft), Some(&gateways)));
+        assert_eq!(absent.recipient_ids, OLD_ROSTER);
+        assert_ne!(absent.recipient_ids, NEW_ROSTER);
     }
 }

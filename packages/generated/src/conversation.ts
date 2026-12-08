@@ -13,6 +13,7 @@ export type GroupNoticeView = { kind: GroupNoticeKindView, name?: string, member
  * Decimal epoch milliseconds.
  */
 atMs: string, };
+export type GroupMemberChangeView = { requestId: string, action: "add" | "remove", member: string, state: "sending" | "not_done" | "unknown", reason?: "expired" | "members_changed" | "already_member" | "not_member" | "group_unavailable" | "link_unavailable" | "rejected" | "busy", };
 export type GroupView = { 
 /**
  * Omitted when the group has no name; an empty name is never sent.
@@ -25,7 +26,7 @@ members: Array<string>, state: GroupState,
 /**
  * Decimal `u64`; the composer echoes it back as `expectedMemberRevision`.
  */
-memberRevision: string, canCreate: boolean, createNeedsConfirmation: boolean, notices: Array<GroupNoticeView>, };
+memberRevision: string, canCreate: boolean, createNeedsConfirmation: boolean, canChangeMembers: boolean, memberChanges: Array<GroupMemberChangeView>, memberChangeSettling: boolean, notices: Array<GroupNoticeView>, };
 export type NetworkAccountStateView = "connected" | "connecting" | "logged_out" | "bad_credentials" | "paused";
 export type ConversationSource = { "kind": "network", network: string, accountId: string, label: string, accountState?: NetworkAccountStateView, accountLabel?: string, };
 export type ConversationView = { id: string, name: string, preview: string, unread: number, messages: Array<MessageView>, hasOlderMessages?: boolean, 
@@ -39,10 +40,14 @@ participants?: Array<string>,
  */
 recipientlessDraft: boolean, 
 /**
- * This row exists only for local compose state and has no established history.
+ * This draft row has no stored message history.
  * Draft flags are authoritative host metadata; do not infer them from an unloaded message list.
  */
-draftOnly: boolean, pinned: boolean, 
+draftOnly: boolean, 
+/**
+ * The draft has an active recipient compose intent, even when history exists.
+ */
+composeIntent: boolean, pinned: boolean, 
 /**
  * Effective folder from core: an archived conversation reads as `inbox` once a newer message arrives.
  */
