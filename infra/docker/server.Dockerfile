@@ -30,14 +30,14 @@ RUN apt-get update \
     && rm -f SHASUMS256.txt "$node_archive" \
     && npm install --global corepack@0.36.0 \
     && COREPACK_HOME=/root/.cache/corepack corepack enable \
-    && COREPACK_HOME=/root/.cache/corepack corepack prepare "pnpm@${PNPM_VERSION}" --activate \
-    && rustup target add wasm32-unknown-emscripten wasm32-wasip1
+    && COREPACK_HOME=/root/.cache/corepack corepack prepare "pnpm@${PNPM_VERSION}" --activate
 ENV EMSDK=/opt/emsdk \
     EM_CONFIG=/opt/emsdk/.emscripten \
     EM_CACHE=/opt/emsdk/upstream/emscripten/cache \
     PATH=/opt/emsdk:/opt/emsdk/upstream/emscripten:/usr/local/bin:/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 COPY Cargo.toml Cargo.lock rust-toolchain.toml package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+RUN rustup target add wasm32-unknown-emscripten wasm32-wasip1
 COPY vendor ./vendor
 COPY crates ./crates
 COPY services ./services
