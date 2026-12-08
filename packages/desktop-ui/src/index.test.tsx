@@ -468,6 +468,15 @@ describe("closable recipient panel", () => {
     expect(fireEvent.keyDown(screen.getByRole("textbox", { name: "Recipients" }), { key: "Escape" })).toBe(true);
   });
 
+  it("leaves Escape in a field marked data-rail-escape=ignore to that field, and still closes from the recipient input", () => {
+    const onClose = vi.fn();
+    renderRecipientPanel({ onClose, nameField: <div data-rail-escape="ignore"><input aria-label="Group name" /></div> });
+    expect(fireEvent.keyDown(screen.getByRole("textbox", { name: "Group name" }), { key: "Escape" })).toBe(true);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(fireEvent.keyDown(screen.getByRole("textbox", { name: "Recipients" }), { key: "Escape" })).toBe(false);
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
   it("rejects an over-limit recipient batch", () => {
     const onCommit = vi.fn();
     const onLimit = vi.fn();
@@ -502,6 +511,19 @@ describe("closable recipient panel", () => {
     expect(onClose).not.toHaveBeenCalled();
     expect(screen.queryByRole("option")).toBeNull();
     fireEvent.keyDown(input, { key: "Escape", isComposing: true });
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("closes the suggestion list on the first Escape from the recipient input and the rail on the second", async () => {
+    const onClose = vi.fn();
+    renderRecipientPanel({ onClose, searchContacts: async () => [{ id: "+14155551234", label: "Alice" }] });
+    const input = screen.getByRole("textbox", { name: "Recipients" });
+    fireEvent.change(input, { target: { value: "Alice" } });
+    await screen.findByRole("option", { name: /Alice/ });
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(screen.queryByRole("option")).toBeNull();
     expect(onClose).not.toHaveBeenCalled();
     fireEvent.keyDown(input, { key: "Escape" });
     expect(onClose).toHaveBeenCalledOnce();

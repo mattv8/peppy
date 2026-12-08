@@ -1069,7 +1069,7 @@ select:focus-visible {
   cursor: grabbing;
 }
 #draft-recipients[data-closable="true"] { min-height: 32px; padding-inline-end: 32px; }
-#recipient-panel-close { position: absolute; top: 4px; right: 4px; display: grid; width: 24px; height: 24px; padding: 0; place-items: center; border: 0; border-radius: var(--peppy-control-radius); background: transparent; color: var(--peppy-text-secondary); }
+#recipient-panel-close { position: absolute; top: 4px; inset-inline-end: 4px; display: grid; width: 24px; height: 24px; padding: 0; place-items: center; border: 0; border-radius: var(--peppy-control-radius); background: transparent; color: var(--peppy-text-secondary); }
 #recipient-panel-close:hover { background: var(--peppy-surface-hover); }
 #recipient-panel-close:focus-visible { outline: 2px solid var(--peppy-focus); }
 @media (pointer: coarse) {
