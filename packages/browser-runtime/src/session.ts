@@ -859,6 +859,8 @@ function draftAttachmentIds(value: CoreResult): string[] {
 
 function draftMediaMutation(command: string): boolean {
   return command === "save_draft"
+    || command === "begin_compose_intent"
+    || command === "end_compose_intent"
     || command === "resolve_draft_conflict"
     || command === "_worker_draft_apply_changes"
     || command === "_worker_draft_finish_bootstrap";

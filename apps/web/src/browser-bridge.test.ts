@@ -1314,6 +1314,31 @@ describe("BrowserBridge", () => {
     await expect(discarded).rejects.toMatchObject({ code: "draft-moved", conversationId: "conversation-2", currentRevision: "2", draftId: "draft-2" });
   });
 
+  it("routes compose intent and group member change requests through the worker host", async () => {
+    const port = new TestPort();
+    const bridge = new BrowserBridge(port as unknown as MessagePort);
+    const begun = bridge.begin_compose_intent({ conversationId: "conversation", recipientIds: ["+15551230001"] });
+    expect(port.sent.at(-1)).toEqual({ id: 1, command: "begin_compose_intent", args: { input: { conversationId: "conversation", recipientIds: ["+15551230001"] } } });
+    port.reply({ id: 1, ok: true, value: { id: "draft", conversationId: "conversation", revision: "2" } });
+    await expect(begun).resolves.toMatchObject({ id: "draft", revision: "2" });
+
+    const ended = bridge.end_compose_intent({ id: "draft", conversationId: "conversation", expectedRevision: "2", returnToConversationId: "origin" });
+    expect(port.sent.at(-1)).toEqual({ id: 2, command: "end_compose_intent", args: { input: { id: "draft", conversationId: "conversation", expectedRevision: "2", returnToConversationId: "origin" } } });
+    port.reply({ id: 2, ok: true, value: { id: "draft", conversationId: "origin", revision: "3" } });
+    await expect(ended).resolves.toMatchObject({ conversationId: "origin" });
+
+    const requested = bridge.request_group_member_change({ conversationId: "conversation", action: "add", member: "+15551230002" });
+    expect(port.sent.at(-1)).toEqual({ id: 3, command: "request_group_member_change", args: { input: { conversationId: "conversation", action: "add", member: "+15551230002" } } });
+    port.reply({ id: 3, ok: true, value: { accepted: true, requestId: "request-1" } });
+    await expect(requested).resolves.toEqual({ accepted: true, requestId: "request-1" });
+
+    const dismissed = bridge.dismiss_group_member_change("request-1");
+    expect(port.sent.at(-1)).toEqual({ id: 4, command: "dismiss_group_member_change", args: { requestId: "request-1" } });
+    port.reply({ id: 4, ok: true, value: null });
+    await dismissed;
+    bridge.dispose();
+  });
+
   it("opens only a validated billing destination in a new tab", async () => {
     const bridge = new BrowserBridge(new TestPort() as unknown as MessagePort);
     const open = vi.spyOn(window, "open").mockReturnValue(null);

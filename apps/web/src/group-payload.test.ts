@@ -15,7 +15,7 @@ const fixtures = {
   longName: { name: "Ünïcode 🌊 ".repeat(9), members: ["+15551230001"], state: "live", memberRevision: "3", canCreate: false, createNeedsConfirmation: false },
 };
 
-const conversation = (group?: unknown): ConversationView => ({ ...conversationWireDefaults, id: "conv-group", name: "Weekend crew", preview: "", unread: 0, messages: [], participants: ["+15551230001", "+15551230002"], ...(group === undefined ? {} : { group }) }) as ConversationView;
+const conversation = (group?: unknown): ConversationView => ({ ...conversationWireDefaults, composeIntent: false, id: "conv-group", name: "Weekend crew", preview: "", unread: 0, messages: [], participants: ["+15551230001", "+15551230002"], ...(group === undefined ? {} : { group }) }) as ConversationView;
 const snapshot = (conversations: ConversationView[]): DesktopSnapshot => ({ version: "1", mode: "browser", conversations } as unknown as DesktopSnapshot);
 
 describe("parseGroupView", () => {

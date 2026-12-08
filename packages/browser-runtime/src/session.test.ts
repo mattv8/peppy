@@ -732,6 +732,27 @@ describe("BrowserSession", () => {
     expect(fs.readdir("/peppy/client.db.media/cipher")).toContain(`${id}.ppss`);
   });
 
+  it.each(["begin_compose_intent", "end_compose_intent"])("hydrates committed draft ciphertext before %s runs in the core", async command => {
+    const { core, fs, session } = await unlockedAttachmentSession("ready", [
+      { path: "client.db", bytes: encoder.encode("encrypted database") },
+      { path: cipherPath, bytes: encoder.encode("draft ciphertext") },
+    ]);
+    const cipherPresent = (): boolean => {
+      try { return fs.readdir("/peppy/client.db.media/cipher").includes(`${id}.ppss`); } catch { return false; }
+    };
+    expect(cipherPresent()).toBe(false);
+    let presentWhenInvoked: boolean | undefined;
+    const invoke = core.invoke.bind(core);
+    core.invoke = async request => {
+      if (request.command === command) presentWhenInvoked = cipherPresent();
+      return invoke(request);
+    };
+
+    await session.mutate(command, { id: "draft" });
+
+    expect(presentWhenInvoked).toBe(true);
+  });
+
   it("restores a committed checkpoint with a remembered phrase without saving it again", async () => {
     const store = new IndexedDbCheckpointStore(`session-${crypto.randomUUID()}`);
     await store.commit(checkpoint(0));
