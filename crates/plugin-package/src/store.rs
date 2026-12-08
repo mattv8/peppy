@@ -103,6 +103,16 @@ pub enum Approval {
     Approved {
         manifest: Box<PluginManifest>,
         provenance: InstalledProvenance,
+        /// The recorded status expiry (Unix seconds) of a registry install; `None` for every other
+        /// provenance.
+        status_expires_at: Option<u64>,
+    },
+    /// An authenticated, current, enabled, non-revoked registry install whose recorded status expiry
+    /// is at or before the store's clock. Its rules are not this store's to keep past the host's
+    /// grace period; the store only reports the time.
+    Lapsed {
+        manifest: Box<PluginManifest>,
+        expired_at: u64,
     },
 }
 
@@ -111,9 +121,13 @@ pub enum Approval {
 pub struct RegistryBatch {
     /// One answer per requested id, in order.
     pub answers: Vec<Result<Approval>>,
-    /// Every record that is a developer folder, whatever its authentication or current state, so a
-    /// host can drain them without trusting any one of them.
+    /// UNVERIFIED. Every record marked as a developer folder, read without authentication. A host may
+    /// use it only to choose ids to drain (cancel leases, take gates); it is never authority to stop a
+    /// running instance or to withdraw.
     pub developer_folders: Vec<String>,
+    /// The recorded status expiry of each registry install that authenticates (MAC, anchor and pointer
+    /// agree), is enabled and not revoked. Used only to schedule a recheck, never as evidence to withdraw.
+    pub registry_expiries: Vec<(String, u64)>,
 }
 
 /// An installed plugin as the registry records it.
@@ -240,6 +254,24 @@ impl PluginStore {
             Box::new(SystemClock),
             Some(freshness),
         )
+    }
+
+    /// Like [`PluginStore::open_protected`] with an injected clock. The host uses the same clock for
+    /// the time-based answers it reads through [`PluginStore::now_secs`].
+    pub fn open_protected_with_clock(
+        root: impl AsRef<Path>,
+        binding: &str,
+        grant_key: [u8; 32],
+        freshness: Box<dyn GrantFreshness>,
+        clock: Box<dyn Clock>,
+    ) -> Result<Self> {
+        Self::open_inner(root, binding, grant_key, clock, Some(freshness))
+    }
+
+    /// The store's clock, in Unix seconds. Time-based answers (`Approval::Lapsed`) are judged against
+    /// this clock, so a host that judges time with it agrees with the store.
+    pub fn now_secs(&self) -> u64 {
+        self.clock.now_millis() / 1000
     }
 
     fn open_inner(
@@ -523,6 +555,11 @@ impl PluginStore {
             } else {
                 None
             };
+        // A reinstall of the same release keeps the longest expiry its authenticated grant recorded. A
+        // different release, or an install after a remove, starts from its own verified expiry.
+        let registry = registry.map(|grant| {
+            carry_same_release_expiry(grant, prior.and_then(|record| record.registry.as_ref()))
+        });
         let previous_link = prior.and_then(|record| record.link.clone());
         let link = match source {
             InstallSource::Keep if developer_folder => None,
@@ -662,9 +699,18 @@ impl PluginStore {
             })
             .map(|(id, _)| id.clone())
             .collect();
+        let registry_expiries = index
+            .plugins
+            .iter()
+            .filter_map(|(id, record)| {
+                self.schedulable_expiry(id, record)
+                    .map(|expires_at| (id.clone(), expires_at))
+            })
+            .collect();
         Ok(RegistryBatch {
             answers,
             developer_folders,
+            registry_expiries,
         })
     }
 
@@ -674,6 +720,12 @@ impl PluginStore {
     /// state is unknown, including a record that fails authentication or names another id, an anchor
     /// that is missing or does not match the record's provenance, a pointer that is missing, malformed
     /// or names another tree, a developer-folder record that also has a signer, and every read failure.
+    ///
+    /// For a registry record with an agreeing anchor and pointer, in this order: revoked or disabled is
+    /// `NotApproved`, which wins over time; a tree the store cannot validate is unknown; no recorded
+    /// status expiry is unknown; a clock before the expiry is `Approved` with that expiry; otherwise
+    /// `Lapsed`. Non-registry records are `Approved` with no expiry. The store reports time; the host
+    /// decides what a lapse means.
     fn approval_in(&self, index: &Index, id: &str) -> Result<Approval> {
         let Some(record) = index.plugins.get(id) else {
             return self.absent_key_answer(id);
@@ -701,13 +753,34 @@ impl PluginStore {
         if record.registry.as_ref().is_some_and(|grant| grant.revoked) || !record.enabled {
             return Ok(Approval::NotApproved);
         }
-        // Registry installs also need a current signed status to run. Approval cannot check its expiry,
-        // so `load_registry` stays the gate that runs them.
+        // `load_registry` stays the only gate that runs a registry install: it verifies a fresh signed
+        // status. The answer here is installed-state evidence, bounded by the recorded expiry.
         let package = self.validated_tree(id, record)?;
-        Ok(Approval::Approved {
-            manifest: Box::new(package.manifest),
-            provenance: provenance_of(record),
-        })
+        let manifest = Box::new(package.manifest);
+        let Some(grant) = &record.registry else {
+            return Ok(Approval::Approved {
+                manifest,
+                provenance: provenance_of(record),
+                status_expires_at: None,
+            });
+        };
+        // A registry install is current only until its recorded status expiry. A record with no
+        // recorded expiry gives no evidence either way.
+        let Some(expires_at) = grant.status_expires_at else {
+            return Err(unreadable_entry());
+        };
+        if self.now_secs() < expires_at {
+            Ok(Approval::Approved {
+                manifest,
+                provenance: InstalledProvenance::Registry,
+                status_expires_at: Some(expires_at),
+            })
+        } else {
+            Ok(Approval::Lapsed {
+                manifest,
+                expired_at: expires_at,
+            })
+        }
     }
 
     /// The answer for an id with no key in an index that was read in full. A plugin is not installed
@@ -790,7 +863,10 @@ impl PluginStore {
         signed_status
             .verify(key, &registry.approval, registry.generation, now)
             .map_err(|_| PackageError::NotApproved)?;
-        if status.generation > registry.generation || !status.published {
+        // The recorded expiry only moves forward: an older status that is still valid leaves it alone.
+        let recorded = registry.status_expires_at;
+        let raises_expiry = recorded.is_none_or(|expires| status.expires_at > expires);
+        if status.generation > registry.generation || !status.published || raises_expiry {
             let mut updated = record.clone();
             updated.record_version = updated
                 .record_version
@@ -799,6 +875,8 @@ impl PluginStore {
             let mut grant = registry.clone();
             grant.generation = status.generation;
             grant.revoked = !status.published;
+            grant.status_expires_at =
+                Some(recorded.map_or(status.expires_at, |expires| expires.max(status.expires_at)));
             updated.registry = Some(grant);
             self.write_record_successor(
                 id,
@@ -1486,6 +1564,23 @@ impl PluginStore {
             && self.is_fresh(id, record)
     }
 
+    /// The recorded expiry of a registry record that authenticates the way the strict lookup does: its
+    /// MAC, its protected anchor and its pointer agree, and it is enabled and not revoked. No tree
+    /// validation; the answer only schedules a recheck.
+    fn schedulable_expiry(&self, id: &str, record: &Record) -> Option<u64> {
+        let grant = record.registry.as_ref()?;
+        if record.plugin_id != id
+            || !self.auth.record_is_authentic(record)
+            || !self.is_fresh(id, record)
+            || self.pointer_tree_checked(id).ok()?.as_deref() != Some(record.tree_hash.as_str())
+            || !record.enabled
+            || grant.revoked
+        {
+            return None;
+        }
+        grant.status_expires_at
+    }
+
     fn is_fresh(&self, id: &str, record: &Record) -> bool {
         let Some(freshness) = &self.freshness else {
             return record.registry.is_none();
@@ -1657,6 +1752,21 @@ fn record_anchor(record: &Record) -> Option<Vec<u8>> {
     } else {
         Some(mac.to_vec())
     }
+}
+
+/// `incoming` with the longer of its own expiry and the authenticated current grant's, when both name the
+/// same release (approval, archive and identity). Any other grant is returned unchanged.
+fn carry_same_release_expiry(
+    mut incoming: RegistryGrant,
+    current: Option<&RegistryGrant>,
+) -> RegistryGrant {
+    if let Some(current) = current.filter(|current| current.approval == incoming.approval) {
+        incoming.status_expires_at = match (current.status_expires_at, incoming.status_expires_at) {
+            (Some(kept), Some(new)) => Some(kept.max(new)),
+            (kept, new) => kept.or(new),
+        };
+    }
+    incoming
 }
 
 fn registry_tombstone(grant: &RegistryGrant) -> Result<Vec<u8>> {
@@ -2065,9 +2175,12 @@ mod commit_tests {
 
     impl Clock for FixedClock {
         fn now_millis(&self) -> u64 {
-            1_000_000
+            NOW * 1000
         }
     }
+
+    /// The store clock of these tests, in seconds: `FixedClock` reads it as milliseconds.
+    const NOW: u64 = 1_000;
 
     fn open(root: &Path) -> PluginStore {
         PluginStore::open_with_clock(root, "binding-a", KEY, Box::new(FixedClock)).expect("open")
@@ -2391,6 +2504,7 @@ mod commit_tests {
             signer: "c".repeat(64),
             generation: 1,
             revoked: false,
+            status_expires_at: Some(NOW + 3_000),
         });
         store.commit_record(ID, &record, &mut index).unwrap();
         fs::write(
@@ -2893,6 +3007,274 @@ mod commit_tests {
             store.approval(ID).is_err(),
             "a developer-folder record with a signer matches neither provenance, so it is not proof"
         );
+    }
+
+    /// A registry install of `ID` verified at `NOW` (seconds), whose status runs until `expires`. The
+    /// store's clock is `FixedClock`, so the install and the test agree on the time.
+    /// The signing material of a registry release the store tests install.
+    struct Release {
+        signing: p256::ecdsa::SigningKey,
+        key: peppy_plugin_signature::PublisherKey,
+        approval: peppy_plugin_signature::registry::SignedReleaseApproval,
+    }
+
+    fn registry_store(root: &Path, freshness: &Freshness, expires: u64) -> (PluginStore, Release) {
+        use p256::ecdsa::{Signature, SigningKey, signature::hazmat::PrehashSigner};
+        use p256::elliptic_curve::Generate;
+        use p256::pkcs8::{EncodePublicKey, LineEnding};
+        use peppy_plugin_signature::PublisherKey;
+        use peppy_plugin_signature::registry::{
+            ReleaseApproval, ReleaseStatus, SignedReleaseApproval, SignedReleaseStatus,
+        };
+        use sha2::{Digest, Sha256};
+        use std::io::{Cursor, Write};
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("peppy-plugin.json", options).unwrap();
+        write!(
+            zip,
+            "{}",
+            json!({
+                "id": ID, "name": "Notes", "version": "1.2.3", "apiVersion": 1,
+                "main": "main.js", "permissions": ["storage"], "origins": [],
+                "contributes": { "views": [{ "id": "inbox", "title": "Inbox" }] }
+            })
+        )
+        .unwrap();
+        zip.start_file("main.js", options).unwrap();
+        zip.write_all(b"export default {}").unwrap();
+        let bytes = zip.finish().unwrap().into_inner();
+        let signing = SigningKey::generate();
+        let pem = signing
+            .verifying_key()
+            .to_public_key_pem(LineEnding::LF)
+            .unwrap();
+        let key = PublisherKey::from_pem(&pem).unwrap();
+        let sign = |digest: [u8; 32]| {
+            let signature: Signature = signing.sign_prehash(&digest).unwrap();
+            base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                signature.to_der().as_bytes(),
+            )
+        };
+        let approval = ReleaseApproval {
+            plugin_id: ID.into(),
+            version: "1.2.3".into(),
+            archive_sha256: hex::encode(Sha256::digest(&bytes)),
+            archive_size: bytes.len() as u64,
+            source_repo_id: 42,
+            source_commit: "a".repeat(40),
+            serial: 7,
+        };
+        let status = ReleaseStatus {
+            serial: approval.serial,
+            archive_sha256: approval.archive_sha256.clone(),
+            generation: 3,
+            published: true,
+            issued_at: NOW - 100,
+            expires_at: expires,
+        };
+        let approval = SignedReleaseApproval {
+            signature: sign(approval.digest().unwrap()),
+            approval,
+        };
+        let status = SignedReleaseStatus {
+            signature: sign(status.digest().unwrap()),
+            status,
+        };
+        let verified = crate::registry::verify_registry_package(
+            &bytes,
+            &approval.approval,
+            &approval,
+            &status,
+            &key,
+            NOW,
+            0,
+        )
+        .unwrap();
+        let mut store = PluginStore::open_protected_with_clock(
+            root,
+            "binding-a",
+            KEY,
+            Box::new(freshness.clone()),
+            Box::new(FixedClock),
+        )
+        .unwrap();
+        let preview = store.preview_registry_package(verified, &key).unwrap();
+        store.install(&preview.preview_id).unwrap();
+        (
+            store,
+            Release {
+                signing,
+                key,
+                approval,
+            },
+        )
+    }
+
+    /// A status of the release, signed with its key.
+    fn signed_status(
+        release: &Release,
+        generation: u64,
+        issued_at: u64,
+        expires_at: u64,
+    ) -> peppy_plugin_signature::registry::SignedReleaseStatus {
+        use p256::ecdsa::{Signature, signature::hazmat::PrehashSigner};
+        use peppy_plugin_signature::registry::{ReleaseStatus, SignedReleaseStatus};
+        let approval = &release.approval.approval;
+        let status = ReleaseStatus {
+            serial: approval.serial,
+            archive_sha256: approval.archive_sha256.clone(),
+            generation,
+            published: true,
+            issued_at,
+            expires_at,
+        };
+        let signature: Signature = release
+            .signing
+            .sign_prehash(&status.digest().unwrap())
+            .unwrap();
+        SignedReleaseStatus {
+            signature: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                signature.to_der().as_bytes(),
+            ),
+            status,
+        }
+    }
+
+    /// The index record of `ID`, edited by `edit` and sealed again, with its anchor moved to match.
+    fn reseal_registry_record(
+        root: &Path,
+        store: &PluginStore,
+        freshness: &Freshness,
+        edit: impl FnOnce(&mut crate::grant::Record),
+    ) {
+        let mut index: serde_json::Value =
+            serde_json::from_slice(&fs::read(index_file(root)).unwrap()).unwrap();
+        let mut record: crate::grant::Record =
+            serde_json::from_value(index["plugins"][ID].clone()).unwrap();
+        edit(&mut record);
+        let sealed = store.auth.seal_record(&record);
+        let mac = sealed.mac.clone().unwrap();
+        freshness
+            .0
+            .lock()
+            .unwrap()
+            .insert(ID.to_owned(), format!("registry:{mac}").into_bytes());
+        index["plugins"][ID] = serde_json::to_value(&sealed).unwrap();
+        fs::write(index_file(root), index.to_string()).unwrap();
+    }
+
+    #[test]
+    fn a_registry_record_without_a_recorded_expiry_is_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        let freshness = Freshness::default();
+        let (store, _) = registry_store(root.path(), &freshness, NOW + 3_000);
+        assert!(matches!(
+            store.approval(ID).unwrap(),
+            super::Approval::Approved {
+                status_expires_at: Some(_),
+                ..
+            }
+        ));
+        reseal_registry_record(root.path(), &store, &freshness, |record| {
+            record.registry.as_mut().unwrap().status_expires_at = None;
+        });
+        assert!(
+            store.approval(ID).is_err(),
+            "no evidence either way when the expiry was never recorded"
+        );
+    }
+
+    #[test]
+    fn a_pre_change_registry_grant_parses_seals_and_authenticates() {
+        // The grant as it serialized before `status_expires_at` existed.
+        let legacy = r#"{"approval":{"plugin_id":"com.example.notes","version":"1.2.3","archive_sha256":"00","archive_size":1,"source_repo_id":42,"source_commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","serial":7},"signer":"s","generation":3,"revoked":false}"#;
+        let grant: RegistryGrant = serde_json::from_str(legacy).unwrap();
+        assert_eq!(grant.status_expires_at, None);
+        assert!(
+            !serde_json::to_string(&grant)
+                .unwrap()
+                .contains("status_expires_at"),
+            "an absent expiry serializes exactly as before, so old MACs still verify"
+        );
+        let root = tempfile::tempdir().unwrap();
+        let freshness = Freshness::default();
+        let (store, _) = registry_store(root.path(), &freshness, NOW + 3_000);
+        reseal_registry_record(root.path(), &store, &freshness, |record| {
+            record.registry.as_mut().unwrap().status_expires_at = None;
+        });
+        let index: serde_json::Value =
+            serde_json::from_slice(&fs::read(index_file(root.path())).unwrap()).unwrap();
+        let record: crate::grant::Record =
+            serde_json::from_value(index["plugins"][ID].clone()).unwrap();
+        assert!(store.auth.record_is_authentic(&record));
+    }
+
+    #[test]
+    fn an_interrupted_expiry_only_renewal_is_unknown_until_recovery_then_approved() {
+        let root = tempfile::tempdir().unwrap();
+        let freshness = Freshness::default();
+        let (mut store, release) = registry_store(root.path(), &freshness, NOW + 3_000);
+        // Same generation, later expiry: only the expiry raise writes a successor.
+        let renewed = signed_status(&release, 3, NOW - 100, NOW + 6_000);
+        FAIL_AT.with(|armed| armed.set(Some(Step::AnchorWritten)));
+        assert!(store.load_registry(ID, &renewed, &release.key).is_err());
+        assert!(
+            store.approval(ID).is_err(),
+            "the anchor moved and the index did not: unknown before recovery"
+        );
+        drop(store);
+        let reopened = PluginStore::open_protected_with_clock(
+            root.path(),
+            "binding-a",
+            KEY,
+            Box::new(freshness.clone()),
+            Box::new(FixedClock),
+        )
+        .unwrap();
+        match reopened.approval(ID).unwrap() {
+            super::Approval::Approved {
+                status_expires_at, ..
+            } => assert_eq!(status_expires_at, Some(NOW + 6_000)),
+            other => panic!("expected the recovered later expiry, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_grant_without_an_expiry_serializes_to_the_pre_change_bytes() {
+        // The bytes the grant serialized to before `status_expires_at` existed, field for field.
+        let before = r#"{"approval":{"plugin_id":"com.example.notes","version":"1.2.3","archive_sha256":"00","archive_size":1,"source_repo_id":42,"source_commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","serial":7},"signer":"s","generation":3,"revoked":false}"#;
+        let grant: RegistryGrant = serde_json::from_str(before).unwrap();
+        assert_eq!(serde_json::to_string(&grant).unwrap(), before);
+    }
+
+    /// A record sealed by the format before `status_expires_at` existed, as the store wrote it under
+    /// `KEY` and binding `binding-a`. It is verified as it is, never resealed.
+    #[test]
+    fn a_pre_change_sealed_record_verifies_without_resealing() {
+        const PRE_CHANGE: &str = r#"{"contributions":["views:inbox"],"enabled":true,"installId":"66ce0fda9c525c223b7ffb784edc1e83","installedAt":"1970-01-01T00:16:40.000Z","mac":"f01a863f71dcb119d5af297ae99361734ad158277e07d65eb16f9fcd6908e812","origins":[],"permissions":["storage"],"pluginId":"com.example.notes","recordVersion":1,"registry":{"approval":{"archive_sha256":"7f226c447ad991e70bd90e13216f00f813b21c6854ba00ed847ebb43e6fb63de","archive_size":376,"plugin_id":"com.example.notes","serial":7,"source_commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","source_repo_id":42,"version":"1.2.3"},"generation":3,"revoked":false,"signer":"fafa69babda0a7efa46ef3a3e42bd72d114857953c066c38c22d5f31a240d330"},"schema":1,"treeHash":"53210d5ba0b6481c971a9187c6e185c917279e87d6bc510e94a57797086c794c","updatedAt":"1970-01-01T00:16:40.000Z","version":"1.2.3"}"#;
+        let root = tempfile::tempdir().unwrap();
+        let store = open(root.path());
+        let record: crate::grant::Record = serde_json::from_str(PRE_CHANGE).unwrap();
+        assert_eq!(record.registry.as_ref().unwrap().status_expires_at, None);
+        assert!(store.auth.record_is_authentic(&record));
+    }
+
+    #[test]
+    fn batch_lists_authenticated_registry_expiries_only() {
+        let root = tempfile::tempdir().unwrap();
+        let freshness = Freshness::default();
+        let (store, _) = registry_store(root.path(), &freshness, NOW + 3_000);
+        let batch = store.batch(&[]).unwrap();
+        assert_eq!(batch.registry_expiries, vec![(ID.to_owned(), NOW + 3_000)]);
+        // A record that fails authentication contributes nothing: this list schedules, never proves.
+        let mut index: serde_json::Value =
+            serde_json::from_slice(&fs::read(index_file(root.path())).unwrap()).unwrap();
+        index["plugins"][ID]["enabled"] = json!(false);
+        fs::write(index_file(root.path()), index.to_string()).unwrap();
+        assert!(store.batch(&[]).unwrap().registry_expiries.is_empty());
     }
 
     #[test]

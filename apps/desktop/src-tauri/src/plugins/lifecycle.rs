@@ -29,8 +29,9 @@ use peppy_plugin_api::{
 };
 use peppy_plugin_api::{InstallKind, InstallLink, PluginSource, PluginUpdate};
 use peppy_plugin_package::{
-    iso_utc, Approval, GitHubLink, GrantFreshness, InstallSource, InstalledEntry,
+    iso_utc, Approval, Clock, GitHubLink, GrantFreshness, InstallSource, InstalledEntry,
     InstalledProvenance, PackageError, PackageFile, PluginLink, PluginStore, RegistryBatch,
+    SystemClock,
 };
 use peppy_plugin_runtime::{PluginSandbox, RuntimeFailure, SandboxSpec};
 use sha2::{Digest, Sha256};
@@ -465,6 +466,19 @@ struct HostState {
     /// Test seam: the phone-rules vault, in place of the live session.
     #[cfg(test)]
     test_phone: Option<Arc<dyn PhoneRulesPort>>,
+    /// Test seam: the clock the package store judges time with, in place of the system clock.
+    #[cfg(test)]
+    test_clock: Option<Arc<dyn Clock>>,
+    /// The earliest time a registry install's rules are owed a recheck: the end of the grace period
+    /// after its status lapsed, or after its recorded expiry. Set by a complete sweep, and read by the
+    /// entry points that already reconcile, so no timer is needed.
+    phone_recheck_at: Option<u64>,
+    /// Developer plugins this host stopped from its own runtime record (`Slot::Running` with the developer
+    /// flag) at a switch-off, whose gates are still owed a drain. Trusted: it is the host's own record, not
+    /// the registry. Added at a switch-off, removed by a sweep that finds the id settled. Teardown does not
+    /// clear it, so a rebuilt host still drains these ids. Invariant: non-empty only while developer
+    /// folders are off, since a switch-on refuses while it is non-empty.
+    developer_drain: BTreeSet<String>,
     /// Counts teardowns. An admission or ticket is valid only for the generation it captured.
     generation: u64,
     developer_folders: bool,
@@ -553,6 +567,70 @@ impl Drop for RenderAgain<'_> {
     fn drop(&mut self) {
         self.broker
             .set_phase(self.running.instance, CallPhase::Render);
+    }
+}
+
+/// How long a registry install keeps its phone rules after its recorded status expiry, after which the
+/// host treats it as having no authority and withdraws them. The plugin can set them again once it runs.
+const REGISTRY_STATUS_GRACE_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// Test-only wrapper that lets the test seam's shared clock stand in for the store's boxed clock.
+#[cfg(test)]
+struct SharedClock(Arc<dyn Clock>);
+
+#[cfg(test)]
+impl Clock for SharedClock {
+    fn now_millis(&self) -> u64 {
+        self.0.now_millis()
+    }
+}
+
+/// When the rules a registry install keeps are owed a recheck: the end of its grace period after the
+/// recorded status expiry. Only registry installs have one.
+fn rules_deadline(answer: &Result<Approval, PackageError>) -> Option<u64> {
+    match answer {
+        Ok(Approval::Approved {
+            status_expires_at, ..
+        }) => status_expires_at
+            .map(|expires_at| expires_at.saturating_add(REGISTRY_STATUS_GRACE_SECS)),
+        Ok(Approval::Lapsed { expired_at, .. }) => {
+            Some(expired_at.saturating_add(REGISTRY_STATUS_GRACE_SECS))
+        }
+        Ok(Approval::NotInstalled | Approval::NotApproved) | Err(_) => None,
+    }
+}
+
+/// The phone-rules authority a store answer gives at time `now` (Unix seconds). Every answer is matched
+/// without a wildcard, so a new answer is a compile error here.
+fn authority_at(
+    answer: Result<Approval, PackageError>,
+    developer_folders: bool,
+    now: u64,
+) -> Result<Option<Grants>, ()> {
+    match answer {
+        Ok(Approval::Approved {
+            manifest,
+            provenance,
+            ..
+        }) => {
+            if provenance == InstalledProvenance::DeveloperFolder && !developer_folders {
+                Ok(None)
+            } else {
+                Ok(Some(manifest.permissions))
+            }
+        }
+        Ok(Approval::Lapsed {
+            manifest,
+            expired_at,
+        }) => {
+            if now < expired_at.saturating_add(REGISTRY_STATUS_GRACE_SECS) {
+                Ok(Some(manifest.permissions))
+            } else {
+                Ok(None)
+            }
+        }
+        Ok(Approval::NotInstalled | Approval::NotApproved) => Ok(None),
+        Err(_) => Err(()),
     }
 }
 
@@ -1039,6 +1117,12 @@ impl Host {
         self.lock().test_phone = Some(port);
     }
 
+    /// Test seam: the clock the package store opens with. Set it before the host first opens its store.
+    #[cfg(test)]
+    pub(crate) fn set_test_clock(&self, clock: Arc<dyn Clock>) {
+        self.lock().test_clock = Some(clock);
+    }
+
     #[cfg(test)]
     pub(crate) fn loaded_count(&self) -> usize {
         self.lock()
@@ -1217,7 +1301,8 @@ impl Host {
             // Every check runs against the switch still off. A row a developer plugin holds now is a debt
             // of that state, so a known debt is withdrawn first; a withdrawal that fails refuses.
             let enabled = state.developer_regrant_preflight()?;
-            // The flag is published last. Nothing fallible runs after this line.
+            // The flag is published only after the preflight succeeded. Loading and starting the plugins
+            // afterwards cannot refuse the switch.
             state.developer_folders = true;
             for id in enabled {
                 let loads = state
@@ -1252,11 +1337,13 @@ impl Host {
                         .then_some(id.clone())
                 })
                 .collect();
-            // Every developer-folder plugin loses its authority at once. Their instances retire here, and
-            // reconciliation is armed before any withdrawal, so each set is settled under its gate.
+            // Every developer-folder plugin loses its authority at once. The running ones are trusted: they
+            // are recorded for a drain and stopped here. Reconciliation is armed before any withdrawal, so
+            // each set is settled under its gate.
+            state.developer_drain.extend(running.iter().cloned());
             state.phone_due = true;
-            for id in running {
-                state.stop(&id);
+            for id in &running {
+                state.stop(id);
             }
             state.reconcile_phone();
             Ok(false)
@@ -2486,11 +2573,12 @@ impl HostState {
             secrets: Arc::clone(&activation.secrets),
             binding: binding.clone(),
         };
-        let store = PluginStore::open_protected(
+        let store = PluginStore::open_protected_with_clock(
             &activation.plugins_root,
             &binding,
             grant,
             Box::new(freshness),
+            self.store_clock(),
         )
         .map_err(package_error)?;
         self.session = Some(Arc::downgrade(&activation.session));
@@ -2618,20 +2706,22 @@ impl HostState {
     /// provenance of the record it was verified from. Switching developer folders off
     /// de-authorizes every developer-folder plugin, whatever the registry says.
     fn grants_for(&self, answer: Result<Approval, PackageError>) -> Result<Option<Grants>, ()> {
-        match answer {
-            Ok(Approval::Approved {
-                manifest,
-                provenance,
-            }) => {
-                if provenance == InstalledProvenance::DeveloperFolder && !self.developer_folders {
-                    Ok(None)
-                } else {
-                    Ok(Some(manifest.permissions))
-                }
-            }
-            Ok(_) => Ok(None),
-            Err(_) => Err(()),
+        let now = self.store_ref().map_err(|_| ())?.now_secs();
+        authority_at(answer, self.developer_folders, now)
+    }
+
+    /// The clock the package store judges time with: the system clock, or the test seam.
+    #[cfg(test)]
+    fn store_clock(&self) -> Box<dyn Clock> {
+        match &self.test_clock {
+            Some(clock) => Box::new(SharedClock(Arc::clone(clock))),
+            None => Box::new(SystemClock),
         }
+    }
+
+    #[cfg(not(test))]
+    fn store_clock(&self) -> Box<dyn Clock> {
+        Box::new(SystemClock)
     }
 
     /// Settles `plugin_id` against the registry's current state, under its gate. A failure is recorded.
@@ -2659,6 +2749,10 @@ impl HostState {
     /// start once the flag is published.
     fn developer_regrant_preflight(&mut self) -> BridgeResult<Vec<String>> {
         let enabled = self.enabled_ids()?;
+        // A trusted drain still owed means a developer plugin may yet hold a write: nothing may be published.
+        if !self.developer_drain.is_empty() {
+            return Err(phone_rules_pending());
+        }
         let session = self
             .session
             .as_ref()
@@ -2758,55 +2852,145 @@ impl HostState {
     /// cleared only when a whole pass completes without error, so a failure, or a panic midway, leaves
     /// reconciliation due.
     fn reconcile_phone(&mut self) {
-        if !self.phone_due {
+        if !self.phone_due && !self.recheck_is_due() {
             return;
         }
+        // A deadline-triggered attempt owes a settlement before its first fallible read.
+        self.phone_due = true;
         let Some(session) = self.session.as_ref().and_then(Weak::upgrade) else {
             return;
         };
         let port = self.phone_port(&session);
-        // The owners of live rows, when the phone can say which they are. A failed scan keeps the pass
-        // due, but the developer drain below does not depend on the rows, so it still runs.
-        let written = port.written();
-        let owners: BTreeSet<String> = written
-            .as_ref()
-            .map(|rows| rows.iter().map(|(_, owner)| owner.clone()).collect())
-            .unwrap_or_default();
+        // Trusted drain. The developer plugins this host stopped from its own runtime record are drained
+        // before any registry read, so an unreadable index cannot skip them.
+        let trusted: Vec<String> = self.developer_drain.iter().cloned().collect();
+        for plugin_id in &trusted {
+            self.retire_trusted(plugin_id);
+            self.drain_gate(plugin_id);
+        }
+        // The live rows. A failed read leaves the pass due, and the trusted ids stay pending.
+        let rows = match port.written() {
+            Ok(rows) => rows,
+            Err(_) => {
+                self.record_phone_failure();
+                return;
+            }
+        };
+        let owners: BTreeSet<String> = rows.into_iter().map(|(_, owner)| owner).collect();
         let owner_refs: Vec<&str> = owners.iter().map(String::as_str).collect();
+        // The single registry read of the pass.
         let Ok(batch) = self.registry_batch(&owner_refs) else {
             self.record_phone_failure();
             return;
         };
-        let mut settled = written.is_ok();
-        // While developer folders are off, every developer-folder plugin is drained, whether or not it
-        // holds rows yet. Its instances retire first, then it settles under its gate, so a write that
-        // is already inside that gate finishes before the sweep reads the phone.
-        let drained: Vec<String> = if self.developer_folders {
+        let now = self.store_ref().map(|store| store.now_secs()).unwrap_or(0);
+        // Unverified developer markers only name candidates to drain. A candidate's lease is cancelled when
+        // it runs no instance, and its gate is taken through its strict settlement. A running instance is
+        // never stopped on a marker; only the trusted record above stops one.
+        let candidates: Vec<String> = if self.developer_folders {
             Vec::new()
         } else {
-            batch.developer_folders
+            batch
+                .developer_folders
+                .iter()
+                .filter(|id| !owners.contains(*id) && !trusted.contains(*id))
+                .cloned()
+                .collect()
         };
-        for plugin_id in &drained {
-            self.stop(plugin_id);
-            if let Some(broker) = &self.broker {
-                broker.retire_plugin(plugin_id);
+        for plugin_id in &candidates {
+            if !matches!(self.slots.get(plugin_id), Some(Slot::Running(_))) {
+                if let Some(broker) = &self.broker {
+                    broker.retire_plugin(plugin_id);
+                }
             }
         }
+        // The candidates' strict answers: the second and last registry read of the pass.
+        let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+        let candidate_answers = if candidates.is_empty() {
+            Some(Vec::new())
+        } else {
+            self.registry_batch(&candidate_refs)
+                .ok()
+                .map(|batch| batch.answers)
+        };
+        let mut settled = candidate_answers.is_some();
+        let mut recheck: Option<u64> = None;
+        let mut unsettled_trusted: BTreeSet<String> = BTreeSet::new();
+        // The owners, each against its strict answer. The earliest recheck among the installs this sweep
+        // keeps rules for.
         for (plugin_id, answer) in owners.iter().zip(batch.answers) {
-            settled &= self
-                .settle_granted(port.as_ref(), plugin_id, self.grants_for(answer))
-                .is_ok();
+            let deadline = rules_deadline(&answer);
+            let granted = self.grants_for(answer);
+            if matches!(granted, Ok(Some(_))) {
+                if let Some(deadline) = deadline {
+                    recheck = Some(recheck.map_or(deadline, |at| at.min(deadline)));
+                }
+            }
+            if self
+                .settle_granted(port.as_ref(), plugin_id, granted)
+                .is_err()
+            {
+                settled = false;
+                if trusted.contains(plugin_id) {
+                    unsettled_trusted.insert(plugin_id.clone());
+                }
+            }
         }
-        for plugin_id in drained.iter().filter(|id| !owners.contains(*id)) {
-            settled &= self
-                .settle_granted(port.as_ref(), plugin_id, Ok(None))
-                .is_ok();
+        // The candidates, each against its strict answer like an owner. An unknown answer withdraws nothing.
+        if let Some(answers) = candidate_answers {
+            for (plugin_id, answer) in candidates.iter().zip(answers) {
+                settled &= self
+                    .settle_granted(port.as_ref(), plugin_id, self.grants_for(answer))
+                    .is_ok();
+            }
         }
+        // Registry installs with no rules on a phone schedule their future deadline. The list only schedules:
+        // a deadline already passed is ignored, so an empty vault cannot re-arm a sweep at every entry point.
+        for (plugin_id, expires_at) in &batch.registry_expiries {
+            if owners.contains(plugin_id) {
+                continue;
+            }
+            let deadline = expires_at.saturating_add(REGISTRY_STATUS_GRACE_SECS);
+            if deadline > now {
+                recheck = Some(recheck.map_or(deadline, |at| at.min(deadline)));
+            }
+        }
+        // A trusted id that held no set after the drain owes nothing. An owner that did not settle stays pending.
+        self.developer_drain
+            .retain(|plugin_id| unsettled_trusted.contains(plugin_id));
         self.phone_due = !settled;
         if settled {
+            self.phone_recheck_at = recheck;
             self.phone_sweep_completed();
         } else {
             self.record_phone_failure();
+        }
+    }
+
+    /// Retires a developer plugin the host stopped from its own runtime record: its slot when it runs as a
+    /// developer folder, and every broker instance of it, whatever its slot says.
+    fn retire_trusted(&mut self, plugin_id: &str) {
+        if matches!(self.slots.get(plugin_id), Some(Slot::Running(running)) if running.developer) {
+            self.stop(plugin_id);
+        }
+        if let Some(broker) = &self.broker {
+            broker.retire_plugin(plugin_id);
+        }
+    }
+
+    /// Takes `plugin_id`'s phone-write gate, so a write already inside it finishes before the caller reads
+    /// the phone. The settling point is reported first, as for every settlement.
+    fn drain_gate(&self, plugin_id: &str) {
+        self.pause(Point::Settling);
+        self.phone_gates.serialize(plugin_id, || ());
+    }
+
+    /// Whether the recorded recheck time has passed, read from the store's clock. Without a store or
+    /// a recorded time there is nothing due.
+    fn recheck_is_due(&self) -> bool {
+        match (self.phone_recheck_at, self.store_ref()) {
+            (Some(at), Ok(store)) => store.now_secs() >= at,
+            _ => false,
         }
     }
 
@@ -3301,6 +3485,7 @@ peppy.register({
         /// Live sets by gateway and plugin. `None` is a set this desktop cannot decode.
         live: Mutex<Vec<(String, String, Option<peppy_phone_rules::RuleSet>)>>,
         writes: Mutex<u32>,
+        written_calls: Mutex<u32>,
         withdraw_everywhere_calls: Mutex<u32>,
         withdrawn: Mutex<Vec<(String, String)>>,
         failing: std::sync::atomic::AtomicBool,
@@ -3338,6 +3523,11 @@ peppy.register({
                 .lock()
                 .unwrap()
                 .push((gateway.to_owned(), plugin_id.to_owned(), None));
+        }
+
+        /// How many times a sweep has read the phone's live sets.
+        fn written_calls(&self) -> u32 {
+            *self.written_calls.lock().unwrap()
         }
 
         fn live_sets(&self) -> Vec<(String, String)> {
@@ -3506,6 +3696,7 @@ peppy.register({
         }
 
         fn written(&self) -> Result<Vec<(String, String)>, peppy_plugin_api::HostError> {
+            *self.written_calls.lock().unwrap() += 1;
             if self
                 .failing_written
                 .load(std::sync::atomic::Ordering::SeqCst)
@@ -3584,6 +3775,38 @@ peppy.register({
 
     fn broker_of(h: &Harness) -> Arc<Broker> {
         broker_of_host(&h.host)
+    }
+
+    fn plugin_ctx_for(id: &str, instance: u64) -> CallContext {
+        CallContext {
+            plugin_id: id.to_owned(),
+            ..plugin_ctx(instance)
+        }
+    }
+
+    /// The instance the slot of `id` runs, or `None` when the slot is absent or not running.
+    fn slot_instance(h: &Harness, id: &str) -> Option<u64> {
+        match h.host.lock().slots.get(id) {
+            Some(Slot::Running(running)) => Some(running.instance),
+            _ => None,
+        }
+    }
+
+    fn running_instance_for(h: &Harness, id: &str) -> u64 {
+        match h.host.lock().slots.get(id) {
+            Some(Slot::Running(running)) => running.instance,
+            Some(Slot::Stopped(_)) => panic!("the plugin is stopped"),
+            Some(Slot::Failed) => panic!("the plugin failed to start"),
+            None => panic!("the plugin has no slot"),
+        }
+    }
+
+    /// Edits one field of a plugin's index record without resealing it: the record stops authenticating.
+    fn unseal_index_field(h: &Harness, id: &str, field: &str, value: Value) {
+        let path = index_file(h);
+        let mut index: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        index["plugins"][id][field] = value;
+        std::fs::write(path, index.to_string()).unwrap();
     }
 
     fn plugin_ctx(instance: u64) -> CallContext {
@@ -4465,6 +4688,649 @@ peppy.register({
             h.host.lock().slots.get(signed),
             Some(Slot::Running(running)) if running.instance == signed_instance
         ));
+    }
+
+    /// The clock the registry tests set. The host's store reads it through `set_test_clock`.
+    #[derive(Clone)]
+    struct RegistryClock(Arc<std::sync::atomic::AtomicU64>);
+
+    impl RegistryClock {
+        fn at(secs: u64) -> Self {
+            Self(Arc::new(std::sync::atomic::AtomicU64::new(secs * 1000)))
+        }
+
+        fn set_secs(&self, secs: u64) {
+            self.0
+                .store(secs * 1000, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl Clock for RegistryClock {
+        fn now_millis(&self) -> u64 {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    const REG_ISSUED: u64 = 1_000_000;
+    const REG_EXPIRES: u64 = REG_ISSUED + 3_600;
+    /// The end of the grace period after `REG_EXPIRES`: the first time the host may withdraw.
+    const GRACE_DEADLINE: u64 = REG_EXPIRES + REGISTRY_STATUS_GRACE_SECS;
+
+    /// A harness whose store judges time with `clock`, with a phone vault and no plugin installed.
+    fn registry_phone_harness(clock: &RegistryClock) -> (Harness, Arc<Vault>) {
+        let h = harness();
+        let vault = Arc::new(Vault::with_gateway("gw-a"));
+        h.host.set_test_phone(vault.clone());
+        h.host.set_test_clock(Arc::new(clock.clone()));
+        (h, vault)
+    }
+
+    /// A registry release of `PLUGIN` signed with a deterministic test key.
+    struct RegistryRelease {
+        signing: p256::ecdsa::SigningKey,
+        key: peppy_plugin_signature::PublisherKey,
+        approval: peppy_plugin_signature::registry::SignedReleaseApproval,
+    }
+
+    fn sign_registry(signing: &p256::ecdsa::SigningKey, digest: [u8; 32]) -> String {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use p256::ecdsa::{signature::hazmat::PrehashSigner, Signature};
+        let signature: Signature = signing.sign_prehash(&digest).unwrap();
+        STANDARD.encode(signature.to_der().as_bytes())
+    }
+
+    fn registry_status(
+        signing: &p256::ecdsa::SigningKey,
+        approval: &peppy_plugin_signature::registry::ReleaseApproval,
+        generation: u64,
+        published: bool,
+        issued_at: u64,
+        expires_at: u64,
+    ) -> peppy_plugin_signature::registry::SignedReleaseStatus {
+        use peppy_plugin_signature::registry::{ReleaseStatus, SignedReleaseStatus};
+        let status = ReleaseStatus {
+            serial: approval.serial,
+            archive_sha256: approval.archive_sha256.clone(),
+            generation,
+            published,
+            issued_at,
+            expires_at,
+        };
+        SignedReleaseStatus {
+            signature: sign_registry(signing, status.digest().unwrap()),
+            status,
+        }
+    }
+
+    /// Installs `PLUGIN` from a registry release whose first status runs from `REG_ISSUED` to `expires`,
+    /// with `permissions`, through the store the host opened. Nothing else in the host runs it.
+    fn registry_install(
+        h: &Harness,
+        clock: &RegistryClock,
+        permissions: &str,
+        expires: u64,
+    ) -> RegistryRelease {
+        use p256::pkcs8::{EncodePublicKey, LineEnding};
+        use peppy_plugin_signature::registry::{ReleaseApproval, SignedReleaseApproval};
+        use sha2::{Digest, Sha256};
+        clock.set_secs(REG_ISSUED);
+        h.host.list(&h.activation).unwrap();
+        let manifest = format!(
+            r#"{{"id":"{PLUGIN}","name":"Race","version":"1.0.0","apiVersion":1,"main":"main.js","permissions":{permissions},"origins":[],"contributes":{{"views":[{{"id":"inbox","title":"Inbox"}}],"messageActions":[{{"id":"translate","title":"Translate"}}]}}}}"#
+        );
+        let bytes = plugin_zip_manifest(&manifest, MAIN_JS);
+        let signing = p256::ecdsa::SigningKey::from_bytes((&[11u8; 32]).into()).unwrap();
+        let pem = signing
+            .verifying_key()
+            .to_public_key_pem(LineEnding::LF)
+            .unwrap();
+        let key = peppy_plugin_signature::PublisherKey::from_pem(&pem).unwrap();
+        let release = ReleaseApproval {
+            plugin_id: PLUGIN.into(),
+            version: "1.0.0".into(),
+            archive_sha256: Sha256::digest(&bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+            archive_size: bytes.len() as u64,
+            source_repo_id: 42,
+            source_commit: "a".repeat(40),
+            serial: 7,
+        };
+        let approval = SignedReleaseApproval {
+            signature: sign_registry(&signing, release.digest().unwrap()),
+            approval: release,
+        };
+        let status = registry_status(&signing, &approval.approval, 3, true, REG_ISSUED, expires);
+        let verified = peppy_plugin_package::verify_registry_package(
+            &bytes,
+            &approval.approval,
+            &approval,
+            &status,
+            &key,
+            REG_ISSUED,
+            0,
+        )
+        .unwrap();
+        let mut state = h.host.lock();
+        let store = state.store_mut().unwrap();
+        let preview = store.preview_registry_package(verified, &key).unwrap();
+        store.install(&preview.preview_id).unwrap();
+        RegistryRelease {
+            signing,
+            key,
+            approval,
+        }
+    }
+
+    /// A manifest for the grace table, which only reads its permissions.
+    fn grace_manifest() -> peppy_plugin_api::PluginManifest {
+        serde_json::from_str(
+            r#"{"id":"com.example.race","name":"Race","version":"1.0.0","apiVersion":1,"main":"main.js","permissions":["phone:rules"],"origins":[],"contributes":{"views":[{"id":"inbox","title":"Inbox"}]}}"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn the_registry_grace_keeps_rules_until_the_grace_period_ends() {
+        let manifest = grace_manifest();
+        let lapsed = |expired_at| {
+            Ok(Approval::Lapsed {
+                manifest: Box::new(manifest.clone()),
+                expired_at,
+            })
+        };
+        let expired = REG_EXPIRES;
+        assert!(matches!(
+            authority_at(
+                lapsed(expired),
+                true,
+                expired + REGISTRY_STATUS_GRACE_SECS - 1
+            ),
+            Ok(Some(_))
+        ));
+        assert!(matches!(
+            authority_at(lapsed(expired), true, expired + REGISTRY_STATUS_GRACE_SECS),
+            Ok(None)
+        ));
+        // Near the top of the range the sum saturates instead of wrapping.
+        let high = u64::MAX - 10;
+        assert!(matches!(
+            authority_at(lapsed(high), true, u64::MAX - 1),
+            Ok(Some(_))
+        ));
+        assert!(matches!(
+            authority_at(lapsed(high), true, u64::MAX),
+            Ok(None)
+        ));
+        let current = Ok(Approval::Approved {
+            manifest: Box::new(manifest.clone()),
+            provenance: InstalledProvenance::Registry,
+            status_expires_at: Some(expired),
+        });
+        assert!(matches!(
+            authority_at(current, true, expired - 1),
+            Ok(Some(_))
+        ));
+        assert!(matches!(
+            authority_at(Ok(Approval::NotApproved), true, expired),
+            Ok(None)
+        ));
+        assert!(matches!(
+            authority_at(Err(PackageError::NotApproved), true, expired),
+            Err(())
+        ));
+    }
+
+    #[test]
+    fn a_lapsed_registry_plugin_inside_the_grace_keeps_its_rules_and_sets_a_recheck_time() {
+        let clock = RegistryClock::at(REG_ISSUED);
+        let (h, vault) = registry_phone_harness(&clock);
+        registry_install(&h, &clock, r#"["phone:rules"]"#, REG_EXPIRES);
+        vault.seed("gw-a", PLUGIN, night_set());
+        clock.set_secs(REG_EXPIRES + 10);
+        h.host.lock().phone_due = true;
+        h.host.list(&h.activation).unwrap();
+        assert_eq!(
+            vault.live_sets(),
+            vec![("gw-a".to_owned(), PLUGIN.to_owned())],
+            "kept inside the grace period"
+        );
+        assert_eq!(h.host.lock().phone_recheck_at, Some(GRACE_DEADLINE));
+        assert!(
+            !h.host.lock().phone_failed,
+            "a lapse inside the grace is not a failure"
+        );
+        assert!(!h.host.lock().phone_due);
+    }
+
+    #[test]
+    fn the_next_plugin_list_read_past_the_grace_withdraws_a_lapsed_plugins_rules() {
+        let clock = RegistryClock::at(REG_ISSUED);
+        let (h, vault) = registry_phone_harness(&clock);
+        registry_install(&h, &clock, r#"["phone:rules"]"#, REG_EXPIRES);
+        vault.seed("gw-a", PLUGIN, night_set());
+        clock.set_secs(REG_EXPIRES + 10);
+        h.host.lock().phone_due = true;
+        h.host.list(&h.activation).unwrap();
+        clock.set_secs(GRACE_DEADLINE);
+        // No flag is set: the recorded deadline alone makes the sweep due.
+        h.host.list(&h.activation).unwrap();
+        assert!(
+            vault.live_sets().is_empty(),
+            "withdrawn once the grace ends"
+        );
+        assert_eq!(h.host.lock().phone_recheck_at, None);
+    }
+
+    #[test]
+    fn a_lifecycle_mutation_on_another_plugin_past_the_grace_withdraws_a_lapsed_plugins_rules() {
+        let clock = RegistryClock::at(REG_ISSUED);
+        let (h, vault) = registry_phone_harness(&clock);
+        registry_install(&h, &clock, r#"["phone:rules"]"#, REG_EXPIRES);
+        vault.seed("gw-a", PLUGIN, night_set());
+        clock.set_secs(REG_EXPIRES + 10);
+        h.host.lock().phone_due = true;
+        h.host.list(&h.activation).unwrap();
+        // An unrelated signed plugin; its own mutation settles only itself.
+        let other = "com.example.signed";
+        h.host
+            .commit_install(approved_package_for(
+                &h,
+                other,
+                "1.0.0",
+                MAIN_JS,
+                r#"["phone:rules"]"#,
+            ))
+            .unwrap();
+        clock.set_secs(GRACE_DEADLINE);
+        h.host
+            .set_enabled(&h.activation, other, false)
+            .expect("an unrelated mutation runs");
+        assert!(
+            vault.live_sets().is_empty(),
+            "the guarded sweep of an unrelated mutation withdraws the lapsed rules"
+        );
+    }
+
+    #[test]
+    fn a_renewed_status_before_the_deadline_moves_the_recheck_later_and_withdraws_nothing() {
+        let clock = RegistryClock::at(REG_ISSUED);
+        let (h, vault) = registry_phone_harness(&clock);
+        let release = registry_install(&h, &clock, r#"["phone:rules"]"#, REG_EXPIRES);
+        vault.seed("gw-a", PLUGIN, night_set());
+        clock.set_secs(REG_EXPIRES - 100);
+        h.host.lock().phone_due = true;
+        h.host.list(&h.activation).unwrap();
+        assert_eq!(h.host.lock().phone_recheck_at, Some(GRACE_DEADLINE));
+        // A status under the 24-hour lifetime limit, renewed before the old expiry.
+        let renewed_expires = REG_EXPIRES - 100 + 86_000;
+        let renewed = registry_status(
+            &release.signing,
+            &release.approval.approval,
+            4,
+            true,
+            REG_EXPIRES - 100,
+            renewed_expires,
+        );
+        {
+            let mut state = h.host.lock();
+            state
+                .store_mut()
+                .unwrap()
+                .load_registry(PLUGIN, &renewed, &release.key)
+                .unwrap();
+        }
+        // The old deadline passes. The renewed install is lapsed but still inside its own grace.
+        clock.set_secs(GRACE_DEADLINE);
+        h.host.list(&h.activation).unwrap();
+        assert_eq!(
+            vault.live_sets(),
+            vec![("gw-a".to_owned(), PLUGIN.to_owned())],
+            "nothing is withdrawn at the old deadline"
+        );
+        assert_eq!(
+            h.host.lock().phone_recheck_at,
+            Some(renewed_expires + REGISTRY_STATUS_GRACE_SECS),
+            "the recheck moves to the renewed status's grace end"
+        );
+    }
+
+    #[test]
+    fn enabling_a_lapsed_plugin_past_the_grace_withdraws_first_and_then_proceeds() {
+        let clock = RegistryClock::at(REG_ISSUED);
+        let (h, vault) = registry_phone_harness(&clock);
+        registry_install(&h, &clock, r#"["phone:rules"]"#, REG_EXPIRES);
+        h.host.list(&h.activation).unwrap();
+        assert!(
+            !h.host.lock().phone_due,
+            "a clean due state before the regrant"
+        );
+        vault.seed("gw-a", PLUGIN, night_set());
+        clock.set_secs(GRACE_DEADLINE + 1);
+        // The precheck alone, before any store change: the lapsed rules are withdrawn first.
+        h.host
+            .lock()
+            .clear_before_regrant(PLUGIN)
+            .expect("the precheck withdraws the known debt");
+        assert_eq!(
+            vault.withdrawn(),
+            vec![("gw-a".to_owned(), PLUGIN.to_owned())],
+            "withdrawn by the precheck"
+        );
+        assert!(vault.live_sets().is_empty());
+        h.host
+            .set_enabled(&h.activation, PLUGIN, true)
+            .expect("the regrant then proceeds");
+    }
+
+    #[test]
+    fn enabling_a_lapsed_plugin_inside_the_grace_keeps_its_rules() {
+        let clock = RegistryClock::at(REG_ISSUED);
+        let (h, vault) = registry_phone_harness(&clock);
+        registry_install(&h, &clock, r#"["phone:rules"]"#, REG_EXPIRES);
+        vault.seed("gw-a", PLUGIN, night_set());
+        clock.set_secs(REG_EXPIRES + 10);
+        // Lapsed but inside the grace: the regrant keeps the live rules.
+        h.host
+            .set_enabled(&h.activation, PLUGIN, true)
+            .expect("enabling inside the grace proceeds");
+        assert!(
+            vault.withdrawn().is_empty(),
+            "nothing is withdrawn inside the grace"
+        );
+        assert_eq!(
+            vault.live_sets(),
+            vec![("gw-a".to_owned(), PLUGIN.to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_failed_withdrawal_past_the_grace_refuses_the_regrant_and_leaves_reconciliation_due() {
+        let clock = RegistryClock::at(REG_ISSUED);
+        let (h, vault) = registry_phone_harness(&clock);
+        registry_install(&h, &clock, r#"["phone:rules"]"#, REG_EXPIRES);
+        vault.seed("gw-a", PLUGIN, night_set());
+        clock.set_secs(GRACE_DEADLINE + 1);
+        vault.set_failing(true);
+        let refused = h.host.set_enabled(&h.activation, PLUGIN, true);
+        assert_eq!(refused.unwrap_err().code, PHONE_RULES_PENDING);
+        assert!(h.host.lock().phone_due, "the owed withdrawal stays due");
+        assert_eq!(
+            vault.live_sets(),
+            vec![("gw-a".to_owned(), PLUGIN.to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_lapsed_plugin_without_rules_on_a_phone_schedules_its_future_deadline() {
+        let clock = RegistryClock::at(REG_ISSUED);
+        let (h, _vault) = registry_phone_harness(&clock);
+        registry_install(&h, &clock, r#"["phone:rules"]"#, REG_EXPIRES);
+        clock.set_secs(REG_EXPIRES + 10);
+        h.host.lock().phone_due = true;
+        h.host.list(&h.activation).unwrap();
+        assert_eq!(
+            h.host.lock().phone_recheck_at,
+            Some(GRACE_DEADLINE),
+            "a registry install with no rules still has a deadline the host must notice"
+        );
+        assert!(!h.host.lock().phone_failed);
+    }
+
+    /// C1: a developer marker the index cannot authenticate never stops a signed instance or withdraws.
+    #[test]
+    fn an_unverified_developer_marker_neither_stops_a_signed_instance_nor_withdraws_its_set() {
+        let (h, vault) = developer_phone_harness();
+        let signed = "com.example.signed";
+        h.host
+            .commit_install(approved_package_for(
+                &h,
+                signed,
+                "1.0.0",
+                MAIN_JS,
+                r#"["phone:rules"]"#,
+            ))
+            .unwrap();
+        // A fresh install does not start the plugin; a reload of an enabled, approved one does.
+        h.host.reload(&h.activation, signed).unwrap();
+        let instance = running_instance_for(&h, signed);
+        let broker = broker_of(&h);
+        broker.set_phase(instance, CallPhase::Action);
+        let (pause, handle) = pause_pair();
+        *vault.pause_next_write.lock().unwrap() = Some(pause);
+        let (writer_tx, writer_rx) = mpsc::channel();
+        let writer = Arc::clone(&broker);
+        thread::spawn(move || {
+            let _ = writer_tx.send(writer.call(
+                &plugin_ctx_for(signed, instance),
+                "phone.rules.set",
+                set_args(),
+            ));
+        });
+        handle
+            .admitted
+            .recv_timeout(HARNESS_TIMEOUT)
+            .expect("the signed plugin's first write was admitted");
+        unseal_index_field(&h, signed, "developerFolder", json!(true));
+        let settling = settling_latch(&h);
+        h.host.lock().phone_due = true;
+        let (done_tx, done_rx) = mpsc::channel();
+        let host = Arc::clone(&h.host);
+        let activation = h.activation.clone();
+        thread::spawn(move || {
+            let _ = done_tx.send(host.list(&activation).is_ok());
+        });
+        settling
+            .recv_timeout(HARNESS_TIMEOUT)
+            .expect("the sweep reached the signed plugin's gate");
+        handle.release.send(()).unwrap();
+        let _ = writer_rx
+            .recv_timeout(HARNESS_TIMEOUT)
+            .expect("the write finished");
+        assert!(done_rx
+            .recv_timeout(HARNESS_TIMEOUT)
+            .expect("the sweep finished"));
+        assert_eq!(
+            slot_instance(&h, signed),
+            Some(instance),
+            "the signed instance is still running, under the same instance"
+        );
+        assert_eq!(
+            vault.live_sets(),
+            vec![("gw-a".to_owned(), signed.to_owned())],
+            "the released write's set is still on the phone"
+        );
+        assert_eq!(vault.calls(), 0, "nothing was withdrawn");
+    }
+
+    /// C1 mirror: a pre-existing set under an unverifiable marker is kept and its instance not stopped.
+    #[test]
+    fn an_unverified_developer_marker_keeps_a_preexisting_set_and_the_instance() {
+        let (h, vault) = developer_phone_harness();
+        let signed = "com.example.signed";
+        h.host
+            .commit_install(approved_package_for(
+                &h,
+                signed,
+                "1.0.0",
+                MAIN_JS,
+                r#"["phone:rules"]"#,
+            ))
+            .unwrap();
+        // A fresh install does not start the plugin; a reload of an enabled, approved one does.
+        h.host.reload(&h.activation, signed).unwrap();
+        let instance = running_instance_for(&h, signed);
+        vault.seed("gw-a", signed, night_set());
+        unseal_index_field(&h, signed, "developerFolder", json!(true));
+        h.host.lock().phone_due = true;
+        h.host.list(&h.activation).unwrap();
+        assert_eq!(slot_instance(&h, signed), Some(instance), "not stopped");
+        assert_eq!(
+            vault.live_sets(),
+            vec![("gw-a".to_owned(), signed.to_owned())]
+        );
+        assert_eq!(vault.calls(), 0);
+    }
+
+    /// C2: a switch-off that stopped a developer plugin keeps its drain due while the index is missing.
+    #[test]
+    fn a_missing_index_keeps_a_switch_off_drain_due_until_the_index_returns() {
+        let (h, vault) = developer_phone_harness();
+        developer_install(&h, r#"["phone:rules","phone:sends","messages:read:all"]"#);
+        let instance = running_instance(&h);
+        let broker = broker_of(&h);
+        broker.set_phase(instance, CallPhase::Action);
+        let (pause, handle) = pause_pair();
+        *vault.pause_next_write.lock().unwrap() = Some(pause);
+        let (writer_tx, writer_rx) = mpsc::channel();
+        let writer = Arc::clone(&broker);
+        thread::spawn(move || {
+            let _ =
+                writer_tx.send(writer.call(&plugin_ctx(instance), "phone.rules.set", set_args()));
+        });
+        handle
+            .admitted
+            .recv_timeout(HARNESS_TIMEOUT)
+            .expect("the developer plugin's first write was admitted");
+        let path = index_file(&h);
+        let saved = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let settling = settling_latch(&h);
+        let (done_tx, done_rx) = mpsc::channel();
+        let host = Arc::clone(&h.host);
+        let activation = h.activation.clone();
+        thread::spawn(move || {
+            let _ = done_tx.send(host.disable_developer_folders(&activation).is_ok());
+        });
+        settling
+            .recv_timeout(HARNESS_TIMEOUT)
+            .expect("the switch-off reached the developer plugin's gate");
+        handle.release.send(()).unwrap();
+        let _ = writer_rx
+            .recv_timeout(HARNESS_TIMEOUT)
+            .expect("the write finished");
+        assert!(done_rx
+            .recv_timeout(HARNESS_TIMEOUT)
+            .expect("the switch-off finished"));
+        assert_eq!(
+            vault.live_sets().len(),
+            1,
+            "the released write landed, and nothing withdrew it while the registry was unreadable"
+        );
+        assert!(h.host.lock().phone_due, "the drain stays due");
+        assert!(
+            h.host.lock().phone_failed,
+            "the owed drain is recorded as a failure"
+        );
+        std::fs::write(&path, saved).unwrap();
+        h.host.list(&h.activation).unwrap();
+        assert!(
+            vault.live_sets().is_empty(),
+            "the next entry withdraws it once the index is back"
+        );
+        assert!(!h.host.lock().phone_due);
+    }
+
+    /// C3: a registry install with no rules yet still schedules its future deadline.
+    #[test]
+    fn a_registry_plugin_without_rules_schedules_its_future_deadline() {
+        let clock = RegistryClock::at(REG_ISSUED);
+        let (h, _vault) = registry_phone_harness(&clock);
+        registry_install(&h, &clock, r#"["phone:rules"]"#, REG_EXPIRES);
+        clock.set_secs(REG_ISSUED + 10);
+        h.host.lock().phone_due = true;
+        h.host.list(&h.activation).unwrap();
+        assert_eq!(h.host.lock().phone_recheck_at, Some(GRACE_DEADLINE));
+    }
+
+    /// C3: a first set written after the sweep is withdrawn once the deadline passes, with no mutation.
+    #[test]
+    fn a_first_set_written_after_the_scan_is_withdrawn_past_the_deadline_with_no_other_mutation() {
+        let clock = RegistryClock::at(REG_ISSUED);
+        let (h, vault) = registry_phone_harness(&clock);
+        registry_install(&h, &clock, r#"["phone:rules"]"#, REG_EXPIRES);
+        clock.set_secs(REG_ISSUED + 10);
+        h.host.lock().phone_due = true;
+        h.host.list(&h.activation).unwrap();
+        vault.seed("gw-a", PLUGIN, night_set());
+        clock.set_secs(GRACE_DEADLINE);
+        h.host.list(&h.activation).unwrap();
+        assert!(
+            vault.live_sets().is_empty(),
+            "the scheduled deadline noticed the first set"
+        );
+    }
+
+    /// C3: a non-owner whose deadline has passed schedules nothing and starts no second sweep.
+    #[test]
+    fn a_non_owner_past_its_deadline_sets_no_recheck_and_runs_no_second_sweep() {
+        let clock = RegistryClock::at(REG_ISSUED);
+        let (h, vault) = registry_phone_harness(&clock);
+        registry_install(&h, &clock, r#"["phone:rules"]"#, REG_EXPIRES);
+        clock.set_secs(GRACE_DEADLINE + 1);
+        h.host.lock().phone_due = true;
+        h.host.list(&h.activation).unwrap();
+        assert_eq!(h.host.lock().phone_recheck_at, None);
+        let reads = vault.written_calls();
+        h.host.list(&h.activation).unwrap();
+        assert_eq!(vault.written_calls(), reads, "no second sweep");
+    }
+
+    /// C5: a deadline-triggered attempt that cannot read the registry arms due before it fails.
+    #[test]
+    fn a_deadline_sweep_that_cannot_read_the_registry_arms_due_before_it_fails() {
+        let clock = RegistryClock::at(REG_ISSUED);
+        let (h, vault) = registry_phone_harness(&clock);
+        registry_install(&h, &clock, r#"["phone:rules"]"#, REG_EXPIRES);
+        vault.seed("gw-a", PLUGIN, night_set());
+        clock.set_secs(REG_EXPIRES + 10);
+        h.host.lock().phone_due = true;
+        h.host.list(&h.activation).unwrap();
+        assert!(!h.host.lock().phone_due, "the clean host settled");
+        clock.set_secs(GRACE_DEADLINE);
+        let path = index_file(&h);
+        let saved = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        h.host.list(&h.activation).unwrap();
+        assert!(
+            h.host.lock().phone_due,
+            "a deadline-triggered attempt arms due before its first read"
+        );
+        vault.set_failing_written(true);
+        let refused = h.host.set_enabled(&h.activation, PLUGIN, true);
+        assert_eq!(
+            refused.unwrap_err().code,
+            PHONE_RULES_PENDING,
+            "a regrant whose scan fails is refused while the deadline sweep is owed"
+        );
+        vault.set_failing_written(false);
+        std::fs::write(&path, saved).unwrap();
+    }
+
+    /// C7: a complete sweep clears a latch an earlier failure set, when the only registry plugin is lapsed
+    /// inside its grace.
+    #[test]
+    fn a_complete_sweep_clears_a_latch_when_the_only_registry_plugin_is_lapsed_inside_the_grace() {
+        let clock = RegistryClock::at(REG_ISSUED);
+        let (h, vault) = registry_phone_harness(&clock);
+        registry_install(&h, &clock, r#"["phone:rules"]"#, REG_EXPIRES);
+        vault.seed("gw-a", PLUGIN, night_set());
+        clock.set_secs(REG_EXPIRES + 10);
+        {
+            let mut state = h.host.lock();
+            state.phone_failed = true;
+            state.phone_due = true;
+        }
+        h.host.list(&h.activation).unwrap();
+        assert!(
+            !h.host.lock().phone_failed,
+            "the complete healthy sweep clears the latch"
+        );
+        assert_eq!(
+            vault.live_sets(),
+            vec![("gw-a".to_owned(), PLUGIN.to_owned())]
+        );
     }
 
     #[test]
