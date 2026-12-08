@@ -3,16 +3,19 @@ import type { ConversationView, DesktopSnapshot, LocalSearchPage } from "@peppy/
 import { groupDraftFields, normalizeGroupSnapshot, normalizeLocalSearchPage, parseConversationSource, parseGroupView, parseSendResult, parseTypingSignal } from "./group-payload";
 import { conversationWireDefaults } from "../../desktop/src/test-support/conversationWireDefaults";
 
+/** Member-change fields every group view carries; no request is in flight in these fixtures. */
+const memberChangeFields = { canChangeMembers: false, memberChanges: [], memberChangeSettling: false };
+
 /** Wire fixtures, one per UX state in ux-spec §12 and contracts §6. */
 const fixtures = {
-  liveNamed: { name: "Weekend crew", members: ["+15551230001", "+15551230002"], state: "live", memberRevision: "4", canCreate: false, createNeedsConfirmation: false },
-  liveUnnamed: { members: ["+15551230001", "+15551230002", "+15551230003"], state: "live", memberRevision: "1", canCreate: false, createNeedsConfirmation: false },
-  paused: { name: "Weekend crew", members: ["+15551230001", "+15551230002"], state: "paused", memberRevision: "5", canCreate: false, createNeedsConfirmation: false },
-  mms: { members: ["+18015551234", "+15555550199"], state: "unlinked", memberRevision: "2", canCreate: true, createNeedsConfirmation: false },
-  proving: { members: ["+18015551234", "+15555550199"], state: "proving", memberRevision: "2", canCreate: false, createNeedsConfirmation: false },
-  withdrawn: { members: ["+15551230001"], state: "withdrawn", memberRevision: "9", canCreate: false, createNeedsConfirmation: false },
-  createUnconfirmed: { members: ["+15551230001", "+15551230002"], state: "unlinked", memberRevision: "1", canCreate: false, createNeedsConfirmation: true },
-  longName: { name: "Ünïcode 🌊 ".repeat(9), members: ["+15551230001"], state: "live", memberRevision: "3", canCreate: false, createNeedsConfirmation: false },
+  liveNamed: { name: "Weekend crew", members: ["+15551230001", "+15551230002"], state: "live", memberRevision: "4", canCreate: false, createNeedsConfirmation: false, ...memberChangeFields },
+  liveUnnamed: { members: ["+15551230001", "+15551230002", "+15551230003"], state: "live", memberRevision: "1", canCreate: false, createNeedsConfirmation: false, ...memberChangeFields },
+  paused: { name: "Weekend crew", members: ["+15551230001", "+15551230002"], state: "paused", memberRevision: "5", canCreate: false, createNeedsConfirmation: false, ...memberChangeFields },
+  mms: { members: ["+18015551234", "+15555550199"], state: "unlinked", memberRevision: "2", canCreate: true, createNeedsConfirmation: false, ...memberChangeFields },
+  proving: { members: ["+18015551234", "+15555550199"], state: "proving", memberRevision: "2", canCreate: false, createNeedsConfirmation: false, ...memberChangeFields },
+  withdrawn: { members: ["+15551230001"], state: "withdrawn", memberRevision: "9", canCreate: false, createNeedsConfirmation: false, ...memberChangeFields },
+  createUnconfirmed: { members: ["+15551230001", "+15551230002"], state: "unlinked", memberRevision: "1", canCreate: false, createNeedsConfirmation: true, ...memberChangeFields },
+  longName: { name: "Ünïcode 🌊 ".repeat(9), members: ["+15551230001"], state: "live", memberRevision: "3", canCreate: false, createNeedsConfirmation: false, ...memberChangeFields },
 };
 
 const conversation = (group?: unknown): ConversationView => ({ ...conversationWireDefaults, composeIntent: false, id: "conv-group", name: "Weekend crew", preview: "", unread: 0, messages: [], participants: ["+15551230001", "+15551230002"], ...(group === undefined ? {} : { group }) }) as ConversationView;
@@ -56,6 +59,42 @@ describe("parseGroupView", () => {
     expect(parseGroupView(fixtures.liveUnnamed)).not.toHaveProperty("name");
   });
 
+  it("passes the member-change permission and settling flags through", () => {
+    expect(parseGroupView({ ...fixtures.liveNamed, canChangeMembers: true, memberChangeSettling: true }))
+      .toMatchObject({ canChangeMembers: true, memberChangeSettling: true });
+  });
+
+  it("keeps the core's member changes and drops only those it cannot describe", () => {
+    const parsed = parseGroupView({
+      ...fixtures.liveNamed,
+      canChangeMembers: true,
+      memberChanges: [
+        { requestId: "request-1", action: "add", member: "+15551230003", state: "sending" },
+        { requestId: "request-2", action: "remove", member: "+15551230002", state: "not_done", reason: "members_changed" },
+        { requestId: "request-3", action: "remove", member: "+15551230001", state: "unknown", reason: "unknown-reason" },
+        { requestId: "", action: "add", member: "+15551230003", state: "sending" },
+        { requestId: "request-4", action: "move", member: "+15551230003", state: "sending" },
+        { requestId: "request-5", action: "add", member: "(801) 555-0100", state: "sending" },
+        { requestId: "request-6", action: "add", member: "+15551230003", state: "done" },
+      ],
+    });
+    expect(parsed?.memberChanges).toEqual([
+      { requestId: "request-1", action: "add", member: "+15551230003", state: "sending" },
+      { requestId: "request-2", action: "remove", member: "+15551230002", state: "not_done", reason: "members_changed" },
+      { requestId: "request-3", action: "remove", member: "+15551230001", state: "unknown" },
+    ]);
+  });
+
+  it("defaults omitted member-change fields so a payload from an older worker still parses", () => {
+    const { canChangeMembers: _permission, memberChanges: _changes, memberChangeSettling: _settling, ...withoutFields } = fixtures.liveNamed;
+    expect(parseGroupView(withoutFields)).toEqual({ ...withoutFields, canChangeMembers: false, memberChanges: [], memberChangeSettling: false, notices: [] });
+  });
+
+  it("rejects a member-change list that is present but not an array", () => {
+    expect(parseGroupView({ ...fixtures.liveNamed, memberChanges: "invalid" })).toBeUndefined();
+    expect(parseGroupView({ ...fixtures.liveNamed, memberChanges: null })).toBeUndefined();
+  });
+
   it.each([
     ["an unknown state", { ...fixtures.liveNamed, state: "left" }],
     ["a non-canonical member", { ...fixtures.liveNamed, members: ["(801) 555-0100"] }],
@@ -64,6 +103,8 @@ describe("parseGroupView", () => {
     ["a numeric revision", { ...fixtures.liveNamed, memberRevision: 4 }],
     ["a missing canCreate", { ...fixtures.mms, canCreate: undefined }],
     ["a non-string name", { ...fixtures.liveNamed, name: 7 }],
+    ["a non-boolean canChangeMembers", { ...fixtures.liveNamed, canChangeMembers: "yes" }],
+    ["a null memberChangeSettling", { ...fixtures.liveNamed, memberChangeSettling: null }],
     ["null", null],
   ])("rejects %s", (_, value) => {
     expect(parseGroupView(value)).toBeUndefined();
