@@ -1,4 +1,5 @@
-import type { Draft, DraftInput } from "../bridge/bridge";
+import { canonicalRecipientAddress } from "@peppy/desktop-ui";
+import { bridge, type Draft, type DraftInput } from "../bridge/bridge";
 import { errorCode, errorDetail, errorText } from "../bridge/bridgeErrors";
 
 export type DraftContent = Pick<
@@ -9,6 +10,10 @@ export type DraftContent = Pick<
 /** Local key for a new-recipient draft that has no native draft/conversation ID yet. */
 const NEW_DRAFT_PREFIX = "new:";
 export const isLocalDraftKey = (key: string) => key.startsWith(NEW_DRAFT_PREFIX);
+const REVIEW_MESSAGE = "Draft changed in another window. Review the retained text before sending.";
+const DELETED_MESSAGE = "This draft was deleted or moved elsewhere.";
+const SEND_MESSAGE = "A send is in progress; your edits are kept and saved afterwards.";
+type ReviewOutcome = { ok: false; error: string; reviewRequired: true; key?: string };
 
 export type DraftSlot = {
   /** Conversation ID once known, otherwise a `new:` local key. */
@@ -49,9 +54,17 @@ export type DraftIdentity = { slot: string; draftId: string };
 export const draftIdentityOf = (slot: DraftSlot): DraftIdentity => ({ slot: slot.identity, draftId: slot.id });
 
 /** A failed outcome from `flushAll` carries the resolved key of the draft that failed, which may be offscreen. */
-export type SaveOutcome = { ok: true } | { ok: false; error: string; reviewRequired?: true; key?: string };
+export type SaveOutcome = { ok: true } | { ok: false; error: string; code?: string; reviewRequired?: true; key?: string };
 export type DraftSaveState = "idle" | "saving" | "failed";
 export type DraftNoticeEvent = "remote-update" | "replaced" | "moved" | "save-failed" | "saved";
+
+/** What one persist attempt submitted, and the destination keys that held content when it was submitted (see contributingKeys). */
+type SubmittedMove = {
+  generation: number;
+  submitted: DraftContent;
+  acknowledged: DraftContent;
+  contributing: Set<string>;
+};
 
 type UndoVersion = {
   content: DraftContent;
@@ -87,6 +100,16 @@ const sameStructure = (left: DraftContent, right: DraftContent) =>
   left.simId === right.simId &&
   sameRecipients(left, right) &&
   sameAttachments(left, right);
+/** The canonical recipient set: order, formatting and duplicates ignored. Used for the own-move decision only. */
+const recipientSetKey = (recipientIds: string[]) =>
+  [...new Set(recipientIds.map(id => canonicalRecipientAddress(id)).filter(Boolean))].sort().join("\n");
+const revisionAtLeast = (revision: string, floor: string) => {
+  try {
+    return BigInt(revision) >= BigInt(floor);
+  } catch {
+    return false;
+  }
+};
 const sameRecipients = (left: DraftContent, right: DraftContent) =>
   left.recipientIds.join("\u0000") === right.recipientIds.join("\u0000");
 export const shouldConfirmPostFlushDelete = (
@@ -114,6 +137,10 @@ export type DraftStoreEvents = {
 export class DraftStore {
   private slots = new Map<string, DraftSlot>();
   private unconfirmedSuccessors = new WeakMap<DraftSlot, { id: string; revision: string; clearRevision?: string }>();
+  /** A slot a quiet own move folded into a destination that still has its own write in flight; see settleFolded. */
+  private foldedInto = new WeakMap<DraftSlot, DraftSlot>();
+  /** Destinations reserved by a return in flight, keyed by conversation: ordinary writes to them wait until it settles. */
+  private returnGates = new Map<string, { settled: Promise<void>; release: () => void }>();
   private aliases = new Map<string, string>();
   private tombstones = new Set<string>();
   private retiredDraftIds = new Map<string, { conversationId: string; revision: string }>();
@@ -218,7 +245,7 @@ export class DraftStore {
     if (this.adoptHost(slot, host, event)) {
       this.events.changed();
       const outcome = this.reviewOutcome(slot);
-      return outcome.ok ? outcome : { ...outcome, key: slot.key };
+      return { ...outcome, key: slot.key };
     }
     const message = "Draft was moved to a conversation with unsaved edits. Your text is kept for copying.";
     slot.error = { message, code: "moved" };
@@ -256,6 +283,8 @@ export class DraftStore {
     this.pendingSentVerification.clear();
     this.recoverySaves.clear();
     this.reviewRequired.clear();
+    for (const gate of this.returnGates.values()) gate.release();
+    this.returnGates.clear();
     this.saveStates.clear();
     this.events.changed();
   }
@@ -285,7 +314,7 @@ export class DraftStore {
 
     const recoveryKey = slot.key;
     const session = this.sessionGeneration;
-    const recovery = slot.queue.catch(() => undefined).then(() => this.saveAsNewRecovery(slot, session));
+    const recovery = this.afterQueue(slot).then(() => this.saveAsNewRecovery(slot, session));
     this.recoverySaves.set(recoveryKey, recovery);
     slot.queue = recovery.catch(() => undefined);
     void recovery.finally(() => {
@@ -496,14 +525,259 @@ export class DraftStore {
    * durably adopted host state reports review-required.
    */
   async flush(key: string): Promise<SaveOutcome> {
-    const slot = this.get(key);
-    if (!slot) return { ok: true };
-    await slot.queue;
+    // A reserved conversation's commands wait for the return that holds it. A waiter holds no reservation, so none can cycle.
+    // The reservation is checked again after each queue wait: a return may reserve while an older command was settling.
+    let slot: DraftSlot | undefined;
+    do {
+      await this.waitForReturns(this.resolve(key));
+      slot = this.get(key);
+      if (!slot) return { ok: true };
+      await slot.queue;
+    } while (this.returnGates.has(this.resolve(key)));
     if (this.reviewRequired.has(slot.key)) {
       if (isDirty(slot) || this.saveStates.get(slot.key) === "failed") return this.unsavedOutcome(slot);
       return this.reviewOutcome(slot);
     }
     return isDirty(slot) ? this.enqueue(slot) : { ok: true };
+  }
+
+  async beginComposeIntent(conversationId: string, recipientIds: string[]): Promise<SaveOutcome> {
+    const existing = this.get(conversationId);
+    const slot = this.ensure(conversationId);
+    const identity = slot.identity;
+    const flushed = await this.flush(conversationId);
+    if (!flushed.ok) return flushed;
+    const outcome = await this.runComposeIntent(slot, () => bridge.begin_compose_intent({ conversationId, recipientIds }), undefined, identity);
+    if (!outcome.ok && !existing && !isDirty(slot) && !slot.id && this.slots.get(slot.key) === slot)
+      this.slots.delete(slot.key);
+    return outcome;
+  }
+
+  async endComposeIntent(key: string, returnToConversationId?: string): Promise<SaveOutcome> {
+    const slot = this.get(key);
+    if (!slot) return { ok: true };
+    const identity = slot.identity;
+    const flushed = await this.flush(key);
+    if (!flushed.ok) return flushed;
+    return this.runComposeIntent(slot, () => {
+      if (!slot.id) return Promise.resolve(undefined);
+      return bridge.end_compose_intent({
+        id: slot.id, conversationId: slot.conversationId, expectedRevision: slot.revision, returnToConversationId,
+      });
+    }, returnToConversationId, identity);
+  }
+
+  /**
+   * Runs an intent call on the source's own queue. A return reserves its origin only around its host call. Serialization is
+   * public `flush(key)`: it awaits any reservation on the resolved key before it reads the slot, so begin, a flag-only end and
+   * the send preflight all run after the return that holds the key, and then meet the ordinary checks. A return that finds its
+   * origin busy, reserved, under review, or recovering is refused before the host is called, with a plain error. Invariant: a
+   * return awaits nothing but its host call while it holds a reservation, and a waiter holds none while it waits, so no cycle.
+   */
+  private runComposeIntent(slot: DraftSlot, operation: () => Promise<Draft | undefined>, destination: string | undefined, requestedIdentity: string): Promise<SaveOutcome> {
+    const session = this.sessionGeneration;
+    const run = slot.queue.catch(() => undefined).then(async (): Promise<SaveOutcome> => {
+      if (!this.isCurrent(slot, slot.key, session)) return { ok: false, error: DELETED_MESSAGE };
+      if (slot.held) return { ok: false, error: SEND_MESSAGE };
+      // A repeated return finds the draft already on its origin: the first call has made the move.
+      if (destination && slot.conversationId === destination) return { ok: true };
+      // Captured before the pre-operation save: that save may move the slot, and a moved source is not returned.
+      // The identity the command was issued against: a flush that moved the draft leaves it, and the command is refused.
+      const before = { identity: requestedIdentity, conversationId: slot.conversationId, generation: slot.generation };
+      if (slot.identity !== before.identity) return { ok: false, error: DELETED_MESSAGE };
+      if (isDirty(slot)) {
+        const saved = await this.save(slot, session);
+        if (!saved.ok) return saved;
+      }
+      if (!this.isCurrent(slot, slot.key, session)) return { ok: false, error: DELETED_MESSAGE };
+      if (slot.identity !== before.identity || slot.conversationId !== before.conversationId)
+        return { ok: false, error: "This draft moved before it could be returned. Review it, then close again." };
+      if (isDirty(slot) || slot.generation !== before.generation) return this.unsavedOutcome(slot);
+      // Nothing is awaited from here to the host call: the origin check, the reservation and the call are one step.
+      const origin = destination ? this.resolve(destination) : undefined;
+      if (origin) {
+        const refusal = this.returnRefusal(slot, origin);
+        if (refusal) return refusal;
+      }
+      const oldId = slot.id;
+      const oldConversationId = slot.conversationId;
+      const oldRevision = slot.revision;
+      const release = this.reserveReturn(origin);
+      try {
+        const draft = await operation();
+        if (!draft) return { ok: true };
+        if (session !== this.sessionGeneration) return { ok: false, error: DELETED_MESSAGE };
+        if (!this.isCurrent(slot, slot.key, session)) return this.reconcileIntentReply(slot, draft);
+        // A host event that replaces the source supersedes the reply. A replaced origin does not: the reply lands on it (below).
+        if (slot.identity !== before.identity) {
+          return { ...this.reviewOutcome(slot), key: slot.key };
+        }
+        if (!destination && !this.acceptsIntentResponse(slot, draft)) {
+          return { ...this.reviewOutcome(slot), key: slot.key };
+        }
+        // A send that owns the source, or the conversation the host moved it onto, keeps its slot until it settles.
+        const reply = this.slots.get(draft.conversationId);
+        if (this.ownsSend(slot) || (reply && reply !== slot && this.ownsSend(reply))) return this.holdForReview(slot);
+        // The host has moved the draft off the old conversation, so the old identity is displaced before anything lands.
+        if (oldId && oldConversationId !== draft.conversationId) this.retireDraftIdentity(oldId, oldConversationId, oldRevision);
+        if (reply && reply !== slot) {
+          const placement = this.landingOf(reply, draft);
+          if (placement === "keep") return this.keepReturnedDraft(slot, reply);
+          if (placement === "dirty") return this.returnIntoDirtyDestination(slot, draft);
+        }
+        if (draft.conversationId !== slot.conversationId && !this.rekey(slot, draft.conversationId))
+          return this.returnIntoDirtyDestination(slot, draft);
+        this.unconfirmedSuccessors.delete(slot);
+        const changedDuringReturn = Boolean(origin && slot.generation !== before.generation);
+        // The attachments the user has while the reply is landing; the landing below replaces the live list.
+        const localAttachmentIds = slot.content.attachmentIds;
+        if (changedDuringReturn) this.retainCopy(slot.key, slot.content);
+        this.takeOver(slot, draft.id);
+        Object.assign(slot, {
+          id: draft.id, conversationId: draft.conversationId, revision: draft.revision,
+          acknowledgedContent: contentOf(draft), acknowledgedAt: ++this.acknowledgementCounter,
+          savedGeneration: before.generation, error: undefined,
+        });
+        if (slot.generation === before.generation || changedDuringReturn) slot.content = contentOf(draft);
+        else slot.content = { ...slot.content, recipientIds: draft.recipientIds, gatewayId: draft.gatewayId, simId: draft.simId, groupName: draft.groupName };
+        this.hydrated.add(draft.conversationId);
+        this.events.changed();
+        if (changedDuringReturn) {
+          // The reply is the base; the attachments the user added during the return that it does not carry follow it. Those
+          // are unsaved, so the slot stays dirty and the next write carries them against the returned draft.
+          const extras = localAttachmentIds.filter(id => !draft.attachmentIds.includes(id));
+          slot.content = { ...slot.content, attachmentIds: [...draft.attachmentIds, ...extras] };
+          if (extras.length === 0) slot.savedGeneration = slot.generation;
+          return this.reviewReply(slot);
+        }
+        return { ok: true };
+      } catch (error) {
+        return { ok: false, error: errorText(error), code: errorCode(error) };
+      } finally {
+        release();
+      }
+    });
+    slot.queue = run.catch(() => undefined);
+    return run;
+  }
+
+  /** The reasons a return is refused before the host is called: another return holds the origin or the source, or the origin is busy. */
+  private returnRefusal(slot: DraftSlot, origin: string): SaveOutcome | undefined {
+    if (this.returnGates.has(origin) || this.returnGates.has(slot.key)) return { ok: false, error: "Another return is in progress for this draft. Retry once it has finished." };
+    const target = this.slots.get(origin);
+    if (!target || target === slot) return undefined;
+    if (target.held || this.pendingSentVerification.has(target.key) || this.unconfirmedSuccessors.has(target)) return { ok: false, error: SEND_MESSAGE };
+    if (this.recoverySaves.has(target.key)) return { ok: false, error: "Draft recovery is in progress. Retry once it has finished." };
+    if (this.reviewRequired.has(target.key)) return { ok: false, error: "This draft needs review before it can be returned. Review it, then close again." };
+    if (isDirty(target) || target.saving || target.pendingSave) return { ok: false, error: "Draft has unsaved changes. Retry saving before closing." };
+    return undefined;
+  }
+
+  /**
+   * How a returned draft lands on the slot that already holds its conversation. Identity and revision are decided first: a
+   * different draft, or the same draft at a newer revision than the reply, is "keep" (the slot's identity and base stay, and
+   * the reply waits there for review). Otherwise a dirty slot is "dirty" (its live text and its base stay), and a clean one is
+   * "install" (it takes the reply).
+   */
+  private landingOf(landing: DraftSlot, host: Draft): "install" | "dirty" | "keep" {
+    if (landing.id && (landing.id !== host.id || !revisionAtLeast(host.revision, landing.revision))) return "keep";
+    return isDirty(landing) ? "dirty" : "install";
+  }
+
+  /** Attachments of the source that a dirty slot does not hold join its live list, so no write loses them (see round 4 T2). */
+  private addSourceAttachments(landing: DraftSlot, source: DraftContent) {
+    if (!isDirty(landing)) return;
+    const missing = source.attachmentIds.filter(id => !landing.content.attachmentIds.includes(id));
+    if (missing.length === 0) return;
+    landing.content = { ...landing.content, attachmentIds: [...landing.content.attachmentIds, ...missing] };
+    // The union is not in any write yet: the slot stays dirty, so an in-flight save's reply cannot overwrite it.
+    landing.generation += 1;
+  }
+
+  /**
+   * Lands a moved or returned source on a slot that keeps its own content. A clean slot takes the reply's identity and revision
+   * only when it has no draft, or holds the same draft at an older revision; a dirty slot's base never changes (its ordinary
+   * save meets the stale catch-up). A different draft keeps its identity, and a newer revision is never replaced by an older
+   * one. Dirty content is kept and gains the source's attachments. The source's text is the retained copy.
+   * The caller reports review.
+   */
+  private landReturnedDraft(landing: DraftSlot, host: Draft, source: DraftContent) {
+    this.retainCopy(landing.key, { ...source });
+    // A dirty slot's base is never changed by a landing: its ordinary save meets production's stale catch-up instead.
+    const takesBase = !isDirty(landing) && (!landing.id || (landing.id === host.id && revisionAtLeast(host.revision, landing.revision) && host.revision !== landing.revision));
+    if (takesBase) {
+      this.takeOver(landing, host.id);
+      Object.assign(landing, {
+        id: host.id, conversationId: host.conversationId, revision: host.revision,
+        acknowledgedContent: contentOf(host), acknowledgedAt: ++this.acknowledgementCounter, content: contentOf(host),
+      });
+    }
+    this.addSourceAttachments(landing, source);
+    this.hydrated.add(host.conversationId);
+    this.events.changed();
+  }
+
+  /** The landing slot keeps its own draft; the source folds into it (a confirmed redirect) and the reply waits there for review. */
+  private keepReturnedDraft(source: DraftSlot, landing: DraftSlot): SaveOutcome {
+    this.retainCopy(landing.key, { ...source.content });
+    this.addSourceAttachments(landing, source.content);
+    const folds = this.slots.get(source.key) === source;
+    this.followMerge(source.key, landing.key);
+    if (folds && this.slots.get(source.key) !== source) this.events.rekeyed(source.key, landing.key);
+    return this.reviewReply(landing);
+  }
+
+  /**
+   * Whether an intent call's response may replace a slot that changed during the call. A host refresh can apply the
+   * draft's new revision before the response arrives, and the response carries that same revision, so for the same draft
+   * equal counts as adoptable; an older response does not. shouldAdopt stays strict for its other callers.
+   */
+  private acceptsIntentResponse(target: DraftSlot, draft: Draft): boolean {
+    if (!target.id || draft.id !== target.id) return true;
+    return revisionAtLeast(draft.revision, target.revision);
+  }
+
+  /**
+   * The source was folded into its survivor while the return was pending (a confirmed redirect): the reply is reconciled on the
+   * survivor with the same landing rules, and a send-owned survivor holds the reply for review without a base.
+   */
+  private reconcileIntentReply(slot: DraftSlot, host: Draft): SaveOutcome {
+    // Only a survivor reached through this slot's own alias is the reply's draft; a new slot that later took the key is not.
+    const survivorKey = this.resolve(slot.key);
+    const survivor = survivorKey === slot.key ? undefined : this.get(survivorKey);
+    if (!survivor || survivor === slot || survivor.conversationId !== host.conversationId) return { ok: false, error: DELETED_MESSAGE };
+    if (this.ownsSend(survivor)) {
+      this.retainCopy(survivor.key, { ...slot.content });
+      return this.holdForReview(survivor);
+    }
+    const landing = this.landingOf(survivor, host);
+    if (landing === "keep") return this.keepReturnedDraft(slot, survivor);
+    if (landing === "install" && !isDirty(survivor)) {
+      this.landReturnedDraft(survivor, host, slot.content);
+      return { ok: true };
+    }
+    this.landReturnedDraft(survivor, host, slot.content);
+    return this.reviewReply(survivor);
+  }
+
+  /**
+   * The host has moved a returned draft onto a conversation whose slot holds unsaved edits. The source folds into that slot
+   * (followMerge), the slot keeps its live text and its base (a dirty slot's base never changes: see landReturnedDraft), and
+   * one re-key is reported.
+   * The host's merged body is not copied: it is the source text plus the destination's stored text, which the destination's
+   * newer edit supersedes.
+   */
+  private returnIntoDirtyDestination(source: DraftSlot, host: Draft): SaveOutcome {
+    const previousKey = source.key;
+    const destination = this.slots.get(host.conversationId);
+    // rekey refuses only a dirty destination slot, so one is present here.
+    if (!destination) return { ...this.reviewOutcome(source), key: source.key };
+    this.followMerge(previousKey, destination.key);
+    // followMerge refuses a held or send-conflicted source and keeps it: nothing was folded, so nothing is re-keyed.
+    if (this.slots.get(previousKey) === source) return this.reviewReply(source);
+    this.landReturnedDraft(destination, host, source.content);
+    this.events.rekeyed(previousKey, destination.key);
+    return this.reviewReply(destination);
   }
 
   /** Flush live draft slots, optionally skipping held slots, and report the first failure keyed to its draft. */
@@ -531,6 +805,14 @@ export class DraftStore {
    * false when the survivor keeps its own draft, or the source did not move.
    */
   followMerge(from: string, to: string): boolean {
+    return this.mergeSource(from, to, true);
+  }
+
+  /**
+   * The body of followMerge. `from` aliases to `to` only when the host confirmed the redirect (`confirmed`) or `from` is a
+   * local key. A move's own review folds without a confirmed redirect: the established source keeps its key.
+   */
+  private mergeSource(from: string, to: string, confirmed: boolean): boolean {
     if (from === to || this.resolve(to) === from) return false;
     const source = this.get(from);
     if (source?.held) return false;
@@ -540,7 +822,7 @@ export class DraftStore {
       this.failSave(source, "Draft moved while the send was unconfirmed. Your new content is kept here for review.", "send-clear-conflict");
       return false;
     }
-    this.aliases.set(from, to);
+    if (confirmed || isLocalDraftKey(from)) this.aliases.set(from, to);
     if (!source) {
       this.events.changed();
       return false;
@@ -749,7 +1031,7 @@ export class DraftStore {
     if (slot.pendingSave) return slot.pendingSave;
     if (slot.saving) {
       let pendingSave!: Promise<SaveOutcome>;
-      const run = slot.queue.catch(() => undefined).then(() => {
+      const run = this.afterQueue(slot).then(() => {
         if (slot.pendingSave === pendingSave) slot.pendingSave = undefined;
         return this.runSave(slot, session);
       });
@@ -759,7 +1041,7 @@ export class DraftStore {
       return pendingSave;
     }
     slot.saving = true;
-    const run = slot.queue.catch(() => undefined).then(() => this.runSave(slot, session));
+    const run = this.afterQueue(slot).then(() => this.runSave(slot, session));
     slot.queue = run.catch(() => undefined);
     return run;
   }
@@ -775,7 +1057,7 @@ export class DraftStore {
 
   private async save(slot: DraftSlot, session = this.sessionGeneration): Promise<SaveOutcome> {
     const key = slot.key;
-    if (!this.isCurrent(slot, key, session)) return { ok: true };
+    if (!this.isCurrent(slot, key, session)) return this.settleFolded(slot, session);
     if (this.isUnavailable(slot))
       return { ok: false, error: "This draft was deleted or moved elsewhere." };
     if (slot.error?.code === "send-clear-conflict") return this.unsavedOutcome(slot);
@@ -797,9 +1079,13 @@ export class DraftStore {
         ? { ok: false, error: slot.error.message }
         : { ok: true };
     this.saveStates.set(slot.key, "saving");
-    const generation = slot.generation;
+    // The edit count of the attempt that succeeds: a stale retry may submit edits the first attempt did not.
+    let generation = slot.generation;
     let saved: Draft | undefined;
     let submittedContent: DraftContent | undefined;
+    let acknowledgedBeforeSubmit: DraftContent | undefined;
+    let contributingBeforeSubmit = new Set<string>();
+    let submittedInput: DraftInput | undefined;
     for (let attempts = 0; attempts < 3; attempts += 1) {
       const input: DraftInput = {
         id: slot.id,
@@ -807,10 +1093,14 @@ export class DraftStore {
         ...slot.content,
         expectedRevision: slot.revision,
       };
+      submittedInput = input;
+      generation = slot.generation;
       submittedContent = { ...slot.content };
+      acknowledgedBeforeSubmit = { ...slot.acknowledgedContent };
+      contributingBeforeSubmit = this.contributingKeys(slot);
       try {
         saved = await this.persist(input);
-        if (!this.isCurrent(slot, key, session)) return { ok: true };
+        if (!this.isCurrent(slot, key, session)) return this.settleReplyOnSurvivor(slot, key, session, saved);
         break;
       } catch (error) {
         if (!this.isCurrent(slot, key, session)) return { ok: true };
@@ -848,7 +1138,13 @@ export class DraftStore {
       }
     }
     if (!saved) return this.failSave(slot, "Draft save could not be reconciled after 3 attempts.", "stale-draft");
-    this.unconfirmedSuccessors.delete(slot);
+    // The slot took another identity or revision while this save was in flight (a return installed it). The reply is for a
+    // superseded body, so it must not reinstall its id, revision or content; the slot keeps what replaced it, for review.
+    if (submittedInput && (submittedInput.id !== slot.id || submittedInput.expectedRevision !== slot.revision)) {
+      this.saveStates.set(slot.key, "idle");
+      this.events.changed();
+      return { ...this.reviewOutcome(slot), key: slot.key };
+    }
     if (this.isUnavailable(slot)) return { ok: false, error: "This draft was deleted or moved elsewhere." };
     if (saved.conversationId && saved.conversationId !== slot.conversationId) {
       if (!slot.id && !slot.conversationId) {
@@ -860,12 +1156,24 @@ export class DraftStore {
           return this.reviewOutcome(slot);
         }
       } else {
+        // A sending source keeps its key, identity and send bookkeeping: the reply is kept for review, never re-keyed.
+        if (this.ownsSend(slot)) return this.holdForReview(slot);
+        this.adoptBufferedDestination(saved.conversationId);
+        const destination = this.slots.get(saved.conversationId);
+        if (destination && destination !== slot && this.destinationOrder(destination, saved) === "review")
+          return this.reviewMovedSource(slot, destination);
+        // Only the narrow own move is quiet; every other moved reply takes the review path below, unchanged from HEAD.
+        const quiet = submittedContent && acknowledgedBeforeSubmit
+          ? this.quietOwnMove(slot, saved, { generation, submitted: submittedContent, acknowledged: acknowledgedBeforeSubmit, contributing: contributingBeforeSubmit })
+          : undefined;
+        if (quiet) return quiet;
         this.retainCopy(slot.key, slot.content);
         this.undoVersions.delete(slot.key);
         this.adoptHost(slot, saved, "moved");
         return this.reviewOutcome(slot);
       }
     }
+    this.unconfirmedSuccessors.delete(slot);
     this.hydrated.add(saved.conversationId || slot.conversationId);
     if (slot.id && slot.id !== saved.id) this.retireIdentity(slot);
     Object.assign(slot, {
@@ -886,6 +1194,197 @@ export class DraftStore {
     this.saveStates.set(slot.key, "idle");
     this.events.notice?.(slot.key, "saved");
     return { ok: true };
+  }
+
+  /** A slot whose state a moved reply must not overwrite: unsaved edits, a held send, a sent verification, review, or conflict. */
+  private isBusy(slot: DraftSlot, isSource = false): boolean {
+    // A source is always dirty while its own save is in flight; only a destination must be clean.
+    return (!isSource && isDirty(slot)) || slot.held || this.pendingSentVerification.has(slot.key) || this.reviewRequired.has(slot.key)
+      || this.unconfirmedSuccessors.has(slot) || slot.error?.code === "send-clear-conflict";
+  }
+
+  /**
+   * The quiet own move, the only moved reply save answers without review. It applies only when ALL hold:
+   * - this window changed the recipients to a non-empty canonical set (order, formatting and duplicates ignored), and the
+   *   reply returns exactly that set;
+   * - the reply repeats the submitted text and attachments exactly (no merge with a draft already at the destination);
+   * - neither the source nor an existing destination is busy (see isBusy);
+   * - the destination was absent or blank when the request was submitted, so nothing there could have been merged in;
+   * - the destination is now absent, blank, or already holds the reply's draft at a revision the reply does not pass;
+   * - the reply's route pair (gatewayId, simId) equals the submitted one: a route the host supplied is not the user's choice.
+   * Otherwise it returns undefined without changing anything, and save takes the moved-reply review path (see adoptHost).
+   */
+  private quietOwnMove(slot: DraftSlot, saved: Draft, attempt: SubmittedMove): SaveOutcome | undefined {
+    const { generation, submitted, acknowledged, contributing } = attempt;
+    const requested = recipientSetKey(submitted.recipientIds);
+    if (!requested || requested === recipientSetKey(acknowledged.recipientIds)) return undefined;
+    if (recipientSetKey(saved.recipientIds) !== requested) return undefined;
+    if (saved.text !== submitted.text || !sameAttachments(contentOf(saved), submitted)) return undefined;
+    // A route the submission did not carry was supplied by the host (an unseen destination's stored route): not a pure move.
+    if (saved.gatewayId !== submitted.gatewayId || saved.simId !== submitted.simId) return undefined;
+    if (this.isBusy(slot, true)) return undefined;
+    if (contributing.has(saved.conversationId)) return undefined;
+    const destination = this.slots.get(saved.conversationId);
+    if (destination && destination !== slot) {
+      if (this.isBusy(destination)) return undefined;
+      if (destination.id && destination.id !== saved.id) return undefined;
+      if (destination.id === saved.id && revisionAtLeast(destination.revision, saved.revision)) return this.foldOwnMove(slot, destination, saved, generation);
+    }
+    // The old identity is displaced under the source conversation, before the slot leaves it.
+    if (slot.id && slot.id !== saved.id) this.retireDraftIdentity(slot.id, slot.conversationId, slot.revision);
+    this.takeOver(slot, saved.id);
+    this.undoVersions.delete(slot.key);
+    this.saveStates.delete(slot.key);
+    this.rekey(slot, saved.conversationId);
+    // A local edit made during the save is kept whole (recipients, route and group name included); the slot stays dirty.
+    if (slot.generation === generation) slot.content = contentOf(saved);
+    Object.assign(slot, {
+      id: saved.id,
+      conversationId: saved.conversationId,
+      revision: saved.revision,
+      error: undefined,
+      acknowledgedContent: contentOf(saved),
+      acknowledgedAt: ++this.acknowledgementCounter,
+      savedGeneration: generation,
+    });
+    this.hydrated.add(saved.conversationId);
+    this.saveStates.set(slot.key, "idle");
+    this.events.changed();
+    this.events.notice?.(slot.key, "saved");
+    return { ok: true };
+  }
+
+  /**
+   * The reply's draft is already at the destination at a revision it does not pass (a refresh won the race). The destination
+   * keeps its content; the source folds into it. A local edit made during the save moves onto the destination, which then
+   * saves to its own id and revision.
+   */
+  private foldOwnMove(slot: DraftSlot, destination: DraftSlot, saved: Draft, generation: number): SaveOutcome {
+    if (slot.id && slot.id !== saved.id) this.retireDraftIdentity(slot.id, slot.conversationId, slot.revision);
+    const from = slot.key;
+    const localEdits = slot.generation !== generation;
+    // The source's queued saves still complete with the destination's write; only a local key may alias (see mergeSource).
+    this.foldedInto.set(slot, destination);
+    if (localEdits) {
+      destination.content = { ...slot.content };
+      destination.generation += 1;
+    }
+    this.migrateRetained(from, destination.key);
+    if (isLocalDraftKey(from)) this.aliases.set(from, destination.key);
+    this.slots.delete(from);
+    this.saveStates.delete(from);
+    this.events.rekeyed(from, destination.key);
+    this.events.changed();
+    if (localEdits) void this.enqueue(destination);
+    return { ok: true };
+  }
+
+  /**
+   * A save still queued on a slot that a move folded: while the destination it was folded into is current, it completes with the
+   * destination's own write. Otherwise it reports success, because the draft it was for is settled elsewhere.
+   */
+  private settleFolded(slot: DraftSlot, session: number): Promise<SaveOutcome> {
+    const destination = this.foldedInto.get(slot);
+    if (destination && this.isCurrent(destination, destination.key, session)) return this.enqueue(destination);
+    return Promise.resolve({ ok: true });
+  }
+
+  /**
+   * The point at which a queued write to a slot may start: after the slot's earlier work and after any return reserving its
+   * key (ordinary writes: edit, retry, release, saveAsNew). Commands reach a reservation through `flush` (see runComposeIntent).
+   */
+  private afterQueue(slot: DraftSlot): Promise<void> {
+    return slot.queue.catch(() => undefined).then(() => this.waitForReturns(slot.key));
+  }
+
+  private async waitForReturns(key: string): Promise<void> {
+    for (let gate = this.returnGates.get(key); gate; gate = this.returnGates.get(key)) await gate.settled;
+  }
+
+  /** Reserves a return's destination exclusively until its host call and adoption settle; the returned function releases it. */
+  private reserveReturn(destination: string | undefined): () => void {
+    if (!destination) return () => undefined;
+    let release!: () => void;
+    const gate = { settled: new Promise<void>(resolve => { release = resolve; }), release: () => release() };
+    this.returnGates.set(destination, gate);
+    return () => {
+      gate.release();
+      if (this.returnGates.get(destination) === gate) this.returnGates.delete(destination);
+    };
+  }
+
+  /** A slot whose send, or the verification of one, has not settled: its key and identity must not change meanwhile. */
+  private ownsSend(slot: DraftSlot): boolean {
+    return slot.held || this.pendingSentVerification.has(slot.key) || this.unconfirmedSuccessors.has(slot);
+  }
+
+  /**
+   * A host draft arrived for a slot that a send owns, or for a conversation whose send owns it. Nothing is re-keyed or
+   * overwritten: the slot keeps its identity and its local text is kept as a retained copy for review. The host draft is not copied.
+   */
+  private holdForReview(slot: DraftSlot): SaveOutcome {
+    this.retainCopy(slot.key, slot.content);
+    this.undoVersions.delete(slot.key);
+    return this.reviewReply(slot);
+  }
+
+  /**
+   * Review for a move or return: the slot keeps its live text and its ordinary save path, no host copy is added (see
+   * returnIntoDirtyDestination), and `reviewRequired` with one `moved` notice tells the user. flush reports review until the
+   * review is acknowledged or the slot is edited.
+   */
+  private reviewReply(slot: DraftSlot): SaveOutcome {
+    this.reviewRequired.add(slot.key);
+    this.saveStates.set(slot.key, "idle");
+    this.events.notice?.(slot.key, "moved");
+    this.events.changed();
+    return { ok: false, error: REVIEW_MESSAGE, reviewRequired: true, key: slot.key };
+  }
+
+  /** A moved reply whose destination is newer, or another draft: the source folds into the destination, and the reply waits there. */
+  private reviewMovedSource(source: DraftSlot, destination: DraftSlot): SaveOutcome {
+    this.undoVersions.delete(source.key);
+    // The destination keeps its newer base; only the source's attachments it lacks join its live list.
+    this.addSourceAttachments(destination, source.content);
+    this.foldedInto.set(source, destination);
+    this.mergeSource(source.key, destination.key, false);
+    return this.reviewReply(destination);
+  }
+
+  /**
+   * How a move's destination relates to the reply. "equivalent": the exact reply already applied there. "review": another
+   * draft holds the destination, or the same draft is strictly newer there than the reply. "replace": no draft, an older
+   * one, or the reply's own revision with other content (the host's answer for that revision, adopted with review).
+   */
+  private destinationOrder(destination: DraftSlot, saved: Draft): "equivalent" | "replace" | "review" {
+    if (!destination.id) return "replace";
+    if (destination.id !== saved.id) return "review";
+    if (destination.revision === saved.revision) return sameDraftContent(destination.acknowledgedContent, contentOf(saved)) ? "equivalent" : "replace";
+    return revisionAtLeast(destination.revision, saved.revision) ? "review" : "replace";
+  }
+
+  /** A destination event buffered before its first hydration is applied before a move reply is judged against that conversation. */
+  private adoptBufferedDestination(conversationId: string) {
+    const buffered = this.bufferedAuthoritative.get(conversationId);
+    if (buffered && !this.hydrated.has(conversationId)) this.adopt(conversationId, buffered);
+  }
+
+  /** The source was folded or dropped while its save was in flight: the reply is judged on the survivor, not reported as success. */
+  private settleReplyOnSurvivor(slot: DraftSlot, key: string, session: number, saved: Draft): SaveOutcome {
+    if (session !== this.sessionGeneration) return { ok: true };
+    const survivorKey = this.resolve(key);
+    const survivor = survivorKey === key ? undefined : this.get(survivorKey);
+    if (!survivor || survivor === slot || survivor.conversationId !== saved.conversationId) return { ok: true };
+    return this.destinationOrder(survivor, saved) === "equivalent" ? { ok: true } : this.reviewReply(survivor);
+  }
+
+  /** Keys of the other slots that hold a stored draft, content or an unsaved edit: destinations a move could merge into. */
+  private contributingKeys(slot: DraftSlot): Set<string> {
+    const keys = new Set<string>();
+    for (const [key, other] of this.slots) {
+      if (other !== slot && (other.id || other.content.text || other.content.attachmentIds.length || isDirty(other))) keys.add(key);
+    }
+    return keys;
   }
 
   private async saveAsNewRecovery(slot: DraftSlot, session: number): Promise<SaveOutcome> {
@@ -1007,7 +1506,10 @@ export class DraftStore {
     if (host.conversationId !== slot.conversationId && !this.rekey(slot, host.conversationId)) {
       const destination = this.slots.get(host.conversationId);
       if (destination) {
-        this.retainCopy(destination.key, slot.content);
+        // The destination keeps its live text. A dirty destination keeps its base: its ordinary save meets the stale catch-up,
+        // which decides any conflict. A send that owns the destination keeps everything but the copy.
+        if (this.ownsSend(destination)) this.retainCopy(destination.key, slot.content);
+        else this.landReturnedDraft(destination, host, slot.content);
         this.reviewRequired.add(destination.key);
         this.events.notice?.(destination.key, "moved");
       }
@@ -1070,10 +1572,11 @@ export class DraftStore {
     return { ok: false, error: slot.error.message };
   }
 
-  private reviewOutcome(slot: DraftSlot): SaveOutcome {
+  /** Always a review failure: marks the slot for review and returns the review outcome. */
+  private reviewOutcome(slot: DraftSlot): ReviewOutcome {
     this.reviewRequired.add(slot.key);
     this.saveStates.set(slot.key, "idle");
-    return { ok: false, error: "Draft changed in another window. Review the retained text before sending.", reviewRequired: true };
+    return { ok: false, error: REVIEW_MESSAGE, reviewRequired: true };
   }
 
   private failSave(slot: DraftSlot, message: string, code?: string): SaveOutcome {
@@ -1140,7 +1643,8 @@ export class DraftStore {
     const from = slot.key;
     if (from === conversationId) return true;
     const destination = this.slots.get(conversationId);
-    if (destination && destination !== slot && isDirty(destination)) {
+    // A held or sent-verifying destination is mid-send; replacing it would lose its settlement.
+    if (destination && destination !== slot && (isDirty(destination) || destination.held || this.pendingSentVerification.has(destination.key))) {
       return false;
     }
     this.slots.delete(from);
@@ -1149,6 +1653,8 @@ export class DraftStore {
     slot.key = conversationId;
     slot.conversationId = conversationId;
     this.slots.set(conversationId, slot);
+    // A live slot's key never aliases elsewhere: the slot is the destination's identity now.
+    this.aliases.delete(conversationId);
     this.hydrated.add(conversationId);
     return true;
   }

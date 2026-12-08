@@ -54,7 +54,7 @@ const group = (overrides: Partial<GroupView> = {}): GroupView => ({
   state: "live",
   memberRevision: "3",
   canCreate: false,
-  createNeedsConfirmation: false,
+  createNeedsConfirmation: false, canChangeMembers: false, memberChanges: [], memberChangeSettling: false,
   ...overrides,
 });
 
@@ -100,7 +100,7 @@ function useSnapshot(conversations: ConversationView[], draft: Partial<NonNullab
 }
 
 /** A two-recipient draft that has no conversation yet, as the new-conversation composer uses. */
-const newGroupConversation = (): ConversationView => ({ ...conversationWireDefaults, id: NEW_ID, name: "", preview: "", unread: 0, participants: [], messages: [], draftOnly: true });
+const newGroupConversation = (): ConversationView => ({ ...conversationWireDefaults, id: NEW_ID, name: "", preview: "", unread: 0, participants: [], messages: [], draftOnly: true, composeIntent: true });
 
 async function typeText(text: string) {
   const textarea = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Message" });
@@ -136,6 +136,20 @@ describe("group header and details", () => {
     expect(document.getElementById(`group-member-${MEMBERS[0]}`)).toBeInTheDocument();
     fireEvent.click(document.getElementById("group-details-close")!);
     expect(document.getElementById("group-details-dialog")).toBeNull();
+  });
+
+  it("opens the details dialog for an RCS-only group with no participants and lists its members", async () => {
+    useSnapshot([groupConversation({ participants: [] })]);
+    render(<App />);
+    const button = await waitFor(() => {
+      const found = document.getElementById("header-group-details");
+      expect(found).toBeInTheDocument();
+      return found!;
+    });
+    fireEvent.click(button);
+    expect(document.getElementById("group-details-dialog")).toBeInTheDocument();
+    expect(document.getElementById(`group-member-${MEMBERS[0]}`)).toBeInTheDocument();
+    expect(document.getElementById(`group-member-${MEMBERS[1]}`)).toBeInTheDocument();
   });
 
   it("titles a named group with its name and an unnamed group with its member count", async () => {
@@ -205,6 +219,74 @@ describe("group name and send", () => {
 
     await waitFor(() => expect(sendDraft).toHaveBeenCalledTimes(1));
     expect(sentAt(sendDraft, 0)).toMatchObject({ expectedMemberRevision: "3" });
+  });
+
+  it("sends the group's member revision for an RCS-only group reply with no participants", async () => {
+    useSnapshot([groupConversation({ participants: [] })]);
+    const sendDraft = vi.spyOn(bridge, "send_draft").mockResolvedValue({ accepted: true, status: "submitted", revision: "2" });
+    render(<App />);
+    await typeText("Hi all");
+    fireEvent.click(await sendButton());
+
+    await waitFor(() => expect(sendDraft).toHaveBeenCalledTimes(1));
+    expect(sentAt(sendDraft, 0)).toMatchObject({ expectedMemberRevision: "3" });
+  });
+
+  it("sends the new member revision once the group's roster has changed", async () => {
+    useSnapshot([groupConversation({ participants: [] })]);
+    const sendDraft = vi.spyOn(bridge, "send_draft").mockResolvedValue({ accepted: true, status: "submitted", revision: "2" });
+    const first = render(<App />);
+    await typeText("First");
+    fireEvent.click(await sendButton());
+    await waitFor(() => expect(sendDraft).toHaveBeenCalledTimes(1));
+    first.unmount();
+
+    useSnapshot([groupConversation({ participants: [], group: group({ name: "Weekend crew", memberRevision: "5" }) })]);
+    render(<App />);
+    await typeText("Second");
+    fireEvent.click(await sendButton());
+    await waitFor(() => expect(sendDraft).toHaveBeenCalledTimes(2));
+    expect(sentAt(sendDraft, 1)).toMatchObject({ expectedMemberRevision: "5" });
+  });
+
+  it("sends no member revision for a one-to-one reply", async () => {
+    useSnapshot([groupConversation({ group: undefined, participants: ["+15555550142"] })]);
+    const sendDraft = vi.spyOn(bridge, "send_draft").mockResolvedValue({ accepted: true, status: "submitted", revision: "2" });
+    render(<App />);
+    await typeText("Just you");
+    fireEvent.click(await sendButton());
+
+    await waitFor(() => expect(sendDraft).toHaveBeenCalledTimes(1));
+    expect(sentAt(sendDraft, 0)).not.toHaveProperty("expectedMemberRevision");
+  });
+});
+
+describe("group details button gate (as at HEAD, plus the RCS-only group)", () => {
+  it("renders the details button for a withdrawn group and opens its left view, with no add-people button", async () => {
+    useSnapshot([groupConversation({ group: group({ name: "Weekend crew", state: "withdrawn" }) })]);
+    render(<App />);
+    const button = await waitFor(() => {
+      const found = document.getElementById("header-group-details");
+      expect(found).toBeInTheDocument();
+      return found!;
+    });
+    fireEvent.click(button);
+    const dialog = document.getElementById("group-details-dialog");
+    expect(dialog).toBeInTheDocument();
+    expect(dialog).toHaveTextContent(peppyCopy.group_details_connection_left);
+    expect(document.getElementById("header-add-people")).toBeNull();
+  });
+
+  it("renders the details button for a draft-only group row, as at HEAD", async () => {
+    useSnapshot([groupConversation({ draftOnly: true })]);
+    render(<App />);
+    await waitFor(() => expect(document.getElementById("header-group-details")).toBeInTheDocument());
+  });
+
+  it("renders the details button for a network group row, as at HEAD", async () => {
+    useSnapshot([groupConversation({ source: { network: "whatsapp" } as unknown as ConversationView["source"] })]);
+    render(<App />);
+    await waitFor(() => expect(document.getElementById("header-group-details")).toBeInTheDocument());
   });
 });
 

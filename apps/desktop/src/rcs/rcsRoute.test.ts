@@ -56,7 +56,7 @@ describe("currentRcsRoute", () => {
   ] as const)("routes a group in state %s: %s", (state, routed) => {
     const value = snapshot();
     value.conversations[0].participants = ["one", "two"];
-    value.conversations[0].group = { members: ["one", "two"], state, memberRevision: "1", canCreate: false, createNeedsConfirmation: false, notices: [] };
+    value.conversations[0].group = { members: ["one", "two"], state, memberRevision: "1", canCreate: false, createNeedsConfirmation: false, canChangeMembers: false, memberChanges: [], memberChangeSettling: false, notices: [] };
     const route = currentRcsRoute({ snapshot: value, activeConversationId: "conversation-a", gatewayId: "gateway-a", nowMs: 149, locked: false });
 
     expect(route.current).toBe(routed);
@@ -131,7 +131,7 @@ describe("rcsDownloadRetryBlock", () => {
   it.each(["paused", "withdrawn"] as const)("permits a healthy linked phone for a %s group", (state) => {
     const value = snapshot();
     value.conversations[0].participants = ["one", "two"];
-    value.conversations[0].group = { members: ["one", "two"], state, memberRevision: "1", canCreate: false, createNeedsConfirmation: false, notices: [] };
+    value.conversations[0].group = { members: ["one", "two"], state, memberRevision: "1", canCreate: false, createNeedsConfirmation: false, canChangeMembers: false, memberChanges: [], memberChangeSettling: false, notices: [] };
 
     expect(rcsDownloadRetryBlock(retryInput(value))).toEqual({ kind: "none" });
   });

@@ -51,11 +51,12 @@ import { fixtureRcsMediaMessages } from "./rcsMediaFixtures";
 import { quoteExcerpt } from "../replies/excerpt";
 import type { MessageReplyView } from "@peppy/generated/message";
 
-type FixtureConversationInput = Omit<ConversationView, "recipientlessDraft" | "draftOnly" | "pinned" | "folder" | "canUnblock"> & Partial<Pick<ConversationView, "recipientlessDraft" | "draftOnly" | "pinned" | "folder" | "canUnblock">>;
+type FixtureConversationInput = Omit<ConversationView, "recipientlessDraft" | "draftOnly" | "composeIntent" | "pinned" | "folder" | "canUnblock"> & Partial<Pick<ConversationView, "recipientlessDraft" | "draftOnly" | "composeIntent" | "pinned" | "folder" | "canUnblock">>;
 
 const fixtureConversation = (conversation: FixtureConversationInput): ConversationView => ({
   recipientlessDraft: false,
   draftOnly: false,
+  composeIntent: false,
   pinned: false,
   folder: "inbox",
   canUnblock: false,
@@ -130,6 +131,11 @@ const fixtureMailNotificationIcon = "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr
 export function addFixtureMessageForTests(conversationId: string, message: MessageView): void {
   fixtureSnapshot.conversations.find((conversation) => conversation.id === conversationId)?.messages.push(message);
 }
+/** Tests: sets the recipient set a conversation's history is matched by (its participants). */
+export function setFixtureParticipantsForTests(conversationId: string, participants: string[]): void {
+  const conversation = fixtureSnapshot.conversations.find((item) => item.id === conversationId);
+  if (conversation) conversation.participants = participants;
+}
 /**
  * Tests and the browser fixture: merges `from` into `to` as the core does for a merged-away conversation.
  * The survivor gains the source's messages, `from` leaves the list, and later requests for `from` return
@@ -195,14 +201,15 @@ fixtureSnapshot.conversations.push(fixtureConversation({ id: "conv-sam", name: "
 
 // Group fixtures, one per UX state (ux-spec §2, §4, §7). Member addresses are fixture-only.
 const fixtureGroupMembers = ["+15555550142", "+15555550199"];
-const fixtureGroupNamed = (name: string, group: Omit<GroupView, "name" | "members" | "canCreate" | "createNeedsConfirmation" | "notices">): GroupView => ({ name, members: fixtureGroupMembers, canCreate: false, createNeedsConfirmation: false, notices: [], ...group });
+const fixtureGroupDefaults = { canChangeMembers: false, memberChanges: [], memberChangeSettling: false };
+const fixtureGroupNamed = (name: string, group: Pick<GroupView, "state" | "memberRevision">): GroupView => ({ ...fixtureGroupDefaults, name, members: fixtureGroupMembers, canCreate: false, createNeedsConfirmation: false, notices: [], ...group });
 fixtureSnapshot.conversations.push(...([
   { id: "conv-group-live", name: "Weekend crew", preview: "Saturday works", unread: 0, participants: fixtureGroupMembers, group: { ...fixtureGroupNamed("Weekend crew", { state: "live", memberRevision: "3" }), notices: [{ kind: "added", member: "+15555550199", atMs: "1788434100000" }, { kind: "renamed", name: "Weekend crew", atMs: "1788434150000" }] }, messages: [
     { id: "message-group-live-1", revision: "1", sender: "other", senderAddress: "+15555550142", body: "Plans for Saturday?", timestamp: "1788434200000", transport: "rcs", attachments: [] },
     { id: "message-group-live-2", revision: "1", sender: "other", body: "Sent from a number that is not in the roster", timestamp: "1788434300000", transport: "rcs", attachments: [] },
     { id: "message-group-live-3", revision: "1", sender: "self", body: "Saturday works", timestamp: "1788434400000", transport: "rcs", status: "delivery-confirmed", attachments: [] },
   ] },
-  { id: "conv-group-unnamed", name: "+15555550142, +15555550199", preview: "Unnamed group", unread: 0, participants: fixtureGroupMembers, group: { members: fixtureGroupMembers, state: "live", memberRevision: "1", canCreate: false, createNeedsConfirmation: false, notices: [] }, messages: [] },
+  { id: "conv-group-unnamed", name: "+15555550142, +15555550199", preview: "Unnamed group", unread: 0, participants: fixtureGroupMembers, group: { ...fixtureGroupDefaults, members: fixtureGroupMembers, state: "live", memberRevision: "1", canCreate: false, createNeedsConfirmation: false, notices: [] }, messages: [] },
   { id: "conv-group-paused", name: "Project team", preview: "Members changed", unread: 0, participants: fixtureGroupMembers, group: { ...fixtureGroupNamed("Project team", { state: "paused", memberRevision: "5" }) }, messages: [
     { id: "message-group-paused-1", revision: "1", sender: "other", senderAddress: "+15555550199", body: "Moving the review to Monday", timestamp: "1788434500000", transport: "rcs", attachments: [] },
   ] },
@@ -211,7 +218,7 @@ fixtureSnapshot.conversations.push(...([
   ] },
   { id: "conv-group-long-name", name: "Long group name for the header and details dialog", preview: "Long name", unread: 0, participants: fixtureGroupMembers, group: { ...fixtureGroupNamed("Long group name for the header and details dialog that keeps going well past the header width and wraps inside the dialog", { state: "live", memberRevision: "2" }) }, messages: [] },
 ] satisfies FixtureConversationInput[]).map(fixtureConversation));
-fixtureSnapshot.conversations.find(conversation => conversation.id === "conv-group-numbers")!.group = { members: ["+18015551234", "+15555550199"], state: "unlinked", memberRevision: "1", canCreate: true, createNeedsConfirmation: false, notices: [] };
+fixtureSnapshot.conversations.find(conversation => conversation.id === "conv-group-numbers")!.group = { ...fixtureGroupDefaults, members: ["+18015551234", "+15555550199"], state: "unlinked", memberRevision: "1", canCreate: true, createNeedsConfirmation: false, notices: [] };
 // RCS media UX states (incoming placeholders and outgoing send statuses); see rcsMediaFixtures.ts.
 fixtureSnapshot.conversations.push(fixtureConversation({ id: "conv-rcs-media", name: "Google Messages media", preview: "Ten files from the trip", unread: 0, participants: ["+15555550142"], messages: fixtureRcsMediaMessages }));
 // Send-again UX states (resend-ux spec, Fixtures). Chains link only through sentAgain; ids are fixture-only.
@@ -235,6 +242,8 @@ fixtureSnapshot.conversations.push(fixtureConversation({ id: "conv-resend", name
 /** Fixture drafts keyed by conversation ID; mirrors the native compose-draft save contract (session.rs). */
 const fixtureDrafts = new Map<string, Draft>();
 const fixtureDraftRedirects = new Map<string, string>();
+/** The conversation each redirected draft ID was recorded under, so a pairing with another conversation is refused. */
+const fixtureDraftRedirectSources = new Map<string, string>();
 /** Merged-away conversation ID to its survivor; requests for the former resolve to the latter, as the core does. */
 const fixtureRedirects = new Map<string, string>();
 const fixtureToneOverrides = new Map<string, number>();
@@ -390,12 +399,70 @@ const canonicalRecipients = (recipientIds: string[]) => [...new Set(recipientIds
 const recipientSetKey = (recipientIds: string[]) => canonicalRecipients(recipientIds).sort().join("\n");
 const sameRecipientSet = (left: string[], right: string[]) => recipientSetKey(left) === recipientSetKey(right);
 const isEstablishedFixtureConversation = (conversationId: string) => fixtureSnapshot.conversations.some((conversation) => conversation.id === conversationId);
-const matchingFixtureConversationId = (recipientIds: string[]) => fixtureSnapshot.conversations.find((conversation) => sameRecipientSet(conversation.participants ?? [], recipientIds))?.id
-  ?? [...fixtureDrafts.values()].find((draft) => !isEstablishedFixtureConversation(draft.conversationId) && sameRecipientSet(draft.recipientIds, recipientIds))?.conversationId;
-const mergeDraftText = (target: string, incoming: string) => target && incoming && target !== incoming ? `${target}\n${incoming}` : target || incoming;
+/** Draft IDs whose draft carries a compose intent. A conversation row reports the flag of its own draft (load_state). */
+const fixtureComposeIntentDraftIds = new Set<string>();
+const FIXTURE_RECIPIENT_PATTERN = /^\+[1-9]\d{6,14}$/;
+/** Compose intents and returns need an established conversation: listed, with stored history. */
+const hasFixtureHistory = (conversationId: string) => (fixtureSnapshot.conversations.find((conversation) => conversation.id === conversationId)?.messages.length ?? 0) > 0;
+const fixtureDraftHasIntent = (draft: Draft | undefined) => Boolean(draft && fixtureComposeIntentDraftIds.has(draft.id));
+/** Canonical, de-duplicated recipients of a compose intent. An empty, oversized or malformed list is `invalid-request`. */
+/** The stored vector of a compose intent, normalized as a save stores it; an empty, oversized or malformed list is `invalid-request`. */
+const fixtureIntentRecipients = (recipientIds: string[]) => {
+  const canonical = recipientIds.map(canonicalRecipientAddress);
+  if (!canonical.length || canonical.length > 20 || !canonical.every(id => FIXTURE_RECIPIENT_PATTERN.test(id))) throw fixtureError("invalid-request", "Invalid compose intent.");
+  return [...new Set(nativeFixtureRecipients(recipientIds))];
+};
+/** The latest message time of a conversation, for ordering matches; an unreadable time sorts as oldest. */
+const fixtureLastActivity = (conversation: ConversationView) => Math.max(0, ...conversation.messages.map((message) => Number(message.timestamp) || 0));
+/**
+ * The conversation a recipient set lands on, in native order (conversation_for_compose_recipients): the newest conversation
+ * with history whose participants match, unless that is the source; otherwise the newest stored draft elsewhere whose
+ * recipients match. A listed row with no history is never chosen by its participants alone.
+ */
+const fixtureComposeDestination = (recipientIds: string[], sourceConversationId?: string) => {
+  // Listed later means inserted later, so on an equal latest time the later-listed conversation is the newer one (native local_order).
+  const newestHistory = [...fixtureSnapshot.conversations]
+    .reverse()
+    .filter((conversation) => conversation.messages.length > 0 && sameRecipientSet(conversation.participants ?? [], recipientIds))
+    .sort((a, b) => fixtureLastActivity(b) - fixtureLastActivity(a))[0];
+  if (newestHistory && newestHistory.id !== sourceConversationId) return newestHistory.id;
+  return [...fixtureDrafts.values()]
+    .reverse()
+    .filter((draft) => draft.conversationId !== sourceConversationId && sameRecipientSet(draft.recipientIds, recipientIds))
+    .sort((a, b) => (fixtureIssueOrder.get(b.id) ?? 0) - (fixtureIssueOrder.get(a.id) ?? 0))[0]?.conversationId;
+};
+/** The group name a draft keeps: only a draft to two or more recipients has one, and a blank name is no name. */
+const fixtureDraftGroupName = (name: string | undefined, recipientCount: number) => (recipientCount > 1 && name?.trim() ? name : undefined);
+/** Both texts one blank line apart when both are present, as merge_draft_text in crates/client-core/src/lib.rs joins them. */
+const mergeDraftText = (target: string, incoming: string) => target && incoming ? `${target}\n\n${incoming}` : target + incoming;
+/** The next revision, computed on the decimal string so a large revision keeps its precision. */
+const nextRevision = (revision: string) => (BigInt(revision) + 1n).toString();
+/** The recipients a draft stores, read as normalize_recipient does in crates/desktop-api/src/compose.rs; an invalid one is refused. */
+const nativeFixtureRecipients = (recipientIds: string[]) => recipientIds.map((value) => {
+  const compact = value.trim().replace(/[ \-().]/g, "");
+  const plus = compact.startsWith("+");
+  const digits = plus ? compact.slice(1) : compact;
+  if (digits.length < 3 || digits.length > 15 || !/^\d+$/.test(digits)) throw fixtureError("invalid-recipient", "Recipients must be phone numbers (international +CC format, national digits, or a short code). Other address types are not supported.");
+  return plus ? `+${digits}` : digits;
+});
 const mergeAttachmentIds = (target: string[], incoming: string[]) => [...new Set([...target, ...incoming])];
+/** Every draft ID this fixture has issued, or retired by a move or discard: none is handed out again, seeded or not. */
+const fixtureIssuedDraftIds = new Set<string>();
+/** The issue sequence of each minted draft, the order native `local_order` gives. */
+const fixtureIssueOrder = new Map<string, number>();
+let fixtureIssues = 0;
+/** The conversation's first draft is `draft-fixture-<conversation>`; a later one takes the smallest unused `-n` suffix. */
+const mintFixtureDraftId = (conversationId: string) => {
+  const base = `draft-fixture-${conversationId}`;
+  const taken = (id: string) => fixtureIssuedDraftIds.has(id) || [...fixtureDrafts.values()].some((draft) => draft.id === id);
+  let id = base;
+  for (let suffix = 2; taken(id); suffix++) id = `${base}-${suffix}`;
+  fixtureIssuedDraftIds.add(id);
+  fixtureIssueOrder.set(id, ++fixtureIssues);
+  return id;
+};
 const newFixtureDraft = (conversationId: string): Draft => ({
-  id: `draft-fixture-${conversationId}`,
+  id: mintFixtureDraftId(conversationId),
   conversationId,
   text: "",
   recipientIds: [],
@@ -414,6 +481,16 @@ const fixtureMovedDraft = (id: string): Draft | undefined => {
   const targetId = fixtureDraftRedirects.get(id);
   return targetId ? [...fixtureDrafts.values()].find(draft => draft.id === targetId) : undefined;
 };
+/**
+ * A draft ID that is no longer live. Paired with a conversation other than the one it was recorded under, it is
+ * invalid-draft (native validate_draft_source); otherwise a redirect is reported as draft-moved.
+ */
+const refuseFixtureMovedId = (id: string, conversationId: string) => {
+  const source = fixtureDraftRedirectSources.get(id);
+  if (source !== undefined && conversationId && conversationId !== source) throw fixtureError("invalid-draft", "The draft does not belong to this conversation.");
+  const moved = fixtureMovedDraft(id);
+  if (moved) throw fixtureMovedError(moved);
+};
 const fixtureAccount = (): HostedAccountView => ({ available: true, signedIn: false, accountLabel: null, classification: null, entitlement: null, access: null, hasVault: false, resumable: false, providers: ["apple", "google"] });
 /** Display-only fixture views deliberately have no reducer or event transition logic. */
 const cannedHostedView = (screen = "welcome", scenario = "new"): HostedPreviewView => ({
@@ -426,72 +503,141 @@ const fixtureConversationIds = () => [...fixtureSnapshot.conversations.map(c => 
 /** Draft-only conversations are listed like the host lists them. */
 const fixtureDraftConversations = (): ConversationView[] => [...fixtureDrafts.values()]
   .filter(draft => !fixtureSnapshot.conversations.some(c => c.id === draft.conversationId))
-  .map(draft => fixtureConversation({ id: draft.conversationId, name: draft.recipientIds.join(", ") || "New message", preview: draft.text ? `Draft: ${draft.text.slice(0, 80)}` : "Draft", unread: 0, messages: [], draftOnly: true, recipientlessDraft: draft.recipientIds.length === 0 }));
+  .map(draft => fixtureConversation({ id: draft.conversationId, name: draft.recipientIds.join(", ") || "New message", preview: draft.text ? `Draft: ${draft.text.slice(0, 80)}` : "Draft", unread: 0, messages: [], draftOnly: true, composeIntent: true, recipientlessDraft: draft.recipientIds.length === 0 }));
 /**
  * Empty draft ID: create the draft (or attach to the conversation's existing one); an empty
  * conversation ID also creates a new conversation. Saves are CAS on a numeric revision.
  */
 const fixtureSave = (input: DraftInput): Draft => {
-  const expected = Number(input.expectedRevision);
   if (!/^\d+$/.test(input.expectedRevision)) throw fixtureError("invalid-draft", "The draft revision is invalid.");
-  const recipientIds = canonicalRecipients(input.recipientIds);
+  const recipientIds = nativeFixtureRecipients(input.recipientIds);
   const source = input.id ? [...fixtureDrafts.values()].find((draft) => draft.id === input.id) : undefined;
   if (input.id && !source) {
-    const moved = fixtureMovedDraft(input.id);
-    if (moved) throw fixtureMovedError(moved);
+    refuseFixtureMovedId(input.id, input.conversationId);
     throw fixtureError("not-found", "The requested stored item was not found.");
   }
   if (source && input.conversationId && input.conversationId !== source.conversationId) throw fixtureError("invalid-draft", "The draft does not belong to this conversation.");
-  if (source && Number(source.revision) !== expected) throw fixtureError("stale-draft", `The draft changed elsewhere (current revision ${source.revision}); both versions were kept.`);
+  // The draft this save writes to: the ID's draft, or else the explicit conversation's own draft.
+  const anchor = source ?? (input.conversationId ? fixtureDrafts.get(input.conversationId) : undefined);
+  if (anchor && anchor.revision !== input.expectedRevision) throw fixtureError("stale-draft", `The draft changed elsewhere (current revision ${anchor.revision}); both versions were kept.`);
   if (Boolean(input.gatewayId) !== Boolean(input.simId)) throw fixtureError("invalid-route", "Select a gateway and SIM together.");
-  const emptyCreate = !source && !input.conversationId && !recipientIds.length;
-  const recipientless = emptyCreate ? [...fixtureDrafts.values()].find((draft) => !isEstablishedFixtureConversation(draft.conversationId) && !draft.recipientIds.length) : undefined;
-  if (recipientless) {
-    if (!input.text && !input.attachmentIds.length) return recipientless;
-    throw fixtureMovedError(recipientless);
-  }
+  return anchor ? saveAnchoredFixtureDraft(anchor, input, recipientIds) : saveNewFixtureDraft(input, recipientIds);
+};
 
-  const matchingConversationId = recipientIds.length ? matchingFixtureConversationId(recipientIds) : undefined;
-  const sourceRecipients = source ? canonicalRecipients(source.recipientIds) : [];
-  const recipientSetChanged = source && !sameRecipientSet(sourceRecipients, recipientIds);
-  const adoptedHistory = Boolean(source && isEstablishedFixtureConversation(source.conversationId));
-  const shouldFork = adoptedHistory && recipientSetChanged && !matchingConversationId;
-  const targetConversationId = shouldFork
-    ? `conv-fixture-new-${++fixtureCreated}`
-    : ((matchingConversationId ?? source?.conversationId ?? input.conversationId) || `conv-fixture-new-${++fixtureCreated}`);
-  const target = fixtureDrafts.get(targetConversationId) ?? newFixtureDraft(targetConversationId);
-  if (!source && !input.conversationId && fixtureDrafts.has(targetConversationId)) {
-    if (!input.text && !input.attachmentIds.length) return target;
-    throw fixtureMovedError(target);
+/** A save to a stored draft: a compose or history-less draft moves on a real recipient change; any other save stays put. */
+const saveAnchoredFixtureDraft = (anchor: Draft, input: DraftInput, recipientIds: string[]): Draft => {
+  const composing = fixtureDraftHasIntent(anchor) || !hasFixtureHistory(anchor.conversationId);
+  if (composing && !recipientIds.length && anchor.recipientIds.length && fixtureOtherRecipientlessDraft(anchor.id)) {
+    throw fixtureError("recipientless-draft-exists", "A recipientless draft already exists.");
   }
-  if (!source && Number(target.revision) !== expected) {
-    throw fixtureError("stale-draft", `The draft changed elsewhere (current revision ${target.revision}); both versions were kept.`);
+  const changed = composing && recipientIds.length > 0 && !sameRecipientSet(anchor.recipientIds, recipientIds);
+  const destination = changed
+    ? fixtureComposeDestination(recipientIds, anchor.conversationId) ?? (hasFixtureHistory(anchor.conversationId) ? `conv-fixture-new-${++fixtureCreated}` : undefined)
+    : undefined;
+  if (destination) {
+    // A compose move carries the intent to its destination, as the native move sets draft_only.
+    const moving = { text: input.text, attachmentIds: input.attachmentIds, recipientIds, gatewayId: input.gatewayId, simId: input.simId, groupName: fixtureDraftGroupName(input.groupName, recipientIds.length) };
+    const moved = moveFixtureDraft(anchor, moving, destination);
+    fixtureComposeIntentDraftIds.add(moved.id);
+    return moved;
   }
-  if (source && target !== source && Number(target.revision) > 0 && !matchingConversationId) {
-    throw fixtureError("stale-draft", `The draft changed elsewhere (current revision ${target.revision}); both versions were kept.`);
-  }
-  const incomingText = input.text;
-  const incomingAttachments = input.attachmentIds;
   const saved: Draft = {
-    id: target.id,
-    conversationId: targetConversationId,
-    text: !source || target === source ? incomingText : mergeDraftText(target.text, incomingText),
+    id: anchor.id,
+    conversationId: anchor.conversationId,
+    text: input.text,
     recipientIds,
-    attachmentIds: !source || target === source ? incomingAttachments : mergeAttachmentIds(target.attachmentIds, incomingAttachments),
-    gatewayId: input.gatewayId || target.gatewayId || source?.gatewayId,
-    simId: input.simId || target.simId || source?.simId,
-    revision: String(Number(target.revision) + 1),
+    attachmentIds: input.attachmentIds,
+    gatewayId: input.gatewayId || anchor.gatewayId,
+    simId: input.simId || anchor.simId,
+    groupName: fixtureDraftGroupName(input.groupName, recipientIds.length),
+    revision: nextRevision(anchor.revision),
   };
-  if (source && source.conversationId !== targetConversationId) {
-    fixtureDrafts.delete(source.conversationId);
-    for (const [id, targetId] of fixtureDraftRedirects) {
-      if (targetId === source.id) fixtureDraftRedirects.set(id, saved.id);
-    }
-    fixtureDraftRedirects.set(source.id, saved.id);
-  }
   fixtureDrafts.set(saved.conversationId, saved);
+  if (!hasFixtureHistory(saved.conversationId)) fixtureComposeIntentDraftIds.add(saved.id);
   return saved;
 };
+
+/** A first save with no stored draft: an explicit conversation keeps it; otherwise the native create and reuse rules apply. */
+const saveNewFixtureDraft = (input: DraftInput, recipientIds: string[]): Draft => {
+  const matching = !input.conversationId && recipientIds.length ? fixtureComposeDestination(recipientIds) : undefined;
+  if (!input.conversationId) {
+    const reusable = recipientIds.length
+      ? (matching ? fixtureDrafts.get(matching) : undefined)
+      : [...fixtureDrafts.values()].find((draft) => !isEstablishedFixtureConversation(draft.conversationId) && !draft.recipientIds.length);
+    if (reusable) {
+      if (input.text || input.attachmentIds.length) throw fixtureMovedError(reusable);
+      return recipientIds.length ? establishFixtureIntent(reusable, recipientIds) : reusable;
+    }
+  }
+  if (input.expectedRevision !== "0") throw fixtureError("stale-draft", "The draft changed elsewhere (current revision 0); both versions were kept.");
+  const conversationId = input.conversationId || matching || `conv-fixture-new-${++fixtureCreated}`;
+  const saved: Draft = {
+    id: mintFixtureDraftId(conversationId),
+    conversationId,
+    text: input.text,
+    recipientIds,
+    attachmentIds: input.attachmentIds,
+    gatewayId: input.gatewayId,
+    simId: input.simId,
+    groupName: fixtureDraftGroupName(input.groupName, recipientIds.length),
+    revision: "1",
+  };
+  fixtureDrafts.set(conversationId, saved);
+  // A compose that starts with no conversation carries the intent, even onto established history (native insert_initial_draft).
+  if (!input.conversationId || !hasFixtureHistory(conversationId)) fixtureComposeIntentDraftIds.add(saved.id);
+  return saved;
+};
+
+/** One move, for a recipient change or a return. An existing destination keeps its ID at its revision plus one; otherwise a fresh ID takes the source's revision plus one. */
+const moveFixtureDraft = (source: Draft, moving: Pick<Draft, "text" | "attachmentIds" | "recipientIds" | "gatewayId" | "simId" | "groupName">, destinationConversationId: string): Draft => {
+  const destination = fixtureDrafts.get(destinationConversationId);
+  // The submitted name replaces the destination's, as native merge and move store it; a return passes none.
+  const saved: Draft = destination
+    ? {
+        id: destination.id,
+        conversationId: destinationConversationId,
+        text: mergeDraftText(destination.text, moving.text),
+        recipientIds: moving.recipientIds,
+        attachmentIds: mergeAttachmentIds(destination.attachmentIds, moving.attachmentIds),
+        gatewayId: moving.gatewayId || destination.gatewayId,
+        simId: moving.simId || destination.simId,
+        groupName: moving.groupName,
+        revision: nextRevision(destination.revision),
+      }
+    : {
+        id: mintFixtureDraftId(destinationConversationId),
+        conversationId: destinationConversationId,
+        text: moving.text,
+        recipientIds: moving.recipientIds,
+        attachmentIds: moving.attachmentIds,
+        gatewayId: moving.gatewayId || source.gatewayId,
+        simId: moving.simId || source.simId,
+        groupName: moving.groupName,
+        revision: nextRevision(source.revision),
+      };
+  fixtureDrafts.delete(source.conversationId);
+  fixtureIssuedDraftIds.add(source.id);
+  for (const [id, targetId] of fixtureDraftRedirects) {
+    if (targetId === source.id) fixtureDraftRedirects.set(id, saved.id);
+  }
+  fixtureDraftRedirects.set(source.id, saved.id);
+  fixtureDraftRedirectSources.set(source.id, source.conversationId);
+  if (source.id !== saved.id) fixtureComposeIntentDraftIds.delete(source.id);
+  fixtureDrafts.set(destinationConversationId, saved);
+  return saved;
+};
+
+/** Native establish_addressed_intent: an intent that already holds this exact vector is kept; otherwise the vector is stored at the next revision. */
+const establishFixtureIntent = (draft: Draft, recipientIds: string[]): Draft => {
+  if (fixtureDraftHasIntent(draft) && JSON.stringify(draft.recipientIds) === JSON.stringify(recipientIds)) return draft;
+  const saved: Draft = { ...draft, recipientIds, revision: nextRevision(draft.revision) };
+  fixtureDrafts.set(saved.conversationId, saved);
+  fixtureComposeIntentDraftIds.add(saved.id);
+  return saved;
+};
+
+/** A history-less, recipientless draft other than this one: the native refusal's rival (recipientless_draft). */
+const fixtureOtherRecipientlessDraft = (excludeId: string) => [...fixtureDrafts.values()].find((draft) => draft.id !== excludeId && !draft.recipientIds.length && !hasFixtureHistory(draft.conversationId));
 let fixtureNotificationSound = false;
 const FIXTURE_DIAGNOSTICS_LIMIT_BYTES = 4 * 1024 * 1024;
 const FIXTURE_DIAGNOSTICS_GROWTH_BYTES = 64 * 1024;
@@ -1007,11 +1153,45 @@ async function fixtureFetchUpdate(id: string, requestId: string): Promise<Instal
 }
 
 export const fixtureBridge: DesktopBridge = {
+  begin_compose_intent: async ({ conversationId, recipientIds }) => {
+    const recipients = fixtureIntentRecipients(recipientIds);
+    if (!hasFixtureHistory(conversationId)) throw fixtureError("invalid-request", "Only a conversation with history can open a compose intent.");
+    const current = fixtureDrafts.get(conversationId) ?? newFixtureDraft(conversationId);
+    if (fixtureComposeIntentDraftIds.has(current.id) && sameRecipientSet(current.recipientIds, recipients)) return current;
+    const saved = { ...current, recipientIds: recipients, revision: nextRevision(current.revision) };
+    fixtureDrafts.set(conversationId, saved);
+    fixtureComposeIntentDraftIds.add(saved.id);
+    return saved;
+  },
+  end_compose_intent: async ({ id, conversationId, expectedRevision, returnToConversationId }) => {
+    const current = fixtureDrafts.get(conversationId);
+    if (!current || current.id !== id) {
+      if ([...fixtureDrafts.values()].some(draft => draft.id === id)) throw fixtureError("invalid-draft", "The draft does not belong to this conversation.");
+      refuseFixtureMovedId(id, conversationId);
+      throw fixtureError("draft-moved", "Draft moved.");
+    }
+    if (current.revision !== expectedRevision) throw fixtureError("stale-draft", "Draft changed.");
+    if (!returnToConversationId) {
+      if (!hasFixtureHistory(conversationId)) throw fixtureError("invalid-request", "Only a conversation with history can end a compose intent.");
+      fixtureComposeIntentDraftIds.delete(current.id);
+      return current;
+    }
+    if (hasFixtureHistory(conversationId) || !hasFixtureHistory(returnToConversationId)) throw fixtureError("invalid-request", "Invalid return.");
+    // A return hands the draft back to its origin without the intent, as the native return clears draft_only.
+    const returned = moveFixtureDraft(current, { text: current.text, attachmentIds: current.attachmentIds, recipientIds: [], gatewayId: current.gatewayId, simId: current.simId, groupName: undefined }, returnToConversationId);
+    fixtureComposeIntentDraftIds.delete(returned.id);
+    return returned;
+  },
+  request_group_member_change: async () => ({ accepted: true, requestId: "fixture-member-change" }),
+  dismiss_group_member_change: async () => {},
   load_state: async (conversationId, historyFromMessageId, options) => {
     const redirectedTo = conversationId ? fixtureRedirects.get(conversationId) : undefined;
     const active = redirectedTo ?? (conversationId && fixtureConversationIds().includes(conversationId) ? conversationId : fixtureSnapshot.activeConversationId!);
     const requestedRedirect = redirectedTo && conversationId ? { from: conversationId, to: redirectedTo } : undefined;
-    const conversations = fixtureSnapshot.conversations.map(conversation => {
+    const conversations = fixtureSnapshot.conversations.map(stored => {
+      // Derived from the conversation's own draft, as the host reports it; draft-only means no stored history.
+      const composeIntent = fixtureDraftHasIntent(fixtureDrafts.get(stored.id));
+      const conversation = { ...stored, composeIntent, draftOnly: composeIntent && stored.messages.length === 0 };
       if (conversation.id !== active || options?.metadataOnly) return { ...conversation, messages: [] };
       const anchorIndex = historyFromMessageId === undefined ? -1 : conversation.messages.findIndex(message => message.id === historyFromMessageId);
       if (historyFromMessageId !== undefined && anchorIndex < 0) throw fixtureError("not-found", "The requested stored item was not found.");
@@ -1115,7 +1295,9 @@ export const fixtureBridge: DesktopBridge = {
     if (!draft) return;
     if (draft.id !== input.id || draft.revision !== input.expectedRevision) throw fixtureError("stale-draft", "The draft changed elsewhere; reload before deleting it.");
     if (draft.recipientIds.length || fixtureSnapshot.conversations.some(conversation => conversation.id === draft.conversationId && conversation.messages.length)) throw fixtureError("draft-not-discardable", "Only an empty recipientless draft can be deleted.");
+    fixtureComposeIntentDraftIds.delete(draft.id);
     fixtureDrafts.delete(input.conversationId);
+    fixtureIssuedDraftIds.add(draft.id);
   },
   send_draft: async input => {
     const conversation = fixtureSnapshot.conversations.find(item => item.id === input.conversationId);
@@ -1127,6 +1309,9 @@ export const fixtureBridge: DesktopBridge = {
     const timestamp = String(Date.now());
     const reply: MessageView = { id: `fixture-reply-${timestamp}`, revision: "1", sender: "self", body: input.text, timestamp, status: "queued-local", statusAt: timestamp, attachments: [], replyTo: fixtureReplyContext(target) };
     conversation.messages.push(reply);
+    // A sent draft has its history now, so the intent it carried ends with the send.
+    const sent = fixtureDrafts.get(input.conversationId);
+    if (sent) fixtureComposeIntentDraftIds.delete(sent.id);
     publishFixtureChange();
     return { accepted: true, status: "queued-local", revision: "1" };
   },

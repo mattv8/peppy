@@ -294,6 +294,27 @@ mark { background: var(--peppy-warning-surface); color: var(--peppy-text-primary
 .header-actions button:hover {
   background: var(--peppy-surface-hover);
 }
+/* The Escape wrapper around the group-name field adds no box of its own. */
+[data-rail-escape="ignore"] { display: contents; }
+/* "Add people" reads as a toggle while its rail is open, and as unavailable (with its reason) when writes are paused or the group cannot take people. */
+#header-add-people[aria-expanded="true"] {
+  background: var(--peppy-surface-active);
+}
+#header-add-people[aria-disabled="true"] {
+  opacity: .55;
+  cursor: not-allowed;
+}
+#header-add-people[aria-disabled="true"]:hover {
+  background: transparent;
+}
+@media (forced-colors: active) {
+  #header-add-people[aria-expanded="true"] {
+    border: 1px solid CanvasText;
+  }
+  #header-add-people[aria-disabled="true"] {
+    color: GrayText;
+  }
+}
 #mark-all-read-confirmation,
 #conversation-folder-confirmation,
 #sender-unblock-confirmation {
@@ -1766,8 +1787,8 @@ button.message-reply-context:focus-visible { outline: 2px solid var(--peppy-focu
 #new-group-name { min-width: 0; flex: 1 1 auto; height: var(--peppy-control-height); box-sizing: border-box; padding: 0 8px; border: 1px solid var(--peppy-border); border-radius: var(--peppy-control-radius); background: var(--peppy-surface-editor); color: var(--peppy-text-primary); font: inherit; }
 #new-group-name:focus-visible { outline: 2px solid var(--peppy-focus); outline-offset: -2px; }
 @media (pointer: coarse) {
-  #header-group-details, .group-member-row, [id^="group-message-edit-"] { min-height: 44px; }
-  #header-group-details { min-width: 44px; }
+  #header-group-details, #header-add-people, .group-member-row, [id^="group-message-edit-"] { min-height: 44px; }
+  #header-group-details, #header-add-people { min-width: 44px; }
 }
 @media (forced-colors: active) {
   #conversation-mms-badge, #conversation-rcs-badge { border-color: CanvasText; color: CanvasText; }

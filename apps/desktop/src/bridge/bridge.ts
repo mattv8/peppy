@@ -159,6 +159,10 @@ export const renewHostedSession = () => "__TAURI_INTERNALS__" in window
   ? invoke<void>("hosted_session_renew")
   : Promise.resolve();
 export const tauriBridge: DesktopBridge = {
+  begin_compose_intent: input => invoke("begin_compose_intent", { input }),
+  end_compose_intent: input => invoke("end_compose_intent", { input }),
+  request_group_member_change: input => invoke("request_group_member_change", { input }),
+  dismiss_group_member_change: requestId => invoke("dismiss_group_member_change", { requestId }),
   launch_progress: () => invoke("launch_progress"),
   plugins_list: () => invoke("plugins_list"),
   plugin_phone_rules: () => invoke("plugin_phone_rules"),
@@ -337,6 +341,10 @@ const missingHost = (method: keyof DesktopBridge) => async () => { throw { code:
 // Hosts without native diagnostics omit all four methods so the settings section is absent.
 export const DIAGNOSTICS_METHOD_NAMES: ReadonlySet<string> = new Set(["get_diagnostics_state", "set_diagnostics_enabled", "export_diagnostics_log", "clear_diagnostics_log"]);
 export const MISSING_HOST_METHOD_NAMES = [
+  "begin_compose_intent",
+  "end_compose_intent",
+  "request_group_member_change",
+  "dismiss_group_member_change",
   "load_state",
   "search_local",
   "advance_search_index",
