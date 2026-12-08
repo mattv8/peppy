@@ -76,7 +76,8 @@ impl ProtectedGrants {
         hash.update(self.binding.as_bytes());
         hash.update(id.as_bytes());
         let digest = hash.finalize();
-        format!("plugins.grant.v1.{digest:x}")
+        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        format!("plugins.grant.v1.{hex}")
     }
 }
 
@@ -3209,6 +3210,18 @@ mod tests {
     use std::thread;
 
     const PLUGIN: &str = "com.example.race";
+
+    #[test]
+    fn protected_grant_key_keeps_its_persisted_name() {
+        let grants = ProtectedGrants {
+            secrets: Arc::new(MemoryStore::default()),
+            binding: "binding".into(),
+        };
+        assert_eq!(
+            grants.account(PLUGIN),
+            "plugins.grant.v1.b63e33b781b671d8ea1ed284cef60e6993cfa8b799ddcf1511a5d950c0fa0fb1"
+        );
+    }
 
     #[test]
     fn unapproved_placeholder_is_reported_as_needing_approval() {

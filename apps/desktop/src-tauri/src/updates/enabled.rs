@@ -25,7 +25,7 @@ use crate::error::{BridgeError, BridgeResult};
 use self::policy::{defer_is_active, parse_channel, strictly_newer, RetrySchedule, LATER_SECS};
 pub(crate) use self::policy::{should_start_update_loops, STARTUP_DELAY_SECS};
 use super::{
-    types::{UpdateChannel, UpdatePhase, UpdateStatus},
+    types::{UpdateChannel, UpdatePhase, UpdateStatus, UNSUPPORTED_PACKAGE_KIND},
     STATE_EVENT,
 };
 
@@ -321,12 +321,13 @@ impl UpdateManager {
         current_version: &str,
         automatic: bool,
     ) -> BridgeResult<Option<StagedUpdate>> {
+        let target = qualified_target(&self.status().package_kind)?;
         let manifest = feed::manifest(channel).await?;
         let key = option_env!("PEPPY_UPDATE_PUBLIC_KEY").unwrap_or_default();
         let update = app
             .updater_builder()
             .pubkey(key)
-            .target(qualified_target(&self.status().package_kind)?)
+            .target(target)
             .timeout(Duration::from_secs(30))
             .build()
             .and_then(|updater| updater.restore_update(manifest))
@@ -948,6 +949,12 @@ fn release_notes(version: &str) -> String {
     format!("https://github.com/mattv8/peppy/releases/tag/v{version}")
 }
 fn qualified_target(package_kind: &str) -> BridgeResult<String> {
+    if package_kind == UNSUPPORTED_PACKAGE_KIND {
+        return Err(BridgeError::new(
+            "update-target",
+            "This update target is unsupported.",
+        ));
+    }
     let base = tauri_plugin_updater::target()
         .ok_or_else(|| BridgeError::new("update-target", "This update target is unsupported."))?;
     Ok(format!("{base}-{package_kind}"))
@@ -977,6 +984,11 @@ mod tests {
     use super::*;
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use ed25519_dalek::Signer as _;
+
+    #[test]
+    fn unsupported_package_cannot_select_an_update_target() {
+        assert!(qualified_target("unsupported").is_err());
+    }
 
     fn state() -> Inner {
         Inner {

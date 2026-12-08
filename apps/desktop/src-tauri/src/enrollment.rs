@@ -368,7 +368,8 @@ fn owner_checkpoint_key(origin: &str) -> String {
 
 fn pending_secret_key(prefix: &str, origin: &str) -> String {
     let digest = Sha256::digest(origin.as_bytes());
-    format!("{prefix}{digest:x}")
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{prefix}{hex}")
 }
 
 fn owner_secret_key(origin: &str) -> String {
@@ -405,8 +406,7 @@ fn tombstone_if_present(store: &dyn SecretStore, account: &str) -> BridgeResult<
 }
 
 fn vault_request_checkpoint_key(origin: &str) -> String {
-    let digest = Sha256::digest(origin.as_bytes());
-    format!("{VAULT_REQUEST_CHECKPOINT_PREFIX}{digest:x}")
+    pending_secret_key(VAULT_REQUEST_CHECKPOINT_PREFIX, origin)
 }
 
 fn tombstone_vault_request_checkpoint(store: &dyn SecretStore, origin: &str) -> BridgeResult<()> {
@@ -7013,6 +7013,22 @@ mod owner_retry_tests {
                 .pending_vault_request()
                 .is_some());
         }
+    }
+
+    #[test]
+    fn protected_enrollment_keys_keep_their_persisted_names() {
+        assert_eq!(
+            owner_secret_key(ORIGIN),
+            "enrollment-owner-secret:v1:d5ca8d7b1a8a2610f5310eebf9c920f2a92cf20c9b884dd7d725040a3648b4e0"
+        );
+        assert_eq!(
+            vault_secret_key(ORIGIN),
+            "enrollment-vault-secret:v1:d5ca8d7b1a8a2610f5310eebf9c920f2a92cf20c9b884dd7d725040a3648b4e0"
+        );
+        assert_eq!(
+            vault_request_checkpoint_key(ORIGIN),
+            "enrollment-vault-request:v1:d5ca8d7b1a8a2610f5310eebf9c920f2a92cf20c9b884dd7d725040a3648b4e0"
+        );
     }
 
     #[test]
