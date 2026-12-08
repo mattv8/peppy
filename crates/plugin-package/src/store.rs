@@ -116,15 +116,11 @@ pub enum Approval {
     },
 }
 
-/// Answers for several plugins and the developer-folder records of the same index read.
+/// Approval answers and registry status expiries from the same index read.
 #[derive(Debug, Default)]
 pub struct RegistryBatch {
     /// One answer per requested id, in order.
     pub answers: Vec<Result<Approval>>,
-    /// UNVERIFIED. Every record marked as a developer folder, read without authentication. A host may
-    /// use it only to choose ids to drain (cancel leases, take gates); it is never authority to stop a
-    /// running instance or to withdraw.
-    pub developer_folders: Vec<String>,
     /// The recorded status expiry of each registry install that authenticates (MAC, anchor and pointer
     /// agree), is enabled and not revoked. Used only to schedule a recheck, never as evidence to withdraw.
     pub registry_expiries: Vec<(String, u64)>,
@@ -682,23 +678,17 @@ impl PluginStore {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        Ok(self.batch(ids)?.answers)
+        let _lock = lock_shared(&self.binding_dir())?;
+        let index = self.read_index_strict()?;
+        Ok(ids.iter().map(|id| self.approval_in(&index, id)).collect())
     }
 
-    /// `approvals` plus the developer-folder records, from one strict index read. A missing or
+    /// `approvals` plus the registry status expiries, from one strict index read. A missing or
     /// unreadable index is an error for every id, as it is for `approval`.
     pub fn batch(&self, ids: &[&str]) -> Result<RegistryBatch> {
         let _lock = lock_shared(&self.binding_dir())?;
         let index = self.read_index_strict()?;
         let answers = ids.iter().map(|id| self.approval_in(&index, id)).collect();
-        let developer_folders = index
-            .plugins
-            .iter()
-            .filter(|(_, record)| {
-                record.registry.is_none() && record.developer_folder == Some(true)
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
         let registry_expiries = index
             .plugins
             .iter()
@@ -709,7 +699,6 @@ impl PluginStore {
             .collect();
         Ok(RegistryBatch {
             answers,
-            developer_folders,
             registry_expiries,
         })
     }
@@ -2935,7 +2924,7 @@ mod commit_tests {
     }
 
     #[test]
-    fn batch_names_every_developer_folder_record_and_answers_each_id() {
+    fn batch_answers_each_id_in_order() {
         let root = tempfile::tempdir().unwrap();
         let sources = tempfile::tempdir().unwrap();
         let freshness = Freshness::default();
@@ -2947,7 +2936,7 @@ mod commit_tests {
             .unwrap();
         store.install(&preview.preview_id).unwrap();
         let batch = store.batch(&["com.example.absent", ID]).unwrap();
-        assert_eq!(batch.developer_folders, vec![ID.to_owned()]);
+        assert!(batch.registry_expiries.is_empty());
         assert!(matches!(
             batch.answers[0],
             Ok(super::Approval::NotInstalled)
@@ -3250,7 +3239,7 @@ mod commit_tests {
         assert_eq!(serde_json::to_string(&grant).unwrap(), before);
     }
 
-    /// A record sealed by the format before `status_expires_at` existed, as the store wrote it under
+    /// A record made by the current sealer in the old byte shape, with the expiry omitted, under
     /// `KEY` and binding `binding-a`. It is verified as it is, never resealed.
     #[test]
     fn a_pre_change_sealed_record_verifies_without_resealing() {

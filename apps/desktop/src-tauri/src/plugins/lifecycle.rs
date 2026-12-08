@@ -473,12 +473,6 @@ struct HostState {
     /// after its status lapsed, or after its recorded expiry. Set by a complete sweep, and read by the
     /// entry points that already reconcile, so no timer is needed.
     phone_recheck_at: Option<u64>,
-    /// Developer plugins this host stopped from its own runtime record (`Slot::Running` with the developer
-    /// flag) at a switch-off, whose gates are still owed a drain. Trusted: it is the host's own record, not
-    /// the registry. Added at a switch-off, removed by a sweep that finds the id settled. Teardown does not
-    /// clear it, so a rebuilt host still drains these ids. Invariant: non-empty only while developer
-    /// folders are off, since a switch-on refuses while it is non-empty.
-    developer_drain: BTreeSet<String>,
     /// Counts teardowns. An admission or ticket is valid only for the generation it captured.
     generation: u64,
     developer_folders: bool,
@@ -1322,7 +1316,9 @@ impl Host {
     }
 
     pub(crate) fn disable_developer_folders(&self, activation: &Activation) -> BridgeResult<bool> {
-        let enabled = self.with_host(activation, |state| {
+        {
+            let mut state = self.lock();
+            state.ensure(activation, &self.this)?;
             state.developer_epoch = state
                 .developer_epoch
                 .checked_add(1)
@@ -1337,19 +1333,18 @@ impl Host {
                         .then_some(id.clone())
                 })
                 .collect();
-            // Every developer-folder plugin loses its authority at once. The running ones are trusted: they
-            // are recorded for a drain and stopped here. Reconciliation is armed before any withdrawal, so
-            // each set is settled under its gate.
-            state.developer_drain.extend(running.iter().cloned());
             state.phone_due = true;
             for id in &running {
                 state.stop(id);
             }
+            // An already admitted write can still land after retirement. Wait before taking the
+            // vault snapshot, including writes whose instances stopped before this switch.
+            state.pause(Point::Settling);
+            state.phone_gates.drain();
             state.reconcile_phone();
-            Ok(false)
-        })?;
+        }
         self.notify_changed();
-        Ok(enabled)
+        Ok(false)
     }
 
     pub(crate) fn preview_developer_folder(
@@ -2560,6 +2555,10 @@ impl HostState {
             return Ok(());
         }
         self.teardown();
+        // Old leases are cancelled. Wait for writes that already passed their lease check so
+        // the new host's first sweep sees their rows.
+        self.pause(Point::Settling);
+        self.phone_gates.drain();
         activation.session.plugin_fence.bind(this.clone());
         let binding = binding_key(&activation.session);
         let root = secure_store::plugin_storage_root(&*activation.secrets)?;
@@ -2749,10 +2748,6 @@ impl HostState {
     /// start once the flag is published.
     fn developer_regrant_preflight(&mut self) -> BridgeResult<Vec<String>> {
         let enabled = self.enabled_ids()?;
-        // A trusted drain still owed means a developer plugin may yet hold a write: nothing may be published.
-        if !self.developer_drain.is_empty() {
-            return Err(phone_rules_pending());
-        }
         let session = self
             .session
             .as_ref()
@@ -2762,11 +2757,20 @@ impl HostState {
         let rows = port.written().map_err(|_| phone_rules_pending())?;
         let owners: BTreeSet<String> = rows.into_iter().map(|(_, owner)| owner).collect();
         let owner_refs: Vec<&str> = owners.iter().map(String::as_str).collect();
-        let batch = self
-            .registry_batch(&owner_refs)
+        let answers = self
+            .store_ref()?
+            .approvals(&owner_refs)
             .map_err(|_| unavailable())?;
-        for plugin_id in &batch.developer_folders {
-            self.clear_before_regrant(plugin_id)?;
+        for (plugin_id, answer) in owners.iter().zip(answers) {
+            if matches!(
+                answer,
+                Ok(Approval::Approved {
+                    provenance: InstalledProvenance::DeveloperFolder,
+                    ..
+                })
+            ) {
+                self.clear_before_regrant(plugin_id)?;
+            }
         }
         Ok(enabled)
     }
@@ -2861,14 +2865,6 @@ impl HostState {
             return;
         };
         let port = self.phone_port(&session);
-        // Trusted drain. The developer plugins this host stopped from its own runtime record are drained
-        // before any registry read, so an unreadable index cannot skip them.
-        let trusted: Vec<String> = self.developer_drain.iter().cloned().collect();
-        for plugin_id in &trusted {
-            self.retire_trusted(plugin_id);
-            self.drain_gate(plugin_id);
-        }
-        // The live rows. A failed read leaves the pass due, and the trusted ids stay pending.
         let rows = match port.written() {
             Ok(rows) => rows,
             Err(_) => {
@@ -2884,38 +2880,8 @@ impl HostState {
             return;
         };
         let now = self.store_ref().map(|store| store.now_secs()).unwrap_or(0);
-        // Unverified developer markers only name candidates to drain. A candidate's lease is cancelled when
-        // it runs no instance, and its gate is taken through its strict settlement. A running instance is
-        // never stopped on a marker; only the trusted record above stops one.
-        let candidates: Vec<String> = if self.developer_folders {
-            Vec::new()
-        } else {
-            batch
-                .developer_folders
-                .iter()
-                .filter(|id| !owners.contains(*id) && !trusted.contains(*id))
-                .cloned()
-                .collect()
-        };
-        for plugin_id in &candidates {
-            if !matches!(self.slots.get(plugin_id), Some(Slot::Running(_))) {
-                if let Some(broker) = &self.broker {
-                    broker.retire_plugin(plugin_id);
-                }
-            }
-        }
-        // The candidates' strict answers: the second and last registry read of the pass.
-        let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
-        let candidate_answers = if candidates.is_empty() {
-            Some(Vec::new())
-        } else {
-            self.registry_batch(&candidate_refs)
-                .ok()
-                .map(|batch| batch.answers)
-        };
-        let mut settled = candidate_answers.is_some();
+        let mut settled = true;
         let mut recheck: Option<u64> = None;
-        let mut unsettled_trusted: BTreeSet<String> = BTreeSet::new();
         // The owners, each against its strict answer. The earliest recheck among the installs this sweep
         // keeps rules for.
         for (plugin_id, answer) in owners.iter().zip(batch.answers) {
@@ -2926,23 +2892,9 @@ impl HostState {
                     recheck = Some(recheck.map_or(deadline, |at| at.min(deadline)));
                 }
             }
-            if self
+            settled &= self
                 .settle_granted(port.as_ref(), plugin_id, granted)
-                .is_err()
-            {
-                settled = false;
-                if trusted.contains(plugin_id) {
-                    unsettled_trusted.insert(plugin_id.clone());
-                }
-            }
-        }
-        // The candidates, each against its strict answer like an owner. An unknown answer withdraws nothing.
-        if let Some(answers) = candidate_answers {
-            for (plugin_id, answer) in candidates.iter().zip(answers) {
-                settled &= self
-                    .settle_granted(port.as_ref(), plugin_id, self.grants_for(answer))
-                    .is_ok();
-            }
+                .is_ok();
         }
         // Registry installs with no rules on a phone schedule their future deadline. The list only schedules:
         // a deadline already passed is ignored, so an empty vault cannot re-arm a sweep at every entry point.
@@ -2955,9 +2907,6 @@ impl HostState {
                 recheck = Some(recheck.map_or(deadline, |at| at.min(deadline)));
             }
         }
-        // A trusted id that held no set after the drain owes nothing. An owner that did not settle stays pending.
-        self.developer_drain
-            .retain(|plugin_id| unsettled_trusted.contains(plugin_id));
         self.phone_due = !settled;
         if settled {
             self.phone_recheck_at = recheck;
@@ -2965,24 +2914,6 @@ impl HostState {
         } else {
             self.record_phone_failure();
         }
-    }
-
-    /// Retires a developer plugin the host stopped from its own runtime record: its slot when it runs as a
-    /// developer folder, and every broker instance of it, whatever its slot says.
-    fn retire_trusted(&mut self, plugin_id: &str) {
-        if matches!(self.slots.get(plugin_id), Some(Slot::Running(running)) if running.developer) {
-            self.stop(plugin_id);
-        }
-        if let Some(broker) = &self.broker {
-            broker.retire_plugin(plugin_id);
-        }
-    }
-
-    /// Takes `plugin_id`'s phone-write gate, so a write already inside it finishes before the caller reads
-    /// the phone. The settling point is reported first, as for every settlement.
-    fn drain_gate(&self, plugin_id: &str) {
-        self.pause(Point::Settling);
-        self.phone_gates.serialize(plugin_id, || ());
     }
 
     /// Whether the recorded recheck time has passed, read from the store's clock. Without a store or
@@ -2994,9 +2925,8 @@ impl HostState {
         }
     }
 
-    /// The registry's answers for `owners` and its developer-folder records, from one read. A missing
-    /// index counts as a registry with no developer folders only when no row is owed for `owners`:
-    /// with no rows there is nothing to withdraw, so a missing index can hide no debt.
+    /// The strict answers for current owners and expiry deadlines from one index read. A missing
+    /// index is an error when there are live rows, so it cannot be taken as proof of removal.
     fn registry_batch(&self, owners: &[&str]) -> Result<RegistryBatch, ()> {
         let store = self.store_ref().map_err(|_| ())?;
         match store.batch(owners) {
@@ -4657,6 +4587,157 @@ peppy.register({
         assert_eq!(vault.calls(), 2, "one withdrawal per developer plugin");
     }
 
+    /// Re-check 1: an unverified developer marker on an id that never wrote a rule owes nothing, so the
+    /// unauthenticated record neither leaves the sweep due nor latches a failure.
+    #[test]
+    fn an_unverified_marker_that_never_wrote_a_rule_leaves_nothing_due() {
+        let (h, _vault) = developer_phone_harness();
+        let marker = "com.example.marker";
+        h.host
+            .commit_install(approved_package_for(
+                &h,
+                marker,
+                "1.0.0",
+                MAIN_JS,
+                r#"["phone:rules"]"#,
+            ))
+            .unwrap();
+        unseal_index_field(&h, marker, "developerFolder", json!(true));
+        h.host.lock().phone_due = true;
+        h.host.list(&h.activation).unwrap();
+        assert!(
+            !h.host.lock().phone_due,
+            "an id with no rows owes no settlement"
+        );
+        assert!(!h.host.lock().phone_failed, "no failure is latched");
+    }
+
+    /// Re-check 2: a switch-off whose settlement failed leaves the sweep due. A signed plugin installed under
+    /// the same id afterwards keeps its broker lease and its running instance through the next sweep.
+    #[test]
+    fn a_pending_switch_off_cleanup_never_cancels_a_signed_replacements_lease() {
+        let (h, vault) = developer_phone_harness();
+        developer_install(&h, r#"["phone:rules","phone:sends","messages:read:all"]"#);
+        vault.seed("gw-a", PLUGIN, night_set());
+        vault.set_failing(true);
+        h.host.disable_developer_folders(&h.activation).unwrap();
+        assert!(h.host.lock().phone_due, "the failed settlement stays due");
+        vault.set_failing(false);
+        h.host
+            .commit_install(approved_package_for(
+                &h,
+                PLUGIN,
+                "1.0.0",
+                MAIN_JS,
+                r#"["phone:rules"]"#,
+            ))
+            .unwrap();
+        h.host.reload(&h.activation, PLUGIN).unwrap();
+        let instance = running_instance_for(&h, PLUGIN);
+        h.host.lock().phone_due = true;
+        h.host.list(&h.activation).unwrap();
+        assert_eq!(
+            slot_instance(&h, PLUGIN),
+            Some(instance),
+            "the signed replacement is still running"
+        );
+        assert!(
+            broker_of(&h).phase_of(instance).is_some(),
+            "the signed replacement's broker lease was not cancelled"
+        );
+    }
+
+    /// Re-check 3: a developer owner whose answer is unknown keeps its set and the cleanup owed, and an
+    /// unknown owner does not refuse switching developer folders on.
+    #[test]
+    fn an_unknown_developer_owner_keeps_its_set_and_does_not_refuse_switching_on() {
+        let (h, vault) = developer_phone_harness();
+        developer_install(&h, r#"["phone:rules","phone:sends","messages:read:all"]"#);
+        vault.seed("gw-a", PLUGIN, night_set());
+        unseal_index_field(&h, PLUGIN, "recordVersion", json!(999));
+        h.host.disable_developer_folders(&h.activation).unwrap();
+        assert_eq!(
+            vault.live_sets().len(),
+            1,
+            "an unknown answer withdraws nothing"
+        );
+        assert!(vault.withdrawn().is_empty());
+        assert!(h.host.lock().phone_due, "the cleanup stays due");
+        let ticket = h.host.developer_setting_ticket(&h.activation).unwrap();
+        let on = h
+            .host
+            .finish_developer_enable(ticket, true)
+            .expect("an unknown owner does not refuse switching on");
+        assert!(on);
+        assert_eq!(vault.live_sets().len(), 1);
+        assert!(h.host.lock().phone_due);
+    }
+
+    /// Re-check 4: a switch-off waits for every write admitted by an instance that already stopped, and
+    /// the same sweep settles both rows, which exist only once their writes are released.
+    #[test]
+    fn a_switch_off_waits_for_every_admitted_write_and_settles_their_rows_in_one_sweep() {
+        let (h, vault) = developer_phone_harness();
+        let second = "com.example.second";
+        developer_install(&h, r#"["phone:rules","phone:sends","messages:read:all"]"#);
+        developer_install_as(
+            &h,
+            second,
+            r#"["phone:rules","phone:sends","messages:read:all"]"#,
+        );
+        let broker = broker_of(&h);
+        let mut held = BTreeMap::new();
+        for id in [PLUGIN, second] {
+            let instance = running_instance_for(&h, id);
+            broker.set_phase(instance, CallPhase::Action);
+            let (pause, handle) = pause_pair();
+            *vault.pause_next_write.lock().unwrap() = Some(pause);
+            let (writer_tx, writer_rx) = mpsc::channel();
+            let writer = Arc::clone(&broker);
+            let owner = id.to_owned();
+            thread::spawn(move || {
+                let _ = writer_tx.send(writer.call(
+                    &plugin_ctx_for(&owner, instance),
+                    "phone.rules.set",
+                    set_args(),
+                ));
+            });
+            handle
+                .admitted
+                .recv_timeout(HARNESS_TIMEOUT)
+                .expect("the write was admitted");
+            // The instance stops while its write is held inside its gate, before the row exists.
+            h.host.lock().stop(id);
+            held.insert(id.to_owned(), (handle, writer_rx));
+        }
+        let (arrivals_tx, arrivals_rx) = mpsc::channel();
+        h.host.lock().phone_gates.watch_arrivals(arrivals_tx);
+        let (done_tx, done_rx) = mpsc::channel();
+        let host = Arc::clone(&h.host);
+        let activation = h.activation.clone();
+        thread::spawn(move || {
+            let _ = done_tx.send(host.disable_developer_folders(&activation).is_ok());
+        });
+        for _ in 0..2 {
+            let id = arrivals_rx
+                .recv_timeout(HARNESS_TIMEOUT)
+                .expect("the switch-off reached another held gate");
+            let (handle, writer_rx) = held.remove(&id).expect("each held gate is reached once");
+            assert!(done_rx.try_recv().is_err());
+            handle.release.send(()).unwrap();
+            let _ = writer_rx
+                .recv_timeout(HARNESS_TIMEOUT)
+                .expect("the write finished");
+        }
+        assert!(done_rx
+            .recv_timeout(HARNESS_TIMEOUT)
+            .expect("the switch-off finished"));
+        assert!(
+            vault.live_sets().is_empty(),
+            "both released rows are settled by the same sweep"
+        );
+    }
+
     #[test]
     fn a_switch_off_leaves_a_signed_plugin_running_and_its_sets_in_place() {
         let (h, vault) = developer_phone_harness();
@@ -4929,9 +5010,6 @@ peppy.register({
         let (h, vault) = registry_phone_harness(&clock);
         registry_install(&h, &clock, r#"["phone:rules"]"#, REG_EXPIRES);
         vault.seed("gw-a", PLUGIN, night_set());
-        clock.set_secs(REG_EXPIRES + 10);
-        h.host.lock().phone_due = true;
-        h.host.list(&h.activation).unwrap();
         // An unrelated signed plugin; its own mutation settles only itself.
         let other = "com.example.signed";
         h.host
@@ -4943,7 +5021,15 @@ peppy.register({
                 r#"["phone:rules"]"#,
             ))
             .unwrap();
+        clock.set_secs(REG_EXPIRES + 10);
+        h.host.lock().phone_due = true;
+        h.host.list(&h.activation).unwrap();
+        assert!(!h.host.lock().phone_due, "the clean sweep settled");
         clock.set_secs(GRACE_DEADLINE);
+        assert!(
+            !h.host.lock().phone_due,
+            "only the recorded deadline can trigger the next sweep"
+        );
         h.host
             .set_enabled(&h.activation, other, false)
             .expect("an unrelated mutation runs");
@@ -5113,17 +5199,19 @@ peppy.register({
             .recv_timeout(HARNESS_TIMEOUT)
             .expect("the signed plugin's first write was admitted");
         unseal_index_field(&h, signed, "developerFolder", json!(true));
-        let settling = settling_latch(&h);
-        h.host.lock().phone_due = true;
+        let (arrivals_tx, arrivals_rx) = mpsc::channel();
+        h.host.lock().phone_gates.watch_arrivals(arrivals_tx);
         let (done_tx, done_rx) = mpsc::channel();
         let host = Arc::clone(&h.host);
         let activation = h.activation.clone();
         thread::spawn(move || {
-            let _ = done_tx.send(host.list(&activation).is_ok());
+            let _ = done_tx.send(host.disable_developer_folders(&activation).is_ok());
         });
-        settling
-            .recv_timeout(HARNESS_TIMEOUT)
-            .expect("the sweep reached the signed plugin's gate");
+        assert_eq!(
+            arrivals_rx.recv_timeout(HARNESS_TIMEOUT).unwrap(),
+            signed,
+            "switch-off reached the signed plugin's held gate"
+        );
         handle.release.send(()).unwrap();
         let _ = writer_rx
             .recv_timeout(HARNESS_TIMEOUT)
@@ -5306,6 +5394,37 @@ peppy.register({
         );
         vault.set_failing_written(false);
         std::fs::write(&path, saved).unwrap();
+    }
+
+    /// C5: the first deadline-triggered entry's written-set scan fails, so the attempt is owed before it.
+    #[test]
+    fn a_deadline_entry_whose_first_scan_fails_arms_due() {
+        let clock = RegistryClock::at(REG_ISSUED);
+        let (h, vault) = registry_phone_harness(&clock);
+        registry_install(&h, &clock, r#"["phone:rules"]"#, REG_EXPIRES);
+        vault.seed("gw-a", PLUGIN, night_set());
+        clock.set_secs(REG_EXPIRES + 10);
+        h.host.lock().phone_due = true;
+        h.host.list(&h.activation).unwrap();
+        assert!(
+            !h.host.lock().phone_due,
+            "the clean sweep scheduled the deadline"
+        );
+        clock.set_secs(GRACE_DEADLINE);
+        vault.set_failing_written(true);
+        h.host.list(&h.activation).unwrap();
+        assert!(
+            h.host.lock().phone_due,
+            "the owed attempt is armed before its first scan"
+        );
+        assert!(h.host.lock().phone_failed);
+        vault.set_failing_written(false);
+        h.host.list(&h.activation).unwrap();
+        assert!(
+            !h.host.lock().phone_due,
+            "the next entry completes the attempt"
+        );
+        assert!(vault.live_sets().is_empty());
     }
 
     /// C7: a complete sweep clears a latch an earlier failure set, when the only registry plugin is lapsed
