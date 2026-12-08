@@ -60,7 +60,7 @@ describe("HostedAccountSettings", () => {
     render(<HostedAccountSettings />);
     fireEvent.click(await screen.findByRole("button", { name: "Cancel deletion" }));
     await waitFor(() => expect(document.getElementById("hosted-account-delete-cancel-error")).toHaveTextContent("Deletion has already started"));
-    expect(document.getElementById("hosted-account-delete-status")).toHaveFocus();
+    await waitFor(() => expect(document.getElementById("hosted-account-delete-status")).toHaveFocus());
   });
 
   it("returns to the delete action when nothing is scheduled", async () => {
