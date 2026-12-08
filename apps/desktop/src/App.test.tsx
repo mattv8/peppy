@@ -341,7 +341,7 @@ describe("group sender attribution", () => {
         state: "unlinked",
         memberRevision: "3",
         canCreate: false,
-        createNeedsConfirmation: false,
+        createNeedsConfirmation: false, canChangeMembers: false, memberChanges: [], memberChangeSettling: false,
         notices: [{ kind: "added", member: "+18015551235", atMs: "1788434459000" }],
       },
       messages: [
@@ -365,7 +365,7 @@ describe("group sender attribution", () => {
     host.conversations[0] = {
       ...host.conversations[0],
       participants: ["+18015551234"],
-      group: { members: ["+18015551234", "+18015551235"], state: "unlinked", memberRevision: "3", canCreate: false, createNeedsConfirmation: false, notices: [] },
+      group: { members: ["+18015551234", "+18015551235"], state: "unlinked", memberRevision: "3", canCreate: false, createNeedsConfirmation: false, canChangeMembers: false, memberChanges: [], memberChangeSettling: false, notices: [] },
       messages: [
         { id: "mms-solo-first", revision: "1", sender: "other", senderAddress: "+18015551234", body: "Solo first", timestamp: "1788434460000", transport: "mms", attachments: [] },
         { id: "mms-solo-last", revision: "1", sender: "other", senderAddress: "+18015551234", body: "Solo last", timestamp: "1788434461000", transport: "mms", attachments: [] },
@@ -418,12 +418,14 @@ describe("conversation add-contact action", () => {
     expect(screen.queryByRole("button", { name: /Add .* to contacts/ })).not.toBeInTheDocument();
     cleanup();
 
-    host.conversations[0] = { ...host.conversations[0], participants: ["+18015551234"], draftOnly: true };
-    await renderApp({ loaded: () => screen.findByText("Hello from Aurora") });
+    const auroraMessages = host.conversations[0].messages;
+    host.conversations[0] = { ...host.conversations[0], participants: ["+18015551234"], messages: [] };
+    host.save({ id: "", conversationId: "aurora", text: "", recipientIds: ["+18015551234"], attachmentIds: [], expectedRevision: "0" });
+    await renderApp({ loaded: () => screen.findByRole("region", { name: "Message recipients" }) });
     expect(screen.queryByRole("button", { name: /Add .* to contacts/ })).not.toBeInTheDocument();
     cleanup();
 
-    host.conversations[0] = { ...host.conversations[0], draftOnly: false };
+    host.conversations[0] = { ...host.conversations[0], messages: auroraMessages };
     host.contactBooks = [{ ...writableBook, capabilities: { ...writableBook.capabilities, canWrite: false } }];
     await renderApp({ loaded: () => screen.findByText("Hello from Aurora") });
     expect(screen.queryByRole("button", { name: /Add .* to contacts/ })).not.toBeInTheDocument();
@@ -2205,7 +2207,7 @@ describe("lazy conversation history", () => {
     host.conversations[0] = {
       ...host.conversations[0],
       participants: ["+18015551234", "+18015551235"],
-      group: { members: ["+18015551234", "+18015551235"], state: "unlinked", memberRevision: "3", canCreate: false, createNeedsConfirmation: false, notices: [{ kind: "added", member: "+18015551235", atMs: "1788435125000" }] },
+      group: { members: ["+18015551234", "+18015551235"], state: "unlinked", memberRevision: "3", canCreate: false, createNeedsConfirmation: false, canChangeMembers: false, memberChanges: [], memberChangeSettling: false, notices: [{ kind: "added", member: "+18015551235", atMs: "1788435125000" }] },
       messages: [
         { ...template, id: "group-first", body: "Group first", sender: "other", senderAddress: "+18015551234", transport: "rcs", status: "sent", timestamp: "1788435100000", attachments: [] },
         { ...template, id: "group-last", body: "Group last", sender: "other", senderAddress: "+18015551234", transport: "rcs", status: "sent", timestamp: "1788435110000", attachments: [] },
@@ -8081,7 +8083,8 @@ describe("desktop presentation controls", () => {
     vi.stubGlobal("PointerEvent", MouseEvent);
     openComposerWindow("aurora");
     host.conversations[0].messages = [];
-    host.conversations[0].draftOnly = true;
+    // A history-less draft is a new message: the host reports it as a compose intent that is also draft-only.
+    host.save({ id: "", conversationId: "aurora", text: "", recipientIds: [], attachmentIds: [], expectedRevision: "0" });
     render(<App />);
     const panel = await screen.findByRole("region", { name: "Message recipients" });
     const stage = document.getElementById("conversation-stage")!;
