@@ -15,8 +15,10 @@ printf release > "$fixture/android-release-artifacts/peppy-android.apk"
 printf bundle > "$fixture/android-release-artifacts/peppy-android.aab"
 printf release > "$fixture/android-release-artifacts/peppy-android-arm64-v8a.apk"
 printf release > "$fixture/android-release-artifacts/peppy-android-x86_64.apk"
-mkdir -p "$root/linux/appimage" "$root/linux/deb" "$root/linux/rpm"
-printf appimage > "$root/linux/appimage/Peppy.AppImage"; printf deb > "$root/linux/deb/peppy.deb"; printf rpm > "$root/linux/rpm/peppy.rpm"
+mkdir -p "$root/linux/appimage/tools" "$root/linux/deb" "$root/linux/rpm"
+printf appimage > "$root/linux/appimage/Peppy_0.2.0-staging.5_amd64.AppImage"; printf deb > "$root/linux/deb/peppy.deb"; printf rpm > "$root/linux/rpm/peppy.rpm"
+printf linuxdeploy > "$root/linux/appimage/tools/linuxdeploy-07333c6-x86_64.AppImage"
+printf plugin > "$root/linux/appimage/tools/linuxdeploy-plugin-appimage.AppImage"
 tar -C "$root/linux" -czf "$fixture/desktop-linux-release-artifacts/desktop-linux-bundles.tar.gz" appimage deb rpm
 printf arm64 > "$fixture/desktop-macos-arm64-release-artifacts/apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/Peppy_X_aarch64.dmg"
 printf x64 > "$fixture/desktop-macos-x64-release-artifacts/apps/desktop/src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/Peppy_X_x64.dmg"
@@ -24,6 +26,7 @@ printf arm64-archive > "$fixture/desktop-macos-arm64-release-artifacts/desktop-m
 printf x64-archive > "$fixture/desktop-macos-x64-release-artifacts/desktop-macos-x64.app.tar.gz"
 printf exe > "$fixture/desktop-windows-release-artifacts/nsis/Peppy_X_x64-setup.exe"; printf msi > "$fixture/desktop-windows-release-artifacts/msi/Peppy_X_x64_en-US.msi"
 "$script_dir/stage-assets.sh" 0.2.0-staging.5 staging "$fixture" "$root/prerelease"
+test "$(cat "$root/prerelease/peppy-0.2.0-staging.5-linux-x86_64.AppImage")" = appimage
 test -f "$root/prerelease/peppy-0.2.0-staging.5-linux-x86_64.deb"; test -f "$root/prerelease/peppy-0.2.0-staging.5-linux-x86_64.rpm"; test -s "$root/prerelease/SHA256SUMS"
 test -f "$root/prerelease/peppy-0.2.0-staging.5-android.apk"; test -f "$root/prerelease/peppy-0.2.0-staging.5-android.aab"
 test -f "$root/prerelease/peppy-0.2.0-staging.5-android-arm64-v8a.apk"; test -f "$root/prerelease/peppy-0.2.0-staging.5-android-x86_64.apk"
@@ -33,7 +36,10 @@ grep -Fq 'peppy-0.2.0-staging.5-android.apk' "$root/prerelease/SHA256SUMS"; grep
 grep -Fq 'peppy-0.2.0-staging.5-android-arm64-v8a.apk' "$root/prerelease/SHA256SUMS"; grep -Fq 'peppy-0.2.0-staging.5-android-x86_64.apk' "$root/prerelease/SHA256SUMS"
 test -f "$root/prerelease/peppy-0.2.0-staging.5-macos-arm64.dmg"
 test -f "$root/prerelease/peppy-0.2.0-staging.5-macos-x64.dmg"
+mv "$root/linux/appimage/Peppy_0.2.0-staging.5_amd64.AppImage" "$root/linux/appimage/Peppy_0.2.0_amd64.AppImage"
+tar -C "$root/linux" -czf "$fixture/desktop-linux-release-artifacts/desktop-linux-bundles.tar.gz" appimage deb rpm
 "$script_dir/stage-assets.sh" 0.2.0 stable "$fixture" "$root/stable"; test -f "$root/stable/peppy-0.2.0-linux-x86_64.rpm"
+test "$(cat "$root/stable/peppy-0.2.0-linux-x86_64.AppImage")" = appimage
 if "$script_dir/sign-update-assets.sh" 0.2.0 stable "$root/stable" >/dev/null 2>&1; then printf 'expected unsigned signing failure\n' >&2; exit 1; fi
 key="$root/test-updater.key"; alternate_key="$root/alternate-updater.key"
 CI=true pnpm --dir apps/desktop exec tauri signer generate --ci --write-keys "$key"
