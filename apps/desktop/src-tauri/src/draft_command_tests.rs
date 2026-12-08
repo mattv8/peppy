@@ -22,6 +22,163 @@ use std::sync::{
 };
 use tokio::time::{sleep, Duration};
 
+#[tokio::test]
+async fn end_compose_intent_window_scope_rejects_foreign_and_return_without_rescoping() {
+    use peppy_desktop_api::compose::{BeginComposeIntentInput, EndComposeIntentInput};
+    let fixture = fixture_at("http://127.0.0.1:9");
+    let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+    unlock(&session, &fixture);
+    let own = incoming(&session, "+15555550100", "own");
+    let foreign = incoming(&session, "+15555550101", "foreign");
+    let draft = session
+        .begin_compose_intent(&BeginComposeIntentInput {
+            conversation_id: own.clone(),
+            recipient_ids: vec!["+15555550100".into()],
+        })
+        .unwrap();
+    let state = state(&fixture);
+    let window = label(&own);
+    let request = |conversation: &str, return_to: Option<String>| EndComposeIntentInput {
+        id: draft.id.clone(),
+        conversation_id: conversation.into(),
+        expected_revision: draft.revision.clone(),
+        return_to_conversation_id: return_to,
+    };
+    for input in [
+        request(&foreign, None),
+        request(&own, Some(foreign.clone())),
+    ] {
+        assert_eq!(
+            crate::end_compose_intent_for_window(&state, &window, session.clone(), input)
+                .await
+                .unwrap_err()
+                .code,
+            "window-context"
+        );
+    }
+    assert!(state.composer_scopes.lock().unwrap().is_empty());
+    assert!(session
+        .client
+        .compose_draft_is_new(draft.id.parse().unwrap())
+        .unwrap());
+    let result =
+        crate::end_compose_intent_for_window(&state, &window, session.clone(), request(&own, None))
+            .await
+            .unwrap();
+    assert_eq!(result.conversation_id, own);
+    assert!(!session
+        .client
+        .compose_draft_is_new(draft.id.parse().unwrap())
+        .unwrap());
+}
+
+#[tokio::test]
+async fn end_compose_intent_rejects_foreign_moved_draft_without_rescoping() {
+    use peppy_desktop_api::compose::EndComposeIntentInput;
+    let fixture = fixture_at("http://127.0.0.1:9");
+    let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+    unlock(&session, &fixture);
+    let target = incoming(&session, "+15555550100", "history");
+    let old = session.client.recipientless_compose_draft().unwrap();
+    let moved = session
+        .save_draft(&input(
+            &old.draft_id.to_string(),
+            &old.conversation_id.to_string(),
+            "foreign",
+            &["+15555550100"],
+            "0",
+        ))
+        .unwrap();
+    assert_eq!(moved.conversation_id, target);
+    let own = session.client.recipientless_compose_draft().unwrap();
+    let window = label(&own.conversation_id.to_string());
+    let state = state(&fixture);
+    let error = crate::end_compose_intent_for_window(
+        &state,
+        &window,
+        session.clone(),
+        EndComposeIntentInput {
+            id: old.draft_id.to_string(),
+            conversation_id: own.conversation_id.to_string(),
+            expected_revision: "0".into(),
+            return_to_conversation_id: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "invalid-draft");
+    assert!(state.composer_scopes.lock().unwrap().is_empty());
+    assert_eq!(
+        session
+            .client
+            .compose_draft(moved.id.parse().unwrap())
+            .unwrap()
+            .unwrap()
+            .text,
+        "foreign"
+    );
+}
+
+#[tokio::test]
+async fn end_compose_intent_main_return_targets_destination_and_closes_source() {
+    use peppy_desktop_api::compose::{BeginComposeIntentInput, EndComposeIntentInput};
+    let fixture = fixture_at("http://127.0.0.1:9");
+    let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+    unlock(&session, &fixture);
+    let origin = incoming(&session, "+15555550100", "history");
+    let started = session
+        .begin_compose_intent(&BeginComposeIntentInput {
+            conversation_id: origin.clone(),
+            recipient_ids: vec!["+15555550100".into()],
+        })
+        .unwrap();
+    let moved = session
+        .save_draft(&input(
+            &started.id,
+            &origin,
+            "return me",
+            &["+15555550100", "+15555550101"],
+            &started.revision,
+        ))
+        .unwrap();
+    assert_ne!(moved.conversation_id, origin);
+    let state = state(&fixture);
+    let source_label = label(&moved.conversation_id);
+    let destination_label = label(&origin);
+    let result = crate::end_compose_intent_for_window(
+        &state,
+        "main",
+        session.clone(),
+        EndComposeIntentInput {
+            id: moved.id.clone(),
+            conversation_id: moved.conversation_id.clone(),
+            expected_revision: moved.revision.clone(),
+            return_to_conversation_id: Some(origin.clone()),
+        },
+    )
+    .await;
+    assert_eq!(result.as_ref().unwrap().conversation_id, origin);
+    assert_eq!(
+        draft_event_target_labels_after_save(
+            &state,
+            &session,
+            &result,
+            false,
+            true,
+            ["main", source_label.as_str(), destination_label.as_str()]
+        ),
+        vec!["main", destination_label.as_str()]
+    );
+    assert_eq!(
+        crate::deleted_composer_labels(
+            &state,
+            &moved.conversation_id,
+            [source_label.as_str(), destination_label.as_str()]
+        ),
+        vec![source_label]
+    );
+}
+
 #[test]
 fn preflight_failure_is_not_recorded_after_dispatch() {
     let guard = crate::diagnostics::start_capture();

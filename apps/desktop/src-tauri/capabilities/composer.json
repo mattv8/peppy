@@ -16,6 +16,7 @@
     "allow-load-history",
     "allow-open-external-url",
     "allow-save-draft",
+    "allow-end-compose-intent",
     "allow-resolve-draft-conflict",
     "allow-acknowledge-draft-notice",
     "allow-send-draft",

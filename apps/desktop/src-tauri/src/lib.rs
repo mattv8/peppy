@@ -247,6 +247,7 @@ pub const COMPOSER_COMMANDS: &[&str] = &[
     "load_history",
     "open_external_url",
     "save_draft",
+    "end_compose_intent",
     "send_draft",
     "send_again",
     "cancel_send",
@@ -2647,6 +2648,97 @@ async fn discard_draft(
 }
 
 #[tauri::command]
+async fn begin_compose_intent(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    input: compose::BeginComposeIntentInput,
+) -> BridgeResult<DraftView> {
+    let operation = admit_update_operation(&state)?;
+    require_main(window.label())?;
+    let session = state.require_session_admitted(&operation).await?;
+    blocking(move || session.begin_compose_intent(&input)).await
+}
+
+#[tauri::command]
+async fn end_compose_intent(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    input: compose::EndComposeIntentInput,
+) -> BridgeResult<DraftView> {
+    let operation = admit_update_operation(&state)?;
+    let session = state.require_session_admitted(&operation).await?;
+    let source = input.conversation_id.clone();
+    let returning = input.return_to_conversation_id.is_some();
+    let result =
+        end_compose_intent_for_window(&state, window.label(), session.clone(), input).await;
+    if returning && result.is_ok() {
+        if let Err(error) = heads_runtime::forget_deleted_conversation(
+            window.app_handle(),
+            &session.binding,
+            &source,
+        ) {
+            eprintln!(
+                "could not clear deleted conversation pin: {}",
+                error.message
+            );
+        }
+        close_deleted_composers(window.app_handle(), &state, &source);
+    }
+    let current = result.is_ok() && session_is_current(&state, &session).await;
+    if current {
+        if let Ok(draft) = &result {
+            sync::schedule_draft_push_after_save(session.clone(), draft.id.clone()).await;
+        }
+    }
+    emit_saved_draft(window.app_handle(), &state, &session, &result, current);
+    result
+}
+
+async fn end_compose_intent_for_window(
+    state: &AppState,
+    label: &str,
+    session: Arc<Session>,
+    input: compose::EndComposeIntentInput,
+) -> BridgeResult<DraftView> {
+    if input.return_to_conversation_id.is_some() {
+        require_main(label)?;
+    } else if label != tray::MAIN {
+        let requested =
+            ConversationId::from_str(&input.conversation_id).map_err(|_| window_error())?;
+        if effective_composer_conversation(state, label, &session, Some(&input.conversation_id))?
+            != Some(requested)
+        {
+            return Err(window_error());
+        }
+    }
+    blocking(move || session.end_compose_intent(&input)).await
+}
+
+#[tauri::command]
+async fn request_group_member_change(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    input: peppy_desktop_api::group_member_change::GroupMemberChangeInput,
+) -> BridgeResult<peppy_desktop_api::group_member_change::GroupMemberChangeResultView> {
+    let operation = admit_update_operation(&state)?;
+    require_main(window.label())?;
+    let session = state.require_session_admitted(&operation).await?;
+    blocking(move || session.request_group_member_change(&input)).await
+}
+
+#[tauri::command]
+async fn dismiss_group_member_change(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    request_id: String,
+) -> BridgeResult<()> {
+    let operation = admit_update_operation(&state)?;
+    require_main(window.label())?;
+    let session = state.require_session_admitted(&operation).await?;
+    blocking(move || session.dismiss_group_member_change(&request_id)).await
+}
+
+#[tauri::command]
 async fn resolve_draft_conflict(
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
@@ -2741,21 +2833,35 @@ async fn acknowledge_draft_notice(
 }
 
 fn close_deleted_composers(app: &tauri::AppHandle, state: &AppState, conversation_id: &str) {
+    let windows = app.webview_windows();
+    for label in deleted_composer_labels(state, conversation_id, windows.keys().map(String::as_str))
+    {
+        let _ = lifecycle::request_window(app, &label, lifecycle::Action::Close);
+    }
+}
+
+fn deleted_composer_labels<'a>(
+    state: &AppState,
+    conversation_id: &str,
+    labels: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
     let Ok(deleted) = ConversationId::from_str(conversation_id) else {
-        return;
+        return Vec::new();
     };
     let moved = state.composer_scopes.lock().ok();
-    for label in app.webview_windows().keys() {
-        let matches_source =
-            tray::composer_conversation(label).is_some_and(|source| source == deleted);
-        let matches_moved = moved
-            .as_ref()
-            .and_then(|scopes| scopes.get(label))
-            .is_some_and(|scope| scope.conversation == deleted);
-        if matches_source || matches_moved {
-            let _ = lifecycle::request_window(app, label, lifecycle::Action::Close);
-        }
-    }
+    labels
+        .into_iter()
+        .filter(|label| {
+            let matches_source =
+                tray::composer_conversation(label).is_some_and(|source| source == deleted);
+            let matches_moved = moved
+                .as_ref()
+                .and_then(|scopes| scopes.get(*label))
+                .is_some_and(|scope| scope.conversation == deleted);
+            matches_source || matches_moved
+        })
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Sends a draft through the same scoped path as the Tauri command.
@@ -8084,6 +8190,10 @@ pub fn run() {
         set_app_lock,
         save_draft,
         discard_draft,
+        begin_compose_intent,
+        end_compose_intent,
+        request_group_member_change,
+        dismiss_group_member_change,
         resolve_draft_conflict,
         acknowledge_draft_notice,
         send_draft,
