@@ -856,6 +856,8 @@ export function RecipientPanel({
       data-closable={onClose ? "true" : undefined}
       onKeyDown={(event) => {
         if (event.key !== "Escape" || event.nativeEvent.isComposing || event.defaultPrevented) return;
+        /* A field the host marks data-rail-escape="ignore" (such as the group name) keeps its own Escape. Only the grip, the recipient input and the close button close the rail. */
+        if (event.target instanceof Element && event.target.closest('[data-rail-escape="ignore"]')) return;
         if (dismissSuggestionsRef.current?.()) {
           event.preventDefault();
           event.stopPropagation();
