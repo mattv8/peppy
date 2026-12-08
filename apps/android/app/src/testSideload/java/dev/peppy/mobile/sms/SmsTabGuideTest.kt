@@ -5,6 +5,7 @@ import android.content.ContextWrapper
 import android.content.Intent
 import android.os.Bundle
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
@@ -12,6 +13,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.test.core.app.ApplicationProvider
 import dev.peppy.mobile.gateway.SetupFinishTracker
 import dev.peppy.mobile.googlemessages.LinkEngine
@@ -73,13 +75,13 @@ class SmsTabGuideTest {
         compose.onNodeWithTag("sms-details-row").performClick()
         compose.waitUntil { compose.onAllNodesWithTag("sms-details-guide").fetchSemanticsNodes().isNotEmpty() }
 
-        compose.onNodeWithTag("sms-details-guide").performClick()
+        compose.onNodeWithTag("sms-details-guide").performSemanticsAction(SemanticsActions.OnClick)
 
         compose.onNodeWithTag("sms-details-guide-error")
             .assert(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
         check(compose.onAllNodesWithTag("sms-action-error").fetchSemanticsNodes().isEmpty())
         context.rejectActivityLaunch = false
-        compose.onNodeWithTag("sms-details-guide").performClick()
+        compose.onNodeWithTag("sms-details-guide").performSemanticsAction(SemanticsActions.OnClick)
         compose.waitUntil { compose.onAllNodesWithTag("sms-details-guide-error").fetchSemanticsNodes().isEmpty() }
         val intent = requireNotNull(context.startedIntent)
         assertEquals(Intent.ACTION_VIEW, intent.action)
