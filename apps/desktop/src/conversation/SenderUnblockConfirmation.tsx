@@ -13,6 +13,10 @@ export function SenderUnblockConfirmation({ name, canUnblock, trigger, pending, 
   const dialogRef = useRef<HTMLDivElement>(null);
   const primaryRef = useRef<HTMLButtonElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
+  const blurBlocked = useRef(pending || writesPaused);
+  useLayoutEffect(() => {
+    blurBlocked.current = pending || writesPaused;
+  }, [pending, writesPaused]);
   const cancel = (restoreFocus = false) => {
     if (pending) return;
     onCancel();
@@ -44,9 +48,13 @@ export function SenderUnblockConfirmation({ name, canUnblock, trigger, pending, 
     return () => { document.removeEventListener("keydown", onKeyDown); document.removeEventListener("pointerdown", onPointerDown); document.removeEventListener("scroll", onExternalChange, true); window.removeEventListener("resize", onExternalChange); };
   }, [pending, trigger]);
   const onBlur = (_event: FocusEvent<HTMLDivElement>) => {
+    if (pending || writesPaused) return;
     requestAnimationFrame(() => {
+      const dialog = dialogRef.current;
+      // Re-check the live guard: a request may start between the blur and this frame.
+      if (!dialog || blurBlocked.current) return;
       const next = document.activeElement;
-      if (!pending && !writesPaused && !(next instanceof Node && (dialogRef.current?.contains(next) || trigger.contains(next)))) cancel();
+      if (!dialog.contains(next) && !trigger.contains(next)) cancel();
     });
   };
   const onDialogKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
