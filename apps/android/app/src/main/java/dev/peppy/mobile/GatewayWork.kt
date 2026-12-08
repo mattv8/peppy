@@ -112,6 +112,8 @@ enum class GatewayEnqueueCause(val code: Long) {
     NOTIFICATION_REMOVED(25),
     RCS_REACTION_CAPABILITY(26),
     RCS_REACTION_RECEIVE(27),
+    RCS_GROUP_MEMBER_CAPABILITY(28),
+    RCS_GROUP_MEMBER_RESULT(29),
 }
 
 object GatewayWork {

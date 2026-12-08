@@ -205,6 +205,15 @@ class DiagnosticsLogTest {
         assertTrue(header.contains("http_routes=$routes"))
         val causes = GatewayEnqueueCause.entries.joinToString(",") { "${it.code}:${it.name.lowercase()}" }
         assertTrue(header.contains("gateway_enqueue_causes=$causes"))
+        assertTrue(header.contains("28:rcs_group_member_capability,29:rcs_group_member_result"))
+        val memberChangeCodes = (419..442).zip(listOf(
+            "pending_failed", "begin_failed", "refused", "owner_not_current", "prepare_failed", "prepare_busy",
+            "prepare_members_changed", "prepare_already_member", "prepare_not_member", "prepare_refused", "owner_changed",
+            "commit_failed", "done", "commit_not_done", "commit_rejected", "commit_expired", "outcome_unknown",
+            "attempt_failed", "record_failed", "refresh_marker_failed", "release_failed", "fences_released", "capability_failed",
+            "commit_not_entered",
+        )).joinToString(",") { (code, name) -> "$code:$name" }
+        assertTrue(header.contains("group_member($memberChangeCodes)"))
         assertTrue(header.contains("40:provider_reads"))
         assertTrue(header.contains("45:provider_failure_high_water_page"))
         assertTrue(header.contains("59:recheck_provider_changed"))

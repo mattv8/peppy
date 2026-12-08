@@ -63,6 +63,12 @@ private data class ReceiveSweepRequest(
     val cancelled: AtomicBoolean,
 )
 
+/** One receive run and the lease it runs on. Readiness proofs and their queued publishes compare this pair, never a bare number. */
+private data class ReceiveRunToken(val lease: LinkHandleLease, val run: Long)
+
+/** The group-member contribution of one status publish: the run it was sampled in, or null when that run ended and the sample is dropped. */
+private class MemberSample(val token: ReceiveRunToken?)
+
 class GoogleMessagesLinkService : Service() {
     private val lock = Any()
     @Volatile private var foregroundUpdatesFenced = false
@@ -74,6 +80,8 @@ class GoogleMessagesLinkService : Service() {
     private var lifecycleGeneration = 0L
     private var lastStartId = 0
     @Volatile private var cancelled = false
+    /** The run whose index read last proved support; guarded by [receiveSweepLock]. */
+    private var groupMemberProof: ReceiveRunToken? = null
     private var lastNotification: String? = null
     private lateinit var nativeRcsSendWork: RcsNativeSendWork
     private val carrierProofWakes = CarrierProofWakeTracker()
@@ -82,6 +90,7 @@ class GoogleMessagesLinkService : Service() {
     private lateinit var mediaRcsSendWork: RcsNativeSendWork
     private lateinit var mediaRcsReceiveWork: RcsNativeSendWork
     private lateinit var reactionWork: RcsNativeSendWork
+    private lateinit var groupMemberChangeWork: RcsNativeSendWork
     private lateinit var mediaFiles: RcsMediaPrivateFiles
     private lateinit var mediaQueue: RcsMediaTransferQueue
     private lateinit var typingBridge: TypingBridge
@@ -249,6 +258,17 @@ class GoogleMessagesLinkService : Service() {
             current = { isCurrent(lifecycleGeneration) },
             executor = NATIVE_RCS_SEND_EXECUTOR,
         )
+        groupMemberChangeWork = RcsNativeSendWork(
+            enabled = ::nativeRcsEnabled,
+            candidates = {
+                val pending = NativeGateway.open(applicationContext)?.pendingGroupMemberChangeJobs().orEmpty()
+                // The process's first pass runs even with nothing listed: discovery may have settled an interrupted attempt.
+                if (pending.isEmpty() && groupMemberFirstDrainRan) emptyList() else listOf(GROUP_MEMBER_PASS)
+            },
+            execute = { runGroupMemberChangePass() },
+            current = { isCurrent(lifecycleGeneration) },
+            executor = NATIVE_RCS_SEND_EXECUTOR,
+        )
         typingBridge = deps.typingBridgeFactory(applicationContext)
         TypingReceiveSinkRegistry.sink = typingBridge
         lifecycleGeneration = replaceActive(this)
@@ -271,6 +291,7 @@ class GoogleMessagesLinkService : Service() {
         }
         nativeRcsSendWork.start()
         reactionWork.start()
+        groupMemberChangeWork.start()
         mediaRcsSendWork.start()
         mediaRcsReceiveWork.start()
         return START_NOT_STICKY
@@ -287,6 +308,7 @@ class GoogleMessagesLinkService : Service() {
         groupBlockedSendRetry.stop()
         nativeRcsSendWork.stop()
         reactionWork.stop()
+        groupMemberChangeWork.stop()
         mediaRcsSendWork.stop()
         mediaRcsReceiveWork.stop()
         mediaQueue.stop()
@@ -299,6 +321,7 @@ class GoogleMessagesLinkService : Service() {
         cancelWorker()
         clearActive(this)
         publishTerminalReactionUnsupported(lifecycleGeneration)
+        publishTerminalGroupMemberChangeUnsupported(lifecycleGeneration)
         super.onDestroy()
     }
 
@@ -535,7 +558,9 @@ class GoogleMessagesLinkService : Service() {
     }.getOrDefault(true)
 
     private fun runRcsReadinessPass() {
-        // Recording is read once; with diagnostics off the pass allocates nothing and takes no extra lock.
+        // The receive run this pass starts in: its support proof counts only while that run is still the active one.
+        val readinessRun = activeRunToken()
+        // The receive run is captured above under its lock. The diagnostics tap is allocated only while diagnostics are on.
         val indexTap = if (SyncDiagnostics.enabled) IndexOutcomeTap() else null
         val trigger = if (indexTap != null) synchronized(readinessLock) { readinessTrigger } else READINESS_TRIGGER_OTHER
         val startedAt = if (indexTap != null) deps.elapsedRealtime() else 0L
@@ -547,13 +572,25 @@ class GoogleMessagesLinkService : Service() {
                 blockedSendRetry.stillBlocked()
                 return
             }
-            if (!ensureConversationIndex(bootstrapLease, indexTap)) {
+            // Every pass reads the fence marker before its scan; zero (nothing releasable) writes nothing. A releasable
+            // fence changes the scan once per process: the first such pass refreshes in full, and later passes use
+            // ensure. Only an explicit ingested scanned result releases a fence.
+            val readinessLease = bootstrapLease
+            val scan = groupMemberReadinessPolicy.scan(
+                groupMemberChangeCore(),
+                onMarkerRead = ::tripGroupMemberUploadLatch,
+                fullScan = { scanAndIngestRcsGroups(readinessLease, LinkHandle::refreshConversationIndex, indexTap) },
+                ensure = { scanAndIngestRcsGroups(readinessLease, LinkHandle::ensureConversationIndex, indexTap) },
+                wakeSends = ::wakeNativeRcsSends,
+            )
+            if (!scan.indexReady) {
                 blockedSendRetry.stillBlocked()
                 return
             }
-            reconcileRcsGroups(bootstrapLease)
+            if (readinessLease != null) markGroupMemberChangesReady(readinessRun, generation)
             nativeRcsSendWork.start()
             reactionWork.start()
+            groupMemberChangeWork.start()
             mediaRcsSendWork.start()
             mediaRcsReceiveWork.start()
             val now = deps.currentTimeMillis()
@@ -578,12 +615,34 @@ class GoogleMessagesLinkService : Service() {
      * Ingests the current complete candidate snapshot into core so groups link, pause, withdraw, or create.
      * Reads only the link handle and the gateway client; no lease is held across the Go call.
      */
-    private fun reconcileRcsGroups(lease: LinkHandleLease?): Boolean {
-        val handle = lease?.handle ?: return false
-        val client = NativeGateway.open(applicationContext) ?: return false
-        val snapshot = runCatching { handle.conversationCandidateSnapshot() }.getOrNull() ?: return false
-        return RcsGroupReconciler(NativeRcsGroupIngestPort(client), RcsWallClock).reconcile(snapshot)
+    private fun reconcileRcsGroups(lease: LinkHandleLease?): Boolean = reconcileRcsGroupsToken(lease) != null
+
+    /** The ingested snapshot's token, or null when no complete snapshot reached core. */
+    private fun reconcileRcsGroupsToken(lease: LinkHandleLease?): String? {
+        val handle = lease?.handle ?: return null
+        val client = NativeGateway.open(applicationContext) ?: return null
+        val snapshot = runCatching { handle.conversationCandidateSnapshot() }.getOrNull() ?: return null
+        return RcsGroupReconciler(NativeRcsGroupIngestPort(client), RcsWallClock).reconcileToken(snapshot)
     }
+
+    /**
+     * One index refresh or ensure, then the candidate snapshot ingest. The token is set only when this call scanned
+     * the index and its snapshot was ingested, the only proof that releases group-member fences.
+     */
+    private fun scanAndIngestRcsGroups(lease: LinkHandleLease?, request: (LinkHandle) -> String, tap: IndexOutcomeTap? = null): RcsGroupScan {
+        val response = conversationIndexResponse(lease, request, tap) ?: return RcsGroupScan(indexReady = false, ingested = false, snapshotToken = null)
+        val token = reconcileRcsGroupsToken(lease)
+        val scanned = indexScanProvesSnapshot(response)
+        return RcsGroupScan(indexReady = true, ingested = token != null, snapshotToken = token?.takeIf { scanned && it.isNotEmpty() })
+    }
+
+    private fun groupMemberChangeCore() = RcsGroupMemberChangeCoreAdapter { NativeGateway.open(applicationContext) }
+
+    /**
+     * Wakes held sends through the core's send listener, which starts the native text send work and the media send
+     * work (and the receive work only when commands progressed). Used after a fence release and after a not-done attempt.
+     */
+    private fun wakeNativeRcsSends() = RcsSendWake.notifyCommandsJournaled(false)
 
     /** Receive-side hook: a fresh group snapshot for an unknown sender or an unmapped group record. */
     private fun reconcileRcsGroupsFromLease(): Boolean {
@@ -615,7 +674,14 @@ class GoogleMessagesLinkService : Service() {
             core = NativeRcsGroupCreateCore(client),
             createRcsGroup = { request -> LinkRuntime.withCapturedLinkOperation(lease) { it.createRcsGroup(request) } },
             // A fresh index, never the snapshot cached before the create, so a just-created group can be seen.
-            reconcile = { refreshConversationIndex(lease) && reconcileRcsGroups(lease) },
+            reconcile = {
+                runFenceReleasingScan(
+                    groupMemberChangeCore(),
+                    { scanAndIngestRcsGroups(lease, LinkHandle::refreshConversationIndex) },
+                    ::wakeNativeRcsSends,
+                    onMarkerRead = ::tripGroupMemberUploadLatch,
+                ).ingested
+            },
             clock = RcsWallClock,
         )
         groupCommands.forEach {
@@ -637,17 +703,11 @@ class GoogleMessagesLinkService : Service() {
         var outcome = INDEX_OUTCOME_UNKNOWN
     }
 
-    private fun ensureConversationIndex(lease: LinkHandleLease?, tap: IndexOutcomeTap?): Boolean =
-        conversationIndexReady(lease, LinkHandle::ensureConversationIndex, tap)
-
-    /** A rescan, for a caller that must see a conversation created moments ago. */
-    private fun refreshConversationIndex(lease: LinkHandleLease?): Boolean =
-        conversationIndexReady(lease, LinkHandle::refreshConversationIndex)
-
-    private fun conversationIndexReady(lease: LinkHandleLease?, request: (LinkHandle) -> String, tap: IndexOutcomeTap? = null): Boolean {
+    /** The usable index response, or null when no usable index was reached. */
+    private fun conversationIndexResponse(lease: LinkHandleLease?, request: (LinkHandle) -> String, tap: IndexOutcomeTap? = null): String? {
         val activeLease = lease ?: run {
             tap?.outcome = INDEX_OUTCOME_FAILED
-            return false
+            return null
         }
         val handle = activeLease.handle
         val refresh = {
@@ -666,9 +726,9 @@ class GoogleMessagesLinkService : Service() {
             }
         }
         val first = refresh()
-        if (first.contains("\"code\":\"ok\"")) return true
-        if (!first.contains("pending")) return false
-        return refresh().contains("\"code\":\"ok\"")
+        if (first.contains("\"code\":\"ok\"")) return first
+        if (!first.contains("pending")) return null
+        return refresh().takeIf { it.contains("\"code\":\"ok\"") }
     }
 
     private fun indexOutcomeOf(response: String): Long = when {
@@ -825,6 +885,7 @@ class GoogleMessagesLinkService : Service() {
                     .onFailure { recordGoogleMessagesLinkEvent("link", "rcs_receive_sweep_failed", 0) }
                 // Reactions run after receive so facts from this sweep are ingested before requests act on them.
                 reactionWork.start()
+                groupMemberChangeWork.start()
             }
             synchronized(receiveSweepLock) {
                 if (runningReceiveSweep === request) runningReceiveSweep = null
@@ -916,6 +977,8 @@ class GoogleMessagesLinkService : Service() {
         deps.notificationExecutor.execute {
             runCatching {
                 if (!isCurrent(generation)) return@runCatching
+                // The run is captured before the status is sampled, so the sample is attributable to that run only.
+                val sampledIn = activeRunToken()
                 val lease = synchronized(lock) { workerLease }
                     ?: LinkRuntime.handleLease(this)
                     ?: return@runCatching
@@ -924,7 +987,7 @@ class GoogleMessagesLinkService : Service() {
                 val status = LinkStatus.parse(handle.status())
                 if (!LinkCoreBridge.recordObservation(token, lease, applicationContext, status)) return@runCatching
                 if (!isCurrent(generation)) return@runCatching
-                publishStatusAndCapability(status, generation)
+                publishStatusAndCapability(status, generation, memberSample(sampledIn, handle))
             }.onFailure { recordGoogleMessagesLinkEvent("link", "rcs_callback_failed", 0) }
         }
     }
@@ -940,14 +1003,134 @@ class GoogleMessagesLinkService : Service() {
 
     private fun publishStatus(status: LinkStatus) {
         val generation = lifecycleGeneration
+        // Captured at enqueue: the task publishes for the run the status was taken in, whatever run is active when it runs.
+        val member = MemberSample(activeRunToken())
         deps.notificationExecutor.execute {
-            publishStatusAndCapability(status, generation)
+            publishStatusAndCapability(status, generation, member)
         }
     }
 
-    private fun publishStatusAndCapability(status: LinkStatus, generation: Long) {
+    /**
+     * The group-member contribution of a status sampled in [sampledIn] from [handle]: kept while that run is still the
+     * active one; a sample taken outside any run stays a false only if no run began since. Anything else is dropped.
+     */
+    private fun memberSample(sampledIn: ReceiveRunToken?, handle: LinkHandle): MemberSample? = synchronized(receiveSweepLock) {
+        when {
+            sampledIn == null -> if (activeRunToken() == null) MemberSample(null) else null
+            sampledIn.lease.handle !== handle -> null
+            isActiveRunLocked(sampledIn) -> MemberSample(sampledIn)
+            else -> null
+        }
+    }
+
+    private fun publishStatusAndCapability(status: LinkStatus, generation: Long, member: MemberSample?) {
         publishStatusNow(status, generation)
         publishReactionCapability(status, generation)
+        // A null sample drops only the group-member contribution; the other consumers of this status ran above.
+        member?.let { publishGroupMemberChangeCapability(status, generation, it.token) }
+    }
+
+    /** The receive run in progress as a token, or null when none is: the run's lease is present exactly while the run is live. */
+    private fun activeRunToken(): ReceiveRunToken? = synchronized(receiveSweepLock) {
+        receiveRunLease?.let { ReceiveRunToken(it, receiveRunGeneration) }
+    }
+
+    /** Whether [token] names the receive run in progress. The caller holds [receiveSweepLock]. */
+    private fun isActiveRunLocked(token: ReceiveRunToken): Boolean =
+        receiveRunLease != null && token.lease === receiveRunLease && token.run == receiveRunGeneration
+
+    /** Whether the proof recorded for [token]'s run is [token] itself, and that run is still active. The caller holds [receiveSweepLock]. */
+    private fun readyLocked(token: ReceiveRunToken): Boolean {
+        if (!isActiveRunLocked(token)) return false
+        val proof = groupMemberProof ?: return false
+        return proof.lease === token.lease && proof.run == token.run
+    }
+
+    /**
+     * Records the support proof of the run a readiness pass started in, and queues its publish. A pass records only
+     * while its own run is active; the queued publish checks the same condition again when it runs.
+     */
+    private fun markGroupMemberChangesReady(token: ReceiveRunToken?, generation: Long) {
+        if (token == null) return
+        val recorded = synchronized(receiveSweepLock) {
+            isActiveRunLocked(token).also { if (it) groupMemberProof = token }
+        }
+        if (!recorded) return
+        val status = runCatching { LinkStatus.parse(token.lease.handle.status()) }.getOrNull() ?: return
+        deps.notificationExecutor.execute { publishReadyCapability(token, status, generation) }
+    }
+
+    /** Publishes support from a readiness proof only while that proof's own run is still active; otherwise nothing, since the run-end path owns false. */
+    private fun publishReadyCapability(token: ReceiveRunToken, status: LinkStatus, generation: Long) {
+        if (!isCurrent(generation)) return
+        val ready = synchronized(receiveSweepLock) { readyLocked(token) }
+        if (!ready || !groupMemberChangesSupported(status, realEngineAvailable(), ready = true)) return
+        deliverGroupMemberCapability(true)
+    }
+
+    /**
+     * Advertises member changes on a status publish, using the run the status was taken in. A status taken outside any
+     * run publishes its false. A status of the run still active publishes that run's decision. A status of a run that
+     * has ended publishes nothing.
+     */
+    private fun publishGroupMemberChangeCapability(status: LinkStatus, generation: Long, token: ReceiveRunToken?) {
+        if (!isCurrent(generation)) return
+        val decision = synchronized(receiveSweepLock) {
+            when {
+                token == null -> false
+                !isActiveRunLocked(token) -> null
+                else -> groupMemberChangesSupported(status, realEngineAvailable(), readyLocked(token))
+            }
+        }
+        decision?.let(::deliverGroupMemberCapability)
+    }
+
+    /** Member changes need the engine that opens the handle to be the real one: the same runtime seam the link itself uses. */
+    private fun realEngineAvailable(): Boolean = linkRuntimeDeps(applicationContext).engine().available
+
+    private fun deliverGroupMemberCapability(supported: Boolean) {
+        runCatching { deps.publishGroupMemberChangeCapability(applicationContext, supported) }
+            .onSuccess { published ->
+                if (!published) return@onSuccess
+                val changed = synchronized(activeLock) {
+                    (lastPublishedGroupMemberChangeSupport != supported).also { lastPublishedGroupMemberChangeSupport = supported }
+                }
+                if (changed) runCatching { deps.wakeGatewayForGroupMemberChangeCapability(applicationContext) }
+            }
+            .onFailure { recordGoogleMessagesLinkEvent("group_member", "capability_failed", 0) }
+    }
+
+    private fun publishTerminalGroupMemberChangeUnsupported(generation: Long) {
+        deps.notificationExecutor.execute {
+            val shouldPublish = synchronized(activeLock) {
+                serviceGeneration == generation && lastPublishedGroupMemberChangeSupport == true
+            }
+            if (shouldPublish) deliverGroupMemberCapability(false)
+        }
+    }
+
+    /** One serialized pass over pending member changes, off the main thread. */
+    private fun runGroupMemberChangePass() {
+        val lease = LinkRuntime.handleLease(this) ?: return
+        val generation = lifecycleGeneration
+        RcsGroupMemberChangeCoordinator(
+            go = RcsGroupMemberChangeGoAdapter(lease),
+            core = groupMemberChangeCore(),
+            scan = { scanAndIngestRcsGroups(lease, LinkHandle::refreshConversationIndex) },
+            wakeSends = ::wakeNativeRcsSends,
+            requestUpload = ::requestGroupMemberResultUpload,
+            uploadLatch = groupMemberUploadLatch,
+            // A stopped service (or a replaced lifecycle) begins no further attempt; a running attempt still records.
+            shouldContinue = { isCurrent(generation) },
+        ).drain().let { settled -> if (settled) groupMemberFirstDrainRan = true }
+    }
+
+    /** The first refresh-marker read of the process also asks for the one-per-process upload. */
+    private fun tripGroupMemberUploadLatch() = groupMemberUploadLatch.trip(::requestGroupMemberResultUpload)
+
+    /** Results and refusals wait for the gateway upload; this only asks for one, under its own cause. */
+    private fun requestGroupMemberResultUpload() {
+        runCatching { GatewayWork.enqueueAfterCapture(applicationContext, GatewayEnqueueCause.RCS_GROUP_MEMBER_RESULT) }
     }
 
     /**
@@ -1092,12 +1275,23 @@ class GoogleMessagesLinkService : Service() {
         @Volatile private var serviceGeneration = 0L
         private val activeLock = Any()
         private var lastPublishedReactionSupport: Boolean? = null
+        private var lastPublishedGroupMemberChangeSupport: Boolean? = null
+        private val groupMemberUploadLatch = GroupMemberUploadLatch()
+        private val groupMemberReadinessPolicy = FenceReadinessPolicy()
+        @Volatile private var groupMemberFirstDrainRan = false
         internal fun resetReactionSupportForTest() = synchronized(activeLock) { lastPublishedReactionSupport = null }
         @Volatile internal var nativeRcsSendExecutorEnabledForTest: Boolean? = null
         internal fun nativeRcsEnabled(): Boolean = nativeRcsSendExecutorEnabledForTest ?: NATIVE_RCS_ENABLED
         /** The phone can execute reaction jobs only while native RCS is on and the link is running. */
         internal fun reactionsSupported(status: LinkStatus): Boolean =
             nativeRcsEnabled() && status.state == "linked" && status.running
+
+        /**
+         * Member changes need the real engine, the reaction conditions, and [ready]: a successful index read on the
+         * current lease. Groups verification is not in the status JSON; the Go prepare refuses without it.
+         */
+        internal fun groupMemberChangesSupported(status: LinkStatus, realEngine: Boolean, ready: Boolean): Boolean =
+            realEngine && ready && nativeRcsEnabled() && status.state == "linked" && status.running
 
         fun createNotificationChannel(context: Context) {
             context.getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel(CHANNEL_ID, context.getString(R.string.peppy_google_messages_link_notif_channel_name), NotificationManager.IMPORTANCE_LOW).apply {
@@ -1147,7 +1341,10 @@ class GoogleMessagesLinkService : Service() {
                     recordGoogleMessagesLinkEvent("send_work", "wake", 0L)
                     active?.nativeRcsSendWork?.start()
                     active?.mediaRcsSendWork?.start()
-                    if (commandsProgressed) active?.mediaRcsReceiveWork?.start()
+                    if (commandsProgressed) {
+                        active?.mediaRcsReceiveWork?.start()
+                        active?.groupMemberChangeWork?.start()
+                    }
                 }
                     .onFailure { recordGoogleMessagesLinkEvent("link", "rcs_callback_failed", 0) }
             }
@@ -1179,6 +1376,7 @@ class GoogleMessagesLinkService : Service() {
         private const val INDEX_OUTCOME_SCANNED = 3L
         private const val INDEX_OUTCOME_FAILED = 4L
         private val REACTION_PASS = RcsNativeCommand("reactions", "", "")
+        private val GROUP_MEMBER_PASS = RcsNativeCommand("group_members", "", "")
         private val NATIVE_RCS_SEND_EXECUTOR = Executors.newSingleThreadExecutor()
         private val BLOCKED_SEND_RETRY_SCHEDULER = Executors.newSingleThreadScheduledExecutor()
         /** Never run Go media I/O on a gmlink callback thread. Shared with future receive transfers. */
