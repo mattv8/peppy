@@ -108,7 +108,7 @@ fn version_66_database_opens_migrates_to_68_and_keeps_its_data() {
     let version: i64 = connection
         .query_row("SELECT version FROM schema_meta", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 68);
+    assert_eq!(version, 69);
     let marker: String = connection
         .query_row(
             "SELECT v FROM metadata WHERE k='fixture_marker'",
@@ -706,7 +706,7 @@ fn decoder_revision_16_requeues_unknown_network_records() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(revision, "17");
+    assert_eq!(revision, "18");
 }
 
 #[test]

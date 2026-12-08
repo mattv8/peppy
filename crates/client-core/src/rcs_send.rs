@@ -171,6 +171,9 @@ pub(crate) fn carrier_admission_with_route(
         return Ok(CarrierAdmission::Blocked);
     }
     if let Some(mapping) = rcs_group::group_mapping(conn, conversation_id)? {
+        if crate::group_member_change::conversation_is_fenced(conn, conversation_id)? {
+            return Ok(CarrierAdmission::Blocked);
+        }
         if matches!(
             mapping.state,
             GroupMappingState::Live | GroupMappingState::Paused
