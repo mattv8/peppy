@@ -138,6 +138,7 @@ This reference records non-obvious Peppy domain constraints.
   proven to own the conversation's link is staged, not quarantined. SMS/MMS
   reactions are ordinary outgoing texts, never sent to groups. See
   [reactions](../crates/client-core/src/reactions.rs).
+- Group member changes are Event-purpose requests aimed at the one gateway that owns a live RCS group, not commands. The gateway runs each request once (`begin_group_member_change_attempt`); a snapshot-learned, retired-epoch or expired request never authorizes an attempt, and an attempt cut off by a restart settles as unknown, never retried. The roster changes only when a snapshot is ingested, and a post-attempt fence holds sends to that group until a full refresh that started after the attempt is ingested. See [group member changes](ops/google-messages-link-triage.md#group-member-changes).
 - A phone rule may hold or refuse a never-attempted command before any permit.
   It never creates a command, attempt or permit. A command with an attempt or
   admitted media is past gating. See [plugin rules](apps/android.md#plugin-rules).

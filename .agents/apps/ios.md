@@ -8,6 +8,8 @@ New-vault material and the vault secret save to device-only Keychain storage bef
 
 Foreground sync is bounded and cancels when the scene leaves the foreground. Contact passes may request `BGAppRefresh` and `BGProcessing`, but iOS decides whether and when to run them; requested starts are not delivery guarantees. Host tests use fakes and do not establish device Contacts, background scheduling, or iOS SDK behavior.
 
+Group member changes: iOS has no Google Messages link executor and never advertises the member-change capability. The generated Swift contains the member-change binding methods, because UniFFI generates every method, but no file under `PeppyNative`, `PeppyMobile`, `Tests` or `Smoke` calls them.
+
 For eligible Hosted enrollment, Background updates are automatic unless a prior relay setting was explicitly off. Hosted relay configuration is device-authenticated, pins the production relay, and fails closed when the signed build's APNs environment differs from server configuration. The app requests an APNs token after enrollment and on launch without notification authorization; its toggle pauses registration and local wake processing. Community relays keep manual operator setup. Hints carry only the relay's nested `peppy` `kind` and optional challenge value, never a message body. A hint starts bounded sync/contact work and never carrier work. If it is delayed or missing, authoritative queued sync remains available on later foreground work. APNs registration and scheduling are best effort; neither proves delivery or immediate locked-phone work.
 
 ## Layout
