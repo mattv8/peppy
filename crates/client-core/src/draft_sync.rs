@@ -321,7 +321,7 @@ fn review_scan_fence(conn: &Connection, draft_id: DraftId) -> Result<String, Err
             frame(&mut hash, value);
         }
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 pub(crate) fn initialize_review_evidence(conn: &Connection) -> Result<(), Error> {

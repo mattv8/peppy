@@ -5,7 +5,7 @@ use crate::{
     enrollment::{EnrollmentContext, EnrollmentRole, TRANSFER_NONCE_BYTES},
 };
 use hkdf::Hkdf;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zeroize::Zeroizing;

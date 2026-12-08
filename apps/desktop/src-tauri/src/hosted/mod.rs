@@ -310,7 +310,12 @@ fn scoped_key(prefix: &str, parts: &[&str]) -> String {
         digest.update(part.as_bytes());
         digest.update([0]);
     }
-    format!("{prefix}{:x}", digest.finalize())
+    let hex: String = digest
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("{prefix}{hex}")
 }
 fn pending_secret_key(origin: &str, account_id: &str) -> String {
     scoped_key(PENDING_SECRET_PREFIX, &[origin, account_id])
