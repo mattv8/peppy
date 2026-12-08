@@ -445,7 +445,173 @@ fn history_row_with_new_compose_intent_is_not_recipientless() {
         .find(|row| row.id == moved.conversation_id)
         .unwrap();
     assert!(!row.recipientless_draft);
-    assert!(row.draft_only);
+    assert!(row.compose_intent);
+    assert!(!row.draft_only);
+    session
+        .end_compose_intent(&peppy_desktop_api::compose::EndComposeIntentInput {
+            id: moved.id.clone(),
+            conversation_id: moved.conversation_id.clone(),
+            expected_revision: moved.revision.clone(),
+            return_to_conversation_id: None,
+        })
+        .unwrap();
+    let (snapshot, _) = session
+        .snapshot(
+            Some(&moved.conversation_id),
+            None,
+            crate::head(),
+            None,
+            Default::default(),
+        )
+        .unwrap();
+    let row = snapshot
+        .conversations
+        .iter()
+        .find(|row| row.id == moved.conversation_id)
+        .unwrap();
+    assert!(!row.compose_intent);
+    assert!(!row.draft_only);
+}
+
+#[test]
+fn group_member_change_without_gateway_is_refused() {
+    let fixture = fixture();
+    let session = open(&fixture, &fixture.binding, &[]);
+    unlock(&session, &fixture);
+    let result = session
+        .request_group_member_change(
+            &peppy_desktop_api::group_member_change::GroupMemberChangeInput {
+                conversation_id: uuid::Uuid::new_v4().to_string(),
+                action: "add".into(),
+                member: "+15555550100".into(),
+            },
+        )
+        .unwrap();
+    assert!(!result.accepted);
+    assert_eq!(result.reason.as_deref(), Some("group_unavailable"));
+}
+
+#[test]
+fn group_member_change_requires_current_gateway_for_projection_and_request() {
+    use serde_json::json;
+    let fixture = fixture();
+    let session = open(&fixture, &fixture.binding, &[]);
+    unlock(&session, &fixture);
+    let conversation = peppy_client_core::ConversationId::new();
+    session
+        .client
+        .queue_mms(
+            peppy_client_core::OutgoingMms {
+                conversation_id: conversation,
+                recipients: vec!["+14155552671".into(), "+14155552672".into()],
+                body: "history".into(),
+                attachment_ids: vec![],
+                subject: None,
+            },
+            peppy_protocol::GatewayRoute::Carrier {
+                gateway_device_id: fixture.binding.device_id.parse().unwrap(),
+                subscription_id: "sim".into(),
+            },
+        )
+        .unwrap();
+    let participants = [
+        ("+14155550100", true),
+        ("+14155552671", false),
+        ("+14155552672", false),
+    ]
+    .into_iter()
+    .map(|(number, own)| {
+        json!({
+            "participant_id": format!("p-{number}"), "identifier_type": 1,
+            "raw_number": number, "formatted_number": number,
+            "participant_id_present": true, "number_present": true,
+            "visible": true, "self": own, "canonical_address": number,
+            "canonical_address_present": true, "display_name": ""
+        })
+    })
+    .collect::<Vec<_>>();
+    let snapshot = json!({
+        "code": "conversation_candidate_snapshot", "snapshot_token": "1:2:1",
+        "generation": 1, "stream_epoch": 2, "revision": 1,
+        "run_incarnation": "run", "pairing_evidence_id": "pairing", "complete": true,
+        "conversations": [{
+            "google_conversation_id": "group", "conversation_type": 2,
+            "conversation_status": 1, "classification": "eligible", "group": true,
+            "visible_non_self_count": 2, "last_message_ms": 1000,
+            "participants": participants, "name": "Group", "is_group_chat": true,
+            "read_only": false, "invisible_participant_count": 0, "member_digest": "digest"
+        }]
+    })
+    .to_string();
+    assert_eq!(
+        session
+            .client
+            .ingest_group_candidates(&snapshot, 1000)
+            .unwrap()
+            .linked,
+        1
+    );
+    session
+        .client
+        .publish_group_member_change_capability(true)
+        .unwrap();
+    let input = peppy_desktop_api::group_member_change::GroupMemberChangeInput {
+        conversation_id: conversation.to_string(),
+        action: "add".into(),
+        member: "+14155552673".into(),
+    };
+    let read_group = || {
+        session
+            .snapshot(
+                Some(&conversation.to_string()),
+                None,
+                crate::head(),
+                None,
+                Default::default(),
+            )
+            .unwrap()
+            .0
+            .conversations
+            .into_iter()
+            .find(|row| row.id == conversation.to_string())
+            .unwrap()
+            .group
+            .unwrap()
+    };
+    assert!(!read_group().can_change_members);
+    let before = session.client.pending_outbox_count().unwrap();
+    assert_eq!(
+        session
+            .request_group_member_change(&input)
+            .unwrap()
+            .reason
+            .as_deref(),
+        Some("group_unavailable")
+    );
+    assert_eq!(session.client.pending_outbox_count().unwrap(), before);
+    let gateway_id = &fixture.binding.device_id;
+    let refresh = |revoked| {
+        crate::sync::apply_gateway_refresh(
+            &session,
+            &serde_json::from_value(json!({"devices":[{"device_id":gateway_id,"role":"gateway","revoked":revoked}]})).unwrap(),
+            &serde_json::from_value(json!({"capabilities":[{"device_id":gateway_id,"simulator":false,
+                "capabilities":{"sims":[{"subscription_id":"sim-1","sms":"available","mms":"available"}]}}]})).unwrap(),
+        );
+    };
+    refresh(false);
+    assert!(read_group().can_change_members);
+    refresh(true);
+    assert!(!read_group().can_change_members);
+    let before = session.client.pending_outbox_count().unwrap();
+    assert_eq!(
+        session
+            .request_group_member_change(&input)
+            .unwrap()
+            .reason
+            .as_deref(),
+        Some("group_unavailable")
+    );
+    assert_eq!(session.client.pending_outbox_count().unwrap(), before);
 }
 
 pub(crate) fn gateway(id: &str, sms: bool, mms: bool) -> GatewayView {
@@ -543,8 +709,6 @@ fn native_snapshot_projects_current_rcs_only_for_the_selected_existing_conversat
     session.set_status(|status| {
         status.gateways = vec![gateway_view];
     });
-    let outbox_before_snapshot = session.client.pending_outbox_count().unwrap();
-
     let cached_snapshot = session
         .snapshot(
             Some(&conversation.to_string()),
@@ -570,6 +734,13 @@ fn native_snapshot_projects_current_rcs_only_for_the_selected_existing_conversat
         &serde_json::from_value(active_roster).unwrap(),
         &serde_json::from_value(active_capabilities.clone()).unwrap(),
     );
+    session
+        .begin_compose_intent(&peppy_desktop_api::compose::BeginComposeIntentInput {
+            conversation_id: conversation.to_string(),
+            recipient_ids: vec!["+15555550101".into()],
+        })
+        .unwrap();
+    let outbox_before_snapshot = session.client.pending_outbox_count().unwrap();
 
     let snapshot = session
         .snapshot(
@@ -581,6 +752,13 @@ fn native_snapshot_projects_current_rcs_only_for_the_selected_existing_conversat
         )
         .unwrap()
         .0;
+    let row = snapshot
+        .conversations
+        .iter()
+        .find(|row| row.id == conversation.to_string())
+        .unwrap();
+    assert!(row.compose_intent);
+    assert!(!row.draft_only);
     let rcs = snapshot.rcs_status.unwrap();
     assert_eq!(rcs.gateways[0].gateway_id, gateway_id);
     assert_eq!(

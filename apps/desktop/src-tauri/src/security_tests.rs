@@ -563,6 +563,10 @@ fn app_acl_restricts_composer_windows_to_conversation_operations() {
         "load_state",
         "load_history",
         "save_draft",
+        "begin_compose_intent",
+        "end_compose_intent",
+        "request_group_member_change",
+        "dismiss_group_member_change",
         "send_draft",
         "mark_seen",
         "pick_attachments",
@@ -583,6 +587,9 @@ fn app_acl_restricts_composer_windows_to_conversation_operations() {
         "unlock_sync",
         "publish_attachment",
         "discard_draft",
+        "begin_compose_intent",
+        "request_group_member_change",
+        "dismiss_group_member_change",
         "open_composer",
         "set_start_at_login",
         "startup_status",
@@ -786,6 +793,31 @@ fn connector_commands_are_not_on_the_locked_allowlist() {
             !allowlist.contains(&format!("\"{command}\"")),
             "{command} is callable while locked"
         );
+    }
+}
+
+#[test]
+fn compose_intent_and_group_member_commands_require_unlocked_admitted_session() {
+    let lib = include_str!("lib.rs");
+    let start = lib.find("let allowed = matches!(").unwrap();
+    let end = start + lib[start..].find(");").unwrap();
+    let allowlist = &lib[start..end];
+    for command in [
+        "begin_compose_intent",
+        "end_compose_intent",
+        "request_group_member_change",
+        "dismiss_group_member_change",
+    ] {
+        assert!(!allowlist.contains(&format!("\"{command}\"")));
+        let definition = lib
+            .split(&format!("async fn {command}("))
+            .nth(1)
+            .unwrap()
+            .split("\n}")
+            .next()
+            .unwrap();
+        assert!(definition.contains("admit_update_operation(&state)?"));
+        assert!(definition.contains("require_session_admitted(&operation)"));
     }
 }
 

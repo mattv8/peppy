@@ -4006,6 +4006,9 @@ mod tests {
             member_revision: 1,
             can_create: false,
             create_needs_confirmation: false,
+            can_change_members: false,
+            member_changes: vec![],
+            member_change_settling: false,
         };
         let group = tray_group_source(Some(view.clone()), &head).unwrap();
         assert_eq!(group.members, vec!["current"]);
