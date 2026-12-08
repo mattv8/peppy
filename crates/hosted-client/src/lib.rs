@@ -86,7 +86,10 @@ fn canonical_origin(value: &str) -> Result<String, HostedClientError> {
     Ok(canonical)
 }
 fn token_digest(token: &str) -> String {
-    format!("{:x}", Sha256::digest(token.as_bytes()))
+    Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 pub struct HostedLoginAttempt {

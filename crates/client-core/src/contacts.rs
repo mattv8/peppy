@@ -1045,8 +1045,6 @@ pub(crate) fn publish_book_state(
 }
 
 fn live_inventory(conn: &Connection, book_id: &str) -> rusqlite::Result<(usize, String)> {
-    use std::io::Write as _;
-
     let mut statement = conn.prepare(
         "SELECT id,revision FROM contacts WHERE book_id=? AND deleted_at IS NULL ORDER BY id",
     )?;
@@ -1062,10 +1060,14 @@ fn live_inventory(conn: &Connection, book_id: &str) -> rusqlite::Result<(usize, 
         }
         let revision: i64 = row.get(1)?;
         hasher.update([0]);
-        writeln!(&mut hasher, "{revision}").expect("writing to a SHA-256 digest is infallible");
+        hasher.update(format!("{revision}\n").as_bytes());
         count += 1;
     }
-    let digest = format!("{:x}", hasher.finalize());
+    let digest = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     Ok((count, digest))
 }
 

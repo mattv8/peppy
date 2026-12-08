@@ -6,7 +6,7 @@ pub mod filesystem;
 pub mod passphrase;
 mod stream_format;
 use hkdf::Hkdf;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use libsodium_rs::{
     crypto_aead::xchacha20poly1305 as aead, crypto_pwhash::argon2id,
     crypto_secretstream::xchacha20poly1305 as stream,

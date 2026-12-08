@@ -4,7 +4,7 @@ use crate::{
     CryptoError, EncryptedEnvelope, KeyProfile, RootKey, VaultCheckHeader, ensure_sodium,
     verify_vault_check_header,
 };
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use libsodium_rs::{crypto_box, crypto_kdf, crypto_sign};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;

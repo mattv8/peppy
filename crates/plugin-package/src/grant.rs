@@ -5,7 +5,7 @@
 //! or edited on disk, fails verification and is never approved.
 
 use crate::error::{PackageError, Result};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use peppy_plugin_api::{Contributions, Permission, PermissionDelta, PluginManifest};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
