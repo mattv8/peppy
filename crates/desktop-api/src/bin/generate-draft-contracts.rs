@@ -5,12 +5,13 @@ use std::{env, fs, path::Path};
 use ts_rs::TS;
 
 fn contracts() -> String {
+    let config = ts_rs::Config::new();
     let declarations = [
-        DraftSyncStateView::decl(),
-        DraftNoticeView::decl(),
-        DraftConflictView::decl(),
-        DraftSyncView::decl(),
-        DraftView::decl(),
+        DraftSyncStateView::decl(&config),
+        DraftNoticeView::decl(&config),
+        DraftConflictView::decl(&config),
+        DraftSyncView::decl(&config),
+        DraftView::decl(&config),
     ]
     .join("\n")
     .replace("type ", "export type ");

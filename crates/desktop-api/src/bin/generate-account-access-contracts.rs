@@ -5,11 +5,12 @@ use std::{env, fs, path::Path};
 use ts_rs::TS;
 
 fn contracts() -> String {
+    let config = ts_rs::Config::new();
     let declarations = [
-        AccountNoticeKindDto::decl(),
-        AccountNoticeSeverityDto::decl(),
-        AccountNoticeDto::decl(),
-        AccountAccessResult::decl(),
+        AccountNoticeKindDto::decl(&config),
+        AccountNoticeSeverityDto::decl(&config),
+        AccountNoticeDto::decl(&config),
+        AccountAccessResult::decl(&config),
     ]
     .join("\n")
     .replace("type ", "export type ");

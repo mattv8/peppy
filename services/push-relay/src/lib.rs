@@ -20,7 +20,7 @@ use axum::{
     routing::{get, post},
 };
 use ipnet::IpNet;
-use rand::{RngCore, rngs::OsRng};
+use rand::{TryRng, rngs::SysRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{Executor, PgPool, Postgres, Transaction};
@@ -1112,7 +1112,9 @@ fn provider_name(provider: Provider) -> &'static str {
 }
 fn secret() -> String {
     let mut bytes = [0_u8; 32];
-    OsRng.fill_bytes(&mut bytes);
+    SysRng
+        .try_fill_bytes(&mut bytes)
+        .expect("OS randomness unavailable");
     hex::encode(bytes)
 }
 fn digest(value: &str) -> Vec<u8> {

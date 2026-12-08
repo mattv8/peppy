@@ -21,7 +21,7 @@ use peppy_gateway_simulator::{
 };
 use peppy_hosted_api::enrollment::AdmissionChallenge;
 use peppy_hosted_client::newenrollment::{ClientKind, EnrollmentClient};
-use rand::rngs::OsRng;
+use rand::{TryRng, rngs::SysRng};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -204,7 +204,9 @@ fn key_file(dir: &Path) -> Result<[u8; 32], String> {
         .ok_or("invalid SIMULATED developer keystore".into());
     }
     let mut key = [0; 32];
-    rand::RngCore::fill_bytes(&mut OsRng, &mut key);
+    SysRng
+        .try_fill_bytes(&mut key)
+        .expect("OS randomness unavailable");
     protected(&path, hex::encode(key).as_bytes())?;
     Ok(key)
 }

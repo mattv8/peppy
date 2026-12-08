@@ -3,11 +3,12 @@ use std::{env, fs, path::Path};
 use ts_rs::TS;
 
 fn contracts() -> String {
+    let config = ts_rs::Config::new();
     let declarations = [
-        GatewayAvailability::decl(),
-        GatewayPresenceState::decl(),
-        GatewayPresence::decl(),
-        GatewayView::decl(),
+        GatewayAvailability::decl(&config),
+        GatewayPresenceState::decl(&config),
+        GatewayPresence::decl(&config),
+        GatewayView::decl(&config),
     ]
     .join("\n")
     .replace("type ", "export type ");
