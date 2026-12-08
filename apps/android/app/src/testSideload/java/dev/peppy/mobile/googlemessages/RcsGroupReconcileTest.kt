@@ -182,6 +182,75 @@ class RcsGroupReconcileTest {
         assertTrue(records.isEmpty())
     }
 
+    @Test fun `the reconciler yields the ingested snapshot token only for a complete snapshot that ingests`() {
+        val port = FakeIngest()
+        val reconciler = RcsGroupReconciler(port, FixedClock)
+
+        assertEquals("1:1:1", reconciler.reconcileToken(snapshot(complete = true)))
+        assertNull(reconciler.reconcileToken(snapshot(complete = false)))
+        port.failure = IllegalStateException("invalid")
+        assertNull(reconciler.reconcileToken(snapshot(complete = true)))
+    }
+
+    @Test fun `a scanned and ingested refresh releases fences with the marker read before the scan`() {
+        val trace = mutableListOf<String>()
+        val core = FakeFenceCore(trace, releaseCount = 2u)
+
+        val result = runFenceReleasingScan(core, { trace += "scan"; RcsGroupScan(indexReady = true, ingested = true, snapshotToken = "1:1:1") }, { trace += "wake" })
+
+        assertEquals(RcsGroupScan(indexReady = true, ingested = true, snapshotToken = "1:1:1"), result)
+        assertEquals(listOf("marker", "scan", "release:7:1:1:1", "wake"), trace)
+    }
+
+    @Test fun `a scan without a scanned ingested snapshot releases nothing and wakes nothing`() {
+        val scans = listOf(
+            RcsGroupScan(indexReady = true, ingested = true, snapshotToken = null),
+            RcsGroupScan(indexReady = true, ingested = false, snapshotToken = null),
+            RcsGroupScan(indexReady = false, ingested = false, snapshotToken = null),
+        )
+        for (scan in scans) {
+            val trace = mutableListOf<String>()
+            runFenceReleasingScan(FakeFenceCore(trace, releaseCount = 1u), { trace += "scan"; scan }, { trace += "wake" })
+            assertEquals(listOf("marker", "scan"), trace)
+        }
+    }
+
+    @Test fun `a zero marker from the core means nothing is releasable and no release call is made`() {
+        val trace = mutableListOf<String>()
+        val core = FakeFenceCore(trace, releaseCount = 3u, markerValue = 0uL)
+
+        val result = runFenceReleasingScan(core, { trace += "scan"; RcsGroupScan(true, true, "1:1:1") }, { trace += "wake" })
+
+        assertEquals(true, result.ingested)
+        assertEquals(listOf("marker", "scan"), trace)
+    }
+
+    @Test fun `a failing marker still scans and releases nothing`() {
+        val trace = mutableListOf<String>()
+        val core = FakeFenceCore(trace, markerFailure = IllegalStateException("marker"), releaseCount = 1u)
+
+        val result = runFenceReleasingScan(core, { trace += "scan"; RcsGroupScan(true, true, "1:1:1") }, { trace += "wake" })
+
+        assertEquals(true, result.indexReady)
+        assertEquals(listOf("marker", "scan"), trace)
+    }
+
+    @Test fun `a failing release is swallowed and wakes nothing`() {
+        val trace = mutableListOf<String>()
+        val core = FakeFenceCore(trace, releaseFailure = IllegalStateException("release"))
+
+        runFenceReleasingScan(core, { RcsGroupScan(true, true, "1:1:1") }, { trace += "wake" })
+
+        assertEquals(listOf("marker", "release:7:1:1:1"), trace)
+    }
+
+    @Test fun `no released fence means no wake`() {
+        val trace = mutableListOf<String>()
+        runFenceReleasingScan(FakeFenceCore(trace, releaseCount = 0u), { RcsGroupScan(true, true, "1:1:1") }, { trace += "wake" })
+
+        assertEquals(listOf("marker", "release:7:1:1:1"), trace)
+    }
+
     private fun snapshot(complete: Boolean) = JSONObject()
         .put("code", "conversation_candidate_snapshot")
         .put("complete", complete)
@@ -202,6 +271,26 @@ class RcsGroupReconcileTest {
             failure?.let { throw it }
             snapshots += snapshotJson
             return NativeGroupClassification(0uL, 0uL, 0uL, 0uL, 0uL, 0uL, 0uL, 0uL, 0uL)
+        }
+    }
+
+    private class FakeFenceCore(
+        private val trace: MutableList<String>,
+        private val releaseCount: UInt = 0u,
+        private val markerFailure: Throwable? = null,
+        private val releaseFailure: Throwable? = null,
+        private val markerValue: ULong = 7uL,
+    ) : RcsGroupFenceCore {
+        override fun beginRefresh(): ULong {
+            trace += "marker"
+            markerFailure?.let { throw it }
+            return markerValue
+        }
+
+        override fun releaseFences(refreshMarker: ULong, snapshotToken: String): UInt {
+            trace += "release:$refreshMarker:$snapshotToken"
+            releaseFailure?.let { throw it }
+            return releaseCount
         }
     }
 
