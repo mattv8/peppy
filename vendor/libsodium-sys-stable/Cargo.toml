@@ -12,7 +12,7 @@
 [package]
 edition = "2021"
 name = "libsodium-sys-stable"
-version = "1.24.0"
+version = "1.24.6"
 authors = [
     "dnaq",
     "jedisct1",
@@ -47,6 +47,7 @@ minimal = []
 optimized = []
 use-pkg-config = []
 wasi-component = ["wit-bindgen"]
+wasmer = []
 wasmer-wai = ["wai-bindgen-rust"]
 
 [lib]
@@ -78,35 +79,34 @@ version = "0.2.3"
 optional = true
 
 [dependencies.wit-bindgen]
-version = "0.55"
+version = "0.63"
 features = ["macros"]
 optional = true
 default-features = false
 
 [build-dependencies.cc]
-version = "1.2.59"
+version = "1.11.1"
 
 [build-dependencies.libflate]
-version = "2.2.1"
+version = "2.3.2"
 
 [build-dependencies.minisign-verify]
-version = "0.2.5"
+version = "0.3.0"
 
 [build-dependencies.pkg-config]
-version = "0.3.32"
+version = "0.3.34"
 
 [build-dependencies.tar]
-version = "0.4.45"
+version = "0.4.46"
 
 [build-dependencies.ureq]
-version = "3.3.0"
+version = "3.5.2"
 default-features = false
 
 [build-dependencies.vcpkg]
 version = "0.2.15"
 
 [build-dependencies.zip]
-# Peppy: RUSTSEC-2026-0367/0368/0369 require zip >= 9.0.0; RUSTSEC-2026-0548 requires >= 9.0.5.
-version = "=9.0.5"
+version = "9.5"
 features = ["deflate"]
 default-features = false
