@@ -53,7 +53,7 @@ func (link *Link) PrepareReaction(requestJSON string) (string, error) {
 		link.clearPreparedTicketLocked()
 	}
 	link.expireNativeTicketLocked(now)
-	if link.preparedReactionTicket != nil || link.preparedTicket != nil || link.nativeTicket != nil || link.nativeInFlight != nil || link.sendAdmissionInFlight {
+	if link.sendTicketHeldLocked(now) {
 		return reactionJSON("busy"), nil
 	}
 	if link.closed || request.OwnerGeneration == 0 || request.OwnerGeneration != link.generation || link.runGeneration != link.generation || !link.hasSendVerificationLocked() {
