@@ -531,71 +531,54 @@ mod tests {
 
     use super::*;
 
-    // Public test keys from jsonwebtoken's upstream test fixtures; never used for credentials.
-    const EC_PRIVATE: &str = "-----BEGIN PRIVATE KEY-----\n\
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgWTFfCGljY6aw3Hrt\n\
-kHmPRiazukxPLb6ilpRAewjW8nihRANCAATDskChT+Altkm9X7MI69T3IUmrQU0L\n\
-950IxEzvw/x5BMEINRMrXLBJhqzO9Bm+d6JbqA21YQmd1Kt4RzLJR1W+\n\
------END PRIVATE KEY-----\n";
-    const EC_PUBLIC: &str = "-----BEGIN PUBLIC KEY-----\n\
-MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEw7JAoU/gJbZJvV+zCOvU9yFJq0FN\n\
-C/edCMRM78P8eQTBCDUTK1ywSYaszvQZvneiW6gNtWEJndSreEcyyUdVvg==\n\
------END PUBLIC KEY-----\n";
-    const RSA_PRIVATE: &str = "-----BEGIN PRIVATE KEY-----\n\
-MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDJETqse41HRBsc\n\
-7cfcq3ak4oZWFCoZlcic525A3FfO4qW9BMtRO/iXiyCCHn8JhiL9y8j5JdVP2Q9Z\n\
-IpfElcFd3/guS9w+5RqQGgCR+H56IVUyHZWtTJbKPcwWXQdNUX0rBFcsBzCRESJL\n\
-eelOEdHIjG7LRkx5l/FUvlqsyHDVJEQsHwegZ8b8C0fz0EgT2MMEdn10t6Ur1rXz\n\
-jMB/wvCg8vG8lvciXmedyo9xJ8oMOh0wUEgxziVDMMovmC+aJctcHUAYubwoGN8T\n\
-yzcvnGqL7JSh36Pwy28iPzXZ2RLhAyJFU39vLaHdljwthUaupldlNyCfa6Ofy4qN\n\
-ctlUPlN1AgMBAAECggEAdESTQjQ70O8QIp1ZSkCYXeZjuhj081CK7jhhp/4ChK7J\n\
-GlFQZMwiBze7d6K84TwAtfQGZhQ7km25E1kOm+3hIDCoKdVSKch/oL54f/BK6sKl\n\
-qlIzQEAenho4DuKCm3I4yAw9gEc0DV70DuMTR0LEpYyXcNJY3KNBOTjN5EYQAR9s\n\
-2MeurpgK2MdJlIuZaIbzSGd+diiz2E6vkmcufJLtmYUT/k/ddWvEtz+1DnO6bRHh\n\
-xuuDMeJA/lGB/EYloSLtdyCF6sII6C6slJJtgfb0bPy7l8VtL5iDyz46IKyzdyzW\n\
-tKAn394dm7MYR1RlUBEfqFUyNK7C+pVMVoTwCC2V4QKBgQD64syfiQ2oeUlLYDm4\n\
-CcKSP3RnES02bcTyEDFSuGyyS1jldI4A8GXHJ/lG5EYgiYa1RUivge4lJrlNfjyf\n\
-dV230xgKms7+JiXqag1FI+3mqjAgg4mYiNjaao8N8O3/PD59wMPeWYImsWXNyeHS\n\
-55rUKiHERtCcvdzKl4u35ZtTqQKBgQDNKnX2bVqOJ4WSqCgHRhOm386ugPHfy+8j\n\
-m6cicmUR46ND6ggBB03bCnEG9OtGisxTo/TuYVRu3WP4KjoJs2LD5fwdwJqpgtHl\n\
-yVsk45Y1Hfo+7M6lAuR8rzCi6kHHNb0HyBmZjysHWZsn79ZM+sQnLpgaYgQGRbKV\n\
-DZWlbw7g7QKBgQCl1u+98UGXAP1jFutwbPsx40IVszP4y5ypCe0gqgon3UiY/G+1\n\
-zTLp79GGe/SjI2VpQ7AlW7TI2A0bXXvDSDi3/5Dfya9ULnFXv9yfvH1QwWToySpW\n\
-Kvd1gYSoiX84/WCtjZOr0e0HmLIb0vw0hqZA4szJSqoxQgvF22EfIWaIaQKBgQCf\n\
-34+OmMYw8fEvSCPxDxVvOwW2i7pvV14hFEDYIeZKW2W1HWBhVMzBfFB5SE8yaCQy\n\
-pRfOzj9aKOCm2FjjiErVNpkQoi6jGtLvScnhZAt/lr2TXTrl8OwVkPrIaN0bG/AS\n\
-aUYxmBPCpXu3UjhfQiWqFq/mFyzlqlgvuCc9g95HPQKBgAscKP8mLxdKwOgX8yFW\n\
-GcZ0izY/30012ajdHY+/QK5lsMoxTnn0skdS+spLxaS5ZEO4qvPVb8RAoCkWMMal\n\
-2pOhmquJQVDPDLuZHdrIiKiDM20dy9sMfHygWcZjQ4WSxf/J7T9canLZIXFhHAZT\n\
-3wc9h4G8BBCtWN2TN/LsGZdB\n\
------END PRIVATE KEY-----\n";
-    const RSA_PUBLIC: &str = "-----BEGIN PUBLIC KEY-----\n\
-MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyRE6rHuNR0QbHO3H3Kt2\n\
-pOKGVhQqGZXInOduQNxXzuKlvQTLUTv4l4sggh5/CYYi/cvI+SXVT9kPWSKXxJXB\n\
-Xd/4LkvcPuUakBoAkfh+eiFVMh2VrUyWyj3MFl0HTVF9KwRXLAcwkREiS3npThHR\n\
-yIxuy0ZMeZfxVL5arMhw1SRELB8HoGfG/AtH89BIE9jDBHZ9dLelK9a184zAf8Lw\n\
-oPLxvJb3Il5nncqPcSfKDDodMFBIMc4lQzDKL5gvmiXLXB1AGLm8KBjfE8s3L5xq\n\
-i+yUod+j8MtvIj812dkS4QMiRVN/by2h3ZY8LYVGrqZXZTcgn2ujn8uKjXLZVD5T\n\
-dQIDAQAB\n\
------END PUBLIC KEY-----\n";
+    fn test_key_pair(algorithm: Algorithm) -> (String, String) {
+        use aws_lc_rs::encoding::AsDer;
+        use aws_lc_rs::signature::KeyPair as _;
+
+        let (private, public) = match algorithm {
+            Algorithm::ES256 => {
+                let key = aws_lc_rs::signature::EcdsaKeyPair::generate(
+                    &aws_lc_rs::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+                )
+                .unwrap();
+                (
+                    key.to_pkcs8v1().unwrap().as_ref().to_vec(),
+                    key.public_key().as_der().unwrap().as_ref().to_vec(),
+                )
+            }
+            Algorithm::RS256 => {
+                let key =
+                    aws_lc_rs::rsa::KeyPair::generate(aws_lc_rs::rsa::KeySize::Rsa2048).unwrap();
+                (
+                    key.as_der().unwrap().as_ref().to_vec(),
+                    key.public_key().as_der().unwrap().as_ref().to_vec(),
+                )
+            }
+            _ => panic!("unsupported test algorithm"),
+        };
+        (
+            pem::encode(&pem::Pem::new("PRIVATE KEY", private)),
+            pem::encode(&pem::Pem::new("PUBLIC KEY", public)),
+        )
+    }
 
     #[test]
     fn jwt_provider_signs_and_verifies_apns_and_fcm_algorithms() {
         use jsonwebtoken::{DecodingKey, Validation, decode};
 
-        let cases = [
-            (
-                Algorithm::ES256,
-                EncodingKey::from_ec_pem(EC_PRIVATE.as_bytes()).unwrap(),
-                DecodingKey::from_ec_pem(EC_PUBLIC.as_bytes()).unwrap(),
-            ),
-            (
-                Algorithm::RS256,
-                EncodingKey::from_rsa_pem(RSA_PRIVATE.as_bytes()).unwrap(),
-                DecodingKey::from_rsa_pem(RSA_PUBLIC.as_bytes()).unwrap(),
-            ),
-        ];
-        for (algorithm, signing_key, verification_key) in cases {
+        for algorithm in [Algorithm::ES256, Algorithm::RS256] {
+            let (private, public) = test_key_pair(algorithm);
+            let (signing_key, verification_key) = match algorithm {
+                Algorithm::ES256 => (
+                    EncodingKey::from_ec_pem(private.as_bytes()).unwrap(),
+                    DecodingKey::from_ec_pem(public.as_bytes()).unwrap(),
+                ),
+                Algorithm::RS256 => (
+                    EncodingKey::from_rsa_pem(private.as_bytes()).unwrap(),
+                    DecodingKey::from_rsa_pem(public.as_bytes()).unwrap(),
+                ),
+                _ => unreachable!(),
+            };
             let claims = serde_json::json!({"iss": "fixture", "exp": 4_000_000_000_u64});
             let token = encode(&Header::new(algorithm), &claims, &signing_key).unwrap();
             let verified =
@@ -621,11 +604,12 @@ dQIDAQAB\n\
         use jsonwebtoken::{DecodingKey, Validation, decode};
 
         let (provider, _) = unsignable_fcm_provider(None);
+        let (private, public) = test_key_pair(Algorithm::ES256);
         let config = ApnsConfig {
             team_id: "fixture-team".into(),
             key_id: "fixture-key".into(),
             bundle_id: "fixture.bundle".into(),
-            key: Arc::new(EC_PRIVATE.into()),
+            key: Arc::new(private),
             endpoint: APNS_URL,
             environment: "production",
         };
@@ -634,7 +618,7 @@ dQIDAQAB\n\
         validation.required_spec_claims.clear();
         let decoded = decode::<serde_json::Value>(
             &token,
-            &DecodingKey::from_ec_pem(EC_PUBLIC.as_bytes()).unwrap(),
+            &DecodingKey::from_ec_pem(public.as_bytes()).unwrap(),
             &validation,
         )
         .unwrap();
