@@ -384,6 +384,22 @@ pub struct PhoneWriteGates {
 }
 
 impl PhoneWriteGates {
+    /// Waits for writes that could have passed a lease check before retirement. The caller
+    /// cancels the relevant leases first, so acquiring a gate after this snapshot cannot admit
+    /// another write on a retired lease. Never hold the map lock while waiting on a gate.
+    pub(super) fn drain(&self) {
+        let plugin_ids: Vec<_> = self
+            .gates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect();
+        for plugin_id in plugin_ids {
+            self.serialize(&plugin_id, || ());
+        }
+    }
+
     /// Runs `op` while the plugin's gate is held. `op` must not wait for the host lock or for a
     /// plugin's turn, or a lifecycle action and a plugin call could wait on each other.
     pub fn serialize<T>(&self, plugin_id: &str, op: impl FnOnce() -> T) -> T {
