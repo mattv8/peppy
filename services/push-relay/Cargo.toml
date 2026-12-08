@@ -25,6 +25,8 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 uuid.workspace = true
 
 [dev-dependencies]
+aws-lc-rs = "=1.19.0"
 http-body-util.workspace = true
+pem = "=4.0.0"
 reqwest = { workspace = true, features = ["json", "rustls-tls"] }
 tower.workspace = true
