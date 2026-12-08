@@ -122,6 +122,7 @@ export {
   CheckCheck,
   CheckCircle,
   CircleAlert,
+  CircleHelp,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -162,6 +163,7 @@ export {
   Trash2,
   TriangleAlert,
   User,
+  UserMinus,
   UserPlus,
   Users,
   WifiOff,
@@ -322,6 +324,10 @@ export type RecipientChipInputProps = {
   errorId?: string;
   id?: string;
   inputRef?: Ref<HTMLInputElement>;
+  /** The text input's id, so an owning form's <label for> can name it. */
+  inputId?: string;
+  /** Names the text input by another element (its id), in place of the inputLabel text. */
+  inputLabelledBy?: string;
   /** Marks the input invalid for an owning form's field error (aria-invalid). */
   invalid?: boolean;
   /** Extra description ids for the input, appended after the hint and error ids. */
@@ -393,6 +399,8 @@ export function RecipientChipInput({
   errorId,
   id,
   inputRef: externalInputRef,
+  inputId,
+  inputLabelledBy,
   invalid = false,
   describedBy,
   hintVisible = false,
@@ -563,6 +571,8 @@ export function RecipientChipInput({
 
   const input = <input
       ref={setInputRef}
+      id={inputId}
+      aria-labelledby={inputLabelledBy}
       aria-label={inputLabel}
       aria-controls={suggestionRows.length ? suggestionListId : undefined}
       aria-activedescendant={suggestionRows.length ? recipientSuggestionOptionId(suggestionListId, suggestionRows[Math.min(activeSuggestion, suggestionRows.length - 1)].rowId) : undefined}
