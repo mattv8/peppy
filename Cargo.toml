@@ -19,7 +19,7 @@ hmac = "=0.13.0"
 http-body-util = "=0.1.5"
 ipnet = "=2.12.3"
 libc = "=0.2.191"
-libsodium-rs = "=0.2.5"
+libsodium-rs = "=0.3.0"
 peppy-client-core = { path = "crates/client-core", version = "0.1.0" }
 peppy-desktop-api = { path = "crates/desktop-api", version = "0.1.0" }
 peppy-crypto = { path = "crates/crypto", version = "0.1.0" }
@@ -57,7 +57,7 @@ url = "=2.5.9"
 uuid = { version = "=1.29.3", features = ["serde", "v4", "v7"] }
 wasmi = "=2.0.5"
 zeroize = "=1.9.2"
-zip = { version = "=9.0.5", default-features = false, features = ["deflate"] }
+zip = { version = "=9.9.0", default-features = false, features = ["deflate"] }
 
 [patch.crates-io]
 libsodium-sys-stable = { path = "vendor/libsodium-sys-stable" }
