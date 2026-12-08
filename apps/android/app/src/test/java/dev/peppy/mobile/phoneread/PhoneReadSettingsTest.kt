@@ -34,6 +34,7 @@ import dev.peppy.mobile.enrollment.ConsentGatedToggle
 import dev.peppy.mobile.enrollment.ConsentPhase
 import dev.peppy.mobile.testing.ComposeTestActivityRule
 import dev.peppy.mobile.ui.ConsentSheet
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import org.junit.After
 import org.junit.Assert.*
@@ -215,16 +216,17 @@ class PhoneReadSettingsTest {
     }
 
     private class FakePhoneReadSettingsStore(
+        @Volatile
         var enabled: Boolean?,
         private val smsSyncEnabled: Boolean,
     ) : PhoneReadSettingsStore {
         var reads = 0
-        val writes = mutableListOf<Boolean>()
+        val writes = CopyOnWriteArrayList<Boolean>()
 
         override fun read() = (enabled to smsSyncEnabled).also { reads++ }
         override fun write(value: Boolean): Boolean? {
-            writes += value
             enabled = value
+            writes += value
             return enabled
         }
     }
