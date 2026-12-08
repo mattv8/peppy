@@ -1266,6 +1266,32 @@ describe("recipient rail close and add people", () => {
     observer.disconnect();
   });
 
+  it("replaces the announcement node on every announcement, so a repeat is a new change to the region", async () => {
+    addGroupConversation();
+    render(<App />);
+    const announcer = await waitFor(() => {
+      const found = document.getElementById("recipient-panel-announcer");
+      expect(found).toBeInTheDocument();
+      return found!;
+    });
+    const nodes: Element[] = [];
+    for (let round = 0; round < 2; round += 1) {
+      fireEvent.click(await screen.findByRole("button", { name: "Add people" }));
+      await screen.findByLabelText("Recipients");
+      fireEvent.click(addPeopleButton()!);
+      const previous = nodes[nodes.length - 1];
+      // Wait for this round's node: the text alone is already right after the first round.
+      const node = await waitFor(() => {
+        const found = announcer.querySelector("span");
+        expect(found).toBeInTheDocument();
+        expect(found).not.toBe(previous ?? null);
+        return found!;
+      });
+      expect(node).toHaveTextContent("Recipients panel closed.");
+      nodes.push(node);
+    }
+  });
+
   it("explains a plain refused close in the composer status, keeps the rail, and closes on a second attempt", async () => {
     host.drafts.set("aurora", draftFor("aurora", ["+12025550100"]));
     host.composeIntentDraftIds.add("draft-aurora");

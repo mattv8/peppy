@@ -1,6 +1,15 @@
 import type { InlineStatusItem } from "@peppy/desktop-ui";
 import { peppyCopy } from "../generated/peppyCopy";
 import { fillCopy, summarizeGroupNames } from "./groupCopy";
+import { memberChangeBadge } from "./memberChangeCopy";
+
+/** A member change this device has made to the active group, as the composer needs it. */
+export type GroupMemberChangeStatus = {
+  /** A request is sending, or its roster update is still settling. */
+  unsettled: boolean;
+  /** Each `not_done` or `unknown` change, in request order. */
+  failed: Array<{ member: string; action: "add" | "remove"; state: "not_done" | "unknown" }>;
+};
 
 export type GroupComposerStatusInput = {
   creating: boolean;
@@ -15,6 +24,12 @@ export type GroupComposerStatusInput = {
   canResend: boolean;
   checking: boolean;
   writesPaused?: boolean;
+  /** A change to the group is in flight or settling: the actions that would queue a message wait for it. */
+  memberChangeHold?: boolean;
+  /** Member changes for the active group; absent when the group has none to report. */
+  memberChanges?: GroupMemberChangeStatus;
+  /** Opens the group details. Absent in the composer windows, which cannot show the details. */
+  onReviewMembers?(): void;
   onResend(): void;
   onReview(): void;
   onCreateAgain(): void;
@@ -25,12 +40,56 @@ export type GroupComposerStatusInput = {
 export const GROUP_STATUS_PRIORITY: Record<string, 1 | 2 | 3 | 4> = {
   "group-members-changed": 1,
   "group-create-unconfirmed": 1,
+  "group-member-change": 2,
   "group-left": 2,
   "group-withdrawn": 2,
   "group-update-required": 3,
   "group-creating": 4,
   "group-create-not-rcs": 4,
+  "group-member-change-sending": 4,
 };
+
+/** Why an action that would send waits: paused writes (the paused sentence is the default tooltip), or the held change (its own reason). */
+function actionWait(input: GroupComposerStatusInput): { describedBy?: string; title?: string } {
+  if (input.writesPaused) return { describedBy: "update-paused-description" };
+  if (input.memberChangeHold) return { describedBy: "composer-group-member-sending", title: peppyCopy.composer_status_member_change_sending };
+  return {};
+}
+
+function memberChangeItems(memberChanges: GroupMemberChangeStatus, input: GroupComposerStatusInput): InlineStatusItem[] {
+  const items: InlineStatusItem[] = [];
+  if (memberChanges.failed.length) {
+    const unknown = memberChanges.failed.some(change => change.state === "unknown");
+    const failed = memberChanges.failed.length;
+    items.push({
+      key: "group-member-change",
+      id: "composer-group-member-change",
+      tone: unknown ? "warning" : "error",
+      role: "alert",
+      message: failed === 1 ? peppyCopy.composer_status_member_change_failed : fillCopy(peppyCopy.composer_status_member_change_failed_many, { count: failed }),
+      detailItems: memberChanges.failed.map(change => `${memberChangeBadge(change.action, change.state)}: ${input.displayName(change.member)}`),
+      hooks: { "data-group-member-change": unknown ? "unknown" : "not-done" },
+      ...(input.onReviewMembers ? {
+        actions: [{
+          id: "group-member-change-review",
+          label: peppyCopy.composer_status_group_review,
+          ariaLabel: peppyCopy.group_member_change_review_label,
+          onAction: input.onReviewMembers,
+        }],
+      } : {}),
+    });
+  }
+  if (memberChanges.unsettled) {
+    items.push({
+      key: "group-member-change-sending",
+      id: "composer-group-member-sending",
+      tone: "info",
+      role: "status",
+      message: peppyCopy.composer_status_member_change_sending,
+    });
+  }
+  return items;
+}
 
 export function groupComposerStatusItems(input: GroupComposerStatusInput): InlineStatusItem[] {
   const items: InlineStatusItem[] = [];
@@ -57,8 +116,8 @@ export function groupComposerStatusItems(input: GroupComposerStatusInput): Inlin
           id: "group-send-updated",
           label: input.checking ? peppyCopy.composer_status_group_checking : peppyCopy.composer_status_group_resend,
           ariaLabel: peppyCopy.composer_status_group_resend_label,
-          disabled: input.checking || input.writesPaused,
-          describedBy: input.writesPaused ? "update-paused-description" : undefined,
+          disabled: Boolean(input.checking || input.writesPaused || input.memberChangeHold),
+          ...actionWait(input),
           onAction: input.onResend,
         }] : []),
         {
@@ -83,8 +142,8 @@ export function groupComposerStatusItems(input: GroupComposerStatusInput): Inlin
       actions: [{
         id: "group-create-again",
         label: peppyCopy.composer_status_create_again,
-        disabled: input.writesPaused,
-        describedBy: input.writesPaused ? "update-paused-description" : undefined,
+        disabled: Boolean(input.writesPaused || input.memberChangeHold),
+        ...actionWait(input),
         onAction: input.onCreateAgain,
         confirm: {
           title: peppyCopy.composer_status_create_again_title,
@@ -147,5 +206,6 @@ export function groupComposerStatusItems(input: GroupComposerStatusInput): Inlin
     });
   }
 
+  if (input.memberChanges) items.push(...memberChangeItems(input.memberChanges, input));
   return items.sort((left, right) => GROUP_STATUS_PRIORITY[left.key] - GROUP_STATUS_PRIORITY[right.key]);
 }
