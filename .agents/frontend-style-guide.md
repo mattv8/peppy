@@ -327,6 +327,13 @@ notification previews and floating heads.
 - RCS replies sent through the Google Messages link are real replies. SMS/MMS replies carry the quote as a prefix in the sent text only; a photo-only original shows "Photo" or "Attachment" in the chip and reply line, not in the sent text. Incoming replies show `[data-message-reply-context]` above the bubble, and "Original message not available" when the original is not loaded.
 - Approved mockups and the full interaction spec are not in the repository; screenshot-compare any visual change against the shipped fixture states (`fixtureReactionConversations` in `apps/desktop/src/bridge/bridge.ts`).
 
+## Conversation row actions
+
+- Pin, Unpin, Archive, Move to Inbox, Mark as spam and Not spam live in the row menu (`#conversation-row-menu`), never as row buttons, so a stray click can't change a conversation. It opens from a right-click (Control-click on macOS), Shift+F10 or the ContextMenu key on the row, and the row's ⋯ button. A right-click never selects or opens the conversation.
+- With a mouse, hovering a row shows only pop-out and a draft's delete. The ⋯ shows for keyboard focus, an open menu or confirmation, and a pending change; on coarse pointers it always shows, at 36px, or 44px at 640px wide or less. A row with no available actions (locked vault or app lock, draft-only) has no ⋯, and a right-click there is left to the platform. Pinned rows show a pin marker that isn't a control.
+- Items that confirm end in "…" and open the existing confirmation, anchored to the ⋯. While an update pauses writes or another change is saving, items stay focusable with `aria-disabled` and the reason shows at the top of the menu, not in `title`.
+- The menu is an opaque Tier 3 surface like `#conversation-folder-menu`. Code: `packages/desktop-ui/src/ConversationRowMenu.tsx`.
+
 ## Floating recipient rail
 
 - For a new conversation, `RecipientPanel` is a separate overlay in
