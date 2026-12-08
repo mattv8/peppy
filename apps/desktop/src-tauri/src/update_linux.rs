@@ -1157,14 +1157,14 @@ mod tests {
     #[cfg(target_os = "linux")]
     mod packagekit_peer_fixture {
         use super::*;
+        use std::os::unix::net::UnixStream;
         use std::sync::{
             atomic::{AtomicBool, AtomicUsize, Ordering},
             Arc,
         };
         use tokio::sync::Notify;
         use zbus::{
-            connection::Builder, interface, object_server::SignalEmitter,
-            zvariant::OwnedObjectPath, Guid,
+            connection::Builder, interface, object_server::SignalEmitter, Guid, OwnedObjectPath,
         };
 
         const TRANSACTION_PATH: &str = "/org/freedesktop/PackageKit/transactions/peppy";
@@ -1280,12 +1280,9 @@ mod tests {
             reply_behavior: ReplyBehavior,
         ) -> (Arc<FixtureState>, ZbusPackageKit, zbus::Connection) {
             let state = FixtureState::new(fail_hints, reply_behavior);
-            let (server_socket, client_socket) =
-                tokio::net::UnixStream::pair().expect("fixture peer sockets");
-            let guid = Guid::generate();
+            let (server_socket, client_socket) = UnixStream::pair().expect("fixture peer sockets");
             let server = Builder::unix_stream(server_socket)
-                .server(guid.clone())
-                .expect("fixture server GUID")
+                .server(Guid::generate())
                 .p2p()
                 .serve_at(
                     ZbusPackageKit::ROOT_PATH,
@@ -1293,14 +1290,12 @@ mod tests {
                         state: state.clone(),
                     },
                 )
-                .expect("fixture root interface")
                 .serve_at(
                     TRANSACTION_PATH,
                     FakePackageKitTransaction {
                         state: state.clone(),
                     },
-                )
-                .expect("fixture transaction interface");
+                );
             let client = Builder::unix_stream(client_socket).p2p();
             let (server, client) = futures_util::try_join!(server.build(), client.build())
                 .expect("fixture peer connections");

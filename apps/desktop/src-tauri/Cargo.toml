@@ -85,7 +85,7 @@ objc2-authentication-services = { version = "0.3", default-features = false, fea
 zbus = { version = "6", default-features = false, features = ["tokio"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-zbus = { version = "6", default-features = false, features = ["tokio", "p2p"] }
+zbus = { version = "6", default-features = false, features = ["tokio", "p2p", "service"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # Official Win32 Credential UI bindings; the dialog uses DO_NOT_PERSIST.
