@@ -30,7 +30,7 @@
   "dependencies": {
     "@peppy/generated": "workspace:*",
     "libphonenumber-js": "^1.13.17",
-    "lucide-react": "^1.86.0",
+    "lucide-react": "^1.88.0",
     "qrcode": "catalog:"
   }
 }
