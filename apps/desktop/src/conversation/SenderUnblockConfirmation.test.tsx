@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SenderUnblockConfirmation } from "./SenderUnblockConfirmation";
 
@@ -49,6 +49,23 @@ describe("SenderUnblockConfirmation", () => {
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     await waitFor(() => expect(trigger).toHaveFocus());
     expect(onCancel).toHaveBeenCalledOnce();
+    trigger.remove();
+  });
+
+  it("keeps a confirmation open when a request starts before a queued blur check runs", () => {
+    const trigger = document.createElement("button");
+    document.body.append(trigger);
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => { frames.push(callback); return frames.length; });
+    const onCancel = vi.fn();
+    const tree = (pending: boolean) => <><button>Outside</button><SenderUnblockConfirmation name="Ada" canUnblock trigger={trigger} pending={pending} onConfirm={vi.fn()} onCancel={onCancel} /></>;
+    const { rerender } = render(tree(false));
+    act(() => { screen.getByRole("button", { name: "Outside" }).focus(); });
+    expect(frames).toHaveLength(1);
+    rerender(tree(true));
+    act(() => { frames.forEach((callback) => callback(0)); });
+    expect(onCancel).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog", { name: "Unblock Ada on your phone?" })).toBeInTheDocument();
     trigger.remove();
   });
 });
