@@ -1334,8 +1334,8 @@ describe("BrowserBridge", () => {
 
     const dismissed = bridge.dismiss_group_member_change("request-1");
     expect(port.sent.at(-1)).toEqual({ id: 4, command: "dismiss_group_member_change", args: { requestId: "request-1" } });
-    port.reply({ id: 4, ok: true, value: null });
-    await dismissed;
+    port.reply({ id: 4, ok: true, value: {} });
+    await expect(dismissed).resolves.toBeUndefined();
     bridge.dispose();
   });
 

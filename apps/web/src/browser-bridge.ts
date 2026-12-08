@@ -542,7 +542,8 @@ export class BrowserBridge implements DesktopBridge {
   public request_group_member_change(input: { conversationId: string; action: "add" | "remove"; member: string }): Promise<{ accepted: true; requestId: string } | { accepted: false; reason: GroupMemberChangeReason }> {
     return this.call("request_group_member_change", { input });
   }
-  public dismiss_group_member_change(requestId: string): Promise<void> { return this.call("dismiss_group_member_change", { requestId }); }
+  /** The core answers with an empty object; the renderer contract is void, so the value is discarded here. */
+  public async dismiss_group_member_change(requestId: string): Promise<void> { await this.call("dismiss_group_member_change", { requestId }); }
   public send_again(input: { messageId: string; gatewayId: string; simId: string }): Promise<{ messageId: string }> { return this.call("send_again", input); }
   public mark_seen(visibleMessageIds: string[]): Promise<void> { return this.call("mark_seen", { visibleMessageIds }); }
   /** Copies first; the read mark runs only after the clipboard accepts the code. */
