@@ -39,11 +39,16 @@ function isSendStatus(value: unknown): value is MessageStatus {
 /** Parses a conversation's group projection. Returns undefined when any required field is malformed. */
 export function parseGroupView(value: unknown): GroupView | undefined {
   if (!isRecord(value)) return undefined;
-  const { name, members, state, memberRevision, canCreate, createNeedsConfirmation, notices } = value;
+  const { name, members, state, memberRevision, canCreate, createNeedsConfirmation, canChangeMembers, memberChanges, memberChangeSettling, notices } = value;
   if (name !== undefined && typeof name !== "string") return undefined;
   if (!Array.isArray(members) || !members.every(isAddress)) return undefined;
   if (!isGroupState(state) || !isDecimal(memberRevision)) return undefined;
   if (typeof canCreate !== "boolean" || typeof createNeedsConfirmation !== "boolean") return undefined;
+  // An omitted member-change field comes from an older worker and takes its default; a present malformed value rejects the group.
+  const permission = canChangeMembers === undefined ? false : canChangeMembers;
+  const settling = memberChangeSettling === undefined ? false : memberChangeSettling;
+  const changes = memberChanges === undefined ? [] : memberChanges;
+  if (typeof permission !== "boolean" || typeof settling !== "boolean" || !Array.isArray(changes)) return undefined;
   return {
     ...(name === undefined ? {} : { name }),
     members: [...members],
@@ -51,8 +56,34 @@ export function parseGroupView(value: unknown): GroupView | undefined {
     memberRevision,
     canCreate,
     createNeedsConfirmation,
+    canChangeMembers: permission,
+    memberChanges: changes.flatMap(parseGroupMemberChange),
+    memberChangeSettling: settling,
     notices: Array.isArray(notices) ? notices.flatMap(parseGroupNotice) : [],
   };
+}
+
+type GroupMemberChangeItem = GroupView["memberChanges"][number];
+const MEMBER_CHANGE_STATES: readonly GroupMemberChangeItem["state"][] = ["sending", "not_done", "unknown"];
+const MEMBER_CHANGE_REASONS: readonly NonNullable<GroupMemberChangeItem["reason"]>[] = ["expired", "members_changed", "already_member", "not_member", "group_unavailable", "link_unavailable", "rejected", "busy"];
+
+/** A member-change request this device still shows. A malformed request is dropped alone; a malformed reason is dropped with only that field. */
+function parseGroupMemberChange(value: unknown): GroupMemberChangeItem[] {
+  if (!isRecord(value)) return [];
+  const { requestId, action, member, state, reason } = value;
+  if (typeof requestId !== "string" || requestId.length === 0) return [];
+  if (action !== "add" && action !== "remove") return [];
+  if (!isAddress(member)) return [];
+  const parsedState = MEMBER_CHANGE_STATES.find((item) => item === state);
+  if (parsedState === undefined) return [];
+  const parsedReason = MEMBER_CHANGE_REASONS.find((item) => item === reason);
+  return [{
+    requestId,
+    action,
+    member,
+    state: parsedState,
+    ...(parsedReason === undefined ? {} : { reason: parsedReason }),
+  }];
 }
 
 /** A notice the core could not describe is dropped alone; the others still show. */
