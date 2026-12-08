@@ -1,8 +1,8 @@
 import { UPDATE_PAUSED_DESCRIPTION } from "./updatePausedCopy";
 import { NetworkGlyph } from "./network-icons";
 import { ConversationRowMenu, CONVERSATION_ROW_MENU_ID, type ConversationRowMenuAction, type ConversationRowMenuAnchor, type ConversationRowMenuDismissal, type ConversationRowMenuEntry, type ConversationRowMenuItem } from "./ConversationRowMenu";
-import type { ClipboardEvent, KeyboardEvent, PointerEvent, ReactElement, ReactNode, Ref } from "react";
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import type { ClipboardEvent, KeyboardEvent, PointerEvent, ReactElement, ReactNode, Ref, RefObject } from "react";
+import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import {
   Archive,
   ArchiveRestore,
@@ -50,6 +50,8 @@ import {
 } from "./composerPaste";
 import type { DraftAttachmentState } from "./bridge-contracts";
 import { formatComposerReason, InlineStatus, type InlineStatusItem, type InlineStatusLabels } from "./InlineStatus";
+export { ActionMenu, actionMenuPosition } from "./ActionMenu";
+export type { ActionMenuAnchor, ActionMenuDismissal, ActionMenuEntry, ActionMenuItem, ActionMenuProps } from "./ActionMenu";
 export { ComposerAttachmentTray, type Attachment, type AttachmentLayout } from "./ComposerAttachmentTray";
 export {
   MAX_COMPOSER_ATTACHMENTS,
@@ -303,6 +305,7 @@ export type RecipientChip = { id: string; label: string; avatarUrl?: string; ava
 /** A contact phone offered while typing; `id` is the phone address that becomes the recipient. */
 export type RecipientSuggestion = { id: string; rowId?: string; label: string; detail?: string; avatarUrl?: string; avatarSeed?: string; avatarName?: string };
 export type RecipientPosition = { x: number; y: number };
+const RecipientSuggestionsContext = createContext<RefObject<(() => boolean) | null> | null>(null);
 export type RecipientChipInputProps = {
   recipients: RecipientChip[];
   onCommit(ids: string[]): void;
@@ -327,6 +330,8 @@ export type RecipientChipInputProps = {
   hintVisible?: boolean;
   /** "standalone" draws its own bordered field; "inline" (default) is the composer's recipient rail. */
   variant?: "inline" | "standalone";
+  maxRecipients?: number;
+  onLimit?(): void;
 };
 
 type RecipientSuggestionRow = { suggestion: RecipientSuggestion; rowId: string };
@@ -392,8 +397,13 @@ export function RecipientChipInput({
   describedBy,
   hintVisible = false,
   variant = "inline",
+  maxRecipients,
+  onLimit,
 }: RecipientChipInputProps): ReactElement {
   const inputRef = useRef<HTMLInputElement>(null);
+  const chipsRef = useRef<HTMLUListElement>(null);
+  const pendingFocusRef = useRef<{ target: string } | null>(null);
+  const dismissSuggestionsRef = useContext(RecipientSuggestionsContext);
   const generatedId = useId();
   const resolvedChipsId = chipsId ?? `${generatedId}-recipient-chips`;
   const resolvedHintId = hintId ?? `${generatedId}-recipient-hint`;
@@ -407,6 +417,16 @@ export function RecipientChipInput({
   const searchSeqRef = useRef(0);
   const suggestionListId = useId();
   const suggestionRows = recipientSuggestionRows(suggestions);
+  useLayoutEffect(() => {
+    if (!dismissSuggestionsRef) return;
+    dismissSuggestionsRef.current = () => {
+      if (!suggestions.length) return false;
+      searchSeqRef.current += 1;
+      setSuggestions([]);
+      return true;
+    };
+    return () => { dismissSuggestionsRef.current = null; };
+  }, [dismissSuggestionsRef, suggestions]);
   const recipientIds = recipients.map((recipient) => recipient.id).join("\n");
   const chosenRecipientIds = new Set(recipients.map((recipient) => recipient.id));
   const searchRef = useRef(searchContacts);
@@ -450,19 +470,46 @@ export function RecipientChipInput({
     inputRef.current.setSelectionRange(selection, selection);
     pendingSelectionRef.current = null;
   }, [value]);
+  useLayoutEffect(() => {
+    const request = pendingFocusRef.current;
+    if (!request) return;
+    pendingFocusRef.current = null;
+    const { target } = request;
+    if (target === "input") {
+      if (!inputRef.current) return;
+      inputRef.current.focus();
+    } else {
+      const chip = Array.from(chipsRef.current?.querySelectorAll<HTMLElement>("[data-recipient-id]") ?? []).find((item) => item.dataset.recipientId === target);
+      const button = chip?.querySelector<HTMLButtonElement>("[data-recipient-remove]");
+      if (!button) return;
+      button.focus();
+    }
+  });
+  const requestFocus = (target: string) => {
+    const request = { target };
+    pendingFocusRef.current = request;
+    queueMicrotask(() => {
+      if (pendingFocusRef.current === request) pendingFocusRef.current = null;
+    });
+  };
 
   const chooseSuggestion = (suggestion: RecipientSuggestion) => {
+    if (!chosenRecipientIds.has(suggestion.id) && maxRecipients !== undefined && recipients.length >= maxRecipients) {
+      onLimit?.();
+      return;
+    }
     searchSeqRef.current += 1;
     setSuggestions([]);
     onSuggestionChosen?.(suggestion);
     if (!chosenRecipientIds.has(suggestion.id)) {
+      if (inputRef.current === document.activeElement && maxRecipients !== undefined && recipients.length + 1 >= maxRecipients) requestFocus(suggestion.id);
       onCommit([...recipients.map((recipient) => recipient.id), suggestion.id]);
     }
     setError(null);
     setValue("");
     inputRef.current?.focus();
   };
-  const commitTokens = (text: string, keepTrailing = false) => {
+  const commitTokens = (text: string, keepTrailing = false, fromBlur = false) => {
     const pieces = text.split(/[,;\n]/);
     const trailing = keepTrailing && !/[,;\n]$/.test(text) ? pieces.pop() ?? "" : "";
     if (trailing && /[^\d\s().+-]/.test(trailing)) {
@@ -485,11 +532,18 @@ export function RecipientChipInput({
       return true;
     });
     const next = [...existingIds, ...newIdsToAppend];
+    const trailingId = trailing.trim() ? normalizePhoneNumber(trailing.trim()) : null;
+    if (maxRecipients !== undefined && next.length + (trailingId && !seen.has(trailingId) ? 1 : 0) > maxRecipients) {
+      onLimit?.();
+      setValue(text);
+      return;
+    }
     if (next.length !== recipients.length || next.some((recipientId, index) => recipientId !== recipients[index]?.id)) {
+      if (!fromBlur && inputRef.current === document.activeElement && maxRecipients !== undefined && next.length >= maxRecipients && newIdsToAppend.length) requestFocus(newIdsToAppend[newIdsToAppend.length - 1]);
       onCommit(next);
     }
     setError(null);
-    setValue(trailing.trim());
+    setValue(maxRecipients !== undefined && next.length >= maxRecipients ? "" : trailing.trim());
   };
   const updateValue = (nextValue: string, selectionStart: number | null, composing = false) => {
     if (composing) {
@@ -527,8 +581,12 @@ export function RecipientChipInput({
           setActiveSuggestion((current) => event.key === "ArrowDown" ? Math.min(current + 1, suggestions.length - 1) : Math.max(current - 1, 0));
         } else if (suggestions.length && event.key === "Escape") {
           event.preventDefault();
+          event.stopPropagation();
           searchSeqRef.current += 1;
           setSuggestions([]);
+        } else if (event.key === "Escape" && event.currentTarget.closest('[data-closable="true"]')) {
+          setValue("");
+          setError(null);
         } else if (event.key === "Enter" && suggestions.length && !normalizePhoneNumber(value)) {
           event.preventDefault();
           chooseSuggestion(suggestions[Math.min(activeSuggestion, suggestions.length - 1)]);
@@ -552,11 +610,11 @@ export function RecipientChipInput({
       onBlur={(event) => {
         const nextTarget = event.relatedTarget as HTMLElement | null;
         if (suggestions.length && !normalizePhoneNumber(value) && /[^\d\s().+-]/.test(value)) return;
-        if (skipBlurCommitRef.current || nextTarget?.matches("[data-recipient-remove]")) {
+        if (event.currentTarget.closest('[data-recipient-closing="true"]') || skipBlurCommitRef.current || nextTarget?.matches("[data-recipient-remove], #recipient-panel-close")) {
           skipBlurCommitRef.current = false;
           return;
         }
-        commitTokens(value);
+        commitTokens(value, false, true);
       }}
       onPaste={(event) => {
         const pasted = event.clipboardData.getData("text");
@@ -567,18 +625,19 @@ export function RecipientChipInput({
     />;
 
   return <div className={rootClass} id={id} data-recipient-chip-input>
-    <ul id={resolvedChipsId} aria-label={listLabel} role={variant === "inline" ? "list" : undefined}>
+    <ul ref={chipsRef} id={resolvedChipsId} aria-label={listLabel} role={variant === "inline" ? "list" : undefined}>
       {recipients.map((recipient) => <li key={recipient.id} data-recipient-id={recipient.id} className="recipient-chip" role={variant === "inline" ? "listitem" : undefined}>
         <ContactAvatar seed={recipient.avatarSeed ?? seedKey(recipient.id)} photoDataUrl={recipient.avatarUrl} name={recipient.avatarName} size={18} className="recipient-avatar" />
         <span className="recipient-chip-label">{recipientLabel(recipient.label)}</span>
         <button type="button" data-recipient-remove aria-label={`Remove ${recipientLabel(recipient.label)}`} title={`Remove ${recipientLabel(recipient.label)}`} onPointerDown={() => { skipBlurCommitRef.current = true; }} onClick={() => {
+          if (maxRecipients !== undefined && recipients.length >= maxRecipients && recipients.length - 1 < maxRecipients) requestFocus("input");
           onCommit(recipients.filter((item) => item.id !== recipient.id).map((item) => item.id));
           inputRef.current?.focus();
           skipBlurCommitRef.current = false;
         }}><X size={12} aria-hidden /></button>
       </li>)}
     </ul>
-    {input}
+    {(maxRecipients === undefined || recipients.length < maxRecipients) && input}
     {suggestionRows.length > 0 && <ul id={suggestionListId} role="listbox" aria-label="Contact suggestions" className="recipient-suggestions" data-recipient-suggestions>
       {suggestionRows.map(({ suggestion, rowId }, index) => <li key={rowId} id={recipientSuggestionOptionId(suggestionListId, rowId)} role="option" aria-selected={index === activeSuggestion} data-suggestion-address={suggestion.id} onMouseDown={(event) => {
         event.preventDefault();
@@ -606,6 +665,10 @@ export function RecipientPanel({
   nameField,
   stageStatus,
   onBottomClearanceChange,
+  onClose,
+  closeLabel = "Close recipients panel",
+  hintVisible,
+  inputRef: externalInputRef,
 }: {
   recipients: RecipientChip[];
   onCommit(ids: string[]): void;
@@ -623,8 +686,13 @@ export function RecipientPanel({
   stageStatus?: ReactNode;
   /** Reports how many pixels the panel covers at the bottom of its boundary, or 0 when it sits in the upper half. */
   onBottomClearanceChange?(pixels: number): void;
+  onClose?(): void;
+  closeLabel?: string;
+  hintVisible?: boolean;
+  inputRef?: RefObject<HTMLInputElement | null>;
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
+  const dismissSuggestionsRef = useRef<(() => boolean) | null>(null);
   const panelRef = useRef<HTMLElement>(null);
   const statusRef = useRef<HTMLDivElement>(null);
   const boundaryRef = useRef<HTMLElement>(null);
@@ -780,11 +848,25 @@ export function RecipientPanel({
 
   return <>
     {stageStatus && <div id="recipient-stage-status" ref={statusRef} data-fits={statusMeasured && largestGap < statusHeight ? "false" : undefined} style={{ top: statusMeasured ? statusTop : "50%" }}>{stageStatus}</div>}
-    <section
+    <RecipientSuggestionsContext.Provider value={dismissSuggestionsRef}><section
       id="draft-recipients"
       ref={panelRef}
       aria-label="Message recipients"
       data-dragging={dragging ? "true" : undefined}
+      data-closable={onClose ? "true" : undefined}
+      onKeyDown={(event) => {
+        if (event.key !== "Escape" || event.nativeEvent.isComposing || event.defaultPrevented) return;
+        if (dismissSuggestionsRef.current?.()) {
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
+        if (!onClose) return;
+        event.preventDefault();
+        event.stopPropagation();
+        event.currentTarget.dataset.recipientClosing = "true";
+        try { onClose(); } finally { delete event.currentTarget.dataset.recipientClosing; }
+      }}
       style={{ left: displayedPosition.x, top: displayedPosition.y }}
     >
       <button
@@ -814,10 +896,16 @@ export function RecipientPanel({
         chipsId="recipient-chips"
         hintId="draft-recipients-hint"
         errorId="draft-recipients-error"
-        inputRef={inputRef}
+        inputRef={externalInputRef ?? inputRef}
+        hintVisible={hintVisible}
       />
       {nameField}
-    </section>
+      {onClose && <button id="recipient-panel-close" type="button" aria-label={closeLabel} title={closeLabel} onMouseDown={(event) => event.preventDefault()} onClick={(event) => {
+        const panel = event.currentTarget.closest<HTMLElement>("#draft-recipients");
+        if (panel) panel.dataset.recipientClosing = "true";
+        try { onClose(); } finally { if (panel) delete panel.dataset.recipientClosing; }
+      }}><X size={14} aria-hidden /></button>}
+    </section></RecipientSuggestionsContext.Provider>
   </>;
 }
 

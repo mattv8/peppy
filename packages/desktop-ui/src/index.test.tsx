@@ -1,7 +1,7 @@
 import "./styles.css";
 import "@testing-library/jest-dom/vitest";
 import type { ComponentProps } from "react";
-import { useState } from "react";
+import { createRef, useState } from "react";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -322,6 +322,216 @@ function firePointer(target: Element, type: string, pointerId: number, clientX: 
   });
   fireEvent(target, event);
 }
+
+describe("closable recipient panel", () => {
+  it("suppresses blur during close without suppressing a later blur", () => {
+    const onCommit = vi.fn();
+    let input: HTMLElement;
+    renderRecipientPanel({ onCommit, onClose: () => fireEvent.blur(input, { relatedTarget: null }) });
+    input = screen.getByRole("textbox", { name: "Recipients" });
+    fireEvent.change(input, { target: { value: "4155551234" } });
+    expect(fireEvent.mouseDown(screen.getByRole("button", { name: "Close recipients panel" }))).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Close recipients panel" }));
+    expect(onCommit).not.toHaveBeenCalled();
+    fireEvent.blur(input, { relatedTarget: null });
+    expect(onCommit).toHaveBeenCalledWith(["+14155551234"]);
+  });
+
+  it("suppresses blur during Escape and stops propagation", () => {
+    const onCommit = vi.fn();
+    const documentKey = vi.fn();
+    document.addEventListener("keydown", documentKey);
+    let input: HTMLElement;
+    const onClose = vi.fn(() => fireEvent.blur(input, { relatedTarget: null }));
+    renderRecipientPanel({ onClose, onCommit });
+    input = screen.getByRole("textbox", { name: "Recipients" });
+    fireEvent.change(input, { target: { value: "4155551234" } });
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(onCommit).not.toHaveBeenCalled();
+    expect(documentKey).not.toHaveBeenCalled();
+    fireEvent.keyDown(screen.getByRole("button", { name: "Close recipients panel" }), { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(2);
+    document.removeEventListener("keydown", documentKey);
+  });
+
+  it("discards the token after Escape even if close unmounts later", () => {
+    const onCommit = vi.fn();
+    renderRecipientPanel({ onClose: () => {}, onCommit });
+    const input = screen.getByRole("textbox", { name: "Recipients" });
+    fireEvent.change(input, { target: { value: "4155551234" } });
+    fireEvent.keyDown(input, { key: "Escape" });
+    fireEvent.blur(input, { relatedTarget: null });
+    expect(onCommit).not.toHaveBeenCalled();
+  });
+
+  it("passes hint and input ref through and only marks a closable panel", () => {
+    const inputRef = createRef<HTMLInputElement>();
+    const { unmount } = renderRecipientPanel({ inputRef, hint: "Hint", hintVisible: true });
+    expect(inputRef.current).toBe(screen.getByRole("textbox", { name: "Recipients" }));
+    expect(screen.getByText("Hint")).toHaveClass("recipient-chip-hint");
+    expect(screen.queryByRole("button", { name: "Close recipients panel" })).toBeNull();
+    expect(screen.getByRole("region", { name: "Message recipients" })).not.toHaveAttribute("data-closable");
+    unmount();
+  });
+
+  it("focuses the chip at the limit and restores the remounted input after removal", () => {
+    function Field() {
+      const [ids, setIds] = useState<string[]>([]);
+      return <RecipientChipInput recipients={ids.map((id) => ({ id, label: id }))} onCommit={setIds} maxRecipients={1} />;
+    }
+    render(<Field />);
+    const input = screen.getByRole("textbox", { name: "Recipients" });
+    input.focus();
+    fireEvent.change(input, { target: { value: "4155551234" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    const remove = screen.getByRole("button", { name: /Remove/ });
+    expect(remove).toHaveFocus();
+    fireEvent.click(remove);
+    expect(screen.getByRole("textbox", { name: "Recipients" })).toHaveFocus();
+  });
+
+  it("keeps focus on the next control when blur commits at the limit", () => {
+    function Field() {
+      const [ids, setIds] = useState<string[]>([]);
+      return <><RecipientChipInput recipients={ids.map((id) => ({ id, label: id }))} onCommit={setIds} maxRecipients={1} /><button>Next</button></>;
+    }
+    render(<Field />);
+    const input = screen.getByRole("textbox", { name: "Recipients" });
+    input.focus();
+    fireEvent.change(input, { target: { value: "4155551234" } });
+    const focus = vi.spyOn(HTMLElement.prototype, "focus");
+    act(() => { screen.getByRole("button", { name: "Next" }).focus(); });
+    expect(screen.getByRole("button", { name: "Next" })).toHaveFocus();
+    expect(focus.mock.instances).not.toContain(screen.getByRole("button", { name: /Remove/ }));
+    focus.mockRestore();
+  });
+
+  it("does not retain a focus request after a rejected commit or removal", async () => {
+    const onCommit = vi.fn();
+    const next = document.body.appendChild(document.createElement("button"));
+    const { rerender } = render(<RecipientChipInput recipients={[]} onCommit={onCommit} maxRecipients={1} />);
+    const input = screen.getByRole("textbox", { name: "Recipients" });
+    input.focus();
+    fireEvent.change(input, { target: { value: "4155551234" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await act(async () => {});
+    next.focus();
+    rerender(<RecipientChipInput recipients={[{ id: "+14155551234", label: "Alice" }]} onCommit={onCommit} maxRecipients={1} />);
+    expect(next).toHaveFocus();
+    const remove = screen.getByRole("button", { name: "Remove Alice" });
+    remove.focus();
+    fireEvent.click(remove);
+    await act(async () => {});
+    next.focus();
+    rerender(<RecipientChipInput recipients={[]} onCommit={onCommit} maxRecipients={1} />);
+    expect(next).toHaveFocus();
+    next.remove();
+  });
+
+  it("clears a trailing incomplete token when a paste reaches the limit", () => {
+    const onPendingChange = vi.fn();
+    function Field() {
+      const [ids, setIds] = useState<string[]>([]);
+      return <RecipientChipInput recipients={ids.map((id) => ({ id, label: id }))} onCommit={setIds} onPendingChange={onPendingChange} maxRecipients={1} />;
+    }
+    render(<Field />);
+    const input = screen.getByRole("textbox", { name: "Recipients" });
+    fireEvent.change(input, { target: { value: "+" } });
+    fireEvent.change(input, { target: { value: "" } });
+    fireEvent.paste(input, { clipboardData: { getData: () => "+14155550100,415" } });
+    expect(screen.queryByRole("textbox", { name: "Recipients" })).toBeNull();
+    expect(onPendingChange).toHaveBeenLastCalledWith(false);
+  });
+  it("discards a pending token when close is pressed", () => {
+    const onClose = vi.fn();
+    const onCommit = vi.fn();
+    renderRecipientPanel({ onClose, onCommit, closeLabel: "Cancel recipients" });
+    const input = screen.getByRole("textbox", { name: "Recipients" });
+    fireEvent.change(input, { target: { value: "4155551234" } });
+    const close = screen.getByRole("button", { name: "Cancel recipients" });
+    expect(close).toHaveAttribute("title", "Cancel recipients");
+    fireEvent.pointerDown(close);
+    fireEvent.blur(input, { relatedTarget: close });
+    fireEvent.click(close);
+    expect(onCommit).not.toHaveBeenCalled();
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("closes on Escape only when closable", () => {
+    const onClose = vi.fn();
+    const { unmount } = renderRecipientPanel({ onClose });
+    const input = screen.getByRole("textbox", { name: "Recipients" });
+    expect(fireEvent.keyDown(input, { key: "Escape" })).toBe(false);
+    expect(onClose).toHaveBeenCalledOnce();
+    unmount();
+    renderRecipientPanel();
+    expect(fireEvent.keyDown(screen.getByRole("textbox", { name: "Recipients" }), { key: "Escape" })).toBe(true);
+  });
+
+  it("rejects an over-limit recipient batch", () => {
+    const onCommit = vi.fn();
+    const onLimit = vi.fn();
+    render(<RecipientChipInput recipients={[]} onCommit={onCommit} maxRecipients={1} onLimit={onLimit} />);
+    fireEvent.paste(screen.getByRole("textbox", { name: "Recipients" }), {
+      clipboardData: { getData: () => "4155551234,4155551235" },
+    });
+    expect(onCommit).not.toHaveBeenCalled();
+    expect(onLimit).toHaveBeenCalledOnce();
+  });
+
+  it("hides the input at the limit and keeps removal available", () => {
+    const onCommit = vi.fn();
+    render(<RecipientChipInput recipients={[{ id: "+14155551234", label: "Alice" }]} onCommit={onCommit} maxRecipients={1} />);
+    expect(screen.queryByRole("textbox", { name: "Recipients" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Remove Alice" }));
+    expect(onCommit).toHaveBeenCalledWith([]);
+  });
+
+  it("dismisses suggestions before closing the panel", async () => {
+    const onClose = vi.fn();
+    renderRecipientPanel({ onClose, searchContacts: async () => [{ id: "+14155551234", label: "Alice" }] });
+    const input = screen.getByRole("textbox", { name: "Recipients" });
+    fireEvent.change(input, { target: { value: "Alice" } });
+    await screen.findByRole("option", { name: /Alice/ });
+    fireEvent.keyDown(input, { key: "Escape", isComposing: true });
+    expect(screen.getByRole("option", { name: /Alice/ })).toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+    const dispatch = vi.spyOn(input, "dispatchEvent");
+    fireEvent.keyDown(screen.getByRole("button", { name: "Move recipients panel" }), { key: "Escape" });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.queryByRole("option")).toBeNull();
+    fireEvent.keyDown(input, { key: "Escape", isComposing: true });
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("rejects a suggestion if the limit changed before selection", async () => {
+    const onCommit = vi.fn();
+    const onLimit = vi.fn();
+    const searchContacts = async () => [{ id: "+14155551234", label: "Alice" }];
+    const { rerender } = render(<RecipientChipInput recipients={[]} onCommit={onCommit} onLimit={onLimit} maxRecipients={1} searchContacts={searchContacts} />);
+    fireEvent.change(screen.getByRole("textbox", { name: "Recipients" }), { target: { value: "Alice" } });
+    const option = await screen.findByRole("option", { name: /Alice/ });
+    rerender(<RecipientChipInput recipients={[]} onCommit={onCommit} onLimit={onLimit} maxRecipients={0} searchContacts={searchContacts} />);
+    fireEvent.mouseDown(option);
+    expect(onCommit).not.toHaveBeenCalled();
+    expect(onLimit).toHaveBeenCalledOnce();
+  });
+  it("focuses the remove control when a suggestion fills the limit", async () => {
+    function Field() {
+      const [ids, setIds] = useState<string[]>([]);
+      return <RecipientChipInput recipients={ids.map((id) => ({ id, label: id }))} onCommit={setIds} maxRecipients={1} searchContacts={async () => [{ id: "+14155551234", label: "Alice" }]} />;
+    }
+    render(<Field />);
+    const input = screen.getByRole("textbox", { name: "Recipients" });
+    input.focus();
+    fireEvent.change(input, { target: { value: "Alice" } });
+    fireEvent.mouseDown(await screen.findByRole("option", { name: /Alice/ }));
+    expect(screen.getByRole("button", { name: /Remove/ })).toHaveFocus();
+  });
+});
 
 describe("ConversationList interactions", () => {
   const threads = [

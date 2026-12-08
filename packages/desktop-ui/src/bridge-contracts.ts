@@ -111,6 +111,7 @@ export type DesktopSnapshot = { writesPaused?: boolean; version: "1"; mode: "fix
 /** gatewayId/simId are optional on saves (omitted = keep the stored route) and required on sends. */
 export type DraftInput = Pick<Draft, "id" | "conversationId" | "text" | "recipientIds" | "attachmentIds" | "groupName"> & { expectedRevision: string; gatewayId?: string; simId?: string };
 export type DiscardDraftInput = Pick<Draft, "id" | "conversationId"> & { expectedRevision: string };
+export type GroupMemberChangeReason = "expired" | "members_changed" | "already_member" | "not_member" | "group_unavailable" | "link_unavailable" | "rejected" | "busy";
 /** `expectedMemberRevision` is required for a group send; `groupCreateConfirmDuplicate` is set only by the explicit "Create it again" action. */
 export type SendDraftInput = DraftInput & { gatewayId: string; simId: string; expectedMemberRevision?: string; groupCreateConfirmDuplicate?: boolean; replyTo?: string };
 /** A separate, server-readable re-encoded copy created only after native confirmation. */
@@ -284,6 +285,10 @@ export interface DesktopBridge {
   lock_sync?(): Promise<void>;
   save_draft(input: DraftInput): Promise<Draft>;
   discard_draft(input: DiscardDraftInput): Promise<void>;
+  begin_compose_intent(input: { conversationId: string; recipientIds: string[] }): Promise<Draft>;
+  end_compose_intent(input: { id: string; conversationId: string; expectedRevision: string; returnToConversationId?: string }): Promise<Draft>;
+  request_group_member_change(input: { conversationId: string; action: "add" | "remove"; member: string }): Promise<{ accepted: true; requestId: string } | { accepted: false; reason: GroupMemberChangeReason }>;
+  dismiss_group_member_change(requestId: string): Promise<void>;
   /** `accepted` means durably queued in the local encrypted outbox; `revision` is the stored draft revision afterwards. */
   send_draft(input: SendDraftInput): Promise<SendResultView>;
   cancel_send?(input: { messageId: string }): Promise<SendCancellationView>;
