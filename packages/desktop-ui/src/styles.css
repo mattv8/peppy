@@ -548,24 +548,22 @@ select:focus-visible {
   text-align: left;
 }
 .conversation-select { display: flex; width: 100%; min-width: 0; height: 100%; align-items: center; gap: 8px; padding: 8px; border: 0; background: transparent; color: inherit; text-align: left; }
-.conversation-pin.conversation-pin-leading { position: absolute; z-index: 1; top: 6px; left: 46px; display: grid; width: 24px; height: 24px; padding: 4px 0 0 2px; place-items: center; color: var(--peppy-accent); pointer-events: auto; }
-.conversation-pin-leading .conversation-unpin-icon { display: none; }
-@media (hover: hover) and (pointer: fine) {
-  .conversation-pin-leading:not(:disabled):hover .conversation-pin-icon { display: none; }
-  .conversation-pin-leading:not(:disabled):hover .conversation-unpin-icon { display: block; }
-  .conversation-pin-leading:not(:disabled):hover { background: var(--peppy-surface-hover); color: var(--peppy-text-primary); }
-}
 [data-conversation-actions] { position: absolute; inset-block: 0; right: 6px; display: flex; align-items: center; gap: 2px; background: var(--conversation-row-surface); opacity: 0; pointer-events: none; transition: opacity var(--peppy-duration-fast) var(--peppy-ease-out); }
 [data-conversation-actions]::before { position: absolute; top: 0; right: 100%; width: 24px; height: 100%; background: linear-gradient(to right, transparent, var(--conversation-row-surface)); content: ""; opacity: 0; pointer-events: none; transition: opacity var(--peppy-duration-fast) var(--peppy-ease-out); }
-.conversation-pin, .conversation-popout, .conversation-folder-action, .conversation-delete { width: 28px; height: 28px; flex: 0 0 28px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--peppy-text-secondary); pointer-events: none; }
+.conversation-more, .conversation-popout, .conversation-delete { width: 28px; height: 28px; flex: 0 0 28px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--peppy-text-secondary); pointer-events: none; }
 .conversation-delete { width: 32px; height: 32px; flex-basis: 32px; }
-.conversation-row:hover [data-conversation-actions], .conversation-row:has(:focus-visible) [data-conversation-actions], .conversation-row:has(.conversation-pin.pending) [data-conversation-actions], .conversation-row:has(.conversation-folder-action.pending) [data-conversation-actions], .conversation-row:has(.conversation-folder-action[aria-expanded="true"]) [data-conversation-actions], .conversation-row:has(.conversation-delete.confirming) [data-conversation-actions], .conversation-row:has(.conversation-delete:disabled) [data-conversation-actions] { opacity: 1; }
-.conversation-row:hover [data-conversation-actions] > button, .conversation-row:has(:focus-visible) [data-conversation-actions] > button, .conversation-row:has(.conversation-pin.pending) [data-conversation-actions] > button, .conversation-row:has(.conversation-folder-action.pending) [data-conversation-actions] > button, .conversation-row:has(.conversation-folder-action[aria-expanded="true"]) [data-conversation-actions] > button, .conversation-row:has(.conversation-delete.confirming) [data-conversation-actions] > button, .conversation-row:has(.conversation-delete:disabled) [data-conversation-actions] > button { pointer-events: auto; }
-.conversation-row:hover [data-conversation-actions]::before, .conversation-row:has(:focus-visible) [data-conversation-actions]::before, .conversation-row:has(.conversation-pin.pending) [data-conversation-actions]::before, .conversation-row:has(.conversation-folder-action.pending) [data-conversation-actions]::before, .conversation-row:has(.conversation-folder-action[aria-expanded="true"]) [data-conversation-actions]::before, .conversation-row:has(.conversation-delete.confirming) [data-conversation-actions]::before { opacity: 1; }
-.conversation-select:focus-visible, .conversation-pin:focus-visible, .conversation-popout:focus-visible, .conversation-folder-action:focus-visible, .conversation-delete:focus-visible { outline-offset: -2px; }
-.conversation-pin:not(.conversation-pin-leading):hover, .conversation-popout:hover, .conversation-folder-action:hover { background: var(--peppy-surface-hover); color: var(--peppy-text-primary); }
-.conversation-folder-action[aria-expanded="true"] { background: var(--peppy-surface-hover); color: var(--peppy-text-primary); }
-.conversation-pin:disabled:not(.pending), .conversation-folder-action:disabled:not(.pending) { opacity: .4; }
+.conversation-pending { display: grid; width: 28px; height: 28px; flex: 0 0 28px; place-items: center; color: var(--peppy-text-secondary); }
+/* Hover reveals the actions only when the row has a control that shows on hover, so a row whose only control is the ⋯ gets no fade over its unread badge. */
+.conversation-row:hover [data-conversation-actions]:has(> .conversation-popout, > .conversation-delete), .conversation-row:has(:focus-visible) [data-conversation-actions], .conversation-row[data-row-menu] [data-conversation-actions], .conversation-row:has([data-conversation-pending="folder"]) [data-conversation-actions], .conversation-row:has(.conversation-delete.confirming) [data-conversation-actions], .conversation-row:has(.conversation-delete:disabled) [data-conversation-actions] { opacity: 1; }
+.conversation-row:hover [data-conversation-actions] > button, .conversation-row:has(:focus-visible) [data-conversation-actions] > button, .conversation-row[data-row-menu] [data-conversation-actions] > button, .conversation-row:has([data-conversation-pending="folder"]) [data-conversation-actions] > button, .conversation-row:has(.conversation-delete.confirming) [data-conversation-actions] > button, .conversation-row:has(.conversation-delete:disabled) [data-conversation-actions] > button { pointer-events: auto; }
+.conversation-row:hover [data-conversation-actions]:has(> .conversation-popout, > .conversation-delete)::before, .conversation-row:has(:focus-visible) [data-conversation-actions]::before, .conversation-row[data-row-menu] [data-conversation-actions]::before, .conversation-row:has([data-conversation-pending="folder"]) [data-conversation-actions]::before, .conversation-row:has(.conversation-delete.confirming) [data-conversation-actions]::before { opacity: 1; }
+.conversation-select:focus-visible, .conversation-more:focus-visible, .conversation-popout:focus-visible, .conversation-delete:focus-visible { outline-offset: -2px; }
+.conversation-more:hover, .conversation-more[aria-expanded="true"], .conversation-row[data-row-menu="confirming"] .conversation-more, .conversation-popout:hover { background: var(--peppy-surface-hover); color: var(--peppy-text-primary); }
+@media (hover: hover) and (pointer: fine) {
+  /* With a mouse, hover shows only pop-out and a draft's delete. The ⋯ appears for keyboard focus, an open menu or confirmation, or a pending change. */
+  .conversation-more { width: 0; flex-basis: 0; overflow: hidden; opacity: 0; }
+  .conversation-row:has(:focus-visible) .conversation-more, .conversation-row[data-row-menu] .conversation-more, .conversation-row:has([data-conversation-pending="folder"]) .conversation-more { width: 28px; flex-basis: 28px; opacity: 1; }
+}
 .conversation-delete { color: var(--peppy-text-secondary); }
 .conversation-delete.confirming { background: var(--peppy-danger-hover); color: var(--peppy-danger-text); }
 .conversation-delete:hover { background: var(--peppy-danger-hover); color: var(--peppy-danger-text); }
@@ -576,26 +574,20 @@ select:focus-visible {
 .conversation-row:has(.conversation-delete.confirming) .unread { opacity: 0; }
 .conversation-copy .conversation-delete-warning { position: absolute; z-index: 1; inset-inline: 8px 32px; top: 50%; display: block; overflow: visible; padding: 0; background: var(--conversation-row-surface); color: var(--peppy-warning-text); font-size: 12px; line-height: 14px; text-overflow: clip; transform: translateY(-50%); white-space: normal; }
 @media (hover: none), (pointer: coarse) {
-  .conversation-pin.conversation-pin-leading { top: 6px; left: 48px; width: 44px; height: 44px; padding: 8px 0 0 5px; place-items: start; }
-  .conversation-row:has(.conversation-pin-leading) { height: auto; min-height: 56px; flex-wrap: wrap; }
-  .conversation-row:has(.conversation-pin-leading) .conversation-select { height: 56px; flex: 1 0 160px; }
-  .conversation-row:has(.conversation-pin-leading) [data-conversation-actions] { margin-left: auto; }
-  .conversation-row:has(.conversation-pin-leading) .conversation-pin-marker-placeholder { margin-right: 26px; }
-  .conversation-row:has(.conversation-pin-leading) .conversation-copy small { padding-left: 40px; }
   .conversation-select { width: auto; min-width: 0; flex: 1; }
   [data-conversation-actions] { position: static; flex: none; background: transparent; opacity: 1; }
   [data-conversation-actions]::before { display: none; }
   [data-conversation-actions] > button { pointer-events: auto; }
-  [data-conversation-actions] > button { width: 36px; height: 36px; flex-basis: 36px; }
+  [data-conversation-actions] > button, .conversation-pending { width: 36px; height: 36px; flex-basis: 36px; }
   @media (max-width: 640px) {
-    [data-conversation-actions] > button { width: 44px; height: 44px; flex-basis: 44px; }
+    [data-conversation-actions] > button, .conversation-pending { width: 44px; height: 44px; flex-basis: 44px; }
   }
 }
 .conversation-row:hover,
 .conversation-row.selected,
 .conversation-row:has(:focus-visible),
-.conversation-row:has(.conversation-folder-action.pending),
-.conversation-row:has(.conversation-folder-action[aria-expanded="true"]),
+.conversation-row[data-row-menu],
+.conversation-row:has([data-conversation-pending="folder"]),
 .conversation-row:has(.conversation-delete.confirming),
 .conversation-row:has(.conversation-delete:disabled) {
   --conversation-row-surface: var(--peppy-surface-active);
@@ -632,12 +624,7 @@ select:focus-visible {
   font-size: 12px;
 }
 .conversation-pin-marker { display: inline-grid; width: 14px; height: 14px; margin-right: 4px; vertical-align: -2px; place-items: center; color: var(--peppy-accent); }
-.conversation-pin-marker-placeholder { display: inline-block; width: 14px; height: 14px; margin-right: 4px; vertical-align: -2px; }
-@media (forced-colors: active) {
-  .conversation-pin.conversation-pin-leading { color: ButtonText; }
-  .conversation-pin.conversation-pin-leading:disabled { color: GrayText; }
-  .conversation-pin.conversation-pin-leading:focus-visible { outline-color: Highlight; }
-}
+.conversation-pin-marker[data-conversation-pending] { color: var(--peppy-text-secondary); }
 .unread {
   min-width: 18px;
   padding: 2px 5px;
@@ -1507,8 +1494,8 @@ select:focus-visible {
   .omni-search-notification, .omni-search-notification time { color: CanvasText; }
   [data-conversation-actions] { background: Canvas; }
   [data-conversation-actions]::before { background: Canvas; }
-  .conversation-pin, .conversation-popout, .conversation-folder-action, .conversation-delete { color: ButtonText; }
-  .conversation-folder-action[aria-expanded="true"], .conversation-folder-action.pending { outline: 1px solid ButtonText; outline-offset: -1px; }
+  .conversation-more, .conversation-popout, .conversation-delete, .conversation-pending { color: ButtonText; }
+  .conversation-more[aria-expanded="true"], .conversation-row[data-row-menu="confirming"] .conversation-more { outline: 1px solid ButtonText; outline-offset: -1px; }
   .conversation-delete.confirming { background: Highlight; color: HighlightText; }
   .attachment-storage-info-button:focus-visible, .info-button:focus-visible, .attachment-storage-learn-more:focus-visible, .link-button:focus-visible, #billing-elsewhere-manage:focus-visible, #attachment-storage-addon-manage:focus-visible, #attachment-storage-addon-retry:focus-visible, #hosted-store-retry:focus-visible, #hosted-restore-button:focus-visible, #hosted-plan-options .primary-button:focus-visible { outline-color: Highlight; }
   #attachment-storage-bar { border-color: CanvasText; background: Canvas; }

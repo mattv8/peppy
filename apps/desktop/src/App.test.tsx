@@ -32,6 +32,7 @@ import {
 } from "./bridge/bridge";
 import { renderApp } from "./test-support/renderApp";
 import { stubIntersectionObserver } from "./test-support/browserStubs";
+import { rowMenuItem, rowMoreButton } from "./test-support/rowMenu";
 
 // Mock only the distribution hook: its module-level cache would otherwise leak a result across tests.
 vi.mock("./updates/updates", async (importOriginal) => ({
@@ -1449,7 +1450,7 @@ describe("lazy conversation history", () => {
     await screen.findByText("Hello from Aurora");
     const refresh = deferred<DesktopSnapshot>();
     vi.mocked(bridge.load_state).mockReturnValueOnce(refresh.promise);
-    fireEvent.click(screen.getByRole("button", { name: /River/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^River/ }));
 
     expect(await screen.findByRole("log", { name: "Messages" })).toHaveAttribute("aria-busy", "true");
   });
@@ -2692,7 +2693,7 @@ describe("lazy conversation history", () => {
     vi.spyOn(bridge, "load_history").mockReturnValueOnce(page.promise);
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "Load older messages" }));
-    fireEvent.click(screen.getByRole("button", { name: /River/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^River/ }));
     page.resolve({ conversationId: conversation.id, messages: [{ ...conversation.messages[0], id: "m-stale", body: "Stale history" }], hasMore: false });
     await screen.findByText("Hello from River");
     expect(screen.queryByText("Stale history")).not.toBeInTheDocument();
@@ -2700,6 +2701,8 @@ describe("lazy conversation history", () => {
 });
 
 describe("conversation pinning", () => {
+  const rowOrder = () => [...document.querySelectorAll("[data-conversation-row]")].map((row) => row.getAttribute("data-conversation-row"));
+
   it("does not pause controls when the snapshot omits writesPaused", async () => {
     vi.mocked(bridge.load_state).mockImplementation(async id => {
       const { writesPaused: _writesPaused, ...state } = host.load(id);
@@ -2707,7 +2710,7 @@ describe("conversation pinning", () => {
     });
     render(<App />);
     await screen.findByText("Hello from Aurora");
-    expect(document.querySelector("[data-pin-conversation-id='aurora']")).toBeEnabled();
+    expect(await rowMenuItem("aurora", "Pin")).not.toHaveAttribute("aria-disabled");
     expect(document.querySelector("[data-send-block='update']")).not.toBeInTheDocument();
   });
 
@@ -2716,7 +2719,7 @@ describe("conversation pinning", () => {
     render(<App />);
     await screen.findByText("Hello from Aurora");
     const before = vi.mocked(bridge.load_state).mock.calls.length;
-    fireEvent.click(document.querySelector<HTMLButtonElement>("[data-pin-conversation-id='aurora']")!);
+    fireEvent.click(await rowMenuItem("aurora", "Pin"));
     expect(await screen.findByText(/Peppy is updating your messages. Try again/)).toBeInTheDocument();
     await waitFor(() => expect(vi.mocked(bridge.load_state).mock.calls.length).toBeGreaterThan(before));
     expect(document.querySelector("[data-app-notice-severity='warning']")).toBeInTheDocument();
@@ -2729,7 +2732,8 @@ describe("conversation pinning", () => {
     expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
     expect(message()).not.toHaveAttribute("readonly");
     await waitFor(() => expect(document.querySelector("[data-send-block='update']")).toBeInTheDocument());
-    expect(document.querySelector("[data-pin-conversation-id='aurora']")).toBeDisabled();
+    expect(await rowMenuItem("aurora", "Pin")).toHaveAttribute("aria-disabled", "true");
+    expect(document.getElementById("conversation-row-menu-note")).toHaveTextContent("Paused while Peppy updates your messages.");
   });
 
   it.each([
@@ -2744,17 +2748,16 @@ describe("conversation pinning", () => {
     expect(document.getElementById("update-paused-description")).toHaveTextContent("Paused while Peppy updates your messages.");
   });
 
-  it("moves focus to the row when an update disables its pin action", async () => {
+  it("keeps focus in an open row menu when an update pauses its actions", async () => {
     let paused = false;
     vi.mocked(bridge.load_state).mockImplementation(async id => ({ ...host.load(id), writesPaused: paused }));
     render(<App />);
     await screen.findByText("Hello from Aurora");
-    const pin = document.querySelector<HTMLButtonElement>("[data-pin-conversation-id='aurora']")!;
-    pin.focus();
+    expect(await rowMenuItem("aurora", "Pin")).toHaveFocus();
     paused = true;
     act(() => broadcastHint());
-    await waitFor(() => expect(pin).toBeDisabled());
-    expect(document.querySelector("[data-conversation-id='aurora']")).toHaveFocus();
+    await waitFor(() => expect(screen.getByRole("menuitem", { name: "Pin" })).toHaveAttribute("aria-disabled", "true"));
+    expect(screen.getByRole("menuitem", { name: "Pin" })).toHaveFocus();
   });
 
   it("renders remotely pinned conversations first without changing the recency-selected conversation", async () => {
@@ -2767,127 +2770,109 @@ describe("conversation pinning", () => {
     expect(document.querySelector("[data-header-title]")).toHaveTextContent("Aurora");
   });
 
-  it("uses the leading unpin action for a remotely pinned conversation without changing the selection", async () => {
+  it("unpins a remotely pinned conversation from its menu without changing the selection", async () => {
     host.conversations[1] = { ...host.conversations[1], pinned: true } as ConversationView;
     const setPinned = vi.spyOn(bridge, "set_conversation_pinned").mockResolvedValue();
     render(<App />);
-
     await screen.findByText("Hello from Aurora");
     const riverRow = document.querySelector<HTMLElement>("[data-conversation-row='river']")!;
-    const unpin = riverRow.querySelector<HTMLButtonElement>("[data-pin-conversation-id='river']")!;
-    expect(unpin).toHaveAccessibleName("Unpin conversation");
-    expect(unpin.closest("[data-conversation-actions]")).toBeNull();
-    expect(unpin.closest(".conversation-select")).toBeNull();
-    expect(riverRow.querySelectorAll("[data-pin-conversation-id='river']")).toHaveLength(1);
-
-    fireEvent.click(unpin);
-
+    expect(within(riverRow).getByRole("img", { name: "Pinned" })).toBeInTheDocument();
+    expect(within(riverRow).queryByRole("button", { name: /^(Pin|Unpin) conversation$/ })).not.toBeInTheDocument();
+    fireEvent.click(await rowMenuItem("river", "Unpin"));
     await waitFor(() => expect(setPinned).toHaveBeenCalledWith("river", false));
     expect(document.querySelector("[data-header-title]")).toHaveTextContent("Aurora");
   });
 
-  it("waits for durable pinning before refreshing and prevents duplicate requests", async () => {
+  it("prevents a second pin request while the first is saving", async () => {
     const pending = deferred<void>();
     const setPinned = vi.spyOn(bridge, "set_conversation_pinned").mockReturnValue(pending.promise);
     render(<App />);
-
     await screen.findByText("Hello from Aurora");
-    const pin = document.querySelector<HTMLButtonElement>("[data-pin-conversation-id='aurora']")!;
-    pin.focus();
-    fireEvent.click(pin);
-    fireEvent.click(pin);
-    expect(setPinned).toHaveBeenCalledOnce();
-    expect(setPinned).toHaveBeenCalledWith("aurora", true);
-    expect(pin).toBeDisabled();
+    fireEvent.click(await rowMenuItem("aurora", "Pin"));
+    const again = await rowMenuItem("aurora", "Pin");
+    expect(again).toHaveAttribute("aria-disabled", "true");
+    expect(document.getElementById("conversation-row-menu-note")).toHaveTextContent("Waiting for the last change to save.");
+    fireEvent.click(again);
+    expect(setPinned).toHaveBeenCalledExactlyOnceWith("aurora", true);
+    await act(async () => pending.resolve());
+  });
+
+  it("keeps focus on the pinned row's ⋯ after the list re-sorts", async () => {
+    const pending = deferred<void>();
+    vi.spyOn(bridge, "set_conversation_pinned").mockReturnValue(pending.promise);
+    render(<App />);
+    await screen.findByText("Hello from Aurora");
+    const more = rowMoreButton("aurora")!;
+    more.focus();
+    fireEvent.click(more);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Pin" }));
+    expect(more).toHaveFocus();
     onTestFinished(() => document.body.removeAttribute("tabindex"));
     document.body.tabIndex = -1;
     document.body.focus();
-    expect(document.activeElement).toBe(document.body);
-
     host.conversations[0] = { ...host.conversations[0], pinned: true } as ConversationView;
     await act(async () => pending.resolve());
-    const unpin = document.querySelector<HTMLButtonElement>("[data-pin-conversation-id='aurora']")!;
-    await waitFor(() => expect(unpin).toHaveFocus());
-    expect(unpin).toHaveAccessibleName("Unpin conversation");
-    expect(unpin.closest("[data-conversation-actions]")).toBeNull();
+    await waitFor(() => expect(rowMoreButton("aurora")).toHaveFocus());
+    expect(within(document.querySelector<HTMLElement>("[data-conversation-row='aurora']")!).getByRole("img", { name: "Pinned" })).toBeInTheDocument();
   });
 
-  it("prevents duplicate unpin requests and restores focus to the trailing pin after reordering", async () => {
+  it("restores focus to the ⋯ after an unpin moves the row down", async () => {
     host.conversations[1] = { ...host.conversations[1], pinned: true } as ConversationView;
     const pending = deferred<void>();
     const setPinned = vi.spyOn(bridge, "set_conversation_pinned").mockReturnValue(pending.promise);
     render(<App />);
-
     await screen.findByText("Hello from Aurora");
-    const unpin = document.querySelector<HTMLButtonElement>("[data-pin-conversation-id='river']")!;
-    unpin.focus();
-    fireEvent.click(unpin);
-    fireEvent.click(unpin);
-
-    expect(setPinned).toHaveBeenCalledOnce();
-    expect(setPinned).toHaveBeenCalledWith("river", false);
-    expect(unpin).toBeDisabled();
-    expect([...document.querySelectorAll("[data-conversation-row]")].map((row) => row.getAttribute("data-conversation-row"))).toEqual(["river", "aurora"]);
-
+    const more = rowMoreButton("river")!;
+    more.focus();
+    fireEvent.click(more);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Unpin" }));
+    expect(setPinned).toHaveBeenCalledExactlyOnceWith("river", false);
+    expect(rowOrder()).toEqual(["river", "aurora"]);
     host.conversations[1] = { ...host.conversations[1], pinned: false } as ConversationView;
     await act(async () => pending.resolve());
-
-    const pin = await waitFor(() => {
-      const control = document.querySelector<HTMLButtonElement>("[data-conversation-row='river'] [data-conversation-actions] [data-pin-conversation-id='river']");
-      expect(control).toBeInTheDocument();
-      return control!;
-    });
-    expect([...document.querySelectorAll("[data-conversation-row]")].map((row) => row.getAttribute("data-conversation-row"))).toEqual(["aurora", "river"]);
-    expect(pin).toHaveAccessibleName("Pin conversation");
-    await waitFor(() => expect(pin).toHaveFocus());
+    await waitFor(() => expect(rowOrder()).toEqual(["aurora", "river"]));
+    await waitFor(() => expect(rowMoreButton("river")).toHaveFocus());
   });
 
-  it("reports a rejected pin mutation without reordering and re-enables the action", async () => {
+  it("reports a rejected pin without reordering and offers Pin again", async () => {
     vi.spyOn(bridge, "set_conversation_pinned").mockRejectedValue(new Error("denied"));
     render(<App />);
-
     await screen.findByText("Hello from Aurora");
-    fireEvent.click(document.querySelector<HTMLButtonElement>("[data-pin-conversation-id='aurora']")!);
-
+    fireEvent.click(await rowMenuItem("aurora", "Pin"));
     expect(await screen.findByRole("alert")).toHaveTextContent("Conversation pin not changed: denied");
-    expect([...document.querySelectorAll("[data-conversation-row]")].map((row) => row.getAttribute("data-conversation-row"))).toEqual(["aurora", "river"]);
-    expect(document.querySelector<HTMLButtonElement>("[data-pin-conversation-id='aurora']")).toBeEnabled();
+    expect(rowOrder()).toEqual(["aurora", "river"]);
+    await waitFor(() => expect(document.querySelector("[data-conversation-pending]")).toBeNull());
+    expect(await rowMenuItem("aurora", "Pin")).not.toHaveAttribute("aria-disabled");
   });
 
-  it("retains and re-enables the leading unpin action after a rejected unpin mutation", async () => {
+  it("keeps a conversation pinned after a rejected unpin and offers Unpin again", async () => {
     host.conversations[1] = { ...host.conversations[1], pinned: true } as ConversationView;
     vi.spyOn(bridge, "set_conversation_pinned").mockRejectedValue(new Error("denied"));
     render(<App />);
-
     await screen.findByText("Hello from Aurora");
-    const unpin = document.querySelector<HTMLButtonElement>("[data-pin-conversation-id='river']")!;
-    fireEvent.click(unpin);
-
+    fireEvent.click(await rowMenuItem("river", "Unpin"));
     expect(await screen.findByRole("alert")).toHaveTextContent("denied");
-    expect(unpin).toBeEnabled();
-    expect(unpin).toHaveAccessibleName("Unpin conversation");
-    expect(unpin.closest("[data-conversation-actions]")).toBeNull();
-    expect([...document.querySelectorAll("[data-conversation-row]")].map((row) => row.getAttribute("data-conversation-row"))).toEqual(["river", "aurora"]);
+    expect(within(document.querySelector<HTMLElement>("[data-conversation-row='river']")!).getByRole("img", { name: "Pinned" })).toBeInTheDocument();
+    expect(rowOrder()).toEqual(["river", "aurora"]);
+    await waitFor(() => expect(document.querySelector("[data-conversation-pending]")).toBeNull());
+    expect(await rowMenuItem("river", "Unpin")).not.toHaveAttribute("aria-disabled");
   });
 
   it("reports a saved pin when the post-save refresh fails", async () => {
     vi.spyOn(bridge, "set_conversation_pinned").mockResolvedValue();
     render(<App />);
-
     await screen.findByText("Hello from Aurora");
     vi.mocked(bridge.load_state).mockRejectedValueOnce(new Error("offline"));
-    fireEvent.click(document.querySelector<HTMLButtonElement>("[data-pin-conversation-id='aurora']")!);
-
+    fireEvent.click(await rowMenuItem("aurora", "Pin"));
     expect(await screen.findByRole("alert")).toHaveTextContent("Pinned, but the list could not refresh: offline");
   });
 
-  it("hides pin controls while encryption is locked", async () => {
+  it("offers no row menu while encryption is locked", async () => {
     host.encryption = { state: "locked" } as DesktopSnapshot["encryption"];
     render(<App />);
-
-    await waitFor(() => expect(document.getElementById("desktop-shell")).toBeInTheDocument());
     await waitFor(() => expect(document.getElementById("thread-list")).toBeInTheDocument());
-    expect(document.querySelector("[data-pin-conversation-id]")).not.toBeInTheDocument();
+    expect(document.querySelector("[data-more-conversation-id]")).not.toBeInTheDocument();
+    expect(screen.queryByRole("menu", { name: /^Actions for / })).not.toBeInTheDocument();
   });
 
   it("keeps local drafts ordered below pinned established conversations", async () => {
@@ -3062,9 +3047,9 @@ describe("new-recipient drafts", () => {
 
     vi.mocked(bridge.load_state).mockReturnValueOnce(superseded.promise).mockReturnValueOnce(queued.promise);
     const callsBeforeNavigation = vi.mocked(bridge.load_state).mock.calls.length;
-    fireEvent.click(screen.getByRole("button", { name: /River/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^River/ }));
     await waitFor(() => expect(bridge.load_state).toHaveBeenCalledTimes(callsBeforeNavigation + 1));
-    fireEvent.click(screen.getByRole("button", { name: /Aurora/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Aurora/ }));
     await act(async () => superseded.resolve(host.load("river")));
     await waitFor(() => expect(bridge.load_state).toHaveBeenCalledTimes(callsBeforeNavigation + 2));
 
@@ -3613,7 +3598,7 @@ describe("conversation selection", () => {
 
     await act(async () => hint?.());
     await waitFor(() => expect(bridge.load_state).toHaveBeenCalledTimes(callsBeforeRefresh + 1));
-    fireEvent.click(screen.getByRole("button", { name: /River/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^River/ }));
     expect(bridge.load_state).toHaveBeenCalledTimes(callsBeforeRefresh + 1);
 
     await act(async () => inFlight.resolve(host.load("aurora")));
@@ -3634,7 +3619,7 @@ describe("conversation selection", () => {
     render(<App />);
     expect(await screen.findByText("Hello from Aurora")).toBeInTheDocument();
     type("aurora text");
-    fireEvent.click(screen.getByRole("button", { name: /River/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^River/ }));
     await waitFor(() =>
       expect(bridge.load_state).toHaveBeenLastCalledWith("river"),
     );
@@ -3659,8 +3644,8 @@ describe("conversation selection", () => {
     render(<App />);
     await screen.findByText("Hello from Aurora");
     vi.mocked(bridge.load_state).mockImplementationOnce(() => slow.promise);
-    fireEvent.click(screen.getByRole("button", { name: /River/ }));
-    fireEvent.click(screen.getByRole("button", { name: /Aurora/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^River/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Aurora/ }));
     expect(await screen.findByText("Hello from Aurora")).toBeInTheDocument();
     await act(async () => slow.resolve(host.load("river")));
     expect(screen.getByText("Hello from Aurora")).toBeInTheDocument();
@@ -4755,12 +4740,12 @@ describe("draft durability", () => {
     await chooseGateway(SMS_ONLY);
     type("first message");
     await waitFor(() => expect(host.drafts.get("aurora")?.text).toBe("first message"));
-    fireEvent.click(screen.getByRole("button", { name: /River/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^River/ }));
     await screen.findByText("Hello from River");
     host.failSaves = { code: "io", message: "River disk full." };
     type("river unsaved");
     await screen.findByRole("alert");
-    fireEvent.click(screen.getByRole("button", { name: /Aurora/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Aurora/ }));
     await screen.findByText("Hello from Aurora");
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => expect(bridge.send_draft).toHaveBeenCalled());
@@ -4934,7 +4919,7 @@ describe("draft durability", () => {
     expect(document.getElementById("composer-area")).toContainElement(notice);
     expect(document.getElementById("app-notice-banner")?.textContent ?? "").not.toContain("Carrier refused the message.");
 
-    fireEvent.click(screen.getByRole("button", { name: /River/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^River/ }));
     await screen.findByText("Hello from River");
     expect(screen.queryByText(/Carrier refused the message\./)).not.toBeInTheDocument();
     expect(document.querySelector("[data-draft-notice='send-failed']")).toBeNull();
@@ -4953,7 +4938,7 @@ describe("draft durability", () => {
     await waitFor(() => expect(bridge.send_draft).toHaveBeenCalledTimes(1));
     const riverLoad = deferred<DesktopSnapshot>();
     vi.mocked(bridge.load_state).mockReturnValueOnce(riverLoad.promise);
-    fireEvent.click(screen.getByRole("button", { name: /River/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^River/ }));
     await waitFor(() => expect(bridge.load_state).toHaveBeenCalledWith("river"));
     await act(async () => sendResult.reject({ code }));
     await act(async () => riverLoad.resolve(host.load("river")));
@@ -5077,9 +5062,9 @@ describe("draft durability", () => {
     host.drafts.set("river", { id: "draft-river", conversationId: "river", text: "destination draft", recipientIds: [], attachmentIds: [], gatewayId: MMS_SIM.id, simId: MMS_SIM.simId, revision: "1" });
     render(<App />);
     await screen.findByText("Hello from Aurora");
-    fireEvent.click(screen.getByRole("button", { name: /River/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^River/ }));
     await waitFor(() => expect(message()).toHaveValue("destination draft"));
-    fireEvent.click(screen.getByRole("button", { name: /Aurora/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Aurora/ }));
     await waitFor(() => expect(message()).toHaveValue("original"));
     const pending = deferred<Awaited<ReturnType<typeof bridge.send_draft>>>();
     const saveGate = deferred<void>();
@@ -5109,14 +5094,14 @@ describe("draft durability", () => {
     await waitFor(() => expect(bridge.acknowledge_lifecycle).toHaveBeenCalledWith("redirect-conflict", false));
     await act(async () => lifecycleFinished?.({ id: "redirect-conflict", ok: false }));
     expect(bridge.send_draft).toHaveBeenCalledTimes(1);
-    fireEvent.click(screen.getByRole("button", { name: /Third/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Third/ }));
     await screen.findByText("Hello from Third");
     await waitFor(() => expect(bridge.load_state).toHaveBeenCalledWith("third"));
     await act(async () => lifecycle?.({ id: "redirect-offscreen", action: "close" }));
     await waitFor(() => expect(bridge.acknowledge_lifecycle).toHaveBeenCalledWith("redirect-offscreen", false));
     await act(async () => lifecycleFinished?.({ id: "redirect-offscreen", ok: false }));
     await waitFor(() => expect(document.querySelector('[data-attachment-id="file-1"]')).toBeInTheDocument());
-    fireEvent.click(screen.getByRole("button", { name: /Third/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Third/ }));
     await screen.findByText("Hello from Third");
     const recoveryRow = document.querySelector<HTMLElement>('[data-conversation-id="aurora"]');
     expect(recoveryRow).toBeInTheDocument();
@@ -5557,12 +5542,12 @@ describe("draft durability", () => {
   it("does not let an offscreen flush failure hide the failing draft or its retry", async () => {
     render(<App />);
     await screen.findByText("Hello from Aurora");
-    fireEvent.click(screen.getByRole("button", { name: /River/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^River/ }));
     await screen.findByText("Hello from River");
     host.failSaves = { code: "io", message: "River disk full." };
     type("river unsaved");
     await screen.findByRole("alert");
-    fireEvent.click(screen.getByRole("button", { name: /Aurora/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Aurora/ }));
     await screen.findByText("Hello from Aurora");
 
     await act(async () => lifecycle?.({ id: "close-with-river-failure", action: "close" }));
@@ -5593,11 +5578,11 @@ describe("draft durability", () => {
     vi.spyOn(document, "hasFocus").mockReturnValue(true);
     render(<App />);
     await screen.findByText("Hello from Aurora");
-    fireEvent.click(screen.getByRole("button", { name: /River/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^River/ }));
     await screen.findByText("Hello from River");
     type("River local");
     await waitFor(() => expect(host.drafts.get("river")?.text).toBe("River local"));
-    fireEvent.click(screen.getByRole("button", { name: /Aurora/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Aurora/ }));
     await screen.findByText("Hello from Aurora");
     type("Aurora local");
     await waitFor(() => expect(host.drafts.get("aurora")?.text).toBe("Aurora local"));
@@ -6135,7 +6120,7 @@ describe("native lifecycle requests", () => {
     host.failSaves = { code: "io", message: "Disk full." };
     type("unsaved aurora");
     await screen.findByRole("alert");
-    fireEvent.click(screen.getByRole("button", { name: /River/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^River/ }));
     await screen.findByText("Hello from River");
     type("unsaved river");
     await waitFor(() => expect(message()).toHaveValue("unsaved river"));
@@ -6812,9 +6797,9 @@ describe("host state display", () => {
   it("formats numeric conversation labels while preserving existing names", async () => {
     host.conversations[1].name = "+12025550100";
     render(<App />);
-    expect(await screen.findByRole("button", { name: /Aurora/ })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: /^Aurora/ })).toBeInTheDocument();
     const numericConversation = screen.getByRole("button", {
-      name: /\(202\) 555-0100/,
+      name: /^\(202\) 555-0100/,
     });
     fireEvent.click(numericConversation);
     await waitFor(() =>
@@ -6822,7 +6807,7 @@ describe("host state display", () => {
         "(202) 555-0100",
       ),
     );
-    expect(screen.getByRole("button", { name: /Aurora/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Aurora/ })).toBeInTheDocument();
   });
 
 
@@ -7413,7 +7398,7 @@ describe("desktop presentation controls", () => {
     fireEvent.click(screen.getByRole("button", { name: "Toggle conversation list" }));
     expect(document.getElementById("thread-list")).toBeVisible();
     expect(document.getElementById("conversation-pane")).toHaveAttribute("data-mobile-list", "true");
-    fireEvent.click(screen.getByRole("button", { name: /River/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^River/ }));
     await waitFor(() => expect(document.getElementById("thread-list")).not.toBeVisible());
     expect(document.getElementById("conversation-pane")).not.toHaveAttribute("data-mobile-list");
 
@@ -8412,7 +8397,7 @@ describe("development fixture bridge", () => {
     );
     expect(
       within(document.getElementById("thread-list")!).getByRole("button", {
-        name: /\(202\) 555-0199/,
+        name: /^\(202\) 555-0199/,
       }),
     ).toHaveAttribute("data-conversation-id", assigned.conversationId);
   });

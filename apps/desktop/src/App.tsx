@@ -2419,11 +2419,10 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [pendingPinId, setPendingPinId] = useState<string | null>(null);
   const [folderView, setFolderView] = useState<ConversationFolder>("inbox");
-  const [folderConfirmation, setFolderConfirmation] = useState<{ id: string; name: string; from: ConversationFolder; to: "archived" | "spam"; trigger: HTMLButtonElement }>();
+  const [folderConfirmation, setFolderConfirmation] = useState<{ id: string; name: string; from: ConversationFolder; to: "archived" | "spam"; trigger: HTMLButtonElement; fromRow: boolean }>();
   const [pendingFolderId, setPendingFolderId] = useState<string | null>(null);
-  const [pendingFolder, setPendingFolder] = useState<ConversationFolder>();
   const [folderNotice, setFolderNotice] = useState<FolderNotice>();
-  const [senderUnblockConfirmation, setSenderUnblockConfirmation] = useState<{ id: string; name: string; canUnblock: boolean; trigger: HTMLButtonElement }>();
+  const [senderUnblockConfirmation, setSenderUnblockConfirmation] = useState<{ id: string; name: string; canUnblock: boolean; trigger: HTMLButtonElement; fromRow: boolean }>();
   const [pendingSenderUnblockId, setPendingSenderUnblockId] = useState<string | null>(null);
   const [senderUnblockNotice, setSenderUnblockNotice] = useState<SenderUnblockNoticeState>();
   const [overlayHeight, setOverlayHeight] = useState<number | null>(
@@ -2516,8 +2515,8 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     pinFocusRestoreRef.current = undefined;
     intent.dispose();
     if (intent.userMovedFocus || document.activeElement !== document.body) return;
-    [...document.querySelectorAll<HTMLButtonElement>("[data-pin-conversation-id]")]
-      .find((button) => button.dataset.pinConversationId === intent.conversationId && !button.disabled)?.focus();
+    [...document.querySelectorAll<HTMLButtonElement>("[data-more-conversation-id]")]
+      .find((button) => button.dataset.moreConversationId === intent.conversationId && !button.disabled)?.focus();
   }, [pendingPinId]);
   useEffect(() => () => pinFocusRestoreRef.current?.dispose(), []);
   const handlers = useRef({
@@ -5138,7 +5137,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   const toggleConversationPin = async (conversationId: string, pinned: boolean) => {
     if (pendingPinId || isWritesPaused(snapshotRef.current) || snapshotRef.current?.encryption.state !== "unlocked" || appLockRef.current?.locked) return;
     const origin = document.activeElement;
-    if (origin instanceof HTMLElement && origin.dataset.pinConversationId === conversationId) {
+    if (origin instanceof HTMLElement && origin.dataset.moreConversationId === conversationId) {
       pinFocusRestoreRef.current?.dispose();
       const intent = watchFocusIntent(origin);
       if (intent) pinFocusRestoreRef.current = Object.assign(intent, { conversationId });
@@ -5210,7 +5209,6 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       ? conversations[movedIndex + 1]?.id ?? conversations[movedIndex - 1]?.id
       : undefined;
     setPendingFolderId(conversationId);
-    setPendingFolder(to);
     // The notice appears only once the change settles, so its Undo or Retry is never inert.
     let nextNotice: FolderNotice | undefined;
     try {
@@ -5236,7 +5234,6 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     } finally {
       if (mountedRef.current) {
         setPendingFolderId(null);
-        setPendingFolder(undefined);
         setFolderConfirmation(undefined);
         if (nextNotice) {
           setSenderUnblockNotice(undefined);
@@ -5248,11 +5245,12 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     }
   };
   const requestFolderChange = (conversationId: string, to: ConversationFolder, trigger: HTMLButtonElement) => {
-    if (folderChangeInFlightRef.current || isWritesPaused(snapshotRef.current) || snapshotRef.current?.encryption.state !== "unlocked" || appLockRef.current?.locked) return;
+    if (folderChangeInFlightRef.current || pendingSenderUnblockId || isWritesPaused(snapshotRef.current) || snapshotRef.current?.encryption.state !== "unlocked" || appLockRef.current?.locked) return;
     const conversation = snapshotRef.current?.conversations.find((item) => item.id === conversationId);
     const from = conversation?.folder ?? "inbox";
+    const fromRow = trigger.closest("[data-conversation-row]") !== null;
     if (to === "inbox" && from === "spam" && conversation?.folderReason === "blocked") {
-      setSenderUnblockConfirmation({ id: conversationId, name: conversationFolderName(conversationId), canUnblock: Boolean(conversation.canUnblock), trigger });
+      setSenderUnblockConfirmation({ id: conversationId, name: conversationFolderName(conversationId), canUnblock: Boolean(conversation.canUnblock), trigger, fromRow });
       return;
     }
     if (folderSettlingRef.current) return;
@@ -5264,8 +5262,15 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       setFolderConfirmation(undefined);
       return;
     }
-    setFolderConfirmation({ id: conversationId, name: conversationFolderName(conversationId), from, to, trigger });
+    setFolderConfirmation({ id: conversationId, name: conversationFolderName(conversationId), from, to, trigger, fromRow });
   };
+  /** Pressing the row's ⋯ again closes its archive, spam or unblock confirmation, like Cancel. */
+  const dismissRowConfirmation = () => {
+    if (pendingFolderId || pendingSenderUnblockId) return;
+    setFolderConfirmation(undefined);
+    setSenderUnblockConfirmation(undefined);
+  };
+  const rowConfirmationId = folderConfirmation?.fromRow ? folderConfirmation.id : senderUnblockConfirmation?.fromRow ? senderUnblockConfirmation.id : undefined;
   const requestSenderUnblock = async (conversationId: string, name: string, trigger?: HTMLButtonElement) => {
     if (pendingSenderUnblockId || isWritesPaused(snapshotRef.current) || snapshotRef.current?.encryption.state !== "unlocked" || appLockRef.current?.locked) return;
     setPendingSenderUnblockId(conversationId);
@@ -6766,10 +6771,9 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
               deletingId={deletingId ?? undefined}
               deleteWarningId={listCollapsed ? undefined : "conversation-delete-draft-warning"}
               pendingPinId={pendingPinId ?? undefined}
-              pendingFolderId={pendingFolderId ?? undefined}
-              pendingFolder={pendingFolder}
-              confirmingFolderId={folderConfirmation?.id ?? senderUnblockConfirmation?.id}
-              confirmingFolder={folderConfirmation?.to}
+              pendingFolderId={pendingFolderId ?? pendingSenderUnblockId ?? undefined}
+              confirmingFolderId={rowConfirmationId}
+              onDismissConfirmation={dismissRowConfirmation}
               emptyLabel={folderView === "archived" ? "No archived conversations" : folderView === "spam" ? "No spam conversations" : undefined}
           />
               {folderConfirmation && <ConversationFolderConfirmation

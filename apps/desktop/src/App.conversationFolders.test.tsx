@@ -1,8 +1,10 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { bridge, fixtureBridge, type DesktopSnapshot } from "./bridge/bridge";
+import { deferred } from "./test-support/appFixtures";
+import { rowMenuItem, rowMoreButton } from "./test-support/rowMenu";
 
 let snapshot: DesktopSnapshot;
 
@@ -40,11 +42,6 @@ const rowButton = async (id: string) => {
   return document.querySelector<HTMLButtonElement>(`[data-conversation-id="${id}"]`)!;
 };
 
-const folderAction = async (selector: string, id: string) => {
-  await waitFor(() => expect(document.querySelector(`[${selector}="${id}"]`)).toBeInTheDocument());
-  return document.querySelector<HTMLButtonElement>(`[${selector}="${id}"]`)!;
-};
-
 const chooseFolder = (label: RegExp) => {
   fireEvent.click(document.getElementById("conversation-folder-trigger")!);
   fireEvent.click(screen.getByRole("menuitemradio", { name: label }));
@@ -60,12 +57,7 @@ describe("App conversation folders", () => {
     });
     render(<App hostKind="browser" />);
 
-    const archive = await waitFor(() => {
-      const button = document.querySelector<HTMLButtonElement>(`[data-archive-conversation-id="${target.id}"]`);
-      expect(button).toBeTruthy();
-      return button!;
-    });
-    fireEvent.click(archive);
+    fireEvent.click(await rowMenuItem(target.id, "Archive…"));
     const confirmation = await screen.findByRole("dialog", { name: /^Archive the conversation with .* on all synced devices\?$/ });
     expect(confirmation).toHaveTextContent(/Archive the conversation with .+ on all synced devices\?/);
     fireEvent.click(within(confirmation).getByRole("button", { name: "Archive" }));
@@ -77,20 +69,36 @@ describe("App conversation folders", () => {
     await waitFor(() => expect(changeFolder).toHaveBeenLastCalledWith(target.id, "inbox"));
   });
 
-  it("cancels archive confirmation with Cancel and Escape", async () => {
+  it("cancels archive confirmation with Cancel and Escape, returning focus to the row's ⋯", async () => {
     const changeFolder = vi.spyOn(bridge, "set_conversation_folder").mockResolvedValue();
+    const target = snapshot.conversations[0];
     render(<App hostKind="browser" />);
-    const archive = await waitFor(() => {
-      const button = document.querySelector<HTMLButtonElement>("[data-archive-conversation-id]");
-      expect(button).toBeTruthy();
-      return button!;
-    });
-    fireEvent.click(archive);
+    fireEvent.click(await rowMenuItem(target.id, "Archive…"));
     fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Cancel" }));
     expect(changeFolder).not.toHaveBeenCalled();
-    fireEvent.click(archive);
+    fireEvent.click(await rowMenuItem(target.id, "Archive…"));
+    await screen.findByRole("dialog");
     fireEvent.keyDown(document, { key: "Escape" });
     expect(changeFolder).not.toHaveBeenCalled();
+    await waitFor(() => expect(rowMoreButton(target.id)).toHaveFocus());
+  });
+
+  it("offers no row menu while the vault is locked", async () => {
+    snapshot = { ...snapshot, encryption: { state: "locked" } };
+    render(<App hostKind="browser" />);
+    const row = await rowButton(snapshot.conversations[0].id);
+    expect(rowMoreButton(snapshot.conversations[0].id)).toBeNull();
+    expect(fireEvent.contextMenu(row)).toBe(true);
+    expect(screen.queryByRole("menu", { name: /^Actions for / })).not.toBeInTheDocument();
+  });
+
+  it("offers no row menu while the app lock is engaged", async () => {
+    vi.spyOn(bridge, "get_app_lock_status").mockResolvedValue({ enabled: true, locked: true, storageAvailable: true, pending: false });
+    const values = new Map([["peppy.setup.mode", "self-hosted"]]);
+    vi.stubGlobal("localStorage", { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => values.set(key, value), removeItem: (key: string) => values.delete(key) });
+    render(<App hostKind="native" />);
+    await rowButton(snapshot.conversations[0].id);
+    await waitFor(() => expect(document.querySelector("[data-more-conversation-id]")).toBeNull());
   });
 
   it("filters folders and moves an archived conversation back to Inbox without confirmation", async () => {
@@ -108,7 +116,7 @@ describe("App conversation folders", () => {
     fireEvent.click(folderTrigger);
     fireEvent.click(screen.getByRole("menuitemradio", { name: /Archived/ }));
     await waitFor(() => expect(document.querySelector(`[data-conversation-row="${target.id}"]`)).toBeInTheDocument());
-    fireEvent.click(document.querySelector<HTMLButtonElement>(`[data-folder-conversation-id="${target.id}"]`)!);
+    fireEvent.click(await rowMenuItem(target.id, "Move to Inbox"));
     await waitFor(() => expect(changeFolder).toHaveBeenCalledWith(target.id, "inbox"));
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
@@ -117,7 +125,7 @@ describe("App conversation folders", () => {
     const target = snapshot.conversations[0];
     const changeFolder = mirrorFolderChanges();
     render(<App hostKind="browser" />);
-    fireEvent.click(await folderAction("data-spam-conversation-id", target.id));
+    fireEvent.click(await rowMenuItem(target.id, "Mark as spam…"));
     const confirmation = await screen.findByRole("dialog", { name: /^Mark .* as spam on all synced devices\?$/ });
     expect(confirmation).toHaveTextContent(/Mark .+ as spam on all synced devices\?/);
     expect(confirmation).toHaveTextContent("It moves to Spam and stops desktop notifications. The number isn't blocked on your phone or reported to your carrier.");
@@ -137,7 +145,7 @@ describe("App conversation folders", () => {
       snapshot = { ...snapshot, conversations: snapshot.conversations.map((conversation) => conversation.id === id ? { ...conversation, folder } : conversation) };
     });
     render(<App hostKind="browser" />);
-    fireEvent.click(await folderAction("data-archive-conversation-id", target.id));
+    fireEvent.click(await rowMenuItem(target.id, "Archive…"));
     fireEvent.click(within(await screen.findByRole("dialog", { name: /^Archive the conversation with .* on all synced devices\?$/ })).getByRole("button", { name: "Archive" }));
     await waitFor(() => expect(folderNotice()).toHaveTextContent(/Couldn't archive .+\./));
     expect(folderNotice()).toHaveAttribute("role", "alert");
@@ -147,26 +155,6 @@ describe("App conversation folders", () => {
     expect(changeFolder).toHaveBeenLastCalledWith(target.id, "archived");
     await waitFor(() => expect(folderNotice()).toHaveTextContent(/Archived .+\./));
     await waitFor(() => expect(document.querySelector(`[data-conversation-row="${target.id}"]`)).not.toBeInTheDocument());
-  });
-
-  it("hides folder actions while the app is locked or the vault is locked", async () => {
-    snapshot = { ...snapshot, encryption: { state: "locked" } };
-    render(<App hostKind="browser" />);
-    await rowButton(snapshot.conversations[0].id);
-    expect(document.querySelectorAll(".conversation-folder-action")).toHaveLength(0);
-    expect(document.querySelector("[data-archive-conversation-id]")).toBeNull();
-    expect(document.querySelector("[data-spam-conversation-id]")).toBeNull();
-  });
-
-  it("hides folder actions while the app lock is engaged", async () => {
-    vi.spyOn(bridge, "get_app_lock_status").mockResolvedValue({ enabled: true, locked: true, storageAvailable: true, pending: false });
-    const values = new Map([["peppy.setup.mode", "self-hosted"]]);
-    vi.stubGlobal("localStorage", { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => values.set(key, value), removeItem: (key: string) => values.delete(key) });
-    render(<App hostKind="native" />);
-    await rowButton(snapshot.conversations[0].id);
-    await waitFor(() => expect(document.querySelectorAll(".conversation-folder-action")).toHaveLength(0));
-    expect(document.querySelector("[data-archive-conversation-id]")).toBeNull();
-    expect(document.querySelector("[data-spam-conversation-id]")).toBeNull();
   });
 
   it("clears the selected archived conversation without opening another and focuses the next row", async () => {
@@ -181,7 +169,7 @@ describe("App conversation folders", () => {
     const seenBefore = vi.mocked(bridge.mark_seen).mock.calls.length;
     const loadedBefore = vi.mocked(bridge.load_state).mock.calls.length;
 
-    fireEvent.click(await folderAction("data-archive-conversation-id", target.id));
+    fireEvent.click(await rowMenuItem(target.id, "Archive…"));
     fireEvent.click(within(await screen.findByRole("dialog", { name: /^Archive the conversation with .* on all synced devices\?$/ })).getByRole("button", { name: "Archive" }));
 
     await waitFor(() => expect(document.querySelector(`[data-conversation-row="${target.id}"]`)).not.toBeInTheDocument());
@@ -251,7 +239,7 @@ describe("App conversation folders", () => {
     render(<App hostKind="browser" />);
     await rowButton(snapshot.conversations[0].id);
     chooseFolder(/Spam/);
-    fireEvent.click(await folderAction("data-folder-conversation-id", target.id));
+    fireEvent.click(await rowMenuItem(target.id, "Not spam"));
     await waitFor(() => expect(changeFolder).toHaveBeenCalledWith(target.id, "inbox"));
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     await waitFor(() => expect(folderNotice()).toHaveTextContent(/Moved .+ out of Spam\./));
@@ -264,7 +252,7 @@ describe("App conversation folders", () => {
     render(<App hostKind="browser" />);
     await rowButton(target.id);
     chooseFolder(/Spam/);
-    fireEvent.click(await folderAction("data-folder-conversation-id", target.id));
+    fireEvent.click(await rowMenuItem(target.id, "Not spam"));
     await waitFor(() => expect(changeFolder).toHaveBeenCalledWith(target.id, "inbox"));
 
     cleanup();
@@ -288,7 +276,7 @@ describe("App conversation folders", () => {
     render(<App hostKind="browser" />);
     await rowButton(target.id);
     chooseFolder(/Spam/);
-    fireEvent.click(await folderAction("data-folder-conversation-id", target.id));
+    fireEvent.click(await rowMenuItem(target.id, "Not spam…"));
     const dialog = await screen.findByRole("dialog", { name: /Unblock .* on your phone\?/ });
     fireEvent.click(within(dialog).getByRole("button", { name: "Unblock" }));
     await waitFor(() => expect(request).toHaveBeenCalledWith(target.id));
@@ -317,7 +305,7 @@ describe("App conversation folders", () => {
     render(<App hostKind="browser" />);
     await rowButton(target.id);
     chooseFolder(/Spam/);
-    fireEvent.click(await folderAction("data-folder-conversation-id", target.id));
+    fireEvent.click(await rowMenuItem(target.id, "Not spam…"));
     fireEvent.click(within(await screen.findByRole("dialog", { name: /Unblock .* on your phone\?/ })).getByRole("button", { name: "Unblock" }));
     await waitFor(() => expect(request).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(document.getElementById("sender-unblock-notice")).toHaveTextContent(/Couldn't unblock .+\./));
@@ -329,13 +317,13 @@ describe("App conversation folders", () => {
     render(<App hostKind="browser" />);
     await rowButton(target.id);
     chooseFolder(/Spam/);
-    fireEvent.click(await folderAction("data-folder-conversation-id", target.id));
+    fireEvent.click(await rowMenuItem(target.id, "Not spam…"));
     const unavailable = await screen.findByRole("dialog", { name: /Your phone can't unblock .* yet\./ });
     expect(within(unavailable).getByRole("button", { name: "Close" })).toBeInTheDocument();
     expect(within(unavailable).queryByRole("button", { name: "Unblock" })).not.toBeInTheDocument();
   });
 
-  it("ignores a second Not spam click on the next row within the settle window", async () => {
+  it("ignores a second Not spam choice on the next row within the settle window", async () => {
     const [, first, second] = snapshot.conversations;
     withFolder(first.id, "spam");
     withFolder(second.id, "spam");
@@ -343,10 +331,64 @@ describe("App conversation folders", () => {
     render(<App hostKind="browser" />);
     await rowButton(snapshot.conversations[0].id);
     chooseFolder(/Spam/);
-    fireEvent.click(await folderAction("data-folder-conversation-id", first.id));
+    fireEvent.click(await rowMenuItem(first.id, "Not spam"));
     await waitFor(() => expect(changeFolder).toHaveBeenCalledWith(first.id, "inbox"));
-    await waitFor(() => expect(document.querySelector(`[data-folder-conversation-id="${second.id}"]`)).toBeEnabled());
-    fireEvent.click(document.querySelector<HTMLButtonElement>(`[data-folder-conversation-id="${second.id}"]`)!);
+    await waitFor(() => expect(document.querySelector("[data-conversation-pending]")).toBeNull());
+    const nextItem = await rowMenuItem(second.id, "Not spam");
+    expect(nextItem).not.toHaveAttribute("aria-disabled");
+    fireEvent.click(nextItem);
     expect(changeFolder).toHaveBeenCalledTimes(1);
+  });
+
+  it("closes an open confirmation from the row's ⋯ and keeps focus there", async () => {
+    const target = snapshot.conversations[0];
+    const changeFolder = vi.spyOn(bridge, "set_conversation_folder").mockResolvedValue();
+    render(<App hostKind="browser" />);
+    fireEvent.click(await rowMenuItem(target.id, "Archive…"));
+    const confirmation = await screen.findByRole("dialog", { name: /^Archive the conversation with/ });
+    expect(document.querySelector(`[data-conversation-row="${target.id}"]`)).toHaveAttribute("data-row-menu", "confirming");
+    expect(within(confirmation).getByRole("button", { name: "Archive" })).toHaveFocus();
+    const more = rowMoreButton(target.id)!;
+    fireEvent.click(more);
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(more).toHaveFocus();
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(changeFolder).not.toHaveBeenCalled();
+  });
+
+  it("makes other rows wait while an unblock request is in flight", async () => {
+    const [first, second] = snapshot.conversations;
+    for (const target of [first, second]) {
+      snapshot = { ...snapshot, conversations: snapshot.conversations.map(conversation => conversation.id === target.id ? { ...conversation, folder: "spam", folderReason: "blocked", canUnblock: true } : conversation) };
+    }
+    const unblock = deferred<void>();
+    const request = vi.spyOn(bridge, "request_sender_unblock").mockReturnValue(unblock.promise);
+    render(<App hostKind="browser" />);
+    await rowButton(first.id);
+    chooseFolder(/Spam/);
+    fireEvent.click(await rowMenuItem(first.id, "Not spam…"));
+    fireEvent.click(within(await screen.findByRole("dialog", { name: /Unblock .* on your phone\?/ })).getByRole("button", { name: "Unblock" }));
+    await waitFor(() => expect(document.querySelector(`[data-conversation-row="${first.id}"] [data-conversation-pending="folder"]`)).toBeInTheDocument());
+
+    const item = await rowMenuItem(second.id, "Not spam…");
+    expect(item).toHaveAttribute("aria-disabled", "true");
+    expect(document.getElementById("conversation-row-menu-note")).toHaveTextContent("Waiting for the last change to save.");
+    fireEvent.click(item);
+    expect(screen.getAllByRole("dialog")).toHaveLength(1);
+    expect(request).toHaveBeenCalledTimes(1);
+
+    await act(async () => unblock.resolve());
+  });
+
+  it("keeps the header's unblock confirmation off the list row", async () => {
+    const target = snapshot.conversations[0];
+    snapshot = { ...snapshot, conversations: snapshot.conversations.map(conversation => conversation.id === target.id ? { ...conversation, folder: "spam", folderReason: "blocked", canUnblock: true } : conversation) };
+    render(<App hostKind="browser" />);
+    await rowButton(target.id);
+    chooseFolder(/Spam/);
+    await waitFor(() => expect(document.getElementById("header-not-spam")).toBeInTheDocument());
+    fireEvent.click(document.getElementById("header-not-spam")!);
+    await screen.findByRole("dialog", { name: /Unblock .* on your phone\?/ });
+    expect(document.querySelector('.conversation-row[data-row-menu="confirming"]')).toBeNull();
   });
 });

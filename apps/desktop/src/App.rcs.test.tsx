@@ -159,7 +159,7 @@ describe("RCS conversation route", () => {
     render(<App />);
     await expectBadge();
 
-    fireEvent.click(screen.getByRole("button", { name: /River Park/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^River Park/ }));
 
     await screen.findByText("Attachment received");
     expectNoBadge();
