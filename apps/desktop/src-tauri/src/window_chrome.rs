@@ -188,6 +188,7 @@ pub fn sync_webview(webview: &Webview, head_panel: bool) {
 
 #[cfg(target_os = "windows")]
 fn apply_window(window: &tauri::Window, rounded: bool) -> bool {
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
     };
@@ -202,7 +203,7 @@ fn apply_window(window: &tauri::Window, rounded: bool) -> bool {
     };
     let _ = unsafe {
         DwmSetWindowAttribute(
-            hwnd,
+            HWND(hwnd.0),
             DWMWA_WINDOW_CORNER_PREFERENCE,
             &preference as *const _ as _,
             std::mem::size_of_val(&preference) as u32,
