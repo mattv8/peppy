@@ -13,6 +13,15 @@ Peppy applies the private upstream-safety.patch before linking libgm. The patch
 contains excerpts of libgm and is covered by the same AGPL-3.0-or-later terms.
 The AGPL-3.0 license text is reproduced in AGPL-3.0.txt.
 
+The patch also backports the add and remove RCS group participant support from
+upstream mautrix-gmessages commit fd59202d5b5c (pseudo-version
+v0.2611.1-0.20261203155623-fd59202d5b5c). The upstream excerpts are the four
+protobuf messages in pkg/libgm/gmproto/rcsgroup.proto with their generated
+rcsgroup.pb.go, and the two client methods in pkg/libgm/rcsgroup.go. The
+response-type entries in pkg/libgm/rcsgroup.go mirror upstream's responseType
+map. pkg/libgm/rcsgroup_test.go is Peppy's own test and is not upstream code.
+The pinned module stays v0.2611.0.
+
 Peppy's complete corresponding application source, suitable for recombining or
 relinking with a modified version of the library, is available at:
 https://github.com/mattv8/peppy at the release tag for this APK.

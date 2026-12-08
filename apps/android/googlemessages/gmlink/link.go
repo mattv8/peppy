@@ -114,10 +114,14 @@ type Link struct {
 	streamOpen                      bool
 	preparedTicket                  *preparedRcsTicket
 	preparedReactionTicket          *preparedReactionTicket
+	preparedGroupMemberTicket       *preparedGroupMemberTicket
 	sendAdmissionInFlight           bool
 	ticketNow                       func() time.Time
 	sendMessage                     func(context.Context, *gmproto.SendMessageRequest) (*gmproto.SendMessageResponse, error)
 	sendReaction                    func(context.Context, *gmproto.SendReactionRequest) (*gmproto.SendReactionResponse, error)
+	addParticipantToRCSGroup        func(context.Context, *gmproto.AddParticipantToRCSGroupRequest) (*gmproto.AddParticipantToRCSGroupResponse, error)
+	removeParticipantFromRCSGroup   func(context.Context, *gmproto.RemoveParticipantFromRCSGroupRequest) (*gmproto.RemoveParticipantFromRCSGroupResponse, error)
+	groupMemberAdmissionPause       func()
 	activateSession                 func(context.Context) error
 	sessionActivatedGeneration      uint64
 	sessionEvidenceRequestedAt      time.Time

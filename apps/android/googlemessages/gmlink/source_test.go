@@ -20,12 +20,18 @@ var allowedLibgmCalls = map[string]bool{
 	"SetRPCDiagnosticObserver": true, // Local fixed-enum diagnostics configuration; no RPC effect.
 	"FinishGaiaPairing":        true, "Connect": true, "Disconnect": true, "ListConversations": true, "GetConversation": true,
 	"GetOrCreateConversation": true, "SendMessage": true, "SendReaction": true, "FetchMessages": true, "SetTyping": true, "UnpairGaia": true,
+	"AddParticipantToRCSGroup": true, "RemoveParticipantFromRCSGroup": true,
+	// Pre-existing names the scan now reads as method values or field reads. None is a membership RPC.
+	"Config":           true,                        // Field read of the client config for the account email (link.go).
+	"SetActiveSession": true,                        // Sends GET_UPDATES to activate the session (link.go); a pre-existing read RPC, not a send or membership call.
+	"UploadMedia":      true, "DownloadMedia": true, // Media transfer method values (media.go).
 }
 
-// forbiddenRPCNames are the unapproved read, send, open, delete and Bugle-revoke methods.
+// forbiddenRPCNames are the unapproved read, send, open, delete and Bugle-revoke methods. LeaveRCSGroup is
+// not backported: the link adds and removes one participant, and never leaves a group.
 var forbiddenRPCNames = []string{
 	"MarkRead", "DeleteMessage",
-	"UpdateConversation", "UpdateSettings", "UnpairBugle", "Unpair", "RevokeRelayPairing",
+	"UpdateConversation", "UpdateSettings", "UnpairBugle", "Unpair", "RevokeRelayPairing", "LeaveRCSGroup",
 }
 
 // parseSources parses the package's non-test sources. The scans read the code
@@ -311,6 +317,44 @@ func TestNoReadOrSendRPCs(t *testing.T) {
 		if !called[required] {
 			t.Fatalf("the scan did not see the expected call %s; it is not reading the client calls", required)
 		}
+	}
+}
+
+// clientSelectorNames returns every selector read from a libgm client value, whether it is called or only
+// taken as a method value, so a substituted method cannot evade the allowlist.
+func clientSelectorNames(files []*ast.File) []string {
+	var names []string
+	walkNodes(files, func(node ast.Node) {
+		if selector, ok := node.(*ast.SelectorExpr); ok && isClientValue(selector.X) {
+			names = append(names, selector.Sel.Name)
+		}
+	})
+	return names
+}
+
+// TestClientMethodValuesAreAllowlisted checks the method values as well as the calls.
+func TestClientMethodValuesAreAllowlisted(t *testing.T) {
+	for _, name := range clientSelectorNames(parseSources(t)) {
+		if !allowedLibgmCalls[name] {
+			t.Errorf("libgm client selector %s is not on the allowlist", name)
+		}
+	}
+}
+
+// TestClientSelectorScanReadsMethodValues feeds the scanner synthetic source: a method value that is
+// not allowlisted must be found, and an allowlisted one must not be reported.
+func TestClientSelectorScanReadsMethodValues(t *testing.T) {
+	source := "package gmlink\nfunc f(client *libgm.Client) {\n\tsend := client.LeaveRCSGroup\n\t_ = send\n\t_ = client.AddParticipantToRCSGroup\n}\n"
+	file, err := parser.ParseFile(token.NewFileSet(), "synthetic.go", source, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := clientSelectorNames([]*ast.File{file})
+	if len(names) != 2 || names[0] != "LeaveRCSGroup" || names[1] != "AddParticipantToRCSGroup" {
+		t.Fatalf("client selectors = %v, want [LeaveRCSGroup AddParticipantToRCSGroup]", names)
+	}
+	if allowedLibgmCalls["LeaveRCSGroup"] || !allowedLibgmCalls["AddParticipantToRCSGroup"] {
+		t.Fatal("the allowlist does not separate the synthetic method values")
 	}
 }
 

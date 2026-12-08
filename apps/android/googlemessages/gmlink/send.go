@@ -117,7 +117,7 @@ func (link *Link) PrepareRcs(requestJSON string) string {
 		link.clearPreparedTicketLocked()
 	}
 	link.expireNativeTicketLocked(now)
-	if link.preparedTicket != nil || link.preparedReactionTicket != nil || link.nativeTicket != nil || link.nativeInFlight != nil || link.sendAdmissionInFlight {
+	if link.sendTicketHeldLocked(now) {
 		return sendJSON(rcsSendResult{Code: "busy"})
 	}
 	if link.closed || !link.hasSendVerificationLocked() || link.runGeneration != link.generation {
@@ -271,6 +271,17 @@ func (link *Link) CancelPreparedRcs(ticketID string) string {
 func (link *Link) clearPreparedTicketLocked() {
 	link.preparedTicket = nil
 	link.preparedReactionTicket = nil
+	link.preparedGroupMemberTicket = nil
+}
+
+// sendTicketHeldLocked reports whether a prepared or in-flight send-family ticket holds the exclusive slot.
+// An expired membership ticket is dropped first; the other prepared tickets expire at their own prepare sites.
+func (link *Link) sendTicketHeldLocked(now time.Time) bool {
+	if link.preparedGroupMemberTicket != nil && !now.Before(link.preparedGroupMemberTicket.expiresAt) {
+		link.preparedGroupMemberTicket = nil
+	}
+	return link.preparedTicket != nil || link.preparedReactionTicket != nil || link.preparedGroupMemberTicket != nil ||
+		link.nativeTicket != nil || link.nativeInFlight != nil || link.sendAdmissionInFlight
 }
 
 func (link *Link) nowForTicketLocked() time.Time {
@@ -289,6 +300,8 @@ func decodeFixedJSON(input string, output any) bool {
 		maxBytes, fields = maxCommitJSONBytes, requiredJSONFields("command_id", "tmp_id", "google_conversation_id", "snapshot_token", "mapping_revision", "proof_digest", "content")
 	case *reactionRequest:
 		maxBytes, fields = maxReactionJSONBytes, requiredJSONFields("request_id", "google_conversation_id", "google_message_id", "action", "emoji", "owner_generation")
+	case *groupMemberChangeRequest:
+		maxBytes, fields = maxGroupMemberChangeJSONBytes, requiredJSONFields("request_id", "google_conversation_id", "action", "member", "member_digest", "owner_generation")
 	default:
 		return false
 	}
