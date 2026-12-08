@@ -15,6 +15,10 @@ pub(crate) struct RegistryGrant {
     pub signer: String,
     pub generation: u64,
     pub revoked: bool,
+    /// Expiry (Unix seconds) of the latest verified status. Raised by `load_registry`, never lowered.
+    /// Absent in records written before it existed, which are then unknown for lookups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_expires_at: Option<u64>,
 }
 
 /// A package authenticated against an explicitly pinned registry key at a particular time.
@@ -60,6 +64,7 @@ impl VerifiedRegistryPackage {
             signer: key.fingerprint(),
             generation: status.generation,
             revoked: false,
+            status_expires_at: Some(status.expires_at),
         };
         Ok((self.package, grant, status.issued_at..status.expires_at))
     }
