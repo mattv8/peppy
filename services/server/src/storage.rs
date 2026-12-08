@@ -902,7 +902,7 @@ fn parse_version_page(body: &[u8], requested_key: &str) -> Result<VersionPage, S
     let malformed = || StorageError::Unavailable(Reason::VersionListingMalformed);
     let mut reader = Reader::from_reader(body);
     let mut buffer = Vec::new();
-    let mut field: Option<Vec<u8>> = None;
+    let mut field: Option<String> = None;
     let mut field_value = String::new();
     let mut entry = None;
     let mut entries = Vec::new();
@@ -917,22 +917,22 @@ fn parse_version_page(body: &[u8], requested_key: &str) -> Result<VersionPage, S
             .map_err(|_| malformed())?
         {
             Event::Start(start) => {
-                let name = start.local_name().as_ref().to_vec();
+                let name = start.local_name().into_inner();
                 if !saw_first_start {
-                    if name.as_slice() != b"ListVersionsResult" {
+                    if name != "ListVersionsResult" {
                         return Err(malformed());
                     }
                     saw_first_start = true;
                 }
-                match name.as_slice() {
-                    b"Version" => entry = Some((false, None, None)),
-                    b"DeleteMarker" => entry = Some((true, None, None)),
-                    b"Key"
-                    | b"VersionId"
-                    | b"IsTruncated"
-                    | b"NextKeyMarker"
-                    | b"NextVersionIdMarker" => {
-                        field = Some(name);
+                match name {
+                    "Version" => entry = Some((false, None, None)),
+                    "DeleteMarker" => entry = Some((true, None, None)),
+                    "Key"
+                    | "VersionId"
+                    | "IsTruncated"
+                    | "NextKeyMarker"
+                    | "NextVersionIdMarker" => {
+                        field = Some(name.to_owned());
                         field_value.clear();
                     }
                     _ => {}
@@ -940,7 +940,7 @@ fn parse_version_page(body: &[u8], requested_key: &str) -> Result<VersionPage, S
             }
             Event::Text(text) => {
                 if field.is_some() {
-                    field_value.push_str(&text.decode().map_err(|_| malformed())?);
+                    field_value.push_str(text.as_ref());
                 }
             }
             Event::GeneralRef(reference) => {
@@ -950,45 +950,45 @@ fn parse_version_page(body: &[u8], requested_key: &str) -> Result<VersionPage, S
                     {
                         field_value.push(character);
                     } else {
-                        let name = reference.decode().map_err(|_| malformed())?;
-                        field_value
-                            .push_str(resolve_predefined_entity(&name).ok_or_else(malformed)?);
+                        field_value.push_str(
+                            resolve_predefined_entity(reference.as_ref()).ok_or_else(malformed)?,
+                        );
                     }
                 }
             }
             Event::CData(text) => {
                 if field.is_some() {
-                    field_value.push_str(&text.decode().map_err(|_| malformed())?);
+                    field_value.push_str(text.as_ref());
                 }
             }
             Event::End(end) => {
-                let name = end.local_name().as_ref().to_vec();
-                if field.as_deref() == Some(name.as_slice()) {
+                let name = end.local_name().into_inner();
+                if field.as_deref() == Some(name) {
                     let value = std::mem::take(&mut field_value);
                     field = None;
-                    match name.as_slice() {
-                        b"Key" => {
+                    match name {
+                        "Key" => {
                             if let Some((_, key, _)) = &mut entry {
                                 *key = Some(value);
                             }
                         }
-                        b"VersionId" => {
+                        "VersionId" => {
                             if let Some((_, _, version)) = &mut entry {
                                 *version = Some(value);
                             }
                         }
-                        b"IsTruncated" => match value.trim() {
+                        "IsTruncated" => match value.trim() {
                             "true" => truncated = true,
                             "false" => truncated = false,
                             _ => return Err(malformed()),
                         },
-                        b"NextKeyMarker" => next_key_marker = Some(value),
-                        b"NextVersionIdMarker" => next_version_marker = Some(value),
+                        "NextKeyMarker" => next_key_marker = Some(value),
+                        "NextVersionIdMarker" => next_version_marker = Some(value),
                         _ => {}
                     }
                 }
-                match name.as_slice() {
-                    b"Version" | b"DeleteMarker" => {
+                match name {
+                    "Version" | "DeleteMarker" => {
                         let (delete_marker, key, version) = entry.take().ok_or_else(malformed)?;
                         let key = key.ok_or_else(malformed)?;
                         let version = ObjectVersion::listed(&version.ok_or_else(malformed)?)
@@ -1322,6 +1322,16 @@ mod tests {
                 expected_entries
             );
         }
+    }
+
+    #[test]
+    fn version_page_preserves_line_endings_in_keys() {
+        let page = parse_version_page(
+            b"<ListVersionsResult><Version><Key>a\r\nb<![CDATA[\r\nc]]></Key><VersionId>one</VersionId></Version></ListVersionsResult>",
+            "a\r\nb\r\nc",
+        )
+        .expect("valid version page");
+        assert_eq!(page.entries.len(), 1);
     }
 
     #[test]
