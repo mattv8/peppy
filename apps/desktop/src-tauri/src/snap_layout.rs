@@ -146,7 +146,7 @@ mod native {
                 let scale = window
                     .scale_factor()
                     .map_err(|error| BridgeError::new("window", error.to_string()))?;
-                let overlay = ensure_overlay(hwnd, window.app_handle().clone())?;
+                let overlay = ensure_overlay(HWND(hwnd.0), window.app_handle().clone())?;
                 let x = physical(region.x, scale)?;
                 let y = physical(region.y, scale)?;
                 let width = physical(region.width, scale)?;
