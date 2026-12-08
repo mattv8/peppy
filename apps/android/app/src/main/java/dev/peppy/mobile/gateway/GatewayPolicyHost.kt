@@ -87,7 +87,7 @@ class GatewayPolicyHost(private val context: Context) {
         }
     }
 
-    private fun update(change: (NativeGatewaySettings) -> Unit) = synchronized(settingsLock) {
+    private fun update(change: (NativeGatewaySettings) -> Unit): Unit = synchronized(settingsLock) {
         val client = NativeGateway.open(appContext) ?: return
         try {
             val settings = client.gatewaySettings()

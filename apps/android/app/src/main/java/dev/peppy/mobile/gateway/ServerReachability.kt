@@ -175,7 +175,7 @@ private val probeMutex = Mutex()
 /** Event replay would record this device's cursor; the capabilities read reports nothing and authenticates the same way. */
 internal const val REACHABILITY_PROBE_PATH = "/v1/capabilities"
 
-private suspend fun probeServer(context: Context, binding: GatewayReachabilityBinding) = probeMutex.withLock {
+private suspend fun probeServer(context: Context, binding: GatewayReachabilityBinding): Unit = probeMutex.withLock {
     if (withContext(Dispatchers.IO) { NativeGateway.reachabilityBinding(context) }?.sameBinding(binding) != true) return
     try {
         val response = withContext(Dispatchers.IO) { GatewayHttp(binding.origin, binding.bearerToken).get(REACHABILITY_PROBE_PATH) }

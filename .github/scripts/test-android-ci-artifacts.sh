@@ -92,7 +92,7 @@ for job in android-debug-unit-tests android-sideload-unit-tests android-sideload
   grep -Fq 'path: android-native-artifacts' <<< "$block"
   # shellcheck disable=SC2016
   grep -Fq 'install-artifact android-native-artifacts . "$GITHUB_SHA" debug' <<< "$block"
-  grep -Fq 'platforms;android-37.0' <<< "$block"
+  grep -Fq 'platforms;android-37.1' <<< "$block"
   grep -Fq 'build-tools;36.0.0' <<< "$block"
   grep -Fq 'ndk;27.2.12479018' <<< "$block"
   grep -Fq 'build-essential pkg-config libssl-dev libsodium-dev' <<< "$block"
