@@ -6,12 +6,13 @@ use std::{env, fs, path::Path};
 use ts_rs::TS;
 
 fn contracts() -> String {
+    let config = ts_rs::Config::new();
     let declarations = [
-        RcsGatewayState::decl(),
-        RcsEligibilityState::decl(),
-        RcsGatewayStatus::decl(),
-        RcsConversationEligibility::decl(),
-        RcsStatusSnapshot::decl(),
+        RcsGatewayState::decl(&config),
+        RcsEligibilityState::decl(&config),
+        RcsGatewayStatus::decl(&config),
+        RcsConversationEligibility::decl(&config),
+        RcsStatusSnapshot::decl(&config),
     ]
     .join("\n")
     .replace("type ", "export type ");

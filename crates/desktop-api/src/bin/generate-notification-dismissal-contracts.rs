@@ -3,9 +3,10 @@ use std::{env, fs, path::Path};
 use ts_rs::TS;
 
 fn contracts() -> String {
+    let config = ts_rs::Config::new();
     let declarations = [
-        NotificationDismissalBlockReason::decl(),
-        NotificationDismissalBlock::decl(),
+        NotificationDismissalBlockReason::decl(&config),
+        NotificationDismissalBlock::decl(&config),
     ]
     .join("\n")
     .replace("type ", "export type ");

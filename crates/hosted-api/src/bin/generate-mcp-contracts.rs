@@ -8,7 +8,7 @@ use std::{env, fs, path::Path};
 use ts_rs::TS;
 
 fn exported_declaration<T: TS>() -> String {
-    let declaration = T::decl();
+    let declaration = T::decl(&ts_rs::Config::new());
     let declaration = declaration
         .strip_prefix("type ")
         .expect("ts-rs MCP declaration must begin with `type `");

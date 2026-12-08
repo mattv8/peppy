@@ -12,7 +12,7 @@ use std::{
 };
 
 use peppy_plugin_api::{CallContext, HostDispatcher, HostError, HostErrorCode};
-use rand::RngCore;
+use rand::TryRng;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use wasmi::{Caller, Engine, Linker, Memory, ResourceLimiter, errors::LimiterError};
@@ -415,7 +415,9 @@ fn random_get(mut caller: Caller<'_, HostState>, buf: u32, len: u32) -> i32 {
         return EFAULT;
     };
     let mut bytes = vec![0u8; len as usize];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut bytes)
+        .expect("OS randomness unavailable");
     match memory.write(&mut caller, buf as usize, &bytes) {
         Ok(()) => 0,
         Err(_) => EFAULT,

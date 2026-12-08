@@ -5,10 +5,11 @@ use std::{env, fs, path::Path};
 use ts_rs::TS;
 
 fn contracts() -> String {
+    let config = ts_rs::Config::new();
     let declarations = [
-        NotificationActivationTarget::decl(),
-        NotificationActivationDestination::decl(),
-        NotificationActivation::decl(),
+        NotificationActivationTarget::decl(&config),
+        NotificationActivationDestination::decl(&config),
+        NotificationActivation::decl(&config),
     ]
     .join("\n")
     .replace("type ", "export type ");

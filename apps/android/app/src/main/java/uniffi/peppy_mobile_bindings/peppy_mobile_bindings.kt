@@ -100,7 +100,15 @@ internal open class ForeignBytes : Structure() {
     class ByValue : ForeignBytes(), Structure.ByValue
 }
 
-// Converter for `&[u8]` / `[ByRef] bytes` arguments.
+// Converter for `&[u8]` / `[ByRef] bytes` AND `&mut [u8]` / `[ByMutRef] bytes`
+// arguments.
+//
+// Both take the identical zero-copy path: a direct `ByteBuffer`'s native
+// address is handed to Rust as a borrow for the duration of the (synchronous)
+// call. For `&mut [u8]` arguments Rust may WRITE through this pointer, and the
+// writes land directly in the caller's `ByteBuffer` — there is no read-only
+// direct-buffer distinction at the JNA layer, so callers that pass a buffer
+// they expect to stay unmodified must not use a `&mut [u8]` function.
 //
 // Only `lower` is valid — zero-copy byte buffers only flow foreign -> Rust,
 // and only in argument position. `lift`, `read`, `write`, and
@@ -110,6 +118,7 @@ internal open class ForeignBytes : Structure() {
 //
 // The provided `ByteBuffer` MUST be direct — only direct buffers have a
 // stable native address that JNA can expose via `getDirectBufferPointer`.
+// Rust borrows [position, limit); position and limit are not changed.
 // The returned `ForeignBytes.ByValue` is only valid for the duration of
 // the FFI call; the Rust side treats it as a borrow.
 internal object FfiConverterByRefBytes : FfiConverter<java.nio.ByteBuffer, ForeignBytes.ByValue> {
@@ -120,7 +129,8 @@ internal object FfiConverterByRefBytes : FfiConverter<java.nio.ByteBuffer, Forei
         fb.len = remaining
         // Zero-length direct buffers: skip getDirectBufferPointer (platform-variable behavior)
         // and pass null. The Rust side treats (null, 0) as &[].
-        fb.data = if (remaining == 0) null else com.sun.jna.Native.getDirectBufferPointer(value)
+        // getDirectBufferPointer ignores position(), so offset the pointer by it.
+        fb.data = if (remaining == 0) null else com.sun.jna.Native.getDirectBufferPointer(value)?.share(value.position().toLong())
         return fb
     }
 
@@ -262,23 +272,71 @@ interface UniffiRustCallStatusErrorHandler<E> {
     fun lift(error_buf: RustBuffer.ByValue): E;
 }
 
+/**
+ * Reusable native memory for the `RustCallStatus` out-parameter of Kotlin -> Rust calls.
+ *
+ * Every FFI function that can fail takes a pointer to a `RustCallStatus`, which Rust writes to
+ * only when the call fails. Passing a `UniffiRustCallStatus` JNA `Structure` for it means
+ * allocating the Structure (and its nested `RustBuffer` and native `Memory`) on every call, and
+ * JNA copying it to and from native memory by reflection before and after the call. That costs
+ * far more than the call itself. Instead, FFI functions take the status as a plain `Pointer` to
+ * this buffer, and a `Structure` is only built when Rust reports an error.
+ *
+ * Rust expects the caller to have set the status to success before the call, and leaves it alone
+ * when the call succeeds. One buffer per thread is enough, even when a call re-enters Rust from a
+ * callback interface on the same thread, as long as whoever reads a failure also resets the
+ * buffer (`takeFailure`). The buffer is then all zeros at every moment except between Rust
+ * writing a failure and the caller reading it, so an inner call's failure can't become the
+ * result of the call it's nested in, and a successful call reads the zeros Rust left untouched.
+ *
+ * Thread safety: each thread has its own buffer (a `ThreadLocal`), and Rust only writes to the
+ * status during the call, on the calling thread, so a buffer is never shared between threads.
+ *
+ * @suppress
+ */
+internal object UniffiRustCallStatusBuffer {
+    private val size: Int = UniffiRustCallStatus().size()
+
+    // Not `ThreadLocal.withInitial`, which needs Android API level 26.
+    private val buffer = object : ThreadLocal<com.sun.jna.Memory>() {
+        override fun initialValue() = com.sun.jna.Memory(size.toLong()).also { it.clear() }
+    }
+
+    // get() is nullable on some platforms (Android) and not on others (JDK).
+    // `!!` ensures it works in both environments.
+    // `get()` never returns a null value since we implement `initialValue()`.
+    fun get(): Pointer = buffer.get()!!
+
+    /** Copy a failed call's status out for the error handlers and reset the buffer to success. */
+    fun takeFailure(buffer: Pointer): UniffiRustCallStatus {
+        val status = UniffiRustCallStatus()
+        status.pointer.write(0, buffer.getByteArray(0, size), 0, size)
+        status.read()
+        buffer.setByte(0, UNIFFI_CALL_SUCCESS)
+        return status
+    }
+}
+
 // Helpers for calling Rust
 // In practice we usually need to be synchronized to call this safely, so it doesn't
 // synchronize itself
 
 // Call a rust function that returns a Result<>.  Pass in the Error class companion that corresponds to the Err
-private inline fun <U, E: kotlin.Exception> uniffiRustCallWithError(errorHandler: UniffiRustCallStatusErrorHandler<E>, callback: (UniffiRustCallStatus) -> U): U {
-    var status = UniffiRustCallStatus()
+//
+// `callback` receives a pointer to the `RustCallStatus` to pass to the FFI function.
+private inline fun <U, E: kotlin.Exception> uniffiRustCallWithError(errorHandler: UniffiRustCallStatusErrorHandler<E>, callback: (Pointer) -> U): U {
+    val status = UniffiRustCallStatusBuffer.get()
     val return_value = callback(status)
-    uniffiCheckCallStatus(errorHandler, status)
+    // `code` is the first field, a single byte.
+    if (status.getByte(0) != UNIFFI_CALL_SUCCESS) {
+        uniffiHandleCallError(errorHandler, UniffiRustCallStatusBuffer.takeFailure(status))
+    }
     return return_value
 }
 
-// Check UniffiRustCallStatus and throw an error if the call wasn't successful
-private fun<E: kotlin.Exception> uniffiCheckCallStatus(errorHandler: UniffiRustCallStatusErrorHandler<E>, status: UniffiRustCallStatus) {
-    if (status.isSuccess()) {
-        return
-    } else if (status.isError()) {
+// Throw the exception for a failed call's UniffiRustCallStatus
+private fun<E: kotlin.Exception> uniffiHandleCallError(errorHandler: UniffiRustCallStatusErrorHandler<E>, status: UniffiRustCallStatus): Nothing {
+    if (status.isError()) {
         throw errorHandler.lift(status.error_buf)
     } else if (status.isPanic()) {
         // when the rust code sees a panic, it tries to construct a rustbuffer
@@ -290,7 +348,7 @@ private fun<E: kotlin.Exception> uniffiCheckCallStatus(errorHandler: UniffiRustC
             throw InternalException("Rust panic")
         }
     } else {
-        throw InternalException("Unknown rust call status: $status.code")
+        throw InternalException("Unknown rust call status: ${status.code}")
     }
 }
 
@@ -307,7 +365,7 @@ object UniffiNullRustCallStatusErrorHandler: UniffiRustCallStatusErrorHandler<In
 }
 
 // Call a rust function that returns a plain value
-private inline fun <U> uniffiRustCall(callback: (UniffiRustCallStatus) -> U): U {
+private inline fun <U> uniffiRustCall(callback: (Pointer) -> U): U {
     return uniffiRustCallWithError(UniffiNullRustCallStatusErrorHandler, callback)
 }
 
@@ -318,7 +376,7 @@ internal inline fun<T> uniffiTraitInterfaceCall(
 ) {
     try {
         writeReturn(makeCall())
-    } catch(e: kotlin.Exception) {
+    } catch(e: kotlin.Throwable) {
         val err = try { e.stackTraceToString() } catch(_: Throwable) { "" }
         callStatus.code = UNIFFI_CALL_UNEXPECTED_ERROR
         callStatus.error_buf = FfiConverterString.lower(err)
@@ -333,7 +391,7 @@ internal inline fun<T, reified E: Throwable> uniffiTraitInterfaceCallWithError(
 ) {
     try {
         writeReturn(makeCall())
-    } catch(e: kotlin.Exception) {
+    } catch(e: kotlin.Throwable) {
         if (e is E) {
             callStatus.code = UNIFFI_CALL_ERROR
             callStatus.error_buf = lowerError(e)
@@ -1479,841 +1537,842 @@ internal object UniffiLib {
 
     init {
         Native.register(UniffiLib::class.java, findLibraryName(componentName = "peppy_mobile_bindings"))
+        uniffiEnsureInitialized()
         
     }
 
     internal fun ensureInitialized() = Unit
-    external fun uniffi_peppy_mobile_bindings_fn_clone_nativeclient(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_clone_nativeclient(`handle`: Long,uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_peppy_mobile_bindings_fn_free_nativeclient(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_free_nativeclient(`handle`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_ack_outbox(`ptr`: Long,`envelopeId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_ack_outbox(`ptr`: Long,`envelopeId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_ack_sms_scan_exhausted(`ptr`: Long,`sourceGeneration`: RustBuffer.ByValue,`providerScope`: RustBuffer.ByValue,`imported`: Byte,`frozenUpperBound`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_ack_sms_scan_exhausted(`ptr`: Long,`sourceGeneration`: RustBuffer.ByValue,`providerScope`: RustBuffer.ByValue,`imported`: Byte,`frozenUpperBound`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_acknowledge_contact_photo_reclaim_json(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_acknowledge_contact_photo_reclaim_json(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_acknowledge_contact_photo_reference_json(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_acknowledge_contact_photo_reference_json(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_activate_verified_epoch(`ptr`: Long,`epoch`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_activate_verified_epoch(`ptr`: Long,`epoch`: Int,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_advance_mms_backfill_page(`ptr`: Long,`generation`: RustBuffer.ByValue,`scope`: RustBuffer.ByValue,`phase`: RustBuffer.ByValue,`providerId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_advance_mms_backfill_page(`ptr`: Long,`generation`: RustBuffer.ByValue,`scope`: RustBuffer.ByValue,`phase`: RustBuffer.ByValue,`providerId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_append_snapshot_manifest(`ptr`: Long,`generation`: Long,`entries`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_append_snapshot_manifest(`ptr`: Long,`generation`: Long,`entries`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_append_snapshot_raw_page(`ptr`: Long,`generation`: Long,`records`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_append_snapshot_raw_page(`ptr`: Long,`generation`: Long,`records`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_apply_attachment_retention_response(`ptr`: Long,`response`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_apply_attachment_retention_response(`ptr`: Long,`response`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_apply_pending(`ptr`: Long,`limit`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_apply_pending(`ptr`: Long,`limit`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_apply_phone_reads(`ptr`: Long,`candidates`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_apply_phone_reads(`ptr`: Long,`candidates`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Int
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_attachment_info(`ptr`: Long,`attachmentId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_attachment_info(`ptr`: Long,`attachmentId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_attachment_retention_preparation_pending(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_attachment_retention_preparation_pending(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_attachment_retention_protocol_enabled(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_attachment_retention_protocol_enabled(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_attachment_retention_ready(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_attachment_retention_ready(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_attachment_retention_state(`ptr`: Long,`attachmentId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_attachment_retention_state(`ptr`: Long,`attachmentId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_attachment_upload_retention(`ptr`: Long,`attachmentId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_attachment_upload_retention(`ptr`: Long,`attachmentId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_attachment_retention_use(`ptr`: Long,`attachmentId`: RustBuffer.ByValue,`kind`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_attachment_retention_use(`ptr`: Long,`attachmentId`: RustBuffer.ByValue,`kind`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_contact_scan(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_contact_scan(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_message_history_capture(`ptr`: Long,`providerGeneration`: RustBuffer.ByValue,`transport`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_message_history_capture(`ptr`: Long,`providerGeneration`: RustBuffer.ByValue,`transport`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_mms_acquisition(`ptr`: Long,`input`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_mms_acquisition(`ptr`: Long,`input`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_mms_acquisition_outcome(`ptr`: Long,`input`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_mms_acquisition_outcome(`ptr`: Long,`input`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_notification_mark_read(`ptr`: Long,`id`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_notification_mark_read(`ptr`: Long,`id`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_reaction_attempt(`ptr`: Long,`requestId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_reaction_attempt(`ptr`: Long,`requestId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_send_attempt(`ptr`: Long,`commandId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_send_attempt(`ptr`: Long,`commandId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_sender_unblock(`ptr`: Long,`requestId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_sender_unblock(`ptr`: Long,`requestId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_sms_provider_acquisition(`ptr`: Long,`input`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_sms_provider_acquisition(`ptr`: Long,`input`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_snapshot(`ptr`: Long,`highWater`: RustBuffer.ByValue,`recordCount`: Long,`purpose`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_snapshot(`ptr`: Long,`highWater`: RustBuffer.ByValue,`recordCount`: Long,`purpose`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_snapshot_with_compaction(`ptr`: Long,`highWater`: RustBuffer.ByValue,`recordCount`: Long,`purpose`: RustBuffer.ByValue,`serverCompactionGeneration`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_snapshot_with_compaction(`ptr`: Long,`highWater`: RustBuffer.ByValue,`recordCount`: Long,`purpose`: RustBuffer.ByValue,`serverCompactionGeneration`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_snapshot_with_manifest(`ptr`: Long,`highWater`: RustBuffer.ByValue,`recordCount`: Long,`serverCompactionGeneration`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_snapshot_with_manifest(`ptr`: Long,`highWater`: RustBuffer.ByValue,`recordCount`: Long,`serverCompactionGeneration`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_capture_contact_book(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_capture_contact_book(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_capture_incoming(`ptr`: Long,`sms`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_capture_incoming(`ptr`: Long,`sms`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_capture_incoming_timed(`ptr`: Long,`sms`: RustBuffer.ByValue,`smscAtMs`: RustBuffer.ByValue,`receivedAtMs`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_capture_incoming_timed(`ptr`: Long,`sms`: RustBuffer.ByValue,`smscAtMs`: RustBuffer.ByValue,`receivedAtMs`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_capture_notification(`ptr`: Long,`input`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_capture_notification(`ptr`: Long,`input`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_capture_platform_contacts_json(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_capture_platform_contacts_json(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_carrier_send_body(`ptr`: Long,`commandId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_carrier_send_body(`ptr`: Long,`commandId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_cleanup_uploaded_gateway_mms_ciphertext(`ptr`: Long,`limit`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_cleanup_uploaded_gateway_mms_ciphertext(`ptr`: Long,`limit`: Int,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_commit_mms_live_gap_page(`ptr`: Long,`generation`: RustBuffer.ByValue,`scope`: RustBuffer.ByValue,`token`: RustBuffer.ByValue,`expectedCursor`: RustBuffer.ByValue,`lastDurableId`: RustBuffer.ByValue,`exhausted`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_commit_mms_live_gap_page(`ptr`: Long,`generation`: RustBuffer.ByValue,`scope`: RustBuffer.ByValue,`token`: RustBuffer.ByValue,`expectedCursor`: RustBuffer.ByValue,`lastDurableId`: RustBuffer.ByValue,`exhausted`: Byte,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_commit_mms_provider_rescan_page(`ptr`: Long,`generation`: RustBuffer.ByValue,`scope`: RustBuffer.ByValue,`token`: RustBuffer.ByValue,`expectedCursor`: RustBuffer.ByValue,`lastDurableId`: RustBuffer.ByValue,`exhausted`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_commit_mms_provider_rescan_page(`ptr`: Long,`generation`: RustBuffer.ByValue,`scope`: RustBuffer.ByValue,`token`: RustBuffer.ByValue,`expectedCursor`: RustBuffer.ByValue,`lastDurableId`: RustBuffer.ByValue,`exhausted`: Byte,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_commit_sms_live_gap_page(`ptr`: Long,`sourceGeneration`: RustBuffer.ByValue,`providerScope`: RustBuffer.ByValue,`token`: RustBuffer.ByValue,`expectedCursor`: RustBuffer.ByValue,`lastDurableId`: RustBuffer.ByValue,`exhausted`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_commit_sms_live_gap_page(`ptr`: Long,`sourceGeneration`: RustBuffer.ByValue,`providerScope`: RustBuffer.ByValue,`token`: RustBuffer.ByValue,`expectedCursor`: RustBuffer.ByValue,`lastDurableId`: RustBuffer.ByValue,`exhausted`: Byte,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_compaction_backfill_step_json(`ptr`: Long,`limit`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_compaction_backfill_step_json(`ptr`: Long,`limit`: Int,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_complete_mms_acquisition(`ptr`: Long,`id`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_complete_mms_acquisition(`ptr`: Long,`id`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_complete_notification_dismissal(`ptr`: Long,`id`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_complete_notification_dismissal(`ptr`: Long,`id`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_complete_phone_read_effects(`ptr`: Long,`messageIds`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_complete_phone_read_effects(`ptr`: Long,`messageIds`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_complete_sender_unblock(`ptr`: Long,`requestId`: RustBuffer.ByValue,`outcome`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_complete_sender_unblock(`ptr`: Long,`requestId`: RustBuffer.ByValue,`outcome`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_complete_sms_acquisition(`ptr`: Long,`id`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_complete_sms_acquisition(`ptr`: Long,`id`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_complete_sms_reconciliation(`ptr`: Long,`sourceGeneration`: RustBuffer.ByValue,`providerScope`: RustBuffer.ByValue,`upperBound`: RustBuffer.ByValue,`cursor`: RustBuffer.ByValue,`exhausted`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_complete_sms_reconciliation(`ptr`: Long,`sourceGeneration`: RustBuffer.ByValue,`providerScope`: RustBuffer.ByValue,`upperBound`: RustBuffer.ByValue,`cursor`: RustBuffer.ByValue,`exhausted`: Byte,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_compose_drafts(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_compose_drafts(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_configure_attachment_retention_protocol(`ptr`: Long,`enabled`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_configure_attachment_retention_protocol(`ptr`: Long,`enabled`: Byte,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_consume_phone_read_effects(`ptr`: Long,`messageIds`: RustBuffer.ByValue,`rows`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_consume_phone_read_effects(`ptr`: Long,`messageIds`: RustBuffer.ByValue,`rows`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): Int
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_contact_apply_evidence_json(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_contact_apply_evidence_json(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_contact_approval_json(`ptr`: Long,`input`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_contact_approval_json(`ptr`: Long,`input`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_contact_book_selection(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_contact_book_selection(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_contact_book_view(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_contact_book_view(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_contact_photo_transfer_state_json(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_contact_photo_transfer_state_json(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_contact_repair_required(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_contact_repair_required(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_contact_scan_state_json(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_contact_scan_state_json(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_contact_settings_json(`ptr`: Long,`input`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_contact_settings_json(`ptr`: Long,`input`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_contact_source_context_json(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_contact_source_context_json(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_contact_sync_readiness_json(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_contact_sync_readiness_json(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_contact_sync_request_status(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_contact_sync_request_status(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_create_compose_draft(`ptr`: Long,`conversationId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_create_compose_draft(`ptr`: Long,`conversationId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_disable_live_typing(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_disable_live_typing(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_discard_unreferenced_attachment(`ptr`: Long,`attachmentId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_discard_unreferenced_attachment(`ptr`: Long,`attachmentId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_dismiss_notification(`ptr`: Long,`target`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_dismiss_notification(`ptr`: Long,`target`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_dispose(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_dispose(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_drain_message_history_capture_results(`ptr`: Long,`providerGeneration`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_drain_message_history_capture_results(`ptr`: Long,`providerGeneration`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_enable_deferred_gateway_media(`ptr`: Long,`wifiConnected`: Byte,`mediaWifiOnly`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_enable_deferred_gateway_media(`ptr`: Long,`wifiConnected`: Byte,`mediaWifiOnly`: Byte,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_enable_live_typing(`ptr`: Long,`context`: RustBuffer.ByValue,`clock`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_enable_live_typing(`ptr`: Long,`context`: RustBuffer.ByValue,`clock`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_evict_attachment_ciphertext(`ptr`: Long,`attachmentId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_evict_attachment_ciphertext(`ptr`: Long,`attachmentId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_export_native_key_cache_for_native_storage(`ptr`: Long,`epoch`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_export_native_key_cache_for_native_storage(`ptr`: Long,`epoch`: Int,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_finish_contact_scan(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_finish_contact_scan(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_finish_message_history_capture(`ptr`: Long,`input`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_finish_message_history_capture(`ptr`: Long,`input`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_finish_mms_backfill_phase(`ptr`: Long,`generation`: RustBuffer.ByValue,`scope`: RustBuffer.ByValue,`phase`: RustBuffer.ByValue,`bound`: RustBuffer.ByValue,`exhausted`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_finish_mms_backfill_phase(`ptr`: Long,`generation`: RustBuffer.ByValue,`scope`: RustBuffer.ByValue,`phase`: RustBuffer.ByValue,`bound`: RustBuffer.ByValue,`exhausted`: Byte,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_finish_snapshot(`ptr`: Long,`generation`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_finish_snapshot(`ptr`: Long,`generation`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_forget_contact_book(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_forget_contact_book(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_capabilities(`ptr`: Long,`platform`: RustBuffer.ByValue,`facts`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_capabilities(`ptr`: Long,`platform`: RustBuffer.ByValue,`facts`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_policy_decision(`ptr`: Long,`platform`: RustBuffer.ByValue,`facts`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_policy_decision(`ptr`: Long,`platform`: RustBuffer.ByValue,`facts`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_settings(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_settings(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_history_import_gate_open(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_history_import_gate_open(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_import_native_key_cache_from_native_storage(`ptr`: Long,`bytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_import_native_key_cache_from_native_storage(`ptr`: Long,`bytes`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_ingest_raw(`ptr`: Long,`envelopeJson`: RustBuffer.ByValue,`cursor`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_ingest_raw(`ptr`: Long,`envelopeJson`: RustBuffer.ByValue,`cursor`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_ingest_rcs_message_reactions(`ptr`: Long,`googleConversationId`: RustBuffer.ByValue,`googleMessageId`: RustBuffer.ByValue,`reactions`: RustBuffer.ByValue,`observedAtMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_ingest_rcs_message_reactions(`ptr`: Long,`googleConversationId`: RustBuffer.ByValue,`googleMessageId`: RustBuffer.ByValue,`reactions`: RustBuffer.ByValue,`observedAtMs`: Long,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_initial_replay_caught_up(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_initial_replay_caught_up(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_install_downloaded_attachment(`ptr`: Long,`attachmentId`: RustBuffer.ByValue,`downloadedPath`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_install_downloaded_attachment(`ptr`: Long,`attachmentId`: RustBuffer.ByValue,`downloadedPath`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_interrupted_sender_unblocks(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_interrupted_sender_unblocks(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_invalidate_attachment_retention_reconciliation(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_invalidate_attachment_retention_reconciliation(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_list_contact_books_json(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_list_contact_books_json(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_list_contact_requests_json(`ptr`: Long,`input`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_list_contact_requests_json(`ptr`: Long,`input`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_list_conversations(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_list_conversations(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_list_restorable_contacts_json(`ptr`: Long,`input`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_list_restorable_contacts_json(`ptr`: Long,`input`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_live_typing_counters(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_live_typing_counters(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_mark_attachment_retention_reconciled(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_mark_attachment_retention_reconciled(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_mark_attachment_uploaded(`ptr`: Long,`attachmentId`: RustBuffer.ByValue,`remoteObjectId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_mark_attachment_uploaded(`ptr`: Long,`attachmentId`: RustBuffer.ByValue,`remoteObjectId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_mark_notifications_seen(`ptr`: Long,`targets`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_mark_notifications_seen(`ptr`: Long,`targets`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_mark_seen(`ptr`: Long,`messageId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_mark_seen(`ptr`: Long,`messageId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_message_send_cancellation(`ptr`: Long,`messageId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_message_send_cancellation(`ptr`: Long,`messageId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_messages(`ptr`: Long,`conversationId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_messages(`ptr`: Long,`conversationId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_migrate_mms_backfill_state(`ptr`: Long,`generation`: RustBuffer.ByValue,`scope`: RustBuffer.ByValue,`legacy`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_migrate_mms_backfill_state(`ptr`: Long,`generation`: RustBuffer.ByValue,`scope`: RustBuffer.ByValue,`legacy`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_mms_acquisition_parts(`ptr`: Long,`id`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_mms_acquisition_parts(`ptr`: Long,`id`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_mms_acquisitions(`ptr`: Long,`limit`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_mms_acquisitions(`ptr`: Long,`limit`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_mms_backfill_due_rechecks(`ptr`: Long,`generation`: RustBuffer.ByValue,`scope`: RustBuffer.ByValue,`nowMs`: Long,`conditions`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_mms_backfill_due_rechecks(`ptr`: Long,`generation`: RustBuffer.ByValue,`scope`: RustBuffer.ByValue,`nowMs`: Long,`conditions`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_mms_backfill_recheck_requests(`ptr`: Long,`generation`: RustBuffer.ByValue,`scope`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_mms_backfill_recheck_requests(`ptr`: Long,`generation`: RustBuffer.ByValue,`scope`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_mms_backfill_status(`ptr`: Long,`generation`: RustBuffer.ByValue,`scope`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_mms_backfill_status(`ptr`: Long,`generation`: RustBuffer.ByValue,`scope`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_mms_content_version(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_mms_content_version(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Int
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_mms_own_address(`ptr`: Long,`subscriptionId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_mms_own_address(`ptr`: Long,`subscriptionId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_mms_pending_media_bytes(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_mms_pending_media_bytes(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_mms_reply_context(`ptr`: Long,`conversationId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_mms_reply_context(`ptr`: Long,`conversationId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_mms_scan_checkpoint(`ptr`: Long,`sourceGeneration`: RustBuffer.ByValue,`subscriptionId`: RustBuffer.ByValue,`imported`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_mms_scan_checkpoint(`ptr`: Long,`sourceGeneration`: RustBuffer.ByValue,`subscriptionId`: RustBuffer.ByValue,`imported`: Byte,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_native_cipher_file_for_upload(`ptr`: Long,`attachmentId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_native_cipher_file_for_upload(`ptr`: Long,`attachmentId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_next_contact_apply_permit(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_next_contact_apply_permit(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_notification_snapshot(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_notification_snapshot(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_notification_source_device_id(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_notification_source_device_id(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_observe_contact_scan(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_observe_contact_scan(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_observe_server_high_water(`ptr`: Long,`highWaterCursor`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_observe_server_high_water(`ptr`: Long,`highWaterCursor`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_open_history_import_gate(`ptr`: Long,`reason`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_open_history_import_gate(`ptr`: Long,`reason`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_open_native_plaintext_file(`ptr`: Long,`attachmentId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_open_native_plaintext_file(`ptr`: Long,`attachmentId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_open_typing_signal_v2(`ptr`: Long,`frameJson`: RustBuffer.ByValue,`clock`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_open_typing_signal_v2(`ptr`: Long,`frameJson`: RustBuffer.ByValue,`clock`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pause_mms_backfill_for_local_capacity(`ptr`: Long,`generation`: RustBuffer.ByValue,`scope`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pause_mms_backfill_for_local_capacity(`ptr`: Long,`generation`: RustBuffer.ByValue,`scope`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_attachment_retention_operations(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_attachment_retention_operations(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_command_attachment_count(`ptr`: Long,`commandId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_command_attachment_count(`ptr`: Long,`commandId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_commands(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_commands(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_contact_sync_scans(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_contact_sync_scans(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_downloads(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_downloads(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_gateway_media_downloads(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_gateway_media_downloads(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_gateway_media_uploads(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_gateway_media_uploads(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_message_history_capture_requests(`ptr`: Long,`providerGeneration`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_message_history_capture_requests(`ptr`: Long,`providerGeneration`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_notification_dismissals(`ptr`: Long,`limit`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_notification_dismissals(`ptr`: Long,`limit`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_notification_mark_reads(`ptr`: Long,`nowMs`: Long,`limit`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_notification_mark_reads(`ptr`: Long,`nowMs`: Long,`limit`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_outbox_json(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_outbox_json(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_outbox_json_batch(`ptr`: Long,`limit`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_outbox_json_batch(`ptr`: Long,`limit`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_phone_read_effects(`ptr`: Long,`nowMs`: Long,`limit`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_phone_read_effects(`ptr`: Long,`nowMs`: Long,`limit`: Int,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_reaction_jobs(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_reaction_jobs(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_sender_unblocks(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_sender_unblocks(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_uploads(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_uploads(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_phone_read_candidates(`ptr`: Long,`transport`: RustBuffer.ByValue,`sourceGeneration`: RustBuffer.ByValue,`afterOrder`: Long,`limit`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_phone_read_candidates(`ptr`: Long,`transport`: RustBuffer.ByValue,`sourceGeneration`: RustBuffer.ByValue,`afterOrder`: Long,`limit`: Int,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_plan_mms_backfill_scans(`ptr`: Long,`generation`: RustBuffer.ByValue,`scope`: RustBuffer.ByValue,`observedMaxId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_plan_mms_backfill_scans(`ptr`: Long,`generation`: RustBuffer.ByValue,`scope`: RustBuffer.ByValue,`observedMaxId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_plan_sms_reconciliation(`ptr`: Long,`sourceGeneration`: RustBuffer.ByValue,`providerScope`: RustBuffer.ByValue,`observedHighWater`: RustBuffer.ByValue,`liveAnchorFingerprint`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_plan_sms_reconciliation(`ptr`: Long,`sourceGeneration`: RustBuffer.ByValue,`providerScope`: RustBuffer.ByValue,`observedHighWater`: RustBuffer.ByValue,`liveAnchorFingerprint`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_plan_sms_scans(`ptr`: Long,`sourceGeneration`: RustBuffer.ByValue,`providerScope`: RustBuffer.ByValue,`observedHighWater`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_plan_sms_scans(`ptr`: Long,`sourceGeneration`: RustBuffer.ByValue,`providerScope`: RustBuffer.ByValue,`observedHighWater`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_plan_sms_scans_with_history_conditions(`ptr`: Long,`sourceGeneration`: RustBuffer.ByValue,`providerScope`: RustBuffer.ByValue,`observedHighWater`: RustBuffer.ByValue,`conditions`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_plan_sms_scans_with_history_conditions(`ptr`: Long,`sourceGeneration`: RustBuffer.ByValue,`providerScope`: RustBuffer.ByValue,`observedHighWater`: RustBuffer.ByValue,`conditions`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_prepare_attachment(`ptr`: Long,`sourcePath`: RustBuffer.ByValue,`mediaType`: RustBuffer.ByValue,`displayName`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_prepare_attachment(`ptr`: Long,`sourcePath`: RustBuffer.ByValue,`mediaType`: RustBuffer.ByValue,`displayName`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_prepare_attachment_retention_operations(`ptr`: Long,`limit`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_prepare_attachment_retention_operations(`ptr`: Long,`limit`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_prepare_contact_photo(`ptr`: Long,`path`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_prepare_contact_photo(`ptr`: Long,`path`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_process_pending_send_cancellations(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_process_pending_send_cancellations(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_publish_message_history_capture_source(`ptr`: Long,`facts`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_publish_message_history_capture_source(`ptr`: Long,`facts`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_publish_notification_dismissal_status(`ptr`: Long,`platform`: RustBuffer.ByValue,`facts`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_publish_notification_dismissal_status(`ptr`: Long,`platform`: RustBuffer.ByValue,`facts`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_publish_reaction_capability(`ptr`: Long,`supported`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_publish_reaction_capability(`ptr`: Long,`supported`: Byte,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_publish_send_cancellation_capability(`ptr`: Long,`supported`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_publish_send_cancellation_capability(`ptr`: Long,`supported`: Byte,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_publish_sender_blocklist(`ptr`: Long,`numbers`: RustBuffer.ByValue,`canUnblock`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_publish_sender_blocklist(`ptr`: Long,`numbers`: RustBuffer.ByValue,`canUnblock`: Byte,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_rcs_eligibility_projection(`ptr`: Long,`conversationId`: RustBuffer.ByValue,`gatewayDeviceId`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_rcs_eligibility_projection(`ptr`: Long,`conversationId`: RustBuffer.ByValue,`gatewayDeviceId`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_rcs_gateway_supported(`ptr`: Long,`gatewayDeviceId`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_rcs_gateway_supported(`ptr`: Long,`gatewayDeviceId`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_rcs_link_status(`ptr`: Long,`gatewayDeviceId`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_rcs_link_status(`ptr`: Long,`gatewayDeviceId`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_receive_cursor(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_receive_cursor(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_reconcile_contact_apply(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_reconcile_contact_apply(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_reconcile_provider_archive(`ptr`: Long,`archivedThreadIds`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_reconcile_provider_archive(`ptr`: Long,`archivedThreadIds`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Int
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_record_gateway_media_failure(`ptr`: Long,`attachmentId`: RustBuffer.ByValue,`reason`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_record_gateway_media_failure(`ptr`: Long,`attachmentId`: RustBuffer.ByValue,`reason`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_record_mms_backfill_recheck_outcome(`ptr`: Long,`acquisitionId`: RustBuffer.ByValue,`nowMs`: Long,`outcome`: RustBuffer.ByValue,`conditions`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_record_mms_backfill_recheck_outcome(`ptr`: Long,`acquisitionId`: RustBuffer.ByValue,`nowMs`: Long,`outcome`: RustBuffer.ByValue,`conditions`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_record_rcs_link_lifecycle(`ptr`: Long,`state`: RustBuffer.ByValue,`availability`: Byte,`health`: Byte,`phoneResponsive`: Byte,`observedAtMs`: Long,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_record_rcs_link_lifecycle(`ptr`: Long,`state`: RustBuffer.ByValue,`availability`: Byte,`health`: Byte,`phoneResponsive`: Byte,`observedAtMs`: Long,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_record_reaction_outcome(`ptr`: Long,`requestId`: RustBuffer.ByValue,`outcome`: RustBuffer.ByValue,`reason`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_record_reaction_outcome(`ptr`: Long,`requestId`: RustBuffer.ByValue,`outcome`: RustBuffer.ByValue,`reason`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_record_recovery_snapshot_capacity(`ptr`: Long,`highWaterCursor`: RustBuffer.ByValue,`recordCount`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_record_recovery_snapshot_capacity(`ptr`: Long,`highWaterCursor`: RustBuffer.ByValue,`recordCount`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_record_send_result(`ptr`: Long,`commandId`: RustBuffer.ByValue,`result`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_record_send_result(`ptr`: Long,`commandId`: RustBuffer.ByValue,`result`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_register_device_hint(`ptr`: Long,`platform`: RustBuffer.ByValue,`hint`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_register_device_hint(`ptr`: Long,`platform`: RustBuffer.ByValue,`hint`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_register_no_device_hint(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_register_no_device_hint(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_remove_notification(`ptr`: Long,`notificationKey`: RustBuffer.ByValue,`instance`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_remove_notification(`ptr`: Long,`notificationKey`: RustBuffer.ByValue,`instance`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_remove_notification_if_current_instance(`ptr`: Long,`notificationKey`: RustBuffer.ByValue,`instance`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_remove_notification_if_current_instance(`ptr`: Long,`notificationKey`: RustBuffer.ByValue,`instance`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_report_attachment_removed_by_storage_policy(`ptr`: Long,`attachmentId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_report_attachment_removed_by_storage_policy(`ptr`: Long,`attachmentId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_report_contact_sync_blocked(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_report_contact_sync_blocked(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_report_mms_backfill_remote_capacity(`ptr`: Long,`generation`: RustBuffer.ByValue,`scope`: RustBuffer.ByValue,`hasCapacity`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_report_mms_backfill_remote_capacity(`ptr`: Long,`generation`: RustBuffer.ByValue,`scope`: RustBuffer.ByValue,`hasCapacity`: Byte,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_report_mms_backfill_vault_quota_exceeded(`ptr`: Long,`generation`: RustBuffer.ByValue,`scope`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_report_mms_backfill_vault_quota_exceeded(`ptr`: Long,`generation`: RustBuffer.ByValue,`scope`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_request_attachment_download(`ptr`: Long,`attachmentId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_request_attachment_download(`ptr`: Long,`attachmentId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_request_attachment_retention_release(`ptr`: Long,`useId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_request_attachment_retention_release(`ptr`: Long,`useId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_request_contact_edit(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_request_contact_edit(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_request_contact_repair(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_request_contact_repair(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_request_contact_sync(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_request_contact_sync(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_request_mms_provider_rescan(`ptr`: Long,`generation`: RustBuffer.ByValue,`scope`: RustBuffer.ByValue,`observedMaxId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_request_mms_provider_rescan(`ptr`: Long,`generation`: RustBuffer.ByValue,`scope`: RustBuffer.ByValue,`observedMaxId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_request_mms_recheck(`ptr`: Long,`generation`: RustBuffer.ByValue,`scope`: RustBuffer.ByValue,`limit`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_request_mms_recheck(`ptr`: Long,`generation`: RustBuffer.ByValue,`scope`: RustBuffer.ByValue,`limit`: Long,uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_request_send_cancellation(`ptr`: Long,`messageId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_request_send_cancellation(`ptr`: Long,`messageId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_restore_contact_json(`ptr`: Long,`input`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_restore_contact_json(`ptr`: Long,`input`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_retire_superseded_contact_books(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_retire_superseded_contact_books(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_retire_swallowed_commands(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_retire_swallowed_commands(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Int
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_retire_unattempted_commands_from_producers(`ptr`: Long,`producers`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_retire_unattempted_commands_from_producers(`ptr`: Long,`producers`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Int
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_save_compose_draft(`ptr`: Long,`draftId`: RustBuffer.ByValue,`expectedRevision`: Long,`update`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_save_compose_draft(`ptr`: Long,`draftId`: RustBuffer.ByValue,`expectedRevision`: Long,`update`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_seal_typing_signal_v2(`ptr`: Long,`conversationId`: RustBuffer.ByValue,`gatewayDeviceId`: RustBuffer.ByValue,`origin`: RustBuffer.ByValue,`participant`: RustBuffer.ByValue,`state`: RustBuffer.ByValue,`clock`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_seal_typing_signal_v2(`ptr`: Long,`conversationId`: RustBuffer.ByValue,`gatewayDeviceId`: RustBuffer.ByValue,`origin`: RustBuffer.ByValue,`participant`: RustBuffer.ByValue,`state`: RustBuffer.ByValue,`clock`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_send_compose_draft(`ptr`: Long,`draftId`: RustBuffer.ByValue,`expectedRevision`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_send_compose_draft(`ptr`: Long,`draftId`: RustBuffer.ByValue,`expectedRevision`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_send_compose_draft_checked_transport(`ptr`: Long,`draftId`: RustBuffer.ByValue,`expectedRevision`: Long,`expectedTransport`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_send_compose_draft_checked_transport(`ptr`: Long,`draftId`: RustBuffer.ByValue,`expectedRevision`: Long,`expectedTransport`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_server_compaction_supported(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_server_compaction_supported(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_app_muted(`ptr`: Long,`sourceDeviceId`: RustBuffer.ByValue,`packageName`: RustBuffer.ByValue,`appName`: RustBuffer.ByValue,`muted`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_app_muted(`ptr`: Long,`sourceDeviceId`: RustBuffer.ByValue,`packageName`: RustBuffer.ByValue,`appName`: RustBuffer.ByValue,`muted`: Byte,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_contact_scan_request_capability(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_contact_scan_request_capability(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_conversation_pinned(`ptr`: Long,`conversationId`: RustBuffer.ByValue,`pinned`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_conversation_pinned(`ptr`: Long,`conversationId`: RustBuffer.ByValue,`pinned`: Byte,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_epoch_anchor(`ptr`: Long,`floor`: Int,`fingerprint`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_epoch_anchor(`ptr`: Long,`floor`: Int,`fingerprint`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_gateway_settings(`ptr`: Long,`settings`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_gateway_settings(`ptr`: Long,`settings`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_mms_acquisition_part(`ptr`: Long,`id`: RustBuffer.ByValue,`providerPartId`: RustBuffer.ByValue,`attachmentId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_mms_acquisition_part(`ptr`: Long,`id`: RustBuffer.ByValue,`providerPartId`: RustBuffer.ByValue,`attachmentId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_mms_acquisition_part_metadata(`ptr`: Long,`id`: RustBuffer.ByValue,`providerPartId`: RustBuffer.ByValue,`width`: RustBuffer.ByValue,`height`: RustBuffer.ByValue,`durationMs`: RustBuffer.ByValue,`thumbnailAttachmentId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_mms_acquisition_part_metadata(`ptr`: Long,`id`: RustBuffer.ByValue,`providerPartId`: RustBuffer.ByValue,`width`: RustBuffer.ByValue,`height`: RustBuffer.ByValue,`durationMs`: RustBuffer.ByValue,`thumbnailAttachmentId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_mms_acquisition_part_preview_state(`ptr`: Long,`id`: RustBuffer.ByValue,`providerPartId`: RustBuffer.ByValue,`state`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_mms_acquisition_part_preview_state(`ptr`: Long,`id`: RustBuffer.ByValue,`providerPartId`: RustBuffer.ByValue,`state`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_mms_acquisition_state(`ptr`: Long,`id`: RustBuffer.ByValue,`state`: RustBuffer.ByValue,`reason`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_mms_acquisition_state(`ptr`: Long,`id`: RustBuffer.ByValue,`state`: RustBuffer.ByValue,`reason`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_mms_own_address(`ptr`: Long,`subscriptionId`: RustBuffer.ByValue,`address`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_mms_own_address(`ptr`: Long,`subscriptionId`: RustBuffer.ByValue,`address`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_mms_scan_checkpoint(`ptr`: Long,`sourceGeneration`: RustBuffer.ByValue,`subscriptionId`: RustBuffer.ByValue,`imported`: Byte,`providerMessageId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_mms_scan_checkpoint(`ptr`: Long,`sourceGeneration`: RustBuffer.ByValue,`subscriptionId`: RustBuffer.ByValue,`imported`: Byte,`providerMessageId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_server_compaction_state(`ptr`: Long,`supported`: Byte,`active`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_server_compaction_state(`ptr`: Long,`supported`: Byte,`active`: Byte,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_server_compaction_supported(`ptr`: Long,`supported`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_server_compaction_supported(`ptr`: Long,`supported`: Byte,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_server_origin_tags_supported(`ptr`: Long,`supported`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_server_origin_tags_supported(`ptr`: Long,`supported`: Byte,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_sms_acquisition_state(`ptr`: Long,`id`: RustBuffer.ByValue,`state`: RustBuffer.ByValue,`reason`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_sms_acquisition_state(`ptr`: Long,`id`: RustBuffer.ByValue,`state`: RustBuffer.ByValue,`reason`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_sms_pending_recheck_cursor(`ptr`: Long,`sourceGeneration`: RustBuffer.ByValue,`providerScope`: RustBuffer.ByValue,`imported`: Byte,`acquisitionId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_sms_pending_recheck_cursor(`ptr`: Long,`sourceGeneration`: RustBuffer.ByValue,`providerScope`: RustBuffer.ByValue,`imported`: Byte,`acquisitionId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_sms_provider_error(`ptr`: Long,`sourceGeneration`: RustBuffer.ByValue,`providerScope`: RustBuffer.ByValue,`providerError`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_sms_provider_error(`ptr`: Long,`sourceGeneration`: RustBuffer.ByValue,`providerScope`: RustBuffer.ByValue,`providerError`: Byte,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_sms_scan_checkpoint(`ptr`: Long,`sourceGeneration`: RustBuffer.ByValue,`subscriptionId`: RustBuffer.ByValue,`imported`: Byte,`providerMessageId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_sms_scan_checkpoint(`ptr`: Long,`sourceGeneration`: RustBuffer.ByValue,`subscriptionId`: RustBuffer.ByValue,`imported`: Byte,`providerMessageId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_typing_sharing(`ptr`: Long,`enabled`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_typing_sharing(`ptr`: Long,`enabled`: Byte,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_sms_acquisitions_after(`ptr`: Long,`afterId`: RustBuffer.ByValue,`limit`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_sms_acquisitions_after(`ptr`: Long,`afterId`: RustBuffer.ByValue,`limit`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_sms_history_status(`ptr`: Long,`sourceGeneration`: RustBuffer.ByValue,`providerScope`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_sms_history_status(`ptr`: Long,`sourceGeneration`: RustBuffer.ByValue,`providerScope`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_sms_provider_rows_seen(`ptr`: Long,`rows`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_sms_provider_rows_seen(`ptr`: Long,`rows`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_sms_scan_status(`ptr`: Long,`sourceGeneration`: RustBuffer.ByValue,`subscriptionId`: RustBuffer.ByValue,`imported`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_sms_scan_status(`ptr`: Long,`sourceGeneration`: RustBuffer.ByValue,`subscriptionId`: RustBuffer.ByValue,`imported`: Byte,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_snapshot_progress(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_snapshot_progress(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_snapshot_projection_status(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_snapshot_projection_status(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_swallowed_retirement_more_remains(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_swallowed_retirement_more_remains(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_unlock(`ptr`: Long,`profileJson`: RustBuffer.ByValue,`headerJson`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_unlock(`ptr`: Long,`profileJson`: RustBuffer.ByValue,`headerJson`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_mark_phone_rule_entry_opened(`ptr`: Long,`pluginId`: RustBuffer.ByValue,`writerDeviceId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_mark_phone_rule_entry_opened(`ptr`: Long,`pluginId`: RustBuffer.ByValue,`writerDeviceId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_phone_rules_fence_any(`ptr`: Long,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_phone_rules_fence_any(`ptr`: Long,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_phone_rules_overview(`ptr`: Long,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_phone_rules_overview(`ptr`: Long,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_publish_phone_rules_capability(`ptr`: Long,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_publish_phone_rules_capability(`ptr`: Long,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_run_phone_rules(`ptr`: Long,`nowMs`: Long,`utcOffsetMinutes`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_run_phone_rules(`ptr`: Long,`nowMs`: Long,`utcOffsetMinutes`: Int,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_phone_rule_entry_enabled(`ptr`: Long,`pluginId`: RustBuffer.ByValue,`writerDeviceId`: RustBuffer.ByValue,`enabled`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_phone_rule_entry_enabled(`ptr`: Long,`pluginId`: RustBuffer.ByValue,`writerDeviceId`: RustBuffer.ByValue,`enabled`: Byte,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_phone_rules_master_enabled(`ptr`: Long,`enabled`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_set_phone_rules_master_enabled(`ptr`: Long,`enabled`: Byte,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_take_phone_rules_notices(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_take_phone_rules_notices(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_demand_rcs_media_retry_for_attachment(`ptr`: Long,`messageId`: RustBuffer.ByValue,`attachmentIndex`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_demand_rcs_media_retry_for_attachment(`ptr`: Long,`messageId`: RustBuffer.ByValue,`attachmentIndex`: Int,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_admit_rcs_media_download(`ptr`: Long,`messageId`: RustBuffer.ByValue,`attachmentIndex`: Int,`availableBytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_admit_rcs_media_download(`ptr`: Long,`messageId`: RustBuffer.ByValue,`attachmentIndex`: Int,`availableBytes`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_apply_rcs_status_json(`ptr`: Long,`conversationId`: RustBuffer.ByValue,`ownershipGeneration`: Long,`statusJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_apply_rcs_status_json(`ptr`: Long,`conversationId`: RustBuffer.ByValue,`ownershipGeneration`: Long,`statusJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_begin_rcs_owner_unlink_cutover(`ptr`: Long,`conversationId`: RustBuffer.ByValue,`expectedOwnershipGeneration`: Long,`expectedLifecycleGeneration`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_begin_rcs_owner_unlink_cutover(`ptr`: Long,`conversationId`: RustBuffer.ByValue,`expectedOwnershipGeneration`: Long,`expectedLifecycleGeneration`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_begin_rcs_unlink_cutover_if_current(`ptr`: Long,`conversationId`: RustBuffer.ByValue,`expectedOwnershipGeneration`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_begin_rcs_unlink_cutover_if_current(`ptr`: Long,`conversationId`: RustBuffer.ByValue,`expectedOwnershipGeneration`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_claim_rcs_link_ownership_json(`ptr`: Long,`claimJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_claim_rcs_link_ownership_json(`ptr`: Long,`claimJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_clear_rcs_recovery_hint(`ptr`: Long,`conversationId`: RustBuffer.ByValue,`ownershipGeneration`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_clear_rcs_recovery_hint(`ptr`: Long,`conversationId`: RustBuffer.ByValue,`ownershipGeneration`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_complete_rcs_recovery(`ptr`: Long,`conversationId`: RustBuffer.ByValue,`ownershipGeneration`: Long,`targetMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_complete_rcs_recovery(`ptr`: Long,`conversationId`: RustBuffer.ByValue,`ownershipGeneration`: Long,`targetMs`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_finalize_rcs_media_download(`ptr`: Long,`messageId`: RustBuffer.ByValue,`attachmentIndex`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_finalize_rcs_media_download(`ptr`: Long,`messageId`: RustBuffer.ByValue,`attachmentIndex`: Int,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_import_rcs_media_download(`ptr`: Long,`messageId`: RustBuffer.ByValue,`attachmentIndex`: Int,`admissionToken`: RustBuffer.ByValue,`plaintextPath`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_import_rcs_media_download(`ptr`: Long,`messageId`: RustBuffer.ByValue,`attachmentIndex`: Int,`admissionToken`: RustBuffer.ByValue,`plaintextPath`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_ingest_go_rcs_record_json(`ptr`: Long,`conversationId`: RustBuffer.ByValue,`ownershipGeneration`: Long,`goRecordJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_ingest_go_rcs_record_json(`ptr`: Long,`conversationId`: RustBuffer.ByValue,`ownershipGeneration`: Long,`goRecordJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_ingest_rcs_projected_observation(`ptr`: Long,`conversationId`: RustBuffer.ByValue,`ownershipGeneration`: Long,`goRecordJson`: RustBuffer.ByValue,`provenance`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_ingest_rcs_projected_observation(`ptr`: Long,`conversationId`: RustBuffer.ByValue,`ownershipGeneration`: Long,`goRecordJson`: RustBuffer.ByValue,`provenance`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_invalidate_rcs_context_for_google_event(`ptr`: Long,`conversationId`: RustBuffer.ByValue,`googleConversationId`: RustBuffer.ByValue,`expected`: RustBuffer.ByValue,`eventAtMs`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_invalidate_rcs_context_for_google_event(`ptr`: Long,`conversationId`: RustBuffer.ByValue,`googleConversationId`: RustBuffer.ByValue,`expected`: RustBuffer.ByValue,`eventAtMs`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_mark_rcs_media_download_state(`ptr`: Long,`messageId`: RustBuffer.ByValue,`attachmentIndex`: Int,`state`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_mark_rcs_media_download_state(`ptr`: Long,`messageId`: RustBuffer.ByValue,`attachmentIndex`: Int,`state`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_pending_rcs_media_receive_tasks(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_pending_rcs_media_receive_tasks(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_rcs_cutover_alerts(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_rcs_cutover_alerts(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_rcs_link_lifecycle_generation(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_rcs_link_lifecycle_generation(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_rcs_link_owned_conversations(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_rcs_link_owned_conversations(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_rcs_owner_unlink_cutover_candidates(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_rcs_owner_unlink_cutover_candidates(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_rcs_receive_context(`ptr`: Long,`googleConversationId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_rcs_receive_context(`ptr`: Long,`googleConversationId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_rcs_unlink_cutover_generations(`ptr`: Long,`conversationId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_rcs_unlink_cutover_generations(`ptr`: Long,`conversationId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_record_rcs_provider_detector_json(`ptr`: Long,`conversationId`: RustBuffer.ByValue,`ownershipGeneration`: Long,`detectorJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_record_rcs_provider_detector_json(`ptr`: Long,`conversationId`: RustBuffer.ByValue,`ownershipGeneration`: Long,`detectorJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_record_rcs_recovery_progress(`ptr`: Long,`conversationId`: RustBuffer.ByValue,`ownershipGeneration`: Long,`targetMs`: Long,`cursor`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_record_rcs_recovery_progress(`ptr`: Long,`conversationId`: RustBuffer.ByValue,`ownershipGeneration`: Long,`targetMs`: Long,`cursor`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_route_rcs_provider_row_json(`ptr`: Long,`providerRowJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_route_rcs_provider_row_json(`ptr`: Long,`providerRowJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_export_vault_identity_recovery_key_for_native_storage(`ptr`: Long,`epoch`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_export_vault_identity_recovery_key_for_native_storage(`ptr`: Long,`epoch`: Int,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_adopt_vault_identity(`ptr`: Long,`statusJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_adopt_vault_identity(`ptr`: Long,`statusJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_begin_vault_identity_establishment(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_begin_vault_identity_establishment(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_commit_vault_identity_acceptance(`ptr`: Long,`operationId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_commit_vault_identity_acceptance(`ptr`: Long,`operationId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_confirm_vault_identity_pending_durable(`ptr`: Long,`operationId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_confirm_vault_identity_pending_durable(`ptr`: Long,`operationId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_restore_vault_identity_from_protected(`ptr`: Long,`bytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_restore_vault_identity_from_protected(`ptr`: Long,`bytes`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_vault_identity_readiness(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_vault_identity_readiness(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_vault_identity_snapshot(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_gateway_vault_identity_snapshot(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_import_vault_identity_recovery_key_from_native_storage(`ptr`: Long,`bytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_import_vault_identity_recovery_key_from_native_storage(`ptr`: Long,`bytes`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_clone_nativeplaintexthandle(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_clone_nativeplaintexthandle(`handle`: Long,uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_peppy_mobile_bindings_fn_free_nativeplaintexthandle(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_free_nativeplaintexthandle(`handle`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeplaintexthandle_dispose(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeplaintexthandle_dispose(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeplaintexthandle_native_plaintext_path(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeplaintexthandle_native_plaintext_path(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_clone_nativehostedloginattempt(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_clone_nativehostedloginattempt(`handle`: Long,uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_peppy_mobile_bindings_fn_free_nativehostedloginattempt(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_free_nativehostedloginattempt(`handle`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativehostedloginattempt_attempt_id(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativehostedloginattempt_attempt_id(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativehostedloginattempt_expires_in_seconds(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativehostedloginattempt_expires_in_seconds(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Int
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativehostedloginattempt_nonce(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativehostedloginattempt_nonce(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_clone_nativehostedprovisioning(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_clone_nativehostedprovisioning(`handle`: Long,uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_peppy_mobile_bindings_fn_free_nativehostedprovisioning(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_free_nativehostedprovisioning(`handle`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativehostedprovisioning_accept_grant(`ptr`: Long,`responseJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativehostedprovisioning_accept_grant(`ptr`: Long,`responseJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativehostedprovisioning_checkpoint(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativehostedprovisioning_checkpoint(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativehostedprovisioning_complete_request(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativehostedprovisioning_complete_request(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativehostedprovisioning_credential_json(`ptr`: Long,`completeResponseJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativehostedprovisioning_credential_json(`ptr`: Long,`completeResponseJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativehostedprovisioning_grant_request(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativehostedprovisioning_grant_request(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativehostedprovisioning_has_grant(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativehostedprovisioning_has_grant(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativehostedprovisioning_passphrase_matches(`ptr`: Long,`passphrase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativehostedprovisioning_passphrase_matches(`ptr`: Long,`passphrase`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativehostedprovisioning_view(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativehostedprovisioning_view(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_clone_nativehostedsession(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_clone_nativehostedsession(`handle`: Long,uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_peppy_mobile_bindings_fn_free_nativehostedsession(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_free_nativehostedsession(`handle`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativehostedsession_account_id(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativehostedsession_account_id(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativehostedsession_bearer_token(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativehostedsession_bearer_token(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativehostedsession_expires_in_seconds(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativehostedsession_expires_in_seconds(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Int
-    external fun uniffi_peppy_mobile_bindings_fn_clone_nativeenrollmentclient(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_clone_nativeenrollmentclient(`handle`: Long,uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_peppy_mobile_bindings_fn_free_nativeenrollmentclient(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_free_nativeenrollmentclient(`handle`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_accept_vault_request_created(`ptr`: Long,`json`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_accept_vault_request_created(`ptr`: Long,`json`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_approve_phone_invitation_request(`ptr`: Long,`statusJson`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_approve_phone_invitation_request(`ptr`: Long,`statusJson`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_begin_vault_request(`ptr`: Long,`origin`: RustBuffer.ByValue,`inviteToken`: RustBuffer.ByValue,`displayName`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_begin_vault_request(`ptr`: Long,`origin`: RustBuffer.ByValue,`inviteToken`: RustBuffer.ByValue,`displayName`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_cancel_phone_flow(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_cancel_phone_flow(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_checkpoint(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_checkpoint(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_claim_phone_invitation_request(`ptr`: Long,`qrJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_claim_phone_invitation_request(`ptr`: Long,`qrJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_clear_vault_request(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_clear_vault_request(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_complete_manual_challenge_request(`ptr`: Long,`challengeJson`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_complete_manual_challenge_request(`ptr`: Long,`challengeJson`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_confirm_phone_invitation_request(`ptr`: Long,`statusJson`: RustBuffer.ByValue,`sharedSecret`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_confirm_phone_invitation_request(`ptr`: Long,`statusJson`: RustBuffer.ByValue,`sharedSecret`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_consume_created_phone_invitation(`ptr`: Long,`createdJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_consume_created_phone_invitation(`ptr`: Long,`createdJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_consume_phone_claim(`ptr`: Long,`claimJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_consume_phone_claim(`ptr`: Long,`claimJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_create_owner_request(`ptr`: Long,`setupToken`: RustBuffer.ByValue,`username`: RustBuffer.ByValue,`adminPassword`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_create_owner_request(`ptr`: Long,`setupToken`: RustBuffer.ByValue,`username`: RustBuffer.ByValue,`adminPassword`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_create_phone_invitation_request(`ptr`: Long,`method`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_create_phone_invitation_request(`ptr`: Long,`method`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_create_vault_request(`ptr`: Long,`username`: RustBuffer.ByValue,`adminPassword`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_create_vault_request(`ptr`: Long,`username`: RustBuffer.ByValue,`adminPassword`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_finish_manual_admission(`ptr`: Long,`responseJson`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_finish_manual_admission(`ptr`: Long,`responseJson`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_finish_owner_admission(`ptr`: Long,`responseJson`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_finish_owner_admission(`ptr`: Long,`responseJson`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_finish_phone_admission(`ptr`: Long,`completeJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_finish_phone_admission(`ptr`: Long,`completeJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_has_prepared_owner_material(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_has_prepared_owner_material(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_manual_challenge_request(`ptr`: Long,`vaultId`: RustBuffer.ByValue,`vaultOwner`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_manual_challenge_request(`ptr`: Long,`vaultId`: RustBuffer.ByValue,`vaultOwner`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_parse_vault_request_status(`ptr`: Long,`json`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_parse_vault_request_status(`ptr`: Long,`json`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_pending_vault_request(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_pending_vault_request(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_phone_sas(`ptr`: Long,`statusJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_phone_sas(`ptr`: Long,`statusJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_phone_status_request(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_phone_status_request(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_vault_request_accepted(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_vault_request_accepted(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_vault_request_header(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_vault_request_header(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_approve_owner_computer_request(`ptr`: Long,`invitationId`: RustBuffer.ByValue,`promptDigest`: RustBuffer.ByValue,`codesMatch`: Byte,`vaultKeyPhrase`: RustBuffer.ByValue,`nativeClient`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_approve_owner_computer_request(`ptr`: Long,`invitationId`: RustBuffer.ByValue,`promptDigest`: RustBuffer.ByValue,`codesMatch`: Byte,`vaultKeyPhrase`: RustBuffer.ByValue,`nativeClient`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_cancel_owner_computer_flow(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_cancel_owner_computer_flow(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_configure_owner_computer_device(`ptr`: Long,`deviceId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_configure_owner_computer_device(`ptr`: Long,`deviceId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_consume_owner_computer_created(`ptr`: Long,`invitationId`: RustBuffer.ByValue,`promptDigest`: RustBuffer.ByValue,`createdJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_consume_owner_computer_created(`ptr`: Long,`invitationId`: RustBuffer.ByValue,`promptDigest`: RustBuffer.ByValue,`createdJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_owner_computer_create_request(`ptr`: Long,`qrJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_owner_computer_create_request(`ptr`: Long,`qrJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_owner_computer_view(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_owner_computer_view(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_owner_passphrase_matches(`ptr`: Long,`passphrase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_owner_passphrase_matches(`ptr`: Long,`passphrase`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_owner_phone_invitation_id(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_owner_phone_invitation_id(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_owner_phone_method(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_owner_phone_method(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_owner_phone_qr_payload(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_owner_phone_qr_payload(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_owner_phone_status(`ptr`: Long,`statusJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentclient_owner_phone_status(`ptr`: Long,`statusJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_clone_nativeenrollmentidentity(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_clone_nativeenrollmentidentity(`handle`: Long,uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_peppy_mobile_bindings_fn_free_nativeenrollmentidentity(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_free_nativeenrollmentidentity(`handle`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentidentity_activate_into(`ptr`: Long,`nativeClient`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentidentity_activate_into(`ptr`: Long,`nativeClient`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentidentity_credential_for_native_secure_store(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentidentity_credential_for_native_secure_store(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentidentity_metadata(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeenrollmentidentity_metadata(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_clone_nativercscommittedsend(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_clone_nativercscommittedsend(`handle`: Long,uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_peppy_mobile_bindings_fn_free_nativercscommittedsend(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_free_nativercscommittedsend(`handle`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativercscommittedsend_command_id(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativercscommittedsend_command_id(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativercscommittedsend_commit_json(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativercscommittedsend_commit_json(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativercscommittedsend_google_conversation_id(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativercscommittedsend_google_conversation_id(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativercscommittedsend_tmp_id(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativercscommittedsend_tmp_id(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_clone_nativercssendpreparation(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_clone_nativercssendpreparation(`handle`: Long,uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_peppy_mobile_bindings_fn_free_nativercssendpreparation(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_free_nativercssendpreparation(`handle`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativercssendpreparation_begin(`ptr`: Long,`observationJson`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativercssendpreparation_begin(`ptr`: Long,`observationJson`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativercssendpreparation_expected_member_digest(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativercssendpreparation_expected_member_digest(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_method_nativercssendpreparation_facts_json(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativercssendpreparation_facts_json(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_create_vault_material(`vaultId`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_create_vault_material(`vaultId`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_decrypt_rcs_attachment_to_file(`client`: Long,`attachmentId`: RustBuffer.ByValue,`destinationDir`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_decrypt_rcs_attachment_to_file(`client`: Long,`attachmentId`: RustBuffer.ByValue,`destinationDir`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_open_native_client(`config`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_open_native_client(`config`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_peppy_mobile_bindings_fn_func_account_access_from_response(`status`: Short,`body`: RustBuffer.ByValue,`nowUnix`: Long,`trustedOrigins`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_account_access_from_response(`status`: Short,`body`: RustBuffer.ByValue,`nowUnix`: Long,`trustedOrigins`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_account_access_request(uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_account_access_request(uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_is_account_policy_denial(`status`: Short,`body`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_is_account_policy_denial(`status`: Short,`body`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_func_attachment_retention_capability_request(`cleanupReady`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_attachment_retention_capability_request(`cleanupReady`: Byte,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_attachment_retention_prepare_limit_max(uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_attachment_retention_prepare_limit_max(uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_peppy_mobile_bindings_fn_func_attachment_retention_protocol_header(uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_attachment_retention_protocol_header(uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_attachment_retention_register_request(`operation`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_attachment_retention_register_request(`operation`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_attachment_retention_release_request(`operation`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_attachment_retention_release_request(`operation`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_attachment_retention_response_max_bytes(uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_attachment_retention_response_max_bytes(uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_peppy_mobile_bindings_fn_func_attachment_retention_response_read_limit_bytes(uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_attachment_retention_response_read_limit_bytes(uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_peppy_mobile_bindings_fn_func_attachment_retention_status_request(uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_attachment_retention_status_request(uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_classify_attachment_retention_error(`status`: Short,`responseJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_classify_attachment_retention_error(`status`: Short,`responseJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_classify_device_retention_availability(`status`: Short,`responseJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_classify_device_retention_availability(`status`: Short,`responseJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_parse_attachment_retention_response(`responseJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_parse_attachment_retention_response(`responseJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_parse_attachment_retention_status(`responseJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_parse_attachment_retention_status(`responseJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_generate_hosted_passphrase(uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_generate_hosted_passphrase(uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_hosted_login_request(`provider`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_hosted_login_request(`provider`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_hosted_passphrase_acceptable(`passphrase`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_hosted_passphrase_acceptable(`passphrase`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_func_hosted_session_request(`attemptId`: RustBuffer.ByValue,`idToken`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_hosted_session_request(`attemptId`: RustBuffer.ByValue,`idToken`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_hosted_wake_relay_url(`origin`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_hosted_wake_relay_url(`origin`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_parse_hosted_account(`json`: RustBuffer.ByValue,`expectedAccountId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_parse_hosted_account(`json`: RustBuffer.ByValue,`expectedAccountId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_parse_hosted_login_attempt(`json`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_parse_hosted_login_attempt(`json`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_peppy_mobile_bindings_fn_func_parse_hosted_session(`json`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_parse_hosted_session(`json`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_peppy_mobile_bindings_fn_func_parse_hosted_session_renewal(`json`: RustBuffer.ByValue,`expectedAccountId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_parse_hosted_session_renewal(`json`: RustBuffer.ByValue,`expectedAccountId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Int
-    external fun uniffi_peppy_mobile_bindings_fn_func_parse_play_billing_context(`json`: RustBuffer.ByValue,`expectedAccountId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_parse_play_billing_context(`json`: RustBuffer.ByValue,`expectedAccountId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_parse_play_billing_link_response(`json`: RustBuffer.ByValue,`expectedAccountId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_parse_play_billing_link_response(`json`: RustBuffer.ByValue,`expectedAccountId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_parse_push_config(`json`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_parse_push_config(`json`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_play_billing_context_path(uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_play_billing_context_path(uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_play_billing_link_path(uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_play_billing_link_path(uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_play_billing_link_request(`operationId`: RustBuffer.ByValue,`productId`: RustBuffer.ByValue,`purchaseToken`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_play_billing_link_request(`operationId`: RustBuffer.ByValue,`productId`: RustBuffer.ByValue,`purchaseToken`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_prepare_hosted_provisioning(`origin`: RustBuffer.ByValue,`accountId`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,`clientKind`: RustBuffer.ByValue,`deviceName`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_prepare_hosted_provisioning(`origin`: RustBuffer.ByValue,`accountId`: RustBuffer.ByValue,`passphrase`: RustBuffer.ByValue,`clientKind`: RustBuffer.ByValue,`deviceName`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_peppy_mobile_bindings_fn_func_restore_hosted_provisioning(`checkpointBytes`: RustBuffer.ByValue,`expectedOrigin`: RustBuffer.ByValue,`expectedAccountId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_restore_hosted_provisioning(`checkpointBytes`: RustBuffer.ByValue,`expectedOrigin`: RustBuffer.ByValue,`expectedAccountId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_peppy_mobile_bindings_fn_func_restore_hosted_provisioning_for_identity(`checkpointBytes`: RustBuffer.ByValue,`expectedOrigin`: RustBuffer.ByValue,`expectedVaultId`: RustBuffer.ByValue,`expectedDeviceId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_restore_hosted_provisioning_for_identity(`checkpointBytes`: RustBuffer.ByValue,`expectedOrigin`: RustBuffer.ByValue,`expectedVaultId`: RustBuffer.ByValue,`expectedDeviceId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_peppy_mobile_bindings_fn_func_vault_profile_fingerprint(`profileJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_vault_profile_fingerprint(`profileJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_new_native_enrollment_client(`origin`: RustBuffer.ByValue,`kind`: RustBuffer.ByValue,`deviceName`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_new_native_enrollment_client(`origin`: RustBuffer.ByValue,`kind`: RustBuffer.ByValue,`deviceName`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_peppy_mobile_bindings_fn_func_new_native_existing_owner_enrollment_client(`origin`: RustBuffer.ByValue,`kind`: RustBuffer.ByValue,`deviceName`: RustBuffer.ByValue,`profileJson`: RustBuffer.ByValue,`headerJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_new_native_existing_owner_enrollment_client(`origin`: RustBuffer.ByValue,`kind`: RustBuffer.ByValue,`deviceName`: RustBuffer.ByValue,`profileJson`: RustBuffer.ByValue,`headerJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_peppy_mobile_bindings_fn_func_parse_vault_invite_link(`link`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_parse_vault_invite_link(`link`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_restore_native_enrollment_client(`checkpoint`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_restore_native_enrollment_client(`checkpoint`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_peppy_mobile_bindings_fn_func_owner_phone_should_rotate(`stage`: RustBuffer.ByValue,`expiresInSeconds`: Int,`active`: RustBuffer.ByValue,`requested`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_owner_phone_should_rotate(`stage`: RustBuffer.ByValue,`expiresInSeconds`: Int,`active`: RustBuffer.ByValue,`requested`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_begin_rcs_group_create(`client`: Long,`conversationId`: RustBuffer.ByValue,`commandId`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_begin_rcs_group_create(`client`: Long,`conversationId`: RustBuffer.ByValue,`commandId`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_classify_rcs_target(`client`: Long,`conversationId`: RustBuffer.ByValue,`recipient`: RustBuffer.ByValue,`snapshotJson`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_classify_rcs_target(`client`: Long,`conversationId`: RustBuffer.ByValue,`recipient`: RustBuffer.ByValue,`snapshotJson`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_classify_rcs_target_verdict(`client`: Long,`conversationId`: RustBuffer.ByValue,`recipient`: RustBuffer.ByValue,`snapshotJson`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_classify_rcs_target_verdict(`client`: Long,`conversationId`: RustBuffer.ByValue,`recipient`: RustBuffer.ByValue,`snapshotJson`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_commit_rcs_group_create(`client`: Long,`commandId`: RustBuffer.ByValue,`resultJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_commit_rcs_group_create(`client`: Long,`commandId`: RustBuffer.ByValue,`resultJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_group_create_state(`client`: Long,`conversationId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_group_create_state(`client`: Long,`conversationId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_ingest_group_candidates(`client`: Long,`snapshotJson`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_ingest_group_candidates(`client`: Long,`snapshotJson`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_issue_rcs_media_permit(`client`: Long,`commandId`: RustBuffer.ByValue,`attachmentIndex`: Int,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_issue_rcs_media_permit(`client`: Long,`commandId`: RustBuffer.ByValue,`attachmentIndex`: Int,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_mark_rcs_media_reference_ready(`client`: Long,`commandId`: RustBuffer.ByValue,`attachmentIndex`: Int,`mediaRef`: RustBuffer.ByValue,`uploadedAtMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_mark_rcs_media_reference_ready(`client`: Long,`commandId`: RustBuffer.ByValue,`attachmentIndex`: Int,`mediaRef`: RustBuffer.ByValue,`uploadedAtMs`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_mark_rcs_media_uploading(`client`: Long,`commandId`: RustBuffer.ByValue,`attachmentIndex`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_mark_rcs_media_uploading(`client`: Long,`commandId`: RustBuffer.ByValue,`attachmentIndex`: Int,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_next_rcs_context_tuple(`client`: Long,`runtimeId`: RustBuffer.ByValue,`runGeneration`: Long,`streamEpoch`: Long,`pairingEvidenceId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_next_rcs_context_tuple(`client`: Long,`runtimeId`: RustBuffer.ByValue,`runGeneration`: Long,`streamEpoch`: Long,`pairingEvidenceId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_next_rcs_mapping_revision(`client`: Long,`conversationId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_next_rcs_mapping_revision(`client`: Long,`conversationId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_next_rcs_media_attachment(`client`: Long,`commandId`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_next_rcs_media_attachment(`client`: Long,`commandId`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_pending_group_carrier_route(`client`: Long,`subscriptionId`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_pending_group_carrier_route(`client`: Long,`subscriptionId`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_pending_native_rcs_commands(`client`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_pending_native_rcs_commands(`client`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_pending_rcs_media_commands(`client`: Long,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_pending_rcs_media_commands(`client`: Long,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_prepare_native_rcs_send(`client`: Long,`commandId`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_prepare_native_rcs_send(`client`: Long,`commandId`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_proved_group_member_digest(`client`: Long,`conversationId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_proved_group_member_digest(`client`: Long,`conversationId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_proved_group_member_revision(`client`: Long,`conversationId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_proved_group_member_revision(`client`: Long,`conversationId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_publish_rcs_eligibility(`client`: Long,`publications`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_publish_rcs_eligibility(`client`: Long,`publications`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): Int
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_record_rcs_explicit_unlink_completed(`client`: Long,`observedAtMs`: Long,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_record_rcs_explicit_unlink_completed(`client`: Long,`observedAtMs`: Long,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_record_rcs_media_commit(`client`: Long,`commandId`: RustBuffer.ByValue,`attachmentIndex`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_record_rcs_media_commit(`client`: Long,`commandId`: RustBuffer.ByValue,`attachmentIndex`: Int,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_record_rcs_media_outcome(`client`: Long,`commandId`: RustBuffer.ByValue,`attachmentIndex`: Int,`code`: RustBuffer.ByValue,`atMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_record_rcs_media_outcome(`client`: Long,`commandId`: RustBuffer.ByValue,`attachmentIndex`: Int,`code`: RustBuffer.ByValue,`atMs`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_record_rcs_outcome_unknown(`client`: Long,`commandId`: RustBuffer.ByValue,`tmpId`: RustBuffer.ByValue,`googleConversationId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_record_rcs_outcome_unknown(`client`: Long,`commandId`: RustBuffer.ByValue,`tmpId`: RustBuffer.ByValue,`googleConversationId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_record_rcs_pre_effect_refusal(`client`: Long,`commandId`: RustBuffer.ByValue,`tmpId`: RustBuffer.ByValue,`googleConversationId`: RustBuffer.ByValue,`membersChanged`: Byte,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_record_rcs_pre_effect_refusal(`client`: Long,`commandId`: RustBuffer.ByValue,`tmpId`: RustBuffer.ByValue,`googleConversationId`: RustBuffer.ByValue,`membersChanged`: Byte,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_record_rcs_submitted(`client`: Long,`commandId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_record_rcs_submitted(`client`: Long,`commandId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_record_rcs_transport_ack(`client`: Long,`commandId`: RustBuffer.ByValue,`ackAtMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_record_rcs_transport_ack(`client`: Long,`commandId`: RustBuffer.ByValue,`ackAtMs`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_resolve_rcs_bootstrap_conversations(`client`: Long,`candidatesJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_resolve_rcs_bootstrap_conversations(`client`: Long,`candidatesJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_settle_rcs_group_create(`client`: Long,`commandId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_settle_rcs_group_create(`client`: Long,`commandId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_verify_rcs_group_carrier_route(`client`: Long,`commandId`: RustBuffer.ByValue,`observationJson`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_verify_rcs_group_carrier_route(`client`: Long,`commandId`: RustBuffer.ByValue,`observationJson`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_verify_rcs_group_observation(`client`: Long,`observationJson`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_verify_rcs_group_observation(`client`: Long,`observationJson`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_verify_rcs_group_route(`client`: Long,`observationJson`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_verify_rcs_group_route(`client`: Long,`observationJson`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): Byte
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_verify_rcs_mapping(`client`: Long,`observationJson`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_verify_rcs_mapping(`client`: Long,`observationJson`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_verify_rcs_mapping_verdict(`client`: Long,`observationJson`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_verify_rcs_mapping_verdict(`client`: Long,`observationJson`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_verify_rcs_send_mapping_verdict(`client`: Long,`observationJson`: RustBuffer.ByValue,`commandId`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_verify_rcs_send_mapping_verdict(`client`: Long,`observationJson`: RustBuffer.ByValue,`commandId`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_peppy_mobile_bindings_fn_func_rcs_canonicalizer_revision(uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_rcs_canonicalizer_revision(uniffi_out_err: Pointer, 
     ): Int
-    external fun uniffi_peppy_mobile_bindings_fn_func_live_typing_cause_names(uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_peppy_mobile_bindings_fn_func_live_typing_cause_names(uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun ffi_peppy_mobile_bindings_rustbuffer_alloc(`size`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_peppy_mobile_bindings_rustbuffer_alloc(`size`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun ffi_peppy_mobile_bindings_rustbuffer_from_bytes(`bytes`: ForeignBytes.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_peppy_mobile_bindings_rustbuffer_from_bytes(`bytes`: ForeignBytes.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun ffi_peppy_mobile_bindings_rustbuffer_free(`buf`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_peppy_mobile_bindings_rustbuffer_free(`buf`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun ffi_peppy_mobile_bindings_rustbuffer_reserve(`buf`: RustBuffer.ByValue,`additional`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_peppy_mobile_bindings_rustbuffer_reserve(`buf`: RustBuffer.ByValue,`additional`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun ffi_peppy_mobile_bindings_rust_future_poll_u8(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -2321,7 +2380,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_peppy_mobile_bindings_rust_future_free_u8(`handle`: Long,
     ): Unit
-    external fun ffi_peppy_mobile_bindings_rust_future_complete_u8(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_peppy_mobile_bindings_rust_future_complete_u8(`handle`: Long,uniffi_out_err: Pointer, 
     ): Int
     external fun ffi_peppy_mobile_bindings_rust_future_poll_i8(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -2329,7 +2388,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_peppy_mobile_bindings_rust_future_free_i8(`handle`: Long,
     ): Unit
-    external fun ffi_peppy_mobile_bindings_rust_future_complete_i8(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_peppy_mobile_bindings_rust_future_complete_i8(`handle`: Long,uniffi_out_err: Pointer, 
     ): Byte
     external fun ffi_peppy_mobile_bindings_rust_future_poll_u16(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -2337,7 +2396,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_peppy_mobile_bindings_rust_future_free_u16(`handle`: Long,
     ): Unit
-    external fun ffi_peppy_mobile_bindings_rust_future_complete_u16(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_peppy_mobile_bindings_rust_future_complete_u16(`handle`: Long,uniffi_out_err: Pointer, 
     ): Int
     external fun ffi_peppy_mobile_bindings_rust_future_poll_i16(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -2345,7 +2404,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_peppy_mobile_bindings_rust_future_free_i16(`handle`: Long,
     ): Unit
-    external fun ffi_peppy_mobile_bindings_rust_future_complete_i16(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_peppy_mobile_bindings_rust_future_complete_i16(`handle`: Long,uniffi_out_err: Pointer, 
     ): Short
     external fun ffi_peppy_mobile_bindings_rust_future_poll_u32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -2353,7 +2412,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_peppy_mobile_bindings_rust_future_free_u32(`handle`: Long,
     ): Unit
-    external fun ffi_peppy_mobile_bindings_rust_future_complete_u32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_peppy_mobile_bindings_rust_future_complete_u32(`handle`: Long,uniffi_out_err: Pointer, 
     ): Int
     external fun ffi_peppy_mobile_bindings_rust_future_poll_i32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -2361,7 +2420,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_peppy_mobile_bindings_rust_future_free_i32(`handle`: Long,
     ): Unit
-    external fun ffi_peppy_mobile_bindings_rust_future_complete_i32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_peppy_mobile_bindings_rust_future_complete_i32(`handle`: Long,uniffi_out_err: Pointer, 
     ): Int
     external fun ffi_peppy_mobile_bindings_rust_future_poll_u64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -2369,7 +2428,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_peppy_mobile_bindings_rust_future_free_u64(`handle`: Long,
     ): Unit
-    external fun ffi_peppy_mobile_bindings_rust_future_complete_u64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_peppy_mobile_bindings_rust_future_complete_u64(`handle`: Long,uniffi_out_err: Pointer, 
     ): Long
     external fun ffi_peppy_mobile_bindings_rust_future_poll_i64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -2377,7 +2436,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_peppy_mobile_bindings_rust_future_free_i64(`handle`: Long,
     ): Unit
-    external fun ffi_peppy_mobile_bindings_rust_future_complete_i64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_peppy_mobile_bindings_rust_future_complete_i64(`handle`: Long,uniffi_out_err: Pointer, 
     ): Long
     external fun ffi_peppy_mobile_bindings_rust_future_poll_f32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -2385,7 +2444,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_peppy_mobile_bindings_rust_future_free_f32(`handle`: Long,
     ): Unit
-    external fun ffi_peppy_mobile_bindings_rust_future_complete_f32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_peppy_mobile_bindings_rust_future_complete_f32(`handle`: Long,uniffi_out_err: Pointer, 
     ): Float
     external fun ffi_peppy_mobile_bindings_rust_future_poll_f64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -2393,7 +2452,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_peppy_mobile_bindings_rust_future_free_f64(`handle`: Long,
     ): Unit
-    external fun ffi_peppy_mobile_bindings_rust_future_complete_f64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_peppy_mobile_bindings_rust_future_complete_f64(`handle`: Long,uniffi_out_err: Pointer, 
     ): Double
     external fun ffi_peppy_mobile_bindings_rust_future_poll_rust_buffer(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -2401,7 +2460,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_peppy_mobile_bindings_rust_future_free_rust_buffer(`handle`: Long,
     ): Unit
-    external fun ffi_peppy_mobile_bindings_rust_future_complete_rust_buffer(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_peppy_mobile_bindings_rust_future_complete_rust_buffer(`handle`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun ffi_peppy_mobile_bindings_rust_future_poll_void(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -2409,7 +2468,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_peppy_mobile_bindings_rust_future_free_void(`handle`: Long,
     ): Unit
-    external fun ffi_peppy_mobile_bindings_rust_future_complete_void(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun ffi_peppy_mobile_bindings_rust_future_complete_void(`handle`: Long,uniffi_out_err: Pointer, 
     ): Unit
 
         
@@ -2417,7 +2476,7 @@ internal object UniffiLib {
 
 private fun uniffiCheckContractApiVersion(lib: IntegrityCheckingUniffiLib) {
     // Get the bindings contract version from our ComponentInterface
-    val bindings_contract_version = 30
+    val bindings_contract_version = 33
     // Get the scaffolding contract version by calling the into the dylib
     val scaffolding_contract_version = lib.ffi_peppy_mobile_bindings_uniffi_contract_version()
     if (bindings_contract_version != scaffolding_contract_version) {
@@ -2426,1186 +2485,1186 @@ private fun uniffiCheckContractApiVersion(lib: IntegrityCheckingUniffiLib) {
 }
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_create_vault_material() and 0xFFFF) != 14347) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_create_vault_material() and 0xFFFF) != 32946) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_decrypt_rcs_attachment_to_file() and 0xFFFF) != 62292) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_decrypt_rcs_attachment_to_file() and 0xFFFF) != 29284) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_open_native_client() and 0xFFFF) != 13839) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_open_native_client() and 0xFFFF) != 8449) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_account_access_from_response() and 0xFFFF) != 39232) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_account_access_from_response() and 0xFFFF) != 16601) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_account_access_request() and 0xFFFF) != 58527) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_account_access_request() and 0xFFFF) != 11862) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_is_account_policy_denial() and 0xFFFF) != 10922) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_is_account_policy_denial() and 0xFFFF) != 47871) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_attachment_retention_capability_request() and 0xFFFF) != 23970) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_attachment_retention_capability_request() and 0xFFFF) != 64762) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_attachment_retention_prepare_limit_max() and 0xFFFF) != 51910) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_attachment_retention_prepare_limit_max() and 0xFFFF) != 58429) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_attachment_retention_protocol_header() and 0xFFFF) != 62707) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_attachment_retention_protocol_header() and 0xFFFF) != 18044) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_attachment_retention_register_request() and 0xFFFF) != 59154) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_attachment_retention_register_request() and 0xFFFF) != 4091) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_attachment_retention_release_request() and 0xFFFF) != 63955) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_attachment_retention_release_request() and 0xFFFF) != 52745) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_attachment_retention_response_max_bytes() and 0xFFFF) != 19422) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_attachment_retention_response_max_bytes() and 0xFFFF) != 49003) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_attachment_retention_response_read_limit_bytes() and 0xFFFF) != 62109) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_attachment_retention_response_read_limit_bytes() and 0xFFFF) != 21416) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_attachment_retention_status_request() and 0xFFFF) != 16652) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_attachment_retention_status_request() and 0xFFFF) != 26996) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_classify_attachment_retention_error() and 0xFFFF) != 9883) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_classify_attachment_retention_error() and 0xFFFF) != 30830) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_classify_device_retention_availability() and 0xFFFF) != 32113) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_classify_device_retention_availability() and 0xFFFF) != 37074) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_parse_attachment_retention_response() and 0xFFFF) != 15381) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_parse_attachment_retention_response() and 0xFFFF) != 31366) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_parse_attachment_retention_status() and 0xFFFF) != 57765) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_parse_attachment_retention_status() and 0xFFFF) != 48530) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_generate_hosted_passphrase() and 0xFFFF) != 10342) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_generate_hosted_passphrase() and 0xFFFF) != 39375) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_hosted_login_request() and 0xFFFF) != 15096) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_hosted_login_request() and 0xFFFF) != 25318) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_hosted_passphrase_acceptable() and 0xFFFF) != 65355) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_hosted_passphrase_acceptable() and 0xFFFF) != 3733) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_hosted_session_request() and 0xFFFF) != 59693) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_hosted_session_request() and 0xFFFF) != 9048) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_hosted_wake_relay_url() and 0xFFFF) != 42110) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_hosted_wake_relay_url() and 0xFFFF) != 43566) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_parse_hosted_account() and 0xFFFF) != 35553) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_parse_hosted_account() and 0xFFFF) != 59750) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_parse_hosted_login_attempt() and 0xFFFF) != 63378) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_parse_hosted_login_attempt() and 0xFFFF) != 10808) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_parse_hosted_session() and 0xFFFF) != 62352) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_parse_hosted_session() and 0xFFFF) != 40890) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_parse_hosted_session_renewal() and 0xFFFF) != 34969) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_parse_hosted_session_renewal() and 0xFFFF) != 49772) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_parse_play_billing_context() and 0xFFFF) != 14118) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_parse_play_billing_context() and 0xFFFF) != 29198) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_parse_play_billing_link_response() and 0xFFFF) != 20760) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_parse_play_billing_link_response() and 0xFFFF) != 23528) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_parse_push_config() and 0xFFFF) != 51462) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_parse_push_config() and 0xFFFF) != 2073) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_play_billing_context_path() and 0xFFFF) != 25374) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_play_billing_context_path() and 0xFFFF) != 56824) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_play_billing_link_path() and 0xFFFF) != 64957) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_play_billing_link_path() and 0xFFFF) != 22180) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_play_billing_link_request() and 0xFFFF) != 52286) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_play_billing_link_request() and 0xFFFF) != 40322) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_prepare_hosted_provisioning() and 0xFFFF) != 3935) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_prepare_hosted_provisioning() and 0xFFFF) != 26378) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_restore_hosted_provisioning() and 0xFFFF) != 44262) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_restore_hosted_provisioning() and 0xFFFF) != 12624) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_restore_hosted_provisioning_for_identity() and 0xFFFF) != 33969) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_restore_hosted_provisioning_for_identity() and 0xFFFF) != 36815) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_vault_profile_fingerprint() and 0xFFFF) != 3664) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_vault_profile_fingerprint() and 0xFFFF) != 29447) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_new_native_enrollment_client() and 0xFFFF) != 30121) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_new_native_enrollment_client() and 0xFFFF) != 50116) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_new_native_existing_owner_enrollment_client() and 0xFFFF) != 16192) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_new_native_existing_owner_enrollment_client() and 0xFFFF) != 6311) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_parse_vault_invite_link() and 0xFFFF) != 54424) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_parse_vault_invite_link() and 0xFFFF) != 28046) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_restore_native_enrollment_client() and 0xFFFF) != 36620) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_restore_native_enrollment_client() and 0xFFFF) != 62916) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_owner_phone_should_rotate() and 0xFFFF) != 43566) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_owner_phone_should_rotate() and 0xFFFF) != 31562) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_begin_rcs_group_create() and 0xFFFF) != 20642) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_begin_rcs_group_create() and 0xFFFF) != 42458) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_classify_rcs_target() and 0xFFFF) != 39946) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_classify_rcs_target() and 0xFFFF) != 58983) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_classify_rcs_target_verdict() and 0xFFFF) != 63312) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_classify_rcs_target_verdict() and 0xFFFF) != 44230) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_commit_rcs_group_create() and 0xFFFF) != 37187) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_commit_rcs_group_create() and 0xFFFF) != 8439) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_group_create_state() and 0xFFFF) != 11446) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_group_create_state() and 0xFFFF) != 41725) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_ingest_group_candidates() and 0xFFFF) != 56958) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_ingest_group_candidates() and 0xFFFF) != 15943) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_issue_rcs_media_permit() and 0xFFFF) != 1389) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_issue_rcs_media_permit() and 0xFFFF) != 13402) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_mark_rcs_media_reference_ready() and 0xFFFF) != 36987) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_mark_rcs_media_reference_ready() and 0xFFFF) != 20869) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_mark_rcs_media_uploading() and 0xFFFF) != 2782) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_mark_rcs_media_uploading() and 0xFFFF) != 20643) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_next_rcs_context_tuple() and 0xFFFF) != 10501) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_next_rcs_context_tuple() and 0xFFFF) != 18915) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_next_rcs_mapping_revision() and 0xFFFF) != 61152) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_next_rcs_mapping_revision() and 0xFFFF) != 8896) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_next_rcs_media_attachment() and 0xFFFF) != 39010) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_next_rcs_media_attachment() and 0xFFFF) != 8002) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_pending_group_carrier_route() and 0xFFFF) != 32315) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_pending_group_carrier_route() and 0xFFFF) != 63112) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_pending_native_rcs_commands() and 0xFFFF) != 31102) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_pending_native_rcs_commands() and 0xFFFF) != 59245) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_pending_rcs_media_commands() and 0xFFFF) != 24507) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_pending_rcs_media_commands() and 0xFFFF) != 17567) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_prepare_native_rcs_send() and 0xFFFF) != 22733) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_prepare_native_rcs_send() and 0xFFFF) != 18512) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_proved_group_member_digest() and 0xFFFF) != 51768) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_proved_group_member_digest() and 0xFFFF) != 10269) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_proved_group_member_revision() and 0xFFFF) != 50707) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_proved_group_member_revision() and 0xFFFF) != 43982) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_publish_rcs_eligibility() and 0xFFFF) != 19264) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_publish_rcs_eligibility() and 0xFFFF) != 24827) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_record_rcs_explicit_unlink_completed() and 0xFFFF) != 33636) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_record_rcs_explicit_unlink_completed() and 0xFFFF) != 44008) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_record_rcs_media_commit() and 0xFFFF) != 27038) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_record_rcs_media_commit() and 0xFFFF) != 63478) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_record_rcs_media_outcome() and 0xFFFF) != 57891) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_record_rcs_media_outcome() and 0xFFFF) != 64006) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_record_rcs_outcome_unknown() and 0xFFFF) != 45222) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_record_rcs_outcome_unknown() and 0xFFFF) != 30592) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_record_rcs_pre_effect_refusal() and 0xFFFF) != 29483) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_record_rcs_pre_effect_refusal() and 0xFFFF) != 52289) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_record_rcs_submitted() and 0xFFFF) != 28724) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_record_rcs_submitted() and 0xFFFF) != 10867) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_record_rcs_transport_ack() and 0xFFFF) != 60251) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_record_rcs_transport_ack() and 0xFFFF) != 45335) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_resolve_rcs_bootstrap_conversations() and 0xFFFF) != 33213) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_resolve_rcs_bootstrap_conversations() and 0xFFFF) != 9816) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_settle_rcs_group_create() and 0xFFFF) != 28103) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_settle_rcs_group_create() and 0xFFFF) != 53980) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_verify_rcs_group_carrier_route() and 0xFFFF) != 49858) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_verify_rcs_group_carrier_route() and 0xFFFF) != 32851) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_verify_rcs_group_observation() and 0xFFFF) != 3893) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_verify_rcs_group_observation() and 0xFFFF) != 8016) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_verify_rcs_group_route() and 0xFFFF) != 40226) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_verify_rcs_group_route() and 0xFFFF) != 48436) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_verify_rcs_mapping() and 0xFFFF) != 16011) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_verify_rcs_mapping() and 0xFFFF) != 50936) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_verify_rcs_mapping_verdict() and 0xFFFF) != 36909) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_verify_rcs_mapping_verdict() and 0xFFFF) != 47439) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_verify_rcs_send_mapping_verdict() and 0xFFFF) != 32254) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_verify_rcs_send_mapping_verdict() and 0xFFFF) != 3900) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_rcs_canonicalizer_revision() and 0xFFFF) != 21371) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_rcs_canonicalizer_revision() and 0xFFFF) != 32597) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_live_typing_cause_names() and 0xFFFF) != 45350) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_live_typing_cause_names() and 0xFFFF) != 55794) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_ack_outbox() and 0xFFFF) != 17788) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_ack_outbox() and 0xFFFF) != 64499) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_ack_sms_scan_exhausted() and 0xFFFF) != 27531) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_ack_sms_scan_exhausted() and 0xFFFF) != 28006) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_acknowledge_contact_photo_reclaim_json() and 0xFFFF) != 63889) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_acknowledge_contact_photo_reclaim_json() and 0xFFFF) != 52703) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_acknowledge_contact_photo_reference_json() and 0xFFFF) != 46013) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_acknowledge_contact_photo_reference_json() and 0xFFFF) != 22400) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_activate_verified_epoch() and 0xFFFF) != 46637) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_activate_verified_epoch() and 0xFFFF) != 5131) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_advance_mms_backfill_page() and 0xFFFF) != 31337) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_advance_mms_backfill_page() and 0xFFFF) != 57383) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_append_snapshot_manifest() and 0xFFFF) != 36009) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_append_snapshot_manifest() and 0xFFFF) != 32415) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_append_snapshot_raw_page() and 0xFFFF) != 34355) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_append_snapshot_raw_page() and 0xFFFF) != 40065) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_apply_attachment_retention_response() and 0xFFFF) != 41715) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_apply_attachment_retention_response() and 0xFFFF) != 5852) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_apply_pending() and 0xFFFF) != 53530) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_apply_pending() and 0xFFFF) != 20287) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_apply_phone_reads() and 0xFFFF) != 6156) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_apply_phone_reads() and 0xFFFF) != 10623) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_attachment_info() and 0xFFFF) != 19943) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_attachment_info() and 0xFFFF) != 8718) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_attachment_retention_preparation_pending() and 0xFFFF) != 30293) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_attachment_retention_preparation_pending() and 0xFFFF) != 50294) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_attachment_retention_protocol_enabled() and 0xFFFF) != 31798) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_attachment_retention_protocol_enabled() and 0xFFFF) != 12463) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_attachment_retention_ready() and 0xFFFF) != 31396) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_attachment_retention_ready() and 0xFFFF) != 1843) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_attachment_retention_state() and 0xFFFF) != 22988) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_attachment_retention_state() and 0xFFFF) != 53020) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_attachment_upload_retention() and 0xFFFF) != 31099) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_attachment_upload_retention() and 0xFFFF) != 29523) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_attachment_retention_use() and 0xFFFF) != 13621) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_attachment_retention_use() and 0xFFFF) != 41161) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_contact_scan() and 0xFFFF) != 53985) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_contact_scan() and 0xFFFF) != 349) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_message_history_capture() and 0xFFFF) != 47215) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_message_history_capture() and 0xFFFF) != 27347) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_mms_acquisition() and 0xFFFF) != 1393) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_mms_acquisition() and 0xFFFF) != 32742) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_mms_acquisition_outcome() and 0xFFFF) != 53880) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_mms_acquisition_outcome() and 0xFFFF) != 26974) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_notification_mark_read() and 0xFFFF) != 53735) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_notification_mark_read() and 0xFFFF) != 59784) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_reaction_attempt() and 0xFFFF) != 44924) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_reaction_attempt() and 0xFFFF) != 33331) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_send_attempt() and 0xFFFF) != 43275) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_send_attempt() and 0xFFFF) != 4625) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_sender_unblock() and 0xFFFF) != 62168) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_sender_unblock() and 0xFFFF) != 37938) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_sms_provider_acquisition() and 0xFFFF) != 37196) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_sms_provider_acquisition() and 0xFFFF) != 28257) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_snapshot() and 0xFFFF) != 58393) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_snapshot() and 0xFFFF) != 7857) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_snapshot_with_compaction() and 0xFFFF) != 12430) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_snapshot_with_compaction() and 0xFFFF) != 10546) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_snapshot_with_manifest() and 0xFFFF) != 64430) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_snapshot_with_manifest() and 0xFFFF) != 59240) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_capture_contact_book() and 0xFFFF) != 63925) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_capture_contact_book() and 0xFFFF) != 9267) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_capture_incoming() and 0xFFFF) != 54266) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_capture_incoming() and 0xFFFF) != 25567) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_capture_incoming_timed() and 0xFFFF) != 57758) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_capture_incoming_timed() and 0xFFFF) != 25084) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_capture_notification() and 0xFFFF) != 52411) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_capture_notification() and 0xFFFF) != 48869) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_capture_platform_contacts_json() and 0xFFFF) != 12407) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_capture_platform_contacts_json() and 0xFFFF) != 7816) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_carrier_send_body() and 0xFFFF) != 23616) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_carrier_send_body() and 0xFFFF) != 43640) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_cleanup_uploaded_gateway_mms_ciphertext() and 0xFFFF) != 13469) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_cleanup_uploaded_gateway_mms_ciphertext() and 0xFFFF) != 7889) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_commit_mms_live_gap_page() and 0xFFFF) != 1568) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_commit_mms_live_gap_page() and 0xFFFF) != 906) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_commit_mms_provider_rescan_page() and 0xFFFF) != 8014) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_commit_mms_provider_rescan_page() and 0xFFFF) != 2759) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_commit_sms_live_gap_page() and 0xFFFF) != 41744) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_commit_sms_live_gap_page() and 0xFFFF) != 64158) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_compaction_backfill_step_json() and 0xFFFF) != 57580) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_compaction_backfill_step_json() and 0xFFFF) != 60698) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_complete_mms_acquisition() and 0xFFFF) != 38000) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_complete_mms_acquisition() and 0xFFFF) != 32985) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_complete_notification_dismissal() and 0xFFFF) != 45632) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_complete_notification_dismissal() and 0xFFFF) != 59512) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_complete_phone_read_effects() and 0xFFFF) != 18468) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_complete_phone_read_effects() and 0xFFFF) != 14171) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_complete_sender_unblock() and 0xFFFF) != 24994) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_complete_sender_unblock() and 0xFFFF) != 18781) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_complete_sms_acquisition() and 0xFFFF) != 6650) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_complete_sms_acquisition() and 0xFFFF) != 59635) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_complete_sms_reconciliation() and 0xFFFF) != 52994) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_complete_sms_reconciliation() and 0xFFFF) != 5884) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_compose_drafts() and 0xFFFF) != 45000) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_compose_drafts() and 0xFFFF) != 2765) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_configure_attachment_retention_protocol() and 0xFFFF) != 5014) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_configure_attachment_retention_protocol() and 0xFFFF) != 16069) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_consume_phone_read_effects() and 0xFFFF) != 12647) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_consume_phone_read_effects() and 0xFFFF) != 2057) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_contact_apply_evidence_json() and 0xFFFF) != 47978) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_contact_apply_evidence_json() and 0xFFFF) != 21981) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_contact_approval_json() and 0xFFFF) != 64985) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_contact_approval_json() and 0xFFFF) != 24296) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_contact_book_selection() and 0xFFFF) != 46918) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_contact_book_selection() and 0xFFFF) != 58915) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_contact_book_view() and 0xFFFF) != 44419) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_contact_book_view() and 0xFFFF) != 15341) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_contact_photo_transfer_state_json() and 0xFFFF) != 41770) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_contact_photo_transfer_state_json() and 0xFFFF) != 30430) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_contact_repair_required() and 0xFFFF) != 37453) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_contact_repair_required() and 0xFFFF) != 52537) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_contact_scan_state_json() and 0xFFFF) != 3419) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_contact_scan_state_json() and 0xFFFF) != 14798) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_contact_settings_json() and 0xFFFF) != 5534) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_contact_settings_json() and 0xFFFF) != 35789) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_contact_source_context_json() and 0xFFFF) != 32605) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_contact_source_context_json() and 0xFFFF) != 16990) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_contact_sync_readiness_json() and 0xFFFF) != 15503) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_contact_sync_readiness_json() and 0xFFFF) != 58916) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_contact_sync_request_status() and 0xFFFF) != 17463) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_contact_sync_request_status() and 0xFFFF) != 52320) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_create_compose_draft() and 0xFFFF) != 64980) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_create_compose_draft() and 0xFFFF) != 16555) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_disable_live_typing() and 0xFFFF) != 54351) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_disable_live_typing() and 0xFFFF) != 23458) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_discard_unreferenced_attachment() and 0xFFFF) != 15319) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_discard_unreferenced_attachment() and 0xFFFF) != 34599) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_dismiss_notification() and 0xFFFF) != 59379) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_dismiss_notification() and 0xFFFF) != 3203) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_dispose() and 0xFFFF) != 18253) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_dispose() and 0xFFFF) != 26720) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_drain_message_history_capture_results() and 0xFFFF) != 45225) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_drain_message_history_capture_results() and 0xFFFF) != 50605) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_enable_deferred_gateway_media() and 0xFFFF) != 47618) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_enable_deferred_gateway_media() and 0xFFFF) != 41829) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_enable_live_typing() and 0xFFFF) != 57279) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_enable_live_typing() and 0xFFFF) != 53031) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_evict_attachment_ciphertext() and 0xFFFF) != 53494) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_evict_attachment_ciphertext() and 0xFFFF) != 63810) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_export_native_key_cache_for_native_storage() and 0xFFFF) != 64914) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_export_native_key_cache_for_native_storage() and 0xFFFF) != 34540) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_finish_contact_scan() and 0xFFFF) != 10388) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_finish_contact_scan() and 0xFFFF) != 42954) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_finish_message_history_capture() and 0xFFFF) != 29027) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_finish_message_history_capture() and 0xFFFF) != 24248) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_finish_mms_backfill_phase() and 0xFFFF) != 49718) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_finish_mms_backfill_phase() and 0xFFFF) != 44971) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_finish_snapshot() and 0xFFFF) != 3982) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_finish_snapshot() and 0xFFFF) != 59524) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_forget_contact_book() and 0xFFFF) != 57622) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_forget_contact_book() and 0xFFFF) != 1111) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_capabilities() and 0xFFFF) != 60184) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_capabilities() and 0xFFFF) != 17087) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_policy_decision() and 0xFFFF) != 55031) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_policy_decision() and 0xFFFF) != 30331) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_settings() and 0xFFFF) != 45640) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_settings() and 0xFFFF) != 57357) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_history_import_gate_open() and 0xFFFF) != 51103) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_history_import_gate_open() and 0xFFFF) != 12117) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_import_native_key_cache_from_native_storage() and 0xFFFF) != 65110) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_import_native_key_cache_from_native_storage() and 0xFFFF) != 54780) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_ingest_raw() and 0xFFFF) != 45413) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_ingest_raw() and 0xFFFF) != 17127) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_ingest_rcs_message_reactions() and 0xFFFF) != 47343) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_ingest_rcs_message_reactions() and 0xFFFF) != 16643) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_initial_replay_caught_up() and 0xFFFF) != 37136) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_initial_replay_caught_up() and 0xFFFF) != 46528) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_install_downloaded_attachment() and 0xFFFF) != 42975) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_install_downloaded_attachment() and 0xFFFF) != 40832) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_interrupted_sender_unblocks() and 0xFFFF) != 39362) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_interrupted_sender_unblocks() and 0xFFFF) != 36784) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_invalidate_attachment_retention_reconciliation() and 0xFFFF) != 16848) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_invalidate_attachment_retention_reconciliation() and 0xFFFF) != 20947) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_list_contact_books_json() and 0xFFFF) != 47867) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_list_contact_books_json() and 0xFFFF) != 28344) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_list_contact_requests_json() and 0xFFFF) != 53836) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_list_contact_requests_json() and 0xFFFF) != 29652) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_list_conversations() and 0xFFFF) != 13538) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_list_conversations() and 0xFFFF) != 51447) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_list_restorable_contacts_json() and 0xFFFF) != 20207) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_list_restorable_contacts_json() and 0xFFFF) != 36081) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_live_typing_counters() and 0xFFFF) != 32525) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_live_typing_counters() and 0xFFFF) != 25689) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_mark_attachment_retention_reconciled() and 0xFFFF) != 315) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_mark_attachment_retention_reconciled() and 0xFFFF) != 57202) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_mark_attachment_uploaded() and 0xFFFF) != 29397) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_mark_attachment_uploaded() and 0xFFFF) != 2129) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_mark_notifications_seen() and 0xFFFF) != 34656) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_mark_notifications_seen() and 0xFFFF) != 45458) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_mark_seen() and 0xFFFF) != 64544) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_mark_seen() and 0xFFFF) != 10808) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_message_send_cancellation() and 0xFFFF) != 58304) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_message_send_cancellation() and 0xFFFF) != 27851) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_messages() and 0xFFFF) != 31771) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_messages() and 0xFFFF) != 5533) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_migrate_mms_backfill_state() and 0xFFFF) != 22328) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_migrate_mms_backfill_state() and 0xFFFF) != 45799) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_mms_acquisition_parts() and 0xFFFF) != 29904) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_mms_acquisition_parts() and 0xFFFF) != 16179) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_mms_acquisitions() and 0xFFFF) != 23295) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_mms_acquisitions() and 0xFFFF) != 29764) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_mms_backfill_due_rechecks() and 0xFFFF) != 10528) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_mms_backfill_due_rechecks() and 0xFFFF) != 14916) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_mms_backfill_recheck_requests() and 0xFFFF) != 60907) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_mms_backfill_recheck_requests() and 0xFFFF) != 1400) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_mms_backfill_status() and 0xFFFF) != 23749) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_mms_backfill_status() and 0xFFFF) != 32539) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_mms_content_version() and 0xFFFF) != 32583) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_mms_content_version() and 0xFFFF) != 28319) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_mms_own_address() and 0xFFFF) != 38713) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_mms_own_address() and 0xFFFF) != 17409) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_mms_pending_media_bytes() and 0xFFFF) != 22330) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_mms_pending_media_bytes() and 0xFFFF) != 46820) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_mms_reply_context() and 0xFFFF) != 30495) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_mms_reply_context() and 0xFFFF) != 60667) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_mms_scan_checkpoint() and 0xFFFF) != 2153) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_mms_scan_checkpoint() and 0xFFFF) != 33588) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_native_cipher_file_for_upload() and 0xFFFF) != 7772) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_native_cipher_file_for_upload() and 0xFFFF) != 63883) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_next_contact_apply_permit() and 0xFFFF) != 41460) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_next_contact_apply_permit() and 0xFFFF) != 15770) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_notification_snapshot() and 0xFFFF) != 41457) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_notification_snapshot() and 0xFFFF) != 34830) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_notification_source_device_id() and 0xFFFF) != 4547) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_notification_source_device_id() and 0xFFFF) != 19133) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_observe_contact_scan() and 0xFFFF) != 7624) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_observe_contact_scan() and 0xFFFF) != 60925) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_observe_server_high_water() and 0xFFFF) != 23619) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_observe_server_high_water() and 0xFFFF) != 46074) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_open_history_import_gate() and 0xFFFF) != 17220) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_open_history_import_gate() and 0xFFFF) != 5832) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_open_native_plaintext_file() and 0xFFFF) != 2659) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_open_native_plaintext_file() and 0xFFFF) != 23174) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_open_typing_signal_v2() and 0xFFFF) != 6893) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_open_typing_signal_v2() and 0xFFFF) != 61652) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pause_mms_backfill_for_local_capacity() and 0xFFFF) != 20629) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pause_mms_backfill_for_local_capacity() and 0xFFFF) != 37502) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_attachment_retention_operations() and 0xFFFF) != 65527) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_attachment_retention_operations() and 0xFFFF) != 36395) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_command_attachment_count() and 0xFFFF) != 13128) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_command_attachment_count() and 0xFFFF) != 12881) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_commands() and 0xFFFF) != 9321) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_commands() and 0xFFFF) != 597) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_contact_sync_scans() and 0xFFFF) != 56678) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_contact_sync_scans() and 0xFFFF) != 21764) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_downloads() and 0xFFFF) != 40625) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_downloads() and 0xFFFF) != 33167) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_gateway_media_downloads() and 0xFFFF) != 2095) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_gateway_media_downloads() and 0xFFFF) != 39508) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_gateway_media_uploads() and 0xFFFF) != 42509) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_gateway_media_uploads() and 0xFFFF) != 8950) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_message_history_capture_requests() and 0xFFFF) != 3032) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_message_history_capture_requests() and 0xFFFF) != 59724) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_notification_dismissals() and 0xFFFF) != 22332) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_notification_dismissals() and 0xFFFF) != 31901) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_notification_mark_reads() and 0xFFFF) != 53298) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_notification_mark_reads() and 0xFFFF) != 53767) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_outbox_json() and 0xFFFF) != 27899) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_outbox_json() and 0xFFFF) != 32388) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_outbox_json_batch() and 0xFFFF) != 2130) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_outbox_json_batch() and 0xFFFF) != 6060) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_phone_read_effects() and 0xFFFF) != 55700) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_phone_read_effects() and 0xFFFF) != 14428) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_reaction_jobs() and 0xFFFF) != 22692) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_reaction_jobs() and 0xFFFF) != 20373) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_sender_unblocks() and 0xFFFF) != 42922) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_sender_unblocks() and 0xFFFF) != 53046) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_uploads() and 0xFFFF) != 38265) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_uploads() and 0xFFFF) != 19722) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_phone_read_candidates() and 0xFFFF) != 40864) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_phone_read_candidates() and 0xFFFF) != 64046) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_plan_mms_backfill_scans() and 0xFFFF) != 16952) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_plan_mms_backfill_scans() and 0xFFFF) != 19621) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_plan_sms_reconciliation() and 0xFFFF) != 11405) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_plan_sms_reconciliation() and 0xFFFF) != 20187) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_plan_sms_scans() and 0xFFFF) != 2209) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_plan_sms_scans() and 0xFFFF) != 8310) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_plan_sms_scans_with_history_conditions() and 0xFFFF) != 61012) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_plan_sms_scans_with_history_conditions() and 0xFFFF) != 6959) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_prepare_attachment() and 0xFFFF) != 2885) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_prepare_attachment() and 0xFFFF) != 46099) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_prepare_attachment_retention_operations() and 0xFFFF) != 3832) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_prepare_attachment_retention_operations() and 0xFFFF) != 19870) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_prepare_contact_photo() and 0xFFFF) != 6113) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_prepare_contact_photo() and 0xFFFF) != 14952) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_process_pending_send_cancellations() and 0xFFFF) != 36318) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_process_pending_send_cancellations() and 0xFFFF) != 46196) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_publish_message_history_capture_source() and 0xFFFF) != 6609) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_publish_message_history_capture_source() and 0xFFFF) != 25908) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_publish_notification_dismissal_status() and 0xFFFF) != 44116) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_publish_notification_dismissal_status() and 0xFFFF) != 43721) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_publish_reaction_capability() and 0xFFFF) != 30354) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_publish_reaction_capability() and 0xFFFF) != 34875) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_publish_send_cancellation_capability() and 0xFFFF) != 8795) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_publish_send_cancellation_capability() and 0xFFFF) != 60724) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_publish_sender_blocklist() and 0xFFFF) != 19267) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_publish_sender_blocklist() and 0xFFFF) != 61003) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_rcs_eligibility_projection() and 0xFFFF) != 28430) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_rcs_eligibility_projection() and 0xFFFF) != 52613) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_rcs_gateway_supported() and 0xFFFF) != 2404) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_rcs_gateway_supported() and 0xFFFF) != 52003) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_rcs_link_status() and 0xFFFF) != 61314) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_rcs_link_status() and 0xFFFF) != 11221) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_receive_cursor() and 0xFFFF) != 34175) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_receive_cursor() and 0xFFFF) != 32486) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_reconcile_contact_apply() and 0xFFFF) != 31555) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_reconcile_contact_apply() and 0xFFFF) != 61811) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_reconcile_provider_archive() and 0xFFFF) != 14560) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_reconcile_provider_archive() and 0xFFFF) != 6188) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_record_gateway_media_failure() and 0xFFFF) != 28910) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_record_gateway_media_failure() and 0xFFFF) != 23497) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_record_mms_backfill_recheck_outcome() and 0xFFFF) != 33966) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_record_mms_backfill_recheck_outcome() and 0xFFFF) != 35282) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_record_rcs_link_lifecycle() and 0xFFFF) != 61306) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_record_rcs_link_lifecycle() and 0xFFFF) != 3316) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_record_reaction_outcome() and 0xFFFF) != 716) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_record_reaction_outcome() and 0xFFFF) != 1157) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_record_recovery_snapshot_capacity() and 0xFFFF) != 22677) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_record_recovery_snapshot_capacity() and 0xFFFF) != 7265) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_record_send_result() and 0xFFFF) != 45880) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_record_send_result() and 0xFFFF) != 60759) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_register_device_hint() and 0xFFFF) != 17175) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_register_device_hint() and 0xFFFF) != 64163) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_register_no_device_hint() and 0xFFFF) != 50092) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_register_no_device_hint() and 0xFFFF) != 56977) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_remove_notification() and 0xFFFF) != 45339) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_remove_notification() and 0xFFFF) != 5250) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_remove_notification_if_current_instance() and 0xFFFF) != 56122) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_remove_notification_if_current_instance() and 0xFFFF) != 61098) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_report_attachment_removed_by_storage_policy() and 0xFFFF) != 55290) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_report_attachment_removed_by_storage_policy() and 0xFFFF) != 50750) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_report_contact_sync_blocked() and 0xFFFF) != 17812) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_report_contact_sync_blocked() and 0xFFFF) != 46024) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_report_mms_backfill_remote_capacity() and 0xFFFF) != 13469) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_report_mms_backfill_remote_capacity() and 0xFFFF) != 62954) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_report_mms_backfill_vault_quota_exceeded() and 0xFFFF) != 57164) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_report_mms_backfill_vault_quota_exceeded() and 0xFFFF) != 39142) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_request_attachment_download() and 0xFFFF) != 39338) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_request_attachment_download() and 0xFFFF) != 32146) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_request_attachment_retention_release() and 0xFFFF) != 18267) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_request_attachment_retention_release() and 0xFFFF) != 6872) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_request_contact_edit() and 0xFFFF) != 41512) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_request_contact_edit() and 0xFFFF) != 59389) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_request_contact_repair() and 0xFFFF) != 54774) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_request_contact_repair() and 0xFFFF) != 34106) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_request_contact_sync() and 0xFFFF) != 9333) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_request_contact_sync() and 0xFFFF) != 20973) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_request_mms_provider_rescan() and 0xFFFF) != 54566) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_request_mms_provider_rescan() and 0xFFFF) != 64867) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_request_mms_recheck() and 0xFFFF) != 20669) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_request_mms_recheck() and 0xFFFF) != 41077) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_request_send_cancellation() and 0xFFFF) != 9983) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_request_send_cancellation() and 0xFFFF) != 60072) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_restore_contact_json() and 0xFFFF) != 61758) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_restore_contact_json() and 0xFFFF) != 43594) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_retire_superseded_contact_books() and 0xFFFF) != 36891) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_retire_superseded_contact_books() and 0xFFFF) != 64280) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_retire_swallowed_commands() and 0xFFFF) != 18107) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_retire_swallowed_commands() and 0xFFFF) != 60752) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_retire_unattempted_commands_from_producers() and 0xFFFF) != 47220) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_retire_unattempted_commands_from_producers() and 0xFFFF) != 48895) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_save_compose_draft() and 0xFFFF) != 5300) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_save_compose_draft() and 0xFFFF) != 24202) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_seal_typing_signal_v2() and 0xFFFF) != 65402) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_seal_typing_signal_v2() and 0xFFFF) != 44037) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_send_compose_draft() and 0xFFFF) != 23646) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_send_compose_draft() and 0xFFFF) != 64942) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_send_compose_draft_checked_transport() and 0xFFFF) != 14702) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_send_compose_draft_checked_transport() and 0xFFFF) != 20915) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_server_compaction_supported() and 0xFFFF) != 32708) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_server_compaction_supported() and 0xFFFF) != 44626) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_app_muted() and 0xFFFF) != 61094) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_app_muted() and 0xFFFF) != 5106) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_contact_scan_request_capability() and 0xFFFF) != 62690) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_contact_scan_request_capability() and 0xFFFF) != 30777) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_conversation_pinned() and 0xFFFF) != 5079) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_conversation_pinned() and 0xFFFF) != 57488) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_epoch_anchor() and 0xFFFF) != 5054) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_epoch_anchor() and 0xFFFF) != 50904) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_gateway_settings() and 0xFFFF) != 40564) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_gateway_settings() and 0xFFFF) != 23428) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_mms_acquisition_part() and 0xFFFF) != 20155) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_mms_acquisition_part() and 0xFFFF) != 55166) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_mms_acquisition_part_metadata() and 0xFFFF) != 1571) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_mms_acquisition_part_metadata() and 0xFFFF) != 63701) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_mms_acquisition_part_preview_state() and 0xFFFF) != 90) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_mms_acquisition_part_preview_state() and 0xFFFF) != 23371) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_mms_acquisition_state() and 0xFFFF) != 9497) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_mms_acquisition_state() and 0xFFFF) != 28066) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_mms_own_address() and 0xFFFF) != 5002) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_mms_own_address() and 0xFFFF) != 58548) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_mms_scan_checkpoint() and 0xFFFF) != 18325) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_mms_scan_checkpoint() and 0xFFFF) != 55805) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_server_compaction_state() and 0xFFFF) != 30730) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_server_compaction_state() and 0xFFFF) != 22319) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_server_compaction_supported() and 0xFFFF) != 14767) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_server_compaction_supported() and 0xFFFF) != 65429) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_server_origin_tags_supported() and 0xFFFF) != 3875) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_server_origin_tags_supported() and 0xFFFF) != 5640) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_sms_acquisition_state() and 0xFFFF) != 18914) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_sms_acquisition_state() and 0xFFFF) != 47293) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_sms_pending_recheck_cursor() and 0xFFFF) != 18782) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_sms_pending_recheck_cursor() and 0xFFFF) != 2376) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_sms_provider_error() and 0xFFFF) != 63354) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_sms_provider_error() and 0xFFFF) != 32629) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_sms_scan_checkpoint() and 0xFFFF) != 31950) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_sms_scan_checkpoint() and 0xFFFF) != 60473) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_typing_sharing() and 0xFFFF) != 5834) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_typing_sharing() and 0xFFFF) != 41908) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_sms_acquisitions_after() and 0xFFFF) != 47158) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_sms_acquisitions_after() and 0xFFFF) != 31574) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_sms_history_status() and 0xFFFF) != 46876) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_sms_history_status() and 0xFFFF) != 45605) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_sms_provider_rows_seen() and 0xFFFF) != 10168) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_sms_provider_rows_seen() and 0xFFFF) != 55867) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_sms_scan_status() and 0xFFFF) != 26765) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_sms_scan_status() and 0xFFFF) != 39850) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_snapshot_progress() and 0xFFFF) != 44857) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_snapshot_progress() and 0xFFFF) != 8930) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_snapshot_projection_status() and 0xFFFF) != 18121) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_snapshot_projection_status() and 0xFFFF) != 9199) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_swallowed_retirement_more_remains() and 0xFFFF) != 34404) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_swallowed_retirement_more_remains() and 0xFFFF) != 58581) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_unlock() and 0xFFFF) != 27497) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_unlock() and 0xFFFF) != 28292) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_mark_phone_rule_entry_opened() and 0xFFFF) != 33655) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_mark_phone_rule_entry_opened() and 0xFFFF) != 23203) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_phone_rules_fence_any() and 0xFFFF) != 64362) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_phone_rules_fence_any() and 0xFFFF) != 51667) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_phone_rules_overview() and 0xFFFF) != 21542) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_phone_rules_overview() and 0xFFFF) != 20162) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_publish_phone_rules_capability() and 0xFFFF) != 17488) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_publish_phone_rules_capability() and 0xFFFF) != 62897) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_run_phone_rules() and 0xFFFF) != 32329) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_run_phone_rules() and 0xFFFF) != 42140) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_phone_rule_entry_enabled() and 0xFFFF) != 60138) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_phone_rule_entry_enabled() and 0xFFFF) != 36073) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_phone_rules_master_enabled() and 0xFFFF) != 64974) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_set_phone_rules_master_enabled() and 0xFFFF) != 13401) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_take_phone_rules_notices() and 0xFFFF) != 63044) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_take_phone_rules_notices() and 0xFFFF) != 56743) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_demand_rcs_media_retry_for_attachment() and 0xFFFF) != 46694) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_demand_rcs_media_retry_for_attachment() and 0xFFFF) != 27249) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_admit_rcs_media_download() and 0xFFFF) != 56149) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_admit_rcs_media_download() and 0xFFFF) != 55170) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_apply_rcs_status_json() and 0xFFFF) != 28431) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_apply_rcs_status_json() and 0xFFFF) != 52562) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_begin_rcs_owner_unlink_cutover() and 0xFFFF) != 33240) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_begin_rcs_owner_unlink_cutover() and 0xFFFF) != 33778) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_begin_rcs_unlink_cutover_if_current() and 0xFFFF) != 38270) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_begin_rcs_unlink_cutover_if_current() and 0xFFFF) != 57090) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_claim_rcs_link_ownership_json() and 0xFFFF) != 16986) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_claim_rcs_link_ownership_json() and 0xFFFF) != 21325) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_clear_rcs_recovery_hint() and 0xFFFF) != 64802) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_clear_rcs_recovery_hint() and 0xFFFF) != 43625) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_complete_rcs_recovery() and 0xFFFF) != 6287) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_complete_rcs_recovery() and 0xFFFF) != 25474) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_finalize_rcs_media_download() and 0xFFFF) != 13217) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_finalize_rcs_media_download() and 0xFFFF) != 23803) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_import_rcs_media_download() and 0xFFFF) != 62960) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_import_rcs_media_download() and 0xFFFF) != 49193) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_ingest_go_rcs_record_json() and 0xFFFF) != 18128) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_ingest_go_rcs_record_json() and 0xFFFF) != 14275) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_ingest_rcs_projected_observation() and 0xFFFF) != 24444) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_ingest_rcs_projected_observation() and 0xFFFF) != 59284) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_invalidate_rcs_context_for_google_event() and 0xFFFF) != 57246) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_invalidate_rcs_context_for_google_event() and 0xFFFF) != 63863) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_mark_rcs_media_download_state() and 0xFFFF) != 35545) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_mark_rcs_media_download_state() and 0xFFFF) != 59055) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_pending_rcs_media_receive_tasks() and 0xFFFF) != 38493) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_pending_rcs_media_receive_tasks() and 0xFFFF) != 16072) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_rcs_cutover_alerts() and 0xFFFF) != 37806) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_rcs_cutover_alerts() and 0xFFFF) != 29210) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_rcs_link_lifecycle_generation() and 0xFFFF) != 18085) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_rcs_link_lifecycle_generation() and 0xFFFF) != 5159) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_rcs_link_owned_conversations() and 0xFFFF) != 45786) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_rcs_link_owned_conversations() and 0xFFFF) != 24001) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_rcs_owner_unlink_cutover_candidates() and 0xFFFF) != 15082) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_rcs_owner_unlink_cutover_candidates() and 0xFFFF) != 56151) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_rcs_receive_context() and 0xFFFF) != 33984) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_rcs_receive_context() and 0xFFFF) != 29094) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_rcs_unlink_cutover_generations() and 0xFFFF) != 7497) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_rcs_unlink_cutover_generations() and 0xFFFF) != 3498) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_record_rcs_provider_detector_json() and 0xFFFF) != 34724) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_record_rcs_provider_detector_json() and 0xFFFF) != 60233) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_record_rcs_recovery_progress() and 0xFFFF) != 31994) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_record_rcs_recovery_progress() and 0xFFFF) != 35432) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_route_rcs_provider_row_json() and 0xFFFF) != 17789) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_route_rcs_provider_row_json() and 0xFFFF) != 17003) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_export_vault_identity_recovery_key_for_native_storage() and 0xFFFF) != 61042) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_export_vault_identity_recovery_key_for_native_storage() and 0xFFFF) != 37593) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_adopt_vault_identity() and 0xFFFF) != 10762) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_adopt_vault_identity() and 0xFFFF) != 46944) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_begin_vault_identity_establishment() and 0xFFFF) != 6680) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_begin_vault_identity_establishment() and 0xFFFF) != 14917) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_commit_vault_identity_acceptance() and 0xFFFF) != 40262) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_commit_vault_identity_acceptance() and 0xFFFF) != 6198) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_confirm_vault_identity_pending_durable() and 0xFFFF) != 33630) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_confirm_vault_identity_pending_durable() and 0xFFFF) != 6461) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_restore_vault_identity_from_protected() and 0xFFFF) != 38620) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_restore_vault_identity_from_protected() and 0xFFFF) != 53860) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_vault_identity_readiness() and 0xFFFF) != 59966) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_vault_identity_readiness() and 0xFFFF) != 6686) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_vault_identity_snapshot() and 0xFFFF) != 14709) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_vault_identity_snapshot() and 0xFFFF) != 46095) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_import_vault_identity_recovery_key_from_native_storage() and 0xFFFF) != 28374) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_import_vault_identity_recovery_key_from_native_storage() and 0xFFFF) != 50856) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeplaintexthandle_dispose() and 0xFFFF) != 40845) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeplaintexthandle_dispose() and 0xFFFF) != 61280) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeplaintexthandle_native_plaintext_path() and 0xFFFF) != 10080) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeplaintexthandle_native_plaintext_path() and 0xFFFF) != 1404) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativehostedloginattempt_attempt_id() and 0xFFFF) != 52594) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativehostedloginattempt_attempt_id() and 0xFFFF) != 42544) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativehostedloginattempt_expires_in_seconds() and 0xFFFF) != 62050) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativehostedloginattempt_expires_in_seconds() and 0xFFFF) != 33904) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativehostedloginattempt_nonce() and 0xFFFF) != 25914) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativehostedloginattempt_nonce() and 0xFFFF) != 14740) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativehostedprovisioning_accept_grant() and 0xFFFF) != 15178) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativehostedprovisioning_accept_grant() and 0xFFFF) != 35796) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativehostedprovisioning_checkpoint() and 0xFFFF) != 36471) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativehostedprovisioning_checkpoint() and 0xFFFF) != 55636) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativehostedprovisioning_complete_request() and 0xFFFF) != 32126) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativehostedprovisioning_complete_request() and 0xFFFF) != 36954) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativehostedprovisioning_credential_json() and 0xFFFF) != 12476) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativehostedprovisioning_credential_json() and 0xFFFF) != 11637) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativehostedprovisioning_grant_request() and 0xFFFF) != 30937) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativehostedprovisioning_grant_request() and 0xFFFF) != 46030) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativehostedprovisioning_has_grant() and 0xFFFF) != 46980) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativehostedprovisioning_has_grant() and 0xFFFF) != 41224) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativehostedprovisioning_passphrase_matches() and 0xFFFF) != 59165) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativehostedprovisioning_passphrase_matches() and 0xFFFF) != 62265) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativehostedprovisioning_view() and 0xFFFF) != 18680) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativehostedprovisioning_view() and 0xFFFF) != 51800) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativehostedsession_account_id() and 0xFFFF) != 62329) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativehostedsession_account_id() and 0xFFFF) != 37188) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativehostedsession_bearer_token() and 0xFFFF) != 39287) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativehostedsession_bearer_token() and 0xFFFF) != 13274) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativehostedsession_expires_in_seconds() and 0xFFFF) != 15882) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativehostedsession_expires_in_seconds() and 0xFFFF) != 61136) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_accept_vault_request_created() and 0xFFFF) != 58540) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_accept_vault_request_created() and 0xFFFF) != 41241) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_approve_phone_invitation_request() and 0xFFFF) != 23020) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_approve_phone_invitation_request() and 0xFFFF) != 17475) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_begin_vault_request() and 0xFFFF) != 19106) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_begin_vault_request() and 0xFFFF) != 1044) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_cancel_phone_flow() and 0xFFFF) != 56287) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_cancel_phone_flow() and 0xFFFF) != 60151) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_checkpoint() and 0xFFFF) != 28606) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_checkpoint() and 0xFFFF) != 62076) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_claim_phone_invitation_request() and 0xFFFF) != 8280) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_claim_phone_invitation_request() and 0xFFFF) != 32061) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_clear_vault_request() and 0xFFFF) != 52725) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_clear_vault_request() and 0xFFFF) != 21652) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_complete_manual_challenge_request() and 0xFFFF) != 29980) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_complete_manual_challenge_request() and 0xFFFF) != 21179) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_confirm_phone_invitation_request() and 0xFFFF) != 24855) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_confirm_phone_invitation_request() and 0xFFFF) != 52710) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_consume_created_phone_invitation() and 0xFFFF) != 47620) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_consume_created_phone_invitation() and 0xFFFF) != 28024) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_consume_phone_claim() and 0xFFFF) != 14687) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_consume_phone_claim() and 0xFFFF) != 3994) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_create_owner_request() and 0xFFFF) != 55557) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_create_owner_request() and 0xFFFF) != 39374) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_create_phone_invitation_request() and 0xFFFF) != 43184) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_create_phone_invitation_request() and 0xFFFF) != 36210) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_create_vault_request() and 0xFFFF) != 54590) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_create_vault_request() and 0xFFFF) != 64013) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_finish_manual_admission() and 0xFFFF) != 62181) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_finish_manual_admission() and 0xFFFF) != 23019) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_finish_owner_admission() and 0xFFFF) != 7059) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_finish_owner_admission() and 0xFFFF) != 32334) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_finish_phone_admission() and 0xFFFF) != 48135) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_finish_phone_admission() and 0xFFFF) != 55092) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_has_prepared_owner_material() and 0xFFFF) != 14666) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_has_prepared_owner_material() and 0xFFFF) != 37731) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_manual_challenge_request() and 0xFFFF) != 63272) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_manual_challenge_request() and 0xFFFF) != 20499) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_parse_vault_request_status() and 0xFFFF) != 11728) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_parse_vault_request_status() and 0xFFFF) != 12593) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_pending_vault_request() and 0xFFFF) != 63047) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_pending_vault_request() and 0xFFFF) != 65321) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_phone_sas() and 0xFFFF) != 11797) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_phone_sas() and 0xFFFF) != 11394) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_phone_status_request() and 0xFFFF) != 62139) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_phone_status_request() and 0xFFFF) != 10384) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_vault_request_accepted() and 0xFFFF) != 4707) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_vault_request_accepted() and 0xFFFF) != 32573) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_vault_request_header() and 0xFFFF) != 50961) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_vault_request_header() and 0xFFFF) != 47235) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_approve_owner_computer_request() and 0xFFFF) != 59108) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_approve_owner_computer_request() and 0xFFFF) != 12182) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_cancel_owner_computer_flow() and 0xFFFF) != 56080) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_cancel_owner_computer_flow() and 0xFFFF) != 15991) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_configure_owner_computer_device() and 0xFFFF) != 13459) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_configure_owner_computer_device() and 0xFFFF) != 30617) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_consume_owner_computer_created() and 0xFFFF) != 48909) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_consume_owner_computer_created() and 0xFFFF) != 1968) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_owner_computer_create_request() and 0xFFFF) != 28487) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_owner_computer_create_request() and 0xFFFF) != 9219) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_owner_computer_view() and 0xFFFF) != 1365) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_owner_computer_view() and 0xFFFF) != 27494) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_owner_passphrase_matches() and 0xFFFF) != 22026) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_owner_passphrase_matches() and 0xFFFF) != 42382) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_owner_phone_invitation_id() and 0xFFFF) != 63774) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_owner_phone_invitation_id() and 0xFFFF) != 63274) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_owner_phone_method() and 0xFFFF) != 9836) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_owner_phone_method() and 0xFFFF) != 17573) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_owner_phone_qr_payload() and 0xFFFF) != 2632) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_owner_phone_qr_payload() and 0xFFFF) != 35280) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_owner_phone_status() and 0xFFFF) != 46122) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentclient_owner_phone_status() and 0xFFFF) != 36193) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentidentity_activate_into() and 0xFFFF) != 62525) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentidentity_activate_into() and 0xFFFF) != 15248) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentidentity_credential_for_native_secure_store() and 0xFFFF) != 9455) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentidentity_credential_for_native_secure_store() and 0xFFFF) != 62779) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentidentity_metadata() and 0xFFFF) != 35415) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeenrollmentidentity_metadata() and 0xFFFF) != 11308) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativercscommittedsend_command_id() and 0xFFFF) != 32645) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativercscommittedsend_command_id() and 0xFFFF) != 30039) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativercscommittedsend_commit_json() and 0xFFFF) != 35277) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativercscommittedsend_commit_json() and 0xFFFF) != 6780) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativercscommittedsend_google_conversation_id() and 0xFFFF) != 14157) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativercscommittedsend_google_conversation_id() and 0xFFFF) != 13448) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativercscommittedsend_tmp_id() and 0xFFFF) != 44828) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativercscommittedsend_tmp_id() and 0xFFFF) != 39013) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativercssendpreparation_begin() and 0xFFFF) != 16625) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativercssendpreparation_begin() and 0xFFFF) != 22808) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativercssendpreparation_expected_member_digest() and 0xFFFF) != 56105) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativercssendpreparation_expected_member_digest() and 0xFFFF) != 8490) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativercssendpreparation_facts_json() and 0xFFFF) != 11822) {
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativercssendpreparation_facts_json() and 0xFFFF) != 25038) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
 }
@@ -4960,7 +5019,12 @@ open class NativeClient: Disposable, AutoCloseable, NativeClientInterface
             throw InternalException("uniffiCloneHandle() called on NoHandle object");
         }
         return uniffiRustCall() { status ->
-            UniffiLib.uniffi_peppy_mobile_bindings_fn_clone_nativeclient(handle, status)
+            UniffiLib.uniffi_peppy_mobile_bindings_fn_clone_nativeclient(handle, status).also {
+                // Use a reachability fence to ensure this object isn't finalized while `handle` is
+                // "in-flight" to the Rust side of things.  Otherwise, it's possible that the GC could
+                // finalize this object and free the handle before Rust can clone it.
+                java.lang.ref.Reference.reachabilityFence(this)
+            }
         }
     }
 
@@ -9432,7 +9496,12 @@ open class NativeEnrollmentClient: Disposable, AutoCloseable, NativeEnrollmentCl
             throw InternalException("uniffiCloneHandle() called on NoHandle object");
         }
         return uniffiRustCall() { status ->
-            UniffiLib.uniffi_peppy_mobile_bindings_fn_clone_nativeenrollmentclient(handle, status)
+            UniffiLib.uniffi_peppy_mobile_bindings_fn_clone_nativeenrollmentclient(handle, status).also {
+                // Use a reachability fence to ensure this object isn't finalized while `handle` is
+                // "in-flight" to the Rust side of things.  Otherwise, it's possible that the GC could
+                // finalize this object and free the handle before Rust can clone it.
+                java.lang.ref.Reference.reachabilityFence(this)
+            }
         }
     }
 
@@ -10248,7 +10317,12 @@ open class NativeEnrollmentIdentity: Disposable, AutoCloseable, NativeEnrollment
             throw InternalException("uniffiCloneHandle() called on NoHandle object");
         }
         return uniffiRustCall() { status ->
-            UniffiLib.uniffi_peppy_mobile_bindings_fn_clone_nativeenrollmentidentity(handle, status)
+            UniffiLib.uniffi_peppy_mobile_bindings_fn_clone_nativeenrollmentidentity(handle, status).also {
+                // Use a reachability fence to ensure this object isn't finalized while `handle` is
+                // "in-flight" to the Rust side of things.  Otherwise, it's possible that the GC could
+                // finalize this object and free the handle before Rust can clone it.
+                java.lang.ref.Reference.reachabilityFence(this)
+            }
         }
     }
 
@@ -10541,7 +10615,12 @@ open class NativeHostedLoginAttempt: Disposable, AutoCloseable, NativeHostedLogi
             throw InternalException("uniffiCloneHandle() called on NoHandle object");
         }
         return uniffiRustCall() { status ->
-            UniffiLib.uniffi_peppy_mobile_bindings_fn_clone_nativehostedloginattempt(handle, status)
+            UniffiLib.uniffi_peppy_mobile_bindings_fn_clone_nativehostedloginattempt(handle, status).also {
+                // Use a reachability fence to ensure this object isn't finalized while `handle` is
+                // "in-flight" to the Rust side of things.  Otherwise, it's possible that the GC could
+                // finalize this object and free the handle before Rust can clone it.
+                java.lang.ref.Reference.reachabilityFence(this)
+            }
         }
     }
 
@@ -10836,7 +10915,12 @@ open class NativeHostedProvisioning: Disposable, AutoCloseable, NativeHostedProv
             throw InternalException("uniffiCloneHandle() called on NoHandle object");
         }
         return uniffiRustCall() { status ->
-            UniffiLib.uniffi_peppy_mobile_bindings_fn_clone_nativehostedprovisioning(handle, status)
+            UniffiLib.uniffi_peppy_mobile_bindings_fn_clone_nativehostedprovisioning(handle, status).also {
+                // Use a reachability fence to ensure this object isn't finalized while `handle` is
+                // "in-flight" to the Rust side of things.  Otherwise, it's possible that the GC could
+                // finalize this object and free the handle before Rust can clone it.
+                java.lang.ref.Reference.reachabilityFence(this)
+            }
         }
     }
 
@@ -11195,7 +11279,12 @@ open class NativeHostedSession: Disposable, AutoCloseable, NativeHostedSessionIn
             throw InternalException("uniffiCloneHandle() called on NoHandle object");
         }
         return uniffiRustCall() { status ->
-            UniffiLib.uniffi_peppy_mobile_bindings_fn_clone_nativehostedsession(handle, status)
+            UniffiLib.uniffi_peppy_mobile_bindings_fn_clone_nativehostedsession(handle, status).also {
+                // Use a reachability fence to ensure this object isn't finalized while `handle` is
+                // "in-flight" to the Rust side of things.  Otherwise, it's possible that the GC could
+                // finalize this object and free the handle before Rust can clone it.
+                java.lang.ref.Reference.reachabilityFence(this)
+            }
         }
     }
 
@@ -11489,7 +11578,12 @@ open class NativePlaintextHandle: Disposable, AutoCloseable, NativePlaintextHand
             throw InternalException("uniffiCloneHandle() called on NoHandle object");
         }
         return uniffiRustCall() { status ->
-            UniffiLib.uniffi_peppy_mobile_bindings_fn_clone_nativeplaintexthandle(handle, status)
+            UniffiLib.uniffi_peppy_mobile_bindings_fn_clone_nativeplaintexthandle(handle, status).also {
+                // Use a reachability fence to ensure this object isn't finalized while `handle` is
+                // "in-flight" to the Rust side of things.  Otherwise, it's possible that the GC could
+                // finalize this object and free the handle before Rust can clone it.
+                java.lang.ref.Reference.reachabilityFence(this)
+            }
         }
     }
 
@@ -11779,7 +11873,12 @@ open class NativeRcsCommittedSend: Disposable, AutoCloseable, NativeRcsCommitted
             throw InternalException("uniffiCloneHandle() called on NoHandle object");
         }
         return uniffiRustCall() { status ->
-            UniffiLib.uniffi_peppy_mobile_bindings_fn_clone_nativercscommittedsend(handle, status)
+            UniffiLib.uniffi_peppy_mobile_bindings_fn_clone_nativercscommittedsend(handle, status).also {
+                // Use a reachability fence to ensure this object isn't finalized while `handle` is
+                // "in-flight" to the Rust side of things.  Otherwise, it's possible that the GC could
+                // finalize this object and free the handle before Rust can clone it.
+                java.lang.ref.Reference.reachabilityFence(this)
+            }
         }
     }
 
@@ -12086,7 +12185,12 @@ open class NativeRcsSendPreparation: Disposable, AutoCloseable, NativeRcsSendPre
             throw InternalException("uniffiCloneHandle() called on NoHandle object");
         }
         return uniffiRustCall() { status ->
-            UniffiLib.uniffi_peppy_mobile_bindings_fn_clone_nativercssendpreparation(handle, status)
+            UniffiLib.uniffi_peppy_mobile_bindings_fn_clone_nativercssendpreparation(handle, status).also {
+                // Use a reachability fence to ensure this object isn't finalized while `handle` is
+                // "in-flight" to the Rust side of things.  Otherwise, it's possible that the GC could
+                // finalize this object and free the handle before Rust can clone it.
+                java.lang.ref.Reference.reachabilityFence(this)
+            }
         }
     }
 

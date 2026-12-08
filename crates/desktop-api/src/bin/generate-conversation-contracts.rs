@@ -8,19 +8,20 @@ use std::{env, fs, path::Path};
 use ts_rs::TS;
 
 fn contracts() -> String {
+    let config = ts_rs::Config::new();
     let declarations = [
-        ConversationFolderDto::decl(),
-        ConversationFolderReasonDto::decl(),
-        SenderUnblockStatusDto::decl(),
-        ReactionSupportDto::decl(),
-        GroupState::decl(),
-        GroupNoticeKindView::decl(),
-        GroupNoticeView::decl(),
-        GroupView::decl(),
-        NetworkAccountStateView::decl(),
-        ConversationSource::decl(),
-        ConversationView::decl(),
-        HistoryPage::decl(),
+        ConversationFolderDto::decl(&config),
+        ConversationFolderReasonDto::decl(&config),
+        SenderUnblockStatusDto::decl(&config),
+        ReactionSupportDto::decl(&config),
+        GroupState::decl(&config),
+        GroupNoticeKindView::decl(&config),
+        GroupNoticeView::decl(&config),
+        GroupView::decl(&config),
+        NetworkAccountStateView::decl(&config),
+        ConversationSource::decl(&config),
+        ConversationView::decl(&config),
+        HistoryPage::decl(&config),
     ]
     .join("\n")
     .replace("type ", "export type ");

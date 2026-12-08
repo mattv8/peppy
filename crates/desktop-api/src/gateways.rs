@@ -471,7 +471,7 @@ mod tests {
     fn mms_limit_sources_match_generated_gateway_union() {
         use ts_rs::TS;
 
-        let declaration = GatewayView::decl();
+        let declaration = GatewayView::decl(&ts_rs::Config::new());
         let union = declaration
             .split_once("mmsLimitSource?: ")
             .unwrap()

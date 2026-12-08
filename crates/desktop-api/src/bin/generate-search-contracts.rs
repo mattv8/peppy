@@ -8,22 +8,23 @@ use std::{env, fs, path::Path};
 use ts_rs::TS;
 
 fn contracts() -> String {
+    let config = ts_rs::Config::new();
     let declarations = [
-        SearchKind::decl(),
-        LocalSearchRequestView::decl(),
-        AdvanceSearchIndexInputView::decl(),
-        LocalSearchHitView::decl(),
-        SearchHasMoreView::decl(),
-        LocalSearchPageView::decl(),
-        SearchIndexStateView::decl(),
-        SearchIndexProgressView::decl(),
-        MessageWindowRequestView::decl(),
-        MessageWindowView::<()>::decl(),
-        HistorySearchState::decl(),
-        HistorySearchReason::decl(),
-        HistorySearchSnapshot::decl(),
-        StartHistorySearchInput::decl(),
-        HistorySearchAttemptInput::decl(),
+        SearchKind::decl(&config),
+        LocalSearchRequestView::decl(&config),
+        AdvanceSearchIndexInputView::decl(&config),
+        LocalSearchHitView::decl(&config),
+        SearchHasMoreView::decl(&config),
+        LocalSearchPageView::decl(&config),
+        SearchIndexStateView::decl(&config),
+        SearchIndexProgressView::decl(&config),
+        MessageWindowRequestView::decl(&config),
+        MessageWindowView::<()>::decl(&config),
+        HistorySearchState::decl(&config),
+        HistorySearchReason::decl(&config),
+        HistorySearchSnapshot::decl(&config),
+        StartHistorySearchInput::decl(&config),
+        HistorySearchAttemptInput::decl(&config),
     ]
     .join("\n")
     .replace("type ", "export type ");

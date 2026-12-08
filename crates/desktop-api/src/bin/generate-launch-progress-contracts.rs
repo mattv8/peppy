@@ -3,11 +3,12 @@ use std::{env, fs, path::Path};
 use ts_rs::TS;
 
 fn contracts() -> String {
+    let config = ts_rs::Config::new();
     let declarations = [
-        LaunchPhase::decl(),
-        LaunchStep::decl(),
-        LaunchUpdate::decl(),
-        LaunchProgress::decl(),
+        LaunchPhase::decl(&config),
+        LaunchStep::decl(&config),
+        LaunchUpdate::decl(&config),
+        LaunchProgress::decl(&config),
     ]
     .join("\n")
     .replace("type ", "export type ");
