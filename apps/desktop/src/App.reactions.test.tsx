@@ -180,9 +180,9 @@ describe("App reactions", () => {
     fireEvent.wheel(document.getElementById("message-list")!);
     act(() => ReactionObserver.intersect(reactionChip()));
     expect(document.querySelector("[data-reaction-marker]")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /River Park/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^River Park/ }));
     await screen.findByText("Attachment received");
-    fireEvent.click(screen.getByRole("button", { name: /Aurora Chen/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Aurora Chen/ }));
     await screen.findByRole("img", { name: /😆 from/ });
     vi.mocked(document.hasFocus).mockReturnValue(true);
     act(() => window.dispatchEvent(new Event("focus")));
@@ -354,7 +354,7 @@ describe("App reactions", () => {
     fireEvent.click(screen.getByRole("button", { name: "Conversations" }));
     await screen.findByText("Reacted 😆 to “plan?”");
     act(() => oldObserver.deliver(chip));
-    fireEvent.click(screen.getByRole("button", { name: /River Park/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^River Park/ }));
     await screen.findByText("Attachment received");
     act(() => oldObserver.deliver(chip));
     snapshot.encryption.state = "locked";
@@ -390,9 +390,9 @@ describe("App reactions", () => {
     render(<App hostKind="browser" />);
     await screen.findByRole("img", { name: /😆 from/ });
     expect(document.querySelector('[data-reaction-notice]')).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /River Park/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^River Park/ }));
     await screen.findByText("Attachment received");
-    fireEvent.click(screen.getByRole("button", { name: /Aurora Chen/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Aurora Chen/ }));
     await screen.findByRole("img", { name: /😆 from/ });
     expect(document.querySelector('[data-reaction-notice]')).toBeNull();
     await refreshMessages([message("plan", "plan?"), message(reactionId, "Reacted 😆 to “plan?”"), message(nextReactionId, "Reacted 😆 to “plan?”")]);

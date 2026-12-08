@@ -19,6 +19,7 @@ import {
   StatusPopover,
   ConnectionDot,
   ConversationList,
+  UPDATE_PAUSED_DESCRIPTION,
   isPopoutMode,
 } from "./index";
 
@@ -323,13 +324,6 @@ function firePointer(target: Element, type: string, pointerId: number, clientX: 
 }
 
 describe("ConversationList interactions", () => {
-  it("keeps pin and folder actions visible but disabled during an update", () => {
-    const { rerender } = render(<ConversationList conversations={threads} selectedId="" onSelect={() => {}} onTogglePin={() => {}} onRequestFolderChange={() => {}} actionsPaused />);
-    expect(screen.getAllByRole("button", { name: "Pin conversation" })[0]).toBeDisabled();
-    expect(screen.getAllByRole("button", { name: "Archive conversation" })[0]).toBeDisabled();
-    rerender(<ConversationList conversations={threads} selectedId="" onSelect={() => {}} onTogglePin={() => {}} onRequestFolderChange={() => {}} />);
-    expect(screen.getAllByRole("button", { name: "Pin conversation" })[0]).toBeEnabled();
-  });
   const threads = [
     { id: "conv-a", name: "Aurora", preview: "Hi", unread: 0 },
     { id: "conv-b", name: "Bravo", preview: "Yo", unread: 0 },
@@ -340,6 +334,245 @@ describe("ConversationList interactions", () => {
     { id: "draft-b", name: "Draft two", preview: "Draft", unread: 0, recipientlessDraft: true, draftOnly: true },
   ];
   const warning = "Deleting this draft permanently removes its text and attachments.";
+
+  const rowOf = (id: string) => document.querySelector<HTMLElement>(`[data-conversation-row="${id}"]`)!;
+  const moreButton = (id: string) => document.querySelector<HTMLButtonElement>(`[data-more-conversation-id="${id}"]`);
+  const openMenuByRightClick = (id: string) => {
+    fireEvent.contextMenu(rowOf(id).querySelector(".conversation-select")!, { clientX: 40, clientY: 60 });
+    return screen.getByRole("menu");
+  };
+  const menuItemNames = () => within(screen.getByRole("menu")).getAllByRole("menuitem").map((item) => item.textContent);
+
+  it("keeps pin and folder actions in the menu but unavailable during an update", () => {
+    const onTogglePin = vi.fn();
+    const { rerender } = render(<ConversationList conversations={threads} selectedId="" onSelect={() => {}} onTogglePin={onTogglePin} onRequestFolderChange={() => {}} actionsPaused />);
+    openMenuByRightClick("conv-a");
+    const pin = screen.getByRole("menuitem", { name: "Pin" });
+    expect(pin).toHaveAttribute("aria-disabled", "true");
+    expect(pin).toHaveAccessibleDescription(UPDATE_PAUSED_DESCRIPTION);
+    fireEvent.click(pin);
+    expect(onTogglePin).not.toHaveBeenCalled();
+    rerender(<ConversationList conversations={threads} selectedId="" onSelect={() => {}} onTogglePin={onTogglePin} onRequestFolderChange={() => {}} />);
+    expect(screen.getByRole("menuitem", { name: "Pin" })).not.toHaveAttribute("aria-disabled");
+    expect(document.getElementById("conversation-row-menu-note")).toBeNull();
+  });
+
+  it("shows a passive pin marker and no pin or folder buttons on rows", () => {
+    render(<ConversationList conversations={[{ ...threads[0], pinned: true }, threads[1]]} selectedId="" onSelect={() => {}} onTogglePin={() => {}} onRequestFolderChange={() => {}} />);
+    expect(within(rowOf("conv-a")).getByRole("img", { name: "Pinned" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^(Pin conversation|Unpin conversation|Archive conversation|Mark conversation as spam)$/ })).not.toBeInTheDocument();
+    expect(document.querySelector("[data-pin-conversation-id], [data-archive-conversation-id], [data-spam-conversation-id], [data-folder-conversation-id]")).toBeNull();
+  });
+
+  it("opens the row menu on right-click without selecting the conversation", () => {
+    const onSelect = vi.fn();
+    render(<ConversationList conversations={threads} selectedId="conv-b" onSelect={onSelect} onTogglePin={() => {}} onRequestFolderChange={() => {}} />);
+    const select = rowOf("conv-a").querySelector<HTMLElement>(".conversation-select")!;
+    expect(fireEvent.mouseDown(select, { button: 2 })).toBe(false);
+    expect(fireEvent.contextMenu(select, { clientX: 40, clientY: 60 })).toBe(false);
+    const menu = screen.getByRole("menu", { name: "Actions for Aurora" });
+    expect(menu).toHaveAttribute("data-conversation-menu-for", "conv-a");
+    expect(menuItemNames()).toEqual(["Pin", "Archive…", "Mark as spam…"]);
+    expect(within(menu).getAllByRole("separator")).toHaveLength(1);
+    expect(screen.getByRole("menuitem", { name: "Pin" })).toHaveFocus();
+    expect(rowOf("conv-a")).toHaveAttribute("data-row-menu", "open");
+    expect(moreButton("conv-a")).toHaveAttribute("aria-expanded", "true");
+    expect(moreButton("conv-a")).toHaveAttribute("aria-controls", "conversation-row-menu");
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Bravo Yo" })).toHaveAttribute("aria-current", "location");
+  });
+
+  it("offers the items each folder and pin state calls for", () => {
+    const rows = [
+      { id: "inbox-a", name: "Inbox A", preview: "", unread: 0 },
+      { id: "pinned-b", name: "Pinned B", preview: "", unread: 0, pinned: true },
+      { id: "archived-c", name: "Archived C", preview: "", unread: 0, folder: "archived" as const },
+      { id: "spam-d", name: "Spam D", preview: "", unread: 0, folder: "spam" as const, pinned: true },
+      { id: "blocked-e", name: "Blocked E", preview: "", unread: 0, folder: "spam" as const, folderReason: "blocked" as const },
+    ];
+    render(<ConversationList conversations={rows} selectedId="" onSelect={() => {}} onTogglePin={() => {}} onRequestFolderChange={() => {}} />);
+    const expected: Array<[string, string[]]> = [
+      ["inbox-a", ["Pin", "Archive…", "Mark as spam…"]],
+      ["pinned-b", ["Unpin", "Archive…", "Mark as spam…"]],
+      ["archived-c", ["Pin", "Move to Inbox", "Mark as spam…"]],
+      ["spam-d", ["Not spam"]],
+      ["blocked-e", ["Not spam…"]],
+    ];
+    for (const [id, names] of expected) {
+      openMenuByRightClick(id);
+      expect(menuItemNames()).toEqual(names);
+      fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    }
+    openMenuByRightClick("blocked-e");
+    expect(screen.getByRole("menuitem", { name: "Not spam…" })).toHaveAttribute("aria-haspopup", "dialog");
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    openMenuByRightClick("spam-d");
+    expect(screen.getByRole("menuitem", { name: "Not spam" })).not.toHaveAttribute("aria-haspopup");
+    expect(within(rowOf("spam-d")).getByRole("img", { name: "Pinned" })).toBeInTheDocument();
+  });
+
+  it("pins from the keyboard and moves focus to the row's ⋯ before the change", () => {
+    const focusedAtToggle: Array<Element | null> = [];
+    const onTogglePin = vi.fn((_id: string, _pinned: boolean) => { focusedAtToggle.push(document.activeElement); });
+    render(<ConversationList conversations={threads} selectedId="" onSelect={() => {}} onTogglePin={onTogglePin} onRequestFolderChange={() => {}} />);
+    const select = screen.getByRole("button", { name: "Aurora Hi" });
+    expect(select).toHaveAttribute("aria-keyshortcuts", "Shift+F10");
+    select.focus();
+    fireEvent.keyDown(select, { key: "F10", shiftKey: true });
+    expect(screen.getByRole("menuitem", { name: "Pin" })).toHaveFocus();
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+    expect(screen.getByRole("menuitem", { name: "Archive…" })).toHaveFocus();
+    fireEvent.keyDown(document.activeElement!, { key: "Home" });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Pin" }));
+    expect(onTogglePin).toHaveBeenCalledExactlyOnceWith("conv-a", true);
+    expect(focusedAtToggle).toEqual([moreButton("conv-a")]);
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+  });
+
+  it("opens from the ⋯, toggles closed, returns focus on Escape, and lets Tab continue from the ⋯", () => {
+    render(<ConversationList conversations={threads} selectedId="" onSelect={() => {}} onTogglePin={() => {}} onRequestFolderChange={() => {}} />);
+    const more = moreButton("conv-b")!;
+    expect(more).toHaveAccessibleName("More actions for Bravo");
+    expect(more).toHaveAttribute("aria-haspopup", "menu");
+    expect(more).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(more);
+    expect(screen.getByRole("menuitem", { name: "Pin" })).toHaveFocus();
+    fireEvent.click(more);
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(more).toHaveFocus();
+    fireEvent.keyDown(more, { key: "ArrowUp" });
+    expect(screen.getByRole("menuitem", { name: "Mark as spam…" })).toHaveFocus();
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(more).toHaveFocus();
+    fireEvent.keyDown(more, { key: "ArrowDown" });
+    expect(fireEvent.keyDown(document.activeElement!, { key: "Tab" })).toBe(true);
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(more).toHaveFocus();
+  });
+
+  it("keeps focus on the pin toggle when a saved pin turns Pin into Unpin", () => {
+    const { rerender } = render(<ConversationList conversations={threads} selectedId="" onSelect={() => {}} onTogglePin={() => {}} pendingPinId="conv-a" />);
+    openMenuByRightClick("conv-a");
+    expect(screen.getByRole("menuitem", { name: "Pin" })).toHaveFocus();
+    expect(screen.getByRole("menuitem", { name: "Pin" })).toHaveAttribute("aria-disabled", "true");
+    rerender(<ConversationList conversations={[{ ...threads[0], pinned: true }, ...threads.slice(1)]} selectedId="" onSelect={() => {}} onTogglePin={() => {}} />);
+    expect(screen.getByRole("menuitem", { name: "Unpin" })).toHaveFocus();
+    expect(screen.getByRole("menuitem", { name: "Unpin" })).not.toHaveAttribute("aria-disabled");
+  });
+
+  it("opens the menu under the ⋯ from a menu key on another control in the row", () => {
+    render(<ConversationList conversations={threads} selectedId="" onSelect={() => {}} onPopout={() => {}} onTogglePin={() => {}} />);
+    const popout = screen.getByTitle("Open Aurora as chat bubble");
+    popout.focus();
+    fireEvent.keyDown(popout, { key: "ContextMenu" });
+    expect(screen.getByRole("menuitem", { name: "Pin" })).toHaveFocus();
+    expect(fireEvent.contextMenu(screen.getByRole("menuitem", { name: "Pin" }))).toBe(false);
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(moreButton("conv-a")).toHaveFocus();
+  });
+
+  it("ignores menu keys and keyboard context menus on a row whose confirmation is open", () => {
+    render(<ConversationList conversations={threads} selectedId="" onSelect={() => {}} onRequestFolderChange={() => {}} confirmingFolderId="conv-a" onDismissConfirmation={() => {}} />);
+    const more = moreButton("conv-a")!;
+    more.focus();
+    fireEvent.keyDown(more, { key: "ArrowDown" });
+    fireEvent.keyDown(more, { key: "ArrowUp" });
+    fireEvent.keyDown(more, { key: "ContextMenu" });
+    fireEvent.keyDown(more, { key: "F10", shiftKey: true });
+    expect(fireEvent.contextMenu(more)).toBe(false);
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+  });
+
+  it("returns focus to the previously focused control after a right-click menu closes", () => {
+    render(<><input aria-label="Composer" /><ConversationList conversations={threads} selectedId="" onSelect={() => {}} onTogglePin={() => {}} onRequestFolderChange={() => {}} /></>);
+    const composer = screen.getByRole("textbox", { name: "Composer" });
+    composer.focus();
+    openMenuByRightClick("conv-c");
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(composer).toHaveFocus();
+  });
+
+  it("closes on an outside press and reopens on another row", () => {
+    render(<ConversationList conversations={threads} selectedId="" onSelect={() => {}} onTogglePin={() => {}} onRequestFolderChange={() => {}} />);
+    openMenuByRightClick("conv-a");
+    fireEvent.pointerDown(rowOf("conv-b"));
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    openMenuByRightClick("conv-b");
+    expect(screen.getByRole("menu", { name: "Actions for Bravo" })).toBeInTheDocument();
+    expect(rowOf("conv-a")).not.toHaveAttribute("data-row-menu");
+  });
+
+  it("requests folder changes with the row's ⋯ as the trigger, without selecting the row", () => {
+    const onSelect = vi.fn();
+    const onRequestFolderChange = vi.fn();
+    const rows = [threads[0], { id: "spam-c", name: "Spam C", preview: "", unread: 0, folder: "spam" as const }];
+    render(<ConversationList conversations={rows} selectedId="" onSelect={onSelect} onRequestFolderChange={onRequestFolderChange} />);
+    openMenuByRightClick("conv-a");
+    fireEvent.click(screen.getByRole("menuitem", { name: "Archive…" }));
+    openMenuByRightClick("spam-c");
+    fireEvent.click(screen.getByRole("menuitem", { name: "Not spam" }));
+    expect(onRequestFolderChange).toHaveBeenNthCalledWith(1, "conv-a", "archived", moreButton("conv-a"));
+    expect(onRequestFolderChange).toHaveBeenNthCalledWith(2, "spam-c", "inbox", moreButton("spam-c"));
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it("marks the confirming row and lets its ⋯ close the confirmation", () => {
+    const onDismissConfirmation = vi.fn();
+    const { rerender } = render(<ConversationList conversations={threads} selectedId="" onSelect={() => {}} onRequestFolderChange={() => {}} confirmingFolderId="conv-a" onDismissConfirmation={onDismissConfirmation} />);
+    const more = moreButton("conv-a")!;
+    expect(rowOf("conv-a")).toHaveAttribute("data-row-menu", "confirming");
+    expect(more).toHaveAttribute("aria-expanded", "false");
+    expect(more).not.toHaveAttribute("aria-controls");
+    fireEvent.click(more);
+    expect(onDismissConfirmation).toHaveBeenCalledOnce();
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(more).toHaveFocus();
+    rerender(<ConversationList conversations={threads} selectedId="" onSelect={() => {}} onRequestFolderChange={() => {}} onDismissConfirmation={onDismissConfirmation} />);
+    expect(rowOf("conv-a")).not.toHaveAttribute("data-row-menu");
+  });
+
+  it("shows which row is saving and makes every menu wait for it", () => {
+    const { rerender } = render(<ConversationList conversations={threads} selectedId="" onSelect={() => {}} onTogglePin={() => {}} onRequestFolderChange={() => {}} pendingFolderId="conv-a" />);
+    expect(within(rowOf("conv-a")).getByRole("img", { name: "Saving change to Aurora" })).toHaveAttribute("data-conversation-pending", "folder");
+    expect(moreButton("conv-a")).toBeEnabled();
+    openMenuByRightClick("conv-b");
+    expect(document.getElementById("conversation-row-menu-note")).toHaveTextContent("Waiting for the last change to save.");
+    for (const item of screen.getAllByRole("menuitem")) expect(item).toHaveAttribute("aria-disabled", "true");
+    rerender(<ConversationList conversations={threads} selectedId="" onSelect={() => {}} onTogglePin={() => {}} onRequestFolderChange={() => {}} pendingPinId="conv-c" actionsPaused />);
+    expect(within(rowOf("conv-c")).getByRole("img", { name: "Saving pin" })).toHaveAttribute("data-conversation-pending", "pin");
+    expect(document.getElementById("conversation-row-menu-note")).toHaveTextContent(UPDATE_PAUSED_DESCRIPTION);
+  });
+
+  it("offers no menu, ⋯ or right-click handling without actions", () => {
+    const draft = { id: "draft-x", name: "Draft X", preview: "", unread: 0, recipientlessDraft: true, draftOnly: true };
+    render(<ConversationList conversations={threads} selectedId="" onSelect={() => {}} onPopout={() => {}} />);
+    expect(document.querySelector("[data-more-conversation-id]")).toBeNull();
+    expect(fireEvent.contextMenu(rowOf("conv-a"))).toBe(true);
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Aurora Hi" })).not.toHaveAttribute("aria-keyshortcuts");
+    cleanup();
+    render(<ConversationList conversations={[draft]} selectedId="" onSelect={() => {}} onTogglePin={() => {}} onRequestFolderChange={() => {}} />);
+    expect(moreButton("draft-x")).toBeNull();
+    expect(fireEvent.contextMenu(rowOf("draft-x"))).toBe(true);
+  });
+
+  it("closes the menu when its row leaves the list or loses its actions", () => {
+    const { rerender } = render(<ConversationList conversations={threads} selectedId="" onSelect={() => {}} onTogglePin={() => {}} onRequestFolderChange={() => {}} />);
+    openMenuByRightClick("conv-b");
+    rerender(<ConversationList conversations={[threads[0], threads[2]]} selectedId="" onSelect={() => {}} onTogglePin={() => {}} onRequestFolderChange={() => {}} />);
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    openMenuByRightClick("conv-a");
+    rerender(<ConversationList conversations={[threads[0], threads[2]]} selectedId="" onSelect={() => {}} />);
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+  });
+
+  it("keeps the menu for network rows, which have no pop-out", () => {
+    const network = { id: "wa-family", name: "Rivera family", preview: "", unread: 0, source: { kind: "network" as const, network: "whatsapp", accountId: "acct-1", label: "WhatsApp" } };
+    render(<ConversationList conversations={[network]} selectedId="" onSelect={() => {}} onPopout={() => {}} onTogglePin={() => {}} onRequestFolderChange={() => {}} />);
+    expect(moreButton("wa-family")).toBeInTheDocument();
+    expect(document.querySelector('[data-conversation-row="wa-family"] [data-popout-conversation-id]')).toBeNull();
+  });
 
   it("keeps selection and popout independent across rows", () => {
     const onSelect = vi.fn();
@@ -456,202 +689,6 @@ describe("ConversationList interactions", () => {
     expect(status).toHaveTextContent(/permanently removes its text and attachments/);
     expect(status).not.toHaveClass("sr-only");
     expect(screen.getByRole("button", { name: "Confirm delete draft for Draft two" })).toHaveAccessibleDescription(warning);
-  });
-
-  it("uses the leading unpin action without selecting the conversation", () => {
-    const onSelect = vi.fn();
-    const onTogglePin = vi.fn();
-    render(<ConversationList conversations={[{ ...threads[0], pinned: true }]} selectedId="" onSelect={onSelect} onTogglePin={onTogglePin} />);
-
-    const unpin = screen.getByRole("button", { name: "Unpin conversation" });
-    fireEvent.click(unpin);
-
-    expect(onTogglePin).toHaveBeenCalledOnce();
-    expect(onTogglePin).toHaveBeenCalledWith("conv-a", false);
-    expect(onSelect).not.toHaveBeenCalled();
-    expect(unpin).toHaveAttribute("data-pin-conversation-id", "conv-a");
-    expect(unpin).toHaveAttribute("title", "Unpin Aurora");
-    expect(unpin.closest(".conversation-select")).toBeNull();
-    expect(document.querySelector("button button")).toBeNull();
-    expect(document.querySelectorAll("[data-pin-conversation-id='conv-a']")).toHaveLength(1);
-    const select = document.querySelector<HTMLButtonElement>("[data-conversation-id='conv-a']")!;
-    expect(unpin.compareDocumentPosition(select) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(document.querySelector("[data-conversation-actions]")).not.toBeInTheDocument();
-    expect(unpin.querySelectorAll("svg[aria-hidden='true']")).toHaveLength(2);
-    fireEvent.click(select);
-    expect(onSelect).toHaveBeenCalledExactlyOnceWith("conv-a");
-  });
-
-  it("uses a trailing Pin action for unpinned conversations and keeps a pending leading unpin action visible", () => {
-    const { rerender } = render(<ConversationList conversations={threads} selectedId="" onSelect={() => {}} onTogglePin={() => {}} />);
-
-    const pin = document.querySelector<HTMLButtonElement>("[data-pin-conversation-id='conv-a']")!;
-    expect(pin.closest("[data-conversation-actions]")).toBeInTheDocument();
-    expect(pin.querySelector(".lucide-pin")).toBeInTheDocument();
-    expect(pin).toHaveAccessibleName("Pin conversation");
-
-    rerender(<ConversationList conversations={[{ ...threads[0], pinned: true }, ...threads.slice(1)]} selectedId="" onSelect={() => {}} onTogglePin={() => {}} pendingPinId="conv-a" />);
-
-    const unpin = document.querySelector<HTMLButtonElement>("[data-pin-conversation-id='conv-a']")!;
-    expect(unpin).toBeDisabled();
-    expect(unpin).toHaveClass("pending");
-    expect(unpin.querySelector(".busy-indicator-icon")).toBeInTheDocument();
-    expect(unpin.closest("[data-conversation-actions]")).toBeNull();
-    const otherPin = document.querySelector<HTMLButtonElement>("[data-pin-conversation-id='conv-b']")!;
-    expect(otherPin).toBeDisabled();
-    expect(otherPin).not.toHaveClass("pending");
-    expect(otherPin.closest("[data-conversation-actions]")).not.toHaveAttribute("data-pending-pin");
-  });
-
-  it("keeps a passive pinned marker when unpinning is unavailable", () => {
-    render(<ConversationList conversations={[{ ...threads[0], pinned: true }]} selectedId="" onSelect={() => {}} />);
-
-    expect(screen.getByRole("img", { name: "Pinned" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Unpin conversation" })).not.toBeInTheDocument();
-  });
-
-  it("does not offer pinning for draft-only conversations", () => {
-    render(<ConversationList conversations={[{ ...drafts[0], pinned: true }]} selectedId="draft-a" onSelect={() => {}} onTogglePin={() => {}} />);
-
-    expect(document.querySelector("[data-pin-conversation-id]")).not.toBeInTheDocument();
-    expect(screen.queryByRole("img", { name: "Pinned" })).not.toBeInTheDocument();
-  });
-
-  const folderRows = [
-    { id: "inbox-a", name: "Inbox A", preview: "", unread: 0 },
-    { id: "archived-b", name: "Archived B", preview: "", unread: 0, folder: "archived" as const },
-    { id: "spam-c", name: "Spam C", preview: "", unread: 0, folder: "spam" as const },
-  ];
-  const folderButtons = (rowId: string) => Array.from(document.querySelectorAll<HTMLButtonElement>(`[data-conversation-row='${rowId}'] .conversation-folder-action`));
-
-  it("keeps pinned spam passive while allowing archived conversations to unpin", () => {
-    render(<ConversationList conversations={folderRows.map((row) => ({ ...row, pinned: true }))} selectedId="" onSelect={() => {}} onTogglePin={() => {}} />);
-
-    expect(document.querySelector("[data-pin-conversation-id='spam-c']")).not.toBeInTheDocument();
-    const spamRow = document.querySelector("[data-conversation-row='spam-c']")!;
-    expect(within(spamRow as HTMLElement).getByRole("img", { name: "Pinned" })).toBeInTheDocument();
-    expect(document.querySelector("[data-pin-conversation-id='archived-b']")).toHaveAccessibleName("Unpin conversation");
-  });
-
-  it.each([
-    { pendingPinId: "another-row" },
-    { pendingFolderId: "another-row" },
-    { pendingFolderId: "conv-a" },
-  ])("blocks leading unpin requests while any pin or folder action is pending: %j", (pending) => {
-    const onTogglePin = vi.fn();
-    const onSelect = vi.fn();
-    render(<ConversationList conversations={[{ ...threads[0], pinned: true }]} selectedId="" onSelect={onSelect} onTogglePin={onTogglePin} {...pending} />);
-
-    const unpin = screen.getByRole("button", { name: "Unpin conversation" });
-    expect(unpin).toBeDisabled();
-    expect(unpin).not.toHaveClass("pending");
-    fireEvent.click(unpin);
-    expect(onTogglePin).not.toHaveBeenCalled();
-    expect(onSelect).not.toHaveBeenCalled();
-  });
-
-  it("offers the folder actions each folder calls for", () => {
-    render(<ConversationList conversations={folderRows} selectedId="" onSelect={() => {}} onRequestFolderChange={() => {}} />);
-
-    expect(folderButtons("inbox-a").map((button) => button.getAttribute("aria-label"))).toEqual(["Archive conversation", "Mark conversation as spam"]);
-    expect(folderButtons("archived-b").map((button) => button.getAttribute("aria-label"))).toEqual(["Move conversation to Inbox", "Mark conversation as spam"]);
-    expect(folderButtons("spam-c").map((button) => button.getAttribute("aria-label"))).toEqual(["Not spam"]);
-    expect(document.querySelector("[data-archive-conversation-id='inbox-a']")).toHaveAttribute("title", "Archive Inbox A");
-    expect(document.querySelector("[data-spam-conversation-id='inbox-a']")).toHaveAttribute("title", "Mark Inbox A as spam");
-    expect(document.querySelector("[data-folder-conversation-id='archived-b']")).toHaveAttribute("title", "Move Archived B to Inbox");
-    expect(document.querySelector("[data-spam-conversation-id='archived-b']")).toBeInTheDocument();
-    expect(document.querySelector("[data-folder-conversation-id='spam-c']")).toHaveAttribute("title", "Move Spam C out of Spam");
-  });
-
-  it("hides the Pin button on spam rows but keeps it on archived rows", () => {
-    render(<ConversationList conversations={folderRows} selectedId="" onSelect={() => {}} onTogglePin={() => {}} onRequestFolderChange={() => {}} />);
-
-    expect(document.querySelector("[data-pin-conversation-id='spam-c']")).not.toBeInTheDocument();
-    expect(document.querySelector("[data-pin-conversation-id='archived-b']")).toBeInTheDocument();
-    expect(document.querySelector("[data-pin-conversation-id='inbox-a']")).toBeInTheDocument();
-  });
-
-  it("requests a folder change with the row, target folder, and trigger without selecting the row", () => {
-    const onSelect = vi.fn();
-    const onRequestFolderChange = vi.fn();
-    render(<ConversationList conversations={folderRows} selectedId="" onSelect={onSelect} onRequestFolderChange={onRequestFolderChange} />);
-
-    const archive = screen.getByRole("button", { name: "Archive conversation" });
-    fireEvent.click(archive);
-    const notSpam = screen.getByRole("button", { name: "Not spam" });
-    fireEvent.click(notSpam);
-
-    expect(onRequestFolderChange).toHaveBeenNthCalledWith(1, "inbox-a", "archived", archive);
-    expect(onRequestFolderChange).toHaveBeenNthCalledWith(2, "spam-c", "inbox", notSpam);
-    expect(onSelect).not.toHaveBeenCalled();
-  });
-
-  it("omits folder actions for draft rows and when no folder handler is provided", () => {
-    const draft = { id: "draft-x", name: "Draft X", preview: "", unread: 0, recipientlessDraft: true, draftOnly: true };
-    const { unmount } = render(<ConversationList conversations={[draft]} selectedId="draft-x" onSelect={() => {}} onRequestFolderChange={() => {}} />);
-    expect(document.querySelector(".conversation-folder-action")).not.toBeInTheDocument();
-    unmount();
-
-    render(<ConversationList conversations={folderRows} selectedId="" onSelect={() => {}} />);
-    expect(document.querySelector(".conversation-folder-action")).not.toBeInTheDocument();
-    expect(document.querySelector("[data-conversation-actions]")).not.toBeInTheDocument();
-  });
-
-  it("marks the confirming archive or spam action as an expanded dialog trigger", () => {
-    const { rerender } = render(<ConversationList conversations={folderRows} selectedId="" onSelect={() => {}} onRequestFolderChange={() => {}} />);
-    const archive = screen.getByRole("button", { name: "Archive conversation" });
-    expect(archive).toHaveAttribute("aria-haspopup", "dialog");
-    expect(archive).toHaveAttribute("aria-expanded", "false");
-    expect(archive).not.toHaveAttribute("aria-controls");
-
-    rerender(<ConversationList conversations={folderRows} selectedId="" onSelect={() => {}} onRequestFolderChange={() => {}} confirmingFolderId="inbox-a" />);
-
-    expect(archive).toHaveAttribute("aria-expanded", "true");
-    expect(archive).toHaveAttribute("aria-controls", "conversation-folder-confirmation");
-    expect(document.querySelector("[data-spam-conversation-id='inbox-a']")).toHaveAttribute("aria-expanded", "true");
-    expect(document.querySelector("[data-spam-conversation-id='archived-b']")).toHaveAttribute("aria-expanded", "false");
-    expect(document.querySelector("[data-folder-conversation-id='archived-b']")).not.toHaveAttribute("aria-haspopup");
-  });
-
-  it("expands only the confirming target when confirmingFolder is given", () => {
-    const { rerender } = render(<ConversationList conversations={folderRows} selectedId="" onSelect={() => {}} onRequestFolderChange={() => {}} confirmingFolderId="inbox-a" confirmingFolder="archived" />);
-
-    const archive = document.querySelector("[data-archive-conversation-id='inbox-a']")!;
-    const spam = document.querySelector("[data-spam-conversation-id='inbox-a']")!;
-    expect(archive).toHaveAttribute("aria-expanded", "true");
-    expect(archive).toHaveAttribute("aria-controls", "conversation-folder-confirmation");
-    expect(spam).toHaveAttribute("aria-expanded", "false");
-    expect(spam).not.toHaveAttribute("aria-controls");
-
-    rerender(<ConversationList conversations={folderRows} selectedId="" onSelect={() => {}} onRequestFolderChange={() => {}} confirmingFolderId="inbox-a" confirmingFolder="spam" />);
-    expect(archive).toHaveAttribute("aria-expanded", "false");
-    expect(spam).toHaveAttribute("aria-expanded", "true");
-    expect(spam).toHaveAttribute("aria-controls", "conversation-folder-confirmation");
-  });
-
-  it("keeps the pending folder action visible and disables folder and pin actions while a folder change is pending", () => {
-    const pinnable = [...folderRows, { id: "pin-d", name: "Pin D", preview: "", unread: 0 }];
-    const { rerender } = render(<ConversationList conversations={pinnable} selectedId="" onSelect={() => {}} onTogglePin={() => {}} onRequestFolderChange={() => {}} />);
-
-    rerender(<ConversationList conversations={pinnable} selectedId="" onSelect={() => {}} onTogglePin={() => {}} onRequestFolderChange={() => {}} pendingFolderId="inbox-a" pendingFolder="archived" />);
-
-    const archive = document.querySelector<HTMLButtonElement>("[data-archive-conversation-id='inbox-a']")!;
-    expect(archive).toBeDisabled();
-    expect(archive).toHaveClass("pending");
-    expect(archive.querySelector(".busy-indicator-icon")).toBeInTheDocument();
-    expect(document.querySelector("[data-spam-conversation-id='inbox-a']")).toBeDisabled();
-    expect(document.querySelector("[data-spam-conversation-id='inbox-a']")).not.toHaveClass("pending");
-    expect(document.querySelector("[data-folder-conversation-id='archived-b']")).toBeDisabled();
-    expect(document.querySelector("[data-pin-conversation-id='pin-d']")).toBeDisabled();
-    expect(document.querySelector("[data-pin-conversation-id='inbox-a']")).toBeDisabled();
-  });
-
-  it("disables folder actions while a pin change is pending", () => {
-    render(<ConversationList conversations={folderRows} selectedId="" onSelect={() => {}} onTogglePin={() => {}} onRequestFolderChange={() => {}} pendingPinId="archived-b" />);
-
-    expect(document.querySelector("[data-folder-conversation-id='archived-b']")).toBeDisabled();
-    expect(document.querySelector("[data-archive-conversation-id='inbox-a']")).toBeDisabled();
-    expect(document.querySelector("[data-folder-conversation-id='spam-c']")).toBeDisabled();
   });
 
   it("shows the empty label for an empty folder view and defaults to the inbox label", () => {

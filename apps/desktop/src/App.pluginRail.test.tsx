@@ -6,6 +6,7 @@ import type { PluginSummary } from "@peppy/generated/plugins";
 import { App } from "./App";
 import { bridge, fixtureBridge, type DesktopSnapshot } from "./bridge/bridge";
 import { fixtureWhatsAppConversations } from "./bridge/fixtureBridge";
+import { rowMenuItem } from "./test-support/rowMenu";
 
 const VIEW = "plugin:com.example.notes:inbox";
 
@@ -178,7 +179,7 @@ describe("plugin store shared by App and Settings", () => {
     });
     render(<App />);
     fireEvent.click(await screen.findByRole("tab", { name: "Phone (Notes)" }));
-    fireEvent.click(document.querySelector<HTMLElement>('[data-archive-conversation-id="conv-aurora"]')!);
+    fireEvent.click(await rowMenuItem("conv-aurora", "Archive…"));
     const confirmation = await screen.findByRole("dialog", { name: /^Archive the conversation with/ });
     fireEvent.click(within(confirmation).getByRole("button", { name: "Archive" }));
     await waitFor(() => expect(document.getElementById("tabpanel-plugin-com_example_notes__phone")).toBeNull());

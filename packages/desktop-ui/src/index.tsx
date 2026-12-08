@@ -1,5 +1,6 @@
 import { UPDATE_PAUSED_DESCRIPTION } from "./updatePausedCopy";
 import { NetworkGlyph } from "./network-icons";
+import { ConversationRowMenu, CONVERSATION_ROW_MENU_ID, type ConversationRowMenuAction, type ConversationRowMenuAnchor, type ConversationRowMenuDismissal, type ConversationRowMenuEntry, type ConversationRowMenuItem } from "./ConversationRowMenu";
 import type { ClipboardEvent, KeyboardEvent, PointerEvent, ReactElement, ReactNode, Ref } from "react";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import {
@@ -8,6 +9,7 @@ import {
   Check,
   Bell,
   Clock,
+  Ellipsis,
   ExternalLink,
   GripVertical,
   Info,
@@ -1066,19 +1068,46 @@ export function AppTitlebar({
   );
 }
 
-const FOLDER_CONFIRMATION_ID = "conversation-folder-confirmation";
-const SENDER_UNBLOCK_CONFIRMATION_ID = "sender-unblock-confirmation";
+const ROW_MENU_WAIT_REASON = "Waiting for the last change to save.";
 type FolderActionKind = "archive" | "restore" | "spam" | "notSpam";
-const FOLDER_ACTIONS: Record<FolderActionKind, { to: ConversationFolder; label: string; title(name: string): string; Icon: typeof Archive; hook: string; confirms: boolean }> = {
-  archive: { to: "archived", label: "Archive conversation", title: (name) => `Archive ${name}`, Icon: Archive, hook: "data-archive-conversation-id", confirms: true },
-  restore: { to: "inbox", label: "Move conversation to Inbox", title: (name) => `Move ${name} to Inbox`, Icon: ArchiveRestore, hook: "data-folder-conversation-id", confirms: false },
-  spam: { to: "spam", label: "Mark conversation as spam", title: (name) => `Mark ${name} as spam`, Icon: ShieldAlert, hook: "data-spam-conversation-id", confirms: true },
-  notSpam: { to: "inbox", label: "Not spam", title: (name) => `Move ${name} out of Spam`, Icon: ShieldCheck, hook: "data-folder-conversation-id", confirms: false },
+const PIN_ITEM: ConversationRowMenuItem = { action: "pin", label: "Pin", Icon: Pin, opensDialog: false, slot: "pin" };
+const UNPIN_ITEM: ConversationRowMenuItem = { action: "unpin", label: "Unpin", Icon: PinOff, opensDialog: false, slot: "pin" };
+const FOLDER_MENU_ITEMS: Record<FolderActionKind, ConversationRowMenuItem> = {
+  archive: { action: "archive", label: "Archive…", Icon: Archive, opensDialog: true },
+  restore: { action: "restore", label: "Move to Inbox", Icon: ArchiveRestore, opensDialog: false },
+  spam: { action: "spam", label: "Mark as spam…", Icon: ShieldAlert, opensDialog: true },
+  notSpam: { action: "not-spam", label: "Not spam", Icon: ShieldCheck, opensDialog: false },
 };
+/** Not spam on a number blocked on the phone also unblocks it there, so it asks first. */
+const BLOCKED_NOT_SPAM_ITEM: ConversationRowMenuItem = { ...FOLDER_MENU_ITEMS.notSpam, label: "Not spam…", opensDialog: true };
+const FOLDER_TARGETS: Partial<Record<ConversationRowMenuAction, ConversationFolder>> = { archive: "archived", restore: "inbox", spam: "spam", "not-spam": "inbox" };
+
 function folderActionsFor(folder: ConversationFolder): FolderActionKind[] {
   if (folder === "spam") return ["notSpam"];
   return folder === "archived" ? ["restore", "spam"] : ["archive", "spam"];
 }
+
+/** The row's pin and folder actions in menu order. Empty means no ⋯ and no right-click menu. */
+function conversationRowMenuEntries(c: Conversation, canTogglePin: boolean, canChangeFolder: boolean): ConversationRowMenuEntry[] {
+  const folder = c.folder ?? "inbox";
+  const pinItems: ConversationRowMenuItem[] = canTogglePin && !c.draftOnly && folder !== "spam" ? [c.pinned ? UNPIN_ITEM : PIN_ITEM] : [];
+  const folderItems: ConversationRowMenuItem[] = canChangeFolder && !c.draftOnly
+    ? folderActionsFor(folder).map((kind) => (kind === "notSpam" && c.folderReason === "blocked" ? BLOCKED_NOT_SPAM_ITEM : FOLDER_MENU_ITEMS[kind]))
+    : [];
+  return pinItems.length && folderItems.length ? [...pinItems, "separator" as const, ...folderItems] : [...pinItems, ...folderItems];
+}
+
+type OpenRowMenu = {
+  id: string;
+  trigger: HTMLButtonElement;
+  anchor: ConversationRowMenuAnchor;
+  /** Opened by a mouse right-click: closing hands focus back to where it was instead of to the ⋯. */
+  fromPointer: boolean;
+  previousFocus: Element | null;
+  focusLast: boolean;
+};
+
+const isMenuKey = (event: { key: string; shiftKey: boolean }) => event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey);
 
 export function ConversationList({
   conversations,
@@ -1095,9 +1124,8 @@ export function ConversationList({
   pendingPinId,
   onRequestFolderChange,
   pendingFolderId,
-  pendingFolder,
   confirmingFolderId,
-  confirmingFolder,
+  onDismissConfirmation,
   emptyLabel = "No conversations yet",
   loading = false,
   popoutMode = "bubble",
@@ -1115,19 +1143,63 @@ export function ConversationList({
   deletingId?: string;
   deleteWarningId?: string;
   pendingPinId?: string;
-  /** Requests a folder change; the caller confirms archive and spam before writing. */
+  /** Requests a folder change. `trigger` is the row's ⋯ button, which anchors any confirmation the caller opens. */
   onRequestFolderChange?(id: string, folder: ConversationFolder, trigger: HTMLButtonElement): void;
   pendingFolderId?: string;
-  /** Target folder of the pending change; without it every folder action on the pending row shows as pending. */
-  pendingFolder?: ConversationFolder;
+  /** The row whose archive, spam or unblock confirmation hangs off its ⋯. */
   confirmingFolderId?: string;
-  /** Target of the open confirmation on `confirmingFolderId`; without it both archive and spam read as expanded. */
-  confirmingFolder?: "archived" | "spam";
+  /** Closes that confirmation when its ⋯ is pressed again, like Cancel. */
+  onDismissConfirmation?(): void;
   /** Shown when the list has no rows. */
   emptyLabel?: string;
   loading?: boolean;
   popoutMode?: PopoutMode;
 }) {
+  const [openMenu, setOpenMenu] = useState<OpenRowMenu>();
+  const moreButtons = useRef(new Map<string, HTMLButtonElement>());
+  const canTogglePin = Boolean(onTogglePin);
+  const canChangeFolder = Boolean(onRequestFolderChange);
+  const menuConversation = openMenu ? conversations.find((c) => c.id === openMenu.id) : undefined;
+  const menuEntries = menuConversation ? conversationRowMenuEntries(menuConversation, canTogglePin, canChangeFolder) : [];
+  const menuShown = Boolean(openMenu?.trigger.isConnected && menuEntries.length);
+  const unavailableReason = actionsPaused
+    ? UPDATE_PAUSED_DESCRIPTION
+    : pendingPinId !== undefined || pendingFolderId !== undefined ? ROW_MENU_WAIT_REASON : undefined;
+
+  // Close when the row leaves the list or loses its actions (vault lock, app lock, session change).
+  useEffect(() => {
+    if (openMenu && !menuShown) setOpenMenu(undefined);
+  }, [openMenu, menuShown]);
+
+  const openRowMenu = (id: string, pointer?: { x: number; y: number }, focusLast = false) => {
+    const trigger = moreButtons.current.get(id);
+    if (!trigger) return;
+    setOpenMenu({ id, trigger, anchor: pointer ? { kind: "point", ...pointer } : { kind: "button", element: trigger }, fromPointer: Boolean(pointer), previousFocus: document.activeElement, focusLast });
+  };
+  const focusAfterMenu = (menu: OpenRowMenu) => {
+    const previous = menu.previousFocus;
+    const target = menu.fromPointer && previous instanceof HTMLElement && previous.isConnected && previous !== document.body ? previous : menu.trigger;
+    target.focus();
+  };
+  const dismissMenu = (reason: ConversationRowMenuDismissal) => {
+    if (!openMenu) return;
+    setOpenMenu(undefined);
+    if (reason === "escape") focusAfterMenu(openMenu);
+    if (reason === "tab") openMenu.trigger.focus();
+  };
+  // Focus moves before the action runs, so App's pin focus restore sees the ⋯ as the origin.
+  const chooseMenuItem = (item: ConversationRowMenuItem) => {
+    if (!openMenu) return;
+    setOpenMenu(undefined);
+    focusAfterMenu(openMenu);
+    if (item.action === "pin" || item.action === "unpin") {
+      onTogglePin?.(openMenu.id, item.action === "pin");
+      return;
+    }
+    const folder = FOLDER_TARGETS[item.action];
+    if (folder) onRequestFolderChange?.(openMenu.id, folder, openMenu.trigger);
+  };
+
   return (
     <nav id="conversation-list" aria-label="Conversations" aria-busy={loading}>
       <ul id="conversation-list-rows" role="list">
@@ -1138,31 +1210,43 @@ export function ConversationList({
             const isDeleteConfirmation = deleteConfirmationId === c.id;
             const isPinPending = pendingPinId === c.id;
             const isFolderPending = pendingFolderId === c.id;
-            const isOtherActionPending = pendingPinId !== undefined || pendingFolderId !== undefined;
-            const folder = c.folder ?? "inbox";
-            const canPin = !c.draftOnly && folder !== "spam";
-            const canUnpin = Boolean(onTogglePin && canPin && c.pinned);
-            const hasTrailingPinAction = Boolean(onTogglePin && canPin && !c.pinned);
+            const hasMenu = conversationRowMenuEntries(c, canTogglePin, canChangeFolder).length > 0;
+            const menuOpen = menuShown && openMenu?.id === c.id;
+            const isConfirming = hasMenu && confirmingFolderId === c.id;
+            const hasDeleteDraft = Boolean(c.recipientlessDraft && c.draftOnly && onDelete);
             // Network conversations have no popout (ux.md §9 feature matrix: floating heads are not offered).
             const canPopout = Boolean(onPopout) && !c.source;
             return <li key={c.id}>
-              <div className={`conversation-row ${selectedId === c.id ? "selected" : ""}`} data-conversation-row={c.id}>
-                {canUnpin && <button
-                  type="button"
-                  className={`conversation-pin conversation-pin-leading ${isPinPending ? "pending" : ""}`}
-                  data-pin-conversation-id={c.id}
-                  aria-label="Unpin conversation"
-                  title={actionsPaused ? UPDATE_PAUSED_DESCRIPTION : `Unpin ${c.name}`}
-                  aria-describedby={actionsPaused ? "update-paused-description" : undefined}
-                  disabled={actionsPaused || isOtherActionPending}
-                  onClick={() => onTogglePin?.(c.id, false)}
+              <div
+                className={`conversation-row ${selectedId === c.id ? "selected" : ""}`}
+                data-conversation-row={c.id}
+                data-row-menu={menuOpen ? "open" : isConfirming ? "confirming" : undefined}
+                onMouseDown={hasMenu ? (event) => { if (event.button === 2) event.preventDefault(); } : undefined}
+                onContextMenu={hasMenu ? (event) => {
+                  event.preventDefault();
+                  // Shift+F10 and the ContextMenu key fire contextmenu after their keydown already opened the menu.
+                  if (openMenu?.id === c.id || isConfirming) return;
+                  const fromTouch = (event.nativeEvent as { pointerType?: string }).pointerType === "touch";
+                  openRowMenu(c.id, fromTouch ? undefined : { x: event.clientX, y: event.clientY });
+                } : undefined}
+                onKeyDown={hasMenu ? (event) => {
+                  if (!isMenuKey(event) || menuOpen || isConfirming) return;
+                  event.preventDefault();
+                  openRowMenu(c.id);
+                } : undefined}
+              >
+                <button
+                  data-conversation-id={c.id}
+                  className="conversation-select"
+                  aria-current={selectedId === c.id ? "location" : undefined}
+                  aria-keyshortcuts={hasMenu ? "Shift+F10" : undefined}
+                  onClick={() => onSelect(c.id)}
                 >
-                  {isPinPending ? <Loader className="busy-indicator-icon" size={12} aria-hidden /> : <><Pin className="conversation-pin-icon" size={12} aria-hidden /><PinOff className="conversation-unpin-icon" size={12} aria-hidden /></>}
-                </button>}
-                <button data-conversation-id={c.id} className="conversation-select" aria-current={selectedId === c.id ? "location" : undefined} onClick={() => onSelect(c.id)}>
                   <ContactAvatar {...(c.avatar ?? conversationAvatar({ id: c.id, name: c.name }))} size={36} className="avatar" />
                   <span className="conversation-copy">
-                    <b title={c.name} className={isDeleteConfirmation ? "sr-only" : undefined}>{canUnpin ? <span className="conversation-pin-marker-placeholder" aria-hidden /> : c.pinned && !c.draftOnly && <span className="conversation-pin-marker" role="img" aria-label="Pinned" title="Pinned"><Pin size={12} aria-hidden /></span>}{c.source && <span className="conversation-network-marker" data-network-marker={c.source.network} role="img" aria-label={c.source.label} title={c.source.label}><NetworkGlyph network={c.source.network} /></span>}{c.name}</b>
+                    <b title={c.name} className={isDeleteConfirmation ? "sr-only" : undefined}>{isPinPending
+                      ? <span className="conversation-pin-marker" data-conversation-pending="pin" role="img" aria-label="Saving pin"><Loader className="busy-indicator-icon" size={12} aria-hidden /></span>
+                      : c.pinned && !c.draftOnly && <span className="conversation-pin-marker" role="img" aria-label="Pinned" title="Pinned"><Pin size={12} aria-hidden /></span>}{c.source && <span className="conversation-network-marker" data-network-marker={c.source.network} role="img" aria-label={c.source.label} title={c.source.label}><NetworkGlyph network={c.source.network} /></span>}{c.name}</b>
                     {isDeleteConfirmation ? (
                       <small id={deleteWarningId ?? `delete-draft-warning-${c.id}`} className="conversation-delete-warning" role="status">Deleting this draft permanently removes its text and attachments.</small>
                     ) : <small>{c.preview}</small>}
@@ -1173,48 +1257,30 @@ export function ConversationList({
                     </span>
                   )}
                 </button>
-                {((c.recipientlessDraft && c.draftOnly && onDelete) || canPopout || hasTrailingPinAction || (onRequestFolderChange && !c.draftOnly)) && <div data-conversation-actions data-pending-pin={isPinPending || undefined}>
-                  {hasTrailingPinAction && <button
+                {(hasMenu || canPopout || hasDeleteDraft || isFolderPending) && <div data-conversation-actions>
+                  {isFolderPending && <span className="conversation-pending" data-conversation-pending="folder" role="img" aria-label={`Saving change to ${c.name}`}><Loader className="busy-indicator-icon" size={15} aria-hidden /></span>}
+                  {hasMenu && <button
                     type="button"
-                    className={`conversation-pin ${isPinPending ? "pending" : ""}`}
-                    data-pin-conversation-id={c.id}
-                    aria-label="Pin conversation"
-                    title={actionsPaused ? UPDATE_PAUSED_DESCRIPTION : `Pin ${c.name}`}
-                    aria-describedby={actionsPaused ? "update-paused-description" : undefined}
-                    disabled={actionsPaused || isOtherActionPending}
+                    ref={(element) => { if (element) moreButtons.current.set(c.id, element); else moreButtons.current.delete(c.id); }}
+                    className="conversation-more"
+                    data-more-conversation-id={c.id}
+                    aria-label={`More actions for ${c.name}`}
+                    title="More actions"
+                    aria-haspopup="menu"
+                    aria-expanded={menuOpen}
+                    aria-controls={menuOpen ? CONVERSATION_ROW_MENU_ID : undefined}
                     onClick={(event) => {
-                      event.stopPropagation();
-                      onTogglePin?.(c.id, true);
+                      const more = event.currentTarget;
+                      if (menuOpen) { setOpenMenu(undefined); more.focus(); return; }
+                      if (isConfirming && onDismissConfirmation) { onDismissConfirmation(); more.focus(); return; }
+                      openRowMenu(c.id);
                     }}
-                  >
-                    {isPinPending ? <Loader className="busy-indicator-icon" size={15} aria-hidden /> : <Pin size={15} aria-hidden />}
-                  </button>}
-                  {onRequestFolderChange && !c.draftOnly && folderActionsFor(folder).map((kind) => {
-                    const action = FOLDER_ACTIONS[kind];
-                    const isActive = isFolderPending && (pendingFolder === undefined || pendingFolder === action.to);
-                    const blockedNotSpam = kind === "notSpam" && c.folderReason === "blocked";
-                    const confirms = action.confirms || blockedNotSpam;
-                    const isConfirming = confirms && confirmingFolderId === c.id && (confirmingFolder === undefined || confirmingFolder === action.to);
-                    return <button
-                      key={kind}
-                      type="button"
-                      className={`conversation-folder-action ${isActive ? "pending" : ""}`}
-                      {...{ [action.hook]: c.id }}
-                      aria-label={action.label}
-                      title={actionsPaused ? UPDATE_PAUSED_DESCRIPTION : blockedNotSpam ? `Not spam: unblock ${c.name} on your phone` : action.title(c.name)}
-                      aria-describedby={actionsPaused ? "update-paused-description" : undefined}
-                      aria-haspopup={confirms ? "dialog" : undefined}
-                      aria-expanded={confirms ? isConfirming : undefined}
-                      aria-controls={isConfirming ? blockedNotSpam ? SENDER_UNBLOCK_CONFIRMATION_ID : FOLDER_CONFIRMATION_ID : undefined}
-                      disabled={actionsPaused || isOtherActionPending}
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        onRequestFolderChange(c.id, action.to, event.currentTarget);
-                      }}
-                    >
-                      {isActive ? <Loader className="busy-indicator-icon" size={15} aria-hidden /> : <action.Icon size={15} aria-hidden />}
-                    </button>;
-                  })}
+                    onKeyDown={(event) => {
+                      if (menuOpen || isConfirming || (event.key !== "ArrowDown" && event.key !== "ArrowUp")) return;
+                      event.preventDefault();
+                      openRowMenu(c.id, undefined, event.key === "ArrowUp");
+                    }}
+                  ><Ellipsis size={15} aria-hidden /></button>}
                   {c.recipientlessDraft && c.draftOnly && onDelete && <button
                     type="button"
                     className={`conversation-delete ${isDeleteConfirmation ? "confirming" : ""}`}
@@ -1246,6 +1312,17 @@ export function ConversationList({
           <li className="sidebar-empty">{emptyLabel}</li>
         )}
       </ul>
+      {menuShown && openMenu && menuConversation && <ConversationRowMenu
+        conversationId={menuConversation.id}
+        conversationName={menuConversation.name}
+        entries={menuEntries}
+        anchor={openMenu.anchor}
+        trigger={openMenu.trigger}
+        unavailableReason={unavailableReason}
+        focusLast={openMenu.focusLast}
+        onSelect={chooseMenuItem}
+        onDismiss={dismissMenu}
+      />}
     </nav>
   );
 }
