@@ -254,8 +254,7 @@ pub fn install(
     let build = || -> tauri::Result<()> {
         let menu = build_menu(app)?;
         TrayIconBuilder::with_id(TRAY_ID)
-            .icon(tray_icon()?)
-            .icon_as_template(cfg!(target_os = "macos"))
+            .icon_templated(tray_icon()?)
             .tooltip("Peppy")
             .menu(&menu)
             .show_menu_on_left_click(true)

@@ -1,6 +1,9 @@
 use serde::Serialize;
+use tauri::utils::{config::BundleType, platform::bundle_type};
 
 use crate::distribution::Distribution;
+
+pub(super) const UNSUPPORTED_PACKAGE_KIND: &str = "unsupported";
 
 /// The complete, renderer-safe update contract. Paths, feed URLs, signatures and
 /// installer arguments deliberately never cross the IPC boundary.
@@ -113,15 +116,18 @@ impl UpdateChannel {
 }
 
 pub fn package_kind() -> &'static str {
-    use tauri::utils::{config::BundleType, platform::bundle_type};
+    package_kind_for(bundle_type())
+}
 
-    match bundle_type() {
+fn package_kind_for(bundle: Option<BundleType>) -> &'static str {
+    match bundle {
         Some(BundleType::Deb) => return "deb",
         Some(BundleType::Rpm) => return "rpm",
         Some(BundleType::AppImage) => return "appimage",
         Some(BundleType::Msi) => return "msi",
         Some(BundleType::Nsis) => return "nsis",
         Some(BundleType::App | BundleType::Dmg) => return "app",
+        Some(BundleType::Pacman) => return UNSUPPORTED_PACKAGE_KIND,
         None => {}
     }
     #[cfg(target_os = "windows")]
@@ -131,12 +137,17 @@ pub fn package_kind() -> &'static str {
     #[cfg(target_os = "linux")]
     return "linux";
     #[allow(unreachable_code)]
-    "unsupported"
+    UNSUPPORTED_PACKAGE_KIND
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pacman_bundle_is_not_a_self_update_package() {
+        assert_eq!(package_kind_for(Some(BundleType::Pacman)), "unsupported");
+    }
 
     #[test]
     fn serializes_the_frozen_renderer_contract() {
