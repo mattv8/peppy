@@ -335,6 +335,59 @@ fn live_group_text_routes_to_rcs_once_and_projects_a_group_class() {
     assert!(carrier_never_permits(&group.carrier(command)));
 }
 
+#[test]
+fn member_change_fences_group_send_until_refresh_then_rechecks_roster() {
+    use peppy_client_core::{GroupMemberChangeAction, GroupMemberChangeAttemptDecision, GroupMemberChangeOutcome};
+    let mut group = Group::new(true);
+    let (conversation, _) = group.send(&[ALEX, SAM]);
+    let now = now_ms();
+    group.ingest(&snapshot(vec![group_at(GOOGLE, &[ALEX, SAM], now)]), now);
+    let old_revision = group.gateway.proved_group_member_revision(conversation).unwrap().unwrap();
+    let draft = group.sender.create_compose_draft(Some(conversation)).unwrap();
+    let draft = group.sender.save_compose_draft(draft.draft_id, draft.revision, ComposeDraftUpdate {
+        group_name: None, text: "old".into(), recipients: vec![ALEX.into(), SAM.into()], attachment_ids: Vec::new(),
+        route: Some(GatewayRoute::Carrier { gateway_device_id: group.gateway_device, subscription_id: SUBSCRIPTION.into() }),
+    }).unwrap();
+    let stale = group.sender.send_compose_draft_for_group(draft.draft_id, draft.revision, GroupDraftSend {
+        group_name: Some("Weekend".into()), expected_member_revision: Some(old_revision), group_create_confirm_duplicate: false,
+    }).unwrap().command_id;
+    group.server.upload(&group.sender);
+    group.server.sync(&group.gateway);
+    group.gateway.publish_group_member_change_capability(true).unwrap();
+    let request = group.gateway.request_group_member_change(conversation, GroupMemberChangeAction::Add, LEE).unwrap().request_id.unwrap();
+    assert!(matches!(group.gateway.begin_group_member_change_attempt(request).unwrap(), GroupMemberChangeAttemptDecision::Proceed(_)));
+    assert!(matches!(group.gateway.prepare_native_rcs_send(stale, now), Err(Error::InvalidRequest("group member change settling"))));
+    assert!(!group.pending(stale));
+    assert!(matches!(group.carrier(stale), PermitDecision::Blocked(PermitBlock::CarrierOnlyProofUnavailable)));
+    group.gateway.record_group_member_change_outcome(request, GroupMemberChangeOutcome::Done, None).unwrap();
+    assert!(matches!(group.gateway.prepare_native_rcs_send(stale, now), Err(Error::InvalidRequest("group member change settling"))));
+    let marker = group.gateway.begin_group_member_change_refresh().unwrap();
+    let mut changed: Value = serde_json::from_str(&snapshot(vec![group_at(GOOGLE, &[ALEX, SAM, LEE], now)])).unwrap();
+    changed["snapshot_token"] = json!("1:2:2");
+    changed["revision"] = json!(2);
+    group.ingest(&changed.to_string(), now);
+    assert_eq!(group.gateway.release_group_member_change_fences(marker, "1:2:2").unwrap(), 1);
+    assert!(matches!(group.carrier(stale), PermitDecision::Blocked(PermitBlock::GroupRefused(SendRefusalReason::MembersChanged))));
+    let revision = group.gateway.proved_group_member_revision(conversation).unwrap().unwrap();
+    group.server.upload(&group.gateway);
+    group.server.sync(&group.sender);
+    let draft = group.sender.create_compose_draft(Some(conversation)).unwrap();
+    let draft = group.sender.save_compose_draft(draft.draft_id, draft.revision, ComposeDraftUpdate {
+        group_name: None, text: "updated".into(),
+        recipients: vec![ALEX.into(), SAM.into(), LEE.into()], attachment_ids: Vec::new(),
+        route: Some(GatewayRoute::Carrier { gateway_device_id: group.gateway_device, subscription_id: SUBSCRIPTION.into() }),
+    }).unwrap();
+    let fresh = group.sender.send_compose_draft_for_group(draft.draft_id, draft.revision, GroupDraftSend {
+        group_name: Some("Weekend".into()), expected_member_revision: Some(revision), group_create_confirm_duplicate: false,
+    }).unwrap().command_id;
+    group.server.upload(&group.sender);
+    group.server.sync(&group.gateway);
+    let prepared = group.gateway.prepare_native_rcs_send(fresh, now).unwrap();
+    let mut current = observation(&[ALEX, SAM, LEE], now);
+    current.mapping_revision = revision;
+    group.gateway.begin_native_rcs_send(prepared, &current, now).unwrap();
+}
+
 /// Stand-in object store, as `c4_media.rs` has for its own target: the native host uploads
 /// ciphertext and reports the server object ID.
 #[derive(Default)]
@@ -704,6 +757,15 @@ fn group_media_reply_names_the_target_only_on_its_first_image() {
             .gateway
             .prepare_native_rcs_media_send(command, index, now)
             .unwrap();
+        group.gateway.publish_group_member_change_capability(true).unwrap();
+        let request = group.gateway.request_group_member_change(
+            target.conversation_id, peppy_client_core::GroupMemberChangeAction::Add, LEE,
+        ).unwrap().request_id.unwrap();
+        assert!(matches!(group.gateway.begin_group_member_change_attempt(request).unwrap(), peppy_client_core::GroupMemberChangeAttemptDecision::Proceed(_)));
+        assert!(matches!(group.gateway.prepare_native_rcs_media_send(command, index, now), Err(Error::InvalidRequest("group member change settling"))));
+        assert!(matches!(group.gateway.begin_native_rcs_send(preparation, &observation(&[ALEX, SAM], now), now), Err(Error::InvalidRequest("group member change settling"))));
+        group.gateway.record_group_member_change_outcome(request, peppy_client_core::GroupMemberChangeOutcome::NotDone, None).unwrap();
+        let preparation = group.gateway.prepare_native_rcs_media_send(command, index, now).unwrap();
         let projection = group
             .gateway
             .begin_native_rcs_send(preparation, &observation(&[ALEX, SAM], now), now)

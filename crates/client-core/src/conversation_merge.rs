@@ -830,6 +830,7 @@ mod tests {
             "message_reactions",
             "reaction_sets_staged",
             // RCS and group state is excluded by eligibility and is never rewritten.
+            "group_member_change_requests",
             "rcs_mapping_proofs",
             "rcs_send_ledger",
             "rcs_link_eligibility_projection",

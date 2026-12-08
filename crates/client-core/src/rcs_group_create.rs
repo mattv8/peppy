@@ -206,6 +206,9 @@ pub struct GroupView {
     pub member_revision: u64,
     pub can_create: bool,
     pub create_needs_confirmation: bool,
+    pub can_change_members: bool,
+    pub member_changes: Vec<crate::OwnGroupMemberChange>,
+    pub member_change_settling: bool,
 }
 
 /// Link state of a group conversation, as desktop shows it.
@@ -628,6 +631,9 @@ pub fn group_view(
         member_revision,
         can_create,
         create_needs_confirmation,
+        can_change_members: false,
+        member_changes: Vec::new(),
+        member_change_settling: false,
     }))
 }
 
