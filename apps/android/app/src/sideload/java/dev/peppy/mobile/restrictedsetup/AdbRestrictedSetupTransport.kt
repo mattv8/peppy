@@ -47,7 +47,7 @@ internal class AdbRestrictedSetupTransport(
         runFixedShellCommand(FixedShellCommand.WIFI_OFF, tolerateEofAfterWrite = true)
     }
 
-    override fun close() = synchronized(this) {
+    override fun close(): Unit = synchronized(this) {
         if (closed) return
         val activeManager = manager ?: return
         activeManager.cancelPairing()

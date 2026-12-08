@@ -152,7 +152,7 @@ class SmsCallbackStore(context: Context, private val now: () -> Long = System::c
     }
 
     /** Clears an owed aggregate after the core accepted it (or permanently refused it). */
-    fun settled(commandId: String, result: NativeSendResult) = synchronized(LOCK) {
+    fun settled(commandId: String, result: NativeSendResult): Unit = synchronized(LOCK) {
         val record = load(commandId) ?: return
         listOf(SENT, DELIVERED).forEach { field -> if (record.optString(OWED_PREFIX + field) == result.name) record.remove(OWED_PREFIX + field) }
         save(commandId, record)

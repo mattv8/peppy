@@ -254,7 +254,7 @@ jobs:
           for attempt in 1 2 3; do
             set +e
             set +o pipefail
-            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "build-tools;36.0.0" "build-tools;35.0.0" "ndk;27.2.12479018"
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.1" "build-tools;36.0.0" "build-tools;35.0.0" "ndk;27.2.12479018"
             sdkmanager_status=${PIPESTATUS[1]}
             set -e
             if [ "$sdkmanager_status" -eq 0 ]; then

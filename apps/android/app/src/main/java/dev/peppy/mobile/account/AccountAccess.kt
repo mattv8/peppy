@@ -58,7 +58,7 @@ internal object AccountAccessState {
     /** True only while the last successful answer says read-only. */
     val readOnly: StateFlow<Boolean> = readOnlyFlow.asStateFlow()
 
-    fun ensureLoaded(context: Context) = synchronized(lock) {
+    fun ensureLoaded(context: Context): Unit = synchronized(lock) {
         if (loaded) return
         val prefs = prefs(context)
         accessFlow.value = prefs.getString(K_CACHE, null)?.let(::decodeAccess)
