@@ -7,8 +7,10 @@ trap 'rm -rf "$root"' EXIT
 fixture="$root/download"
 
 mkdir -p "$fixture/desktop-linux-release-artifacts" "$fixture/desktop-macos-arm64-release-artifacts/apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg" "$fixture/desktop-macos-x64-release-artifacts/apps/desktop/src-tauri/target/x86_64-apple-darwin/release/bundle/dmg" "$fixture/desktop-windows-release-artifacts/nsis" "$fixture/desktop-windows-release-artifacts/msi"
-mkdir -p "$root/linux/appimage" "$root/linux/deb" "$root/linux/rpm"
-printf appimage > "$root/linux/appimage/Peppy.AppImage"
+mkdir -p "$root/linux/appimage/tools" "$root/linux/deb" "$root/linux/rpm"
+printf appimage > "$root/linux/appimage/Peppy_0.2.0_amd64.AppImage"
+printf linuxdeploy > "$root/linux/appimage/tools/linuxdeploy-07333c6-x86_64.AppImage"
+printf plugin > "$root/linux/appimage/tools/linuxdeploy-plugin-appimage.AppImage"
 printf deb > "$root/linux/deb/peppy.deb"
 printf rpm > "$root/linux/rpm/peppy.rpm"
 tar -C "$root/linux" -czf "$fixture/desktop-linux-release-artifacts/desktop-linux-bundles.tar.gz" appimage deb rpm
@@ -22,7 +24,21 @@ printf msi > "$fixture/desktop-windows-release-artifacts/msi/Peppy_X_x64_en-US.m
 desktop_out="$root/desktop"
 "$script_dir/stage-assets.sh" --group desktop 0.2.0 stable "$fixture" "$desktop_out"
 test "$(find "$desktop_out" -maxdepth 1 -type f | wc -l | tr -d ' ')" = 10
+test "$(cat "$desktop_out/peppy-0.2.0-linux-x86_64.AppImage")" = appimage
 test ! -e "$desktop_out/peppy-0.2.0-android.apk"
+
+mv "$root/linux/appimage/Peppy_0.2.0_amd64.AppImage" "$root/linux/appimage/Peppy_0.2.1_amd64.AppImage"
+tar -C "$root/linux" -czf "$fixture/desktop-linux-release-artifacts/desktop-linux-bundles.tar.gz" appimage deb rpm
+if err=$("$script_dir/stage-assets.sh" --group desktop 0.2.0 stable "$fixture" "$root/wrong-version-appimage-out" 2>&1); then printf 'expected wrong-version AppImage failure\n' >&2; exit 1; fi
+grep -Fq 'Peppy_0.2.0_amd64.AppImage' <<<"$err"
+grep -Fq 'found 0' <<<"$err"
+mv "$root/linux/appimage/Peppy_0.2.1_amd64.AppImage" "$root/linux/appimage/Peppy_0.2.0_amd64.AppImage"
+mkdir "$root/linux/appimage/duplicate"
+cp "$root/linux/appimage/Peppy_0.2.0_amd64.AppImage" "$root/linux/appimage/duplicate/Peppy_0.2.0_amd64.AppImage"
+tar -C "$root/linux" -czf "$fixture/desktop-linux-release-artifacts/desktop-linux-bundles.tar.gz" appimage deb rpm
+if err=$("$script_dir/stage-assets.sh" --group desktop 0.2.0 stable "$fixture" "$root/duplicate-appimage-out" 2>&1); then printf 'expected duplicate AppImage failure\n' >&2; exit 1; fi
+grep -Fq 'Peppy_0.2.0_amd64.AppImage' <<<"$err"
+grep -Fq 'found 2' <<<"$err"
 
 key="$root/test-updater.key"
 CI=true pnpm --dir apps/desktop exec tauri signer generate --ci --write-keys "$key"

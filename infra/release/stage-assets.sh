@@ -33,7 +33,7 @@ fi
 if [ "$group" = all ] || [ "$group" = desktop ]; then
   work_dir=$(mktemp -d); trap 'rm -rf "$work_dir"' EXIT
   tar -xzf "$(find_exact "$linux" 'desktop-linux-bundles.tar.gz')" -C "$work_dir"
-  copy_asset "$(find_exact "$work_dir" '*.AppImage')" "peppy-$version-linux-x86_64.AppImage"
+  copy_asset "$(find_exact "$work_dir/appimage" "Peppy_${version}_amd64.AppImage")" "peppy-$version-linux-x86_64.AppImage"
   copy_asset "$(find_exact "$work_dir" '*.deb')" "peppy-$version-linux-x86_64.deb"
   copy_asset "$(find_exact "$work_dir" '*.rpm')" "peppy-$version-linux-x86_64.rpm"
   copy_asset "$(find_exact "$macos_arm64" '*.dmg')" "peppy-$version-macos-arm64.dmg"
