@@ -826,6 +826,13 @@ fn begin_with_id(
     Ok(started)
 }
 
+/// Whether a window's acknowledgement counts as accepted. A revoked window has no scope to save into
+/// and cannot send anything, so its refusal, with or without the `send` reason, never vetoes any
+/// lifecycle action. A window that is not revoked keeps every refusal as a veto.
+fn acknowledgement_accepted(revoked: bool, ok: bool) -> bool {
+    ok || revoked
+}
+
 pub fn acknowledge(
     app: &tauri::AppHandle,
     label: &str,
@@ -839,8 +846,9 @@ pub fn acknowledge(
             .lifecycle
             .lock()
             .map_err(|_| crate::error::BridgeError::host_state())?;
+        let accepted = acknowledgement_accepted(crate::is_revoked_window(&state, label), ok);
         coordinator
-            .acknowledge_at(id, label, ok, Instant::now(), reason)
+            .acknowledge_at(id, label, accepted, Instant::now(), reason)
             .map_err(|message| crate::error::BridgeError::new("lifecycle", message))?
     };
     match progress {
@@ -988,6 +996,57 @@ mod tests {
 
     fn at(milliseconds: u64) -> Instant {
         Instant::now() + Duration::from_millis(milliseconds)
+    }
+
+    /// What a refusal does, through the coordinator and the same decision `acknowledge` feeds it.
+    fn refusal_outcome(operation: Operation, revoked: bool, reason: Option<&str>) -> Progress {
+        let mut coordinator = Coordinator::default();
+        let started = coordinator
+            .begin_at(operation, ["composer-a".to_owned()], TIMEOUT, at(0))
+            .unwrap();
+        let accepted = acknowledgement_accepted(revoked, false);
+        coordinator
+            .acknowledge_at(&started.request.id, "composer-a", accepted, at(1), reason)
+            .unwrap()
+    }
+
+    const ALL_OPERATIONS: [Operation; 5] = [
+        Operation::Window(Action::Close),
+        Operation::Window(Action::Collapse),
+        Operation::Quit,
+        Operation::Switch,
+        Operation::Update,
+    ];
+
+    #[test]
+    fn revoked_window_refusal_never_vetoes_any_lifecycle_action() {
+        for operation in ALL_OPERATIONS {
+            for reason in [None, Some("send"), Some("other")] {
+                assert!(
+                    matches!(
+                        refusal_outcome(operation, true, reason),
+                        Progress::Complete(_)
+                    ),
+                    "{operation:?} reason {reason:?} must not be vetoed by a revoked window"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unrevoked_refusal_keeps_every_veto_as_before() {
+        for operation in ALL_OPERATIONS {
+            assert!(
+                matches!(refusal_outcome(operation, false, None), Progress::Failed(_)),
+                "{operation:?} without a reason keeps its veto"
+            );
+        }
+        for operation in [Operation::Window(Action::Close), Operation::Quit] {
+            assert!(matches!(
+                refusal_outcome(operation, false, Some("send")),
+                Progress::Failed(failure) if failure.kind == FailureKind::SendUnfinished
+            ));
+        }
     }
 
     #[test]
