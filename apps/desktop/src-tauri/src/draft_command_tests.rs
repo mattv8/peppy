@@ -177,6 +177,71 @@ async fn scoped_composer_cannot_learn_foreign_destination_of_its_own_old_draft()
 }
 
 #[tokio::test]
+async fn scoped_composer_learns_destination_already_in_its_own_scope() {
+    let fixture = fixture_at("http://127.0.0.1:9");
+    let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+    unlock(&session, &fixture);
+    let target = incoming(&session, "+15555550100", "history");
+    let old = session.client.recipientless_compose_draft().unwrap();
+    let source = old.conversation_id.to_string();
+    let moved = session
+        .save_draft(&input(
+            &old.draft_id.to_string(),
+            &source,
+            "foreign",
+            &["+15555550100"],
+            "0",
+        ))
+        .unwrap();
+    assert_eq!(moved.conversation_id, target);
+    let state = state(&fixture);
+    let window = label(&source);
+    crate::remember_composer_target(&state, &window, &session, &target);
+    let moved_error = BridgeError {
+        code: "draft-moved",
+        message: "The draft moved.".into(),
+        current_revision: Some(moved.revision.parse().unwrap()),
+        submitted_revision: None,
+        conversation_id: Some(target.clone()),
+        draft_id: Some(moved.id.clone()),
+    };
+
+    let passed = crate::scoped_move_refusal(&state, &window, &session, moved_error.clone());
+    assert_eq!(passed, moved_error);
+    assert!(state.composer_scopes.lock().unwrap().contains_key(&window));
+}
+
+#[tokio::test]
+async fn scoped_composer_passes_non_moved_errors_through_unchanged() {
+    use peppy_desktop_api::compose::EndComposeIntentInput;
+    let fixture = fixture_at("http://127.0.0.1:9");
+    let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+    unlock(&session, &fixture);
+    let draft = session.client.recipientless_compose_draft().unwrap();
+    let source = draft.conversation_id.to_string();
+    let state = state(&fixture);
+
+    let error = crate::end_compose_intent_for_window(
+        &state,
+        &label(&source),
+        session.clone(),
+        EndComposeIntentInput {
+            id: draft.draft_id.to_string(),
+            conversation_id: source.clone(),
+            expected_revision: "999".into(),
+            return_to_conversation_id: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, "stale-draft");
+    assert_eq!(error.current_revision, Some(draft.revision));
+    assert_eq!(error.conversation_id, None);
+    assert_eq!(error.draft_id, None);
+    assert!(state.composer_scopes.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn end_compose_intent_main_return_targets_destination_and_closes_source() {
     use peppy_desktop_api::compose::{BeginComposeIntentInput, EndComposeIntentInput};
     let fixture = fixture_at("http://127.0.0.1:9");
