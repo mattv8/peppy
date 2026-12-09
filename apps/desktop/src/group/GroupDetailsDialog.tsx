@@ -28,7 +28,7 @@ export type GroupMemberChangeControls = {
   searchContacts?(query: string): Promise<RecipientSuggestion[]>;
   /** Rejects when the call itself fails; a refusal the core returns resolves as `accepted: false`. */
   onRequest(request: MemberChangeRequest): Promise<MemberChangeResult>;
-  onDismiss(requestId: string): void;
+  onDismiss(requestId: string): Promise<void>;
 };
 
 export type GroupDetailsDialogProps = {
@@ -112,12 +112,20 @@ export function GroupDetailsDialog({ group, contactName, toneSeed, onOpenContact
   const closeRef = useRef<HTMLButtonElement>(null);
   const pendingFocus = useRef<FocusTarget | null>(null);
   const inFlight = useRef(false);
+  const mounted = useRef(false);
+  const dismissingRef = useRef(new Set<string>());
+  const [dismissingMembers, setDismissingMembers] = useState<ReadonlySet<string>>(new Set());
   const [recipients, setRecipients] = useState<string[]>([]);
   const [addError, setAddError] = useState<{ text: string; member?: string } | null>(null);
   const [pendingCall, setPendingCall] = useState(false);
   const [refusal, setRefusal] = useState<LocalRefusal | null>(null);
   const [confirmingMember, setConfirmingMember] = useState<string | null>(null);
   const announcements = useMemberChangeAnnouncements({ memberChanges, members, settling: Boolean(changes?.settling), displayName });
+
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
 
   // Focus moves in the render the action caused, once the element it names is on the page.
   useLayoutEffect(() => {
@@ -135,9 +143,9 @@ export function GroupDetailsDialog({ group, contactName, toneSeed, onOpenContact
   // The snapshot wins: a failed call or a refusal for a member stops showing once a change for them is in flight.
   useEffect(() => {
     const inFlightFor = (member: string) => memberChanges.some(change => change.member === member && change.state === "sending");
-    if (refusal && inFlightFor(refusal.member)) setRefusal(null);
+    if (refusal && !dismissingMembers.has(refusal.member) && inFlightFor(refusal.member)) setRefusal(null);
     if (addError?.member && inFlightFor(addError.member)) setAddError(null);
-  }, [refusal, addError, memberChanges]);
+  }, [refusal, addError, memberChanges, dismissingMembers]);
 
   /** Where focus goes for a target: a dismissed row without its remove button falls to its contact button, an add with no field to Close. */
   const focusTarget = (target: FocusTarget) => {
@@ -229,21 +237,32 @@ export function GroupDetailsDialog({ group, contactName, toneSeed, onOpenContact
 
   /** Dismiss: the refused person's own chip goes; focus moves to the control the row leaves behind. */
   const dismiss = (target: MemberChangeRef) => {
+    if (dismissingRef.current.has(target.member)) return;
     const focus: FocusTarget = target.action === "add" ? { kind: "add" } : { kind: "remove", member: target.member };
     // Everything the row stands for goes: a local refusal shown for the member, and every server result the member has.
     // The row shows one of them, so none may stay hidden behind it.
     const refusedHere = refusal?.member === target.member;
-    if (refusedHere) {
-      // A local refusal is dropped in state, so the focus waits for the render that drops it.
-      setRefusal(null);
-      if (refusal.action === "add") setRecipients(current => current[0] === target.member ? [] : current);
+    const results = memberChanges.filter(change => change.member === target.member && (change.state === "not_done" || change.state === "unknown"));
+    const finish = () => {
+      if (refusedHere) {
+        setRefusal(current => current === refusal ? null : current);
+        if (refusal.action === "add") setRecipients(current => current[0] === target.member ? [] : current);
+        pendingFocus.current = focus;
+      } else focusTarget(focus);
+    };
+    if (!refusedHere || results.length === 0) {
+      for (const change of results) void changes?.onDismiss(change.requestId);
+      finish();
+      return;
     }
-    // A server result changes nothing here until the snapshot lands; the row's controls are on the page now.
-    for (const change of memberChanges) {
-      if (change.member === target.member && (change.state === "not_done" || change.state === "unknown")) changes?.onDismiss(change.requestId);
-    }
-    if (refusedHere) pendingFocus.current = focus;
-    else focusTarget(focus);
+    dismissingRef.current.add(target.member);
+    setDismissingMembers(new Set(dismissingRef.current));
+    void Promise.allSettled(results.map(change => changes!.onDismiss(change.requestId))).then(() => {
+      if (!mounted.current) return;
+      dismissingRef.current.delete(target.member);
+      setDismissingMembers(new Set(dismissingRef.current));
+      finish();
+    });
   };
 
   const registerIn = (registry: Map<string, HTMLButtonElement>, member: string): RefCallback<HTMLButtonElement> => (element) => {
@@ -254,7 +273,7 @@ export function GroupDetailsDialog({ group, contactName, toneSeed, onOpenContact
   const openRef = (member: string) => registerIn(openButtons.current, member);
 
   const rows: MemberRow[] = changes
-    ? memberRows({ members, memberChanges, settling: changes.settling ? changes.settlingMember : undefined, refusal })
+    ? memberRows({ members, memberChanges: memberChanges.filter(change => !dismissingMembers.has(change.member)), settling: changes.settling ? changes.settlingMember : undefined, refusal })
     : members.map(member => ({ member, pending: false }));
 
   const rowControls: RowControls | undefined = changes ? {
@@ -272,6 +291,7 @@ export function GroupDetailsDialog({ group, contactName, toneSeed, onOpenContact
     },
     onConfirm: (member) => { void removeMember(member); },
     onDismiss: dismiss,
+    dismissingMembers,
   } : undefined;
 
   return <Modal id="group-details-dialog" title={peppyCopy.group_details_title} opener={opener} initialFocus={canChange && focusAddField ? addInputRef : undefined} onDismiss={onDismiss} actions={<button type="button" id="group-details-close" ref={closeRef} className="secondary-button" onClick={onDismiss}>{peppyCopy.help_dismiss}</button>}>
@@ -325,7 +345,7 @@ export function GroupDetailsDialog({ group, contactName, toneSeed, onOpenContact
         : <ul id="group-members-list">
           {!left && <li id="group-member-self" data-member-self="true" className="group-member-self">{peppyCopy.group_details_you}</li>}
           {rows.map((row) => row.pending
-            ? <PendingRow key={`pending-${row.member}`} row={row} displayName={displayName(row.member)} toneSeed={toneSeed} onDismiss={dismiss} />
+            ? <PendingRow key={`pending-${row.member}`} row={row} displayName={displayName(row.member)} toneSeed={toneSeed} dismissing={dismissingMembers.has(row.member)} onDismiss={dismiss} />
             : <MemberRowItem
               key={row.member}
               address={row.member}

@@ -543,7 +543,7 @@ export class DraftStore {
     return isDirty(slot) ? this.enqueue(slot) : { ok: true };
   }
 
-  async beginComposeIntent(conversationId: string, recipientIds: string[]): Promise<SaveOutcome> {
+  async beginComposeIntent(conversationId: string, recipientIds: string[]): Promise<SaveOutcome & { identity?: string }> {
     const existing = this.get(conversationId);
     const slot = this.ensure(conversationId);
     const identity = slot.identity;
@@ -555,18 +555,21 @@ export class DraftStore {
     return outcome;
   }
 
-  async endComposeIntent(key: string, returnToConversationId?: string): Promise<SaveOutcome> {
+  async endComposeIntent(key: string, returnToConversationId?: string, expectedIdentity?: string): Promise<SaveOutcome> {
     const slot = this.get(key);
-    if (!slot) return { ok: true };
+    if (!slot || (expectedIdentity !== undefined && slot.identity !== expectedIdentity)) return { ok: true };
     const identity = slot.identity;
     const flushed = await this.flush(key);
+    if (expectedIdentity !== undefined && (this.get(key) !== slot || slot.identity !== expectedIdentity)) return { ok: true };
     if (!flushed.ok) return flushed;
-    return this.runComposeIntent(slot, () => {
+    const outcome = await this.runComposeIntent(slot, () => {
       if (!slot.id) return Promise.resolve(undefined);
       return bridge.end_compose_intent({
         id: slot.id, conversationId: slot.conversationId, expectedRevision: slot.revision, returnToConversationId,
       });
     }, returnToConversationId, identity);
+    if (expectedIdentity !== undefined && (this.get(key) !== slot || slot.identity !== expectedIdentity)) return { ok: true };
+    return outcome.ok ? { ok: true } : outcome;
   }
 
   /**
@@ -576,9 +579,9 @@ export class DraftStore {
    * origin busy, reserved, under review, or recovering is refused before the host is called, with a plain error. Invariant: a
    * return awaits nothing but its host call while it holds a reservation, and a waiter holds none while it waits, so no cycle.
    */
-  private runComposeIntent(slot: DraftSlot, operation: () => Promise<Draft | undefined>, destination: string | undefined, requestedIdentity: string): Promise<SaveOutcome> {
+  private runComposeIntent(slot: DraftSlot, operation: () => Promise<Draft | undefined>, destination: string | undefined, requestedIdentity: string): Promise<SaveOutcome & { identity?: string }> {
     const session = this.sessionGeneration;
-    const run = slot.queue.catch(() => undefined).then(async (): Promise<SaveOutcome> => {
+    const run = slot.queue.catch(() => undefined).then(async (): Promise<SaveOutcome & { identity?: string }> => {
       if (!this.isCurrent(slot, slot.key, session)) return { ok: false, error: DELETED_MESSAGE };
       if (slot.held) return { ok: false, error: SEND_MESSAGE };
       // A repeated return finds the draft already on its origin: the first call has made the move.
@@ -612,7 +615,10 @@ export class DraftStore {
         const draft = await operation();
         if (!draft) return { ok: true };
         if (session !== this.sessionGeneration) return { ok: false, error: DELETED_MESSAGE };
-        if (!this.isCurrent(slot, slot.key, session)) return this.reconcileIntentReply(slot, draft, returning && slot.generation !== before.generation);
+        if (!this.isCurrent(slot, slot.key, session)) {
+          const outcome = this.reconcileIntentReply(slot, draft, returning && slot.generation !== before.generation);
+          return outcome.ok ? { ...outcome, identity: this.get(draft.conversationId)?.identity } : outcome;
+        }
         // A host event that replaces the source supersedes the reply. A replaced origin does not: the reply lands on it (below).
         if (slot.identity !== before.identity) {
           return { ...this.reviewOutcome(slot), key: slot.key };
@@ -646,6 +652,7 @@ export class DraftStore {
         if (slot.generation === before.generation || changedDuringReturn) slot.content = contentOf(draft);
         else slot.content = { ...slot.content, recipientIds: draft.recipientIds, gatewayId: draft.gatewayId, simId: draft.simId, groupName: draft.groupName };
         this.hydrated.add(draft.conversationId);
+        const landedIdentity = slot.identity;
         this.events.changed();
         if (changedDuringReturn) {
           // The reply is the base; the attachments the user added during the return that it does not carry follow it. Those
@@ -655,7 +662,7 @@ export class DraftStore {
           if (extras.length === 0) slot.savedGeneration = slot.generation;
           return this.reviewReply(slot);
         }
-        return { ok: true };
+        return { ok: true, identity: landedIdentity };
       } catch (error) {
         return { ok: false, error: errorText(error), code: errorCode(error) };
       } finally {

@@ -33,14 +33,14 @@ export function ChangeBadge({ id, action, state }: { id: string; action: MemberC
 }
 
 /** Dismisses a `not_done` or `unknown` change: a text link whose name is its visible text; the change is its description. */
-export function ChangeDismiss({ target, describedBy, onDismiss }: { target: MemberChangeRef; describedBy?: string; onDismiss(target: MemberChangeRef): void }) {
-  return <button type="button" className="link-button" data-member-change-dismiss={target.requestId} aria-describedby={describedBy} onClick={() => onDismiss(target)}>
+export function ChangeDismiss({ target, describedBy, dismissing, onDismiss }: { target: MemberChangeRef; describedBy?: string; dismissing?: boolean; onDismiss(target: MemberChangeRef): void }) {
+  return <button type="button" className="link-button" data-member-change-dismiss={target.requestId} aria-describedby={describedBy} aria-disabled={dismissing || undefined} onClick={() => { if (!dismissing) onDismiss(target); }}>
     {peppyCopy.help_dismiss}
   </button>;
 }
 
 /** A change for an address that is not on the roster yet: a pending add, shown where the member will sit. */
-export function PendingRow({ row, displayName, toneSeed, onDismiss }: { row: MemberRow; displayName: string; toneSeed: string; onDismiss(target: MemberChangeRef): void }) {
+export function PendingRow({ row, displayName, toneSeed, dismissing, onDismiss }: { row: MemberRow; displayName: string; toneSeed: string; dismissing?: boolean; onDismiss(target: MemberChangeRef): void }) {
   const change = row.change;
   if (!change) return null;
   const detail = changeDetailText(change, displayName);
@@ -56,7 +56,7 @@ export function PendingRow({ row, displayName, toneSeed, onDismiss }: { row: Mem
     </div>
     {hasDetail && <div className="group-member-detail">
       <small id={detailId(row.member)}>{detail}</small>
-      {target && <ChangeDismiss target={target} describedBy={describedByChange(row.member, true)} onDismiss={onDismiss} />}
+      {target && <ChangeDismiss target={target} describedBy={describedByChange(row.member, true)} dismissing={dismissing} onDismiss={onDismiss} />}
     </div>}
   </li>;
 }
@@ -77,6 +77,7 @@ export type RowControls = {
   onCancel(member: string): void;
   onConfirm(member: string): void;
   onDismiss(target: MemberChangeRef): void;
+  dismissingMembers: ReadonlySet<string>;
 };
 
 export function MemberRowItem({ address, row, contactName, displayName, toneSeed, onOpenContact, controls }: {
@@ -118,7 +119,7 @@ export function MemberRowItem({ address, row, contactName, displayName, toneSeed
     </div>
     {hasDetail && <div className="group-member-detail">
       <small id={detailId(address)}>{detail}</small>
-      {target && <ChangeDismiss target={target} describedBy={describedByChange(address, true)} onDismiss={controls.onDismiss} />}
+      {target && <ChangeDismiss target={target} describedBy={describedByChange(address, true)} dismissing={controls.dismissingMembers.has(address)} onDismiss={controls.onDismiss} />}
     </div>}
     {controls.confirmingMember === address && <ConfirmRemoval address={address} displayName={displayName} groupLabel={controls.groupLabel} disabled={controls.removeDisabled} onCancel={() => controls.onCancel(address)} onConfirm={() => controls.onConfirm(address)} />}
   </li>;
