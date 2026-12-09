@@ -334,6 +334,9 @@ pub(crate) fn apply(
             )?;
         }
     }
+    if members_wins {
+        crate::group_member_change::settle_visible_roster_changes(conn, metadata.conversation_id)?;
+    }
     if existing {
         record_notices(conn, metadata, &stored, name_wins, members_changed)?;
     }
@@ -637,21 +640,21 @@ pub(crate) fn with_synced_authority(
         return Ok(None);
     };
     let local_create = rcs_group_create::state(conn, conversation_id)?;
-    if rcs_group::group_mapping(conn, conversation_id)?.is_some()
-        || local_create != GroupCreateState::None
+    if rcs_group::group_mapping(conn, conversation_id)?.is_none()
+        && local_create == GroupCreateState::None
     {
-        return Ok(Some(view));
+        let (state, create) = stored(conn, conversation_id)?
+            .and_then(|current| current.link)
+            .map_or((GroupLinkSync::Unlinked, GroupCreateSync::None), |link| {
+                (link.state, link.create)
+            });
+        view.state = state.into();
+        view.create_needs_confirmation = create == GroupCreateSync::Unknown;
+        view.can_create = state == GroupLinkSync::Unlinked
+            && view.members.len() >= 2
+            && create == GroupCreateSync::None;
     }
-    let (state, create) = stored(conn, conversation_id)?
-        .and_then(|current| current.link)
-        .map_or((GroupLinkSync::Unlinked, GroupCreateSync::None), |link| {
-            (link.state, link.create)
-        });
-    view.state = state.into();
-    view.create_needs_confirmation = create == GroupCreateSync::Unknown;
-    view.can_create = state == GroupLinkSync::Unlinked
-        && view.members.len() >= 2
-        && create == GroupCreateSync::None;
+    crate::group_member_change::project(conn, conversation_id, &mut view)?;
     Ok(Some(view))
 }
 
@@ -694,6 +697,19 @@ pub(crate) fn link_held_elsewhere(
     holder: Option<DeviceId>,
 ) -> Result<bool, Error> {
     Ok(synced_link(conn, conversation_id)?.is_some_and(|link| link.held_elsewhere(holder)))
+}
+
+pub(crate) fn link_owner(
+    conn: &Connection,
+    conversation_id: ConversationId,
+) -> Result<Option<Option<DeviceId>>, Error> {
+    let Some(link) = stored(conn, conversation_id)?.and_then(|metadata| metadata.link) else {
+        return Ok(None);
+    };
+    if link.state != GroupLinkSync::Live {
+        return Ok(Some(None));
+    }
+    Ok(Some(Some(crate::parse(&link.writer_device_id)?)))
 }
 
 fn stored(conn: &Connection, conversation_id: ConversationId) -> Result<Option<Stored>, Error> {

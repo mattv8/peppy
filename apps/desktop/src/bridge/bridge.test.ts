@@ -49,6 +49,26 @@ describe("missing native host bridge", () => {
   });
 });
 
+describe("compose intent and group member native commands", () => {
+  it("wraps command inputs using the native argument contract", async () => {
+    invokeMock.mockReset().mockResolvedValue({});
+    const begin = { conversationId: "conversation", recipientIds: ["person"] };
+    const end = { id: "draft", conversationId: "conversation", expectedRevision: "2" };
+    const change = { conversationId: "conversation", action: "add" as const, member: "person" };
+    await tauriBridge.begin_compose_intent(begin);
+    await tauriBridge.end_compose_intent(end);
+    await tauriBridge.request_group_member_change(change);
+    await tauriBridge.dismiss_group_member_change("request");
+    expect(invokeMock.mock.calls).toEqual([
+      ["begin_compose_intent", { input: begin }],
+      ["end_compose_intent", { input: end }],
+      ["request_group_member_change", { input: change }],
+      ["dismiss_group_member_change", { requestId: "request" }],
+    ]);
+    invokeMock.mockReset();
+  });
+});
+
 describe("native computer claimant normalization", () => {
   const nativeView = (stage: string, errorCode?: string) => ({ stage, invitationId: "id", qrPayload: null, awaitingOwner: false, state: "consumed" as const, expiresInSeconds: 0, verificationCode: null, errorCode });
 
@@ -684,16 +704,16 @@ describe("fixture draft saves", () => {
     expect((await fixtureBridge.load_state(blank.conversationId)).draft).toMatchObject({ id: blank.id, text: "" });
   });
 
-  it("reuses exact draft-only recipient sets without changing stored chip order", async () => {
+  it("reuses a draft-only recipient set and stores the submitted normalized vector", async () => {
     const original = await fixtureBridge.save_draft({ id: "", conversationId: "", text: "", recipientIds: ["+12025550181", "+12025550180"], attachmentIds: [], expectedRevision: "0" });
     const reused = await fixtureBridge.save_draft({ id: "", conversationId: "", text: "", recipientIds: ["(202) 555-0180", "+12025550181"], attachmentIds: [], expectedRevision: "0" });
     const state = await fixtureBridge.load_state();
 
-    expect(reused).toMatchObject({ id: original.id, recipientIds: ["+12025550181", "+12025550180"] });
+    expect(reused).toMatchObject({ id: original.id, recipientIds: ["2025550180", "+12025550181"], revision: String(Number(original.revision) + 1) });
     expect(state.conversations.filter((conversation) => conversation.id === original.conversationId)).toHaveLength(1);
     await expect(fixtureBridge.save_draft({ id: "", conversationId: "", text: "Conflicting", recipientIds: ["+12025550180", "+12025550181"], attachmentIds: [], expectedRevision: "0" })).rejects.toMatchObject({
       code: "draft-moved",
-      details: { conversationId: original.conversationId, draftId: original.id, currentRevision: original.revision },
+      details: { conversationId: original.conversationId, draftId: original.id, currentRevision: reused.revision },
     });
   });
 
@@ -702,8 +722,68 @@ describe("fixture draft saves", () => {
     const blank = await fixtureBridge.save_draft({ id: "", conversationId: "", text: "", recipientIds: [], attachmentIds: [], expectedRevision: "0" });
     const saved = await fixtureBridge.save_draft({ id: blank.id, conversationId: blank.conversationId, text: "Local text", recipientIds: ["(202) 555-0123"], attachmentIds: ["local-file"], expectedRevision: blank.revision });
 
-    expect(saved).toMatchObject({ id: target.id, conversationId: "conv-aurora", recipientIds: ["+12025550123"], text: "Existing target\nLocal text", attachmentIds: ["target-file", "local-file"] });
-    expect(Number(saved.revision)).toBeGreaterThan(Number(target.revision));
+    expect(saved).toMatchObject({ id: target.id, conversationId: "conv-aurora", recipientIds: ["2025550123"], text: "Existing target\n\nLocal text", attachmentIds: ["target-file", "local-file"], revision: String(Number(target.revision) + 1) });
+  });
+
+  it("keeps a flag-off reply on its conversation even when recipients match another draft", async () => {
+    const candidate = await fixtureBridge.save_draft({ id: "", conversationId: "", text: "candidate", recipientIds: ["+12025550941", "+12025550942"], attachmentIds: [], expectedRevision: "0" });
+    const reply = await fixtureBridge.save_draft({ id: "", conversationId: "conv-aurora", text: "reply", recipientIds: [], attachmentIds: [], expectedRevision: "0" });
+    const changed = await fixtureBridge.save_draft({ id: reply.id, conversationId: "conv-aurora", text: "reply", recipientIds: ["+12025550942", "+12025550941"], attachmentIds: [], expectedRevision: reply.revision });
+
+    expect(changed).toMatchObject({ id: reply.id, conversationId: "conv-aurora", revision: String(Number(reply.revision) + 1) });
+    expect((await fixtureBridge.load_state(candidate.conversationId)).draft).toMatchObject({ id: candidate.id, text: "candidate" });
+  });
+
+  it("does not redirect the first save explicitly addressed to a conversation", async () => {
+    const candidate = await fixtureBridge.save_draft({ id: "", conversationId: "", text: "candidate", recipientIds: ["+12025550961"], attachmentIds: [], expectedRevision: "0" });
+    const first = await fixtureBridge.save_draft({ id: "", conversationId: "conv-aurora", text: "first", recipientIds: ["+12025550961"], attachmentIds: [], expectedRevision: "0" });
+
+    expect(first).toMatchObject({ conversationId: "conv-aurora", text: "first", recipientIds: ["+12025550961"] });
+    expect((await fixtureBridge.load_state(candidate.conversationId)).draft).toMatchObject({ id: candidate.id, text: "candidate" });
+  });
+
+  it("forks a marked history draft at source revision plus one, then merges it into a lower-revision draft at that draft's revision plus one", async () => {
+    const origin = await fixtureBridge.begin_compose_intent({ conversationId: "conv-aurora", recipientIds: ["+12025550931"] });
+    let source = origin;
+    for (const text of ["one", "two", "three"]) {
+      source = await fixtureBridge.save_draft({ id: source.id, conversationId: "conv-aurora", text, recipientIds: ["+12025550931"], attachmentIds: [], expectedRevision: source.revision });
+    }
+    const fork = await fixtureBridge.save_draft({ id: source.id, conversationId: "conv-aurora", text: "same", recipientIds: ["+12025550932"], attachmentIds: [], expectedRevision: source.revision });
+    expect(fork).toMatchObject({ recipientIds: ["+12025550932"], revision: String(Number(source.revision) + 1) });
+    expect(fork.conversationId).not.toBe("conv-aurora");
+
+    const lower = await fixtureBridge.save_draft({ id: "", conversationId: "", text: "same", recipientIds: ["+12025550933"], attachmentIds: [], expectedRevision: "0" });
+    const merged = await fixtureBridge.save_draft({ id: fork.id, conversationId: fork.conversationId, text: "same", recipientIds: ["+12025550933"], attachmentIds: [], expectedRevision: fork.revision });
+    expect(merged).toMatchObject({ id: lower.id, conversationId: lower.conversationId, revision: String(Number(lower.revision) + 1), text: "same\n\nsame" });
+    await expect(fixtureBridge.save_draft({ id: fork.id, conversationId: fork.conversationId, text: "late", recipientIds: [], attachmentIds: [], expectedRevision: fork.revision })).rejects.toMatchObject({
+      code: "draft-moved",
+      details: { draftId: lower.id, conversationId: lower.conversationId, currentRevision: merged.revision },
+    });
+  });
+
+  it("joins identical nonempty bodies with a blank line when a move merges them", async () => {
+    const lower = await fixtureBridge.save_draft({ id: "", conversationId: "", text: "same", recipientIds: ["+12025550934"], attachmentIds: [], expectedRevision: "0" });
+    const source = await fixtureBridge.save_draft({ id: "", conversationId: "", text: "same", recipientIds: ["+12025550935"], attachmentIds: [], expectedRevision: "0" });
+    const merged = await fixtureBridge.save_draft({ id: source.id, conversationId: source.conversationId, text: "same", recipientIds: ["+12025550934"], attachmentIds: [], expectedRevision: source.revision });
+
+    expect(merged).toMatchObject({ id: lower.id, text: "same\n\nsame" });
+  });
+
+  it("keeps an intent draft in place for an unchanged, reordered or duplicated recipient set, and refuses to clear its last recipient beside a recipientless draft", async () => {
+    const candidate = await fixtureBridge.save_draft({ id: "", conversationId: "", text: "candidate", recipientIds: ["+12025550951", "+12025550952"], attachmentIds: [], expectedRevision: "0" });
+    const opened = await fixtureBridge.begin_compose_intent({ conversationId: "conv-aurora", recipientIds: ["+12025550951", "+12025550952"] });
+    const reordered = await fixtureBridge.save_draft({ id: opened.id, conversationId: "conv-aurora", text: "a", recipientIds: ["+1 (202) 555-0952", "+12025550951"], attachmentIds: [], expectedRevision: opened.revision });
+    expect(reordered).toMatchObject({ id: opened.id, conversationId: "conv-aurora" });
+    const duplicated = await fixtureBridge.save_draft({ id: reordered.id, conversationId: "conv-aurora", text: "b", recipientIds: ["+12025550951", "+12025550952", "+12025550951"], attachmentIds: [], expectedRevision: reordered.revision });
+    expect(duplicated).toMatchObject({ id: opened.id, conversationId: "conv-aurora" });
+    const cleared = await fixtureBridge.save_draft({ id: duplicated.id, conversationId: "conv-aurora", text: "", recipientIds: [], attachmentIds: [], expectedRevision: duplicated.revision });
+    expect(cleared).toMatchObject({ id: opened.id, conversationId: "conv-aurora", recipientIds: [] });
+    expect((await fixtureBridge.load_state(candidate.conversationId)).draft).toMatchObject({ id: candidate.id });
+
+    const spare = await fixtureBridge.save_draft({ id: "", conversationId: "", text: "", recipientIds: [], attachmentIds: [], expectedRevision: "0" });
+    expect(spare.conversationId).not.toBe("conv-aurora");
+    const reopened = await fixtureBridge.begin_compose_intent({ conversationId: "conv-aurora", recipientIds: ["+12025550952"] });
+    await expect(fixtureBridge.save_draft({ id: reopened.id, conversationId: "conv-aurora", text: "", recipientIds: [], attachmentIds: [], expectedRevision: reopened.revision })).rejects.toMatchObject({ code: "recipientless-draft-exists" });
   });
 
   it("rejects save and discard of a moved draft id with destination details", async () => {
@@ -731,13 +811,13 @@ describe("fixture draft saves", () => {
     });
   });
 
-  it("forks recipient changes after adopting history instead of changing that history", async () => {
+  it("moves a compose draft off adopted history on a recipient change instead of changing that history", async () => {
     const blank = await fixtureBridge.save_draft({ id: "", conversationId: "", text: "", recipientIds: [], attachmentIds: [], expectedRevision: "0" });
     const adopted = await fixtureBridge.save_draft({ id: blank.id, conversationId: blank.conversationId, text: "Reply", recipientIds: ["+12025550123"], attachmentIds: [], expectedRevision: blank.revision });
-    const forked = await fixtureBridge.save_draft({ id: adopted.id, conversationId: adopted.conversationId, text: "Group reply", recipientIds: ["+12025550123", "+12025550125"], attachmentIds: [], expectedRevision: adopted.revision });
-    const state = await fixtureBridge.load_state(forked.conversationId);
+    const moved = await fixtureBridge.save_draft({ id: adopted.id, conversationId: adopted.conversationId, text: "Group reply", recipientIds: ["+12025550123", "+12025550125"], attachmentIds: [], expectedRevision: adopted.revision });
+    const state = await fixtureBridge.load_state(moved.conversationId);
 
-    expect(forked.conversationId).not.toBe("conv-aurora");
+    expect(moved.conversationId).not.toBe("conv-aurora");
     expect(state.draft).toMatchObject({ recipientIds: ["+12025550123", "+12025550125"], text: "Group reply" });
     expect((await fixtureBridge.load_state("conv-aurora")).conversations.find((conversation) => conversation.id === "conv-aurora")?.participants).toEqual(["+12025550123"]);
   });
@@ -753,6 +833,82 @@ describe("fixture draft saves", () => {
     const nextBlank = await fixtureBridge.save_draft({ id: "", conversationId: "", text: "", recipientIds: [], attachmentIds: [], expectedRevision: "0" });
     const addressed = await fixtureBridge.save_draft({ id: nextBlank.id, conversationId: nextBlank.conversationId, text: "Keep", recipientIds: ["+12025550199"], attachmentIds: [], expectedRevision: nextBlank.revision });
     await expect(fixtureBridge.discard_draft({ id: addressed.id, conversationId: addressed.conversationId, expectedRevision: addressed.revision })).rejects.toMatchObject({ code: "draft-not-discardable" });
+  });
+
+  it("opens and closes a compose intent without changing conversation history", async () => {
+    const opened = await fixtureBridge.begin_compose_intent({ conversationId: "conv-aurora", recipientIds: ["+12025550123"] });
+    const row = (await fixtureBridge.load_state("conv-aurora")).conversations.find(item => item.id === "conv-aurora");
+    expect(row).toMatchObject({ composeIntent: true, draftOnly: false });
+    const closed = await fixtureBridge.end_compose_intent({ id: opened.id, conversationId: opened.conversationId, expectedRevision: opened.revision });
+    expect(closed).toEqual(opened);
+    expect((await fixtureBridge.load_state("conv-aurora")).conversations.find(item => item.id === "conv-aurora")).toMatchObject({ composeIntent: false, draftOnly: false });
+  });
+
+  it("refuses a compose intent the host refuses: no history, an empty, oversized or malformed list", async () => {
+    const oversized = Array.from({ length: 21 }, (_, index) => `+1202555${String(1000 + index)}`);
+    await expect(fixtureBridge.begin_compose_intent({ conversationId: "conv-aurora", recipientIds: [] })).rejects.toMatchObject({ code: "invalid-request" });
+    await expect(fixtureBridge.begin_compose_intent({ conversationId: "conv-aurora", recipientIds: oversized })).rejects.toMatchObject({ code: "invalid-request" });
+    await expect(fixtureBridge.begin_compose_intent({ conversationId: "conv-aurora", recipientIds: ["not a number"] })).rejects.toMatchObject({ code: "invalid-request" });
+    await expect(fixtureBridge.begin_compose_intent({ conversationId: "conv-short-code", recipientIds: ["+12025550123"] })).rejects.toMatchObject({ code: "invalid-request" });
+    await expect(fixtureBridge.begin_compose_intent({ conversationId: "conv-unknown", recipientIds: ["+12025550123"] })).rejects.toMatchObject({ code: "invalid-request" });
+  });
+
+  it("canonicalises and de-duplicates the recipients of a compose intent", async () => {
+    const opened = await fixtureBridge.begin_compose_intent({ conversationId: "conv-aurora", recipientIds: ["+1 (202) 555-0123", "+12025550123"] });
+    expect(opened.recipientIds).toEqual(["+12025550123"]);
+  });
+
+  it("requires history to end a flag-only intent and refuses a stale revision", async () => {
+    const source = await fixtureBridge.save_draft({ id: "", conversationId: "", expectedRevision: "0", text: "new", recipientIds: ["+15555550911"], attachmentIds: [] });
+    expect(source.conversationId).not.toBe("conv-aurora");
+    await expect(fixtureBridge.end_compose_intent({ id: source.id, conversationId: source.conversationId, expectedRevision: source.revision })).rejects.toMatchObject({ code: "invalid-request" });
+
+    const opened = await fixtureBridge.begin_compose_intent({ conversationId: "conv-aurora", recipientIds: ["+12025550123"] });
+    await expect(fixtureBridge.end_compose_intent({ id: opened.id, conversationId: "conv-aurora", expectedRevision: "99" })).rejects.toMatchObject({ code: "stale-draft" });
+    await fixtureBridge.end_compose_intent({ id: opened.id, conversationId: "conv-aurora", expectedRevision: opened.revision });
+  });
+
+  it("moves the intent with a draft that changes recipients, so the origin row stops reporting it", async () => {
+    const opened = await fixtureBridge.begin_compose_intent({ conversationId: "conv-aurora", recipientIds: ["+12025550123"] });
+    const moved = await fixtureBridge.save_draft({ id: opened.id, conversationId: "conv-aurora", text: "", recipientIds: ["+12025550199"], attachmentIds: [], expectedRevision: opened.revision });
+    const state = await fixtureBridge.load_state("conv-aurora");
+    expect(state.conversations.find(item => item.id === "conv-aurora")).toMatchObject({ composeIntent: false, draftOnly: false });
+    expect(state.conversations.find(item => item.id === moved.conversationId)).toMatchObject({ composeIntent: true, draftOnly: true });
+  });
+
+  it("returns a history-less draft to its origin, clears the origin's intent, and redirects the old draft ID", async () => {
+    const source = await fixtureBridge.save_draft({ id: "", conversationId: "", expectedRevision: "0", text: "draft", recipientIds: ["+15555550997"], attachmentIds: ["file"] });
+    const state = await fixtureBridge.load_state(source.conversationId);
+    expect(state.conversations.find(item => item.id === source.conversationId)).toMatchObject({ composeIntent: true, draftOnly: true });
+    const returned = await fixtureBridge.end_compose_intent({ id: source.id, conversationId: source.conversationId, expectedRevision: source.revision, returnToConversationId: "conv-aurora" });
+    expect(returned).toMatchObject({ conversationId: "conv-aurora", recipientIds: [], attachmentIds: ["file"] });
+    expect(returned.id).not.toBe(source.id);
+    expect(returned.revision).toBe(String(Number(source.revision) + 1));
+    expect(returned.text).toContain("draft");
+    const after = await fixtureBridge.load_state("conv-aurora");
+    expect(after.conversations.some(item => item.id === source.conversationId)).toBe(false);
+    expect(after.conversations.find(item => item.id === "conv-aurora")).toMatchObject({ composeIntent: false, draftOnly: false });
+    await expect(fixtureBridge.save_draft({ id: source.id, conversationId: source.conversationId, text: "late", recipientIds: ["+15555550997"], attachmentIds: [], expectedRevision: source.revision }))
+      .rejects.toMatchObject({ code: "draft-moved", details: { conversationId: "conv-aurora", draftId: returned.id } });
+  });
+
+  it("returns into an origin's stored draft at its revision plus one, merging the text", async () => {
+    const origin = await fixtureBridge.save_draft({ id: "", conversationId: "conv-aurora", text: "origin", recipientIds: [], attachmentIds: [], expectedRevision: "0" });
+    const source = await fixtureBridge.save_draft({ id: "", conversationId: "", text: "draft", recipientIds: ["+12025550981"], attachmentIds: [], expectedRevision: "0" });
+    const returned = await fixtureBridge.end_compose_intent({ id: source.id, conversationId: source.conversationId, expectedRevision: source.revision, returnToConversationId: "conv-aurora" });
+
+    expect(returned).toMatchObject({ id: origin.id, conversationId: "conv-aurora", text: "origin\n\ndraft", revision: String(Number(origin.revision) + 1), recipientIds: [] });
+  });
+
+  it("answers an end with a known draft id under the wrong conversation as invalid-draft", async () => {
+    const source = await fixtureBridge.save_draft({ id: "", conversationId: "", text: "draft", recipientIds: ["+12025550971"], attachmentIds: [], expectedRevision: "0" });
+    await expect(fixtureBridge.end_compose_intent({ id: source.id, conversationId: "conv-aurora", expectedRevision: source.revision })).rejects.toMatchObject({ code: "invalid-draft" });
+  });
+
+  it("refuses a return from a conversation with history and a return to one without", async () => {
+    const opened = await fixtureBridge.begin_compose_intent({ conversationId: "conv-aurora", recipientIds: ["+12025550123"] });
+    await expect(fixtureBridge.end_compose_intent({ id: opened.id, conversationId: "conv-aurora", expectedRevision: opened.revision, returnToConversationId: "conv-river" })).rejects.toMatchObject({ code: "invalid-request" });
+    await fixtureBridge.end_compose_intent({ id: opened.id, conversationId: "conv-aurora", expectedRevision: opened.revision });
   });
 });
 
@@ -845,5 +1001,91 @@ describe("plugin native bridge commands", () => {
     expect(listener).toHaveBeenCalledTimes(1);
     unsubscribe();
     expect(eventMock.windowStop).toHaveBeenCalled();
+  });
+});
+
+describe("fixture candidate order, ids, markers and group names", () => {
+  let fixture: typeof import("./fixtureBridge");
+
+  beforeEach(async () => {
+    vi.resetModules();
+    fixture = await import("./fixtureBridge");
+  });
+
+  it("lands a recipient change on the newest conversation with history that matches, not the first listed one", async () => {
+    fixture.setFixtureParticipantsForTests("conv-aurora", ["+12025550971"]);
+    fixture.setFixtureParticipantsForTests("conv-river", ["+12025550971"]);
+    fixture.addFixtureMessageForTests("conv-river", { id: "message-river-newer", revision: "1", sender: "other", body: "Newer", timestamp: "9999999999999", attachments: [] });
+    const source = await fixture.fixtureBridge.save_draft({ id: "", conversationId: "", text: "draft", recipientIds: ["+12025550972"], attachmentIds: [], expectedRevision: "0" });
+    const moved = await fixture.fixtureBridge.save_draft({ id: source.id, conversationId: source.conversationId, text: "draft", recipientIds: ["+12025550971"], attachmentIds: [], expectedRevision: source.revision });
+    expect(moved.conversationId).toBe("conv-river");
+  });
+
+  it("lands on a newer stored draft before an older one with the same recipients", async () => {
+    const older = await fixture.fixtureBridge.save_draft({ id: "", conversationId: "", text: "older", recipientIds: ["+12025550981"], attachmentIds: [], expectedRevision: "0" });
+    await fixture.fixtureBridge.begin_compose_intent({ conversationId: "conv-aurora", recipientIds: ["+12025550981"] });
+    const source = await fixture.fixtureBridge.save_draft({ id: "", conversationId: "", text: "draft", recipientIds: ["+12025550982"], attachmentIds: [], expectedRevision: "0" });
+    const moved = await fixture.fixtureBridge.save_draft({ id: source.id, conversationId: source.conversationId, text: "draft", recipientIds: ["+12025550981"], attachmentIds: [], expectedRevision: source.revision });
+    expect(moved.conversationId).toBe("conv-aurora");
+    expect((await fixture.fixtureBridge.load_state(older.conversationId)).draft).toMatchObject({ id: older.id, text: "older" });
+  });
+
+  it("does not let a history-less listed row win a match by its participants alone", async () => {
+    const created = await fixture.fixtureBridge.save_draft({ id: "", conversationId: "", text: "new", recipientIds: ["+18015551234", "+15555550199"], attachmentIds: [], expectedRevision: "0" });
+    expect(created.conversationId).not.toBe("conv-group-numbers");
+  });
+
+  it("reports the compose marker on an initial compose that lands on established history", async () => {
+    fixture.setFixtureParticipantsForTests("conv-aurora", ["+12025550995"]);
+    const created = await fixture.fixtureBridge.save_draft({ id: "", conversationId: "", text: "new", recipientIds: ["+12025550995"], attachmentIds: [], expectedRevision: "0" });
+    expect(created.conversationId).toBe("conv-aurora");
+    expect((await fixture.fixtureBridge.load_state("conv-aurora")).conversations.find((item) => item.id === "conv-aurora")).toMatchObject({ composeIntent: true, draftOnly: false });
+  });
+
+  it("gives an origin returned after a fork a fresh id, answers its displaced id as moved, and refuses a displaced id paired with another conversation", async () => {
+    const origin = await fixture.fixtureBridge.begin_compose_intent({ conversationId: "conv-aurora", recipientIds: ["+12025550961"] });
+    const fork = await fixture.fixtureBridge.save_draft({ id: origin.id, conversationId: "conv-aurora", text: "reply", recipientIds: ["+12025550962"], attachmentIds: [], expectedRevision: origin.revision });
+    expect(fork.conversationId).not.toBe("conv-aurora");
+    await expect(fixture.fixtureBridge.save_draft({ id: origin.id, conversationId: fork.conversationId, text: "late", recipientIds: [], attachmentIds: [], expectedRevision: origin.revision })).rejects.toMatchObject({ code: "invalid-draft" });
+    await expect(fixture.fixtureBridge.end_compose_intent({ id: origin.id, conversationId: fork.conversationId, expectedRevision: origin.revision })).rejects.toMatchObject({ code: "invalid-draft" });
+    await expect(fixture.fixtureBridge.save_draft({ id: origin.id, conversationId: "conv-aurora", text: "late", recipientIds: [], attachmentIds: [], expectedRevision: origin.revision })).rejects.toMatchObject({ code: "draft-moved", details: { draftId: fork.id } });
+
+    const returned = await fixture.fixtureBridge.end_compose_intent({ id: fork.id, conversationId: fork.conversationId, expectedRevision: fork.revision, returnToConversationId: "conv-aurora" });
+    expect(returned.id).not.toBe(origin.id);
+    await expect(fixture.fixtureBridge.save_draft({ id: origin.id, conversationId: "conv-aurora", text: "late", recipientIds: [], attachmentIds: [], expectedRevision: origin.revision })).rejects.toMatchObject({ code: "draft-moved", details: { draftId: returned.id } });
+    await expect(fixture.fixtureBridge.save_draft({ id: fork.id, conversationId: "conv-aurora", text: "late", recipientIds: [], attachmentIds: [], expectedRevision: fork.revision })).rejects.toMatchObject({ code: "invalid-draft" });
+  });
+
+  it("keeps a valid group name through a fork and a merge while two recipients remain", async () => {
+    const origin = await fixture.fixtureBridge.begin_compose_intent({ conversationId: "conv-aurora", recipientIds: ["+12025550971"] });
+    const fork = await fixture.fixtureBridge.save_draft({ id: origin.id, conversationId: "conv-aurora", text: "reply", recipientIds: ["+12025550972", "+12025550973"], groupName: "Team", attachmentIds: [], expectedRevision: origin.revision });
+    expect(fork).toMatchObject({ groupName: "Team" });
+    const lower = await fixture.fixtureBridge.save_draft({ id: "", conversationId: "", text: "lower", recipientIds: ["+12025550974", "+12025550973"], attachmentIds: [], expectedRevision: "0" });
+    const merged = await fixture.fixtureBridge.save_draft({ id: fork.id, conversationId: fork.conversationId, text: "reply", recipientIds: ["+12025550974", "+12025550973"], groupName: "Team two", attachmentIds: [], expectedRevision: fork.revision });
+    expect(merged).toMatchObject({ id: lower.id, groupName: "Team two" });
+  });
+
+  it("clears the group name on a return, and keeps none for a single recipient", async () => {
+    const source = await fixture.fixtureBridge.save_draft({ id: "", conversationId: "", text: "draft", recipientIds: ["+12025550973", "+12025550974"], groupName: "Team", attachmentIds: [], expectedRevision: "0" });
+    expect(source).toMatchObject({ groupName: "Team" });
+    const single = await fixture.fixtureBridge.save_draft({ id: source.id, conversationId: source.conversationId, text: "draft", recipientIds: ["+12025550973"], groupName: "Team", attachmentIds: [], expectedRevision: source.revision });
+    expect(single.groupName).toBeUndefined();
+    const returned = await fixture.fixtureBridge.end_compose_intent({ id: single.id, conversationId: single.conversationId, expectedRevision: single.revision, returnToConversationId: "conv-aurora" });
+    expect(returned).toMatchObject({ conversationId: "conv-aurora" });
+    expect(returned.groupName).toBeUndefined();
+  });
+});
+
+describe("fixture round 3", () => {
+  it("breaks an equal history timestamp in favour of the later-listed conversation", async () => {
+    vi.resetModules();
+    const fixture = await import("./fixtureBridge");
+    fixture.setFixtureParticipantsForTests("conv-aurora", ["+12025550997"]);
+    fixture.setFixtureParticipantsForTests("conv-river", ["+12025550997"]);
+    fixture.addFixtureMessageForTests("conv-aurora", { id: "message-aurora-tie", revision: "1", sender: "other", body: "Tie", timestamp: "9999999999999", attachments: [] });
+    fixture.addFixtureMessageForTests("conv-river", { id: "message-river-tie", revision: "1", sender: "other", body: "Tie", timestamp: "9999999999999", attachments: [] });
+    const source = await fixture.fixtureBridge.save_draft({ id: "", conversationId: "", text: "draft", recipientIds: ["+12025550998"], attachmentIds: [], expectedRevision: "0" });
+    const moved = await fixture.fixtureBridge.save_draft({ id: source.id, conversationId: source.conversationId, text: "draft", recipientIds: ["+12025550997"], attachmentIds: [], expectedRevision: source.revision });
+    expect(moved.conversationId).toBe("conv-river");
   });
 });

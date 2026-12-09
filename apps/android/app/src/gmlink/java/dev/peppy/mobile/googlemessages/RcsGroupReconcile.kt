@@ -28,15 +28,21 @@ internal class RcsGroupReconciler(
     private val port: RcsGroupIngestPort,
     private val clock: RcsBootstrapClock,
 ) {
-    fun reconcile(snapshotJson: String): Boolean {
+    fun reconcile(snapshotJson: String): Boolean = reconcileToken(snapshotJson) != null
+
+    /** The ingested snapshot's token, or null when the snapshot was not complete or core refused it. */
+    fun reconcileToken(snapshotJson: String): String? {
         val snapshot = runCatching { JSONObject(snapshotJson) }.getOrNull()
         if (snapshot == null || snapshot.optString("code") != "conversation_candidate_snapshot" || !snapshot.optBoolean("complete")) {
             recordGoogleMessagesLinkEvent("reconcile", "snapshot_unavailable", 0)
-            return false
+            return null
         }
         val ingested = runCatching { port.ingest(snapshotJson, clock.nowMs()) }.isSuccess
-        if (!ingested) recordGoogleMessagesLinkEvent("reconcile", "ingest_failed", 0)
-        return ingested
+        if (!ingested) {
+            recordGoogleMessagesLinkEvent("reconcile", "ingest_failed", 0)
+            return null
+        }
+        return snapshot.optString("snapshot_token")
     }
 }
 

@@ -432,3 +432,21 @@ it("finishes a pending message search across a Notifications view switch", async
   expect(screen.getByText(target.body)).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Go to latest" })).toBeEnabled();
 });
+
+it("ends the intent on the add-people session's conversation when a notification opens another conversation", async () => {
+  const end = vi.spyOn(bridge, "end_compose_intent");
+  /* This file's snapshot is static: report the intent the host sets when "Add people" begins it. */
+  snapshot.conversations.find((conversation) => conversation.id === "conv-group-live")!.composeIntent = true;
+  /* A static snapshot without a draft would clear the store's identity on each refresh, so the intent's draft is carried here. */
+  snapshot.draft = { id: "draft-conv-group-live", conversationId: "conv-group-live", text: "", recipientIds: [], attachmentIds: [], revision: "1" } as NonNullable<DesktopSnapshot["draft"]>;
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: /^Weekend crew/ }));
+  fireEvent.click(await screen.findByRole("button", { name: "Add people" }));
+  await screen.findByLabelText("Recipients");
+  await waitFor(() => expect(document.getElementById("header-add-people")).toHaveAttribute("aria-expanded", "true"));
+  await clickBanner({ kind: "conversation", conversationId: "conv-aurora" });
+  await waitFor(() => expect(native.ack).toHaveBeenCalledOnce());
+  await waitFor(() => expect(end).toHaveBeenCalledTimes(1));
+  expect(end.mock.calls[0][0]).toMatchObject({ conversationId: "conv-group-live" });
+  expect(end.mock.calls[0][0].returnToConversationId).toBeUndefined();
+});

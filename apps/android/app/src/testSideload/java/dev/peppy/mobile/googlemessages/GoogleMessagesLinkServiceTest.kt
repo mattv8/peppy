@@ -33,6 +33,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import org.junit.Rule
 import org.junit.rules.TestWatcher
@@ -294,7 +295,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         installEngine(StatusHandle(UNLINKED_STATUS))
         val controller = createService()
         val calls = mutableListOf<String>()
-        for (field in listOf("nativeRcsSendWork", "mediaRcsSendWork", "mediaRcsReceiveWork")) {
+        for (field in listOf("nativeRcsSendWork", "mediaRcsSendWork", "mediaRcsReceiveWork", "groupMemberChangeWork")) {
             val work = RcsNativeSendWork(
                 enabled = { true }, candidates = { calls += field; emptyList() },
                 execute = {}, current = { true }, executor = Executor(Runnable::run),
@@ -307,7 +308,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
             assertEquals(listOf("nativeRcsSendWork", "mediaRcsSendWork"), calls)
             calls.clear()
             dev.peppy.mobile.RcsSendWake.notifyCommandsJournaled(commandsProgressed = true)
-            assertEquals(listOf("nativeRcsSendWork", "mediaRcsSendWork", "mediaRcsReceiveWork"), calls)
+            assertEquals(listOf("nativeRcsSendWork", "mediaRcsSendWork", "mediaRcsReceiveWork", "groupMemberChangeWork"), calls)
         } finally { controller.destroy() }
     }
     @Test fun `journaled command wake starts media discovery without service restart`() {
@@ -324,6 +325,479 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
             dev.peppy.mobile.RcsSendWake.notifyCommandsJournaled(commandsProgressed = true)
             assertEquals(1, sent)
         } finally { controller.destroy() }
+    }
+
+    @Test fun `the release wake starts text and media send work once each, and never receive or member discovery`() {
+        installEngine(StatusHandle(UNLINKED_STATUS))
+        val controller = createService()
+        val calls = mutableListOf<String>()
+        for (field in listOf("nativeRcsSendWork", "mediaRcsSendWork", "mediaRcsReceiveWork", "groupMemberChangeWork")) {
+            val work = RcsNativeSendWork(
+                enabled = { true }, candidates = { calls += field; emptyList() },
+                execute = {}, current = { true }, executor = Executor(Runnable::run),
+            )
+            GoogleMessagesLinkService::class.java.getDeclaredField(field).apply { isAccessible = true }.set(controller.get(), work)
+        }
+        try {
+            GoogleMessagesLinkService.registerSendWake()
+            // The release and not-done wake is wakeNativeRcsSends, which is this listener call with no progress.
+            dev.peppy.mobile.RcsSendWake.notifyCommandsJournaled(commandsProgressed = false)
+            assertEquals(1, calls.count { it == "nativeRcsSendWork" })
+            assertEquals(1, calls.count { it == "mediaRcsSendWork" })
+            assertEquals(0, calls.count { it == "mediaRcsReceiveWork" })
+            assertEquals(0, calls.count { it == "groupMemberChangeWork" })
+        } finally { controller.destroy() }
+    }
+
+    @Test fun `group member capability is published from the notification executor, never true before this run's index read, and a repeated ready publishes to core but wakes once`() {
+        val handle = object : MutableStatusRunHandle() {
+            override fun ensureConversationIndex(): String = "{\"code\":\"ok\",\"index\":\"reused\"}"
+        }
+        val notifications = QueueExecutor()
+        val bootstrap = QueueExecutor()
+        val published = mutableListOf<Boolean>()
+        var wakes = 0
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            notificationExecutor = notifications,
+            bootstrapExecutor = bootstrap,
+            bootstrapFactory = { _, _, _ -> emptyBootstrap() },
+            receiveSweepExecutor = Executor(Runnable::run),
+            receiveSweep = { _, _ -> },
+            publishGroupMemberChangeCapability = { _, supported -> published.add(supported); true },
+            wakeGatewayForGroupMemberChangeCapability = { wakes++ },
+        )
+        installEngine(handle)
+        val controller = startService()
+        try {
+            awaitRunEntered(handle.runEntered, "handle.runEntered")
+            notifications.runAll()
+            assertFalse("no true before this run's index read", published.contains(true))
+            val wakesBeforeReady = wakes
+
+            handle.status = READY_STATUS
+            GoogleMessagesLinkService.onLinkEvent("conn", "ready")
+            bootstrap.runAll()
+            assertFalse("true waits for the notification executor", published.contains(true))
+            notifications.runAll()
+            assertEquals(true, published.last())
+            assertEquals(wakesBeforeReady + 1, wakes)
+
+            GoogleMessagesLinkService.onLinkEvent("conn", "ready")
+            bootstrap.runAll()
+            notifications.runAll()
+            assertEquals("core dedups; Kotlin wakes only on an edge", true, published.last())
+            assertEquals(wakesBeforeReady + 1, wakes)
+
+            handle.status = NEEDS_RELINK_STATUS
+            handle.allowRunReturn.countDown()
+            awaitWorkerExit(controller.get())
+            controller.destroy()
+            notifications.runAll()
+            assertEquals(false, published.last())
+            assertEquals(wakesBeforeReady + 2, wakes)
+        } finally {
+            handle.allowRunReturn.countDown()
+            controller.destroy()
+        }
+    }
+
+    @Test fun `a retried run on the same handle publishes no true until its own index read`() {
+        val handle = object : MutableStatusRunHandle() {
+            var runs = 0
+            val secondRunEntered = CountDownLatch(1)
+            val firstRunMayFail = CountDownLatch(1)
+            override fun ensureConversationIndex(): String = "{\"code\":\"ok\",\"index\":\"reused\"}"
+            override fun run() {
+                runs += 1
+                if (runs == 1) {
+                    runEntered.countDown()
+                    firstRunMayFail.await()
+                    throw Exception("synthetic_retry")
+                }
+                secondRunEntered.countDown()
+                allowRunReturn.await()
+            }
+        }
+        val notifications = QueueExecutor()
+        val bootstrap = QueueExecutor()
+        val published = mutableListOf<Boolean>()
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            notificationExecutor = notifications,
+            bootstrapExecutor = bootstrap,
+            bootstrapFactory = { _, _, _ -> emptyBootstrap() },
+            receiveSweepExecutor = Executor(Runnable::run),
+            receiveSweep = { _, _ -> },
+            sleeper = {},
+            publishGroupMemberChangeCapability = { _, supported -> published.add(supported); true },
+            wakeGatewayForGroupMemberChangeCapability = {},
+        )
+        installEngine(handle)
+        val controller = startService()
+        try {
+            awaitRunEntered(handle.runEntered, "handle.runEntered")
+            handle.status = READY_STATUS
+            GoogleMessagesLinkService.onLinkEvent("conn", "ready")
+            bootstrap.runAll()
+            notifications.runAll()
+            assertEquals(true, published.last())
+
+            handle.firstRunMayFail.countDown()
+            awaitRunEntered(handle.secondRunEntered, "handle.secondRunEntered")
+            notifications.runAll()
+            assertEquals("the second run starts without a fresh index read", false, published.last())
+
+            GoogleMessagesLinkService.onLinkEvent("conn", "ready")
+            bootstrap.runAll()
+            notifications.runAll()
+            assertEquals(true, published.last())
+        } finally {
+            handle.allowRunReturn.countDown()
+            controller.destroy()
+        }
+    }
+
+    @Test fun `a readiness pass from a previous run cannot advertise support for the run that followed on the same handle`() {
+        val handle = SnapshotLatchHandle()
+        val notifications = QueueExecutor()
+        val bootstrap = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val published = mutableListOf<Boolean>()
+        var wakes = 0
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            notificationExecutor = notifications,
+            bootstrapExecutor = bootstrap,
+            bootstrapFactory = { _, _, _ -> emptyBootstrap() },
+            receiveSweepExecutor = Executor(Runnable::run),
+            receiveSweep = { _, _ -> },
+            sleeper = {},
+            publishGroupMemberChangeCapability = { _, supported -> published.add(supported); true },
+            wakeGatewayForGroupMemberChangeCapability = { wakes++ },
+        )
+        installEngine(handle)
+        val controller = startService()
+        try {
+            awaitRunEntered(handle.runEntered, "handle.runEntered")
+            handle.status = READY_STATUS
+            // Run 1's readiness reads its index and then blocks before it records support.
+            GoogleMessagesLinkService.onLinkEvent("conn", "ready")
+            assertTrue(handle.snapshotEntered.await(1, TimeUnit.SECONDS))
+
+            // Run 1 ends; run 2 starts on the same handle and clears the run-1 readiness.
+            handle.firstRunMayFail.countDown()
+            awaitRunEntered(handle.secondRunEntered, "handle.secondRunEntered")
+
+            // The stale pass finishes now; the single bootstrap thread lets the wait below see it complete.
+            handle.releaseSnapshot.countDown()
+            bootstrap.submit {}.get(5, TimeUnit.SECONDS)
+            notifications.runAll()
+            assertFalse("run 1's readiness must not advertise for run 2", published.contains(true))
+
+            val wakesBeforeRunTwoReady = wakes
+            GoogleMessagesLinkService.onLinkEvent("conn", "ready")
+            bootstrap.submit {}.get(5, TimeUnit.SECONDS)
+            notifications.runAll()
+            assertEquals(true, published.last())
+            assertEquals(wakesBeforeRunTwoReady + 1, wakes)
+        } finally {
+            handle.allowRunReturn.countDown()
+            controller.destroy()
+            bootstrap.shutdownNow()
+        }
+    }
+
+    @Test fun `a queued publish from a finished run cannot report support during retry backoff, and the next run proves its own readiness`() {
+        val handle = object : MutableStatusRunHandle() {
+            var runs = 0
+            val secondRunEntered = CountDownLatch(1)
+            val firstRunMayFail = CountDownLatch(1)
+            override fun ensureConversationIndex(): String = "{\"code\":\"ok\",\"index\":\"reused\"}"
+            override fun run() {
+                runs += 1
+                if (runs == 1) {
+                    runEntered.countDown()
+                    firstRunMayFail.await()
+                    throw Exception("synthetic_retry")
+                }
+                secondRunEntered.countDown()
+                allowRunReturn.await()
+            }
+        }
+        val backoffEntered = CountDownLatch(1)
+        val releaseBackoff = CountDownLatch(1)
+        val notifications = QueueExecutor()
+        val bootstrap = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val published = mutableListOf<Boolean>()
+        var wakes = 0
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            notificationExecutor = notifications,
+            bootstrapExecutor = bootstrap,
+            bootstrapFactory = { _, _, _ -> emptyBootstrap() },
+            receiveSweepExecutor = Executor(Runnable::run),
+            receiveSweep = { _, _ -> },
+            sleeper = { backoffEntered.countDown(); releaseBackoff.await() },
+            publishGroupMemberChangeCapability = { _, supported -> published.add(supported); true },
+            wakeGatewayForGroupMemberChangeCapability = { wakes++ },
+        )
+        installEngine(handle)
+        val controller = startService()
+        try {
+            awaitRunEntered(handle.runEntered, "handle.runEntered")
+            handle.status = READY_STATUS
+            GoogleMessagesLinkService.onLinkEvent("conn", "ready")
+            // Run 1's readiness has recorded its proof; the publish it queued is not drained yet.
+            bootstrap.submit {}.get(5, TimeUnit.SECONDS)
+
+            handle.firstRunMayFail.countDown()
+            assertTrue("run 1 reached retry backoff", backoffEntered.await(5, TimeUnit.SECONDS))
+            notifications.runAll()
+            assertFalse("a publish queued by run 1 must not report support during backoff", published.contains(true))
+            assertEquals(false, published.last())
+            val wakesDuringBackoff = wakes
+
+            releaseBackoff.countDown()
+            assertTrue(handle.secondRunEntered.await(5, TimeUnit.SECONDS))
+            GoogleMessagesLinkService.onLinkEvent("conn", "ready")
+            bootstrap.submit {}.get(5, TimeUnit.SECONDS)
+            notifications.runAll()
+            assertEquals(true, published.last())
+            assertEquals(wakesDuringBackoff + 1, wakes)
+        } finally {
+            releaseBackoff.countDown()
+            handle.allowRunReturn.countDown()
+            controller.destroy()
+            bootstrap.shutdownNow()
+        }
+    }
+
+    @Test fun `a readiness publish queued by a finished run publishes nothing, and the next run's own proof publishes one true`() {
+        val handle = object : MutableStatusRunHandle() {
+            var runs = 0
+            val secondRunEntered = CountDownLatch(1)
+            val firstRunMayFail = CountDownLatch(1)
+            override fun ensureConversationIndex(): String = "{\"code\":\"ok\",\"index\":\"reused\"}"
+            override fun run() {
+                runs += 1
+                if (runs == 1) {
+                    runEntered.countDown()
+                    firstRunMayFail.await()
+                    throw Exception("synthetic_retry")
+                }
+                secondRunEntered.countDown()
+                allowRunReturn.await()
+            }
+        }
+        val notifications = QueueExecutor()
+        val bootstrap = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val published = mutableListOf<Boolean>()
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            notificationExecutor = notifications,
+            bootstrapExecutor = bootstrap,
+            bootstrapFactory = { _, _, _ -> emptyBootstrap() },
+            receiveSweepExecutor = Executor(Runnable::run),
+            receiveSweep = { _, _ -> },
+            sleeper = {},
+            publishGroupMemberChangeCapability = { _, supported -> published.add(supported); true },
+            wakeGatewayForGroupMemberChangeCapability = {},
+        )
+        installEngine(handle)
+        val controller = startService()
+        try {
+            awaitRunEntered(handle.runEntered, "handle.runEntered")
+            handle.status = READY_STATUS
+            // Run 1 proves readiness; its publish task is queued and deliberately not drained. The targeted trigger
+            // schedules readiness without a status publish, so every entry in the queue is either a readiness task
+            // or one of the run's own status publishes.
+            GoogleMessagesLinkService.requestTargetedRcsBootstrap("conversation")
+            bootstrap.submit {}.get(5, TimeUnit.SECONDS)
+
+            handle.firstRunMayFail.countDown()
+            assertTrue(handle.secondRunEntered.await(5, TimeUnit.SECONDS))
+            // Run 2 proves its own readiness; its task queues behind run 1's.
+            GoogleMessagesLinkService.requestTargetedRcsBootstrap("conversation")
+            bootstrap.submit {}.get(5, TimeUnit.SECONDS)
+
+            notifications.runAll()
+            // Only run 2's own readiness task reports support: exactly one true, and it is the last publish.
+            assertEquals("published=$published", 1, published.count { it })
+            assertEquals(true, published.last())
+        } finally {
+            handle.allowRunReturn.countDown()
+            controller.destroy()
+            bootstrap.shutdownNow()
+        }
+    }
+
+    @Test fun `a status sampled during a run that ended cannot publish support under the next run's proof`() {
+        val handle = object : MutableStatusRunHandle() {
+            var runs = 0
+            val sampleEntered = CountDownLatch(1)
+            val releaseSample = CountDownLatch(1)
+            val blockNextSample = AtomicBoolean(false)
+            val secondRunEntered = CountDownLatch(1)
+            val firstRunMayFail = CountDownLatch(1)
+            override fun ensureConversationIndex(): String = "{\"code\":\"ok\",\"index\":\"reused\"}"
+            override fun status(): String {
+                // Only the notification thread's sample blocks, so readiness's own status reads are not held here.
+                if (Thread.currentThread().name == NOTIFY_THREAD && blockNextSample.getAndSet(false)) {
+                    sampleEntered.countDown()
+                    releaseSample.await()
+                }
+                return status
+            }
+            override fun run() {
+                runs += 1
+                if (runs == 1) {
+                    runEntered.countDown()
+                    firstRunMayFail.await()
+                    throw Exception("synthetic_retry")
+                }
+                secondRunEntered.countDown()
+                allowRunReturn.await()
+            }
+        }
+        val notifications = java.util.concurrent.Executors.newSingleThreadExecutor { Thread(it, NOTIFY_THREAD) }
+        val bootstrap = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val published = java.util.Collections.synchronizedList(mutableListOf<Boolean>())
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            notificationExecutor = notifications,
+            bootstrapExecutor = bootstrap,
+            bootstrapFactory = { _, _, _ -> emptyBootstrap() },
+            receiveSweepExecutor = Executor(Runnable::run),
+            receiveSweep = { _, _ -> },
+            sleeper = {},
+            publishGroupMemberChangeCapability = { _, supported -> published.add(supported); true },
+            wakeGatewayForGroupMemberChangeCapability = {},
+        )
+        installEngine(handle)
+        val controller = startService()
+        try {
+            awaitRunEntered(handle.runEntered, "handle.runEntered")
+            handle.status = READY_STATUS
+            // The status callback samples run 1's READY status on the notification thread, and blocks there.
+            handle.blockNextSample.set(true)
+            GoogleMessagesLinkService.onLinkEvent("link", "probe")
+            assertTrue(handle.sampleEntered.await(5, TimeUnit.SECONDS))
+
+            // Run 1 ends; run 2 starts while the sample is still held.
+            handle.firstRunMayFail.countDown()
+            assertTrue(handle.secondRunEntered.await(5, TimeUnit.SECONDS))
+
+            // Queue order behind the held sample: run 1's end, run 2's start, this barrier, then run 2's own readiness.
+            val barrierReached = CountDownLatch(1)
+            val releaseBarrier = CountDownLatch(1)
+            notifications.execute {
+                barrierReached.countDown()
+                releaseBarrier.await()
+            }
+            GoogleMessagesLinkService.requestTargetedRcsBootstrap("conversation")
+            bootstrap.submit {}.get(5, TimeUnit.SECONDS)
+
+            val beforeRelease = published.size
+            handle.releaseSample.countDown()
+            assertTrue(barrierReached.await(5, TimeUnit.SECONDS))
+            // Everything queued before the barrier has run: the stale sample, run 1's end (false), run 2's start (false).
+            // The stale sample must add no group-member publish, so only those two falses may appear.
+            assertEquals(
+                "the stale sample published group-member support: published=$published",
+                listOf(false, false),
+                published.subList(beforeRelease, published.size).toList(),
+            )
+
+            releaseBarrier.countDown()
+            notifications.submit {}.get(5, TimeUnit.SECONDS)
+            // Run 2's own readiness publishes its single true, last.
+            assertEquals(listOf(false, false, true), published.subList(beforeRelease, published.size).toList())
+        } finally {
+            handle.releaseSample.countDown()
+            handle.allowRunReturn.countDown()
+            controller.destroy()
+            bootstrap.shutdownNow()
+            notifications.shutdownNow()
+        }
+    }
+
+    @Test fun `a fresh process withdraws a group-member capability that a previous process left true, exactly once`() {
+        GoogleMessagesLinkService.resetGroupMemberSupportForTest()
+        val handle = MutableStatusRunHandle()
+        val notifications = QueueExecutor()
+        val published = java.util.Collections.synchronizedList(mutableListOf<Boolean>())
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            notificationExecutor = notifications,
+            publishGroupMemberChangeCapability = { _, supported -> published.add(supported); true },
+            wakeGatewayForGroupMemberChangeCapability = {},
+        )
+        installEngine(handle)
+        val controller = startService()
+        try {
+            awaitRunEntered(handle.runEntered, "handle.runEntered")
+            // Teardown runs while this process's start-up publishes are still queued; the queued ones are discarded.
+            controller.destroy()
+            handle.allowRunReturn.countDown()
+            assertTrue(controller.get().joinWorker())
+            notifications.runAll()
+            assertEquals("teardown withdraws the value a previous process may have persisted", listOf(false), published)
+        } finally {
+            handle.allowRunReturn.countDown()
+        }
+    }
+
+    @Test fun `a fresh process withdraws a reaction capability that a previous process left true, exactly once`() {
+        GoogleMessagesLinkService.resetReactionSupportForTest()
+        val handle = MutableStatusRunHandle()
+        val notifications = QueueExecutor()
+        val published = java.util.Collections.synchronizedList(mutableListOf<Boolean>())
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            notificationExecutor = notifications,
+            publishReactionCapability = { _, supported -> published.add(supported); true },
+            wakeGatewayForReactionCapability = {},
+        )
+        installEngine(handle)
+        val controller = startService()
+        try {
+            awaitRunEntered(handle.runEntered, "handle.runEntered")
+            controller.destroy()
+            handle.allowRunReturn.countDown()
+            assertTrue(controller.get().joinWorker())
+            notifications.runAll()
+            assertEquals("teardown withdraws the value a previous process may have persisted", listOf(false), published)
+        } finally {
+            handle.allowRunReturn.countDown()
+        }
+    }
+
+    @Test fun `a process that already published false does not publish again on teardown`() {
+        GoogleMessagesLinkService.resetGroupMemberSupportForTest()
+        val handle = MutableStatusRunHandle()
+        val notifications = QueueExecutor()
+        val published = java.util.Collections.synchronizedList(mutableListOf<Boolean>())
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
+            notificationExecutor = notifications,
+            publishGroupMemberChangeCapability = { _, supported -> published.add(supported); true },
+            wakeGatewayForGroupMemberChangeCapability = {},
+        )
+        installEngine(handle)
+        val controller = startService()
+        try {
+            awaitRunEntered(handle.runEntered, "handle.runEntered")
+            notifications.runAll()
+            assertEquals(false, published.last())
+            val beforeTeardown = published.toList()
+            controller.destroy()
+            handle.allowRunReturn.countDown()
+            assertTrue(controller.get().joinWorker())
+            notifications.runAll()
+            assertEquals("a known false is not sent again at teardown", beforeTeardown, published.toList())
+        } finally {
+            handle.allowRunReturn.countDown()
+        }
     }
 
     @Test fun `blocked send retry callback records timer wake`() {
@@ -349,6 +823,9 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
 
     @After
     fun cleanUp() {
+        // A failed test can leave its service active; destroy it before the bridge executors shut down below, so the
+        // next test's service never meets a terminated executor.
+        serviceControllers.forEach { runCatching { it.destroy() } }
         GoogleMessagesLinkService.stopActiveWorker()
         LinkRuntime.resetForTest()
         LinkCoreBridge.resetForTest()
@@ -357,6 +834,8 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         RemoteMessagingRuntime.peersListener = null
         awaitQueuedLinkWork()
         GoogleMessagesLinkService.resetReactionSupportForTest()
+        // The last-published cache is process-wide; without this reset a earlier test's false hides a later teardown.
+        GoogleMessagesLinkService.resetGroupMemberSupportForTest()
     }
 
     /**
@@ -414,7 +893,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         installEngine(handle)
 
         val controller = startService()
-        assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+        awaitRunEntered(handle.runEntered, "handle.runEntered")
         executor.runAll()
 
         assertEquals(0, sweeps.get())
@@ -431,6 +910,19 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
 
         GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = false
         assertFalse(GoogleMessagesLinkService.reactionsSupported(linked))
+    }
+
+    @Test fun `group member changes are advertised only on the real engine, after an index read on this run, while linked and running`() {
+        val linked = LinkStatus(1, "linked", true, true, true, 0, "")
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = null
+        assertTrue(GoogleMessagesLinkService.groupMemberChangesSupported(linked, realEngine = true, ready = true))
+        assertFalse(GoogleMessagesLinkService.groupMemberChangesSupported(linked, realEngine = true, ready = false))
+        assertFalse(GoogleMessagesLinkService.groupMemberChangesSupported(linked, realEngine = false, ready = true))
+        assertFalse(GoogleMessagesLinkService.groupMemberChangesSupported(linked.copy(running = false), realEngine = true, ready = true))
+        assertFalse(GoogleMessagesLinkService.groupMemberChangesSupported(linked.copy(state = "needs_relink"), realEngine = true, ready = true))
+
+        GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = false
+        assertFalse(GoogleMessagesLinkService.groupMemberChangesSupported(linked, realEngine = true, ready = true))
     }
 
     @Test fun `native RCS gate defaults on and honors the test override`() {
@@ -459,7 +951,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         installEngine(handle)
 
         val controller = startService()
-        assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+        awaitRunEntered(handle.runEntered, "handle.runEntered")
         assertEquals(0, handle.gapRequests.get())
         assertEquals(0, core.completions.get())
 
@@ -486,11 +978,11 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         installEngine(handle)
 
         val controller = startService()
-        assertTrue(handle.firstRunEntered.await(1, TimeUnit.SECONDS))
+        awaitRunEntered(handle.firstRunEntered, "handle.firstRunEntered")
         GoogleMessagesLinkService.onLinkEvent("conn", "ready")
         executor.runAll()
         handle.allowFirstRunReturn.countDown()
-        assertTrue(handle.secondRunEntered.await(1, TimeUnit.SECONDS))
+        awaitRunEntered(handle.secondRunEntered, "handle.secondRunEntered")
         GoogleMessagesLinkService.onLinkEvent("conn", "ready")
         executor.runAll()
 
@@ -514,10 +1006,10 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         installEngine(handle)
 
         val controller = startService()
-        assertTrue(handle.firstRunEntered.await(1, TimeUnit.SECONDS))
+        awaitRunEntered(handle.firstRunEntered, "handle.firstRunEntered")
         GoogleMessagesLinkService.onLinkEvent("conn", "ready")
         handle.allowFirstRunReturn.countDown()
-        assertTrue(handle.secondRunEntered.await(1, TimeUnit.SECONDS))
+        awaitRunEntered(handle.secondRunEntered, "handle.secondRunEntered")
         executor.runAll()
         assertEquals(0, sweeps.get())
 
@@ -548,7 +1040,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         installEngine(handle)
 
         val controller = startService()
-        assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+        awaitRunEntered(handle.runEntered, "handle.runEntered")
         GoogleMessagesLinkService.onLinkEvent("conn", "ready")
 
         assertEquals(2, sweeps.get())
@@ -569,7 +1061,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         installEngine(handle)
 
         val controller = startService()
-        assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+        awaitRunEntered(handle.runEntered, "handle.runEntered")
         GoogleMessagesLinkService.onLinkEvent("conn", "ready")
         executor.runAll()
 
@@ -583,7 +1075,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         val handle = FenceHandle()
         installEngine(handle)
         val controller = startService()
-        assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+        awaitRunEntered(handle.runEntered, "handle.runEntered")
 
         controller.destroy()
 
@@ -614,7 +1106,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         var preStart: Thread? = null
         var destroyed = false
         try {
-            assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+            awaitRunEntered(handle.runEntered, "handle.runEntered")
             blockRecorder.set(true)
             val firstAttempt = checkNotNull(LinkRuntime.tryBeginPairing())
             val preStartThread = Thread { LinkRuntime.recordPreStart(controller.get(), firstAttempt) }.also { it.start() }
@@ -654,10 +1146,10 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         val newHandle = BlockingRunHandle()
         installEngine(oldHandle, newHandle)
         val oldController = startService()
-        assertTrue(oldHandle.runEntered.await(1, TimeUnit.SECONDS))
+        awaitRunEntered(oldHandle.runEntered, "oldHandle.runEntered")
 
         val newController = startService()
-        assertTrue(newHandle.runEntered.await(1, TimeUnit.SECONDS))
+        awaitRunEntered(newHandle.runEntered, "newHandle.runEntered")
         oldController.destroy()
 
         assertTrue(oldHandle.closed)
@@ -722,7 +1214,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         val controller = startService()
         try {
             assertTrue(wakeAttempted.await(1, TimeUnit.SECONDS))
-            assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+            awaitRunEntered(handle.runEntered, "handle.runEntered")
         } finally {
             handle.allowRunReturn.countDown()
             controller.destroy()
@@ -738,13 +1230,14 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
         LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
             notificationExecutor = executor,
+            bootstrapExecutor = QueueExecutor(),
             publishReactionCapability = { _, supported -> published.add(supported); true },
             wakeGatewayForReactionCapability = { wakes++ },
         )
         installEngine(handle)
         val controller = startService()
         try {
-            assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+            awaitRunEntered(handle.runEntered, "handle.runEntered")
             executor.runAll()
             assertEquals(listOf(false, false), published)
             assertEquals(1, wakes)
@@ -774,12 +1267,13 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
         LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
             notificationExecutor = executor,
+            bootstrapExecutor = QueueExecutor(),
             publishReactionCapability = { _, supported -> published.add(supported); true },
             wakeGatewayForReactionCapability = { wakes++ },
         )
         installEngine(handle)
         val controller = startService()
-        assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+        awaitRunEntered(handle.runEntered, "handle.runEntered")
         executor.runAll()
         handle.status = READY_STATUS
         GoogleMessagesLinkService.onLinkEvent("conn", "ready")
@@ -804,12 +1298,13 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
         LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
             notificationExecutor = executor,
+            bootstrapExecutor = QueueExecutor(),
             publishReactionCapability = { _, supported -> published.add(supported); true },
             wakeGatewayForReactionCapability = { wakes++ },
         )
         installEngine(first)
         val controller = startService()
-        assertTrue(first.runEntered.await(1, TimeUnit.SECONDS))
+        awaitRunEntered(first.runEntered, "first.runEntered")
         executor.runAll()
         first.status = READY_STATUS
         GoogleMessagesLinkService.onLinkEvent("conn", "ready")
@@ -837,6 +1332,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
         LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
             notificationExecutor = executor,
+            bootstrapExecutor = QueueExecutor(),
             publishReactionCapability = { _, supported ->
                 published.add(supported)
                 if (!supported && replaceOnWithdrawal) replacement = createService()
@@ -846,7 +1342,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         )
         installEngine(handle)
         val controller = startService()
-        assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+        awaitRunEntered(handle.runEntered, "handle.runEntered")
         executor.runAll()
         handle.status = READY_STATUS
         GoogleMessagesLinkService.onLinkEvent("conn", "ready")
@@ -872,12 +1368,13 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
         LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
             notificationExecutor = executor,
+            bootstrapExecutor = QueueExecutor(),
             publishReactionCapability = { _, supported -> published.add(supported); true },
             wakeGatewayForReactionCapability = {},
         )
         installEngine(first, second)
         val controller = startService()
-        assertTrue(first.runEntered.await(1, TimeUnit.SECONDS))
+        awaitRunEntered(first.runEntered, "first.runEntered")
         executor.runAll()
         first.status = READY_STATUS
         GoogleMessagesLinkService.onLinkEvent("conn", "ready")
@@ -904,13 +1401,14 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = true
         LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
             notificationExecutor = executor,
+            bootstrapExecutor = QueueExecutor(),
             publishReactionCapability = { _, supported -> published.add(supported); available },
             wakeGatewayForReactionCapability = { wakes++ },
         )
         installEngine(handle)
         val controller = startService()
         try {
-            assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+            awaitRunEntered(handle.runEntered, "handle.runEntered")
             executor.runAll()
             assertEquals(listOf(false, false), published)
             assertEquals(0, wakes)
@@ -936,13 +1434,14 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         val published = mutableListOf<Boolean>()
         LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
             notificationExecutor = executor,
+            bootstrapExecutor = QueueExecutor(),
             publishReactionCapability = { _, supported -> published.add(supported); true },
             wakeGatewayForReactionCapability = { },
         )
         installEngine(handle)
         val controller = startService()
         val service = controller.get()
-        assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+        awaitRunEntered(handle.runEntered, "handle.runEntered")
 
         // The worker's linked publish and this ready refresh are both queued behind the executor.
         handle.status = READY_STATUS
@@ -956,21 +1455,28 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         // Stale queued publishes must not post a new foreground notification or any notification.
         assertSame(foregroundAfterDestroy, shadowOf(service).lastForegroundNotification)
         assertEquals(postedAfterDestroy, shadowOf(notificationManager()).allNotifications.size)
-        assertTrue(published.isEmpty())
+        // The only reaction publish is the teardown withdrawal: stale status and refresh publishes publish nothing.
+        assertEquals(listOf(false), published)
         handle.allowRunReturn.countDown()
     }
 
     @Test
     fun `event notification refresh is submitted to the serialized executor`() {
-        val executor = QueueExecutor()
-        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(notificationExecutor = executor)
+        val notifications = QueueExecutor()
+        val bootstrap = QueueExecutor()
+        LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(notificationExecutor = notifications, bootstrapExecutor = bootstrap)
         installEngine(StatusHandle(UNLINKED_STATUS))
         val controller = createService()
+        try {
+            GoogleMessagesLinkService.onLinkEvent("conn", "ready")
+            assertEquals("the event queues exactly one notification task", 1, notifications.size)
 
-        GoogleMessagesLinkService.onLinkEvent("conn", "ready")
-
-        assertEquals(1, executor.size)
-        controller.destroy()
+            // Readiness runs on its own executor. Outside a receive run it records no support proof, so it adds no task.
+            bootstrap.runAll()
+            assertEquals("readiness outside a live run adds no capability publish", 1, notifications.size)
+        } finally {
+            controller.destroy()
+        }
     }
 
     @Test fun `diagnostic callbacks never schedule typing readiness or notification work`() {
@@ -994,7 +1500,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(notificationExecutor = Executor(Runnable::run))
         installEngine(handle)
         val controller = startService()
-        assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+        awaitRunEntered(handle.runEntered, "handle.runEntered")
 
         handle.status = READY_STATUS
         GoogleMessagesLinkService.onLinkEvent("conn", "ready")
@@ -1019,7 +1525,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         )
         installEngine(handle)
         val controller = startService()
-        assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+        awaitRunEntered(handle.runEntered, "handle.runEntered")
 
         handle.status = READY_STATUS
         GoogleMessagesLinkService.onLinkEvent("conn", "ready")
@@ -1044,7 +1550,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         )
         installEngine(handle)
         val controller = startService()
-        assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+        awaitRunEntered(handle.runEntered, "handle.runEntered")
 
         handle.status = READY_STATUS
         GoogleMessagesLinkService.onLinkEvent("conn", "ready")
@@ -1068,7 +1574,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         )
         installEngine(handle)
         val controller = startService()
-        assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+        awaitRunEntered(handle.runEntered, "handle.runEntered")
 
         handle.status = READY_STATUS
         GoogleMessagesLinkService.onLinkEvent("index", "stale")
@@ -1119,7 +1625,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         )
         installEngine(handle)
         val controller = startService()
-        assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+        awaitRunEntered(handle.runEntered, "handle.runEntered")
 
         handle.status = READY_STATUS
         GoogleMessagesLinkService.onLinkEvent("conversation", "updated")
@@ -1142,7 +1648,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         )
         installEngine(handle)
         val controller = startService()
-        assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+        awaitRunEntered(handle.runEntered, "handle.runEntered")
 
         GoogleMessagesLinkService.onLinkEvent("conversation", "updated")
         executor.runAll()
@@ -1169,7 +1675,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         )
         installEngine(handle)
         val controller = startService()
-        assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+        awaitRunEntered(handle.runEntered, "handle.runEntered")
 
         GoogleMessagesLinkService.onLinkEvent("conn", "ready")
         executor.runAll()
@@ -1195,7 +1701,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         )
         installEngine(handle)
         val controller = startService()
-        assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+        awaitRunEntered(handle.runEntered, "handle.runEntered")
         val work = RcsNativeSendWork(
             enabled = { true }, candidates = { events += "send"; emptyList() },
             execute = {}, current = { true }, executor = Executor(Runnable::run),
@@ -1236,7 +1742,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         )
         installEngine(handle)
         val controller = startService()
-        assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+        awaitRunEntered(handle.runEntered, "handle.runEntered")
         try {
             GoogleMessagesLinkService.onLinkEvent("conversation", "updated")
             executor.runAll()
@@ -1299,7 +1805,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         )
         installEngine(handle)
         val controller = startService()
-        assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+        awaitRunEntered(handle.runEntered, "handle.runEntered")
         val lines = mutableListOf<String>()
         try {
             SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, lines::add) {
@@ -1340,7 +1846,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         )
         installEngine(handle)
         val controller = startService()
-        assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+        awaitRunEntered(handle.runEntered, "handle.runEntered")
 
         GoogleMessagesLinkService.onLinkEvent("conn", "ready")
         executor.runAll()
@@ -1375,7 +1881,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         )
         installEngine(handle)
         val controller = startService()
-        assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+        awaitRunEntered(handle.runEntered, "handle.runEntered")
 
         GoogleMessagesLinkService.onLinkEvent("conn", "ready")
         assertEquals(1, executor.size)
@@ -1651,8 +2157,17 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
 
         controller.destroy()
 
+        // Typing stops without any queued capability work having run.
         assertFalse(typing.transport.running)
         assertTrue(typing.core.disables.get() > 0)
+        assertEquals("no capability call before the held queue is drained", emptyList<String>(), typing.capability.toList())
+
+        // Draining now runs only the teardown withdrawals: the queued start-up and readiness publishes are stale.
+        typing.notifications.runAll()
+        assertEquals(
+            listOf("reaction:false", "wake", "group:false", "wake"),
+            typing.capability.toList(),
+        )
         handle.allowRunReturn.countDown()
     }
 
@@ -1663,7 +2178,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         installTypingHooks(typing, typingExecutor = executor)
         installEngine(handle)
         val controller = startService()
-        assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+        awaitRunEntered(handle.runEntered, "handle.runEntered")
 
         goLinkedAndRunning(handle)
         controller.destroy()
@@ -1679,7 +2194,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         installTypingHooks(typing, nativeRcs = false)
         installEngine(handle)
         val controller = startService()
-        assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+        awaitRunEntered(handle.runEntered, "handle.runEntered")
 
         goLinkedAndRunning(handle)
         GoogleMessagesLinkService.onLinkEvent("conn", "ready")
@@ -1794,9 +2309,25 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         installTypingHooks(typing)
         installEngine(handle)
         val controller = startService()
-        assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+        awaitRunEntered(handle.runEntered, "handle.runEntered")
+        assertEquals("no capability call before run() is entered", emptyList<String>(), typing.capability.toList())
         return controller
     }
+
+    /**
+     * Waits up to five seconds for a fake handle to enter run(). The wait costs time only when it fails: a timeout fails
+     * with the top frames of every live thread, which include the service worker and the lifecycle and bootstrap executors.
+     */
+    private fun awaitRunEntered(latch: CountDownLatch, name: String) {
+        if (!latch.await(5, TimeUnit.SECONDS)) fail("$name not reached within 5 s; threads: ${threadStacks()}")
+    }
+
+    /** The top frames of every live thread, for a failed startup wait. */
+    private fun threadStacks(): String = Thread.getAllStackTraces().entries
+        .sortedBy { it.key.name }
+        .joinToString(" | ") { (thread, frames) ->
+            "${thread.name}[${frames.take(6).joinToString(";") { "${it.className}.${it.methodName}:${it.lineNumber}" }}]"
+        }
 
     /** Typing starts only from a running linked status; the service run is entered in the linked, not running state. */
     private fun goLinkedAndRunning(handle: MutableStatusRunHandle) {
@@ -1812,7 +2343,8 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         GoogleMessagesLinkService.nativeRcsSendExecutorEnabledForTest = nativeRcs
         val direct = Executor(Runnable::run)
         LinkTestDeps.service = LinkServiceDeps.DEFAULTS.copy(
-            notificationExecutor = direct,
+            // Held: capability publishes and wakes run only when a test drains this queue, never during startup.
+            notificationExecutor = typing.notifications,
             eligibilityExecutor = direct,
             bootstrapExecutor = direct,
             bootstrapFactory = { _, _, _ -> emptyBootstrap() },
@@ -1824,12 +2356,19 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
             typingSession = { typing.session },
             typingExecutor = typingExecutor,
             peersPresent = { typing.peers },
+            publishGroupMemberChangeCapability = { _, supported -> typing.capability += "group:$supported"; true },
+            wakeGatewayForGroupMemberChangeCapability = { typing.capability += "wake" },
+            publishReactionCapability = { _, supported -> typing.capability += "reaction:$supported"; true },
+            wakeGatewayForReactionCapability = { typing.capability += "wake" },
         )
     }
 
     private class TypingFixture {
         val transport = FakeLiveTypingHost()
         val core = FakeTypingCore()
+        /** Every capability publish and wake this fixture's service made, in order. */
+        val capability: MutableList<String> = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val notifications = QueueExecutor()
         @Volatile var session: TypingCredentials? = TypingCredentials("https://example.test", "bearer", "gateway", 1)
         @Volatile var peers: Boolean? = null
     }
@@ -1886,7 +2425,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         )
         installEngine(handle)
         val controller = startService()
-        assertTrue(handle.runEntered.await(1, TimeUnit.SECONDS))
+        awaitRunEntered(handle.runEntered, "handle.runEntered")
 
         GoogleMessagesLinkService.onLinkEvent("conn", "ready")
         executor.runAll()
@@ -2181,11 +2720,42 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
         override fun run(): Unit = throw Exception("event_overflow")
     }
 
+    /** Run 1 fails once its readiness has been released; the candidate snapshot can hold readiness mid-pass. */
+    private class SnapshotLatchHandle : MutableStatusRunHandle() {
+        @Volatile var runs = 0
+        val snapshotEntered = CountDownLatch(1)
+        val releaseSnapshot = CountDownLatch(1)
+        val secondRunEntered = CountDownLatch(1)
+        val firstRunMayFail = CountDownLatch(1)
+        private val snapshotCalls = AtomicInteger()
+
+        override fun ensureConversationIndex(): String = "{\"code\":\"ok\",\"index\":\"reused\"}"
+
+        override fun conversationCandidateSnapshot(): String {
+            if (snapshotCalls.getAndIncrement() == 0) {
+                snapshotEntered.countDown()
+                releaseSnapshot.await()
+            }
+            return "{\"code\":\"conversation_candidate_snapshot_unavailable\"}"
+        }
+
+        override fun run() {
+            runs += 1
+            if (runs == 1) {
+                runEntered.countDown()
+                firstRunMayFail.await()
+                throw Exception("synthetic_retry")
+            }
+            secondRunEntered.countDown()
+            allowRunReturn.await()
+        }
+    }
+
     private class QueueExecutor : Executor {
-        private val tasks = ArrayDeque<Runnable>()
+        private val tasks = java.util.concurrent.ConcurrentLinkedQueue<Runnable>()
         val size: Int get() = tasks.size
         override fun execute(command: Runnable) { tasks += command }
-        fun runAll() { while (tasks.isNotEmpty()) tasks.removeFirst().run() }
+        fun runAll() { while (true) (tasks.poll() ?: break).run() }
     }
 
     private fun emptyBootstrap(
@@ -2217,6 +2787,7 @@ class GoogleMessagesLinkServiceTest : GatewayTestBase() {
     )
 
     private companion object {
+        const val NOTIFY_THREAD = "gm-notify-test"
         const val LINKED_STATUS = """{"seq":1,"state":"linked","running":false,"healthy":false,"phone_responding":false,"last_ok_ms":0,"stop_code":""}"""
         const val PAIRING_STATUS = """{"seq":1,"state":"pairing","running":false,"healthy":false,"phone_responding":false,"last_ok_ms":0,"stop_code":""}"""
         const val UNLINKED_STATUS = """{"seq":1,"state":"unlinked","running":false,"healthy":false,"phone_responding":false,"last_ok_ms":0,"stop_code":""}"""

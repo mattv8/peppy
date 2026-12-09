@@ -32,6 +32,10 @@
     "args": []
   },
   {
+    "command": "begin_compose_intent",
+    "args": ["input"]
+  },
+  {
     "command": "billing_summary",
     "args": []
   },
@@ -136,12 +140,20 @@
     "args": ["input"]
   },
   {
+    "command": "dismiss_group_member_change",
+    "args": ["requestId"]
+  },
+  {
     "command": "dismiss_notifications",
     "args": ["targets"]
   },
   {
     "command": "dismiss_reaction_request",
     "args": ["requestId"]
+  },
+  {
+    "command": "end_compose_intent",
+    "args": ["input"]
   },
   {
     "command": "enrollment_add_phone",
@@ -574,6 +586,10 @@
   {
     "command": "request_contact_sync",
     "args": ["bookId"]
+  },
+  {
+    "command": "request_group_member_change",
+    "args": ["input"]
   },
   {
     "command": "request_notification_permission",

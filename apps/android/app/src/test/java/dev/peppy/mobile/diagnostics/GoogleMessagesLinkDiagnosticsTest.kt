@@ -26,6 +26,17 @@ class GoogleMessagesLinkDiagnosticsTest {
         assertEquals(values.size, values.toSet().size)
     }
 
+    @Test fun `group member change diagnostic codes are appended in attempt order`() {
+        val pairs = listOf(
+            "pending_failed", "begin_failed", "refused", "owner_not_current", "prepare_failed", "prepare_busy",
+            "prepare_members_changed", "prepare_already_member", "prepare_not_member", "prepare_refused", "owner_changed",
+            "commit_failed", "done", "commit_not_done", "commit_rejected", "commit_expired", "outcome_unknown",
+            "attempt_failed", "record_failed", "refresh_marker_failed", "release_failed", "fences_released", "capability_failed",
+            "commit_not_entered",
+        ).map { "group_member" to it }
+        assertEquals((419L..442L).toList(), pairs.map { GoogleMessagesLinkDiagnosticReason.codes[it] })
+    }
+
     @Test fun `group carrier route diagnostic codes are appended`() {
         val pairs = listOf(
             "group_send" to "carrier_route",

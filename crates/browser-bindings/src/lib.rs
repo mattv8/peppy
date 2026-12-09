@@ -263,6 +263,9 @@ struct HostContext {
     /// Non-revoked device ids from the verified roster; set only by the worker context path.
     #[serde(skip)]
     rcs_live_roster: Vec<DeviceId>,
+    /// Gateway ids derived only from the verified server context.
+    #[serde(skip)]
+    verified_gateways: Vec<DeviceId>,
     /// Set only by the worker context path; never deserialized from renderer host context.
     #[serde(skip)]
     outbox_rejected: bool,
@@ -407,6 +410,46 @@ impl BrowserCore {
             "retry_rcs_media_download" => self.retry_rcs_media_download(args_value(raw_args)?),
             "save_draft" => self.save_draft(args_value(raw_args)?),
             "discard_draft" => self.discard_draft(args_value(raw_args)?),
+            "begin_compose_intent" => {
+                let input = serde_json::from_value(args_value(raw_args)?).map_err(|_| invalid())?;
+                let view = compose::begin_compose_intent(self.client()?, &input)
+                    .map_err(compose_failure)?;
+                serde_json::to_value(view).map_err(|_| core(CoreError::Database))
+            }
+            "end_compose_intent" => {
+                let input: compose::EndComposeIntentInput =
+                    serde_json::from_value(args_value(raw_args)?).map_err(|_| invalid())?;
+                parse_revision(&input.expected_revision)?;
+                let view =
+                    compose::end_compose_intent(self.client()?, &input).map_err(compose_failure)?;
+                serde_json::to_value(view).map_err(|_| core(CoreError::Database))
+            }
+            "request_group_member_change" => {
+                let input: dto::group_member_change::GroupMemberChangeInput =
+                    serde_json::from_value(args_value(raw_args)?).map_err(|_| invalid())?;
+                let conversation =
+                    ConversationId::from_str(&input.conversation_id).map_err(|_| invalid())?;
+                if peppy_client_core::GroupMemberChangeAction::from_wire(&input.action).is_none() {
+                    return Err(invalid());
+                }
+                if !self.member_change_gateway_available(conversation)? {
+                    return Ok(json!({"accepted": false, "reason": "group_unavailable"}));
+                }
+                let view =
+                    dto::group_member_change::request_group_member_change(self.client()?, &input)
+                        .map_err(compose_failure)?;
+                serde_json::to_value(view).map_err(|_| core(CoreError::Database))
+            }
+            "dismiss_group_member_change" => {
+                let args = args_value(raw_args)?;
+                let request_id = args
+                    .get("requestId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(invalid)?;
+                dto::group_member_change::dismiss_group_member_change(self.client()?, request_id)
+                    .map_err(compose_failure)?;
+                Ok(json!({}))
+            }
             "send_draft" => self.send_draft(args_value(raw_args)?),
             "send_again" => self.send_again(args_value(raw_args)?),
             "resolve_draft_conflict"
@@ -558,6 +601,18 @@ impl BrowserCore {
         }
         Ok(json!({}))
     }
+    fn member_change_gateway_available(
+        &self,
+        conversation: ConversationId,
+    ) -> Result<bool, Failure> {
+        let owner = self
+            .client()?
+            .group_member_change_owner(conversation)
+            .map_err(core)?;
+        Ok(self.context.rcs_roster_validated
+            && owner.is_some_and(|owner| self.context.verified_gateways.contains(&owner)))
+    }
+
     fn snapshot(&self, args: Value) -> Result<Value, Failure> {
         let revoked = self.context.revoked_device_ids.clone();
         let metadata_only = match args.get("metadataOnly") {
@@ -636,11 +691,12 @@ impl BrowserCore {
                 reaction_gateways,
                 draft.and_then(|draft| draft.route.as_ref()),
             );
-            let draft_only = draft
+            let compose_intent = draft
                 .map(|draft| client.compose_draft_is_new(draft.draft_id))
                 .transpose()
                 .map_err(core)?
                 .unwrap_or(false);
+            let draft_only = compose_intent && latest.is_none();
             let name = latest
                 .as_ref()
                 .map(dto::counterpart)
@@ -690,6 +746,12 @@ impl BrowserCore {
             let rcs_metadata = client
                 .rcs_conversation_metadata(conversation.conversation_id)
                 .map_err(core)?;
+            let mut group =
+                dto::conversation_group_view(client, conversation.conversation_id).map_err(core)?;
+            if let Some(group) = &mut group {
+                group.can_change_members = group.can_change_members
+                    && self.member_change_gateway_available(conversation.conversation_id)?;
+            }
             views.push(dto::ConversationView {
                 source: None,
                 id: conversation.conversation_id.to_string(),
@@ -703,6 +765,7 @@ impl BrowserCore {
                     .map(|context| context.recipients.clone()),
                 recipientless_draft: false,
                 draft_only,
+                compose_intent,
                 pinned: conversation.pinned,
                 folder: conversation.folder,
                 folder_reason: conversation.folder_reason,
@@ -710,8 +773,7 @@ impl BrowserCore {
                 can_unblock: conversation.can_unblock,
                 rcs_encryption: rcs_metadata.as_ref().and_then(|item| item.rcs_encryption),
                 rcs_history_gap: rcs_metadata.is_some_and(|item| item.rcs_history_gap),
-                group: dto::conversation_group_view(client, conversation.conversation_id)
-                    .map_err(core)?,
+                group,
                 reaction_support: Some(reactions.support),
                 reaction_gateway_id: reactions.gateway_id,
             });
@@ -762,6 +824,7 @@ impl BrowserCore {
                 // has no history is still a draft-only row for presentation purposes.
                 recipientless_draft: draft.recipients.is_empty(),
                 draft_only: true,
+                compose_intent: true,
                 pinned: false,
                 folder: ConversationFolder::Inbox,
                 folder_reason: None,
@@ -787,8 +850,7 @@ impl BrowserCore {
             &self.context.revoked_device_ids,
             dto::rcs_status::SnapshotAccess {
                 active_conversation: active,
-                active_is_existing: active
-                    .is_some_and(|id| conversations.iter().any(|item| item.conversation_id == id))
+                active_is_existing: active.is_some_and(|id| conversation_ids.contains(&id))
                     && (!explicitly_requested || requested.is_some()),
                 roster_validated: self.context.rcs_roster_validated,
                 unlocked,
@@ -1319,6 +1381,7 @@ fn canonical_origin(input: &str) -> Result<String, Failure> {
 fn compose_failure(error: ComposeError) -> Failure {
     match error {
         ComposeError::Ui { code, message } => Failure::new(code, message),
+        ComposeError::Core(CoreError::InvalidRequest(_)) => invalid(),
         ComposeError::Core(error) => core(error),
         ComposeError::AfterRoute {
             source,
@@ -1452,6 +1515,23 @@ mod tests {
         value(&core.dispatch(&json!({"command":"open","args":{"vaultId":vault.to_string(),"deviceId":device.to_string(),"databaseKey":key,"origin":"https://peppy.test/","deviceRole":"device"}}).to_string()));
     }
 
+    fn database_files(root: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        let mut files = Vec::new();
+        let mut pending = vec![root.to_owned()];
+        while let Some(directory) = pending.pop() {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    files.push((path.clone(), std::fs::read(path).unwrap()));
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
     #[test]
     fn snapshot_projects_only_the_current_selected_conversation_for_a_valid_gateway() {
         let root = tempfile::tempdir().unwrap();
@@ -1529,7 +1609,6 @@ mod tests {
         value(&core.dispatch(
             &json!({"command":"set_host_context","args":{"gateways":[{"id":gateway,"name":"Gateway","simId":"sim","online":true,"simulated":false,"supportsSms":true,"supportsMms":false}]}}).to_string(),
         ));
-        let outbox_before_snapshot = core.client().unwrap().pending_outbox_count().unwrap();
 
         let cached_snapshot = value(&core.dispatch(
             &json!({"command":"snapshot","args":{"conversationId":conversation}}).to_string(),
@@ -1546,9 +1625,11 @@ mod tests {
             }}).to_string(),
         ));
 
+        let before_snapshot = database_files(root.path());
         let snapshot = value(&core.dispatch(
             &json!({"command":"snapshot","args":{"conversationId":conversation}}).to_string(),
         ));
+        assert_eq!(database_files(root.path()), before_snapshot);
         assert_eq!(
             snapshot["rcsStatus"]["gateways"][0]["gatewayId"],
             gateway.to_string()
@@ -1567,6 +1648,20 @@ mod tests {
         );
         assert!(snapshot["rcsStatus"]["gateways"][0]["featureBits"].is_null());
         assert!(snapshot["rcsStatus"]["eligibilities"][0]["featureBits"].is_null());
+        value(&core.dispatch(&json!({"command":"begin_compose_intent","args":{"conversationId":conversation,"recipientIds":["+15555550101"]}}).to_string()));
+        let snapshot = value(&core.dispatch(
+            &json!({"command":"snapshot","args":{"conversationId":conversation}}).to_string(),
+        ));
+        assert_eq!(snapshot["conversations"][0]["composeIntent"], true);
+        assert_eq!(snapshot["conversations"][0]["draftOnly"], false);
+        assert_eq!(
+            snapshot["rcsStatus"]["eligibilities"][0]["conversationId"],
+            conversation.to_string()
+        );
+        assert_eq!(
+            snapshot["rcsStatus"]["eligibilities"][0]["eligibility"],
+            "eligible"
+        );
         for connection in ["key-mismatch", "error"] {
             value(&core.dispatch(
                 &json!({"command":"_worker_apply_server_context","args":{"connection":connection,"devices":null,"capabilities":null}}).to_string(),
@@ -1620,10 +1715,6 @@ mod tests {
             &json!({"command":"snapshot","args":{"conversationId":conversation}}).to_string(),
         ));
         assert!(revoked_snapshot["rcsStatus"].is_null());
-        assert_eq!(
-            core.client().unwrap().pending_outbox_count().unwrap(),
-            outbox_before_snapshot
-        );
         value(&core.dispatch(r#"{"command":"close","args":{}}"#));
         open(&mut core, vault, device, [7; 32]);
         value(&core.dispatch(
@@ -1695,19 +1786,18 @@ mod tests {
         value(&core.dispatch(
             &json!({"command":"_worker_apply_server_context","args":{"connection":"connected","devices":{"devices":[{"device_id":gateway,"role":"gateway","revoked":false}]},"capabilities":{"capabilities":[{"device_id":gateway,"simulator":false,"capabilities":{"sims":[{"subscription_id":"sim","sms":"available","mms":"unavailable"}]}}]}}}).to_string(),
         ));
-        let outbox_before_snapshot = core.client().unwrap().pending_outbox_count().unwrap();
+        let before_snapshot = database_files(root.path());
         let snapshot = value(&core.dispatch(r#"{"command":"snapshot","args":{}}"#));
 
+        assert_eq!(snapshot["conversations"][0]["draftOnly"], true);
+        assert_eq!(snapshot["conversations"][0]["composeIntent"], true);
         assert!(
             snapshot["rcsStatus"]["eligibilities"]
                 .as_array()
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(
-            core.client().unwrap().pending_outbox_count().unwrap(),
-            outbox_before_snapshot
-        );
+        assert_eq!(database_files(root.path()), before_snapshot);
     }
 
     #[test]
@@ -2290,6 +2380,280 @@ mod tests {
     }
 
     #[test]
+    fn compose_intent_dispatch_preserves_established_conversation() {
+        let root = tempfile::tempdir().unwrap();
+        let mut core = BrowserCore::new(root.path().to_owned());
+        open(&mut core, VaultId::new(), DeviceId::new(), [7; 32]);
+        let conversation = core
+            .client()
+            .unwrap()
+            .capture_incoming(IncomingSms {
+                conversation_id: None,
+                sender_address: "+15555550101".into(),
+                body: "history".into(),
+                provider_message_id: Some("intent-test".into()),
+                imported: false,
+            })
+            .unwrap()
+            .conversation_id;
+        let draft = value(&core.dispatch(&json!({"command":"begin_compose_intent","args":{"conversationId":conversation,"recipientIds":["+15555550101"]}}).to_string()));
+        let snapshot = value(&core.dispatch(r#"{"command":"snapshot"}"#));
+        assert_eq!(snapshot["conversations"][0]["composeIntent"], true);
+        assert_eq!(snapshot["conversations"][0]["draftOnly"], false);
+        value(&core.dispatch(&json!({"command":"end_compose_intent","args":{"id":draft["id"],"conversationId":conversation,"expectedRevision":draft["revision"]}}).to_string()));
+        let snapshot = value(&core.dispatch(r#"{"command":"snapshot"}"#));
+        assert_eq!(snapshot["conversations"][0]["composeIntent"], false);
+    }
+
+    #[test]
+    fn member_change_dispatch_refuses_unavailable_owner() {
+        let root = tempfile::tempdir().unwrap();
+        let mut core = BrowserCore::new(root.path().to_owned());
+        open(&mut core, VaultId::new(), DeviceId::new(), [7; 32]);
+        let result = value(&core.dispatch(&json!({"command":"request_group_member_change","args":{"conversationId":ConversationId::new(),"action":"add","member":"+15555550101"}}).to_string()));
+        assert_eq!(result["accepted"], false);
+        assert_eq!(result["reason"], "group_unavailable");
+    }
+
+    #[test]
+    fn member_change_requires_gateway_and_dispatches_admission_and_dismissal() {
+        let root = tempfile::tempdir().unwrap();
+        let vault = VaultId::new();
+        let gateway = DeviceId::new();
+        let mut core = BrowserCore::new(root.path().to_owned());
+        open(&mut core, vault, gateway, [7; 32]);
+        let profile = KeyProfile::new(vault.0, 1).unwrap();
+        let header = create_vault_check_header(
+            &derive_root_key("passphrase", &profile).unwrap(),
+            profile.clone(),
+        )
+        .unwrap();
+        value(&core.dispatch(&json!({"command":"unlock","args":{"profile":profile,"header":header,"passphrase":"passphrase"}}).to_string()));
+        let conversation = ConversationId::new();
+        let client = core.client().unwrap();
+        client
+            .queue_mms(
+                peppy_client_core::OutgoingMms {
+                    conversation_id: conversation,
+                    recipients: vec!["+14155552671".into(), "+14155552672".into()],
+                    body: "history".into(),
+                    attachment_ids: vec![],
+                    subject: None,
+                },
+                peppy_client_core::GatewayRoute::Carrier {
+                    gateway_device_id: gateway,
+                    subscription_id: "sim".into(),
+                },
+            )
+            .unwrap();
+        let participants = [
+            ("+14155550100", true),
+            ("+14155552671", false),
+            ("+14155552672", false),
+        ]
+        .into_iter()
+        .map(|(number, own)| {
+            json!({
+                "participant_id": format!("p-{number}"), "identifier_type": 1,
+                "raw_number": number, "formatted_number": number,
+                "participant_id_present": true, "number_present": true,
+                "visible": true, "self": own, "canonical_address": number,
+                "canonical_address_present": true, "display_name": ""
+            })
+        })
+        .collect::<Vec<_>>();
+        let snapshot = json!({
+            "code":"conversation_candidate_snapshot", "snapshot_token":"1:2:1",
+            "generation":1, "stream_epoch":2, "revision":1, "run_incarnation":"run",
+            "pairing_evidence_id":"pairing", "complete":true,
+            "conversations":[{"google_conversation_id":"group", "conversation_type":2,
+                "conversation_status":1, "classification":"eligible", "group":true,
+                "visible_non_self_count":2, "last_message_ms":1000, "participants":participants,
+                "name":"Group", "is_group_chat":true, "read_only":false,
+                "invisible_participant_count":0, "member_digest":"digest"}]
+        })
+        .to_string();
+        assert_eq!(
+            client
+                .ingest_group_candidates(&snapshot, 1000)
+                .unwrap()
+                .linked,
+            1
+        );
+        client.publish_group_member_change_capability(true).unwrap();
+        let browser_device = DeviceId::new();
+        core.device_id = Some(browser_device);
+        let request = |member: &str| {
+            json!({"command":"request_group_member_change","args":{"conversationId":conversation,"action":"add","member":member}}).to_string()
+        };
+        let before = core.client().unwrap().pending_outbox_count().unwrap();
+        let projected = value(&core.dispatch(r#"{"command":"snapshot"}"#));
+        assert_eq!(
+            projected["conversations"][0]["group"]["canChangeMembers"],
+            false
+        );
+        assert_eq!(
+            value(&core.dispatch(&request("+14155552673")))["reason"],
+            "group_unavailable"
+        );
+        assert_eq!(
+            core.client().unwrap().pending_outbox_count().unwrap(),
+            before
+        );
+        value(&core.dispatch(&json!({"command":"_worker_apply_server_context","args":{
+            "connection":"connected","devices":{"devices":[{"device_id":browser_device,"role":"device","revoked":false},{"device_id":gateway,"role":"device","revoked":false}]},
+            "capabilities":{"capabilities":[{"device_id":gateway,"simulator":false,"capabilities":{"sims":[{"subscription_id":"sim","sms":"available","mms":"available"}]}}]}
+        }}).to_string()));
+        let before = database_files(root.path());
+        assert_eq!(
+            value(&core.dispatch(r#"{"command":"snapshot"}"#))["conversations"][0]["group"]["canChangeMembers"],
+            false
+        );
+        assert_eq!(
+            value(&core.dispatch(&request("+14155552673")))["reason"],
+            "group_unavailable"
+        );
+        assert_eq!(database_files(root.path()), before);
+        value(&core.dispatch(&json!({"command":"_worker_apply_server_context","args":{
+            "connection":"connected","devices":{"devices":[{"device_id":browser_device,"role":"device","revoked":false},{"device_id":gateway,"role":"gateway","revoked":false}]},
+            "capabilities":{"capabilities":[{"device_id":gateway,"simulator":false,"capabilities":{"sims":[{"subscription_id":"sim","sms":"available","mms":"available"}]}}]}
+        }}).to_string()));
+        let before_snapshot = database_files(root.path());
+        let projected = value(&core.dispatch(r#"{"command":"snapshot"}"#));
+        assert_eq!(database_files(root.path()), before_snapshot);
+        assert_eq!(
+            projected["conversations"][0]["group"]["canChangeMembers"],
+            true
+        );
+        assert_eq!(
+            value(&core.dispatch(&request("+14155552671")))["reason"],
+            "already_member"
+        );
+        value(&core.dispatch(
+            r#"{"command":"_worker_apply_server_context","args":{"connection":"offline"}}"#,
+        ));
+        assert_eq!(
+            value(&core.dispatch(r#"{"command":"snapshot"}"#))["conversations"][0]["group"]["canChangeMembers"],
+            true
+        );
+        assert_eq!(
+            value(&core.dispatch(&request("+14155552671")))["reason"],
+            "already_member"
+        );
+        value(&core.dispatch(
+            r#"{"command":"_worker_apply_server_context","args":{"connection":"error"}}"#,
+        ));
+        assert_eq!(
+            value(&core.dispatch(r#"{"command":"snapshot"}"#))["conversations"][0]["group"]["canChangeMembers"],
+            false
+        );
+        assert_eq!(
+            value(&core.dispatch(&request("+14155552671")))["reason"],
+            "group_unavailable"
+        );
+        value(&core.dispatch(&json!({"command":"_worker_apply_server_context","args":{
+            "connection":"connected","devices":{"devices":[{"device_id":browser_device,"role":"device","revoked":false},{"device_id":gateway,"role":"gateway","revoked":false}]},
+            "capabilities":{"capabilities":[{"device_id":gateway,"simulator":false,"capabilities":{"sims":[{"subscription_id":"sim","sms":"available","mms":"available"}]}}]}
+        }}).to_string()));
+        let accepted = value(&core.dispatch(&request("+14155552673")));
+        assert_eq!(accepted["accepted"], true);
+        let request_id = accepted["requestId"].as_str().unwrap();
+        let sending: Value = serde_json::from_str(
+            &core.dispatch(
+                &json!({"command":"dismiss_group_member_change","args":{"requestId":request_id}})
+                    .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(sending["error"]["code"], "invalid-request");
+        let db = rusqlite::Connection::open(root.path().join("client.db")).unwrap();
+        db.execute_batch(
+            "PRAGMA key = \"x'0707070707070707070707070707070707070707070707070707070707070707'\";",
+        )
+        .unwrap();
+        db.execute("UPDATE group_member_change_requests SET state='not_done', refusal='busy' WHERE request_id=?", [request_id]).unwrap();
+        value(
+            &core.dispatch(
+                &json!({"command":"dismiss_group_member_change","args":{"requestId":request_id}})
+                    .to_string(),
+            ),
+        );
+        assert!(
+            core.client()
+                .unwrap()
+                .own_group_member_changes(conversation)
+                .unwrap()
+                .is_empty()
+        );
+        value(&core.dispatch(&json!({"command":"_worker_apply_server_context","args":{
+            "connection":"connected","devices":{"devices":[{"device_id":browser_device,"role":"device","revoked":false},{"device_id":gateway,"role":"gateway","revoked":true}]},
+            "capabilities":{"capabilities":[]}
+        }}).to_string()));
+        let projected = value(&core.dispatch(r#"{"command":"snapshot"}"#));
+        assert_eq!(
+            projected["conversations"][0]["group"]["canChangeMembers"],
+            false
+        );
+        assert_eq!(
+            value(&core.dispatch(&request("+14155552674")))["reason"],
+            "group_unavailable"
+        );
+    }
+
+    #[test]
+    fn dismiss_member_change_dispatch_validates_request_id() {
+        let root = tempfile::tempdir().unwrap();
+        let mut core = BrowserCore::new(root.path().to_owned());
+        open(&mut core, VaultId::new(), DeviceId::new(), [7; 32]);
+        let response: Value = serde_json::from_str(&core.dispatch(
+            r#"{"command":"dismiss_group_member_change","args":{"requestId":"invalid"}}"#,
+        ))
+        .unwrap();
+        assert_eq!(response["error"]["code"], "invalid-request");
+    }
+
+    #[test]
+    fn end_compose_intent_dispatch_returns_historyless_draft_to_origin() {
+        let root = tempfile::tempdir().unwrap();
+        let mut core = BrowserCore::new(root.path().to_owned());
+        open(&mut core, VaultId::new(), DeviceId::new(), [7; 32]);
+        let origin = core
+            .client()
+            .unwrap()
+            .capture_incoming(IncomingSms {
+                conversation_id: None,
+                sender_address: "+15555550101".into(),
+                body: "history".into(),
+                provider_message_id: Some("intent-return".into()),
+                imported: false,
+            })
+            .unwrap()
+            .conversation_id;
+        let draft = value(&core.dispatch(
+            r#"{"command":"save_draft","args":{"id":"","conversationId":"","text":"keep","recipientIds":["+15555550102"],"attachmentIds":[],"expectedRevision":"0"}}"#,
+        ));
+        let invalid_begin: Value = serde_json::from_str(&core.dispatch(&json!({"command":"begin_compose_intent","args":{"conversationId":draft["conversationId"],"recipientIds":["+15555550102"]}}).to_string())).unwrap();
+        assert_eq!(invalid_begin["error"]["code"], "invalid-request");
+        for revision in ["01", "+1", "", "x", "18446744073709551616"] {
+            let result: Value = serde_json::from_str(&core.dispatch(&json!({"command":"end_compose_intent","args":{"id":draft["id"],"conversationId":draft["conversationId"],"expectedRevision":revision}}).to_string())).unwrap();
+            assert_eq!(result["error"]["code"], "invalid-request");
+        }
+        let invalid_end: Value = serde_json::from_str(&core.dispatch(&json!({"command":"end_compose_intent","args":{"id":draft["id"],"conversationId":draft["conversationId"],"expectedRevision":draft["revision"]}}).to_string())).unwrap();
+        assert_eq!(invalid_end["error"]["code"], "invalid-request");
+        let stale: Value = serde_json::from_str(&core.dispatch(&json!({"command":"end_compose_intent","args":{"id":draft["id"],"conversationId":draft["conversationId"],"expectedRevision":"999","returnToConversationId":origin}}).to_string())).unwrap();
+        assert_eq!(stale["error"]["code"], "stale-draft");
+        assert_eq!(stale["error"]["currentRevision"], draft["revision"]);
+        let returned = value(&core.dispatch(&json!({"command":"end_compose_intent","args":{"id":draft["id"],"conversationId":draft["conversationId"],"expectedRevision":draft["revision"],"returnToConversationId":origin}}).to_string()));
+        assert_eq!(returned["conversationId"], origin.to_string());
+        assert_eq!(returned["text"], "keep");
+        let moved: Value = serde_json::from_str(&core.dispatch(&json!({"command":"end_compose_intent","args":{"id":draft["id"],"conversationId":draft["conversationId"],"expectedRevision":draft["revision"]}}).to_string())).unwrap();
+        assert_eq!(moved["error"]["code"], "draft-moved");
+        assert_eq!(moved["error"]["draftId"], returned["id"]);
+        assert_eq!(moved["error"]["conversationId"], returned["conversationId"]);
+        assert_eq!(moved["error"]["currentRevision"], returned["revision"]);
+    }
+
+    #[test]
     fn discard_draft_is_dispatched_and_removes_an_empty_recipientless_row() {
         let root = tempfile::tempdir().unwrap();
         let mut core = BrowserCore::new(root.path().to_owned());
@@ -2366,7 +2730,8 @@ mod tests {
             .find(|row| row["id"] == history.conversation_id.to_string())
             .unwrap();
         assert_eq!(row["recipientlessDraft"], false);
-        assert_eq!(row["draftOnly"], true);
+        assert_eq!(row["draftOnly"], false);
+        assert_eq!(row["composeIntent"], true);
     }
 
     #[test]

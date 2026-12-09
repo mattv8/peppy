@@ -263,6 +263,10 @@ export const INVOCATIONS: Readonly<Record<string, Invocation>> = {
   send_draft: { coreCommand: "send_draft", mutation: true },
   send_again: { coreCommand: "send_again", mutation: true },
   discard_draft: { coreCommand: "discard_draft", mutation: true },
+  begin_compose_intent: { coreCommand: "begin_compose_intent", mutation: true },
+  end_compose_intent: { coreCommand: "end_compose_intent", mutation: true },
+  request_group_member_change: { coreCommand: "request_group_member_change", mutation: true },
+  dismiss_group_member_change: { coreCommand: "dismiss_group_member_change", mutation: true },
   resolve_draft_conflict: { coreCommand: "resolve_draft_conflict", mutation: true },
   acknowledge_draft_notice: { coreCommand: "acknowledge_draft_notice", mutation: true },
   mark_seen: { coreCommand: "mark_seen", mutation: true },
@@ -540,12 +544,20 @@ function secretString(args: Record<string, unknown>, key: string): string | unde
   return typeof value === "string" && value.length > 0 && value.length <= 64 * 1024 ? value : undefined;
 }
 
+/** Commands whose renderer arguments are one `input` object that the core receives unwrapped. */
+const INPUT_WRAPPED_COMMANDS: ReadonlySet<string> = new Set([
+  "save_draft", "send_draft", "discard_draft", "begin_compose_intent", "end_compose_intent", "request_group_member_change", "submit_contact_edit",
+]);
+
+/** Commands whose successful result is a draft view that is previewed and records a draft-sync save. */
+const DRAFT_SAVE_COMMANDS: ReadonlySet<string> = new Set(["save_draft", "begin_compose_intent", "end_compose_intent"]);
+
 function coreArgs(command: string, args: Record<string, unknown>): Record<string, unknown> {
-  const wrapper = command === "save_draft" || command === "send_draft" || command === "discard_draft" || command === "submit_contact_edit" ? "input"
+  const wrapper = INPUT_WRAPPED_COMMANDS.has(command) ? "input"
     : command === "set_notification_preferences" ? "preferences" : undefined;
   if (command === "media_sync_request") return { attachmentIds: mediaSyncAttachmentIds(args) };
   if (command === "react_to_message") return reactionArgs(args);
-  if (command === "dismiss_reaction_request") return { requestId: boundedString(args.requestId, 128) };
+  if (command === "dismiss_reaction_request" || command === "dismiss_group_member_change") return { requestId: boundedString(args.requestId, 128) };
   if (!wrapper) return args;
   const value = args[wrapper];
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw { code: "invalid-request" };
@@ -679,7 +691,7 @@ async function dispatchValidatedBrowserRpc(session: HostSession, request: RpcReq
     const value = invocation.mutation
       ? await session.mutate(invocation.coreCommand, invocationArgs)
       : await session.query(invocation.coreCommand, invocationArgs);
-    if (command === "save_draft") {
+    if (DRAFT_SAVE_COMMANDS.has(command)) {
       return { id, ok: true, value: await addDraftPreviews(session, value, { remaining: MAX_PREVIEWS_PER_SNAPSHOT }) };
     }
     return { id, ok: true, value };
@@ -1349,7 +1361,7 @@ export class BrowserWorkerHost {
     const generationChanged = generation !== this.visibleGeneration();
     if (mutationChanged || successfulSideEffect || generationChanged) {
       this.changed();
-      if (response.ok && command === "save_draft") this.dependencies.network?.draftSaved?.();
+      if (response.ok && DRAFT_SAVE_COMMANDS.has(command)) this.dependencies.network?.draftSaved?.();
       if (command === "load_state" && generationChanged) this.dependencies.network?.wake?.();
       if (command === "retry_attachment") this.dependencies.network?.retryAttachment?.(requiredId(request.args));
       if (command === "retry_snapshot_import") this.dependencies.network?.retrySnapshotImport?.();

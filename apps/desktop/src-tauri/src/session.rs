@@ -1883,6 +1883,81 @@ impl Session {
         Ok(())
     }
 
+    pub fn begin_compose_intent(
+        &self,
+        input: &compose::BeginComposeIntentInput,
+    ) -> BridgeResult<DraftView> {
+        let draft = compose::begin_compose_intent(&self.client, input).map_err(compose_error)?;
+        self.notify();
+        Ok(draft)
+    }
+
+    pub fn end_compose_intent(
+        &self,
+        input: &compose::EndComposeIntentInput,
+    ) -> BridgeResult<DraftView> {
+        let draft = compose::end_compose_intent(&self.client, input).map_err(compose_error)?;
+        self.notify();
+        Ok(draft)
+    }
+
+    fn group_member_owner_available(
+        &self,
+        conversation: ConversationId,
+        gateways: &[GatewayView],
+    ) -> BridgeResult<bool> {
+        let owner = self
+            .client
+            .group_member_change_owner(conversation)
+            .map_err(core_error)?;
+        Ok(owner.is_some_and(|id| {
+            let owner = id.to_string();
+            gateways.iter().any(|gateway| gateway.id == owner)
+        }))
+    }
+
+    pub fn request_group_member_change(
+        &self,
+        input: &peppy_desktop_api::group_member_change::GroupMemberChangeInput,
+    ) -> BridgeResult<peppy_desktop_api::group_member_change::GroupMemberChangeResultView> {
+        let conversation = ConversationId::from_str(&input.conversation_id).map_err(|_| {
+            BridgeError::new(
+                "invalid-request",
+                "The group member change request is invalid.",
+            )
+        })?;
+        let (gateways, _) = self.gateways();
+        if !self.group_member_owner_available(conversation, &gateways)? {
+            return Ok(
+                peppy_desktop_api::group_member_change::GroupMemberChangeResultView {
+                    accepted: false,
+                    request_id: None,
+                    reason: Some("group_unavailable".into()),
+                },
+            );
+        }
+        let result = peppy_desktop_api::group_member_change::request_group_member_change(
+            &self.client,
+            input,
+        )
+        .map_err(compose_error)?;
+        if result.accepted {
+            self.request_work();
+        }
+        self.notify();
+        Ok(result)
+    }
+
+    pub fn dismiss_group_member_change(&self, request_id: &str) -> BridgeResult<()> {
+        peppy_desktop_api::group_member_change::dismiss_group_member_change(
+            &self.client,
+            request_id,
+        )
+        .map_err(compose_error)?;
+        self.notify();
+        Ok(())
+    }
+
     /// Admits a network conversation; returns false for the carrier branch.
     fn admit_network_conversation(&self, conversation: ConversationId) -> BridgeResult<bool> {
         let is_network = self
@@ -3729,11 +3804,12 @@ impl Session {
             let draft = drafts_by_conversation
                 .get(&conversation.conversation_id)
                 .copied();
-            let draft_only = draft
+            let compose_intent = draft
                 .map(|draft| self.client.compose_draft_is_new(draft.draft_id))
                 .transpose()
                 .map_err(core_error)?
                 .unwrap_or(false);
+            let draft_only = compose_intent && latest.is_none();
             let name = last
                 .map(dto::counterpart)
                 .or_else(|| draft.map(|d| d.recipients.join(", ")))
@@ -3797,6 +3873,18 @@ impl Session {
                 &reaction_gateways,
                 draft.and_then(|draft| draft.route.as_ref()),
             );
+            let mut group = peppy_desktop_api::conversation_group_view(
+                &self.client,
+                conversation.conversation_id,
+            )
+            .map_err(core_error)?;
+            if let Some(group) = &mut group {
+                group.can_change_members = group.can_change_members
+                    && self.group_member_owner_available(
+                        conversation.conversation_id,
+                        &reaction_gateways,
+                    )?;
+            }
             established.push(EstablishedRow {
                 pinned: conversation.pinned,
                 own_key: message_activity_ms(last),
@@ -3815,6 +3903,7 @@ impl Session {
                         .map(|context| context.recipients.clone()),
                     recipientless_draft: false,
                     draft_only,
+                    compose_intent,
                     pinned: conversation.pinned,
                     folder: conversation.folder,
                     folder_reason: conversation.folder_reason,
@@ -3822,11 +3911,7 @@ impl Session {
                     can_unblock: conversation.can_unblock,
                     rcs_encryption,
                     rcs_history_gap,
-                    group: peppy_desktop_api::conversation_group_view(
-                        &self.client,
-                        conversation.conversation_id,
-                    )
-                    .map_err(core_error)?,
+                    group,
                     reaction_support: Some(reactions.support),
                     reaction_gateway_id: reactions.gateway_id,
                 },
@@ -3901,6 +3986,7 @@ impl Session {
                 participants: None,
                 recipientless_draft: draft.recipients.is_empty(),
                 draft_only: true,
+                compose_intent: true,
                 pinned: false,
                 folder: ConversationFolder::Inbox,
                 folder_reason: None,
@@ -3996,7 +4082,9 @@ impl Session {
                 dto::rcs_status::SnapshotAccess {
                     active_conversation: active,
                     active_is_existing: active.is_some_and(|id| {
-                        conversations.iter().any(|item| item.conversation_id == id)
+                        views
+                            .iter()
+                            .any(|item| item.id == id.to_string() && !item.draft_only)
                     }) && (!explicitly_requested
                         || requested_conversation.is_some()),
                     roster_validated: status.rcs_roster_validated,

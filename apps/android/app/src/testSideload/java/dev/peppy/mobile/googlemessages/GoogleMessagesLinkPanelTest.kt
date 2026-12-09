@@ -1243,12 +1243,12 @@ class GoogleMessagesLinkPanelTest : GatewayTestBase() {
         }
         compose.waitUntil { compose.onAllNodesWithTag("google-messages-details-guide").fetchSemanticsNodes().isNotEmpty() }
 
-        compose.onNodeWithTag("google-messages-details-guide").performClick()
+        compose.onNodeWithTag("google-messages-details-guide").performSemanticsAction(SemanticsActions.OnClick)
 
         compose.onNodeWithTag("google-messages-details-guide-error")
             .assert(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
         context.rejectActivityLaunch = false
-        compose.onNodeWithTag("google-messages-details-guide").performClick()
+        compose.onNodeWithTag("google-messages-details-guide").performSemanticsAction(SemanticsActions.OnClick)
         compose.waitUntil { compose.onAllNodesWithTag("google-messages-details-guide-error").fetchSemanticsNodes().isEmpty() }
         val intent = requireNotNull(context.startedIntent)
         assertEquals(Intent.ACTION_VIEW, intent.action)

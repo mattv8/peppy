@@ -1783,6 +1783,110 @@ describe("browser host RPC", () => {
     expect(session.calls).toEqual([]);
   });
 
+  it("maps compose intent and group member change commands to checkpointed session calls", async () => {
+    const session = new FakeSession();
+    const beginInput = { conversationId: "conversation", recipientIds: ["+15551230001"] };
+    const endInput = { id: "draft", conversationId: "conversation", expectedRevision: "1", returnToConversationId: "origin" };
+    const requestInput = { conversationId: "conversation", action: "add", member: "+15551230002" };
+    await expect(dispatchBrowserRpc(session, { id: 1, command: "begin_compose_intent", args: { input: beginInput } })).resolves.toMatchObject({ ok: true });
+    await expect(dispatchBrowserRpc(session, { id: 2, command: "end_compose_intent", args: { input: endInput } })).resolves.toMatchObject({ ok: true });
+    await expect(dispatchBrowserRpc(session, { id: 3, command: "request_group_member_change", args: { input: requestInput } })).resolves.toMatchObject({ ok: true });
+    await expect(dispatchBrowserRpc(session, { id: 4, command: "dismiss_group_member_change", args: { requestId: "request-1" } })).resolves.toMatchObject({ ok: true });
+
+    expect(session.calls).toEqual([
+      { command: "begin_compose_intent", args: beginInput, mutation: true },
+      { command: "end_compose_intent", args: endInput, mutation: true },
+      { command: "request_group_member_change", args: requestInput, mutation: true },
+      { command: "dismiss_group_member_change", args: { requestId: "request-1" }, mutation: true },
+    ]);
+  });
+
+  it("enriches compose intent draft previews through the host dispatch", async () => {
+    const session = new FakeSession();
+    const attachment = { id: "00000000-0000-0000-0000-000000000001", mediaType: "image/png", state: "ready" };
+    session.previewAttachment = vi.fn(async () => "data:image/png;base64,cHJldmlldw==");
+    session.mutate = async (command, args) => {
+      session.calls.push({ command, args, mutation: true });
+      return { id: "draft", attachments: [attachment] };
+    };
+    const expected = { ok: true, value: { attachments: [{ id: attachment.id, previewUrl: "data:image/png;base64,cHJldmlldw==" }] } };
+
+    await expect(dispatchBrowserRpc(session, { id: 1, command: "begin_compose_intent", args: { input: { conversationId: "conversation", recipientIds: ["+15551230001"] } } }))
+      .resolves.toMatchObject(expected);
+    await expect(dispatchBrowserRpc(session, { id: 2, command: "end_compose_intent", args: { input: { id: "draft", conversationId: "conversation", expectedRevision: "1" } } }))
+      .resolves.toMatchObject(expected);
+    expect(session.previewAttachment).toHaveBeenCalledTimes(2);
+    expect(session.previewAttachment).toHaveBeenCalledWith(attachment.id);
+  });
+
+  it("prompts draft sync after each compose intent change and not after a rejected one", async () => {
+    const session = new FakeSession();
+    const draftSaved = vi.fn();
+    const host = new BrowserWorkerHost({
+      locks: locks(), boot: async () => session,
+      network: { start: async () => true, stop: async () => undefined, draftSaved } as unknown as import("./host.js").BrowserNetwork,
+    });
+    const attached = port();
+    await host.attach(attached);
+
+    attached.emit({ id: 1, command: "begin_compose_intent", args: { input: { conversationId: "conversation", recipientIds: ["+15551230001"] } } });
+    attached.emit({ id: 2, command: "end_compose_intent", args: { input: { id: "draft", conversationId: "conversation", expectedRevision: "1" } } });
+    await eventually(() => attached.messages.some(message => typeof message === "object" && message !== null && "id" in message && message.id === 2));
+    expect(draftSaved).toHaveBeenCalledTimes(2);
+
+    session.mutate = async () => { throw new CoreRejectedError("stale-draft"); };
+    attached.emit({ id: 3, command: "end_compose_intent", args: { input: { id: "draft", conversationId: "conversation", expectedRevision: "0" } } });
+    await eventually(() => attached.messages.some(message => typeof message === "object" && message !== null && "id" in message && message.id === 3));
+    expect(draftSaved).toHaveBeenCalledTimes(2);
+  });
+
+  it("broadcasts a checkpointed begin_compose_intent to attached tabs", async () => {
+    const session = new FakeSession();
+    const host = new BrowserWorkerHost({ locks: locks(), boot: async () => session });
+    const first = port();
+    const second = port();
+    await Promise.all([host.attach(first), host.attach(second)]);
+    first.emit({ id: 1, command: "begin_compose_intent", args: { input: { conversationId: "conversation", recipientIds: ["+15551230001"] } } });
+    await eventually(() => second.messages.some(message => typeof message === "object" && message !== null && "event" in message && message.event === "changed"));
+    expect(session.calls).toContainEqual({ command: "begin_compose_intent", args: { conversationId: "conversation", recipientIds: ["+15551230001"] }, mutation: true });
+  });
+
+  it("rejects malformed compose intent, member change and dismissal arguments without touching the session", async () => {
+    const session = new FakeSession();
+    const requests = [
+      { command: "begin_compose_intent", args: {} },
+      { command: "begin_compose_intent", args: { input: "conversation" } },
+      { command: "end_compose_intent", args: { input: null } },
+      { command: "request_group_member_change", args: { input: [] } },
+      { command: "dismiss_group_member_change", args: {} },
+      { command: "dismiss_group_member_change", args: { requestId: 3 } },
+      { command: "dismiss_group_member_change", args: { requestId: "" } },
+    ];
+
+    for (const [index, request] of requests.entries()) {
+      await expect(dispatchBrowserRpc(session, { id: index + 1, ...request }))
+        .resolves.toMatchObject({ ok: false, error: { code: "invalid-request" } });
+    }
+    expect(session.calls).toEqual([]);
+  });
+
+  it("preserves stale and moved draft rejections from end_compose_intent", async () => {
+    const session = new FakeSession();
+    const args = { input: { id: "draft", conversationId: "conversation", expectedRevision: "1", returnToConversationId: "origin" } };
+    session.mutate = async () => { throw new CoreRejectedError("stale-draft"); };
+    await expect(dispatchBrowserRpc(session, { id: 1, command: "end_compose_intent", args })).resolves.toEqual({
+      id: 1,
+      ok: false,
+      error: { code: "stale-draft", message: "Browser operation failed." },
+    });
+    session.mutate = async () => { throw new CoreRejectedError("draft-moved", { conversationId: "origin", currentRevision: "2", draftId: "draft-2" }); };
+    await expect(dispatchBrowserRpc(session, { id: 2, command: "end_compose_intent", args })).resolves.toEqual({
+      id: 2,
+      ok: false,
+      error: { code: "draft-moved", message: "Browser operation failed.", conversationId: "origin", currentRevision: "2", draftId: "draft-2" },
+    });
+  });
+
   it("maps load_state to snapshot and draft mutations to checkpointed session calls", async () => {
     const session = new FakeSession();
     await dispatchBrowserRpc(session, { id: 1, command: "load_state", args: { conversationId: "c" } });

@@ -25,6 +25,8 @@ function candidateOf(kind: DraftNoticeKind, sequence: number, options: RecoveryO
     case "send-unconfirmed":
     case "send-review":
     case "moved":
+    case "returned":
+    case "close-refused":
     case "attachment-feedback":
       return { kind, sequence, detail: "Recipient", ...options };
     default:
@@ -302,5 +304,29 @@ describe("DraftNotice", () => {
   it("shows a failed send reason immediately", () => {
     render(<DraftNotice notice={draftNoticeView({ kind: "send-failed", sequence: 1, detail: "No route" })} onAction={vi.fn()} />);
     expect(screen.getByRole("alert")).toHaveTextContent("No route");
+  });
+});
+
+describe("recipient rail close notices", () => {
+  it("shows a refused close as a warning alert with its own text, and a real send review outranks it", () => {
+    const view = draftNoticeView({ kind: "close-refused", detail: "Can't close yet. Your message is kept. Try again in a moment.", sequence: 1 });
+    expect(view).toMatchObject({ message: "Can't close yet. Your message is kept. Try again in a moment.", tone: "warning", role: "alert" });
+    expect(selectDraftNotice([candidateOf("close-refused", 2), candidateOf("send-review", 1)])?.kind).toBe("send-review");
+  });
+
+  it("gives a return its own neutral line with the retained-text action, and no timeout", async () => {
+    const { peppyCopy } = await import("../generated/peppyCopy");
+    const view = draftNoticeView({ kind: "returned", detail: "Weekend crew", sequence: 1, retainedTextAvailable: true });
+    expect(view.message).toBe("Your message is back in Weekend crew.");
+    expect(view.message).toBe(peppyCopy.group_add_people_returned_notice.replace("{name}", "Weekend crew"));
+    expect(view).toMatchObject({ tone: "neutral", role: "status", action: "copy" });
+    expect(view.durationMs).toBeUndefined();
+  });
+
+  it("gives a reviewed close a neutral line, not a send failure", async () => {
+    const view = draftNoticeView({ kind: "close-review", sequence: 2, retainedTextAvailable: true });
+    expect(view.message).toBe("This draft changed. Check it, then close again.");
+    expect(view).toMatchObject({ tone: "neutral", role: "status", action: "copy" });
+    expect(view.durationMs).toBeUndefined();
   });
 });

@@ -724,6 +724,10 @@ public protocol NativeClientProtocol: AnyObject, Sendable {
     
     func beginContactScan(inputJson: String) throws  -> String
     
+    func beginGroupMemberChangeAttempt(requestId: String) throws  -> NativeGroupMemberChangeAttemptDecision
+    
+    func beginGroupMemberChangeRefresh() throws  -> UInt64
+    
     func beginMessageHistoryCapture(providerGeneration: String, transport: String) throws  -> String
     
     func beginMmsAcquisition(input: NativeMmsAcquisitionInput) throws  -> NativeMmsAcquisition
@@ -1046,6 +1050,8 @@ public protocol NativeClientProtocol: AnyObject, Sendable {
      */
     func pendingGatewayMediaUploads() throws  -> [NativeCipherObject]
     
+    func pendingGroupMemberChangeJobs() throws  -> [NativeGroupMemberChangeJob]
+    
     func pendingMessageHistoryCaptureRequests(providerGeneration: String) throws  -> String
     
     func pendingNotificationDismissals(limit: UInt64) throws  -> [NativeNotificationDismissal]
@@ -1104,6 +1110,8 @@ public protocol NativeClientProtocol: AnyObject, Sendable {
     
     func processPendingSendCancellations() throws  -> Bool
     
+    func publishGroupMemberChangeCapability(supported: Bool) throws 
+    
     /**
      * Android-only local admission: provider UUIDs stay local while core maps
      * them to the protocol's decimal control generation.
@@ -1150,6 +1158,8 @@ public protocol NativeClientProtocol: AnyObject, Sendable {
     
     func recordGatewayMediaFailure(attachmentId: String, reason: String) throws  -> Bool
     
+    func recordGroupMemberChangeOutcome(requestId: String, outcome: NativeGroupMemberChangeOutcome, reason: NativeGroupMemberChangeRefusal?) throws 
+    
     func recordMmsBackfillRecheckOutcome(acquisitionId: String, nowMs: Int64, outcome: NativeMmsBackfillRecheckOutcome, conditions: NativeMmsBackfillRecheckConditions) throws 
     
     /**
@@ -1172,6 +1182,8 @@ public protocol NativeClientProtocol: AnyObject, Sendable {
      * Call when the host cannot read or create its reinstall-stable hint.
      */
     func registerNoDeviceHint() throws 
+    
+    func releaseGroupMemberChangeFences(refreshMarker: UInt64, snapshotToken: String) throws  -> UInt32
     
     /**
      * Returns true when a removal envelope was enqueued.
@@ -1679,6 +1691,25 @@ open func beginContactScan(inputJson: String)throws  -> String  {
     uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_contact_scan(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(inputJson),uniffiCallStatus
+    )
+})
+}
+    
+open func beginGroupMemberChangeAttempt(requestId: String)throws  -> NativeGroupMemberChangeAttemptDecision  {
+    return try  FfiConverterTypeNativeGroupMemberChangeAttemptDecision_lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_group_member_change_attempt(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(requestId),uniffiCallStatus
+    )
+})
+}
+    
+open func beginGroupMemberChangeRefresh()throws  -> UInt64  {
+    return try  FfiConverterUInt64.lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_group_member_change_refresh(
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
@@ -2876,6 +2907,15 @@ open func pendingGatewayMediaUploads()throws  -> [NativeCipherObject]  {
 })
 }
     
+open func pendingGroupMemberChangeJobs()throws  -> [NativeGroupMemberChangeJob]  {
+    return try  FfiConverterSequenceTypeNativeGroupMemberChangeJob.lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_group_member_change_jobs(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
 open func pendingMessageHistoryCaptureRequests(providerGeneration: String)throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
         uniffiCallStatus in
@@ -3090,6 +3130,15 @@ open func processPendingSendCancellations()throws  -> Bool  {
 })
 }
     
+open func publishGroupMemberChangeCapability(supported: Bool)throws   {try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_method_nativeclient_publish_group_member_change_capability(
+            self.uniffiCloneHandle(),
+        FfiConverterBool.lower(supported),uniffiCallStatus
+    )
+}
+}
+    
     /**
      * Android-only local admission: provider UUIDs stay local while core maps
      * them to the protocol's decimal control generation.
@@ -3237,6 +3286,17 @@ open func recordGatewayMediaFailure(attachmentId: String, reason: String)throws 
 })
 }
     
+open func recordGroupMemberChangeOutcome(requestId: String, outcome: NativeGroupMemberChangeOutcome, reason: NativeGroupMemberChangeRefusal?)throws   {try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_method_nativeclient_record_group_member_change_outcome(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(requestId),
+        FfiConverterTypeNativeGroupMemberChangeOutcome_lower(outcome),
+        FfiConverterOptionTypeNativeGroupMemberChangeRefusal.lower(reason),uniffiCallStatus
+    )
+}
+}
+    
 open func recordMmsBackfillRecheckOutcome(acquisitionId: String, nowMs: Int64, outcome: NativeMmsBackfillRecheckOutcome, conditions: NativeMmsBackfillRecheckConditions)throws   {try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
         uniffiCallStatus in
     uniffi_peppy_mobile_bindings_fn_method_nativeclient_record_mms_backfill_recheck_outcome(
@@ -3320,6 +3380,17 @@ open func registerNoDeviceHint()throws   {try rustCallWithError(FfiConverterType
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 }
+}
+    
+open func releaseGroupMemberChangeFences(refreshMarker: UInt64, snapshotToken: String)throws  -> UInt32  {
+    return try  FfiConverterUInt32.lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_method_nativeclient_release_group_member_change_fences(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt64.lower(refreshMarker),
+        FfiConverterString.lower(snapshotToken),uniffiCallStatus
+    )
+})
 }
     
     /**
@@ -7801,6 +7872,76 @@ public func FfiConverterTypeNativeGroupClassification_lift(_ buf: RustBuffer) th
 #endif
 @Sendable public func FfiConverterTypeNativeGroupClassification_lower(_ value: NativeGroupClassification) -> RustBuffer {
     return FfiConverterTypeNativeGroupClassification.lower(value)
+}
+
+
+public struct NativeGroupMemberChangeJob: Equatable, Hashable {
+    public var requestId: String
+    public var conversationId: String
+    public var googleConversationId: String
+    public var action: NativeGroupMemberChangeAction
+    public var member: String
+    public var memberDigest: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(requestId: String, conversationId: String, googleConversationId: String, action: NativeGroupMemberChangeAction, member: String, memberDigest: String) {
+        self.requestId = requestId
+        self.conversationId = conversationId
+        self.googleConversationId = googleConversationId
+        self.action = action
+        self.member = member
+        self.memberDigest = memberDigest
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension NativeGroupMemberChangeJob: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeGroupMemberChangeJob: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeGroupMemberChangeJob {
+        return
+            try NativeGroupMemberChangeJob(
+                requestId: FfiConverterString.read(from: &buf), 
+                conversationId: FfiConverterString.read(from: &buf), 
+                googleConversationId: FfiConverterString.read(from: &buf), 
+                action: FfiConverterTypeNativeGroupMemberChangeAction.read(from: &buf), 
+                member: FfiConverterString.read(from: &buf), 
+                memberDigest: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: NativeGroupMemberChangeJob, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.requestId, into: &buf)
+        FfiConverterString.write(value.conversationId, into: &buf)
+        FfiConverterString.write(value.googleConversationId, into: &buf)
+        FfiConverterTypeNativeGroupMemberChangeAction.write(value.action, into: &buf)
+        FfiConverterString.write(value.member, into: &buf)
+        FfiConverterString.write(value.memberDigest, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeGroupMemberChangeJob_lift(_ buf: RustBuffer) throws -> NativeGroupMemberChangeJob {
+    return try FfiConverterTypeNativeGroupMemberChangeJob.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeNativeGroupMemberChangeJob_lower(_ value: NativeGroupMemberChangeJob) -> RustBuffer {
+    return FfiConverterTypeNativeGroupMemberChangeJob.lower(value)
 }
 
 
@@ -15862,6 +16003,332 @@ public func FfiConverterTypeNativeGroupCreateState_lift(_ buf: RustBuffer) throw
 
 
 
+public enum NativeGroupMemberChangeAction: Equatable, Hashable {
+    
+    case add
+    case remove
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension NativeGroupMemberChangeAction: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeGroupMemberChangeAction: FfiConverterRustBuffer {
+    typealias SwiftType = NativeGroupMemberChangeAction
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeGroupMemberChangeAction {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .add
+        
+        case 2: return .remove
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: NativeGroupMemberChangeAction, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .add:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .remove:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeGroupMemberChangeAction_lift(_ buf: RustBuffer) throws -> NativeGroupMemberChangeAction {
+    return try FfiConverterTypeNativeGroupMemberChangeAction.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeNativeGroupMemberChangeAction_lower(_ value: NativeGroupMemberChangeAction) -> RustBuffer {
+    return FfiConverterTypeNativeGroupMemberChangeAction.lower(value)
+}
+
+
+
+
+public enum NativeGroupMemberChangeAttemptDecision: Equatable, Hashable {
+    
+    case proceed(job: NativeGroupMemberChangeJob
+    )
+    case refused(reason: NativeGroupMemberChangeRefusal
+    )
+    case notPending
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension NativeGroupMemberChangeAttemptDecision: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeGroupMemberChangeAttemptDecision: FfiConverterRustBuffer {
+    typealias SwiftType = NativeGroupMemberChangeAttemptDecision
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeGroupMemberChangeAttemptDecision {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .proceed(job: try FfiConverterTypeNativeGroupMemberChangeJob.read(from: &buf)
+        )
+        
+        case 2: return .refused(reason: try FfiConverterTypeNativeGroupMemberChangeRefusal.read(from: &buf)
+        )
+        
+        case 3: return .notPending
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: NativeGroupMemberChangeAttemptDecision, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .proceed(job):
+            writeInt(&buf, Int32(1))
+            FfiConverterTypeNativeGroupMemberChangeJob.write(job, into: &buf)
+            
+        
+        case let .refused(reason):
+            writeInt(&buf, Int32(2))
+            FfiConverterTypeNativeGroupMemberChangeRefusal.write(reason, into: &buf)
+            
+        
+        case .notPending:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeGroupMemberChangeAttemptDecision_lift(_ buf: RustBuffer) throws -> NativeGroupMemberChangeAttemptDecision {
+    return try FfiConverterTypeNativeGroupMemberChangeAttemptDecision.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeNativeGroupMemberChangeAttemptDecision_lower(_ value: NativeGroupMemberChangeAttemptDecision) -> RustBuffer {
+    return FfiConverterTypeNativeGroupMemberChangeAttemptDecision.lower(value)
+}
+
+
+
+
+public enum NativeGroupMemberChangeOutcome: Equatable, Hashable {
+    
+    case done
+    case notDone
+    case unknown
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension NativeGroupMemberChangeOutcome: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeGroupMemberChangeOutcome: FfiConverterRustBuffer {
+    typealias SwiftType = NativeGroupMemberChangeOutcome
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeGroupMemberChangeOutcome {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .done
+        
+        case 2: return .notDone
+        
+        case 3: return .unknown
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: NativeGroupMemberChangeOutcome, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .done:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .notDone:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .unknown:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeGroupMemberChangeOutcome_lift(_ buf: RustBuffer) throws -> NativeGroupMemberChangeOutcome {
+    return try FfiConverterTypeNativeGroupMemberChangeOutcome.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeNativeGroupMemberChangeOutcome_lower(_ value: NativeGroupMemberChangeOutcome) -> RustBuffer {
+    return FfiConverterTypeNativeGroupMemberChangeOutcome.lower(value)
+}
+
+
+
+
+public enum NativeGroupMemberChangeRefusal: Equatable, Hashable {
+    
+    case expired
+    case membersChanged
+    case alreadyMember
+    case notMember
+    case groupUnavailable
+    case linkUnavailable
+    case rejected
+    case busy
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension NativeGroupMemberChangeRefusal: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeNativeGroupMemberChangeRefusal: FfiConverterRustBuffer {
+    typealias SwiftType = NativeGroupMemberChangeRefusal
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> NativeGroupMemberChangeRefusal {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .expired
+        
+        case 2: return .membersChanged
+        
+        case 3: return .alreadyMember
+        
+        case 4: return .notMember
+        
+        case 5: return .groupUnavailable
+        
+        case 6: return .linkUnavailable
+        
+        case 7: return .rejected
+        
+        case 8: return .busy
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: NativeGroupMemberChangeRefusal, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .expired:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .membersChanged:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .alreadyMember:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .notMember:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .groupUnavailable:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .linkUnavailable:
+            writeInt(&buf, Int32(6))
+        
+        
+        case .rejected:
+            writeInt(&buf, Int32(7))
+        
+        
+        case .busy:
+            writeInt(&buf, Int32(8))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeNativeGroupMemberChangeRefusal_lift(_ buf: RustBuffer) throws -> NativeGroupMemberChangeRefusal {
+    return try FfiConverterTypeNativeGroupMemberChangeRefusal.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeNativeGroupMemberChangeRefusal_lower(_ value: NativeGroupMemberChangeRefusal) -> RustBuffer {
+    return FfiConverterTypeNativeGroupMemberChangeRefusal.lower(value)
+}
+
+
+
+
 public enum NativeHostedClientKind: Equatable, Hashable {
     
     case browser
@@ -20471,6 +20938,30 @@ fileprivate struct FfiConverterOptionTypeNativeEnrollmentMethod: FfiConverterRus
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeNativeGroupMemberChangeRefusal: FfiConverterRustBuffer {
+    typealias SwiftType = NativeGroupMemberChangeRefusal?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeNativeGroupMemberChangeRefusal.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeNativeGroupMemberChangeRefusal.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeNativeLiveAction: FfiConverterRustBuffer {
     typealias SwiftType = NativeLiveAction?
 
@@ -20831,6 +21322,31 @@ fileprivate struct FfiConverterSequenceTypeNativeGroupCarrierRouteProbe: FfiConv
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeNativeGroupCarrierRouteProbe.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeNativeGroupMemberChangeJob: FfiConverterRustBuffer {
+    typealias SwiftType = [NativeGroupMemberChangeJob]
+
+    public static func write(_ value: [NativeGroupMemberChangeJob], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeNativeGroupMemberChangeJob.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [NativeGroupMemberChangeJob] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [NativeGroupMemberChangeJob]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeNativeGroupMemberChangeJob.read(from: &buf))
         }
         return seq
     }
@@ -22803,6 +23319,12 @@ private let initializationResult: InitializationResult = {
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_contact_scan() != 349) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_group_member_change_attempt() != 57962) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_group_member_change_refresh() != 26908) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_message_history_capture() != 27347) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -23124,6 +23646,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_gateway_media_uploads() != 8950) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_group_member_change_jobs() != 53736) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_message_history_capture_requests() != 59724) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -23178,6 +23703,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_process_pending_send_cancellations() != 46196) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_publish_group_member_change_capability() != 17922) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_publish_message_history_capture_source() != 25908) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -23214,6 +23742,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_record_gateway_media_failure() != 23497) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_record_group_member_change_outcome() != 64308) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_record_mms_backfill_recheck_outcome() != 35282) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -23233,6 +23764,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_register_no_device_hint() != 56977) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_release_group_member_change_fences() != 9571) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_remove_notification() != 5250) {

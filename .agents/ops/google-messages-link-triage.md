@@ -67,7 +67,7 @@ The mirrored RCS **group** text row differs from the one-to-one row above. Obser
 
 Native RCS reactions are always on. The phone advertises support (`publishReactionCapability`) while the link is linked and running, and runs reaction jobs whenever native RCS is enabled. The phone publishes on every status change, and core skips an unchanged value per key epoch, so a new epoch is advertised again. A desktop shows "Update Peppy on your phone to react in this chat." for an eligible RCS chat whose phone has no capability record for the active epoch, which means a build older than the reactions feature. A phone on the earlier dark-launch build published `supported: false`, so its chats show no control until it updates. Without an active epoch, desktops report no reaction support rather than the update prompt.
 
-- `SendReaction` is the one libgm call added to `allowedLibgmCalls` for this feature (`gmlink/source_test.go`). Do not allowlist another call to work around a reaction problem.
+- `SendReaction` is the libgm call the reaction feature added to `allowedLibgmCalls` (`gmlink/source_test.go`). Group member changes added two more, `AddParticipantToRCSGroup` and `RemoveParticipantFromRCSGroup`; see [group member changes](#group-member-changes). Do not allowlist another call to work around a reaction or group problem.
 - The send mirrors the text send: `PrepareReaction` makes no request; `CommitPreparedReaction` consumes the ticket, re-validates it after the conversation lookup and again at transport admission, then calls `SendReaction` once. A transport error, a nil response or `success: false` is `outcome_unknown` and is never retried. The SIM payload comes from the conversation's `DefaultOutgoingID`, as for text.
 - Core grants one attempt per request (`begin_reaction_attempt`); an attempt left unfinished becomes unknown. Requests learned from a snapshot or restore, from a retired key epoch, or older than ten minutes plus skew are never attempted. Requests are sealed only for a phone that advertised support, so an older phone sees them only as unknown events.
 - The Google message ID comes from `rcs_message_identities` by Peppy message ID. A message with no identity row, or with any `rcs_mirror_ids` entry marked conflicted, is refused as `message_unavailable`.
@@ -75,6 +75,25 @@ Native RCS reactions are always on. The phone advertises support (`publishReacti
 - Reaction diagnostics are 287 (`receive/reaction_projection_unverified`) and 288 to 306 (`reaction/*`); none carries an emoji or message text.
 
 What is not established: whether a reaction change on an existing message reaches the link as an update event, whether the receive sweep recovers one missed during a reopen (a reaction does not move a chat's last activity, so the memo can skip it, like a status change), and whether Google accepts the message ID for add, switch and remove on both received and sent messages. Start here when a reaction is missing, stuck as sending, or refused as `message_unavailable`.
+
+## Group member changes
+
+Adding or removing one member of a live RCS group is a request to the gateway phone that owns the group's link mapping. The phone makes the libgm call, and Peppy's roster follows only when a group snapshot is ingested.
+
+The link calls two libgm RPCs, `AddParticipantToRCSGroup` and `RemoveParticipantFromRCSGroup`. The owner approved adding them to `allowedLibgmCalls` (`gmlink/source_test.go`) on 2026-12-08. Their code is backported from upstream commit `fd59202d5b5c`, which is newer than the pinned `v0.2611.0`. It is added as new files in `upstream-safety.patch` (`pkg/libgm/gmproto/rcsgroup.proto`, `rcsgroup.pb.go`, `pkg/libgm/rcsgroup.go`, `rcsgroup_test.go`), so the pin does not move. `LeaveRCSGroup` stays forbidden (`forbiddenRPCNames`).
+
+- **One attempt.** The gateway runs a request once (`begin_group_member_change_attempt`). A snapshot-learned, retired-epoch or expired request never authorizes an attempt, and nothing retries an attempt that did not finish. An attempt cut off by a restart settles as `unknown` at the next start.
+- **Roster.** A result never writes the roster. Membership changes only through the ordinary group snapshot ingest.
+- **Status mapping.** Prepare sends no Google call. `prepared` continues. `busy` refuses as `busy`. `members_changed`, `already_member` and `not_member` refuse with their own reasons. Any other reply, including `invalid_request` and `rejected`, refuses as `rejected`. Commit: `done` is `done`. `not_done` (Google `FAILURE`, add only) and `rejected` are `not_done`. `expired` is `not_done` with `expired`. `outcome_unknown`, an RPC error, a nil reply, the 20-second timeout, or an exception after the call was entered are `unknown`.
+- **Fence.** A `done`, `unknown` or `commit_failed` outcome fences its group. While it is fenced, another member change returns `busy`, and sends to that group (native text, native media, and MMS to a mapped group) are held, not sent. A `not_done` outcome leaves no fence. The fence clears when a full index refresh that began after the attempt returns `scanned`, its snapshot is ingested, and that snapshot still proves the group, or the group is no longer Live. An attempt that a dead process left unfinished fences its group until the next process starts. That start settles it as unknown, and a later full refresh releases it.
+- **Capability.** The gateway publishes `supported` per key epoch, only on a receive run whose own index read succeeded, with the link linked and running on the real engine. It withdraws the value when that run fails or stops. Requesters show member controls only for `canChangeMembers`.
+- **When a group stays held.** The codes carry no conversation or request ID, so read the sequence. A commit (430 to 435) with no 440 (`fences_released`) after it means no full scan has released the fence yet. Then check:
+  1. `LINK_READINESS` (event 34) records after the commit. A full scan has `INDEX_OUTCOME` 3 (`scanned`). `reused` (1) and `adopted` (2) never release.
+  2. 438 (`refresh_marker_failed`) or 439 (`release_failed`): the core refused the refresh marker or the release.
+  3. 422 or 429 (`owner_not_current`, `owner_changed`): the link lease moved. Neither makes a commit.
+  4. The group's mapping on the gateway. A group that is no longer Live releases on the next full scan.
+
+What is not established: the real RPCs' status codes, timing, and the roster snapshot they leave behind. No member change has been made on a real account. As of 2026-12-08 nothing in this change has run on a phone or emulator, or against Google. Coverage is the core ledger tests, Go `go test` with fake RPCs (`group_members_test.go`), and Robolectric tests of the Android coordinator.
 
 ## Replies
 
@@ -293,6 +312,13 @@ On the phone, diagnostics are off unless enabled in **Settings → Advanced → 
 | 416 | `bootstrap/stopped`: untargeted run stopped. |
 | 417 | `bootstrap/all_owned`: untargeted run found candidates, all already owned. |
 | 418 | `receive/live_dropped_conversation_id_empty`: live message event not projected because its conversation ID was empty. |
+| 419 to 422 | `group_member/pending_failed`, `begin_failed`, `refused`, `owner_not_current`: the pending list or the attempt could not be read, core refused the attempt before any Google call, or the link's owner was not current. See [group member changes](#group-member-changes). |
+| 423 to 429 | Refusals before any Google call. `prepare_failed` (threw), `prepare_busy`, `prepare_members_changed`, `prepare_already_member`, `prepare_not_member`, `prepare_refused` (any other prepare reply), and `owner_changed` (the lease moved after prepare). |
+| 430 to 435 | Commit. `commit_failed` (threw after the call was entered, so `unknown`), `done`, `commit_not_done` (Google `FAILURE`), `commit_rejected` and `commit_expired` (refused before the call), and `outcome_unknown` (an unclear reply). `done`, `commit_failed` and `outcome_unknown` fence the group. |
+| 436 to 439 | Local faults. `attempt_failed` (no commit reached), `record_failed` (core did not record the outcome, so the attempt stays unfinished and fences the group; the next process settles it as unknown), `refresh_marker_failed`, and `release_failed`. |
+| 440 | `fences_released`: a full scan released at least one fence. |
+| 441 | `capability_failed`: publishing the member-change capability failed. |
+| 442 | `commit_not_entered`: the link lease was lost before the Google call. Recorded as `not_done` with `link_unavailable`; it never fences. |
 | 45 with 284 on every sweep | A recovery reached the 32-page cap (`recovery_incomplete/page_cap`). The chat has more unprojectable history above its watermark than one walk covers. See [Receive sweep](#receive-sweep). |
 | 45 with 285 or 286 | A history page failed to load (285), or its cursor was missing or repeated (286). The hint is cleared and the next sweep starts at the newest page. |
 | Event 28 with `PAGE_QUERIES` near zero after a 282 | The expected idle sweep: the probe adopted the index and unchanged chats were skipped. A sweep that fetches after a 283 is expected too, because the full scan cleared the memo. |

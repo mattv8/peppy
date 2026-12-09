@@ -273,7 +273,15 @@ pub use vault_identity::{
 };
 use zeroize::Zeroizing;
 
-const SCHEMA_VERSION: i64 = 68;
+mod group_member_change;
+pub use group_member_change::{
+    GROUP_MEMBER_CHANGE_SETTLE_MS, GROUP_MEMBER_CHANGE_TTL_MS, GroupMemberChangeAction,
+    GroupMemberChangeAttemptDecision, GroupMemberChangeJob, GroupMemberChangeOutcome,
+    GroupMemberChangeRefusal, GroupMemberChangeState, GroupMemberChangeSubmit,
+    OwnGroupMemberChange,
+};
+
+const SCHEMA_VERSION: i64 = 69;
 const PENDING_COMMAND_ELIGIBILITY: &str = "a.command_id IS NULL AND l.historical=0 AND l.retired=0 AND l.subscription_id<>'' AND l.key_epoch=? AND NOT EXISTS(SELECT 1 FROM rcs_media_send_ledger m WHERE m.command_id=l.command_id) AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.command_id=l.command_id AND x.target_gateway_id=? AND x.state IN ('requested','confirmed'))";
 /// Shared encrypted MMS content format understood by upgraded gateways.
 pub const MMS_CONTENT_VERSION: u32 = 4;
@@ -750,6 +758,29 @@ pub enum PrivatePayload {
         state: ReactionResultState,
     },
     ReactionCapability {
+        supported: bool,
+    },
+    GroupMemberChangeRequest {
+        request_id: peppy_domain::GroupMemberChangeRequestId,
+        conversation_id: ConversationId,
+        target_gateway_id: DeviceId,
+        action: String,
+        member: String,
+        expected_member_revision: u64,
+        requested_at_ms: i64,
+        /// The key epoch the requester admitted this request under. The gateway runs it only when
+        /// the envelope it arrived in carries the same epoch; an absent epoch is never verified.
+        #[serde(default)]
+        admission_key_epoch: Option<u32>,
+    },
+    GroupMemberChangeResult {
+        request_id: peppy_domain::GroupMemberChangeRequestId,
+        conversation_id: ConversationId,
+        target_gateway_id: DeviceId,
+        state: String,
+        reason: Option<String>,
+    },
+    GroupMemberChangeCapability {
         supported: bool,
     },
     MessageReactions {
@@ -4618,7 +4649,7 @@ impl Client {
             if let Some(conversation_id) = target.or(source_has_messages.then(ConversationId::new))
             {
                 let (mut moved, previous) =
-                    move_compose_draft(&tx, current, update, conversation_id)?;
+                    move_compose_draft(&tx, current, update, conversation_id, true)?;
                 draft_sync::queue_discard_if_synced(&tx, draft_id)?;
                 if let Some((draft_epoch, draft_key)) = draft_key {
                     moved = draft_sync::record_local_save(
@@ -12157,6 +12188,28 @@ CREATE TABLE IF NOT EXISTS reaction_attempts(
 CREATE INDEX IF NOT EXISTS rcs_message_identities_message_id ON rcs_message_identities(message_id);
 ";
 
+const GROUP_MEMBER_CHANGE_MIGRATION_69: &str = "
+CREATE TABLE IF NOT EXISTS group_member_change_requests(
+ request_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, target_gateway_id TEXT NOT NULL,
+ action TEXT NOT NULL, member TEXT NOT NULL, expected_member_revision INTEGER NOT NULL,
+ requested_at_ms INTEGER NOT NULL, requester_device_id TEXT NOT NULL, key_epoch INTEGER NOT NULL,
+ state TEXT NOT NULL, refusal TEXT, updated_at_ms INTEGER NOT NULL,
+ from_snapshot INTEGER NOT NULL DEFAULT 0 CHECK(from_snapshot IN (0,1)),
+ result_received INTEGER NOT NULL DEFAULT 0 CHECK(result_received IN (0,1)),
+ epoch_verified INTEGER NOT NULL DEFAULT 0 CHECK(epoch_verified IN (0,1))
+);
+CREATE INDEX IF NOT EXISTS group_member_change_requests_owner ON group_member_change_requests(conversation_id,requester_device_id,requested_at_ms);
+CREATE INDEX IF NOT EXISTS group_member_change_requests_pending ON group_member_change_requests(target_gateway_id,requested_at_ms) WHERE state='sending' AND from_snapshot=0;
+CREATE TABLE IF NOT EXISTS group_member_change_capabilities(
+ device_id TEXT PRIMARY KEY, supported INTEGER NOT NULL CHECK(supported IN (0,1)),
+ key_epoch INTEGER NOT NULL, producer_sequence INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS group_member_change_attempts(
+ request_id TEXT PRIMARY KEY, begun_at_ms INTEGER NOT NULL, finished_at_ms INTEGER,
+ outcome TEXT, commit_at_ms INTEGER, commit_seq INTEGER, fence_released_at_ms INTEGER, executor_session TEXT NOT NULL
+);
+";
+
 fn apply_rcs_media_send_status_migration_60(conn: &Connection) -> Result<(), Error> {
     let mut statement = conn.prepare(
         "SELECT sql FROM sqlite_master WHERE tbl_name='rcs_media_send_status' AND type IN ('index','trigger') AND sql IS NOT NULL",
@@ -12290,7 +12343,7 @@ fn repair_notification_reply_spike(conn: &mut Connection) -> Result<(), Error> {
 }
 /// Decoder revision seven replays applied LWW events after older clients consumed them as unknown.
 // Revision 8 reprojects retained control wires that older clients consumed as unknown.
-const DECODER_REVISION: &str = "17";
+const DECODER_REVISION: &str = "18";
 
 // Existing markers were written after a full scan, including applied-row hygiene.
 // Thus all applied-row arms through the stored marker have already run. Revision 14
@@ -12304,6 +12357,7 @@ fn decoder_revision_needs_applied(revision: u32) -> Option<bool> {
         // Revision 16 requeues network records that an older decoder consumed as unknown kinds.
         16 => Some(true),
         17 => Some(false),
+        18 => Some(true),
         _ => None,
     }
 }
@@ -12449,6 +12503,7 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
             notification_dismissal_status::apply_notification_dismissal_status_migration_66(&tx)?;
             networks::schema::migrate_67(&tx)?;
             networks::schema::migrate_68(&tx)?;
+            tx.execute_batch(GROUP_MEMBER_CHANGE_MIGRATION_69)?;
             tx.execute(
                 "INSERT INTO schema_meta(version) VALUES(?)",
                 params![SCHEMA_VERSION],
@@ -12611,6 +12666,7 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
             notification_dismissal_status::apply_notification_dismissal_status_migration_66(&tx)?;
             networks::schema::migrate_67(&tx)?;
             networks::schema::migrate_68(&tx)?;
+            tx.execute_batch(GROUP_MEMBER_CHANGE_MIGRATION_69)?;
             tx.execute("UPDATE schema_meta SET version=?", params![SCHEMA_VERSION])?;
             tx.commit()?;
         }
@@ -12622,6 +12678,7 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
             notification_dismissal_status::apply_notification_dismissal_status_migration_66(&tx)?;
             networks::schema::migrate_67(&tx)?;
             networks::schema::migrate_68(&tx)?;
+            tx.execute_batch(GROUP_MEMBER_CHANGE_MIGRATION_69)?;
             tx.execute("UPDATE schema_meta SET version=?", params![SCHEMA_VERSION])?;
             tx.commit()?;
         }
@@ -12634,6 +12691,7 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
             notification_dismissal_status::apply_notification_dismissal_status_migration_66(&tx)?;
             networks::schema::migrate_67(&tx)?;
             networks::schema::migrate_68(&tx)?;
+            tx.execute_batch(GROUP_MEMBER_CHANGE_MIGRATION_69)?;
             tx.execute("UPDATE schema_meta SET version=?", params![SCHEMA_VERSION])?;
             tx.commit()?;
         }
@@ -12644,6 +12702,7 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
             notification_dismissal_status::apply_notification_dismissal_status_migration_66(&tx)?;
             networks::schema::migrate_67(&tx)?;
             networks::schema::migrate_68(&tx)?;
+            tx.execute_batch(GROUP_MEMBER_CHANGE_MIGRATION_69)?;
             tx.execute("UPDATE schema_meta SET version=?", params![SCHEMA_VERSION])?;
             tx.commit()?;
         }
@@ -12653,6 +12712,7 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
             notification_dismissal_status::apply_notification_dismissal_status_migration_66(&tx)?;
             networks::schema::migrate_67(&tx)?;
             networks::schema::migrate_68(&tx)?;
+            tx.execute_batch(GROUP_MEMBER_CHANGE_MIGRATION_69)?;
             tx.execute("UPDATE schema_meta SET version=?", params![SCHEMA_VERSION])?;
             tx.commit()?;
         }
@@ -12661,6 +12721,7 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
             notification_dismissal_status::apply_notification_dismissal_status_migration_66(&tx)?;
             networks::schema::migrate_67(&tx)?;
             networks::schema::migrate_68(&tx)?;
+            tx.execute_batch(GROUP_MEMBER_CHANGE_MIGRATION_69)?;
             tx.execute("UPDATE schema_meta SET version=?", params![SCHEMA_VERSION])?;
             tx.commit()?;
         }
@@ -12668,12 +12729,20 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             networks::schema::migrate_67(&tx)?;
             networks::schema::migrate_68(&tx)?;
+            tx.execute_batch(GROUP_MEMBER_CHANGE_MIGRATION_69)?;
             tx.execute("UPDATE schema_meta SET version=?", params![SCHEMA_VERSION])?;
             tx.commit()?;
         }
         Some(67) => {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             networks::schema::migrate_68(&tx)?;
+            tx.execute_batch(GROUP_MEMBER_CHANGE_MIGRATION_69)?;
+            tx.execute("UPDATE schema_meta SET version=?", params![SCHEMA_VERSION])?;
+            tx.commit()?;
+        }
+        Some(68) => {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(GROUP_MEMBER_CHANGE_MIGRATION_69)?;
             tx.execute("UPDATE schema_meta SET version=?", params![SCHEMA_VERSION])?;
             tx.commit()?;
         }
@@ -13022,6 +13091,9 @@ fn recover_epoch_page(
                 | PrivatePayload::ReactionCapability { .. }
                 | PrivatePayload::ReactionRequest { .. }
                 | PrivatePayload::ReactionResult { .. }
+                | PrivatePayload::GroupMemberChangeRequest { .. }
+                | PrivatePayload::GroupMemberChangeResult { .. }
+                | PrivatePayload::GroupMemberChangeCapability { .. }
                 | PrivatePayload::MessageReactions { .. }
                 | PrivatePayload::NetworkRecordsCapability(_)
                 | PrivatePayload::NetworkConnectorRegistered(_)
@@ -13537,7 +13609,18 @@ fn recover_epoch_page(
                 | PrivatePayload::ReactionResult { .. }
                 | PrivatePayload::ReactionCapability { .. }
                 | PrivatePayload::MessageReactions { .. },
-            ) => {
+            ) if source.parse::<u32>().unwrap_or(0) < 17 => {
+                conn.execute(
+                    "UPDATE journal SET status='pending',reason=NULL,historical=1 WHERE cursor=?",
+                    params![cursor],
+                )?;
+            }
+            (
+                "applied",
+                PrivatePayload::GroupMemberChangeRequest { .. }
+                | PrivatePayload::GroupMemberChangeResult { .. }
+                | PrivatePayload::GroupMemberChangeCapability { .. },
+            ) if reason.as_deref() == Some(UNKNOWN_KIND_REASON) => {
                 conn.execute(
                     "UPDATE journal SET status='pending',reason=NULL,historical=1 WHERE cursor=?",
                     params![cursor],
@@ -14179,6 +14262,9 @@ fn is_known_private_payload_kind(kind: &str) -> bool {
             | "send_cancellation_result"
             | "send_cancellation_capability"
             | "reaction_request"
+            | "group_member_change_request"
+            | "group_member_change_result"
+            | "group_member_change_capability"
             | "reaction_result"
             | "reaction_capability"
             | "message_reactions"
@@ -14460,6 +14546,78 @@ fn apply_record(
                 bound,
             )? {
                 return Ok(Some(Q::PayloadConflict));
+            }
+        }
+        (EnvelopePurpose::Event, PrivatePayload::GroupMemberChangeCapability { supported }) => {
+            let key_epoch = envelope.key_epoch;
+            let producer_sequence = envelope.producer_sequence.0 as i64;
+            conn.execute(
+                "INSERT INTO group_member_change_capabilities(device_id,supported,key_epoch,producer_sequence) \
+                 VALUES(?,?,?,?) ON CONFLICT(device_id) DO UPDATE SET \
+                 supported=excluded.supported,key_epoch=excluded.key_epoch, \
+                 producer_sequence=excluded.producer_sequence \
+                 WHERE excluded.key_epoch > group_member_change_capabilities.key_epoch \
+                 OR (excluded.key_epoch = group_member_change_capabilities.key_epoch \
+                 AND excluded.producer_sequence > group_member_change_capabilities.producer_sequence)",
+                params![producer.to_string(), supported, key_epoch, producer_sequence],
+            )?;
+        }
+        (
+            EnvelopePurpose::Event,
+            PrivatePayload::GroupMemberChangeRequest {
+                request_id,
+                conversation_id,
+                target_gateway_id,
+                action,
+                member,
+                expected_member_revision,
+                requested_at_ms,
+                admission_key_epoch,
+            },
+        ) => {
+            if let (Some(_), Ok(revision)) = (
+                GroupMemberChangeAction::from_wire(&action),
+                i64::try_from(expected_member_revision),
+            ) {
+                // Only a payload whose admission epoch equals this envelope's epoch is verified.
+                // Anything else, including an absent epoch, stays non-executable at the gateway.
+                let epoch_verified = admission_key_epoch == Some(envelope.key_epoch);
+                conn.execute(
+                    "INSERT INTO group_member_change_requests(request_id,conversation_id,target_gateway_id,action,member,expected_member_revision,requested_at_ms,requester_device_id,key_epoch,state,updated_at_ms,from_snapshot,epoch_verified) \
+                     VALUES(?,?,?,?,?,?,?,?,?,'sending',?,?,?) ON CONFLICT(request_id) DO NOTHING",
+                    params![request_id.to_string(), conversation_id.to_string(), target_gateway_id.to_string(), action, member,
+                        revision, requested_at_ms, producer.to_string(), envelope.key_epoch, notifications::now_ms(), historical, epoch_verified],
+                )?;
+            }
+        }
+        (
+            EnvelopePurpose::Event,
+            PrivatePayload::GroupMemberChangeResult {
+                request_id,
+                conversation_id,
+                target_gateway_id,
+                state,
+                reason,
+            },
+        ) => {
+            if producer != target_gateway_id {
+                return Ok(Some(Q::InvalidPayload));
+            }
+            if matches!(state.as_str(), "done" | "not_done" | "unknown") {
+                group_member_change::settle(
+                    conn,
+                    conversation_id,
+                    ctx.device_id,
+                    notifications::now_ms(),
+                )?;
+                let refusal = reason
+                    .as_deref()
+                    .and_then(GroupMemberChangeRefusal::from_wire)
+                    .map(GroupMemberChangeRefusal::as_wire);
+                conn.execute(
+                    "UPDATE group_member_change_requests SET state=?,refusal=?,updated_at_ms=?,result_received=1 WHERE request_id=? AND conversation_id=? AND target_gateway_id=? AND requester_device_id=? AND result_received=0 AND (state='sending' OR (state='not_done' AND refusal='expired'))",
+                    params![state, refusal, notifications::now_ms(), request_id.to_string(), conversation_id.to_string(), target_gateway_id.to_string(), ctx.device_id.to_string()],
+                )?;
             }
         }
         (EnvelopePurpose::Event, PrivatePayload::ReactionCapability { supported }) => {
@@ -16685,6 +16843,16 @@ fn compaction_group(
         ),
         PrivatePayload::ReactionResult { request_id, .. } => (
             b"reaction-result",
+            vec![request_id.to_string().into_bytes()],
+            true,
+        ),
+        PrivatePayload::GroupMemberChangeRequest { request_id, .. } => (
+            b"group-member-change-request",
+            vec![request_id.to_string().into_bytes()],
+            true,
+        ),
+        PrivatePayload::GroupMemberChangeResult { request_id, .. } => (
+            b"group-member-change-result",
             vec![request_id.to_string().into_bytes()],
             true,
         ),
@@ -19140,6 +19308,7 @@ fn move_compose_draft(
     source: ComposeDraft,
     update: ComposeDraftUpdate,
     destination_conversation: ConversationId,
+    draft_only: bool,
 ) -> Result<(ComposeDraft, ComposeDraft), Error> {
     let destination = load_compose_draft(
         conn,
@@ -19156,8 +19325,8 @@ fn move_compose_draft(
         let route = update.route.clone().or(destination.route.clone());
         let revision = destination.revision.checked_add(1).ok_or(Error::Database)?;
         conn.execute(
-            "UPDATE compose_drafts SET text=?,recipients=?,attachment_ids=?,route=?,revision=?,group_name=?,draft_only=1 WHERE draft_id=?",
-            params![text, json(&update.recipients)?, json(&attachment_ids)?, route.as_ref().map(json).transpose()?, to_i64(revision)?, update.group_name.clone(), destination.draft_id.to_string()],
+            "UPDATE compose_drafts SET text=?,recipients=?,attachment_ids=?,route=?,revision=?,group_name=?,draft_only=? WHERE draft_id=?",
+            params![text, json(&update.recipients)?, json(&attachment_ids)?, route.as_ref().map(json).transpose()?, to_i64(revision)?, update.group_name.clone(), draft_only, destination.draft_id.to_string()],
         )?;
         (
             destination.draft_id,
@@ -19171,8 +19340,8 @@ fn move_compose_draft(
         let destination_id = DraftId::new();
         let revision = source.revision.checked_add(1).ok_or(Error::Database)?;
         conn.execute(
-            "INSERT INTO compose_drafts(draft_id,conversation_id,text,recipients,attachment_ids,route,revision,group_name,draft_only) VALUES(?,?,?,?,?,?,?,?,1)",
-            params![destination_id.to_string(), destination_conversation.to_string(), update.text, json(&update.recipients)?, json(&update.attachment_ids)?, update.route.as_ref().map(json).transpose()?, to_i64(revision)?, update.group_name.clone()],
+            "INSERT INTO compose_drafts(draft_id,conversation_id,text,recipients,attachment_ids,route,revision,group_name,draft_only) VALUES(?,?,?,?,?,?,?,?,?)",
+            params![destination_id.to_string(), destination_conversation.to_string(), update.text, json(&update.recipients)?, json(&update.attachment_ids)?, update.route.as_ref().map(json).transpose()?, to_i64(revision)?, update.group_name.clone(), draft_only],
         )?;
         let previous = ComposeDraft {
             draft_id: destination_id,
@@ -19207,8 +19376,8 @@ fn move_compose_draft(
         params![source.draft_id.to_string(), source.conversation_id.to_string(), destination_id.to_string(), destination_conversation.to_string(), !source_has_messages],
     )?;
     conn.execute(
-        "UPDATE compose_draft_redirects SET target_draft_id=?,target_conversation_id=? WHERE target_draft_id=?",
-        params![destination_id.to_string(), destination_conversation.to_string(), source.draft_id.to_string()],
+        "UPDATE compose_draft_redirects SET target_draft_id=?,target_conversation_id=?,forward_conversation=CASE WHEN NOT ? AND conversation_id=? THEN 0 ELSE forward_conversation END WHERE target_draft_id=?",
+        params![destination_id.to_string(), destination_conversation.to_string(), draft_only, destination_conversation.to_string(), source.draft_id.to_string()],
     )?;
     conn.execute(
         "DELETE FROM compose_draft_redirects WHERE rowid IN (SELECT rowid FROM compose_draft_redirects ORDER BY rowid DESC LIMIT -1 OFFSET 256)",
@@ -24108,7 +24277,7 @@ mod tests {
             .unwrap();
         set_meta(&store.conn, "decoder_revision:1", "16").unwrap();
         let (conn, ctx) = store.parts();
-        assert!(!decoder_recovery_needs_applied(Some("16")));
+        assert_eq!(decoder_revision_needs_applied(17), Some(false));
         recover_epoch_page(conn, &ctx, 1, 10).unwrap();
         let states: Vec<(String, i64)> = conn
             .prepare("SELECT status,historical FROM journal ORDER BY cursor")

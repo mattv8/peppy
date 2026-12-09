@@ -927,6 +927,10 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_contact_scan(
     ): Int
+    external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_group_member_change_attempt(
+    ): Int
+    external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_group_member_change_refresh(
+    ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_message_history_capture(
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_mms_acquisition(
@@ -1141,6 +1145,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_gateway_media_uploads(
     ): Int
+    external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_group_member_change_jobs(
+    ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_message_history_capture_requests(
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_notification_dismissals(
@@ -1177,6 +1183,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_process_pending_send_cancellations(
     ): Int
+    external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_publish_group_member_change_capability(
+    ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_publish_message_history_capture_source(
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_publish_notification_dismissal_status(
@@ -1201,6 +1209,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_record_gateway_media_failure(
     ): Int
+    external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_record_group_member_change_outcome(
+    ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_record_mms_backfill_recheck_outcome(
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_record_rcs_link_lifecycle(
@@ -1214,6 +1224,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_register_device_hint(
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_register_no_device_hint(
+    ): Int
+    external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_release_group_member_change_fences(
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_method_nativeclient_remove_notification(
     ): Int
@@ -1584,6 +1596,10 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_contact_scan(`ptr`: Long,`inputJson`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_group_member_change_attempt(`ptr`: Long,`requestId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_group_member_change_refresh(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): Long
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_message_history_capture(`ptr`: Long,`providerGeneration`: RustBuffer.ByValue,`transport`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_mms_acquisition(`ptr`: Long,`input`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -1798,6 +1814,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_gateway_media_uploads(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_group_member_change_jobs(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_message_history_capture_requests(`ptr`: Long,`providerGeneration`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_notification_dismissals(`ptr`: Long,`limit`: Long,uniffi_out_err: Pointer, 
@@ -1834,6 +1852,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_process_pending_send_cancellations(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Byte
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_publish_group_member_change_capability(`ptr`: Long,`supported`: Byte,uniffi_out_err: Pointer, 
+    ): Unit
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_publish_message_history_capture_source(`ptr`: Long,`facts`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_publish_notification_dismissal_status(`ptr`: Long,`platform`: RustBuffer.ByValue,`facts`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
@@ -1858,6 +1878,8 @@ internal object UniffiLib {
     ): Int
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_record_gateway_media_failure(`ptr`: Long,`attachmentId`: RustBuffer.ByValue,`reason`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_record_group_member_change_outcome(`ptr`: Long,`requestId`: RustBuffer.ByValue,`outcome`: RustBuffer.ByValue,`reason`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_record_mms_backfill_recheck_outcome(`ptr`: Long,`acquisitionId`: RustBuffer.ByValue,`nowMs`: Long,`outcome`: RustBuffer.ByValue,`conditions`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_record_rcs_link_lifecycle(`ptr`: Long,`state`: RustBuffer.ByValue,`availability`: Byte,`health`: Byte,`phoneResponsive`: Byte,`observedAtMs`: Long,`nowMs`: Long,uniffi_out_err: Pointer, 
@@ -1872,6 +1894,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_register_no_device_hint(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_release_group_member_change_fences(`ptr`: Long,`refreshMarker`: Long,`snapshotToken`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Int
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_remove_notification(`ptr`: Long,`notificationKey`: RustBuffer.ByValue,`instance`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
     external fun uniffi_peppy_mobile_bindings_fn_method_nativeclient_remove_notification_if_current_instance(`ptr`: Long,`notificationKey`: RustBuffer.ByValue,`instance`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -2776,6 +2800,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_contact_scan() and 0xFFFF) != 349) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_group_member_change_attempt() and 0xFFFF) != 57962) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_group_member_change_refresh() and 0xFFFF) != 26908) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_begin_message_history_capture() and 0xFFFF) != 27347) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -3097,6 +3127,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_gateway_media_uploads() and 0xFFFF) != 8950) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_group_member_change_jobs() and 0xFFFF) != 53736) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_pending_message_history_capture_requests() and 0xFFFF) != 59724) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -3151,6 +3184,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_process_pending_send_cancellations() and 0xFFFF) != 46196) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_publish_group_member_change_capability() and 0xFFFF) != 17922) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_publish_message_history_capture_source() and 0xFFFF) != 25908) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -3187,6 +3223,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_record_gateway_media_failure() and 0xFFFF) != 23497) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_record_group_member_change_outcome() and 0xFFFF) != 64308) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_record_mms_backfill_recheck_outcome() and 0xFFFF) != 35282) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -3206,6 +3245,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_register_no_device_hint() and 0xFFFF) != 56977) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_release_group_member_change_fences() and 0xFFFF) != 9571) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_peppy_mobile_bindings_checksum_method_nativeclient_remove_notification() and 0xFFFF) != 5250) {
@@ -4218,6 +4260,10 @@ public interface NativeClientInterface {
     
     fun `beginContactScan`(`inputJson`: kotlin.String): kotlin.String
     
+    fun `beginGroupMemberChangeAttempt`(`requestId`: kotlin.String): NativeGroupMemberChangeAttemptDecision
+    
+    fun `beginGroupMemberChangeRefresh`(): kotlin.ULong
+    
     fun `beginMessageHistoryCapture`(`providerGeneration`: kotlin.String, `transport`: kotlin.String): kotlin.String
     
     fun `beginMmsAcquisition`(`input`: NativeMmsAcquisitionInput): NativeMmsAcquisition
@@ -4540,6 +4586,8 @@ public interface NativeClientInterface {
      */
     fun `pendingGatewayMediaUploads`(): List<NativeCipherObject>
     
+    fun `pendingGroupMemberChangeJobs`(): List<NativeGroupMemberChangeJob>
+    
     fun `pendingMessageHistoryCaptureRequests`(`providerGeneration`: kotlin.String): kotlin.String
     
     fun `pendingNotificationDismissals`(`limit`: kotlin.ULong): List<NativeNotificationDismissal>
@@ -4598,6 +4646,8 @@ public interface NativeClientInterface {
     
     fun `processPendingSendCancellations`(): kotlin.Boolean
     
+    fun `publishGroupMemberChangeCapability`(`supported`: kotlin.Boolean)
+    
     /**
      * Android-only local admission: provider UUIDs stay local while core maps
      * them to the protocol's decimal control generation.
@@ -4644,6 +4694,8 @@ public interface NativeClientInterface {
     
     fun `recordGatewayMediaFailure`(`attachmentId`: kotlin.String, `reason`: kotlin.String): kotlin.Boolean
     
+    fun `recordGroupMemberChangeOutcome`(`requestId`: kotlin.String, `outcome`: NativeGroupMemberChangeOutcome, `reason`: NativeGroupMemberChangeRefusal?)
+    
     fun `recordMmsBackfillRecheckOutcome`(`acquisitionId`: kotlin.String, `nowMs`: kotlin.Long, `outcome`: NativeMmsBackfillRecheckOutcome, `conditions`: NativeMmsBackfillRecheckConditions)
     
     /**
@@ -4666,6 +4718,8 @@ public interface NativeClientInterface {
      * Call when the host cannot read or create its reinstall-stable hint.
      */
     fun `registerNoDeviceHint`()
+    
+    fun `releaseGroupMemberChangeFences`(`refreshMarker`: kotlin.ULong, `snapshotToken`: kotlin.String): kotlin.UInt
     
     /**
      * Returns true when a removal envelope was enqueued.
@@ -5321,6 +5375,35 @@ open class NativeClient: Disposable, AutoCloseable, NativeClientInterface
         it,
         
         FfiConverterString.lower(`inputJson`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(MobileBindingsException::class)override fun `beginGroupMemberChangeAttempt`(`requestId`: kotlin.String): NativeGroupMemberChangeAttemptDecision {
+            return FfiConverterTypeNativeGroupMemberChangeAttemptDecision.lift(
+    callWithHandle {
+    uniffiRustCallWithError(MobileBindingsException) { _status ->
+    UniffiLib.uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_group_member_change_attempt(
+        it,
+        
+        FfiConverterString.lower(`requestId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(MobileBindingsException::class)override fun `beginGroupMemberChangeRefresh`(): kotlin.ULong {
+            return FfiConverterULong.lift(
+    callWithHandle {
+    uniffiRustCallWithError(MobileBindingsException) { _status ->
+    UniffiLib.uniffi_peppy_mobile_bindings_fn_method_nativeclient_begin_group_member_change_refresh(
+        it,
+        _status)
 }
     }
     )
@@ -7055,6 +7138,20 @@ open class NativeClient: Disposable, AutoCloseable, NativeClientInterface
     
 
     
+    @Throws(MobileBindingsException::class)override fun `pendingGroupMemberChangeJobs`(): List<NativeGroupMemberChangeJob> {
+            return FfiConverterSequenceTypeNativeGroupMemberChangeJob.lift(
+    callWithHandle {
+    uniffiRustCallWithError(MobileBindingsException) { _status ->
+    UniffiLib.uniffi_peppy_mobile_bindings_fn_method_nativeclient_pending_group_member_change_jobs(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(MobileBindingsException::class)override fun `pendingMessageHistoryCaptureRequests`(`providerGeneration`: kotlin.String): kotlin.String {
             return FfiConverterString.lift(
     callWithHandle {
@@ -7359,6 +7456,20 @@ open class NativeClient: Disposable, AutoCloseable, NativeClientInterface
     
 
     
+    @Throws(MobileBindingsException::class)override fun `publishGroupMemberChangeCapability`(`supported`: kotlin.Boolean)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(MobileBindingsException) { _status ->
+    UniffiLib.uniffi_peppy_mobile_bindings_fn_method_nativeclient_publish_group_member_change_capability(
+        it,
+        
+        FfiConverterBoolean.lower(`supported`),_status)
+}
+    }
+    
+    
+
+    
     /**
      * Android-only local admission: provider UUIDs stay local while core maps
      * them to the protocol's decimal control generation.
@@ -7566,6 +7677,22 @@ open class NativeClient: Disposable, AutoCloseable, NativeClientInterface
     
 
     
+    @Throws(MobileBindingsException::class)override fun `recordGroupMemberChangeOutcome`(`requestId`: kotlin.String, `outcome`: NativeGroupMemberChangeOutcome, `reason`: NativeGroupMemberChangeRefusal?)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(MobileBindingsException) { _status ->
+    UniffiLib.uniffi_peppy_mobile_bindings_fn_method_nativeclient_record_group_member_change_outcome(
+        it,
+        
+        FfiConverterString.lower(`requestId`),
+        FfiConverterTypeNativeGroupMemberChangeOutcome.lower(`outcome`),
+        FfiConverterOptionalTypeNativeGroupMemberChangeRefusal.lower(`reason`),_status)
+}
+    }
+    
+    
+
+    
     @Throws(MobileBindingsException::class)override fun `recordMmsBackfillRecheckOutcome`(`acquisitionId`: kotlin.String, `nowMs`: kotlin.Long, `outcome`: NativeMmsBackfillRecheckOutcome, `conditions`: NativeMmsBackfillRecheckConditions)
         = 
     callWithHandle {
@@ -7683,6 +7810,22 @@ open class NativeClient: Disposable, AutoCloseable, NativeClientInterface
 }
     }
     
+    
+
+    
+    @Throws(MobileBindingsException::class)override fun `releaseGroupMemberChangeFences`(`refreshMarker`: kotlin.ULong, `snapshotToken`: kotlin.String): kotlin.UInt {
+            return FfiConverterUInt.lift(
+    callWithHandle {
+    uniffiRustCallWithError(MobileBindingsException) { _status ->
+    UniffiLib.uniffi_peppy_mobile_bindings_fn_method_nativeclient_release_group_member_change_fences(
+        it,
+        
+        FfiConverterULong.lower(`refreshMarker`),
+        FfiConverterString.lower(`snapshotToken`),_status)
+}
+    }
+    )
+    }
     
 
     
@@ -13665,6 +13808,64 @@ public object FfiConverterTypeNativeGroupClassification: FfiConverterRustBuffer<
             FfiConverterULong.write(value.`notProvable`, buf)
             FfiConverterULong.write(value.`dormant`, buf)
             FfiConverterULong.write(value.`conflicts`, buf)
+    }
+}
+
+
+
+data class NativeGroupMemberChangeJob (
+    var `requestId`: kotlin.String
+    , 
+    var `conversationId`: kotlin.String
+    , 
+    var `googleConversationId`: kotlin.String
+    , 
+    var `action`: NativeGroupMemberChangeAction
+    , 
+    var `member`: kotlin.String
+    , 
+    var `memberDigest`: kotlin.String
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativeGroupMemberChangeJob: FfiConverterRustBuffer<NativeGroupMemberChangeJob> {
+    override fun read(buf: ByteBuffer): NativeGroupMemberChangeJob {
+        return NativeGroupMemberChangeJob(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterTypeNativeGroupMemberChangeAction.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: NativeGroupMemberChangeJob) = (
+            FfiConverterString.allocationSize(value.`requestId`) +
+            FfiConverterString.allocationSize(value.`conversationId`) +
+            FfiConverterString.allocationSize(value.`googleConversationId`) +
+            FfiConverterTypeNativeGroupMemberChangeAction.allocationSize(value.`action`) +
+            FfiConverterString.allocationSize(value.`member`) +
+            FfiConverterString.allocationSize(value.`memberDigest`)
+    )
+
+    override fun write(value: NativeGroupMemberChangeJob, buf: ByteBuffer) {
+            FfiConverterString.write(value.`requestId`, buf)
+            FfiConverterString.write(value.`conversationId`, buf)
+            FfiConverterString.write(value.`googleConversationId`, buf)
+            FfiConverterTypeNativeGroupMemberChangeAction.write(value.`action`, buf)
+            FfiConverterString.write(value.`member`, buf)
+            FfiConverterString.write(value.`memberDigest`, buf)
     }
 }
 
@@ -20101,6 +20302,212 @@ public object FfiConverterTypeNativeGroupCreateState : FfiConverterRustBuffer<Na
 
 
 
+enum class NativeGroupMemberChangeAction {
+    
+    ADD,
+    REMOVE;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativeGroupMemberChangeAction: FfiConverterRustBuffer<NativeGroupMemberChangeAction> {
+    override fun read(buf: ByteBuffer) = try {
+        NativeGroupMemberChangeAction.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: NativeGroupMemberChangeAction) = 4UL
+
+    override fun write(value: NativeGroupMemberChangeAction, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+sealed class NativeGroupMemberChangeAttemptDecision {
+    
+    data class Proceed(
+        val `job`: uniffi.peppy_mobile_bindings.NativeGroupMemberChangeJob) : NativeGroupMemberChangeAttemptDecision()
+        
+    {
+        
+
+        companion object
+    }
+    
+    data class Refused(
+        val `reason`: uniffi.peppy_mobile_bindings.NativeGroupMemberChangeRefusal) : NativeGroupMemberChangeAttemptDecision()
+        
+    {
+        
+
+        companion object
+    }
+    
+    object NotPending : NativeGroupMemberChangeAttemptDecision()
+    
+    
+
+    
+
+    
+    
+
+
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativeGroupMemberChangeAttemptDecision : FfiConverterRustBuffer<NativeGroupMemberChangeAttemptDecision>{
+    override fun read(buf: ByteBuffer): NativeGroupMemberChangeAttemptDecision {
+        return when(buf.getInt()) {
+            1 -> NativeGroupMemberChangeAttemptDecision.Proceed(
+                FfiConverterTypeNativeGroupMemberChangeJob.read(buf),
+                )
+            2 -> NativeGroupMemberChangeAttemptDecision.Refused(
+                FfiConverterTypeNativeGroupMemberChangeRefusal.read(buf),
+                )
+            3 -> NativeGroupMemberChangeAttemptDecision.NotPending
+            else -> throw RuntimeException("invalid enum value, something is very wrong!!")
+        }
+    }
+
+    override fun allocationSize(value: NativeGroupMemberChangeAttemptDecision): ULong = when(value) {
+        is NativeGroupMemberChangeAttemptDecision.Proceed -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterTypeNativeGroupMemberChangeJob.allocationSize(value.`job`)
+            )
+        }
+        is NativeGroupMemberChangeAttemptDecision.Refused -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterTypeNativeGroupMemberChangeRefusal.allocationSize(value.`reason`)
+            )
+        }
+        is NativeGroupMemberChangeAttemptDecision.NotPending -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+    }
+
+    override fun write(value: NativeGroupMemberChangeAttemptDecision, buf: ByteBuffer) {
+        when(value) {
+            is NativeGroupMemberChangeAttemptDecision.Proceed -> {
+                buf.putInt(1)
+                FfiConverterTypeNativeGroupMemberChangeJob.write(value.`job`, buf)
+                Unit
+            }
+            is NativeGroupMemberChangeAttemptDecision.Refused -> {
+                buf.putInt(2)
+                FfiConverterTypeNativeGroupMemberChangeRefusal.write(value.`reason`, buf)
+                Unit
+            }
+            is NativeGroupMemberChangeAttemptDecision.NotPending -> {
+                buf.putInt(3)
+                Unit
+            }
+        }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
+    }
+}
+
+
+
+
+
+
+enum class NativeGroupMemberChangeOutcome {
+    
+    DONE,
+    NOT_DONE,
+    UNKNOWN;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativeGroupMemberChangeOutcome: FfiConverterRustBuffer<NativeGroupMemberChangeOutcome> {
+    override fun read(buf: ByteBuffer) = try {
+        NativeGroupMemberChangeOutcome.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: NativeGroupMemberChangeOutcome) = 4UL
+
+    override fun write(value: NativeGroupMemberChangeOutcome, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class NativeGroupMemberChangeRefusal {
+    
+    EXPIRED,
+    MEMBERS_CHANGED,
+    ALREADY_MEMBER,
+    NOT_MEMBER,
+    GROUP_UNAVAILABLE,
+    LINK_UNAVAILABLE,
+    REJECTED,
+    BUSY;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeNativeGroupMemberChangeRefusal: FfiConverterRustBuffer<NativeGroupMemberChangeRefusal> {
+    override fun read(buf: ByteBuffer) = try {
+        NativeGroupMemberChangeRefusal.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: NativeGroupMemberChangeRefusal) = 4UL
+
+    override fun write(value: NativeGroupMemberChangeRefusal, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
 enum class NativeHostedClientKind {
     
     BROWSER,
@@ -23127,6 +23534,38 @@ public object FfiConverterOptionalTypeNativeEnrollmentMethod: FfiConverterRustBu
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeNativeGroupMemberChangeRefusal: FfiConverterRustBuffer<NativeGroupMemberChangeRefusal?> {
+    override fun read(buf: ByteBuffer): NativeGroupMemberChangeRefusal? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeNativeGroupMemberChangeRefusal.read(buf)
+    }
+
+    override fun allocationSize(value: NativeGroupMemberChangeRefusal?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeNativeGroupMemberChangeRefusal.allocationSize(value)
+        }
+    }
+
+    override fun write(value: NativeGroupMemberChangeRefusal?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeNativeGroupMemberChangeRefusal.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypeNativeLiveAction: FfiConverterRustBuffer<NativeLiveAction?> {
     override fun read(buf: ByteBuffer): NativeLiveAction? {
         if (buf.get().toInt() == 0) {
@@ -23565,6 +24004,34 @@ public object FfiConverterSequenceTypeNativeGroupCarrierRouteProbe: FfiConverter
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeNativeGroupCarrierRouteProbe.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeNativeGroupMemberChangeJob: FfiConverterRustBuffer<List<NativeGroupMemberChangeJob>> {
+    override fun read(buf: ByteBuffer): List<NativeGroupMemberChangeJob> {
+        val len = buf.getInt()
+        return List<NativeGroupMemberChangeJob>(len) {
+            FfiConverterTypeNativeGroupMemberChangeJob.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<NativeGroupMemberChangeJob>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeNativeGroupMemberChangeJob.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<NativeGroupMemberChangeJob>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeNativeGroupMemberChangeJob.write(it, buf)
         }
     }
 }

@@ -7,7 +7,7 @@ import type {
   ContactNameCandidates, RecipientSuggestion, RestorableContact, SearchIndexProgress, SendDraftInput, SendResultView, StartHistorySearchInput,
   BillingSummaryView, HostedSignInProvider, PurchaseOptions, StartupStatus, StoreProduct,
   AccountAccessResult, AttachmentRetentionStateDto, AttachmentRetentionStatusResult, ConversationFolder, NotificationPersistence, NotificationPersistenceSettings, PastedImage, ReactionSubmitView,
-  TypingSignal, BrowserUnlockResult,
+  TypingSignal, BrowserUnlockResult, GroupMemberChangeReason,
 } from "@peppy/desktop-ui/bridge-contracts";
 import { DEFAULT_NOTIFICATION_PERSISTENCE, notificationPersistence } from "@peppy/desktop-ui/bridge-contracts";
 import { MCP_ENABLE_TIMEOUT_MS } from "@peppy/browser-runtime/enrollment-deadlines";
@@ -537,6 +537,13 @@ export class BrowserBridge implements DesktopBridge {
     });
   }
   public discard_draft(input: { id: string; conversationId: string; expectedRevision: string }): Promise<void> { return this.call("discard_draft", { input }); }
+  public begin_compose_intent(input: { conversationId: string; recipientIds: string[] }): Promise<Draft> { return this.call<Draft>("begin_compose_intent", { input }); }
+  public end_compose_intent(input: { id: string; conversationId: string; expectedRevision: string; returnToConversationId?: string }): Promise<Draft> { return this.call<Draft>("end_compose_intent", { input }); }
+  public request_group_member_change(input: { conversationId: string; action: "add" | "remove"; member: string }): Promise<{ accepted: true; requestId: string } | { accepted: false; reason: GroupMemberChangeReason }> {
+    return this.call("request_group_member_change", { input });
+  }
+  /** The core answers with an empty object; the renderer contract is void, so the value is discarded here. */
+  public async dismiss_group_member_change(requestId: string): Promise<void> { await this.call("dismiss_group_member_change", { requestId }); }
   public send_again(input: { messageId: string; gatewayId: string; simId: string }): Promise<{ messageId: string }> { return this.call("send_again", input); }
   public mark_seen(visibleMessageIds: string[]): Promise<void> { return this.call("mark_seen", { visibleMessageIds }); }
   /** Copies first; the read mark runs only after the clipboard accepts the code. */

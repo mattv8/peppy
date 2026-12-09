@@ -1577,7 +1577,10 @@ mod tests {
             .unwrap()
     }
 
-    fn linked_reply_prepare(stored_recipients: Vec<String>) -> (Value, u64, u64, u64, Vec<String>) {
+    fn linked_reply_prepare(
+        stored_recipients: Vec<String>,
+        stale: bool,
+    ) -> (Value, u64, u64, u64, Vec<String>) {
         use peppy_client_core::{ComposeDraftUpdate, DeviceId, LinkedReplyFixture, VaultId};
 
         let root = tempfile::tempdir().unwrap();
@@ -1666,7 +1669,7 @@ mod tests {
                 "gatewayId": gateway.to_string(),
                 "simId": "sim-1",
                 "expectedRevision": draft.revision.to_string(),
-                "expectedMemberRevision": group.member_revision.to_string()
+                "expectedMemberRevision": if stale { "0".to_owned() } else { group.member_revision.to_string() }
             }}),
         );
         let current_revision = core
@@ -1688,7 +1691,7 @@ mod tests {
     #[test]
     fn worker_prepare_linked_reply_refuses_changed_members_as_json() {
         let (result, revision, current_revision, member_revision, roster) =
-            linked_reply_prepare(vec!["+14155552671".into()]);
+            linked_reply_prepare(vec!["+14155552671".into()], true);
         assert_eq!(result["ok"], true, "{result}");
         assert_eq!(
             result["value"],
@@ -1705,7 +1708,7 @@ mod tests {
 
     #[test]
     fn worker_prepare_linked_reply_with_empty_recipients_returns_roster() {
-        let (result, _, _, _, roster) = linked_reply_prepare(vec![]);
+        let (result, _, _, _, roster) = linked_reply_prepare(vec![], false);
         assert_eq!(result["ok"], true, "{result}");
         assert_eq!(result["value"]["recipientIds"], json!(roster));
     }

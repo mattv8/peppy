@@ -20,6 +20,7 @@ pub mod avatar;
 pub mod compose;
 pub mod gateways;
 pub mod group;
+pub mod group_member_change;
 pub use group::*;
 pub mod images;
 pub mod mms_plan;
@@ -99,6 +100,7 @@ mod conversation_contract_goldens {
             participants: None,
             recipientless_draft: false,
             draft_only: true,
+            compose_intent: true,
             pinned: false,
             folder: ConversationFolder::Inbox,
             folder_reason: None,
@@ -116,7 +118,7 @@ mod conversation_contract_goldens {
     fn conversation_json_goldens() {
         assert_eq!(
             serde_json::to_string(&minimal()).unwrap(),
-            r#"{"id":"c","name":"Chat","preview":"","unread":0,"messages":[],"recipientlessDraft":false,"draftOnly":true,"pinned":false,"folder":"inbox","canUnblock":false}"#
+            r#"{"id":"c","name":"Chat","preview":"","unread":0,"messages":[],"recipientlessDraft":false,"draftOnly":true,"composeIntent":true,"pinned":false,"folder":"inbox","canUnblock":false}"#
         );
         let full = ConversationView {
             source: None,
@@ -127,6 +129,7 @@ mod conversation_contract_goldens {
             participants: Some(vec!["+1".into()]),
             recipientless_draft: true,
             draft_only: false,
+            compose_intent: false,
             pinned: true,
             folder: ConversationFolder::Spam,
             folder_reason: Some(ConversationFolderReason::Blocked),
@@ -141,6 +144,9 @@ mod conversation_contract_goldens {
                 member_revision: "3".into(),
                 can_create: true,
                 create_needs_confirmation: false,
+                can_change_members: false,
+                member_changes: vec![],
+                member_change_settling: false,
                 notices: vec![GroupNoticeView {
                     kind: GroupNoticeKindView::Added,
                     name: Some("Group".into()),
@@ -154,7 +160,7 @@ mod conversation_contract_goldens {
         };
         assert_eq!(
             serde_json::to_string(&full).unwrap(),
-            r#"{"id":"c","name":"Chat","preview":"hello","unread":2,"messages":[{"id":"m","revision":"1","sender":"other","body":"hello","timestamp":"2","attachments":[]}],"hasOlderMessages":true,"participants":["+1"],"recipientlessDraft":true,"draftOnly":false,"pinned":true,"folder":"spam","folderReason":"blocked","unblock":"pending","canUnblock":true,"rcsEncryption":true,"rcsHistoryGap":true,"group":{"name":"Group","members":["+1"],"state":"live","memberRevision":"3","canCreate":true,"createNeedsConfirmation":false,"notices":[{"kind":"added","name":"Group","member":"+1","atMs":"4"}]},"reactionSupport":"native","reactionGatewayId":"g"}"#
+            r#"{"id":"c","name":"Chat","preview":"hello","unread":2,"messages":[{"id":"m","revision":"1","sender":"other","body":"hello","timestamp":"2","attachments":[]}],"hasOlderMessages":true,"participants":["+1"],"recipientlessDraft":true,"draftOnly":false,"composeIntent":false,"pinned":true,"folder":"spam","folderReason":"blocked","unblock":"pending","canUnblock":true,"rcsEncryption":true,"rcsHistoryGap":true,"group":{"name":"Group","members":["+1"],"state":"live","memberRevision":"3","canCreate":true,"createNeedsConfirmation":false,"canChangeMembers":false,"memberChanges":[],"memberChangeSettling":false,"notices":[{"kind":"added","name":"Group","member":"+1","atMs":"4"}]},"reactionSupport":"native","reactionGatewayId":"g"}"#
         );
         assert_eq!(
             serde_json::to_string(&HistoryPage {
@@ -218,11 +224,14 @@ mod conversation_contract_goldens {
                 member_revision: "0".into(),
                 can_create: false,
                 create_needs_confirmation: false,
+                can_change_members: false,
+                member_changes: vec![],
+                member_change_settling: false,
                 notices: vec![],
             };
             assert_eq!(
                 serde_json::to_value(group).unwrap(),
-                json!({"members":[],"state":expected,"memberRevision":"0","canCreate":false,"createNeedsConfirmation":false,"notices":[]})
+                json!({"members":[],"state":expected,"memberRevision":"0","canCreate":false,"createNeedsConfirmation":false,"canChangeMembers":false,"memberChanges":[],"memberChangeSettling":false,"notices":[]})
             );
         }
         for (kind, expected) in [
@@ -691,10 +700,13 @@ pub struct ConversationView {
     /// Draft flags are authoritative host metadata; do not infer them from an unloaded message list.
     #[serde(default)]
     pub recipientless_draft: bool,
-    /// This row exists only for local compose state and has no established history.
+    /// This draft row has no stored message history.
     /// Draft flags are authoritative host metadata; do not infer them from an unloaded message list.
     #[serde(default)]
     pub draft_only: bool,
+    /// The draft has an active recipient compose intent, even when history exists.
+    #[serde(default)]
+    pub compose_intent: bool,
     pub pinned: bool,
     /// Effective folder from core: an archived conversation reads as `inbox` once a newer message arrives.
     #[ts(as = "ConversationFolderDto")]
@@ -1789,6 +1801,7 @@ mod tests {
             participants: None,
             recipientless_draft: false,
             draft_only: false,
+            compose_intent: false,
             pinned: true,
             folder: ConversationFolder::Archived,
             folder_reason: Some(ConversationFolderReason::Marked),

@@ -6,6 +6,123 @@ use crate::{
 use rusqlite::TransactionBehavior;
 
 impl Client {
+    /// Opens the recipient rail's intent on an established conversation.
+    pub fn begin_compose_intent(
+        &self,
+        conversation_id: ConversationId,
+        recipients: Vec<String>,
+    ) -> Result<ComposeDraft, Error> {
+        if recipients.is_empty() || recipients.len() > crate::MAX_DRAFT_RECIPIENTS {
+            return Err(Error::InvalidRequest("draft requires 1 to 20 recipients"));
+        }
+        recipients
+            .iter()
+            .try_for_each(|address| require_address(address))?;
+        let mut store = self.lock()?;
+        let draft_key = store.active_epoch.and_then(|epoch| {
+            store
+                .keys
+                .get(&epoch)
+                .and_then(|keys| keys.draft.clone())
+                .map(|key| (epoch, key))
+        });
+        let vault_id = store.config.vault_id;
+        let tx = store
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !has_messages(&tx, conversation_id, None)? {
+            return Err(Error::InvalidRequest("conversation has no messages"));
+        }
+        let existing = load_compose_draft(&tx, "conversation_id", &conversation_id.to_string())?;
+        let (previous, mut draft) = if let Some(existing) = existing {
+            let draft = establish_addressed_intent(&tx, existing.clone(), recipients)?;
+            if draft.revision == existing.revision {
+                return Ok(draft);
+            }
+            (existing, draft)
+        } else {
+            let draft = insert_initial_draft(
+                &tx,
+                conversation_id,
+                ComposeDraftUpdate {
+                    recipients,
+                    ..Default::default()
+                },
+            )?;
+            (blank_draft(&draft), draft)
+        };
+        if let Some((epoch, key)) = draft_key {
+            draft =
+                crate::draft_sync::record_local_save(&tx, &previous, draft, vault_id, epoch, &key)?;
+        }
+        tx.commit()?;
+        Ok(draft)
+    }
+
+    /// Ends the intent, optionally returning a history-less draft to its origin.
+    pub fn end_compose_intent(
+        &self,
+        draft_id: DraftId,
+        expected_revision: u64,
+        return_to: Option<ConversationId>,
+    ) -> Result<ComposeDraft, Error> {
+        let mut store = self.lock()?;
+        let draft_key = store.active_epoch.and_then(|epoch| {
+            store
+                .keys
+                .get(&epoch)
+                .and_then(|keys| keys.draft.clone())
+                .map(|key| (epoch, key))
+        });
+        let vault_id = store.config.vault_id;
+        let tx = store
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(current) = load_compose_draft(&tx, "draft_id", &draft_id.to_string())? else {
+            return Err(crate::unavailable_draft_error(&tx, draft_id)?);
+        };
+        if current.revision != expected_revision {
+            return Err(Error::StaleDraft {
+                current_revision: current.revision,
+            });
+        }
+        let source_has_messages = has_messages(&tx, current.conversation_id, None)?;
+        let (previous, mut draft) = if let Some(origin) = return_to {
+            if source_has_messages || !has_messages(&tx, origin, Some(current.conversation_id))? {
+                return Err(Error::InvalidRequest("invalid return conversation"));
+            }
+            let update = ComposeDraftUpdate {
+                text: current.text.clone(),
+                recipients: Vec::new(),
+                attachment_ids: current.attachment_ids.clone(),
+                route: current.route.clone(),
+                group_name: None,
+            };
+            let (draft, previous) = crate::move_compose_draft(&tx, current, update, origin, false)?;
+            crate::draft_sync::queue_discard_if_synced(&tx, draft_id)?;
+            (previous, draft)
+        } else {
+            if !source_has_messages {
+                return Err(Error::InvalidRequest("conversation has no messages"));
+            }
+            if !is_draft_only(&tx, draft_id)? {
+                return Ok(current);
+            }
+            tx.execute(
+                "UPDATE compose_drafts SET draft_only=0 WHERE draft_id=?",
+                params![draft_id.to_string()],
+            )?;
+            tx.commit()?;
+            return Ok(current);
+        };
+        if let Some((epoch, key)) = draft_key {
+            draft =
+                crate::draft_sync::record_local_save(&tx, &previous, draft, vault_id, epoch, &key)?;
+        }
+        tx.commit()?;
+        Ok(draft)
+    }
+
     /// Atomically opens or saves an initial compose draft without exposing a temporary blank row.
     pub fn save_new_compose_draft(
         &self,
@@ -50,6 +167,30 @@ impl Client {
         tx.commit()?;
         Ok(draft)
     }
+}
+
+fn has_messages(
+    conn: &rusqlite::Connection,
+    conversation_id: ConversationId,
+    allowed_forward: Option<ConversationId>,
+) -> Result<bool, Error> {
+    let merged: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM conversation_merges WHERE source_id=?)",
+        params![conversation_id.to_string()],
+        |row| row.get(0),
+    )?;
+    let forward = crate::redirect_target(conn, conversation_id.to_string(), false)?;
+    if merged
+        || forward.is_some_and(|target| Some(target) != allowed_forward.map(|id| id.to_string()))
+    {
+        return Err(Error::InvalidRequest("conversation has been redirected"));
+    }
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE effective_conversation_id=?)",
+        params![conversation_id.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(Into::into)
 }
 
 fn save_recipientless_draft(

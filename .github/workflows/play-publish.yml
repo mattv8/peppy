@@ -71,7 +71,7 @@ jobs:
           fi
           case "$TRACK" in
             internal) status=completed ;;
-            alpha) status=draft ;;
+            alpha) status=completed ;;
             *) echo "unsupported Play track: $TRACK" >&2; exit 1 ;;
           esac
           {

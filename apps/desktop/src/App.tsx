@@ -1,6 +1,7 @@
 import { UPDATE_SEND_FAILURE, UPDATE_SEND_REASON, UPDATE_STATUS_TERM } from "@peppy/desktop-ui";
 import { UPDATE_PAUSED_DESCRIPTION } from "@peppy/desktop-ui";
 import { COMPOSER_TEXTAREA_ID, ReplyChip } from "@peppy/desktop-ui";
+import { ActionMenu } from "@peppy/desktop-ui";
 import { isWritesPaused, useDelayedWritesPaused } from "./shell/updatePaused";
 import {
   Component,
@@ -186,6 +187,8 @@ import { useTypingDisplay } from "./typing/useTypingDisplay";
 import { useTypingSender } from "./typing/useTypingSender";
 import { peppyCopy } from "./generated/peppyCopy";
 import { GroupDetailsDialog } from "./group/GroupDetailsDialog";
+import type { SettlingMember } from "./group/memberChangeRows";
+import type { MemberChangeRequest, MemberChangeResult } from "./group/memberChangeTypes";
 import { GroupNameField } from "./group/GroupNameField";
 import { groupComposerStatusItems } from "./group/groupComposerStatus";
 import { composerStatusItems } from "./composer/composerStatusModel";
@@ -193,7 +196,7 @@ import { GroupNotice } from "./group/GroupNotice";
 import { groupNoticeItems } from "./group/groupNotices";
 import { interleaveGroupNotices } from "./group/groupTimeline";
 import { normalizeGroupName } from "./group/groupName";
-import { groupTypingLabel } from "./group/groupCopy";
+import { fillCopy, groupTypingLabel } from "./group/groupCopy";
 import { groupSubtitle, groupTitle } from "./group/groupTitle";
 import { type GroupComposerNotice, groupAllowsTypingSend, groupComposerNotice, groupIsReadOnly, groupMembers, groupNoticeState } from "./group/groupState";
 import { accentAttribute } from "./shell/accent-color";
@@ -292,7 +295,7 @@ export function cancellationDisplayState(authoritative: CancellationState | unde
   if (local === "too-late" || local === "unknown" || (local === "failed" && authoritative !== "requested")) return local;
   return authoritative && authoritative !== "none" ? authoritative : local;
 }
-type DraftNoticeState = { key: string; event: DraftNoticeEvent | "stale-send" | "send-failed" | "loading"; sequence: number; detail?: string; persistent?: boolean };
+type DraftNoticeState = { key: string; event: DraftNoticeEvent | "stale-send" | "send-failed" | "loading" | "returned" | "close-review"; sequence: number; detail?: string; persistent?: boolean };
 type FocusIntent = {
   origin: HTMLElement;
   userMovedFocus: boolean;
@@ -978,6 +981,28 @@ function PendingSendRow({ pending, message, attachmentViews, onOpenExternal }: {
 
 /** A recipient-stage compose that follows its draft across moves; `key` is the draft's current slot key. */
 type ComposeSession = { id: number; key: string };
+/** What closed the recipient rail: its close control or Escape, or the header button's second click. */
+type RailCloseTrigger = "control" | "header";
+/** A rail close whose host end succeeded. It finishes on the refreshed snapshot once that no longer reports the intent; `refusal` is shown if it does not. */
+type RailClosePending = { conversationId: string; sessionId: number | undefined; focus: "header" | "composer"; announcement: string; refusal: string; returnedName?: string };
+/** The rail's live announcement: `sequence` changes on every announcement, so a repeated line replaces its node. */
+type RailAnnouncement = { text: string; sequence: number };
+function RailAnnouncer({ announcement }: { announcement: RailAnnouncement }) {
+  return <p id="recipient-panel-announcer" className="sr-only" role="status">
+    {announcement.text && <span key={announcement.sequence}>{announcement.text}</span>}
+  </p>;
+}
+
+/** Whether a group conversation can take the add-people button: a group with history that is not withdrawn and not a network conversation. Its state is not limited to live or paused: unlinked and proving groups pass too, and the send path decides what they can do. */
+const headerAddPeopleAvailable = (conversation?: Pick<ConversationView, "group" | "draftOnly" | "source">) =>
+  Boolean(conversation?.group && !conversation.draftOnly && !conversation.source && conversation.group.state !== "withdrawn");
+/** Which notice a reviewed close shows, and on which conversation. A keyed review names its conversation (a return returns the review to the origin); a keyless review is a refusal before any host call, so it stays on the slot. */
+export function reviewedCloseNotice(key: string | undefined, returnTo: string | undefined, slotKey: string): { key: string; event: "returned" | "close-review" } {
+  if (key === undefined) return { key: slotKey, event: "close-review" };
+  return { key, event: returnTo !== undefined && key === returnTo ? "returned" : "close-review" };
+}
+/** Whether two recipient lists hold the same people, ignoring order. */
+const sameRecipients = (left: string[], right: string[]) => left.length === right.length && left.every((id) => right.includes(id));
 /** Waits before the recipient-stage status shows, so quick history loads stay quiet. */
 const HISTORY_STATUS_DELAY_MS = 250;
 /** How long the reveal marker remains on the current list. */
@@ -2241,6 +2266,8 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   const [actionNotice, setActionNotice] = useState<ActionNotice>();
   const [refreshNotice, setRefreshNotice] = useState("");
   const [composerFeedback, setComposerFeedback] = useState<ComposerFeedback>();
+  /** A refused close's explanation. It has its own slot, so clearing it never touches a send review. */
+  const [closeRefusal, setCloseRefusal] = useState<{ key: string; message: string }>();
   const [draftNotice, setDraftNotice] = useState<DraftNoticeState>();
   const [draftSubscriptionError, setDraftSubscriptionError] = useState<string>();
   const draftNoticeSequence = useRef(0);
@@ -2374,6 +2401,16 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   const [composeSession, setComposeSession] = useState<ComposeSession | null>(null);
   const composeSessionRef = useRef<ComposeSession | null>(null);
   const composeSessionCounter = useRef(0);
+  /** Set when the rail was opened from `#header-add-people`; `originId` is the group it was opened on. */
+  const [addPeopleSession, setAddPeopleSession] = useState<{ sessionId: number; originId: string } | null>(null);
+  const [railClosePending, setRailClosePending] = useState<RailClosePending | null>(null);
+  const railClosingRef = useRef(false);
+  const railFocusRequestedRef = useRef(false);
+  const addPeopleStartingRef = useRef(false);
+  /** A rail close requested while the destination is still settling; it runs once the destination settles. */
+  const queuedRailCloseRef = useRef<RailCloseTrigger | null>(null);
+  const [railAnnouncement, setRailAnnouncement] = useState<RailAnnouncement>({ text: "", sequence: 0 });
+  const recipientInputRef = useRef<HTMLInputElement>(null);
   const [latestCommitUnsettled, setLatestCommitUnsettled] = useState(false);
   const latestCommitUnsettledRef = useRef(false);
   const commitGenerationRef = useRef(0);
@@ -2398,6 +2435,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     composeSessionRef.current = session;
     setComposeSession(session);
     resetComposeHistory();
+    return session;
   };
   const followComposeSession = (key: string) => {
     const session = composeSessionRef.current;
@@ -2410,11 +2448,22 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   const endComposeSession = () => {
     composeSessionRef.current = null;
     setComposeSession(null);
+    setAddPeopleSession(null);
+    setRailClosePending(null);
+    queuedRailCloseRef.current = null;
     resetComposeHistory();
   };
-  const [groupDetailsOpen, setGroupDetailsOpen] = useState(false);
+  /* The conversation key the details dialog was opened for. The dialog is open only while that key is selected. */
+  const [groupDetailsKey, setGroupDetailsKey] = useState<string | null>(null);
   const [groupNotice, setGroupNotice] = useState<GroupComposerNotice | null>(null);
   const groupDetailsButtonRef = useRef<HTMLButtonElement>(null);
+  /** The details dialog was opened from the add-people menu: it focuses the add field and returns focus to the header button. */
+  const [groupDetailsFromAdd, setGroupDetailsFromAdd] = useState(false);
+  const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const [addMenuFocusLast, setAddMenuFocusLast] = useState(false);
+  const addPeopleButtonRef = useRef<HTMLButtonElement>(null);
+  /** The member change whose roster update is settling: "Updating…" names it after its request has gone. */
+  const [memberSettling, setMemberSettling] = useState<(SettlingMember & { conversationId: string }) | null>(null);
   const [deleteConfirmationId, setDeleteConfirmationId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [pendingPinId, setPendingPinId] = useState<string | null>(null);
@@ -2554,6 +2603,8 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
             "stale-send": 1,
             "send-failed": 2,
             moved: 3,
+            returned: 3,
+            "close-review": 3,
             "remote-update": 4,
             replaced: 4,
             saved: 5,
@@ -2701,6 +2752,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       saved: 2000,
       "remote-update": 4000,
       moved: 5000,
+      returned: 5000,
       replaced: 6000,
     };
     const durationMs = durations[draftNotice.event];
@@ -2967,6 +3019,13 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     setActionNotice(message ? { message, severity, persistent } : undefined);
   const setComposerNotice = (key: string, message: string, severity: ComposerFeedback["severity"] = "error", kind?: ComposerFeedback["kind"]) =>
     setComposerFeedback(message ? { key, message, severity, kind } : undefined);
+  /** A refused close, shown in its own slot. */
+  const refuseClose = (key: string, message: string) => setCloseRefusal({ key, message });
+  /** Clears what a close put on screen for a key: its refusal and its keyless review line. A real send review is never cleared here. */
+  const clearCloseNotices = (key: string) => {
+    setCloseRefusal((current) => current?.key === key ? undefined : current);
+    setDraftNotice((current) => current?.key === key && current.event === "close-review" ? undefined : current);
+  };
   const reportRefresh = (prefix: string) => (error: unknown) =>
     setRefreshNotice(`${prefix}${errorText(error)}`);
   const reportAction = (prefix: string) => (error: unknown) => {
@@ -4268,7 +4327,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   const legacyNewConversation = Boolean(slotKey) && (
     isLocalDraftKey(slotKey) ||
     (newComposeKey !== null && store.resolve(newComposeKey) === slotKey) ||
-    active?.draftOnly === true
+    active?.composeIntent === true
   );
   const isNewConversation = legacyNewConversation || Boolean(slotKey && composeSession && store.resolve(composeSession.key) === slotKey);
   const composeSessionIdentity = composeSession ? `compose-${composeSession.id}` : undefined;
@@ -4350,6 +4409,277 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     direct: !isGroup,
   });
 
+  /* Add-people session: opened by `#header-add-people`. Its origin, not the destination row, drives the header and the close. */
+  const addPeopleActive = Boolean(addPeopleSession && composeSession?.id === addPeopleSession.sessionId);
+  const addPeopleOrigin = addPeopleActive ? snapshot?.conversations.find((conversation) => conversation.id === addPeopleSession?.originId) : undefined;
+  const addPeopleChipsMatchOrigin = sameRecipients(content.recipientIds, addPeopleOrigin ? groupMembers(addPeopleOrigin) : []);
+  const addPeopleDestination: "start" | "new" | "existing" | undefined = !addPeopleActive ? undefined
+    : addPeopleChipsMatchOrigin ? "start" : active && !active.draftOnly ? "existing" : "new";
+  const addPeopleHint = addPeopleDestination && {
+    start: peppyCopy.group_add_people_hint_start,
+    new: peppyCopy.group_add_people_hint_new,
+    existing: peppyCopy.group_add_people_hint_existing,
+  }[addPeopleDestination];
+  const railClosable = addPeopleActive || Boolean(active?.composeIntent && !active.draftOnly);
+  const addPeopleAnnouncement = (destination: "start" | "new" | "existing") => {
+    if (destination === "existing") return peppyCopy.group_add_people_announce_existing;
+    if (destination === "start") return fillCopy(peppyCopy.group_add_people_announce_back, { name: addPeopleOriginName });
+    const names = content.recipientIds.map((id) => displayAddressName(id, resolution));
+    const listed = names.length > 3
+      ? fillCopy(peppyCopy.group_send_members_more, { names: names.slice(0, 3).join(", "), count: names.length - 3 })
+      : names.join(", ");
+    return fillCopy(peppyCopy.group_add_people_announce_new, { names: listed });
+  };
+  /* Every announcement gets a new sequence, so a repeated line is a new node in the live region (see RailAnnouncer). */
+  const announceRail = (text: string) => setRailAnnouncement(previous => ({ text, sequence: previous.sequence + 1 }));
+  /* A refused close explains only the conversation and rail it refused: leaving that conversation, or the rail going away, drops the explanation. */
+  useEffect(() => {
+    setCloseRefusal(undefined);
+  }, [slotKey]);
+  useEffect(() => {
+    if (!railClosable) setCloseRefusal(undefined);
+  }, [railClosable]);
+  /** A pending close still applies only while its compose session and conversation are the ones on screen. */
+  const railCloseCurrent = (pending: RailClosePending) => composeSessionRef.current?.id === pending.sessionId && selectedRef.current === pending.conversationId;
+  const announcedDestinationRef = useRef<{ sessionId?: number; destination?: string }>({});
+  useEffect(() => {
+    if (!addPeopleActive || !addPeopleSession || historyHidden || !addPeopleDestination) return;
+    const announced = announcedDestinationRef.current;
+    announcedDestinationRef.current = { sessionId: addPeopleSession.sessionId, destination: addPeopleDestination };
+    /* A close or return in flight announces its own result, so the destination change it causes stays quiet. */
+    if (railClosingRef.current || announced.sessionId !== addPeopleSession.sessionId || announced.destination === addPeopleDestination) return;
+    announceRail(addPeopleAnnouncement(addPeopleDestination));
+  }, [addPeopleActive, addPeopleSession?.sessionId, addPeopleDestination, historyHidden]);
+  /* Leaving an add-people session by changing the conversation (any user navigation) ends its intent on a conversation with history, so the rail does not reappear on return.
+     The session's own re-key keeps the selection on its conversation, so it is not a leave. */
+  const addPeopleConversationRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (addPeopleActive) {
+      addPeopleConversationRef.current = slotKey;
+      return;
+    }
+    const left = addPeopleConversationRef.current;
+    addPeopleConversationRef.current = undefined;
+    if (!left || left === slotKey) return;
+    const row = snapshot?.conversations.find((conversation) => conversation.id === left);
+    if (row?.composeIntent && !row.draftOnly) void store.endComposeIntent(left);
+  }, [addPeopleActive, slotKey]);
+  /* The rail remounts when its session begins, so the input is focused after that commit. */
+  useEffect(() => {
+    if (!addPeopleSession || !railFocusRequestedRef.current) return;
+    railFocusRequestedRef.current = false;
+    recipientInputRef.current?.focus();
+  }, [addPeopleSession?.sessionId]);
+  /* A close requested while the destination settles runs once it has settled. */
+  useEffect(() => {
+    const trigger = queuedRailCloseRef.current;
+    if (!trigger || historyHidden) return;
+    queuedRailCloseRef.current = null;
+    void closeRecipientPanel(trigger);
+  }, [historyHidden]);
+  /* The pending close is set after its refresh, so this runs on the refreshed snapshot. A close that no longer applies is dropped silently. */
+  useEffect(() => {
+    if (!railClosePending) return;
+    if (!railCloseCurrent(railClosePending)) {
+      setRailClosePending(null);
+      return;
+    }
+    /* The host still reports the intent: the rail stays, and the user is told why. A close can be repeated. */
+    if (snapshot?.conversations.find((conversation) => conversation.id === railClosePending.conversationId)?.composeIntent) {
+      setRailClosePending(null);
+      refuseClose(railClosePending.conversationId, railClosePending.refusal);
+      return;
+    }
+    endComposeSession();
+    setNewComposeKey(null);
+    announceRail(railClosePending.announcement);
+    /* A successful close clears what an earlier attempt put on screen for this conversation. */
+    clearCloseNotices(railClosePending.conversationId);
+    /* A return that went through tells the user where the message is. It is not persistent: it times out like the other quiet notices. */
+    if (railClosePending.returnedName) {
+      draftNoticeSequence.current += 1;
+      setDraftNotice({ key: railClosePending.conversationId, event: "returned", detail: railClosePending.returnedName, sequence: draftNoticeSequence.current });
+    }
+    /* The header button is still in the DOM until this effect's render commits, so the fallback asks whether it will remain for the target. */
+    const targetRow = snapshot?.conversations.find((conversation) => conversation.id === railClosePending.conversationId);
+    const headerRemains = headerAddPeopleAvailable(targetRow);
+    const focusTarget = railClosePending.focus === "header" && headerRemains ? document.getElementById("header-add-people") : document.getElementById("composer-textarea");
+    focusTarget?.focus();
+  }, [snapshot, railClosePending]);
+
+  /**
+   * Ends the rail's intent. Under an add-people session whose destination has no history, the draft returns to the origin;
+   * otherwise it ends where the chips now point. A close made while the destination settles waits for it.
+   */
+  const [railDiscardSignal, setRailDiscardSignal] = useState(0);
+  const closeRecipientPanel = async (trigger: RailCloseTrigger = "control") => {
+    if (!slotKey || !railClosable || railClosePending || railClosingRef.current) return;
+    // A close discards the rail's uncommitted number, whichever control started it; it is set before any await or focus move.
+    setRailDiscardSignal((count) => count + 1);
+    const sessionId = composeSessionRef.current?.id;
+    const originId = addPeopleActive ? addPeopleSession?.originId : undefined;
+    const returnTo = originId && originId !== slotKey && active?.draftOnly ? originId : undefined;
+    /* The conversation the host ends up on: the origin after a return, otherwise this one. A return re-keys, so the source ID is dead afterwards. */
+    const target = returnTo ?? slotKey;
+    const focus = trigger === "header" || returnTo ? "header" : "composer";
+    const announcement = returnTo ? fillCopy(peppyCopy.group_add_people_announce_returned, { name: addPeopleOriginName }) : peppyCopy.recipient_panel_closed;
+    const refusal = returnTo ? fillCopy(peppyCopy.group_add_people_close_refused, { name: addPeopleOriginName }) : peppyCopy.recipient_panel_close_refused;
+    /* A close ignored while a send is in flight says why, in the same words as a refused close, and can be repeated once the send settles. */
+    if (sendingRef.current) {
+      refuseClose(slotKey, refusal);
+      return;
+    }
+    if (historyHidden) {
+      queuedRailCloseRef.current = trigger;
+      return;
+    }
+    /* A new attempt replaces what an earlier attempt explained. */
+    clearCloseNotices(slotKey);
+    railClosingRef.current = true;
+    try {
+      const outcome = await store.endComposeIntent(slotKey, returnTo);
+      if (!mountedRef.current) return;
+      if (!outcome.ok && outcome.reviewRequired) {
+        /* A review with no key comes from before any host call: nothing moved, so the rail, the session and the text stay.
+           The neutral review line is shown for this slot and its sequence is recorded, so the notice effect acknowledges it and a second close proceeds. */
+        if (outcome.key === undefined) {
+          const notice = reviewedCloseNotice(undefined, returnTo, slotKey);
+          draftNoticeSequence.current += 1;
+          reviewNoticeSequenceRef.current = draftNoticeSequence.current;
+          setDraftNotice({ key: notice.key, event: notice.event, sequence: draftNoticeSequence.current, persistent: true });
+          return;
+        }
+        /* A keyed review: the host acted and the store kept the text for review on the conversation it names. The session ends there,
+           and the review notice is keyed to that conversation. The sequence is not recorded, so the notice effect does not release it. */
+        const notice = reviewedCloseNotice(store.resolve(outcome.key), returnTo, slotKey);
+        const stillSession = composeSessionRef.current?.id === sessionId;
+        if (stillSession) {
+          endComposeSession();
+          setNewComposeKey(null);
+          if (notice.key !== selectedRef.current) choose(notice.key);
+          clearCloseNotices(notice.key);
+          draftNoticeSequence.current += 1;
+          setDraftNotice({ key: notice.key, event: notice.event, detail: notice.event === "returned" ? addPeopleOriginName : undefined, sequence: draftNoticeSequence.current, persistent: true });
+        }
+        /* After the user has left, an explicit refresh of the review's conversation would replace the active conversation: refresh the current state instead. */
+        void (stillSession ? refresh(notice.key) : refresh()).catch(reportRefresh(""));
+        return;
+      }
+      if (!outcome.ok) {
+        /* Refused before the host call (the origin is busy or under review): the rail stays, the text stays, and the user is told why. */
+        refuseClose(slotKey, refusal);
+        void refresh().catch(reportRefresh(""));
+        return;
+      }
+      const stillCurrent = () => composeSessionRef.current?.id === sessionId && selectedRef.current === target;
+      if (!stillCurrent()) return;
+      await refresh(target);
+      if (mountedRef.current && stillCurrent()) setRailClosePending({ conversationId: target, sessionId, focus, announcement, refusal, returnedName: returnTo ? addPeopleOriginName : undefined });
+    } catch (error) {
+      reportRefresh("")(error);
+    } finally {
+      railClosingRef.current = false;
+    }
+  };
+  /** Opens the add-people session on this group: its members become the draft's recipients and the rail opens on them. */
+  const startAddPeopleSession = async () => {
+    if (!active || !slotKey || addPeopleStartingRef.current) return;
+    const originKey = slotKey;
+    addPeopleStartingRef.current = true;
+    try {
+      const outcome = await store.beginComposeIntent(originKey, groupMembers(active));
+      if (!mountedRef.current) return;
+      if (!outcome.ok) {
+        setNotice(outcome.error);
+        return;
+      }
+      // An abandoned begin ends its intent once, on whichever side of the refresh below the user has left the origin.
+      const endAbandonedIntent = async () => {
+        if (outcome.identity !== undefined) await store.endComposeIntent(originKey, undefined, outcome.identity);
+      };
+      if (selectedRef.current !== originKey) {
+        // The end lands before the refresh: a snapshot taken first would still show the origin's row with its intent.
+        await endAbandonedIntent();
+        await refresh().catch(reportRefresh(""));
+        return;
+      }
+      await refresh().catch(reportRefresh(""));
+      if (selectedRef.current !== originKey) {
+        // The user left while the origin refreshed: the intent ends now, then the conversation they are on is refreshed.
+        await endAbandonedIntent();
+        await refresh().catch(reportRefresh(""));
+        return;
+      }
+      /* The user may have moved on, or the app locked, while the intent was being opened: no session opens then. */
+      if (!mountedRef.current || selectedRef.current !== originKey || appLockRef.current?.locked || snapshotRef.current?.encryption.state !== "unlocked") return;
+      const session = beginComposeSession(originKey);
+      railFocusRequestedRef.current = true;
+      setAddPeopleSession({ sessionId: session.id, originId: originKey });
+    } finally {
+      addPeopleStartingRef.current = false;
+    }
+  };
+  /** The header button's click: closes an open session, otherwise starts one. */
+  const activateAddPeopleButton = () => {
+    if (addPeopleActive) void closeRecipientPanel("header");
+    else void startAddPeopleSession();
+  };
+  /* `#header-add-people` shows for a group during a session whatever the destination, and for a live group otherwise. */
+  const headerGroupAddable = headerAddPeopleAvailable(active) && !headPanel && !revoked;
+  const addPeopleShown = addPeopleActive || headerGroupAddable;
+  const addPeopleLocked = !snapshot || snapshot.encryption.state === "locked" || Boolean(appLock?.locked);
+  /* A capable group's header button opens a menu; a session keeps the rail toggle. */
+  const addMenuMode = headerGroupAddable && Boolean(active?.group?.canChangeMembers) && !addPeopleActive;
+  const groupMemberChanges = active?.group?.memberChanges ?? [];
+  /* Send waits while this device has a change to the active group in flight, or its roster update is still settling. */
+  const memberSendHold = Boolean(active?.group && (active.group.memberChangeSettling || groupMemberChanges.some(change => change.state === "sending")));
+  /* The owning phone is certain only when the account has one phone. The gateway list has one entry per SIM, so phones are counted by id; the rcs status is per phone (gatewayId), so the health read is the phone's. With two or more phones, no pre-check: the draft's route is not the owner, and a request to an unreachable owner ends as not_done. */
+  const phoneIds = new Set(snapshot?.gateways.map(gateway => gateway.id));
+  const soleGatewayId = phoneIds.size === 1 ? [...phoneIds][0] : undefined;
+  const soleGatewayStatus = soleGatewayId ? snapshot?.rcsStatus?.gateways.find(gateway => gateway.gatewayId === soleGatewayId) : undefined;
+  const groupLinkUnhealthy = soleGatewayStatus !== undefined && !(soleGatewayStatus.state === "linked" && soleGatewayStatus.current && soleGatewayStatus.healthy);
+  const settlingMember = memberSettling && memberSettling.conversationId === active?.id ? { member: memberSettling.member, action: memberSettling.action } : undefined;
+  useEffect(() => {
+    const sending = active?.group?.memberChanges.find(change => change.state === "sending");
+    if (active && sending) setMemberSettling({ conversationId: active.id, member: sending.member, action: sending.action });
+  }, [active?.id, active?.group?.memberChanges]);
+  const openGroupDetails = (fromAdd: boolean) => {
+    setGroupDetailsFromAdd(fromAdd);
+    setGroupDetailsKey(slotKey ?? null);
+  };
+  /* The roster refresh is awaited before the answer returns, so the dialog's pending state covers the snapshot that carries the change. A rejected call still refreshes, then rethrows. */
+  const requestGroupMemberChange = async (conversationId: string, request: MemberChangeRequest): Promise<MemberChangeResult> => {
+    try {
+      const result = await bridge.request_group_member_change({ conversationId, ...request });
+      if (result.accepted) setMemberSettling({ conversationId, member: request.member, action: request.action });
+      return result;
+    } finally {
+      // A completion refreshes the selection as it is when this refresh starts: a refresh for a conversation the user has left would load it over the current one.
+      await refresh().catch(reportRefresh(""));
+    }
+  };
+  /* A failed dismiss keeps the row and shows nothing: the refresh reports what the snapshot now says. */
+  const dismissGroupMemberChange = (requestId: string) => {
+    return bridge.dismiss_group_member_change(requestId).catch(() => undefined).then(() => refresh()).catch(reportRefresh(""));
+  };
+
+  /* A session never survives a lock: a lock that lands while the intent is being set ends it. */
+  useEffect(() => {
+    if (addPeopleSession && addPeopleLocked) endComposeSession();
+  }, [addPeopleSession, addPeopleLocked]);
+  const addPeopleReason = isWritesPaused(snapshot)
+    ? { text: UPDATE_PAUSED_DESCRIPTION, describedBy: "update-paused-description" }
+    : addPeopleActive || !active ? undefined
+      : active.group?.state === "paused" ? { text: peppyCopy.group_notice_paused, describedBy: "header-add-people-reason" }
+        : groupMembers(active).length === 0 ? { text: peppyCopy.group_details_members_empty, describedBy: "header-add-people-reason" }
+          : undefined;
+  /* The details dialog is for one conversation, in the unlocked session: moving to another conversation, re-keying, or locking closes it for good. */
+  const groupDetailsOpen = groupDetailsKey !== null && groupDetailsKey === slotKey && Boolean(active?.group) && !addPeopleLocked;
+  // A row that stops being a group, or is re-keyed or locked, takes its dialog with it: a group projection that comes back does not reopen it.
+  useEffect(() => { setGroupDetailsKey(null); }, [slotKey, addPeopleLocked, Boolean(active?.group)]);
+  /* The add-people menu belongs to the conversation it opened on, and closes when writes pause. */
+  useEffect(() => { setAddMenuOpen(false); }, [active?.id]);
+  useEffect(() => { if (addPeopleReason) setAddMenuOpen(false); }, [addPeopleReason?.text]);
   const edit = (patch: Partial<DraftContent>) => {
     if (!slotKey || deletingId === slotKey || resolvingDraftConflict) return;
     autoAcknowledgeDraftSyncNotice();
@@ -4719,7 +5049,8 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   };
 
   const send = async (options: GroupSendOptions = {}) => {
-    if (sendingRef.current || !slotKey || groupLeft || effectivePendingRecipient || (!active && !legacyNewConversation)) return;
+    // A change to the group is in flight or settling: a message would be queued against the old roster, from any send path.
+    if (sendingRef.current || !slotKey || groupLeft || effectivePendingRecipient || memberSendHold || (!active && !legacyNewConversation)) return;
     if (isWritesPaused(snapshotRef.current)) {
       setComposerNotice(slotKey, UPDATE_SEND_FAILURE, "warning");
       return;
@@ -4731,8 +5062,12 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     const sendComposeKey = newComposeKey;
     // The reply shown when Send was pressed, if it was chosen for this draft. Captured before the flush, so a merge during the flush cannot change it.
     const reply = active && replyBelongsTo(replyTargets[active.id], store.identityOf(slotKey)) ? replyTargets[active.id] : undefined;
-    const clickConversationId = active?.id;
-    const clickGroup = active?.group;
+    // The roster the user saw: the caller's reviewed revision, else the members-changed notice's, else the row on screen now.
+    // Read here, before the flush, and never again: a roster that lands during the flush must not become the user's proof.
+    const sendConversationId = active?.id;
+    const sendRevision = options.expectedMemberRevision
+      ?? (groupNotice?.kind === "members-changed" && groupNotice.key === slotKey ? groupNotice.memberRevision : undefined)
+      ?? active?.group?.memberRevision;
     sendingRef.current = true;
     const inFlightSend = createInFlightSend();
     inFlightSendRef.current = inFlightSend;
@@ -4796,11 +5131,13 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       const sendContent = { ...current.content, recipientIds: [...current.content.recipientIds], attachmentIds: [...current.content.attachmentIds] };
       if (isWritesPaused(snapshotRef.current))
         return setComposerNotice(current.key, UPDATE_SEND_FAILURE, "warning");
-      const groupSend = sendContent.recipientIds.length > 1 || (latestConversation?.participants?.length ?? 0) > 1 || (latestConversation?.group?.members?.length ?? 0) > 1 || (clickGroup?.members?.length ?? 0) > 1;
-      // Use the click-time revision only for the same conversation; otherwise use the resolved one.
-      const reviewedRevision = groupNotice?.kind === "members-changed" && groupNotice.key === current.key ? groupNotice.memberRevision : undefined;
-      const conversationRevision = clickConversationId && clickConversationId === latestConversation?.id ? clickGroup?.memberRevision : latestConversation?.group?.memberRevision;
-      const expectedMemberRevision = groupSend ? options.expectedMemberRevision ?? reviewedRevision ?? conversationRevision : undefined;
+      // A group projection makes the send a group send even when the row carries no MMS participants (an RCS-only group).
+      const groupSend = sendContent.recipientIds.length > 1 || (latestConversation?.participants?.length ?? 0) > 1 || Boolean(latestConversation?.group);
+      // For a newly resolved group, the host proves this roster by comparing the recipients with it.
+      const expectedMemberRevision = groupSend ? current.conversationId === sendConversationId ? sendRevision : latestConversation?.group?.memberRevision : undefined;
+      // A change to this group that began during the flush holds the send too. The draft is still here: nothing was cleared.
+      const heldNow = latestConversation?.group?.memberChangeSettling || latestConversation?.group?.memberChanges.some((change) => change.state === "sending");
+      if (heldNow) return setComposerNotice(current.key, peppyCopy.composer_status_member_change_sending, "warning");
       const sentGeneration = current.generation;
       const sentDraftId = current.id;
       const restoreUnsent = () => {
@@ -4976,6 +5313,8 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       inFlightSend.settle("unsent");
       if (inFlightSendRef.current === inFlightSend) inFlightSendRef.current = null;
       if (pendingSendId) setPendingSends((sends) => sends.filter((pending) => pending.id !== pendingSendId));
+      /* A close that was ignored while this send was in flight is explained by this send, so its explanation ends with the send. */
+      clearCloseNotices(slotKey);
       sendingRef.current = false;
       setSending(false);
     }
@@ -5374,6 +5713,12 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   }, []);
 
   const resolution = useMemo<ContactResolutionMap>(() => ({ ...chosenContacts, ...(snapshot?.contactResolution ?? {}) }), [snapshot?.contactResolution, chosenContacts]);
+  /* The add-people copy names the group the way the header does, so these read after `resolution`. */
+  const addPeopleOriginName = groupTitle({ name: addPeopleOrigin?.group?.name, memberNames: addPeopleOrigin ? groupMembers(addPeopleOrigin).map((part) => displayAddressName(part, resolution)) : [] });
+  const addPeopleHintText = addPeopleHint && fillCopy(addPeopleHint, { name: addPeopleOriginName });
+  const railCloseLabel = addPeopleActive && active?.draftOnly && !addPeopleChipsMatchOrigin
+    ? fillCopy(peppyCopy.group_add_people_close_label, { name: addPeopleOriginName })
+    : peppyCopy.recipient_panel_close_label;
   const typingLabel = groupTypingLabel(typing.participants, (address) => displayAddressName(address, resolution));
   const conversationToneSeed = active ? conversationAvatar({ id: active.id, name: active.name, participants: active.participants, recipientless: active.recipientlessDraft }).seed : "";
   const typingRow = useMemo<TypingRowData | undefined>(() => {
@@ -5974,6 +6319,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     const undoAvailable = store.hasUndo(slotKey);
     if (draftNotice.event === "send-failed") noticeCandidates.push({ kind: "send-failed", detail: draftNotice.detail ?? "Draft updates are unavailable.", sequence: draftNotice.sequence });
     else if (draftNotice.event === "moved") noticeCandidates.push({ kind: "moved", detail: activeDisplay?.name ?? "this conversation", sequence: draftNotice.sequence, undoAvailable, retainedTextAvailable });
+    else if (draftNotice.event === "returned") noticeCandidates.push({ kind: "returned", detail: draftNotice.detail ?? "", sequence: draftNotice.sequence, undoAvailable, retainedTextAvailable });
     else noticeCandidates.push({ kind: draftNotice.event, sequence: draftNotice.sequence, undoAvailable, retainedTextAvailable, errorCode: draftNotice.event === "save-failed" ? slot?.error?.code : undefined });
   } else if (retainedTextAvailable) {
     noticeCandidates.push({ kind: "remote-update", sequence: -1, retainedTextAvailable: true });
@@ -5982,12 +6328,13 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     const feedbackKind = !composerFeedback.kind || composerFeedback.kind === "send-route" ? "send-failed" : composerFeedback.kind;
     noticeCandidates.push({ kind: feedbackKind, detail: composerFeedback.message, sequence: draftNoticeSequence.current + 1 });
   }
+  if (closeRefusal?.key === slotKey) noticeCandidates.push({ kind: "close-refused", detail: closeRefusal.message, sequence: draftNoticeSequence.current + 1 });
   const visibleDraftNotice = selectDraftNotice(noticeCandidates);
   const localSaveState = slotKey ? store.saveState(slotKey) : "idle";
   const hasDraftConflicts = Boolean(activeDraftView?.sync?.conflicts.length);
   const draftSyncLocalSaveState = visibleDraftNotice?.kind === "save-failed" ? "idle" : localSaveState;
   const groupStatusItems = groupComposerStatusItems({
-    creating: sending && legacyNewConversation && content.recipientIds.length > 1,
+    creating: sending && legacyNewConversation && (!active || active.draftOnly) && content.recipientIds.length > 1,
     notice: composerGroupNotice?.kind === "members-changed"
       ? { kind: "members-changed", memberRevision: composerGroupNotice.memberRevision ?? active?.group?.memberRevision ?? "", members: composerGroupNotice.members }
       : composerGroupNotice ? { kind: composerGroupNotice.kind } : null,
@@ -5996,13 +6343,19 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     canResend: active?.group?.state === "live" || active?.group?.state === "paused",
     checking: active?.group?.state === "paused",
     writesPaused: isWritesPaused(snapshot),
+    memberChangeHold: memberSendHold,
+    memberChanges: active?.group ? {
+      unsettled: memberSendHold,
+      failed: groupMemberChanges.flatMap(change => change.state === "sending" ? [] : [{ member: change.member, action: change.action, state: change.state }]),
+    } : undefined,
+    onReviewMembers: !composerConversation && active?.group ? () => openGroupDetails(false) : undefined,
     onResend: () => {
       void send({
         expectedMemberRevision: composerGroupNotice?.kind === "members-changed" ? composerGroupNotice.memberRevision : undefined,
         reviewedMembers: composerGroupNotice?.kind === "members-changed" ? composerGroupNotice.members : undefined,
       });
     },
-    onReview: () => setGroupDetailsOpen(true),
+    onReview: () => openGroupDetails(false),
     onCreateAgain: () => void send({ groupCreateConfirmDuplicate: true }),
     onStartNewMms: () => void startGroupMmsDraft(active ? groupMembers(active) : []),
   }).map(item => effectivePendingRecipient ? {
@@ -6233,13 +6586,13 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       <Composer
         draft={content.text}
         attachments={attachments}
-        sendSupported={Boolean(slotKey) && (Boolean(active) || legacyNewConversation) && draftHydrated && !draftSubscriptionError && !unavailableReason && !sending && !resolvingDraftConflict && !isWritesPaused(snapshot) && features.send && !networkBlock}
+        sendSupported={Boolean(slotKey) && (Boolean(active) || legacyNewConversation) && draftHydrated && !draftSubscriptionError && !unavailableReason && !sending && !resolvingDraftConflict && !isWritesPaused(snapshot) && !memberSendHold && features.send && !networkBlock}
         hideSmsCounter={rcsRoute.current || rcsBlock.kind !== "none"}
         replySlot={replySlot}
         counterPrefix={replyTarget?.quote ? replyCounterPrefix(replyTarget.quote) : undefined}
         onEscapeWhenEmpty={replyTarget && active ? () => cancelReply(replyTarget.selection) : undefined}
         typingSendState={typingSender.state}
-        unavailableReason={isWritesPaused(snapshot) ? UPDATE_SEND_REASON : networkBlock ? networkBlock : resolvingDraftConflict ? "resolving draft conflict…" : sending ? "sending…" : draftSubscriptionError ? "draft updates unavailable; retry setup" : composerReadOnly ? "draft is loading" : composerUnavailableReason}
+        unavailableReason={isWritesPaused(snapshot) ? UPDATE_SEND_REASON : networkBlock ? networkBlock : resolvingDraftConflict ? "resolving draft conflict…" : sending ? "sending…" : memberSendHold ? peppyCopy.composer_status_member_change_sending : draftSubscriptionError ? "draft updates unavailable; retry setup" : composerReadOnly ? "draft is loading" : composerUnavailableReason}
         readOnly={composerReadOnly || resolvingDraftConflict || groupLeft}
         placeholder={composerReadOnly ? "Loading draft…" : active?.source ? networkComposerPlaceholder(title ?? active.name, active.source.label) : undefined}
         onDraftChange={(text) => { typingSender.noteInput(text); edit({ text }); }}
@@ -6359,6 +6712,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   const recipientPanel = isNewConversation ? (
     <RecipientPanel
       key={panelIdentity}
+      discardSignal={railDiscardSignal}
       recipients={content.recipientIds.map((id) => ({
         id,
         label: resolution[id]?.displayName ?? id,
@@ -6375,8 +6729,12 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       onBottomClearanceChange={setRecipientClearance}
       stageStatus={historyStatusVisible ? <BusyIndicator id="message-history-loading" label="Looking for earlier messages…" /> : undefined}
       bottomOffset={8}
-      hint="Separate numbers with commas. SMS goes to one recipient; group messages need an MMS-capable route."
-      nameField={<GroupNameField value={content.groupName ?? ""} onChange={(groupName) => edit({ groupName })} recipientCount={content.recipientIds.length} rcsLinked={groupRcsLinked} />}
+      hint={addPeopleHintText || "Separate numbers with commas. SMS goes to one recipient; group messages need an MMS-capable route."}
+      hintVisible={addPeopleActive}
+      onClose={railClosable ? () => void closeRecipientPanel() : undefined}
+      closeLabel={railCloseLabel}
+      inputRef={recipientInputRef}
+      nameField={<div data-rail-escape="ignore"><GroupNameField value={content.groupName ?? ""} onChange={(groupName) => edit({ groupName })} recipientCount={content.recipientIds.length} rcsLinked={groupRcsLinked} /></div>}
     />
   ) : null;
   const recipientRail = recipientPanel ? (
@@ -6596,6 +6954,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
           aria-label="Conversation"
           ref={paneRef}
         >
+          <RailAnnouncer announcement={railAnnouncement} />
           {!headPanel && <AppTitlebar
             isComposer platform={platform} title={revoked ? "Peppy" : title}
             viewSwitch={revoked ? undefined : <ConversationViewTabs value={conversationTab} onChange={setConversationTab} extraTabs={pluginConversationTabs} />}
@@ -6854,6 +7213,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
           data-mobile-list={showingMobileConversationList || undefined}
           ref={paneRef}
         >
+          <RailAnnouncer announcement={railAnnouncement} />
           {activeView === "conversations" && <header id="thread-pane-header">
             {activeDisplay && (
               <TonePicker id="thread-tone-picker" seed={activeDisplay.avatar.seed} value={toneOverrides[activeDisplay.avatar.seed]} automaticIndex={paletteIndex(activeDisplay.avatar.seed)} disabled={!snapshot || snapshot.encryption.state === "locked" || Boolean(appLock?.locked) || isWritesPaused(snapshot)} disabledReason={isWritesPaused(snapshot) ? UPDATE_PAUSED_DESCRIPTION : undefined} describedBy={isWritesPaused(snapshot) ? "update-paused-description" : undefined} pending={Boolean(pendingToneSeeds[activeDisplay.avatar.seed])} error={toneErrors[activeDisplay.avatar.seed]} onSelect={(index) => { void saveTone(activeDisplay.avatar.seed, index); }} renderTrigger={(props) => <button {...props} id="thread-contact-avatar" aria-label="Change conversation color"><ContactAvatar {...activeDisplay.avatar} toneOverrides={toneOverrides} size={36} /></button>} />
@@ -6867,7 +7227,61 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
               </div>
             </div>
             <div id="conversation-header-actions" className="header-actions" hidden={revoked}>
-              {isGroup && active?.group && !headPanel && <button
+              {addPeopleShown && <button
+                id="header-add-people"
+                ref={addPeopleButtonRef}
+                type="button"
+                aria-label={peppyCopy.group_add_people_label}
+                title={addPeopleReason?.text ?? peppyCopy.group_add_people_label}
+                aria-haspopup={addMenuMode ? "menu" : undefined}
+                aria-expanded={addMenuMode ? addMenuOpen : addPeopleActive}
+                aria-controls={addMenuMode ? (addMenuOpen ? "header-add-people-menu" : undefined) : (addPeopleActive ? "draft-recipients" : undefined)}
+                aria-describedby={addPeopleReason?.describedBy}
+                aria-disabled={addPeopleReason ? true : undefined}
+                disabled={addPeopleLocked}
+                /* While the session is open this button closes it. A press must not move focus to the button first: that
+                   blurs the recipient field and commits the number the user is discarding (the rail's own close does the same). */
+                onMouseDown={(event) => { if (addPeopleActive) event.preventDefault(); }}
+                onClick={() => {
+                  if (addPeopleReason) return;
+                  if (addMenuMode) {
+                    setAddMenuFocusLast(false);
+                    setAddMenuOpen(open => !open);
+                  } else activateAddPeopleButton();
+                }}
+                onKeyDown={addMenuMode && !addPeopleReason ? (event) => {
+                  if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+                  event.preventDefault();
+                  setAddMenuFocusLast(event.key === "ArrowUp");
+                  setAddMenuOpen(true);
+                } : undefined}
+              >
+                <UserPlus size={16} aria-hidden />
+              </button>}
+              {addPeopleShown && addPeopleReason?.describedBy === "header-add-people-reason" && <span id="header-add-people-reason" className="sr-only">{addPeopleReason.text}</span>}
+              {addMenuMode && addMenuOpen && addPeopleButtonRef.current && <ActionMenu
+                id="header-add-people-menu"
+                label={peppyCopy.group_add_menu_label}
+                entries={[
+                  { action: "this-group", label: peppyCopy.group_add_menu_this_group, Icon: UserPlus, opensDialog: true },
+                  "separator",
+                  { action: "new-group", label: peppyCopy.group_add_menu_new_group, Icon: MessageSquarePlus },
+                ]}
+                anchor={{ kind: "button", element: addPeopleButtonRef.current }}
+                trigger={addPeopleButtonRef.current}
+                noteId="header-add-people-menu-note"
+                focusLast={addMenuFocusLast}
+                restoreFocusOnEscape
+                restoreFocusOnTab
+                itemAttribute="data-add-people-action"
+                onSelect={(item) => {
+                  setAddMenuOpen(false);
+                  if (item.action === "this-group") openGroupDetails(true);
+                  else void startAddPeopleSession();
+                }}
+                onDismiss={() => setAddMenuOpen(false)}
+              />}
+              {active?.group && !headPanel && <button
                 id="header-group-details"
                 ref={groupDetailsButtonRef}
                 type="button"
@@ -6876,7 +7290,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
                 aria-haspopup="dialog"
                 aria-expanded={groupDetailsOpen}
                 disabled={Boolean(appLock?.locked)}
-                onClick={() => setGroupDetailsOpen(true)}
+                onClick={() => openGroupDetails(false)}
               >
                 <Info size={16} aria-hidden />
               </button>}
@@ -6929,12 +7343,25 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
           {!settingsOpen && !notificationsOpen && !contactsOpen && active && <ConversationSpamNotice folder={active.folder} folderReason={active.folderReason} unblock={active.unblock} />}
           {!settingsOpen && !notificationsOpen && !contactsOpen && active && <ConversationRcsNotice historyGap={active.rcsHistoryGap} group={groupBarState ? { state: groupBarState } : undefined} />}
           {groupDetailsOpen && active?.group && activeDisplay && <GroupDetailsDialog
+            key={slotKey}
             group={{ name: active.group.name, members: groupMembers(active), state: active.group.state }}
             contactName={(address) => resolution[address]?.displayName}
             toneSeed={activeDisplay.avatar.seed}
             onOpenContact={(address) => openSender(address)}
-            onDismiss={() => setGroupDetailsOpen(false)}
-            opener={groupDetailsButtonRef}
+            onDismiss={() => setGroupDetailsKey(null)}
+            opener={groupDetailsFromAdd ? addPeopleButtonRef : groupDetailsButtonRef}
+            focusAddField={groupDetailsFromAdd}
+            changes={!addPeopleLocked && (active.group.canChangeMembers || active.group.memberChanges.length > 0 || active.group.memberChangeSettling) ? {
+              memberChanges: active.group.memberChanges,
+              settling: active.group.memberChangeSettling,
+              settlingMember,
+              canChange: active.group.canChangeMembers,
+              writesPaused: isWritesPaused(snapshot),
+              linkUnhealthy: groupLinkUnhealthy,
+              searchContacts: searchRecipientSuggestions,
+              onRequest: (request) => requestGroupMemberChange(active.id, request),
+              onDismiss: (requestId) => dismissGroupMemberChange(requestId),
+            } : undefined}
           />}
           {senderUnblockConfirmation && <SenderUnblockConfirmation
             name={senderUnblockConfirmation.name}

@@ -210,6 +210,9 @@ pub fn network_conversation_view_with_account(
         member_revision: "0".into(),
         can_create: false,
         create_needs_confirmation: false,
+        can_change_members: false,
+        member_changes: Vec::new(),
+        member_change_settling: false,
         notices: Vec::new(),
     });
     ConversationView {
@@ -226,6 +229,7 @@ pub fn network_conversation_view_with_account(
         participants: (!names.is_empty()).then_some(names),
         recipientless_draft: false,
         draft_only: false,
+        compose_intent: false,
         pinned: false,
         folder: ConversationFolder::Inbox,
         folder_reason: None,

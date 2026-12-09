@@ -38,7 +38,27 @@ pub struct GroupView {
     pub member_revision: String,
     pub can_create: bool,
     pub create_needs_confirmation: bool,
+    pub can_change_members: bool,
+    pub member_changes: Vec<GroupMemberChangeView>,
+    pub member_change_settling: bool,
     pub notices: Vec<GroupNoticeView>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupMemberChangeView {
+    pub request_id: String,
+    #[ts(type = "\"add\" | \"remove\"")]
+    pub action: String,
+    pub member: String,
+    #[ts(type = "\"sending\" | \"not_done\" | \"unknown\"")]
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(
+        optional,
+        type = "\"expired\" | \"members_changed\" | \"already_member\" | \"not_member\" | \"group_unavailable\" | \"link_unavailable\" | \"rejected\" | \"busy\""
+    )]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, ts_rs::TS)]
@@ -83,6 +103,20 @@ fn group_view(view: CoreGroupView, notices: &[GroupNotice]) -> GroupView {
         member_revision: view.member_revision.to_string(),
         can_create: view.can_create,
         create_needs_confirmation: view.create_needs_confirmation,
+        can_change_members: view.can_change_members,
+        // Core already projects only the active states (`group_member_change.rs`); pass them through.
+        member_changes: view
+            .member_changes
+            .into_iter()
+            .map(|change| GroupMemberChangeView {
+                request_id: change.request_id.to_string(),
+                action: change.action.as_wire().to_owned(),
+                member: change.member,
+                state: change.state.as_wire().to_owned(),
+                reason: change.refusal.map(|reason| reason.as_wire().to_owned()),
+            })
+            .collect(),
+        member_change_settling: view.member_change_settling,
         notices: notices.iter().filter_map(notice_view).collect(),
     }
 }
@@ -140,6 +174,9 @@ mod tests {
             member_revision: 18_446_744_073_709_551_615,
             can_create: false,
             create_needs_confirmation: true,
+            can_change_members: false,
+            member_changes: vec![],
+            member_change_settling: false,
         }
     }
 
@@ -169,8 +206,49 @@ mod tests {
                 "memberRevision": "18446744073709551615",
                 "canCreate": false,
                 "createNeedsConfirmation": true,
+                "canChangeMembers": false,
+                "memberChanges": [],
+                "memberChangeSettling": false,
                 "notices": [],
             })
+        );
+    }
+
+    #[test]
+    fn member_changes_pass_through_in_order_with_optional_reason() {
+        use peppy_client_core::{
+            GroupMemberChangeAction as Action, GroupMemberChangeRefusal as Refusal,
+            GroupMemberChangeState as State, OwnGroupMemberChange,
+        };
+        let mut view = core_view(None, GroupLinkState::Live);
+        let id = ConversationId::new().to_string();
+        // Rows as core already projects them: only the active states, in order.
+        view.member_changes = [
+            (Action::Add, "+15551230002", State::Sending, None),
+            (
+                Action::Remove,
+                "+15551230003",
+                State::NotDone,
+                Some(Refusal::Busy),
+            ),
+            (Action::Add, "+15551230004", State::Unknown, None),
+        ]
+        .into_iter()
+        .map(|(action, member, state, refusal)| OwnGroupMemberChange {
+            request_id: id.parse().unwrap(),
+            action,
+            member: member.into(),
+            state,
+            refusal,
+        })
+        .collect();
+        assert_eq!(
+            serde_json::to_value(group_view(view, &[])).unwrap()["memberChanges"],
+            json!([
+                {"requestId": id, "action": "add", "member": "+15551230002", "state": "sending"},
+                {"requestId": id, "action": "remove", "member": "+15551230003", "state": "not_done", "reason": "busy"},
+                {"requestId": id, "action": "add", "member": "+15551230004", "state": "unknown"}
+            ])
         );
     }
 

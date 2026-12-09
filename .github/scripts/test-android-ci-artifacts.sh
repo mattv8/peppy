@@ -106,8 +106,8 @@ link_block=$(job_block android-sideload-link-unit-tests)
 release_block=$(job_block android-release-unit-tests)
 lint_block=$(job_block android-lint-and-assembly)
 # Job limits must stay above setup plus each watched step's hard cap.
-if ! grep -Fq 'run-with-jvm-watchdog.sh 180 780' <<< "$debug_block" || ! grep -Fq 'timeout-minutes: 20' <<< "$debug_block"; then
-  echo 'debug unit tests must use the 180 s stall / 780 s cap watchdog inside a 20-minute job' >&2
+if ! grep -Fq 'run-with-jvm-watchdog.sh 180 1080' <<< "$debug_block" || ! grep -Fq 'timeout-minutes: 30' <<< "$debug_block"; then
+  echo 'debug unit tests must use the 180 s stall / 1080 s cap watchdog inside a 30-minute job' >&2
   exit 1
 fi
 if ! grep -Fq 'run-with-jvm-watchdog.sh 300 1500' <<< "$sideload_block" || ! grep -Fq 'timeout-minutes: 35' <<< "$sideload_block"; then

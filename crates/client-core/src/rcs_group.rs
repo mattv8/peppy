@@ -492,6 +492,7 @@ fn reprove(
         &members,
         now_ms,
     )?;
+    crate::group_member_change::settle_visible_roster_changes(conn, conversation_id)?;
     let proof = LiveProof {
         google_conversation_id: &mapping.google_conversation_id,
         member_revision: revision,
@@ -1274,6 +1275,11 @@ pub(crate) fn native_send_authority(
     {
         return Err(Error::InvalidRequest("mapping unproven"));
     }
+    if crate::group_member_change::conversation_is_fenced(conn, conversation_id)? {
+        return Err(Error::InvalidRequest(
+            crate::group_member_change::GROUP_MEMBER_CHANGE_SETTLING_REASON,
+        ));
+    }
     match mapping.state {
         GroupMappingState::Live => {}
         GroupMappingState::Paused => return Err(Error::GroupMembersChanged),
@@ -1365,6 +1371,11 @@ pub(crate) fn prove_observation(
     if group_metadata::link_held_elsewhere(conn, conversation_id, Some(mapping.gateway_device_id))?
     {
         return Ok(GroupProofOutcome::Refused);
+    }
+    if crate::group_member_change::conversation_is_fenced(conn, conversation_id)? {
+        return Err(Error::InvalidRequest(
+            crate::group_member_change::GROUP_MEMBER_CHANGE_SETTLING_REASON,
+        ));
     }
     if mapping.state != GroupMappingState::Live {
         return Ok(GroupProofOutcome::Refused);
@@ -4001,6 +4012,166 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    #[test]
+    fn group_send_waits_for_member_change_fence_before_prepare_and_begin() {
+        let group = native_group();
+        let queued = native_send(&group, "hello", Some(group.revision)).unwrap();
+        let client = &group.gateway.client;
+        let preparation = client
+            .prepare_native_rcs_send(queued.command_id, NOW)
+            .unwrap();
+        let request = peppy_domain::GroupMemberChangeRequestId::new();
+        {
+            let store = client.lock().unwrap();
+            let device = store.config.device_id;
+            store.conn.execute("INSERT INTO group_member_change_requests(request_id,conversation_id,target_gateway_id,action,member,expected_member_revision,requested_at_ms,requester_device_id,key_epoch,state,updated_at_ms,from_snapshot,epoch_verified) VALUES(?,?,?,'add','+15551230009',1,?, ?,1,'sending',?,0,1)", params![request.to_string(), group.conversation.to_string(), device.to_string(), NOW, device.to_string(), NOW]).unwrap();
+            store.conn.execute("INSERT INTO group_member_change_attempts(request_id,begun_at_ms,executor_session) VALUES(?,?,?)", params![request.to_string(), NOW, uuid::Uuid::new_v4().to_string()]).unwrap();
+        }
+        assert!(matches!(
+            client.prepare_native_rcs_send(queued.command_id, NOW),
+            Err(Error::InvalidRequest("group member change settling"))
+        ));
+        assert!(matches!(
+            client.verify_rcs_group_observation(
+                &native_observation(&[NATIVE_ALEX, NATIVE_SAM, NATIVE_LEE], group.revision),
+                NOW
+            ),
+            Err(Error::InvalidRequest("group member change settling"))
+        ));
+        assert_eq!(
+            group.gateway.mapping(group.conversation).unwrap().state,
+            GroupMappingState::Live
+        );
+        assert!(
+            !client
+                .pending_native_rcs_commands()
+                .unwrap()
+                .iter()
+                .any(|item| item.command_id == queued.command_id)
+        );
+        assert!(matches!(
+            client.begin_native_rcs_send(
+                preparation,
+                &native_observation(&native_members(), group.revision),
+                NOW
+            ),
+            Err(Error::InvalidRequest("group member change settling"))
+        ));
+        assert_eq!(attempts(&group, queued.command_id), 0);
+        assert_eq!(
+            carrier_label(&group, crate::Transport::Sms, Some(group.revision)),
+            "blocked"
+        );
+        client
+            .record_group_member_change_outcome(
+                request,
+                crate::GroupMemberChangeOutcome::NotDone,
+                None,
+            )
+            .unwrap();
+        assert!(
+            client
+                .prepare_native_rcs_send(queued.command_id, NOW)
+                .is_ok()
+        );
+        {
+            let store = client.lock().unwrap();
+            store
+                .conn
+                .execute(
+                    "UPDATE group_member_change_requests SET conversation_id=? WHERE request_id=?",
+                    params![ConversationId::new().to_string(), request.to_string()],
+                )
+                .unwrap();
+            store.conn.execute("UPDATE group_member_change_attempts SET finished_at_ms=NULL WHERE request_id=?", [request.to_string()]).unwrap();
+        }
+        let preparation = client
+            .prepare_native_rcs_send(queued.command_id, NOW)
+            .unwrap();
+        client
+            .begin_native_rcs_send(
+                preparation,
+                &native_observation(&native_members(), group.revision),
+                NOW,
+            )
+            .unwrap();
+        assert_eq!(attempts(&group, queued.command_id), 1);
+    }
+
+    #[test]
+    fn group_send_fence_does_not_starve_other_native_candidates() {
+        let group = native_group();
+        let first = native_send(&group, "held", Some(group.revision)).unwrap();
+        let client = &group.gateway.client;
+        client
+            .record_rcs_link_lifecycle(
+                crate::RcsCapabilityState::Linked,
+                true,
+                true,
+                true,
+                NOW,
+                NOW,
+            )
+            .unwrap();
+        let other = ConversationId::new();
+        let allowed = CommandId::new();
+        {
+            let store = client.lock().unwrap();
+            let conn = &store.conn;
+            let device = store.config.device_id;
+            let request = peppy_domain::GroupMemberChangeRequestId::new();
+            conn.execute("INSERT INTO group_member_change_requests(request_id,conversation_id,target_gateway_id,action,member,expected_member_revision,requested_at_ms,requester_device_id,key_epoch,state,updated_at_ms,from_snapshot,epoch_verified) VALUES(?,?,?,'add','+15551230009',1,?,?,1,'sending',?,0,1)", params![request.to_string(), group.conversation.to_string(), device.to_string(), NOW, device.to_string(), NOW]).unwrap();
+            conn.execute("INSERT INTO group_member_change_attempts(request_id,begun_at_ms,executor_session) VALUES(?,?,?)", params![request.to_string(), NOW, uuid::Uuid::new_v4().to_string()]).unwrap();
+            let payload: String = conn
+                .query_row(
+                    "SELECT payload FROM command_ledger WHERE command_id=?",
+                    [first.command_id.to_string()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            for _ in 0..100 {
+                let id = CommandId::new();
+                conn.execute("INSERT INTO command_ledger(command_id,key_epoch,subscription_id,payload,historical) VALUES(?,1,'',?,0)", params![id.to_string(), payload]).unwrap();
+                record_send_fields(
+                    conn,
+                    id,
+                    &GroupSendFields {
+                        expected_member_revision: Some(group.revision),
+                        group_create: None,
+                    },
+                )
+                .unwrap();
+            }
+            conn.execute("INSERT INTO rcs_group_mapping(conversation_id,google_conversation_id,gateway_device_id,state,proved_member_revision,member_set_digest,proof_observed_at_ms,snapshot_token,created_at_ms,updated_at_ms) SELECT ?,'other-google',gateway_device_id,state,proved_member_revision,member_set_digest,proof_observed_at_ms,snapshot_token,created_at_ms,updated_at_ms FROM rcs_group_mapping WHERE conversation_id=?", params![other.to_string(), group.conversation.to_string()]).unwrap();
+            conn.execute("INSERT INTO conversation_group_members(conversation_id,canonical_address) SELECT ?,canonical_address FROM conversation_group_members WHERE conversation_id=?", params![other.to_string(), group.conversation.to_string()]).unwrap();
+            let other_payload =
+                payload.replace(&group.conversation.to_string(), &other.to_string());
+            assert_ne!(other_payload, payload);
+            conn.execute("INSERT INTO command_ledger(command_id,key_epoch,subscription_id,payload,historical) VALUES(?,1,'',?,0)", params![allowed.to_string(), other_payload]).unwrap();
+            record_send_fields(
+                conn,
+                allowed,
+                &GroupSendFields {
+                    expected_member_revision: Some(group.revision),
+                    group_create: None,
+                },
+            )
+            .unwrap();
+            assert!(
+                native_candidate_digest(conn, other, allowed, &native_members().map(str::to_owned))
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        let candidates = client.pending_native_rcs_commands().unwrap();
+        assert!(candidates.iter().any(|item| item.command_id == allowed));
+        assert!(
+            candidates
+                .iter()
+                .all(|item| item.conversation_id != group.conversation)
+        );
     }
 
     #[test]

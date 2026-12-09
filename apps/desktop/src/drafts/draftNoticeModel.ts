@@ -1,3 +1,6 @@
+import { peppyCopy } from "../generated/peppyCopy";
+import { fillCopy } from "../group/groupCopy";
+
 export type DraftNoticeKind =
   | "save-failed"
   | "stale-send"
@@ -6,6 +9,9 @@ export type DraftNoticeKind =
   | "send-review"
   | "attachment-feedback"
   | "moved"
+  | "returned"
+  | "close-refused"
+  | "close-review"
   | "remote-update"
   | "replaced"
   | "saved"
@@ -37,7 +43,7 @@ type DraftNoticeBase = {
   retainedTextAvailable?: boolean;
 };
 
-type DetailedDraftNoticeKind = "send-failed" | "send-unconfirmed" | "send-review" | "moved" | "attachment-feedback";
+type DetailedDraftNoticeKind = "send-failed" | "send-unconfirmed" | "send-review" | "moved" | "returned" | "close-refused" | "attachment-feedback";
 export type DraftNoticeCandidate =
   | (Omit<DraftNoticeBase, "detail"> & { kind: DetailedDraftNoticeKind; detail: string })
   | (DraftNoticeBase & { kind: Exclude<DraftNoticeKind, DetailedDraftNoticeKind> });
@@ -56,6 +62,10 @@ const PRIORITY_RANK: Record<DraftNoticeKind, number> = {
   "send-review": 5,
   "attachment-feedback": 2,
   moved: 3,
+  returned: 3,
+  "close-review": 3,
+  /* Below a real send review (5): a refused close never hides the send review, and is shown when no send review is. */
+  "close-refused": 6,
   "remote-update": 4,
   replaced: 4,
   saved: 5,
@@ -122,6 +132,27 @@ export function draftNoticeView(candidate: DraftNoticeCandidate): DraftNoticeVie
         tone: "neutral",
         role: "status",
         durationMs: MOVED_DURATION_MS,
+        ...recoveryAction(candidate),
+      };
+    /* A return's own line. A quiet return times out (the App times non-persistent notices); a review the user must act on is persistent and never times out. */
+    case "returned":
+      return {
+        kind: candidate.kind,
+        message: fillCopy(peppyCopy.group_add_people_returned_notice, { name: candidate.detail }),
+        tone: "neutral",
+        role: "status",
+        ...recoveryAction(candidate),
+      };
+    /* A refused close: the message is the candidate's own text, and a warning alert. */
+    case "close-refused":
+      return { kind: candidate.kind, message: candidate.detail, tone: "warning", role: "alert" };
+    /* A reviewed close that is not a return. Neutral: nothing was sent, so the send-failure wording does not apply. */
+    case "close-review":
+      return {
+        kind: candidate.kind,
+        message: peppyCopy.recipient_panel_close_review,
+        tone: "neutral",
+        role: "status",
         ...recoveryAction(candidate),
       };
     case "remote-update":

@@ -108,6 +108,12 @@ fn pending_commands_for(
             if let Some((candidate, carrier_intent)) =
                 candidate(conn, active_epoch, command_id, kind)?
             {
+                if crate::group_member_change::conversation_is_fenced(
+                    conn,
+                    candidate.conversation_id,
+                )? {
+                    continue;
+                }
                 if carrier_intent {
                     if carrier_conversations.insert(candidate.conversation_id) {
                         carrier_candidates.push(candidate);
