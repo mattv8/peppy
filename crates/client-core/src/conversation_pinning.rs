@@ -41,10 +41,24 @@ pub(super) fn apply(
 /// `conversation_pins` and `conversation_folders` and the merge target index serve the lookup.
 /// It selects exactly the rows `COALESCE(merge target, row id) = id` selects.
 pub(crate) fn canonical_members_sql(id: &str) -> String {
+    debug_assert!(
+        !contains_anonymous_placeholder(id),
+        "canonical_members_sql interpolates id twice; pass numbered ?1 or a column expression, never anonymous ?: {id}"
+    );
     format!(
         "SELECT {id} WHERE NOT EXISTS(SELECT 1 FROM conversation_merges m WHERE m.source_id={id}) \
          UNION ALL SELECT source_id FROM conversation_merges WHERE target_id={id}"
     )
+}
+
+fn contains_anonymous_placeholder(expr: &str) -> bool {
+    let bytes = expr.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'?' && !bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The batched pin-and-folder read for `count` ids, bound as `?1..?count`. Each output row is
@@ -65,11 +79,13 @@ pub(crate) fn pin_states_sql(count: usize) -> String {
 /// Whether the synced pin winner of a conversation is pinned. Unknown ids read as unpinned.
 pub(crate) fn pinned_in(conn: &Connection, conversation_id: ConversationId) -> Result<bool, Error> {
     let id = conversation_id.to_string();
-    Ok(conn.query_row(
-        "SELECT COALESCE((SELECT p.pinned FROM conversation_pins p WHERE COALESCE((SELECT target_id FROM conversation_merges WHERE source_id=p.conversation_id),p.conversation_id)=?1 ORDER BY p.logical_revision DESC,p.writer_device_id DESC,p.source_sequence DESC,p.conversation_id DESC LIMIT 1),0)",
-        [&id],
-        |row| row.get(0),
-    )?)
+    let sql = format!(
+        "SELECT COALESCE((SELECT p.pinned FROM conversation_pins p WHERE p.conversation_id IN ({}) ORDER BY p.logical_revision DESC,p.writer_device_id DESC,p.source_sequence DESC,p.conversation_id DESC LIMIT 1),0)",
+        canonical_members_sql("?1")
+    );
+    Ok(conn
+        .prepare_cached(&sql)?
+        .query_row([&id], |row| row.get(0))?)
 }
 
 /// Writes one pin event for a conversation inside the caller's transaction. Keys are checked by the
@@ -91,12 +107,14 @@ pub(crate) fn set_pinned_in(
     let clock = get_meta(tx, CLOCK)?
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(0);
-    let existing: Option<i64> = tx
-        .query_row(
-            "SELECT MAX(logical_revision) FROM conversation_pins WHERE COALESCE((SELECT target_id FROM conversation_merges WHERE source_id=conversation_pins.conversation_id),conversation_id)=?",
-            [conversation_id.to_string()],
-            |row| row.get(0),
-        )?;
+    let existing: Option<i64> = tx.query_row(
+        &format!(
+            "SELECT MAX(logical_revision) FROM conversation_pins WHERE conversation_id IN ({})",
+            canonical_members_sql("?1")
+        ),
+        [conversation_id.to_string()],
+        |row| row.get(0),
+    )?;
     let base_revision = clock.max(
         existing
             .and_then(|value| u64::try_from(value).ok())
@@ -145,15 +163,14 @@ impl Client {
         let id = conversation_id.to_string();
         let pinned = pinned_in(conn, conversation_id)?;
         let latest = "COALESCE((SELECT MAX(sort_at_ms) FROM messages WHERE effective_conversation_id=?1),(SELECT MAX(sent_at_ms) FROM network_messages WHERE conversation_id=?1))";
-        let folder: String = conn.query_row(
-            &format!(
-                "SELECT {} FROM (SELECT 1) LEFT JOIN conversation_folders f ON f.conversation_id=({})",
-                conversation_folders::effective_folder_sql(latest),
-                conversation_folders::winner_sql("?1")
-            ),
-            [&id],
-            |row| row.get(0),
-        )?;
+        let sql = format!(
+            "SELECT {} FROM (SELECT 1) LEFT JOIN conversation_folders f ON f.conversation_id=({})",
+            conversation_folders::effective_folder_sql(latest),
+            conversation_folders::winner_sql("?1")
+        );
+        let folder: String = conn
+            .prepare_cached(&sql)?
+            .query_row([&id], |row| row.get(0))?;
         Ok((pinned, ConversationFolder::from_db(&folder)?))
     }
 

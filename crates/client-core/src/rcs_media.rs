@@ -1712,7 +1712,7 @@ pub(crate) fn receive_views(
     conn: &Connection,
     message_id: MessageId,
 ) -> Result<Vec<RcsMediaReceiveView>, Error> {
-    let mut statement = conn.prepare(
+    let mut statement = conn.prepare_cached(
         "SELECT r.media_type,r.display_name,r.plaintext_bytes,r.state,r.attachment_id,r.attachment_index FROM rcs_media_receive r WHERE r.message_id=? AND r.attachment_index>=0 AND r.attachment_index<=? AND r.attachment_index=CAST(r.attachment_index AS INTEGER) AND r.media_type IS NOT NULL AND r.display_name IS NOT NULL AND r.plaintext_bytes IS NOT NULL ORDER BY r.attachment_index ASC",
     )?;
     let rows = statement.query_map(
@@ -1721,6 +1721,37 @@ pub(crate) fn receive_views(
     )?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
         .map_err(Into::into)
+}
+
+pub(crate) fn receive_views_batch(
+    conn: &Connection,
+    message_ids: &[MessageId],
+) -> Result<std::collections::HashMap<MessageId, Vec<RcsMediaReceiveView>>, Error> {
+    let mut out = std::collections::HashMap::new();
+    if message_ids.is_empty() {
+        return Ok(out);
+    }
+    let ids: Vec<String> = message_ids.iter().map(ToString::to_string).collect();
+    let ids_json = serde_json::to_string(&ids).map_err(|_| Error::Database)?;
+    let mut statement = conn.prepare_cached(
+        "SELECT r.media_type,r.display_name,r.plaintext_bytes,r.state,r.attachment_id,r.attachment_index,r.message_id FROM rcs_media_receive r WHERE r.message_id IN (SELECT value FROM json_each(?1)) AND r.attachment_index>=0 AND r.attachment_index<=?2 AND r.attachment_index=CAST(r.attachment_index AS INTEGER) AND r.media_type IS NOT NULL AND r.display_name IS NOT NULL AND r.plaintext_bytes IS NOT NULL ORDER BY r.message_id ASC, r.attachment_index ASC",
+    )?;
+    let rows = statement.query_map(
+        params![ids_json, MAX_RCS_MEDIA_ATTACHMENTS as i64],
+        |row| {
+            let msg_str: String = row.get(6)?;
+            let message_id: MessageId = msg_str
+                .parse()
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let view = decode_receive_view(row, message_id, row.get(5)?)?;
+            Ok((message_id, view))
+        },
+    )?;
+    for row in rows {
+        let (message_id, view) = row?;
+        out.entry(message_id).or_insert_with(Vec::new).push(view);
+    }
+    Ok(out)
 }
 
 fn receive_metadata(

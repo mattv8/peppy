@@ -15,8 +15,23 @@ const MAX_NAME_PINS: i64 = 5000;
 const ORIGINAL: i64 = 0;
 const E164: i64 = 1;
 
+const DIRTY_META_KEY: &str = "contact_resolution_dirty";
+
 pub(crate) fn initialize(conn: &Connection) -> Result<(), Error> {
     conn.execute_batch(MIGRATION)?;
+    let ready_tables: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('metadata','contacts','contact_books','contact_book_lookup_exclusions','device_successions')",
+        [],
+        |row| row.get(0),
+    )?;
+    if ready_tables == 5 {
+        install_dirty_triggers(conn)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn install_dirty_triggers(conn: &Connection) -> Result<(), Error> {
+    conn.execute_batch(DIRTY_TRIGGERS)?;
     Ok(())
 }
 
@@ -27,6 +42,65 @@ CREATE TABLE IF NOT EXISTS contact_resolution_projection(book_id TEXT NOT NULL, 
 CREATE TABLE IF NOT EXISTS contact_address_index(key TEXT NOT NULL, key_kind INTEGER NOT NULL, book_id TEXT NOT NULL, contact_id TEXT NOT NULL, PRIMARY KEY(key,key_kind,book_id,contact_id));
 CREATE INDEX IF NOT EXISTS contact_address_index_contact ON contact_address_index(book_id,contact_id);
 ";
+
+const DIRTY_TRIGGERS: &str = "
+CREATE TRIGGER IF NOT EXISTS contact_resolution_contacts_insert AFTER INSERT ON contacts BEGIN
+  INSERT INTO metadata(k,v) VALUES('contact_resolution_dirty','1') ON CONFLICT(k) DO UPDATE SET v='1';
+END;
+CREATE TRIGGER IF NOT EXISTS contact_resolution_contacts_delete AFTER DELETE ON contacts BEGIN
+  INSERT INTO metadata(k,v) VALUES('contact_resolution_dirty','1') ON CONFLICT(k) DO UPDATE SET v='1';
+END;
+CREATE TRIGGER IF NOT EXISTS contact_resolution_contacts_update AFTER UPDATE OF book_id, revision, body, deleted_at ON contacts BEGIN
+  INSERT INTO metadata(k,v) VALUES('contact_resolution_dirty','1') ON CONFLICT(k) DO UPDATE SET v='1';
+END;
+CREATE TRIGGER IF NOT EXISTS contact_resolution_books_insert AFTER INSERT ON contact_books BEGIN
+  INSERT INTO metadata(k,v) VALUES('contact_resolution_dirty','1') ON CONFLICT(k) DO UPDATE SET v='1';
+END;
+CREATE TRIGGER IF NOT EXISTS contact_resolution_books_delete AFTER DELETE ON contact_books BEGIN
+  INSERT INTO metadata(k,v) VALUES('contact_resolution_dirty','1') ON CONFLICT(k) DO UPDATE SET v='1';
+END;
+CREATE TRIGGER IF NOT EXISTS contact_resolution_books_update AFTER UPDATE OF owner_device_id, state, body, forgotten ON contact_books BEGIN
+  INSERT INTO metadata(k,v) VALUES('contact_resolution_dirty','1') ON CONFLICT(k) DO UPDATE SET v='1';
+END;
+CREATE TRIGGER IF NOT EXISTS contact_resolution_lookup_exclusions_insert AFTER INSERT ON contact_book_lookup_exclusions BEGIN
+  INSERT INTO metadata(k,v) VALUES('contact_resolution_dirty','1') ON CONFLICT(k) DO UPDATE SET v='1';
+END;
+CREATE TRIGGER IF NOT EXISTS contact_resolution_lookup_exclusions_delete AFTER DELETE ON contact_book_lookup_exclusions BEGIN
+  INSERT INTO metadata(k,v) VALUES('contact_resolution_dirty','1') ON CONFLICT(k) DO UPDATE SET v='1';
+END;
+CREATE TRIGGER IF NOT EXISTS contact_resolution_lookup_exclusions_update AFTER UPDATE ON contact_book_lookup_exclusions BEGIN
+  INSERT INTO metadata(k,v) VALUES('contact_resolution_dirty','1') ON CONFLICT(k) DO UPDATE SET v='1';
+END;
+CREATE TRIGGER IF NOT EXISTS contact_resolution_successions_insert AFTER INSERT ON device_successions BEGIN
+  INSERT INTO metadata(k,v) VALUES('contact_resolution_dirty','1') ON CONFLICT(k) DO UPDATE SET v='1';
+END;
+CREATE TRIGGER IF NOT EXISTS contact_resolution_successions_delete AFTER DELETE ON device_successions BEGIN
+  INSERT INTO metadata(k,v) VALUES('contact_resolution_dirty','1') ON CONFLICT(k) DO UPDATE SET v='1';
+END;
+CREATE TRIGGER IF NOT EXISTS contact_resolution_successions_update AFTER UPDATE ON device_successions BEGIN
+  INSERT INTO metadata(k,v) VALUES('contact_resolution_dirty','1') ON CONFLICT(k) DO UPDATE SET v='1';
+END;
+INSERT OR IGNORE INTO metadata(k,v) VALUES('contact_resolution_dirty','1');
+";
+
+fn dirty_flag(conn: &Connection) -> Result<Option<(bool, Option<String>)>, Error> {
+    match conn.prepare_cached("SELECT v FROM metadata WHERE k='contact_resolution_dirty'") {
+        Ok(mut stmt) => Ok(Some((true, stmt.query_row([], |row| row.get(0)).optional()?))),
+        Err(rusqlite::Error::SqliteFailure(_, Some(ref msg)))
+            if msg.contains("no such table: metadata") =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn mark_clean_if_tracked(conn: &Connection, tracked: bool) -> Result<(), Error> {
+    if tracked {
+        crate::set_meta(conn, DIRTY_META_KEY, "0")?;
+    }
+    Ok(())
+}
 
 fn invalid() -> Error {
     Error::InvalidRequest("invalid contact resolution request")
@@ -234,8 +308,17 @@ fn refresh_page(
 }
 
 pub(crate) fn refresh(conn: &mut Connection) -> Result<bool, Error> {
+    let tracked = match dirty_flag(conn)? {
+        Some((_, Some(flag))) if flag == "0" => return Ok(false),
+        Some((tracked, _)) => tracked,
+        None => false,
+    };
     let prepared = prepare_refresh(conn)?;
-    refresh_page(conn, &prepared, None).map(|(has_more, _)| has_more)
+    let (has_more, _) = refresh_page(conn, &prepared, None)?;
+    if !has_more {
+        mark_clean_if_tracked(conn, tracked)?;
+    }
+    Ok(has_more)
 }
 
 #[derive(Clone)]
@@ -253,8 +336,8 @@ struct Book {
 }
 
 fn books(conn: &Connection, visible_book_ids: &BTreeSet<String>) -> Result<Vec<Book>, Error> {
-    let mut statement =
-        conn.prepare("SELECT id,owner_device_id,state,body FROM contact_books WHERE forgotten=0")?;
+    let mut statement = conn
+        .prepare_cached("SELECT id,owner_device_id,state,body FROM contact_books WHERE forgotten=0")?;
     let rows = statement
         .query_map([], |row| {
             let body: String = row.get(3)?;
@@ -320,13 +403,13 @@ fn candidates(
     visible_book_ids: &BTreeSet<String>,
 ) -> Result<Vec<Candidate>, Error> {
     let mut result = Vec::new();
+    let mut statement = conn.prepare_cached(
+        "SELECT DISTINCT c.id,c.book_id,c.body,b.owner_device_id FROM contact_address_index i \
+         JOIN contacts c ON c.book_id=i.book_id AND c.id=i.contact_id AND c.deleted_at IS NULL \
+         JOIN contact_books b ON b.id=c.book_id AND b.forgotten=0 \
+         WHERE i.key_kind=? AND i.key=?",
+    )?;
     for (kind, key) in lookup_keys(address, source, books) {
-        let mut statement = conn.prepare(
-            "SELECT DISTINCT c.id,c.book_id,c.body,b.owner_device_id FROM contact_address_index i \
-             JOIN contacts c ON c.book_id=i.book_id AND c.id=i.contact_id AND c.deleted_at IS NULL \
-             JOIN contact_books b ON b.id=c.book_id AND b.forgotten=0 \
-             WHERE i.key_kind=? AND i.key=?",
-        )?;
         let found = statement
             .query_map(params![kind, key], |row| {
                 let body: String = row.get(2)?;
@@ -363,13 +446,11 @@ fn valid_pin<'a>(
     keys: &BTreeSet<(i64, String)>,
     candidates: &'a [Candidate],
 ) -> Result<Option<&'a Candidate>, Error> {
+    let mut stmt =
+        conn.prepare_cached("SELECT book_id,contact_id FROM contact_name_pins WHERE key=?")?;
     for (_, key) in keys.iter().rev() {
-        let pin: Option<(String, String)> = conn
-            .query_row(
-                "SELECT book_id,contact_id FROM contact_name_pins WHERE key=?",
-                [key],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
+        let pin: Option<(String, String)> = stmt
+            .query_row([key], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()?;
         if let Some((book, contact)) = pin
             && let Ok(index) = candidates.binary_search_by(|candidate| {
@@ -518,11 +599,17 @@ pub(crate) fn display_resolver(conn: &Connection) -> Result<DisplayResolver<'_>,
 pub(crate) fn current_display_resolver(
     conn: &mut Connection,
 ) -> Result<Option<DisplayResolver<'_>>, Error> {
+    let tracked = match dirty_flag(conn)? {
+        Some((_, Some(flag))) if flag == "0" => return display_resolver(conn).map(Some),
+        Some((tracked, _)) => tracked,
+        None => false,
+    };
     let prepared = prepare_refresh(conn)?;
     let mut after = None;
     for _ in 0..MAX_DISPLAY_REFRESH_PAGES {
         let (has_more, next) = refresh_page(conn, &prepared, after.as_ref())?;
         if !has_more {
+            mark_clean_if_tracked(conn, tracked)?;
             return display_resolver(conn).map(Some);
         }
         after = next;

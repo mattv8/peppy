@@ -163,8 +163,10 @@ pub(crate) fn account_for(
     network: &str,
     account_id: &str,
 ) -> Result<Option<NetworkAccountView>, Error> {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT state,display_name FROM network_accounts WHERE network=? AND account_id=?",
+    )?
+    .query_row(
         params![network, account_id],
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
     )
@@ -278,7 +280,7 @@ fn load_messages(
     sql: &str,
     params: &[&dyn ToSql],
 ) -> Result<Vec<NetworkMessageView>, Error> {
-    let mut statement = conn.prepare(sql)?;
+    let mut statement = conn.prepare_cached(sql)?;
     let rows = statement.query_map(params, message_row)?;
     rows.map(|row| {
         let r = row?;
@@ -460,6 +462,85 @@ pub(crate) fn network_message_window(
     })
 }
 
+const NETWORK_CONVERSATIONS_SQL: &str =
+    "SELECT c.conversation_id,c.network,c.account_id,c.remote_ref,c.kind,c.title,c.participants_json,c.ephemeral_timer_s,c.updated_at_ms,
+     (SELECT COUNT(*) FROM network_messages m WHERE m.conversation_id=c.conversation_id AND m.direction='incoming' AND m.deleted=0
+      AND (w.conversation_id IS NULL OR (m.sent_at_ms,m.message_id) > (w.read_through_sort_ms,w.read_through_message_id))),
+     (SELECT p.body FROM network_messages p WHERE p.conversation_id=c.conversation_id AND p.deleted=0
+      ORDER BY p.sent_at_ms DESC, p.local_order DESC LIMIT 1)
+     FROM network_conversations c LEFT JOIN network_read_watermarks w ON w.conversation_id=c.conversation_id
+     ORDER BY c.updated_at_ms DESC, c.conversation_id";
+
+pub(crate) const SINGLE_NETWORK_CONVERSATION_SQL: &str =
+    "SELECT c.conversation_id,c.network,c.account_id,c.remote_ref,c.kind,c.title,c.participants_json,c.ephemeral_timer_s,c.updated_at_ms,
+     (SELECT COUNT(*) FROM network_messages m WHERE m.conversation_id=c.conversation_id AND m.direction='incoming' AND m.deleted=0
+      AND (w.conversation_id IS NULL OR (m.sent_at_ms,m.message_id) > (w.read_through_sort_ms,w.read_through_message_id))),
+     (SELECT p.body FROM network_messages p WHERE p.conversation_id=c.conversation_id AND p.deleted=0
+      ORDER BY p.sent_at_ms DESC, p.local_order DESC LIMIT 1)
+     FROM network_conversations c LEFT JOIN network_read_watermarks w ON w.conversation_id=c.conversation_id
+     WHERE c.conversation_id = ?1";
+
+type NetworkConversationRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<u32>,
+    i64,
+    u64,
+    Option<String>,
+);
+
+fn network_conversation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<NetworkConversationRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+        row.get(9)?,
+        row.get(10)?,
+    ))
+}
+
+fn decode_network_conversation_row(
+    row: NetworkConversationRow,
+) -> Result<NetworkConversationView, Error> {
+    let (
+        id,
+        network,
+        account_id,
+        remote_ref,
+        kind,
+        title,
+        participants,
+        timer,
+        updated,
+        unread,
+        preview,
+    ) = row;
+    Ok(NetworkConversationView {
+        conversation_id: id.parse().map_err(|_| Error::Database)?,
+        network,
+        account_id,
+        remote_ref,
+        kind: from_wire(&kind)?,
+        title,
+        participants: serde_json::from_str(&participants).map_err(|_| Error::Database)?,
+        ephemeral_timer_s: timer,
+        updated_at_ms: updated,
+        unread_count: unread,
+        preview,
+    })
+}
+
 impl Client {
     /// The projected account of `(network, account_id)`, or `None` before the connector reports it.
     pub fn network_account(
@@ -469,6 +550,32 @@ impl Client {
     ) -> Result<Option<NetworkAccountView>, Error> {
         let guard = self.lock()?;
         account_for(&guard.conn, network, account_id)
+    }
+
+    /// All projected network accounts in one query.
+    pub fn network_accounts(&self) -> Result<Vec<NetworkAccountView>, Error> {
+        let guard = self.lock()?;
+        let mut stmt = guard.conn.prepare_cached(
+            "SELECT network,account_id,state,display_name FROM network_accounts ORDER BY network,account_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (network, account_id, state, display_name) = row?;
+            Ok(NetworkAccountView {
+                network,
+                account_id,
+                state: from_wire(&state)?,
+                display_name,
+            })
+        })
+        .collect()
     }
 
     /// Network conversations whose connector has a registration row, newest first. Unread counts
@@ -485,60 +592,27 @@ impl Client {
 
     pub fn network_conversations(&self) -> Result<Vec<NetworkConversationView>, Error> {
         let guard = self.lock()?;
-        let sql = String::from(
-            "SELECT c.conversation_id,c.network,c.account_id,c.remote_ref,c.kind,c.title,c.participants_json,c.ephemeral_timer_s,c.updated_at_ms,
-             (SELECT COUNT(*) FROM network_messages m WHERE m.conversation_id=c.conversation_id AND m.direction='incoming' AND m.deleted=0
-              AND (w.conversation_id IS NULL OR (m.sent_at_ms,m.message_id) > (w.read_through_sort_ms,w.read_through_message_id))),
-             (SELECT p.body FROM network_messages p WHERE p.conversation_id=c.conversation_id AND p.deleted=0
-              ORDER BY p.sent_at_ms DESC, p.local_order DESC LIMIT 1)
-             FROM network_conversations c LEFT JOIN network_read_watermarks w ON w.conversation_id=c.conversation_id
-             ORDER BY c.updated_at_ms DESC, c.conversation_id"
-        );
-        let mut statement = guard.conn.prepare(&sql)?;
-        let rows = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, Option<u32>>(7)?,
-                row.get::<_, i64>(8)?,
-                row.get::<_, u64>(9)?,
-                row.get::<_, Option<String>>(10)?,
-            ))
-        })?;
-        rows.map(|row| {
-            let (
-                id,
-                network,
-                account_id,
-                remote_ref,
-                kind,
-                title,
-                participants,
-                timer,
-                updated,
-                unread,
-                preview,
-            ) = row?;
-            Ok(NetworkConversationView {
-                conversation_id: id.parse().map_err(|_| Error::Database)?,
-                network,
-                account_id,
-                remote_ref,
-                kind: from_wire(&kind)?,
-                title,
-                participants: serde_json::from_str(&participants).map_err(|_| Error::Database)?,
-                ephemeral_timer_s: timer,
-                updated_at_ms: updated,
-                unread_count: unread,
-                preview,
-            })
-        })
-        .collect()
+        let mut statement = guard.conn.prepare_cached(NETWORK_CONVERSATIONS_SQL)?;
+        let rows = statement.query_map([], network_conversation_row)?;
+        rows.map(|row| decode_network_conversation_row(row?))
+            .collect()
+    }
+
+    /// Single-lock `O(1)` lookup of one projected network conversation by primary key, with its
+    /// unread count and latest message preview.
+    pub fn network_conversation(
+        &self,
+        conversation_id: ConversationId,
+    ) -> Result<Option<NetworkConversationView>, Error> {
+        let guard = self.lock()?;
+        let mut statement = guard
+            .conn
+            .prepare_cached(SINGLE_NETWORK_CONVERSATION_SQL)?;
+        statement
+            .query_row([conversation_id.to_string()], network_conversation_row)
+            .optional()?
+            .map(decode_network_conversation_row)
+            .transpose()
     }
 
     /// One page of a network conversation, newest first. `before` is the `(sent_at_ms,

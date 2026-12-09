@@ -234,7 +234,11 @@ mod tests {
             .collect::<Result<Vec<_>, _>>()
             .unwrap()
             .join("\n");
-        assert!(plan.contains("messages_effective_sort"), "{plan}");
+        assert!(
+            plan.contains("messages_effective_sort")
+                || plan.contains("messages_conversation_summary_cover"),
+            "{plan}"
+        );
         let mut statement = store.conn.prepare(RECENT_SENDERS_SQL).unwrap();
         let rows = statement
             .query_map(params![conversation.to_string()], |_| Ok(()))

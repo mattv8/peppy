@@ -480,14 +480,8 @@ impl Client {
         let store = self.lock()?;
         let id = conversation_id.to_string();
         let now = notifications::now_ms();
-        let mut query = store.conn.prepare(&format!(
-            "SELECT r.request_id,r.state,r.requested_at_ms FROM reaction_requests r
-             WHERE COALESCE((SELECT target_id FROM conversation_merges WHERE source_id=r.conversation_id),r.conversation_id)=?1
-               AND r.requester_device_id=?2 AND r.state IN {OPEN_REQUEST_STATES}
-               AND r.requested_at_ms + {FAILED_REACTION_SKEW_MS} > COALESCE((SELECT MAX(m.sort_at_ms) FROM messages m
-                 WHERE m.effective_conversation_id=?1 AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed')),0)
-             ORDER BY r.requested_at_ms DESC,r.rowid DESC"
-        ))?;
+        let sql = latest_failed_request_sql();
+        let mut query = store.conn.prepare_cached(&sql)?;
         let mut rows = query.query(params![id, store.config.device_id.to_string()])?;
         while let Some(row) = rows.next()? {
             let state: String = row.get(1)?;
@@ -886,20 +880,19 @@ pub(crate) fn reaction_result_state_code(state: &ReactionResultState) -> &'stati
 /// The emoji this device's own actor holds in the stored set, if any.
 pub(crate) fn own_reaction(conn: &Connection, message_id: &str) -> Result<Option<String>, Error> {
     let reactions: Option<String> = conn
-        .query_row(
-            "SELECT reactions_json FROM message_reactions WHERE message_id=?",
-            [message_id],
-            |row| row.get(0),
-        )
+        .prepare_cached("SELECT reactions_json FROM message_reactions WHERE message_id=?")?
+        .query_row([message_id], |row| row.get(0))
         .optional()?;
     Ok(reactions
         .and_then(|value| serde_json::from_str::<Vec<MessageReaction>>(&value).ok())
-        .and_then(|reactions| {
-            reactions
-                .into_iter()
-                .find(|reaction| reaction.actors.iter().any(|actor| actor.is_self))
-                .map(|reaction| reaction.emoji)
-        }))
+        .and_then(|reactions| own_emoji_from_set(&reactions)))
+}
+
+fn own_emoji_from_set(reactions: &[MessageReaction]) -> Option<String> {
+    reactions
+        .iter()
+        .find(|reaction| reaction.actors.iter().any(|actor| actor.is_self))
+        .map(|reaction| reaction.emoji.clone())
 }
 
 /// Moves a request to its terminal state for this gateway and publishes the result. Only a
@@ -937,6 +930,114 @@ pub(crate) fn record_reaction_result(
     Ok(())
 }
 
+pub(crate) const ELIGIBILITY_LOOKUP_SQL: &str =
+    "SELECT gateway_device_id FROM rcs_link_eligibility_projection
+     WHERE conversation_id=? AND eligibility='eligible'
+     ORDER BY observed_at_ms DESC,producer_sequence DESC LIMIT 1";
+
+pub(crate) fn latest_failed_request_sql() -> String {
+    format!(
+        "SELECT r.request_id,r.state,r.requested_at_ms FROM reaction_requests r
+         WHERE r.conversation_id IN ({})
+           AND r.requester_device_id=?2 AND r.state IN {OPEN_REQUEST_STATES}
+           AND r.requested_at_ms + {FAILED_REACTION_SKEW_MS} > COALESCE((SELECT MAX(m.sort_at_ms) FROM messages m
+             WHERE m.effective_conversation_id=?1 AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed')),0)
+         ORDER BY r.requested_at_ms DESC,r.rowid DESC",
+        crate::conversation_pinning::canonical_members_sql("?1")
+    )
+}
+
+/// Caches per-gateway reaction capability lookups across a conversation or message batch.
+#[derive(Default)]
+pub(crate) struct SupportContext {
+    capabilities: std::collections::HashMap<String, Option<bool>>,
+}
+
+impl SupportContext {
+    pub(crate) fn support_view(
+        &mut self,
+        conn: &Connection,
+        epoch: Option<u32>,
+        conversation_id: ConversationId,
+        has_known_messages: bool,
+    ) -> Result<ReactionSupportView, Error> {
+        // Read the group mapping once so we neither re-query it for withdrawn vs group checks nor
+        // touch messages/eligibility when the group is already withdrawn.
+        let mapping = crate::rcs_group::group_mapping(conn, conversation_id)?;
+        if mapping
+            .as_ref()
+            .is_some_and(|m| m.state == crate::rcs_group::GroupMappingState::Withdrawn)
+        {
+            return Ok(ReactionSupportView {
+                support: ReactionSupport::None,
+                gateway_id: None,
+            });
+        }
+        let gateway: Option<String> = conn
+            .prepare_cached(ELIGIBILITY_LOOKUP_SQL)?
+            .query_row([conversation_id.to_string()], |row| row.get(0))
+            .optional()?;
+        if let Some(gateway) = gateway {
+            // Without an active epoch the capability cannot be read, so nothing is known about it.
+            let Some(epoch) = epoch else {
+                return Ok(ReactionSupportView {
+                    support: ReactionSupport::None,
+                    gateway_id: None,
+                });
+            };
+            let capability = match self.capabilities.get(&gateway) {
+                Some(&cached) => cached,
+                None => {
+                    let queried: Option<bool> = conn
+                        .prepare_cached(
+                            "SELECT supported FROM reaction_capabilities WHERE device_id=? AND key_epoch=?",
+                        )?
+                        .query_row(params![&gateway, epoch], |row| row.get(0))
+                        .optional()?;
+                    self.capabilities.insert(gateway.clone(), queried);
+                    queried
+                }
+            };
+            let support = match capability {
+                Some(true) => ReactionSupport::Native,
+                Some(false) => ReactionSupport::None,
+                None => ReactionSupport::NeedsPhoneUpdate,
+            };
+            let gateway_id = match support {
+                ReactionSupport::Native | ReactionSupport::NeedsPhoneUpdate => {
+                    Some(parse(&gateway)?)
+                }
+                _ => None,
+            };
+            return Ok(ReactionSupportView {
+                support,
+                gateway_id,
+            });
+        }
+        let has_messages = if has_known_messages {
+            true
+        } else {
+            conn.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE effective_conversation_id=?)",
+            )?
+            .query_row([conversation_id.to_string()], |row| row.get(0))?
+        };
+        // Text reactions go out as ordinary messages through the composer route. Groups are refused:
+        // a group send needs a member revision that a reaction cannot supply.
+        let text_capable = has_messages
+            && mapping.is_none()
+            && crate::rcs_group::roster(conn, conversation_id)?.len() < 2;
+        Ok(ReactionSupportView {
+            support: if text_capable {
+                ReactionSupport::Text
+            } else {
+                ReactionSupport::None
+            },
+            gateway_id: None,
+        })
+    }
+}
+
 /// The route support for one conversation, from the eligible RCS gateway's capability for the
 /// active epoch, or text when the conversation has messages.
 pub(crate) fn support_view(
@@ -944,68 +1045,7 @@ pub(crate) fn support_view(
     epoch: Option<u32>,
     conversation_id: ConversationId,
 ) -> Result<ReactionSupportView, Error> {
-    // A withdrawn group is read-only: the same fact the composer reads as `Withdrawn`.
-    if crate::rcs_group::group_is_withdrawn(conn, conversation_id)? {
-        return Ok(ReactionSupportView {
-            support: ReactionSupport::None,
-            gateway_id: None,
-        });
-    }
-    let gateway: Option<String> = conn
-        .query_row(
-            "SELECT gateway_device_id FROM rcs_link_eligibility_projection
-             WHERE conversation_id=? AND eligibility='eligible'
-             ORDER BY observed_at_ms DESC,producer_sequence DESC LIMIT 1",
-            [conversation_id.to_string()],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if let Some(gateway) = gateway {
-        // Without an active epoch the capability cannot be read, so nothing is known about it.
-        let Some(epoch) = epoch else {
-            return Ok(ReactionSupportView {
-                support: ReactionSupport::None,
-                gateway_id: None,
-            });
-        };
-        let capability: Option<bool> = conn
-            .query_row(
-                "SELECT supported FROM reaction_capabilities WHERE device_id=? AND key_epoch=?",
-                params![gateway, epoch],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let support = match capability {
-            Some(true) => ReactionSupport::Native,
-            Some(false) => ReactionSupport::None,
-            None => ReactionSupport::NeedsPhoneUpdate,
-        };
-        let gateway_id = match support {
-            ReactionSupport::Native | ReactionSupport::NeedsPhoneUpdate => Some(parse(&gateway)?),
-            _ => None,
-        };
-        return Ok(ReactionSupportView {
-            support,
-            gateway_id,
-        });
-    }
-    let has_messages: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM messages WHERE effective_conversation_id=?)",
-        [conversation_id.to_string()],
-        |row| row.get(0),
-    )?;
-    // Text reactions go out as ordinary messages through the composer route. Groups are refused:
-    // a group send needs a member revision that a reaction cannot supply.
-    let text_capable =
-        has_messages && !crate::rcs_group::is_group_conversation(conn, conversation_id)?;
-    Ok(ReactionSupportView {
-        support: if text_capable {
-            ReactionSupport::Text
-        } else {
-            ReactionSupport::None
-        },
-        gateway_id: None,
-    })
+    SupportContext::default().support_view(conn, epoch, conversation_id, false)
 }
 
 /// Fills a message window entry: its stored set, this device's open request, and the route it
@@ -1016,40 +1056,154 @@ pub(crate) fn project_message(
     epoch: Option<u32>,
     message: &mut Message,
 ) -> Result<(), Error> {
-    let id = message.payload.record.message_id;
-    let conversation_id =
-        crate::conversation_merge::survivor(conn, message.payload.record.conversation_id)?;
-    let support = support_view(conn, epoch, conversation_id)?.support;
-    let stored: Option<String> = conn
-        .query_row(
-            "SELECT reactions_json FROM message_reactions WHERE message_id=?",
-            [id.to_string()],
-            |row| row.get(0),
-        )
-        .optional()?;
-    message.reactions = stored
-        .map(|value| serde_json::from_str(&value).map_err(|_| Error::Database))
-        .transpose()?
-        .unwrap_or_default();
-    let own = own_reaction(conn, &id.to_string())?;
-    message.own_reaction_request = own_request(conn, device, id, own)?;
-    let status_settled = match message.payload.direction {
-        Direction::Incoming => true,
-        Direction::Outgoing => matches!(
-            message.send_state,
-            Some(SendState::Sent | SendState::Delivered)
-        ),
-    };
-    message.reactable = match (support, message.payload.transport) {
-        (ReactionSupport::Native, Transport::Rcs) if status_settled => Some(ReactionRoute::Native),
-        // Only a text-capable conversation (no RCS gateway, not a group) takes text reactions.
-        (ReactionSupport::Text, Transport::Sms | Transport::Mms)
-            if status_settled && !message.payload.body.is_empty() =>
+    project_messages(conn, device, epoch, std::slice::from_mut(message))
+}
+
+/// Batched `project_message` across a slice of messages: caches survivor and support per distinct
+/// conversation, fetches `message_reactions` in one `json_each` query (parsing each stored JSON set
+/// once for both `reactions` and `own_reaction`), and fetches open `reaction_requests` in one query.
+pub(crate) fn project_messages(
+    conn: &Connection,
+    device: DeviceId,
+    epoch: Option<u32>,
+    messages: &mut [Message],
+) -> Result<(), Error> {
+    if messages.is_empty() {
+        return Ok(());
+    }
+    let mut support_ctx = SupportContext::default();
+    let mut support_by_raw_conv: std::collections::HashMap<ConversationId, ReactionSupport> =
+        std::collections::HashMap::new();
+    let mut support_by_survivor: std::collections::HashMap<ConversationId, ReactionSupport> =
+        std::collections::HashMap::new();
+    let mut ids = Vec::with_capacity(messages.len());
+    for message in messages.iter() {
+        let raw_conv = message.payload.record.conversation_id;
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            support_by_raw_conv.entry(raw_conv)
         {
-            Some(ReactionRoute::Text)
+            let survivor = crate::conversation_merge::survivor(conn, raw_conv)?;
+            let support = match support_by_survivor.get(&survivor) {
+                Some(&cached) => cached,
+                None => {
+                    let computed =
+                        support_ctx.support_view(conn, epoch, survivor, false)?.support;
+                    support_by_survivor.insert(survivor, computed);
+                    computed
+                }
+            };
+            entry.insert(support);
         }
-        _ => None,
-    };
+        ids.push(message.payload.record.message_id.to_string());
+    }
+    let ids_json = serde_json::to_string(&ids).map_err(|_| Error::Database)?;
+
+    let mut reactions_by_msg: std::collections::HashMap<
+        MessageId,
+        (Vec<MessageReaction>, Option<String>),
+    > = std::collections::HashMap::new();
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT message_id,reactions_json FROM message_reactions WHERE message_id IN (SELECT value FROM json_each(?1))",
+        )?;
+        let rows = stmt.query_map([&ids_json], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (id_str, json_str) = row?;
+            let id: MessageId = parse(&id_str)?;
+            let parsed: Vec<MessageReaction> =
+                serde_json::from_str(&json_str).map_err(|_| Error::Database)?;
+            let own = own_emoji_from_set(&parsed);
+            reactions_by_msg.insert(id, (parsed, own));
+        }
+    }
+
+    type BestRequest = (i64, OwnRequestRow);
+    let mut best_requests: std::collections::HashMap<MessageId, BestRequest> =
+        std::collections::HashMap::new();
+    {
+        let sql = format!(
+            "SELECT message_id,request_id,emoji,state,refusal,requested_at_ms,rowid FROM reaction_requests
+             WHERE message_id IN (SELECT value FROM json_each(?1)) AND requester_device_id=?2 AND state IN {OPEN_REQUEST_STATES}"
+        );
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let device_str = device.to_string();
+        let rows = stmt.query_map(params![&ids_json, &device_str], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                (
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, i64>(5)?,
+                ),
+                row.get::<_, i64>(6)?,
+            ))
+        })?;
+        for row in rows {
+            let (id_str, req_row, rowid) = row?;
+            let id: MessageId = parse(&id_str)?;
+            let replace = match best_requests.get(&id) {
+                None => true,
+                Some((best_rowid, best_row)) => {
+                    (req_row.4, rowid) > (best_row.4, *best_rowid)
+                }
+            };
+            if replace {
+                best_requests.insert(id, (rowid, req_row));
+            }
+        }
+    }
+
+    let now = notifications::now_ms();
+    for message in messages.iter_mut() {
+        let id = message.payload.record.message_id;
+        let support = support_by_raw_conv[&message.payload.record.conversation_id];
+        let own_emoji = match reactions_by_msg.get(&id) {
+            Some((set, own)) => {
+                message.reactions = set.clone();
+                own.clone()
+            }
+            None => {
+                message.reactions = Vec::new();
+                None
+            }
+        };
+        message.own_reaction_request = match best_requests.get(&id) {
+            Some((_, (request, emoji, state, refusal, requested_at_ms))) => {
+                let state = displayed_state(state, *requested_at_ms, now);
+                Some(OwnReactionRequest {
+                    request_id: parse(request)?,
+                    emoji: emoji.clone(),
+                    previous_emoji: own_emoji,
+                    state,
+                    refusal: refusal.as_deref().and_then(reaction_refusal_from_code),
+                })
+            }
+            None => None,
+        };
+        let status_settled = match message.payload.direction {
+            Direction::Incoming => true,
+            Direction::Outgoing => matches!(
+                message.send_state,
+                Some(SendState::Sent | SendState::Delivered)
+            ),
+        };
+        message.reactable = match (support, message.payload.transport) {
+            (ReactionSupport::Native, Transport::Rcs) if status_settled => {
+                Some(ReactionRoute::Native)
+            }
+            // Only a text-capable conversation (no RCS gateway, not a group) takes text reactions.
+            (ReactionSupport::Text, Transport::Sms | Transport::Mms)
+                if status_settled && !message.payload.body.is_empty() =>
+            {
+                Some(ReactionRoute::Text)
+            }
+            _ => None,
+        };
+    }
     Ok(())
 }
 
@@ -1066,19 +1220,25 @@ fn displayed_state(state: &str, requested_at_ms: i64, now: i64) -> OwnReactionSt
     }
 }
 
+pub(crate) fn own_request_sql() -> String {
+    format!(
+        "SELECT request_id,emoji,state,refusal,requested_at_ms FROM reaction_requests
+         WHERE message_id=? AND requester_device_id=? AND state IN {OPEN_REQUEST_STATES}
+         ORDER BY requested_at_ms DESC,rowid DESC LIMIT 1"
+    )
+}
+
+#[allow(dead_code)]
 fn own_request(
     conn: &Connection,
     device: DeviceId,
     message_id: MessageId,
     previous_emoji: Option<String>,
 ) -> Result<Option<OwnReactionRequest>, Error> {
-    let row: Option<OwnRequestRow> = conn
+    let sql = own_request_sql();
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let row: Option<OwnRequestRow> = stmt
         .query_row(
-            &format!(
-                "SELECT request_id,emoji,state,refusal,requested_at_ms FROM reaction_requests
-             WHERE message_id=? AND requester_device_id=? AND state IN {OPEN_REQUEST_STATES}
-             ORDER BY requested_at_ms DESC,rowid DESC LIMIT 1"
-            ),
             params![message_id.to_string(), device.to_string()],
             |row| {
                 Ok((

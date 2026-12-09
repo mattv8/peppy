@@ -3,12 +3,14 @@ use crate::rcs_media;
 use crate::rcs_mirror::{MirrorKey, MirrorSource};
 use crate::{
     Client, CommandId, ConversationId, Ctx, DeviceId, Direction, EnvelopePurpose, Error, Inserted,
-    MessageId, MessagePayload, MessageRecord, PrivatePayload, RcsMessageStatus, Transport, enqueue,
-    get_meta, insert_message, json, next_source_sequence, set_meta,
+    MessageId, MessagePayload, MessageRecord, MessageReplySummary, PrivatePayload,
+    RcsMediaNotSentReason, RcsMediaOutgoingStatus, RcsMediaReceiveView, RcsMediaSyncState,
+    RcsMessageStatus, SendCancellationState, SendCancellationView, Transport, decode, enqueue,
+    get_meta, insert_message, json, next_source_sequence, quote_excerpt, set_meta,
 };
 use peppy_crypto::compaction_hmac;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use uuid::Uuid;
 
 const MAX_DETECTORS_PER_CONVERSATION: i64 = 1_024;
@@ -284,6 +286,18 @@ pub struct RcsMessageStatusProjection {
     pub rcs_reported: bool,
 }
 
+/// Batched message-page projection for reply targets, RCS message status/reported flags, incoming
+/// RCS media slots, outgoing RCS media slot statuses, and outgoing send-cancellation views.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PageRcsProjection {
+    pub reply_summaries: HashMap<MessageId, MessageReplySummary>,
+    pub message_status: HashMap<MessageId, Option<RcsMessageStatusProjection>>,
+    pub message_reported: HashMap<MessageId, Option<bool>>,
+    pub incoming_media_views: HashMap<MessageId, Vec<RcsMediaReceiveView>>,
+    pub outgoing_media_statuses: HashMap<(MessageId, u32), RcsMediaOutgoingStatus>,
+    pub send_cancellations: HashMap<MessageId, Option<SendCancellationView>>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RcsStatusApplication {
     pub google_message_id: String,
@@ -443,8 +457,10 @@ impl Client {
     ) -> Result<Option<RcsConversationMetadata>, Error> {
         self.lock()?
             .conn
-            .query_row(
+            .prepare_cached(
                 "SELECT rcs_encryption,rcs_history_gap,logical_revision,writer_device_id FROM rcs_conversation_metadata WHERE conversation_id=?",
+            )?
+            .query_row(
                 [conversation_id.to_string()],
                 |row| {
                     Ok(RcsConversationMetadata {
@@ -467,8 +483,10 @@ impl Client {
     ) -> Result<Option<RcsMessageStatusProjection>, Error> {
         self.lock()?
             .conn
-            .query_row(
+            .prepare_cached(
                 "SELECT status_rank,rcs_reported FROM rcs_message_status WHERE message_id=? AND status_rank>0",
+            )?
+            .query_row(
                 [message_id.to_string()],
                 |row| {
                     Ok(RcsMessageStatusProjection {
@@ -484,13 +502,325 @@ impl Client {
     pub fn rcs_message_reported(&self, message_id: MessageId) -> Result<Option<bool>, Error> {
         self.lock()?
             .conn
+            .prepare_cached("SELECT rcs_reported FROM rcs_message_status WHERE message_id=?")?
             .query_row(
-                "SELECT rcs_reported FROM rcs_message_status WHERE message_id=?",
                 [message_id.to_string()],
                 |row| row.get(0),
             )
             .optional()
             .map_err(Into::into)
+    }
+
+    /// Pre-fetches reply summaries, RCS message status/reported flags, incoming RCS media slot
+    /// views, outgoing RCS media slot statuses, and outgoing send-cancellation views for an entire
+    /// message page under a single store lock.
+    pub fn page_rcs_projection(
+        &self,
+        messages: &[&MessagePayload],
+    ) -> Result<PageRcsProjection, Error> {
+        if messages.is_empty() {
+            return Ok(PageRcsProjection::default());
+        }
+        let store = self.lock()?;
+        let conn = &store.conn;
+        let active_epoch = store.active_epoch;
+        let mut projection = PageRcsProjection::default();
+
+        // 1. Reply summaries for distinct reply_to targets.
+        let mut seen_targets = HashSet::new();
+        let targets: Vec<MessageId> = messages
+            .iter()
+            .filter_map(|message| message.reply_to)
+            .filter(|target| seen_targets.insert(*target))
+            .collect();
+        if !targets.is_empty() {
+            let target_ids: Vec<String> = targets.iter().map(ToString::to_string).collect();
+            let targets_json = serde_json::to_string(&target_ids).map_err(|_| Error::Database)?;
+            let mut stmt = conn.prepare_cached(
+                "SELECT m.id,m.payload FROM messages m
+                 WHERE m.id IN (SELECT value FROM json_each(?1))
+                   AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed')",
+            )?;
+            let rows = stmt
+                .query_map([&targets_json], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut stored_targets: HashMap<MessageId, MessagePayload> =
+                HashMap::with_capacity(rows.len());
+            for (id_str, payload_str) in rows {
+                let target_id: MessageId = crate::parse(&id_str)?;
+                stored_targets.insert(target_id, decode(payload_str.as_bytes())?);
+            }
+            for target in targets {
+                let summary = match stored_targets.get(&target) {
+                    Some(payload) => MessageReplySummary {
+                        message_id: target,
+                        sender_self: payload.direction == Direction::Outgoing,
+                        sender_address: payload.sender_address.clone(),
+                        excerpt: Some(quote_excerpt(&payload.body))
+                            .filter(|excerpt| !excerpt.is_empty()),
+                        available: true,
+                    },
+                    None => MessageReplySummary {
+                        message_id: target,
+                        sender_self: false,
+                        sender_address: None,
+                        excerpt: None,
+                        available: false,
+                    },
+                };
+                projection.reply_summaries.insert(target, summary);
+            }
+        }
+
+        // Partition page messages by the subsets each RCS/cancellation table applies to.
+        let mut status_ids = Vec::new();
+        let mut seen_status = HashSet::new();
+        let mut incoming_rcs_ids = Vec::new();
+        let mut seen_incoming_rcs = HashSet::new();
+        let mut outgoing_media_ids = Vec::new();
+        let mut seen_outgoing_media = HashSet::new();
+        let mut outgoing_ids = Vec::new();
+        let mut seen_outgoing = HashSet::new();
+
+        for message in messages {
+            let id = message.record.message_id;
+            let is_rcs = message.transport == Transport::Rcs;
+            let is_outgoing = message.direction == Direction::Outgoing;
+            if (is_rcs || is_outgoing) && seen_status.insert(id) {
+                status_ids.push(id);
+                projection.message_status.insert(id, None);
+                projection.message_reported.insert(id, None);
+            }
+            if is_rcs && message.direction == Direction::Incoming && seen_incoming_rcs.insert(id) {
+                incoming_rcs_ids.push(id);
+            }
+            if is_outgoing && !message.record.attachments.is_empty() && seen_outgoing_media.insert(id)
+            {
+                outgoing_media_ids.push(id);
+            }
+            if is_outgoing && seen_outgoing.insert(id) {
+                outgoing_ids.push(id);
+            }
+        }
+
+        // 2. Batched rcs_message_status + rcs_reported in 1 json_each query.
+        if !status_ids.is_empty() {
+            let ids: Vec<String> = status_ids.iter().map(ToString::to_string).collect();
+            let ids_json = serde_json::to_string(&ids).map_err(|_| Error::Database)?;
+            let mut stmt = conn.prepare_cached(
+                "SELECT message_id,status_rank,rcs_reported FROM rcs_message_status WHERE message_id IN (SELECT value FROM json_each(?1))",
+            )?;
+            let rows = stmt.query_map([&ids_json], |row| {
+                let id_str: String = row.get(0)?;
+                let rank: i64 = row.get(1)?;
+                let reported: bool = row.get(2)?;
+                let status = if rank > 0 {
+                    Some(status_from_rank(rank)?)
+                } else {
+                    None
+                };
+                Ok((id_str, status, reported))
+            })?;
+            for row in rows {
+                let (id_str, status, reported) = row?;
+                let id: MessageId = crate::parse(&id_str)?;
+                projection.message_reported.insert(id, Some(reported));
+                if let Some(status) = status {
+                    projection.message_status.insert(
+                        id,
+                        Some(RcsMessageStatusProjection {
+                            status,
+                            rcs_reported: reported,
+                        }),
+                    );
+                }
+            }
+        }
+
+        // 3. Batched incoming RCS media slot views in 1 json_each query.
+        if !incoming_rcs_ids.is_empty() {
+            projection.incoming_media_views =
+                rcs_media::receive_views_batch(conn, &incoming_rcs_ids)?;
+        }
+
+        // 4. Batched outgoing RCS media slot statuses in 1 json_each query.
+        if !outgoing_media_ids.is_empty() {
+            let ids: Vec<String> = outgoing_media_ids.iter().map(ToString::to_string).collect();
+            let ids_json = serde_json::to_string(&ids).map_err(|_| Error::Database)?;
+            let mut stmt = conn.prepare_cached(
+                "SELECT message_id,attachment_index,state,reason FROM rcs_media_send_status WHERE message_id IN (SELECT value FROM json_each(?1))",
+            )?;
+            let rows = stmt
+                .query_map([&ids_json], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut loaded_messages: HashMap<MessageId, MessagePayload> = HashMap::new();
+            for (id_str, index_i64, state_str, reason_str) in rows {
+                let id: MessageId = crate::parse(&id_str)?;
+                let attachment_index = u32::try_from(index_i64).map_err(|_| Error::Database)?;
+                let stored = match loaded_messages.get(&id) {
+                    Some(msg) => msg,
+                    None => {
+                        let msg = rcs_media::load_message(conn, id)?.ok_or(Error::NotFound)?;
+                        loaded_messages.insert(id, msg);
+                        loaded_messages.get(&id).unwrap()
+                    }
+                };
+                let attachment_id = stored
+                    .record
+                    .attachments
+                    .get(attachment_index as usize)
+                    .ok_or(Error::NotFound)?
+                    .attachment_id;
+                let status = RcsMediaOutgoingStatus {
+                    message_id: id,
+                    attachment_index,
+                    attachment_id,
+                    state: RcsMediaSyncState::from_code(&state_str).ok_or(Error::Database)?,
+                    reason: reason_str
+                        .map(|value| RcsMediaNotSentReason::from_code(&value).ok_or(Error::Database))
+                        .transpose()?,
+                };
+                projection
+                    .outgoing_media_statuses
+                    .insert((id, attachment_index), status);
+            }
+        }
+
+        // 5. Batched send-cancellation views for outgoing messages on the page.
+        if !outgoing_ids.is_empty() {
+            let ids: Vec<String> = outgoing_ids.iter().map(ToString::to_string).collect();
+            let ids_json = serde_json::to_string(&ids).map_err(|_| Error::Database)?;
+            let mut any_epoch_cap: HashMap<String, Option<bool>> = HashMap::new();
+            let mut active_epoch_cap: HashMap<String, Option<bool>> = HashMap::new();
+
+            let mut existing_rows: HashMap<MessageId, (String, String)> = HashMap::new();
+            {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT message_id,state,target_gateway_id FROM send_cancellations WHERE message_id IN (SELECT value FROM json_each(?1))",
+                )?;
+                let rows = stmt.query_map([&ids_json], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (id_str, state, target) = row?;
+                    existing_rows.insert(crate::parse(&id_str)?, (state, target));
+                }
+            }
+
+            let mut first_commands: HashMap<MessageId, (String, String)> = HashMap::new();
+            if active_epoch.is_some() && existing_rows.len() < outgoing_ids.len() {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT message_id,command_id,gateway_device_id FROM commands WHERE message_id IN (SELECT value FROM json_each(?1))",
+                )?;
+                let rows = stmt.query_map([&ids_json], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (id_str, cmd_id, gw_id) = row?;
+                    let id: MessageId = crate::parse(&id_str)?;
+                    let replace = match first_commands.get(&id) {
+                        None => true,
+                        Some((best_cmd, _)) => cmd_id < *best_cmd,
+                    };
+                    if replace {
+                        first_commands.insert(id, (cmd_id, gw_id));
+                    }
+                }
+            }
+
+            for id in outgoing_ids {
+                if let Some((state_str, target)) = existing_rows.get(&id) {
+                    let state = crate::cancellation_state(state_str)?;
+                    let supported = match any_epoch_cap.get(target) {
+                        Some(&cached) => cached,
+                        None => {
+                            let queried: Option<bool> = conn
+                                .prepare_cached(
+                                    "SELECT supported FROM send_cancellation_capabilities WHERE device_id=?",
+                                )?
+                                .query_row([target], |row| row.get(0))
+                                .optional()?;
+                            any_epoch_cap.insert(target.clone(), queried);
+                            queried
+                        }
+                    };
+                    projection.send_cancellations.insert(
+                        id,
+                        Some(SendCancellationView {
+                            state,
+                            can_request: false,
+                            requires_gateway_update: supported != Some(true),
+                        }),
+                    );
+                    continue;
+                }
+
+                let Some(epoch) = active_epoch else {
+                    projection.send_cancellations.insert(
+                        id,
+                        Some(SendCancellationView {
+                            state: SendCancellationState::None,
+                            can_request: false,
+                            requires_gateway_update: false,
+                        }),
+                    );
+                    continue;
+                };
+
+                let target = first_commands.get(&id);
+                let eligible = target
+                    .map(|(command, _)| {
+                        crate::cancellation_request_eligible(conn, crate::parse(command)?)
+                    })
+                    .transpose()?
+                    .unwrap_or(false);
+                let supported = match target {
+                    Some((_, gw)) => match active_epoch_cap.get(gw) {
+                        Some(&cached) => cached,
+                        None => {
+                            let queried: Option<bool> = conn
+                                .prepare_cached(
+                                    "SELECT supported FROM send_cancellation_capabilities WHERE device_id=? AND key_epoch=?",
+                                )?
+                                .query_row(params![gw, epoch], |row| row.get(0))
+                                .optional()?;
+                            active_epoch_cap.insert(gw.clone(), queried);
+                            queried
+                        }
+                    },
+                    None => None,
+                };
+                projection.send_cancellations.insert(
+                    id,
+                    Some(SendCancellationView {
+                        state: SendCancellationState::None,
+                        can_request: eligible && supported == Some(true),
+                        requires_gateway_update: eligible
+                            && target.is_some()
+                            && supported != Some(true),
+                    }),
+                );
+            }
+        }
+
+        Ok(projection)
     }
 
     /// Records proof-time link ownership without importing pre-proof provider history.

@@ -4,20 +4,40 @@ use crate::{
     SendCancellationView, SentAgainView, message_view as base_message_view, send_recovery_view,
 };
 use peppy_client_core::{
-    Client, Direction, Error, Message, MessageReplySummary, RcsMediaSyncState, RcsMessageStatus,
-    SendCancellationState, Transport,
+    Client, Direction, Error, Message, MessageReplySummary, PageRcsProjection,
+    RcsMediaReceiveView, RcsMediaSyncState, RcsMessageStatus, SendCancellationState, Transport,
 };
 use std::collections::{HashMap, HashSet};
 
-/// Reply targets of one page, keyed by target id. Build it once per page with
-/// `page_reply_summaries`, so each distinct target is read once.
-pub type PageReplies = HashMap<peppy_client_core::MessageId, MessageReplySummary>;
+/// Reply targets and batched RCS/cancellation projections of one page. Build it once per page with
+/// `page_reply_summaries`, so each distinct target and page projection table is read once.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PageReplies {
+    projection: PageRcsProjection,
+    loaded_messages: HashSet<peppy_client_core::MessageId>,
+}
 
-/// Loads the reply targets of `messages` in one batch.
+impl std::ops::Deref for PageReplies {
+    type Target = HashMap<peppy_client_core::MessageId, MessageReplySummary>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.projection.reply_summaries
+    }
+}
+
+/// Loads the reply targets and RCS/send-cancellation projections of `messages` in one batch.
 pub fn page_reply_summaries(client: &Client, messages: &[&Message]) -> Result<PageReplies, Error> {
     let payloads: Vec<&peppy_client_core::MessagePayload> =
         messages.iter().map(|message| &message.payload).collect();
-    client.message_reply_summaries(&payloads)
+    let loaded_messages = messages
+        .iter()
+        .map(|message| message.payload.record.message_id)
+        .collect();
+    let projection = client.page_rcs_projection(&payloads)?;
+    Ok(PageReplies {
+        projection,
+        loaded_messages,
+    })
 }
 
 /// A message that is not a reply makes no lookup; a reply's target comes from the page batch.
@@ -46,11 +66,22 @@ fn reply_to_view(
 fn send_cancellation_view(
     client: &Client,
     message: &Message,
+    replies: &PageReplies,
+    in_batch: bool,
 ) -> Result<Option<SendCancellationView>, Error> {
     if message.payload.direction != Direction::Outgoing {
         return Ok(None);
     }
-    match client.message_send_cancellation(message.payload.record.message_id) {
+    let message_id = message.payload.record.message_id;
+    if in_batch {
+        return Ok(replies
+            .projection
+            .send_cancellations
+            .get(&message_id)
+            .and_then(|view| view.clone())
+            .map(project_send_cancellation));
+    }
+    match client.message_send_cancellation(message_id) {
         Ok(view) => Ok(Some(project_send_cancellation(view))),
         // History and provider-imported rows can have no cancellation source. They remain
         // ordinary message views rather than failing the whole projection.
@@ -76,12 +107,11 @@ fn project_send_cancellation(
 }
 
 fn incoming_attachments(
-    client: &Client,
-    message: &Message,
+    receives: &[RcsMediaReceiveView],
     mut attachments: Vec<AttachmentView>,
 ) -> Result<Vec<AttachmentView>, Error> {
     let mut projected = Vec::new();
-    for receive in client.rcs_media_receive_views(message.payload.record.message_id)? {
+    for receive in receives {
         let stored = receive.attachment_id.as_ref().and_then(|attachment_id| {
             attachments
                 .iter()
@@ -258,11 +288,29 @@ fn conversation_message_view(
 ) -> Result<MessageView, Error> {
     let is_rcs = message.payload.transport == Transport::Rcs;
     let message_id = message.payload.record.message_id;
+    let in_batch = replies.loaded_messages.contains(&message_id);
     let (rcs_status, rcs_reported) = if is_rcs || message.payload.direction == Direction::Outgoing {
-        (
-            client.rcs_message_status(message_id)?,
-            client.rcs_message_reported(message_id)?,
-        )
+        if in_batch {
+            (
+                replies
+                    .projection
+                    .message_status
+                    .get(&message_id)
+                    .copied()
+                    .flatten(),
+                replies
+                    .projection
+                    .message_reported
+                    .get(&message_id)
+                    .copied()
+                    .flatten(),
+            )
+        } else {
+            (
+                client.rcs_message_status(message_id)?,
+                client.rcs_message_reported(message_id)?,
+            )
+        }
     } else {
         (None, None)
     };
@@ -271,7 +319,18 @@ fn conversation_message_view(
     let mut outgoing_outcome = OutgoingMediaOutcome::default();
     if is_rcs || message.payload.direction == Direction::Outgoing {
         if message.payload.direction == Direction::Incoming {
-            attachments = incoming_attachments(client, message, attachments)?;
+            let fallback_receives;
+            let receives: &[RcsMediaReceiveView] = if in_batch {
+                replies
+                    .projection
+                    .incoming_media_views
+                    .get(&message_id)
+                    .map_or(&[], Vec::as_slice)
+            } else {
+                fallback_receives = client.rcs_media_receive_views(message_id)?;
+                &fallback_receives
+            };
+            attachments = incoming_attachments(receives, attachments)?;
         }
         for attachment in &mut attachments {
             if message.payload.direction == Direction::Incoming && attachment.rcs_state.is_some() {
@@ -286,9 +345,17 @@ fn conversation_message_view(
                 .and_then(|position| u32::try_from(position).ok())
                 .ok_or(Error::Database)?;
             if message.payload.direction == Direction::Outgoing {
-                let Some(status) =
-                    client.rcs_media_outgoing_status(message.payload.record.message_id, index)?
-                else {
+                let fallback_status;
+                let status = if in_batch {
+                    replies
+                        .projection
+                        .outgoing_media_statuses
+                        .get(&(message_id, index))
+                } else {
+                    fallback_status = client.rcs_media_outgoing_status(message_id, index)?;
+                    fallback_status.as_ref()
+                };
+                let Some(status) = status else {
                     if is_rcs {
                         attachment.index = Some(index);
                     }
@@ -312,7 +379,7 @@ fn conversation_message_view(
     }
     let mut view = base_message_view(message, attachments);
     view.reply_to = reply_to_view(message, replies)?;
-    view.send_cancellation = send_cancellation_view(client, message)?;
+    view.send_cancellation = send_cancellation_view(client, message, replies, in_batch)?;
     if !is_rcs && !has_outgoing_rcs_media && !has_rcs_evidence {
         return Ok(view);
     }
@@ -1002,5 +1069,121 @@ mod tests {
         assert_eq!(view.transport, Some(MessageTransport::Rcs));
         assert_eq!(view.status, Some(MessageStatus::FailedConfirmed));
         assert!(!view.rcs_reported);
+    }
+
+    #[test]
+    fn batched_page_rcs_projection_matches_single_message_views_without_re_querying() {
+        let media = outgoing_media(2);
+        media.seed(&[(0, "sent"), (1, "sending")], Some(DELIVERED_RANK));
+        let db = rusqlite::Connection::open(&media.database_path).unwrap();
+        db.execute_batch(&format!("PRAGMA key = \"{SQLCIPHER_KEY}\";"))
+            .unwrap();
+
+        let incoming_target = media
+            .client
+            .capture_incoming(peppy_client_core::IncomingSms {
+                conversation_id: Some(media.message.payload.record.conversation_id),
+                sender_address: "+14155552671".into(),
+                body: "Target message for reply".into(),
+                provider_message_id: Some("prov-target".into()),
+                imported: false,
+            })
+            .unwrap();
+        let target_msg = media
+            .client
+            .message_by_id(incoming_target.message_id)
+            .unwrap()
+            .unwrap();
+
+        let mut incoming_rcs = rcs_message(None);
+        incoming_rcs.payload.direction = Direction::Incoming;
+        incoming_rcs.payload.reply_to = Some(incoming_target.message_id);
+        let incoming_rcs_id = incoming_rcs.payload.record.message_id.to_string();
+        db.execute(
+            "INSERT INTO rcs_media_receive(message_id,attachment_index,state,media_type,display_name,plaintext_bytes) VALUES(?,0,'downloading','image/png','slot0.png',128)",
+            [&incoming_rcs_id],
+        )
+        .unwrap();
+
+        let mut outgoing_rcs = media.message.clone();
+        outgoing_rcs.payload.transport = Transport::Rcs;
+        let outgoing_id = outgoing_rcs.payload.record.message_id;
+        db.execute(
+            "INSERT INTO send_cancellations(message_id,command_id,target_gateway_id,state,bound) VALUES(?,'00000000-0000-4000-8000-000000000099',?,'requested',1)",
+            rusqlite::params![outgoing_id.to_string(), GATEWAY_ID],
+        )
+        .unwrap();
+
+        let payloads = [
+            &target_msg.payload,
+            &incoming_rcs.payload,
+            &outgoing_rcs.payload,
+        ];
+        let batched = media.client.page_rcs_projection(&payloads).unwrap();
+        assert!(
+            batched
+                .reply_summaries
+                .contains_key(&incoming_target.message_id)
+        );
+        assert_eq!(
+            batched
+                .incoming_media_views
+                .get(&incoming_rcs.payload.record.message_id)
+                .map(Vec::len),
+            Some(1)
+        );
+        assert!(batched.outgoing_media_statuses.contains_key(&(outgoing_id, 0)));
+        assert!(batched.outgoing_media_statuses.contains_key(&(outgoing_id, 1)));
+        assert_eq!(
+            batched
+                .message_status
+                .get(&outgoing_id)
+                .copied()
+                .flatten()
+                .map(|s| s.status),
+            Some(RcsMessageStatus::Delivered)
+        );
+        assert_eq!(
+            batched
+                .send_cancellations
+                .get(&outgoing_id)
+                .and_then(|v| v.as_ref())
+                .map(|v| v.state),
+            Some(SendCancellationState::Requested)
+        );
+
+        let page_refs = [&target_msg, &incoming_rcs, &outgoing_rcs];
+        let replies = page_reply_summaries(&media.client, &page_refs).unwrap();
+        let outgoing_attachments: Vec<AttachmentView> = outgoing_rcs
+            .payload
+            .record
+            .attachments
+            .iter()
+            .map(|reference| {
+                crate::attachment_view(
+                    &media
+                        .client
+                        .attachment_info(reference.attachment_id)
+                        .unwrap(),
+                    None,
+                    None,
+                )
+            })
+            .collect();
+
+        for (msg, atts) in [
+            (&target_msg, Vec::new()),
+            (&incoming_rcs, Vec::new()),
+            (&outgoing_rcs, outgoing_attachments),
+        ] {
+            let in_page =
+                message_view_in_page(&media.client, msg, atts.clone(), &HashSet::new(), &replies)
+                    .unwrap();
+            let single = message_view(&media.client, msg, atts, &HashSet::new()).unwrap();
+            assert_eq!(
+                serde_json::to_value(&in_page).unwrap(),
+                serde_json::to_value(&single).unwrap()
+            );
+        }
     }
 }
