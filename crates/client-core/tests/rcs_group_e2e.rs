@@ -22,6 +22,144 @@ const LEE: &str = "+14155552673";
 const SUBSCRIPTION: &str = "android-subscription-7";
 
 #[test]
+fn former_owner_holds_pretransfer_native_reaction() {
+    group_reaction_attempt(true, false);
+}
+
+#[test]
+fn current_owner_permits_native_group_reaction() {
+    group_reaction_attempt(false, false);
+}
+
+#[test]
+fn former_owner_holds_reaction_with_mismatched_request_conversation() {
+    group_reaction_attempt(true, true);
+}
+
+fn group_reaction_attempt(transfer: bool, mismatched_request: bool) {
+    let directory = tempfile::tempdir().unwrap();
+    let vault = Vault::new();
+    let a_config = config(&directory, "reaction-former", &vault);
+    let b_config = config(&directory, "reaction-holder", &vault);
+    let a = unlocked(&a_config, &vault);
+    let b = unlocked(&b_config, &vault);
+    let desktop = unlocked(&config(&directory, "reaction-desktop", &vault), &vault);
+    let mut server = Server::default();
+    let now = now_ms();
+    a.record_rcs_link_lifecycle(RcsCapabilityState::Linked, true, true, true, now, now)
+        .unwrap();
+    gateway_connection(&a_config.database_path)
+        .execute(
+            "INSERT INTO metadata(k,v) VALUES('rcs_mapping_context_v1',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+            [json!({"link_generation": 1, "session_generation": 1, "context_revision": 1, "link_state": 0}).to_string()],
+        )
+        .unwrap();
+    a.publish_reaction_capability(true).unwrap();
+    let original = snapshot(vec![group_at(GOOGLE, &[ALEX, SAM], now)]);
+    a.ingest_group_candidates(&original, now).unwrap();
+    let context = a.rcs_receive_context(GOOGLE).unwrap().unwrap();
+    a.ingest_rcs_receive_observation(
+        context.conversation_id,
+        context.ownership_generation,
+        RcsProjectedRecord {
+            google_message_id: "reaction-message".into(),
+            google_conversation_id: GOOGLE.into(),
+            direction: Direction::Incoming,
+            body: "hello".into(),
+            sent_at_ms: Some(now),
+            tmp_id: None,
+            rcs_reported: true,
+            e2ee_reported: None,
+            alternate_message_ids: Vec::new(),
+            attachments: Vec::new(),
+        },
+        Some(RcsGroupSender::Address(ALEX.into())),
+        RcsObservationProvenance::Live,
+    )
+    .unwrap();
+    server.upload(&a);
+    server.sync(&desktop);
+    server.sync(&b);
+    let message = desktop
+        .latest_message(context.conversation_id)
+        .unwrap()
+        .unwrap();
+    let submitted = desktop
+        .react_to_message(
+            message.payload.record.message_id,
+            Some("👍".into()),
+            true,
+            None,
+        )
+        .unwrap();
+    assert!(submitted.accepted, "{submitted:?}");
+    let request = submitted.request_id.unwrap();
+    server.upload(&desktop);
+    server.sync(&a);
+    assert!(
+        a.pending_reaction_jobs()
+            .unwrap()
+            .iter()
+            .any(|job| job.request_id == request)
+    );
+    if !transfer {
+        assert!(matches!(
+            a.begin_reaction_attempt(request).unwrap(),
+            ReactionAttemptDecision::Permit {
+                google_conversation_id,
+                google_message_id,
+                ..
+            } if google_conversation_id == GOOGLE && google_message_id == "reaction-message"
+        ));
+        return;
+    }
+    let report = b.ingest_group_candidates(&original, now + 1).unwrap();
+    assert_eq!(report.linked, 1, "{report:?}");
+    server.upload(&b);
+    server.sync(&a);
+    let db = gateway_connection(&a_config.database_path);
+    let (writer, state): (String, String) = db
+        .query_row(
+            "SELECT link_writer_device_id,link_state FROM conversation_group_meta WHERE conversation_id=?",
+            [context.conversation_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (writer, state),
+        (b_config.device_id.to_string(), "live".into())
+    );
+    if mismatched_request {
+        db.execute(
+            "UPDATE reaction_requests SET conversation_id=? WHERE request_id=?",
+            [ConversationId::new().to_string(), request.to_string()],
+        )
+        .unwrap();
+    }
+    let before = decrypted_outbox(&a, &vault);
+    assert!(matches!(
+        a.begin_reaction_attempt(request).unwrap(),
+        ReactionAttemptDecision::Refused { .. }
+    ));
+    assert_eq!(decrypted_outbox(&a, &vault), before);
+    let count: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM reaction_attempts WHERE request_id=?",
+            [request.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+    assert!(
+        a.pending_reaction_jobs()
+            .unwrap()
+            .iter()
+            .any(|job| job.request_id == request)
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
 fn linked_reply_fixture_replays_real_group_history() {
     let directory = tempfile::tempdir().unwrap();
     let vault = Vault::new();

@@ -584,12 +584,11 @@ pub(crate) fn open(
                     return Ok(empty_outcome(store));
                 }
             };
-            if !typing_eligible(
-                store,
-                ConversationId(typing.conversation_id),
-                gateway,
-                effective_wall,
-            )? {
+            let conversation = ConversationId(typing.conversation_id);
+            if !typing_eligible(store, conversation, gateway, effective_wall)?
+                || (routing == RoutedTyping::GatewayIntent
+                    && group_intent_held_elsewhere(store, conversation)?)
+            {
                 store.ephemeral_v2.count(LiveTypingCause::FrameReceived);
                 store.ephemeral_v2.count(LiveTypingCause::NotEligible);
                 return Ok(empty_outcome(store));
@@ -917,6 +916,23 @@ fn typing_eligible(
             Some(projection) if projection.eligibility == RcsEligibility::Eligible
         )),
     }
+}
+
+fn group_intent_held_elsewhere(
+    store: &Store,
+    conversation: ConversationId,
+) -> Result<bool, LiveError> {
+    let mapping = crate::rcs_group::group_mapping(&store.conn, conversation)
+        .map_err(|_| LiveError::InvalidContext)?;
+    let Some(mapping) = mapping else {
+        return Ok(false);
+    };
+    crate::group_metadata::link_held_elsewhere(
+        &store.conn,
+        conversation,
+        Some(mapping.gateway_device_id),
+    )
+    .map_err(|_| LiveError::InvalidContext)
 }
 
 fn typing_slot(conversation: ConversationId, participant: Option<&str>) -> TypingSlot {
