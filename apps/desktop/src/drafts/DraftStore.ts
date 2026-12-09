@@ -139,6 +139,8 @@ export class DraftStore {
   private unconfirmedSuccessors = new WeakMap<DraftSlot, { id: string; revision: string; clearRevision?: string }>();
   /** A slot a quiet own move folded into a destination that still has its own write in flight; see settleFolded. */
   private foldedInto = new WeakMap<DraftSlot, DraftSlot>();
+  /** Sources whose return is in flight, from the reservation through the reply's landing. A fold of one of them routes its queued saves to the survivor. */
+  private returningSlots = new WeakSet<DraftSlot>();
   /** Destinations reserved by a return in flight, keyed by conversation: ordinary writes to them wait until it settles. */
   private returnGates = new Map<string, { settled: Promise<void>; release: () => void }>();
   private aliases = new Map<string, string>();
@@ -603,11 +605,12 @@ export class DraftStore {
       const oldConversationId = slot.conversationId;
       const oldRevision = slot.revision;
       const release = this.reserveReturn(origin);
+      this.returningSlots.add(slot);
       try {
         const draft = await operation();
         if (!draft) return { ok: true };
         if (session !== this.sessionGeneration) return { ok: false, error: DELETED_MESSAGE };
-        if (!this.isCurrent(slot, slot.key, session)) return this.reconcileIntentReply(slot, draft);
+        if (!this.isCurrent(slot, slot.key, session)) return this.reconcileIntentReply(slot, draft, slot.generation !== before.generation);
         // A host event that replaces the source supersedes the reply. A replaced origin does not: the reply lands on it (below).
         if (slot.identity !== before.identity) {
           return { ...this.reviewOutcome(slot), key: slot.key };
@@ -654,6 +657,7 @@ export class DraftStore {
       } catch (error) {
         return { ok: false, error: errorText(error), code: errorCode(error) };
       } finally {
+        this.returningSlots.delete(slot);
         release();
       }
     });
@@ -686,11 +690,17 @@ export class DraftStore {
 
   /** Attachments of the source that a dirty slot does not hold join its live list, so no write loses them (see round 4 T2). */
   private addSourceAttachments(landing: DraftSlot, source: DraftContent) {
-    if (!isDirty(landing)) return;
+    if (isDirty(landing)) this.unionSourceAttachments(landing, source);
+  }
+
+  /**
+   * Adds the source's attachments the landing does not hold, after the landing's own list. A change that is not yet in any
+   * write marks the slot dirty by advancing its generation, so its next write carries the files.
+   */
+  private unionSourceAttachments(landing: DraftSlot, source: DraftContent) {
     const missing = source.attachmentIds.filter(id => !landing.content.attachmentIds.includes(id));
     if (missing.length === 0) return;
     landing.content = { ...landing.content, attachmentIds: [...landing.content.attachmentIds, ...missing] };
-    // The union is not in any write yet: the slot stays dirty, so an in-flight save's reply cannot overwrite it.
     landing.generation += 1;
   }
 
@@ -741,7 +751,7 @@ export class DraftStore {
    * The source was folded into its survivor while the return was pending (a confirmed redirect): the reply is reconciled on the
    * survivor with the same landing rules, and a send-owned survivor holds the reply for review without a base.
    */
-  private reconcileIntentReply(slot: DraftSlot, host: Draft): SaveOutcome {
+  private reconcileIntentReply(slot: DraftSlot, host: Draft, changed: boolean): SaveOutcome {
     // Only a survivor reached through this slot's own alias is the reply's draft; a new slot that later took the key is not.
     const survivorKey = this.resolve(slot.key);
     const survivor = survivorKey === slot.key ? undefined : this.get(survivorKey);
@@ -751,12 +761,15 @@ export class DraftStore {
       return this.holdForReview(survivor);
     }
     const landing = this.landingOf(survivor, host);
-    if (landing === "keep") return this.keepReturnedDraft(slot, survivor);
-    if (landing === "install" && !isDirty(survivor)) {
-      this.landReturnedDraft(survivor, host, slot.content);
-      return { ok: true };
+    // The source's content is frozen at the fold, so its live attachments are the ones the user attached during the call. They
+    // join the survivor's list after the reply's list, and the union makes a clean survivor dirty, so its next write carries them.
+    if (landing === "keep") {
+      if (changed) this.unionSourceAttachments(survivor, slot.content);
+      return this.keepReturnedDraft(slot, survivor);
     }
     this.landReturnedDraft(survivor, host, slot.content);
+    if (changed) this.unionSourceAttachments(survivor, slot.content);
+    if (landing === "install" && !changed) return { ok: true };
     return this.reviewReply(survivor);
   }
 
@@ -840,6 +853,8 @@ export class DraftStore {
     const copyDiffers = isDirty(source) && Boolean(copy.text || copy.attachmentIds.length) && !sameDraftContent(destination.content, copy);
     this.migrateRetained(source.key, to);
     this.slots.delete(source.key);
+    // A queued save of a source folded during its return completes with the survivor's write (settleFolded), not an early success.
+    if (this.returningSlots.has(source)) this.foldedInto.set(source, destination);
     this.saveStates.delete(source.key);
     if (copyDiffers) {
       this.retainCopy(to, copy);

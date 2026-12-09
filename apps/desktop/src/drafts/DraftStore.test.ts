@@ -142,6 +142,73 @@ describe("compose intent", () => {
     expect(store.retainedTexts("origin")).toContain("newer text");
   });
 
+  it("keeps an attachment added during a return when the redirect folds the source first, and writes it against the survivor", async () => {
+    const endReply = deferred<Draft>();
+    const followUp = deferred<Draft>();
+    const { end } = stubComposeHost({ end: () => endReply.promise });
+    const persist = vi.fn((input: DraftInput) => (persist.mock.calls.length === 1 ? followUp.promise : Promise.resolve(draft({ ...input, revision: "9" }))));
+    const store = new DraftStore(persist, events);
+    store.adopt("conversation-one", draft({ text: "stored text" }));
+    store.adopt("origin", draft({ id: "origin-draft", conversationId: "origin", text: "stored text", recipientIds: [], revision: "1" }));
+    const pending = store.endComposeIntent("conversation-one", "origin");
+    await vi.waitFor(() => expect(end).toHaveBeenCalledTimes(1));
+
+    const attached = store.edit("conversation-one", { attachmentIds: ["file-new"] });
+    store.followMerge("conversation-one", "origin");
+    endReply.resolve(draft({ id: "origin-draft", conversationId: "origin", text: "stored text", attachmentIds: [], recipientIds: [], revision: "2" }));
+    expect(await pending).toMatchObject({ ok: false, reviewRequired: true, key: "origin" });
+    await drainMicrotasks();
+    expect(persist).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "origin-draft", conversationId: "origin", text: "stored text", attachmentIds: ["file-new"], expectedRevision: "2" }));
+
+    let attachedSettled = false;
+    void attached.then(() => { attachedSettled = true; });
+    await drainMicrotasks();
+    expect(attachedSettled).toBe(false);
+    followUp.resolve(draft({ id: "origin-draft", conversationId: "origin", text: "stored text", attachmentIds: ["file-new"], recipientIds: [], revision: "3" }));
+    expect(await attached).toEqual({ ok: true });
+    expect(persist).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a text and an attachment added during a return when the redirect folds the source first: the reply's text is live, the local text is the retained copy, and the file is written", async () => {
+    const endReply = deferred<Draft>();
+    const followUp = deferred<Draft>();
+    const { end } = stubComposeHost({ end: () => endReply.promise });
+    const persist = vi.fn((input: DraftInput) => (persist.mock.calls.length === 1 ? followUp.promise : Promise.resolve(draft({ ...input, revision: "9" }))));
+    const store = new DraftStore(persist, events);
+    store.adopt("conversation-one", draft({ text: "stored text" }));
+    store.adopt("origin", draft({ id: "origin-draft", conversationId: "origin", text: "stored text", recipientIds: [], revision: "1" }));
+    const pending = store.endComposeIntent("conversation-one", "origin");
+    await vi.waitFor(() => expect(end).toHaveBeenCalledTimes(1));
+
+    const edited = store.edit("conversation-one", { text: "newer text", attachmentIds: ["file-new"] });
+    store.followMerge("conversation-one", "origin");
+    endReply.resolve(draft({ id: "origin-draft", conversationId: "origin", text: "stored text", attachmentIds: [], recipientIds: [], revision: "2" }));
+    expect(await pending).toMatchObject({ ok: false, reviewRequired: true, key: "origin" });
+    await drainMicrotasks();
+    expect(persist).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "origin-draft", conversationId: "origin", text: "stored text", attachmentIds: ["file-new"], expectedRevision: "2" }));
+    expect(store.retainedTexts("origin")).toContain("newer text");
+
+    followUp.resolve(draft({ id: "origin-draft", conversationId: "origin", text: "stored text", attachmentIds: ["file-new"], recipientIds: [], revision: "3" }));
+    expect(await edited).toEqual({ ok: true });
+  });
+
+  it("a redirect that folds the source during a return with no change in the call writes nothing more (guard)", async () => {
+    const endReply = deferred<Draft>();
+    const { end } = stubComposeHost({ end: () => endReply.promise });
+    const persist = vi.fn(async (input: DraftInput) => draft({ ...input, revision: "9" }));
+    const store = new DraftStore(persist, events);
+    store.adopt("conversation-one", draft({ text: "stored text" }));
+    store.adopt("origin", draft({ id: "origin-draft", conversationId: "origin", text: "stored text", recipientIds: [], revision: "1" }));
+    const pending = store.endComposeIntent("conversation-one", "origin");
+    await vi.waitFor(() => expect(end).toHaveBeenCalledTimes(1));
+
+    store.followMerge("conversation-one", "origin");
+    endReply.resolve(draft({ id: "origin-draft", conversationId: "origin", text: "stored text", attachmentIds: [], recipientIds: [], revision: "2" }));
+    await pending;
+    await drainMicrotasks();
+    expect(persist).not.toHaveBeenCalled();
+  });
+
   it("flushes edits before beginning and adopts the returned recipients and revision", async () => {
     const order: string[] = [];
     const persist = vi.fn(async (input: DraftInput) => {
