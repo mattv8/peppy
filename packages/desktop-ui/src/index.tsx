@@ -644,6 +644,8 @@ export function RecipientChipInput({
         commitTokens(value, false, true);
       }}
       onPaste={(event) => {
+        // A paste is the user editing the field: it lifts a discard's blur-suppression even when it does not go through onChange.
+        suppressBlurCommitRef.current = false;
         const pasted = event.clipboardData.getData("text");
         if (!/[,;\n]/.test(pasted)) return;
         event.preventDefault();
