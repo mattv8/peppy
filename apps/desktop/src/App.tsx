@@ -5055,7 +5055,9 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       setComposerNotice(slotKey, UPDATE_SEND_FAILURE, "warning");
       return;
     }
-    if (options.reviewedMembers) void store.edit(slotKey, { recipientIds: [...options.reviewedMembers] });
+    const reviewedMembers = options.reviewedMembers
+      ?? (groupNotice?.kind === "members-changed" && groupNotice.key === slotKey ? groupNotice.members : undefined);
+    if (reviewedMembers) void store.edit(slotKey, { recipientIds: [...reviewedMembers] });
     autoAcknowledgeDraftSyncNotice();
     const session = currentSearchSessionKey();
     const sendComposeSessionId = composeSessionRef.current?.id;
@@ -5072,7 +5074,6 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     const inFlightSend = createInFlightSend();
     inFlightSendRef.current = inFlightSend;
     setSending(true);
-    setGroupNotice(null);
     setComposerNotice(slotKey, "");
     setDraftNotice((notice) => notice?.key === slotKey && notice.event === "stale-send" ? undefined : notice);
     draftNoticesRef.current.delete(slotKey);
@@ -5154,6 +5155,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       pendingSendId = pendingSend.id;
       setPendingSends((sends) => [...sends, pendingSend]);
       if (!detachedHistoryRef.current) nearBottom.current = true;
+      setGroupNotice(null);
       store.hold(current.key);
       store.clearForSend(current.key);
       const sentSlot = store.get(current.key);
@@ -5178,6 +5180,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
         });
         if (!mountedRef.current || session !== currentSearchSessionKey() || !store.get(current.key)) return;
         if (!result.accepted) {
+          if (result.revision) store.adoptRevision(current.key, result.revision);
           restoreUnsent();
           if (result.refusedAttachmentIds?.length) {
             const refused = new Set(result.refusedAttachmentIds);
@@ -5199,7 +5202,13 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
         }
         const postSendSlot = store.get(current.key);
         const postSendContent = postSendSlot && postSendSlot.generation > sentGeneration ? postSendSlot.content : undefined;
-        store.markSent(current.key, sentGeneration, result.revision, postSendContent);
+        store.markSent(
+          current.key,
+          sentGeneration,
+          result.revision,
+          postSendContent,
+          Boolean(latestConversation?.group && latestConversation.group.state !== "unlinked"),
+        );
         inFlightSend.settle("sent");
         if (reply) clearReplyTarget(reply.selection);
         if (composeSessionRef.current?.id === sendComposeSessionId) {
@@ -6342,6 +6351,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     displayName: (address) => displayAddressName(address, resolution),
     canResend: active?.group?.state === "live" || active?.group?.state === "paused",
     checking: active?.group?.state === "paused",
+    sending,
     writesPaused: isWritesPaused(snapshot),
     memberChangeHold: memberSendHold,
     memberChanges: active?.group ? {

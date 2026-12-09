@@ -352,13 +352,15 @@ describe("group details button gate (as at HEAD, plus the RCS-only group)", () =
 });
 
 describe("send refusals", () => {
-  it("does not edit reviewed members when resend is clicked during an in-flight send", async () => {
+  it("disables group-send-updated while a retry send is in flight and ignores duplicate clicks", async () => {
     useSnapshot([groupConversation()]);
     const members = [...MEMBERS, "+15555550123"];
     const refusal: SendResultView = { accepted: false, status: "failed-before-submit", reason: "members_changed", group: { members, memberRevision: "4" } };
-    let release = () => {};
+    let releaseSave = () => {};
+    const save = vi.mocked(bridge.save_draft).getMockImplementation()!;
+    let releaseSend = () => {};
     const sendDraft = vi.spyOn(bridge, "send_draft").mockResolvedValueOnce(refusal).mockImplementationOnce(
-      () => new Promise<SendResultView>((resolve) => { release = () => resolve({ accepted: true, status: "submitted", revision: "2" }); }),
+      () => new Promise<SendResultView>((resolve) => { releaseSend = () => resolve({ accepted: true, status: "submitted", revision: "3" }); }),
     );
     render(<App />);
     await typeText("Keep me");
@@ -374,16 +376,113 @@ describe("send refusals", () => {
       expect(button).toBeInTheDocument();
       return button!;
     });
-    const send = await sendButton();
-    act(() => {
-      fireEvent.click(send);
-      fireEvent.click(resend);
+    expect(resend).not.toHaveAttribute("aria-disabled", "true");
+    vi.mocked(bridge.save_draft).mockImplementationOnce(async (input) => {
+      await new Promise<void>((resolve) => { releaseSave = resolve; });
+      return save(input);
     });
+    const send = await sendButton();
+    fireEvent.click(send);
+    await waitFor(() => expect(document.getElementById("group-send-updated")).toHaveAttribute("aria-disabled", "true"));
+    const savesBeforeResendClick = vi.mocked(bridge.save_draft).mock.calls.length;
+    fireEvent.click(document.getElementById("group-send-updated")!);
+    await act(async () => { releaseSave(); });
     await waitFor(() => expect(sendDraft).toHaveBeenCalledTimes(2));
-    expect(vi.mocked(bridge.save_draft).mock.calls.some(([input]) => JSON.stringify(input.recipientIds) === JSON.stringify(members))).toBe(false);
-    expect(sentAt(sendDraft, 1).recipientIds).not.toEqual(members);
-    expect(sendDraft).toHaveBeenCalledTimes(2);
-    await act(async () => { release(); });
+    expect(vi.mocked(bridge.save_draft).mock.calls.length).toBe(savesBeforeResendClick);
+    expect(sentAt(sendDraft, 1)).toMatchObject({ recipientIds: members, expectedMemberRevision: "4" });
+    await act(async () => { releaseSend(); });
+  });
+
+  it("retries via the main Send button with both the reviewed member revision and updated recipients", async () => {
+    useSnapshot([groupConversation()]);
+    const members = [...MEMBERS, "+15555550123"];
+    const refusal: SendResultView = { accepted: false, status: "failed-before-submit", reason: "members_changed", group: { members, memberRevision: "4" } };
+    const sendDraft = vi.spyOn(bridge, "send_draft").mockResolvedValueOnce(refusal).mockResolvedValue({ accepted: true, status: "submitted", revision: "3" });
+    render(<App />);
+    await typeText("Keep me");
+    fireEvent.click(await sendButton());
+    await waitFor(() => expect(document.getElementById("composer-group-changed")).toBeInTheDocument());
+
+    fireEvent.click(await sendButton());
+    await waitFor(() => expect(sendDraft).toHaveBeenCalledTimes(2));
+    expect(sentAt(sendDraft, 1)).toMatchObject({ recipientIds: members, expectedMemberRevision: "4" });
+    const saveIndex = vi.mocked(bridge.save_draft).mock.calls.findIndex(([input]) => JSON.stringify(input.recipientIds) === JSON.stringify(members));
+    expect(saveIndex).toBeGreaterThanOrEqual(0);
+    expect(vi.mocked(bridge.save_draft).mock.invocationCallOrder[saveIndex]).toBeLessThan(sendDraft.mock.invocationCallOrder[1]);
+  });
+
+  it("clears draft recipientIds after a successful linked-group send so the next send does not carry stale recipients", async () => {
+    useSnapshot([groupConversation()]);
+    const members = [...MEMBERS, "+15555550123"];
+    const refusal: SendResultView = { accepted: false, status: "failed-before-submit", reason: "members_changed", group: { members, memberRevision: "4" } };
+    const sendDraft = vi.spyOn(bridge, "send_draft")
+      .mockResolvedValueOnce(refusal)
+      .mockResolvedValueOnce({ accepted: true, status: "submitted", revision: "4" })
+      .mockResolvedValueOnce({ accepted: true, status: "submitted", revision: "6" });
+    render(<App />);
+    await typeText("First");
+    fireEvent.click(await sendButton());
+    await waitFor(() => expect(document.getElementById("composer-group-changed")).toBeInTheDocument());
+
+    fireEvent.click(await sendButton());
+    await waitFor(() => expect(sendDraft).toHaveBeenCalledTimes(2));
+    expect(sentAt(sendDraft, 1)).toMatchObject({ recipientIds: members, expectedMemberRevision: "4" });
+
+    await typeText("Second");
+    fireEvent.click(await sendButton());
+    await waitFor(() => expect(sendDraft).toHaveBeenCalledTimes(3));
+    expect(sentAt(sendDraft, 2)).toMatchObject({ text: "Second", recipientIds: [] });
+  });
+
+  it("adopts a newer draft revision returned on a members-changed refusal before retrying", async () => {
+    useSnapshot([groupConversation()]);
+    const refusal: SendResultView = {
+      accepted: false,
+      status: "failed-before-submit",
+      reason: "members_changed",
+      revision: "9",
+    };
+    const sendDraft = vi.spyOn(bridge, "send_draft")
+      .mockResolvedValueOnce(refusal)
+      .mockResolvedValueOnce({ accepted: true, status: "submitted", revision: "10" });
+    render(<App />);
+    await typeText("Keep me");
+    fireEvent.click(await sendButton());
+    await waitFor(() => expect(document.getElementById("composer-group-changed")).toBeInTheDocument());
+
+    fireEvent.click(await sendButton());
+    await waitFor(() => expect(sendDraft).toHaveBeenCalledTimes(2));
+    expect(sentAt(sendDraft, 1)).toMatchObject({ expectedRevision: "9" });
+  });
+
+  it("preserves an active members-changed notice when a preflight check fails", async () => {
+    useSnapshot([groupConversation()]);
+    let notify = () => {};
+    vi.mocked(bridge.subscribe).mockImplementation((listener) => { notify = listener; return () => {}; });
+    const members = [...MEMBERS, "+15555550123"];
+    const refusal: SendResultView = { accepted: false, status: "failed-before-submit", reason: "members_changed", group: { members, memberRevision: "4" } };
+    const sendDraft = vi.spyOn(bridge, "send_draft").mockResolvedValueOnce(refusal);
+    render(<App />);
+    await typeText("Keep me");
+    fireEvent.click(await sendButton());
+    const alert = await waitFor(() => {
+      const found = document.getElementById("composer-group-changed");
+      expect(found).toBeInTheDocument();
+      return found!;
+    });
+
+    snapshot = { ...snapshot, gateways: [] };
+    await act(async () => { notify(); });
+    fireEvent.click(alert.querySelector<HTMLButtonElement>("[data-inline-status-trigger]")!);
+    fireEvent.click(await waitFor(() => {
+      const button = document.getElementById("group-send-updated");
+      expect(button).toBeInTheDocument();
+      return button!;
+    }));
+
+    await waitFor(() => expect(screen.getByText(/Not sent:/)).toBeInTheDocument());
+    expect(sendDraft).toHaveBeenCalledTimes(1);
+    expect(document.getElementById("composer-group-changed")).toBeInTheDocument();
   });
 
   it("shows the wrong-phone refusal without an action and keeps the draft", async () => {

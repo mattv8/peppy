@@ -169,6 +169,7 @@ pub struct LinkedGroup {
 pub enum LinkedGroupRefusal {
     MembersChanged,
     NotLinkOwner,
+    Withdrawn,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -227,12 +228,12 @@ pub(crate) fn check_linked_group_send(
     expected_member_revision: Option<u64>,
     route_gateway: DeviceId,
 ) -> Result<Option<LinkedGroupSendCheck>, Error> {
-    let Some(group) = linked_group(conn, conversation_id)?
-        .filter(|group| group.state != GroupLinkState::Withdrawn)
-    else {
+    let Some(group) = linked_group(conn, conversation_id)? else {
         return Ok(None);
     };
-    let refusal = if group.owner_device_id != Some(route_gateway) {
+    let refusal = if group.state == GroupLinkState::Withdrawn {
+        Some(LinkedGroupRefusal::Withdrawn)
+    } else if group.owner_device_id != Some(route_gateway) {
         Some(LinkedGroupRefusal::NotLinkOwner)
     } else {
         let recipients_changed = (!recipients.is_empty() || !implicit_reply)
@@ -2987,6 +2988,52 @@ mod tests {
     }
 
     #[test]
+    fn withdrawn_linked_group_send_check_returns_withdrawn_before_owner_and_members() {
+        let gateway = Gateway::open();
+        let conversation = linked_group_conversation(&gateway);
+        let revision = gateway.member_revision(conversation);
+        gateway
+            .client
+            .lock()
+            .unwrap()
+            .conn
+            .execute(
+                "UPDATE rcs_group_mapping SET state='withdrawn' WHERE conversation_id=?",
+                params![conversation.to_string()],
+            )
+            .unwrap();
+        let check = |recipients: &[&str], implicit, expected, device| {
+            gateway
+                .client
+                .check_linked_group_send(
+                    conversation,
+                    &recipients
+                        .iter()
+                        .map(|value| (*value).to_owned())
+                        .collect::<Vec<_>>(),
+                    implicit,
+                    expected,
+                    device,
+                )
+                .unwrap()
+                .expect("withdrawn linked group still returns a send check")
+        };
+        // Even with matching owner, members, and revision, withdrawn is refused.
+        let matching = check(&[ALEX, SAM], false, Some(revision), gateway.device);
+        assert_eq!(matching.group.state, GroupLinkState::Withdrawn);
+        assert_eq!(matching.refusal, Some(LinkedGroupRefusal::Withdrawn));
+        // Wrong gateway and mismatched/invalid recipients and stale revision still yield Withdrawn.
+        let mismatched = check(
+            &["not-a-number"],
+            false,
+            Some(revision + 1),
+            DeviceId::new(),
+        );
+        assert_eq!(mismatched.group.state, GroupLinkState::Withdrawn);
+        assert_eq!(mismatched.refusal, Some(LinkedGroupRefusal::Withdrawn));
+    }
+
+    #[test]
     fn peer_without_a_mapping_row_sends_no_create_request_to_a_linked_group() {
         let gateway = Gateway::open();
         let conversation = linked_group_conversation(&gateway);
@@ -3012,7 +3059,7 @@ mod tests {
     fn accepted_linked_group_send_still_queues_with_a_stale_revision() {
         let gateway = Gateway::open();
         let conversation = linked_group_conversation(&gateway);
-        let stale = gateway.member_revision(conversation) + 1;
+        let original_revision = gateway.member_revision(conversation);
         let draft = draft_to(&gateway, &[ALEX, SAM]);
         {
             let store = gateway.client.lock().unwrap();
@@ -3034,11 +3081,19 @@ mod tests {
                 draft.draft_id,
                 draft.revision,
                 None,
-                Some(group_send(None, Some(stale))),
+                Some(group_send(None, Some(original_revision))),
             )
             .unwrap()
             .remote
             .unwrap();
+        // Roster advances after the intent was sealed, making original_revision stale.
+        gateway
+            .ingest(&snapshot(
+                2,
+                vec![group("g1", &[ALEX, SAM, "+15551230003"], "Weekend", NOW + 1_000)],
+            ))
+            .unwrap();
+        assert!(gateway.member_revision(conversation) > original_revision);
         gateway
             .client
             .send_compose_draft_accepted(draft.draft_id, draft.revision, intent.command_id)
@@ -3057,7 +3112,7 @@ mod tests {
                 group_create,
             })) => {
                 assert_eq!(message.recipients, [ALEX, SAM]);
-                assert_eq!(expected_member_revision, Some(stale));
+                assert_eq!(expected_member_revision, Some(original_revision));
                 assert_eq!(group_create, None);
             }
             _ => panic!("expected the accepted command"),
