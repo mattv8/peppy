@@ -1,9 +1,21 @@
-import { AsYouType, parsePhoneNumberFromString } from "libphonenumber-js/min";
+import { AsYouType, parsePhoneNumberFromString, type PhoneNumber } from "libphonenumber-js/min";
 
 const phoneCharacters = /^\+?[\d\s().-]+$/;
 
 function hasAllowedPhoneCharacters(value: string): boolean {
   return phoneCharacters.test(value);
+}
+
+function parseValidPhoneNumber(input: string): PhoneNumber | null {
+  const value = input.trim();
+  if (!value || !hasAllowedPhoneCharacters(value)) return null;
+
+  const phoneNumber = parsePhoneNumberFromString(value, {
+    defaultCountry: "US",
+    extract: false,
+  });
+
+  return phoneNumber?.isValid() ? phoneNumber : null;
 }
 
 function hasWhitespaceNumberBoundary(value: string): boolean {
@@ -24,15 +36,7 @@ function hasWhitespaceNumberBoundary(value: string): boolean {
  * or SMS capability.
  */
 export function normalizePhoneNumber(input: string): string | null {
-  const value = input.trim();
-  if (!value || !hasAllowedPhoneCharacters(value)) return null;
-
-  const phoneNumber = parsePhoneNumberFromString(value, {
-    defaultCountry: "US",
-    extract: false,
-  });
-
-  return phoneNumber?.isValid() ? phoneNumber.number : null;
+  return parseValidPhoneNumber(input)?.number ?? null;
 }
 
 export function isValidPhoneNumber(input: string): boolean {
@@ -47,12 +51,16 @@ export function canonicalRecipientAddress(value: string): string {
   return normalizePhoneNumber(value) ?? value.trim();
 }
 
-const FORMATTED_PHONE_CACHE_LIMIT = 500;
+const FORMATTED_PHONE_CACHE_LIMIT = 4096;
 const formattedPhoneNumbers = new Map<string, string>();
 
 export function formatPhoneNumber(input: string): string {
   const cached = formattedPhoneNumbers.get(input);
-  if (cached !== undefined) return cached;
+  if (cached !== undefined) {
+    formattedPhoneNumbers.delete(input);
+    formattedPhoneNumbers.set(input, cached);
+    return cached;
+  }
 
   const formatted = formatPhoneNumberUncached(input);
   if (formattedPhoneNumbers.size >= FORMATTED_PHONE_CACHE_LIMIT) {
@@ -64,10 +72,7 @@ export function formatPhoneNumber(input: string): string {
 }
 
 function formatPhoneNumberUncached(input: string): string {
-  const normalized = normalizePhoneNumber(input);
-  if (!normalized) return input;
-
-  const phoneNumber = parsePhoneNumberFromString(normalized);
+  const phoneNumber = parseValidPhoneNumber(input);
   if (!phoneNumber) return input;
 
   return phoneNumber.countryCallingCode === "1"

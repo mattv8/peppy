@@ -262,8 +262,13 @@ export type PluginPhoneRulesEntry = { gatewayId: string; label: string | null; s
 /** The phones holding this desktop's rule sets for one plugin. */
 export type PluginPhoneRules = { pluginId: string; phones: PluginPhoneRulesEntry[] };
 
+export type LoadStateOptions = {
+  metadataOnly?: boolean;
+  conversationOnly?: boolean;
+};
+
 export interface DesktopBridge {
-  load_state(conversationId?: string, historyFromMessageId?: string, options?: { metadataOnly?: boolean }): Promise<DesktopSnapshot>;
+  load_state(conversationId?: string, historyFromMessageId?: string, options?: LoadStateOptions): Promise<DesktopSnapshot>;
   search_local(input: LocalSearchRequest): Promise<LocalSearchPage>;
   advance_search_index(input?: { budgetRows?: number }): Promise<SearchIndexProgress>;
   get_history_search(): Promise<HistorySearchSnapshot>;
