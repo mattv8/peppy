@@ -43,6 +43,7 @@ internal class RcsReceiveCoordinator(
     /** Wakes a gateway pass after core invalidates a mapping for a protocol switch. Best effort. */
     private val requestUpload: () -> Unit = { GatewayWork.enqueueAfterCapture(context.applicationContext, GatewayEnqueueCause.RCS_RECEIVE) },
     private val requestReactionUpload: () -> Unit = { GatewayWork.enqueueAfterCapture(context.applicationContext, GatewayEnqueueCause.RCS_REACTION_RECEIVE) },
+    private val requestMediaReceive: () -> Unit = GoogleMessagesLinkService::requestRcsMediaReceive,
 ) : RcsReceiveSink {
     private val locks = ConcurrentHashMap<String, Any>()
     private val sweepLock = Any()
@@ -67,13 +68,17 @@ internal class RcsReceiveCoordinator(
         if (event is LiveEvent.Record && unknownGroupSender(event.record)) reconcileGroups()
         var invalidated = false
         var reactionsIngested = false
+        var mediaReceiveNeeded = false
         synchronized(lock(context.conversationId)) {
             if (!enabled()) return
             when (event) {
                 is LiveEvent.Record -> runCatching {
                     val outcome = core.ingest(context, event.record, NativeRcsObservationProvenance.LIVE)
                     if (ingestReactions(event.record)) reactionsIngested = true
-                    GoogleMessagesLinkService.requestRcsMediaReceive()
+                    // Wake receive downloads even on Duplicate so late attachments or upgraded media refs download immediately.
+                    if (event.hasAttachments && !outcome.recordOutcome.startsWith(REJECTED_PREFIX)) {
+                        mediaReceiveNeeded = true
+                    }
                     // The proof was withdrawn after the context was read. A new proof reopens the
                     // lane, and recovery then fetches this record from the unchanged watermark.
                     if (outcome.recordOutcome == UNPROVEN_REFUSAL) bootstrapRequest(googleId)
@@ -88,6 +93,7 @@ internal class RcsReceiveCoordinator(
         }
         if (invalidated) requestGatewayUpload()
         if (reactionsIngested) requestReactionGatewayUpload()
+        if (mediaReceiveNeeded) requestMediaReceiveBestEffort()
     }
 
     private fun requestGatewayUpload() {
@@ -96,6 +102,14 @@ internal class RcsReceiveCoordinator(
 
     private fun requestReactionGatewayUpload() {
         runCatching { requestReactionUpload() }
+    }
+
+    private fun requestMediaReceiveBestEffort() {
+        try {
+            requestMediaReceive()
+        } catch (_: Throwable) {
+            recordGoogleMessagesLinkEvent("link", "rcs_callback_failed", 0)
+        }
     }
 
     /**
@@ -206,8 +220,11 @@ internal class RcsReceiveCoordinator(
     ): Recovery {
         val invalidated = AtomicBoolean()
         val reactionsIngested = AtomicBoolean()
+        val mediaReceiveNeeded = AtomicBoolean()
         val pages = AtomicInteger()
-        val result = synchronized(lock(initial.conversationId)) { traverse(handle, initial, cancelled, current, invalidated, reactionsIngested, pages, tally) }
+        val result = synchronized(lock(initial.conversationId)) {
+            traverse(handle, initial, cancelled, current, invalidated, reactionsIngested, mediaReceiveNeeded, pages, tally)
+        }
         when (result) {
             RcsRecoveryResult.ABORTED -> recordGoogleMessagesLinkEvent("link", "rcs_recovery_aborted", 0)
             RcsRecoveryResult.INCOMPLETE -> recordGoogleMessagesLinkEvent("link", "rcs_recovery_incomplete", 0)
@@ -217,6 +234,7 @@ internal class RcsReceiveCoordinator(
             invalidated.get() -> requestGatewayUpload()
             reactionsIngested.get() -> requestReactionGatewayUpload()
         }
+        if (mediaReceiveNeeded.get()) requestMediaReceiveBestEffort()
         return Recovery(result, pages.get())
     }
 
@@ -232,6 +250,7 @@ internal class RcsReceiveCoordinator(
         current: () -> Boolean,
         invalidated: AtomicBoolean,
         reactionsIngested: AtomicBoolean,
+        mediaReceiveNeeded: AtomicBoolean,
         pages: AtomicInteger,
         tally: SweepTally?,
     ): RcsRecoveryResult {
@@ -257,7 +276,7 @@ internal class RcsReceiveCoordinator(
                     reconcileGroups()
                     rereadDone = true
                 }
-                if (record.sentAtMs >= floorMs && ingestAborts(context, record.json, reactionsIngested)) return aborted("ingest_refused")
+                if (record.sentAtMs >= floorMs && ingestAborts(context, record, reactionsIngested, mediaReceiveNeeded)) return aborted("ingest_refused")
             }
             for (signal in page.signals) {
                 if (!active(cancelled, current)) return aborted("cancelled")
@@ -331,13 +350,20 @@ internal class RcsReceiveCoordinator(
     }
 
     /** True when the ingest must abort the run. A duplicate or a provider-floor refusal is a skip. */
-    private fun ingestAborts(context: NativeRcsReceiveContext, record: String, reactionsIngested: AtomicBoolean): Boolean {
+    private fun ingestAborts(
+        context: NativeRcsReceiveContext,
+        record: PageRecord,
+        reactionsIngested: AtomicBoolean,
+        mediaReceiveNeeded: AtomicBoolean,
+    ): Boolean {
         val outcome = runCatching {
-            core.ingest(context, record, NativeRcsObservationProvenance.HISTORICAL).also {
-                if (ingestReactions(record)) reactionsIngested.set(true)
-                GoogleMessagesLinkService.requestRcsMediaReceive()
+            core.ingest(context, record.json, NativeRcsObservationProvenance.HISTORICAL).also {
+                if (ingestReactions(record.json)) reactionsIngested.set(true)
             }
         }.getOrNull() ?: return true
+        if (record.hasAttachments && !outcome.recordOutcome.startsWith(REJECTED_PREFIX)) {
+            mediaReceiveNeeded.set(true)
+        }
         val refusal = listOfNotNull(outcome.recordOutcome, outcome.statusOutcome).firstOrNull { it.startsWith(REJECTED_PREFIX) } ?: return false
         return refusal != PROVIDER_FLOOR_REFUSAL
     }
@@ -397,7 +423,8 @@ internal class RcsReceiveCoordinator(
         val envelope = JSONObject(json)
         when (envelope.getString("code")) {
             "ok" -> envelope.getJSONObject("record").let { record ->
-                LiveEvent.Record(record.getString("google_conversation_id"), record.toString())
+                val hasAttachments = record.optJSONArray("attachments")?.let { it.length() > 0 } == true
+                LiveEvent.Record(record.getString("google_conversation_id"), record.toString(), hasAttachments)
             }
             "protocol_switch" -> LiveEvent.ProtocolSwitch(envelope.getString("google_conversation_id"))
             else -> null
@@ -411,7 +438,10 @@ internal class RcsReceiveCoordinator(
         Page(
             code = value.getString("code"),
             records = List(records.length()) { index ->
-                records.getJSONObject(index).let { PageRecord(it.toString(), it.optLong("sent_at_ms")) }
+                records.getJSONObject(index).let { record ->
+                    val hasAttachments = record.optJSONArray("attachments")?.let { it.length() > 0 } == true
+                    PageRecord(record.toString(), record.optLong("sent_at_ms"), hasAttachments)
+                }
             },
             signals = List(signals.length()) { index ->
                 signals.getJSONObject(index).let { signal ->
@@ -467,12 +497,12 @@ internal class RcsReceiveCoordinator(
 
     private data class Swept(val activityMs: Long, val atElapsedMs: Long)
 
-    private class PageRecord(val json: String, val sentAtMs: Long)
+    private class PageRecord(val json: String, val sentAtMs: Long, val hasAttachments: Boolean)
     private class PageSignal(val googleConversationId: String, val sentAtMs: Long?)
 
     private sealed interface LiveEvent {
         val googleConversationId: String
-        data class Record(override val googleConversationId: String, val record: String) : LiveEvent
+        data class Record(override val googleConversationId: String, val record: String, val hasAttachments: Boolean) : LiveEvent
         data class ProtocolSwitch(override val googleConversationId: String) : LiveEvent
     }
 

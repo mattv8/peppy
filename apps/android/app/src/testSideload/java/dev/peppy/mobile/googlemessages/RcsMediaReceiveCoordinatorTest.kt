@@ -221,6 +221,23 @@ class RcsMediaReceiveCoordinatorTest {
         assertEquals("wake", h.events.last())
     }
 
+    @Test fun `download request passes 32 MiB max_bytes even when task plaintextBytes is smaller`() {
+        val task = NativePendingRcsMediaReceive(
+            messageId = "msg-1",
+            attachmentIndex = 0u,
+            mediaRef = """{"media_id":"thumb-1","thumbnail_only":true}""",
+            mediaType = "image/jpeg",
+            displayName = "photo.jpg",
+            plaintextBytes = 92_431u,
+            state = "downloading",
+        )
+        val dest = File("/tmp/rcs-media-download-test.bin")
+        val request = JSONObject(buildRcsMediaDownloadRequest(task, dest))
+        assertEquals(task.mediaRef, request.getString("media_ref"))
+        assertEquals(dest.absolutePath, request.getString("dest_path"))
+        assertEquals(32L * 1024L * 1024L, request.getLong("max_bytes"))
+    }
+
     private class Harness : AutoCloseable, RcsMediaReceiveIo {
         val id = "11111111-1111-1111-1111-111111111111"
         val events = mutableListOf<String>()

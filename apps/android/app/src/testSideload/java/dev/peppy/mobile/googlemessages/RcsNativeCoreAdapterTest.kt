@@ -14,10 +14,14 @@ import uniffi.peppy_mobile_bindings.NativeRcsMappingVerification
 import uniffi.peppy_mobile_bindings.NativeRcsTargetDecision
 import uniffi.peppy_mobile_bindings.NativeRcsTargetReason
 import uniffi.peppy_mobile_bindings.NativeRcsTargetVerdict
+import uniffi.peppy_mobile_bindings.gatewayHasPendingRcsMediaCaption
 import uniffi.peppy_mobile_bindings.gatewayNextRcsContextTuple
 import uniffi.peppy_mobile_bindings.gatewayNextRcsMappingRevision
+import uniffi.peppy_mobile_bindings.gatewayPrepareNativeRcsMediaCaptionSend
 import uniffi.peppy_mobile_bindings.gatewayPrepareNativeRcsSend
 import uniffi.peppy_mobile_bindings.gatewayProvedGroupMemberDigest
+import uniffi.peppy_mobile_bindings.gatewayRecordRcsMediaCaptionCommit
+import uniffi.peppy_mobile_bindings.gatewayRecordRcsMediaCaptionOutcome
 import uniffi.peppy_mobile_bindings.gatewayRecordRcsOutcomeUnknown
 import uniffi.peppy_mobile_bindings.gatewayVerifyRcsGroupRoute
 
@@ -233,6 +237,62 @@ class RcsNativeCoreAdapterTest {
         assertTrue(Thread.interrupted())
     }
 
+    @Test fun `media caption port routes prepare commit ack refusal and outcome_unknown cleanly`() {
+        val ordinary = FakePort()
+        val preparation = FakePreparation(facts = "caption-facts", committed = FakeCommitted(commandId = "cmd-1"))
+        val captionEvents = mutableListOf<String>()
+        var clockMs = 500L
+        val port = GeneratedNativeRcsMediaCaptionPort(
+            ordinary = ordinary,
+            prepareCaption = { commandId, atMs ->
+                captionEvents += "prepare:$commandId:$atMs"
+                preparation
+            },
+            recordCommit = { commandId -> captionEvents += "commit:$commandId" },
+            recordOutcome = { commandId, code, atMs -> captionEvents += "outcome:$commandId:$code:$atMs" },
+            nowMs = { ++clockMs },
+        )
+        val lease = NativeRcsCoreLease(port, RcsNativeClock { ++now }, { released++ })
+        // Route proofs delegate to the ordinary port.
+        assertEquals(RcsNativeMappingVerification.Mapped, lease.verifyMapping("obs"))
+        assertEquals("obs", ordinary.observation)
+
+        val prepared = lease.prepare("cmd-1", 0)
+        assertEquals("caption-facts", prepared.factsJson)
+        val committed = prepared.begin("obs", 0) as RcsNativeBeginResult.Committed
+        assertTrue(lease.beforeEffect())
+        assertTrue(lease.recordTransportAcknowledged(committed.handle.tmpId, committed.handle.googleConversationId))
+        assertTrue(lease.recordSubmitted(committed.handle.tmpId, committed.handle.googleConversationId))
+        assertTrue(lease.recordOutcomeUnknown())
+        assertTrue(lease.recordPreEffectRefusal(membersChanged = false))
+
+        assertEquals(
+            listOf(
+                "prepare:cmd-1:102",
+                "commit:cmd-1",
+                "outcome:cmd-1:ok:501",
+                "outcome:cmd-1:outcome_unknown:502",
+                "outcome:cmd-1:rejected:503",
+            ),
+            captionEvents,
+        )
+        assertTrue("ordinary port should not receive caption ledger writes", ordinary.effects.isEmpty())
+
+        // Separate lease verifies members_changed refusal code routing.
+        val membersEvents = mutableListOf<String>()
+        val membersPort = GeneratedNativeRcsMediaCaptionPort(
+            ordinary = FakePort(),
+            prepareCaption = { _, _ -> FakePreparation(committed = FakeCommitted(commandId = "cmd-2")) },
+            recordCommit = {},
+            recordOutcome = { commandId, code, atMs -> membersEvents += "$commandId:$code:$atMs" },
+            nowMs = { 777L },
+        )
+        val membersLease = NativeRcsCoreLease(membersPort, RcsNativeClock { 10L }, {})
+        membersLease.prepare("cmd-2", 0).begin("obs", 0) as RcsNativeBeginResult.Committed
+        assertTrue(membersLease.recordPreEffectRefusal(membersChanged = true))
+        assertEquals(listOf("cmd-2:members_changed:777"), membersEvents)
+    }
+
     private fun lease(port: FakePort): NativeRcsCoreLease = NativeRcsCoreLease(port, RcsNativeClock { ++now }, { released++ })
 
     private class FakePort(
@@ -339,6 +399,11 @@ class RcsNativeCoreAdapterGatewaySmokeTest : GatewayTestBase() {
             gatewayNextRcsContextTuple(nativeLease.client, "native-smoke-runtime", 1u, 1u, "native-smoke-pairing").contextRevision,
         )
         assertTrue(runCatching { gatewayPrepareNativeRcsSend(nativeLease.client, "foreign-command", 1L) }.isFailure)
+        assertFalse(gatewayHasPendingRcsMediaCaption(nativeLease.client, "00000000-0000-4000-8000-000000000099"))
+        assertTrue(runCatching { gatewayPrepareNativeRcsMediaCaptionSend(nativeLease.client, "00000000-0000-4000-8000-000000000099", 1L) }.isFailure)
+        assertTrue(runCatching { gatewayRecordRcsMediaCaptionCommit(nativeLease.client, "00000000-0000-4000-8000-000000000099") }.isFailure)
+        assertTrue(runCatching { gatewayRecordRcsMediaCaptionOutcome(nativeLease.client, "00000000-0000-4000-8000-000000000099", "ok", 1L) }.isFailure)
+        assertTrue(runCatching { RcsNativeCoreAdapter(context, RcsNativeClock { 1L }, mediaAttachmentIndex = 0u, mediaCaption = true) }.isFailure)
         // Through the real library: no digest for a conversation that is not a Live group, and an
         // unparseable route observation is refused rather than advancing the context.
         assertEquals(null, gatewayProvedGroupMemberDigest(nativeLease.client, "00000000-0000-4000-8000-000000000001"))

@@ -43,10 +43,12 @@ import uniffi.peppy_mobile_bindings.NativeClient
 import dev.peppy.mobile.gateway.cachedProducerRetirement
 import dev.peppy.mobile.gateway.revocationCheckedCandidates
 import uniffi.peppy_mobile_bindings.gatewayNextRcsMediaAttachment
+import uniffi.peppy_mobile_bindings.gatewayHasPendingRcsMediaCaption
 import uniffi.peppy_mobile_bindings.gatewayDecryptRcsAttachmentToFile
 import uniffi.peppy_mobile_bindings.gatewayMarkRcsMediaUploading
 import uniffi.peppy_mobile_bindings.gatewayMarkRcsMediaReferenceReady
 import uniffi.peppy_mobile_bindings.gatewayRecordRcsMediaOutcome
+import uniffi.peppy_mobile_bindings.gatewayRecordRcsMediaCaptionOutcome
 import uniffi.peppy_mobile_bindings.rcsCanonicalizerRevision
 
 internal val DEFAULT_NOTIFICATION_EXECUTOR = Executors.newSingleThreadExecutor()
@@ -401,11 +403,9 @@ class GoogleMessagesLinkService : Service() {
         val lease = LinkRuntime.handleLease(this) ?: return
         val now = deps.currentTimeMillis
         val client = NativeGateway.open(applicationContext) ?: return
-        val native = gatewayNextRcsMediaAttachment(client, command.commandId, now()) ?: return
-        val attachment = RcsMediaAttachment(
-            command.commandId, command.conversationId, command.recipient, native.attachmentIndex,
-            native.attachmentId, native.mime, native.name, native.size, native.uploadRequired,
-        )
+        val native = gatewayNextRcsMediaAttachment(client, command.commandId, now())
+        val pendingCaption = if (native == null) gatewayHasPendingRcsMediaCaption(client, command.commandId) else false
+        if (native == null && !pendingCaption) return
         val core = object : RcsMediaSendCore {
             override fun decrypt(attachmentId: String, destinationDir: String) = gatewayDecryptRcsAttachmentToFile(client, attachmentId, destinationDir)
             override fun markUploading(attachment: RcsMediaAttachment) = gatewayMarkRcsMediaUploading(client, attachment.commandId, attachment.attachmentIndex)
@@ -413,14 +413,34 @@ class GoogleMessagesLinkService : Service() {
                 gatewayMarkRcsMediaReferenceReady(client, attachment.commandId, attachment.attachmentIndex, mediaRef, uploadedAtMs)
             override fun recordOutcome(attachment: RcsMediaAttachment, outcome: String, atMs: Long) =
                 gatewayRecordRcsMediaOutcome(client, attachment.commandId, attachment.attachmentIndex, outcome, atMs)
+            override fun recordCaptionOutcome(commandId: String, outcome: String, atMs: Long) =
+                gatewayRecordRcsMediaCaptionOutcome(client, commandId, outcome, atMs)
         }
-        RcsMediaSendCoordinator(mediaFiles, mediaQueue, core, RcsMediaSendGoAdapter(lease), { mediaCommand, index, onRefusalRecorded ->
-            runNativeRcsSend(mediaCommand, index, onRefusalRecorded)
-        }, now, statusChanged = {
-            GatewayWork.enqueueAfterCapture(applicationContext, GatewayEnqueueCause.RCS_MEDIA)
-            // Continue only after the coordinator has durably settled this index.
-            mediaRcsSendWork.start()
-        }, rediscover = { mediaRcsSendWork.start() }).submit(attachment)
+        val coordinator = RcsMediaSendCoordinator(
+            mediaFiles, mediaQueue, core, RcsMediaSendGoAdapter(lease),
+            { mediaCommand, index, onRefusalRecorded ->
+                runNativeRcsSend(mediaCommand, index, onRefusalRecorded)
+            },
+            now,
+            statusChanged = {
+                GatewayWork.enqueueAfterCapture(applicationContext, GatewayEnqueueCause.RCS_MEDIA)
+                // Continue only after the coordinator has durably settled this index or caption.
+                mediaRcsSendWork.start()
+            },
+            rediscover = { mediaRcsSendWork.start() },
+            sendCaption = { captionCommand, onRefusalRecorded ->
+                runNativeRcsMediaCaptionSend(captionCommand, onRefusalRecorded)
+            },
+        )
+        if (native != null) {
+            val attachment = RcsMediaAttachment(
+                command.commandId, command.conversationId, command.recipient, native.attachmentIndex,
+                native.attachmentId, native.mime, native.name, native.size, native.uploadRequired,
+            )
+            coordinator.submit(attachment)
+        } else {
+            coordinator.submitCaption(command)
+        }
     }
 
     private fun runMediaRcsReceive(messageId: String, attachmentIndex: UInt) {
@@ -440,6 +460,18 @@ class GoogleMessagesLinkService : Service() {
         val clock = RcsNativeClock(deps.currentTimeMillis)
         val outcome = RcsNativeSendCoordinator(
             RcsNativeGoAdapter(lease), RcsNativeCoreAdapter(applicationContext, clock, attachmentIndex),
+            RcsNativeAndroidRouteReader(applicationContext, clock), clock, rcsCanonicalizerRevision().toInt(),
+            RcsNativeAndroidRouteChangeRevoker(applicationContext), onRefusalRecorded,
+        ).execute(command)
+        publishNativeRcsEligibility(command.conversationId)
+        return outcome
+    }
+
+    private fun runNativeRcsMediaCaptionSend(command: RcsNativeCommand, onRefusalRecorded: () -> Unit = {}): RcsNativeSendOutcome {
+        val lease = LinkRuntime.handleLease(this) ?: return RcsNativeSendOutcome.REFUSED
+        val clock = RcsNativeClock(deps.currentTimeMillis)
+        val outcome = RcsNativeSendCoordinator(
+            RcsNativeGoAdapter(lease), RcsNativeCoreAdapter(applicationContext, clock, mediaCaption = true),
             RcsNativeAndroidRouteReader(applicationContext, clock), clock, rcsCanonicalizerRevision().toInt(),
             RcsNativeAndroidRouteChangeRevoker(applicationContext), onRefusalRecorded,
         ).execute(command)

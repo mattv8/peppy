@@ -20,6 +20,9 @@ import uniffi.peppy_mobile_bindings.gatewayNextRcsMappingRevision
 import uniffi.peppy_mobile_bindings.gatewayIssueRcsMediaPermit
 import uniffi.peppy_mobile_bindings.gatewayRecordRcsMediaCommit
 import uniffi.peppy_mobile_bindings.gatewayRecordRcsMediaOutcome
+import uniffi.peppy_mobile_bindings.gatewayPrepareNativeRcsMediaCaptionSend
+import uniffi.peppy_mobile_bindings.gatewayRecordRcsMediaCaptionCommit
+import uniffi.peppy_mobile_bindings.gatewayRecordRcsMediaCaptionOutcome
 import uniffi.peppy_mobile_bindings.gatewayPrepareNativeRcsSend
 import uniffi.peppy_mobile_bindings.gatewayProvedGroupMemberDigest
 import uniffi.peppy_mobile_bindings.gatewayProvedGroupMemberRevision
@@ -38,11 +41,20 @@ internal class RcsNativeCoreAdapter(
     private val context: Context,
     private val clock: RcsNativeClock,
     private val mediaAttachmentIndex: UInt? = null,
+    private val mediaCaption: Boolean = false,
 ) : RcsNativeCoreLeaseFactory {
+    init {
+        require(!(mediaAttachmentIndex != null && mediaCaption)) { "mediaAttachmentIndex and mediaCaption are mutually exclusive" }
+    }
+
     override fun acquire(ticketId: String, revoker: () -> Unit): RcsNativeCoreLease? {
         val gatewayLease = NativeGateway.acquireRcsSendLease(context, ticketId, revoker) ?: return null
         val ordinary = GeneratedNativeRcsCorePort(gatewayLease.client)
-        val port = mediaAttachmentIndex?.let { GeneratedNativeRcsMediaPort(gatewayLease.client, ordinary, it) } ?: ordinary
+        val port = when {
+            mediaAttachmentIndex != null -> GeneratedNativeRcsMediaPort(gatewayLease.client, ordinary, mediaAttachmentIndex)
+            mediaCaption -> GeneratedNativeRcsMediaCaptionPort(gatewayLease.client, ordinary, clock::wallTimeMs)
+            else -> ordinary
+        }
         return NativeRcsCoreLease(port, clock, gatewayLease::close)
     }
 
@@ -390,6 +402,36 @@ private class GeneratedNativeRcsMediaPort(
     override fun recordOutcomeUnknown(commandId: String, tmpId: String, googleConversationId: String) =
         gatewayRecordRcsMediaOutcome(client, commandId, attachmentIndex, "outcome_unknown", System.currentTimeMillis())
     override fun beforeEffect(commandId: String) = gatewayRecordRcsMediaCommit(client, commandId, attachmentIndex)
+}
+
+/** Uses the normal route proof port while replacing only the split caption ledger operations. */
+internal class GeneratedNativeRcsMediaCaptionPort(
+    private val ordinary: NativeRcsCorePort,
+    private val prepareCaption: (String, Long) -> NativeRcsPreparationPort,
+    private val recordCommit: (String) -> Unit,
+    private val recordOutcome: (String, String, Long) -> Unit,
+    private val nowMs: () -> Long = System::currentTimeMillis,
+) : NativeRcsCorePort by ordinary {
+    constructor(
+        client: NativeClient,
+        ordinary: NativeRcsCorePort,
+        nowMs: () -> Long = System::currentTimeMillis,
+    ) : this(
+        ordinary = ordinary,
+        prepareCaption = { commandId, atMs -> GeneratedNativeRcsPreparationPort(gatewayPrepareNativeRcsMediaCaptionSend(client, commandId, atMs)) },
+        recordCommit = { commandId -> gatewayRecordRcsMediaCaptionCommit(client, commandId) },
+        recordOutcome = { commandId, code, atMs -> gatewayRecordRcsMediaCaptionOutcome(client, commandId, code, atMs) },
+        nowMs = nowMs,
+    )
+
+    override fun prepare(commandId: String, nowMs: Long) = prepareCaption(commandId, nowMs)
+    override fun recordTransportAcknowledged(commandId: String, ackAtMs: Long) = Unit
+    override fun recordSubmitted(commandId: String) = recordOutcome(commandId, "ok", nowMs())
+    override fun recordPreEffectRefusal(commandId: String, tmpId: String, googleConversationId: String, membersChanged: Boolean) =
+        recordOutcome(commandId, if (membersChanged) "members_changed" else "rejected", nowMs())
+    override fun recordOutcomeUnknown(commandId: String, tmpId: String, googleConversationId: String) =
+        recordOutcome(commandId, "outcome_unknown", nowMs())
+    override fun beforeEffect(commandId: String) = recordCommit(commandId)
 }
 
 internal fun nativeRcsGroupVerification(value: NativeRcsGroupVerification) = when (value) {
