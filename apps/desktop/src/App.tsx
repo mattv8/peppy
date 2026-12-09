@@ -4730,6 +4730,8 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     const sendComposeKey = newComposeKey;
     // The reply shown when Send was pressed, if it was chosen for this draft. Captured before the flush, so a merge during the flush cannot change it.
     const reply = active && replyBelongsTo(replyTargets[active.id], store.identityOf(slotKey)) ? replyTargets[active.id] : undefined;
+    const clickConversationId = active?.id;
+    const clickGroup = active?.group;
     sendingRef.current = true;
     const inFlightSend = createInFlightSend();
     inFlightSendRef.current = inFlightSend;
@@ -4793,10 +4795,11 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       const sendContent = { ...current.content, recipientIds: [...current.content.recipientIds], attachmentIds: [...current.content.attachmentIds] };
       if (isWritesPaused(snapshotRef.current))
         return setComposerNotice(current.key, UPDATE_SEND_FAILURE, "warning");
-      const groupSend = sendContent.recipientIds.length > 1 || (latestConversation?.participants?.length ?? 0) > 1;
-      // The composer's revision: the caller's (a resend after a refusal), else the latest snapshot's.
+      const groupSend = sendContent.recipientIds.length > 1 || (latestConversation?.participants?.length ?? 0) > 1 || (latestConversation?.group?.members?.length ?? 0) > 1 || (clickGroup?.members?.length ?? 0) > 1;
+      // Use the click-time revision only for the same conversation; otherwise use the resolved one.
       const reviewedRevision = groupNotice?.kind === "members-changed" && groupNotice.key === current.key ? groupNotice.memberRevision : undefined;
-      const expectedMemberRevision = groupSend ? options.expectedMemberRevision ?? reviewedRevision ?? latestConversation?.group?.memberRevision : undefined;
+      const conversationRevision = clickConversationId && clickConversationId === latestConversation?.id ? clickGroup?.memberRevision : latestConversation?.group?.memberRevision;
+      const expectedMemberRevision = groupSend ? options.expectedMemberRevision ?? reviewedRevision ?? conversationRevision : undefined;
       const sentGeneration = current.generation;
       const sentDraftId = current.id;
       const restoreUnsent = () => {
@@ -5987,7 +5990,11 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     canResend: active?.group?.state === "live" || active?.group?.state === "paused",
     checking: active?.group?.state === "paused",
     writesPaused: isWritesPaused(snapshot),
-    onResend: () => void send({ expectedMemberRevision: composerGroupNotice?.kind === "members-changed" ? composerGroupNotice.memberRevision : undefined }),
+    onResend: () => {
+      if (slotKey && composerGroupNotice?.kind === "members-changed" && composerGroupNotice.members)
+        void store.edit(slotKey, { recipientIds: composerGroupNotice.members });
+      void send({ expectedMemberRevision: composerGroupNotice?.kind === "members-changed" ? composerGroupNotice.memberRevision : undefined });
+    },
     onReview: () => setGroupDetailsOpen(true),
     onCreateAgain: () => void send({ groupCreateConfirmDuplicate: true }),
     onStartNewMms: () => void startGroupMmsDraft(active ? groupMembers(active) : []),

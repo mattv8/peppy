@@ -206,9 +206,96 @@ describe("group name and send", () => {
     await waitFor(() => expect(sendDraft).toHaveBeenCalledTimes(1));
     expect(sentAt(sendDraft, 0)).toMatchObject({ expectedMemberRevision: "3" });
   });
+
+  it("sends the member revision for a group without participants or explicit recipients", async () => {
+    useSnapshot([groupConversation({ participants: undefined, messages: [message({ id: "link-message" })] })], { recipientIds: [] });
+    const sendDraft = vi.spyOn(bridge, "send_draft").mockResolvedValue({ accepted: true, status: "submitted", revision: "2" });
+    render(<App />);
+    await typeText("Hi all");
+    fireEvent.click(await sendButton());
+
+    await waitFor(() => expect(sendDraft).toHaveBeenCalledTimes(1));
+    expect(sentAt(sendDraft, 0)).toMatchObject({ recipientIds: [], expectedMemberRevision: "3" });
+  });
+
+  it("keeps the click-time member revision while the draft flush is pending", async () => {
+    useSnapshot([groupConversation()]);
+    let notify = () => {};
+    vi.mocked(bridge.subscribe).mockImplementation((listener) => { notify = listener; return () => {}; });
+    let release = () => {};
+    const save = vi.mocked(bridge.save_draft).getMockImplementation()!;
+    vi.mocked(bridge.save_draft).mockImplementation(async (input) => {
+      await new Promise<void>((resolve) => { release = resolve; });
+      return save(input);
+    });
+    const sendDraft = vi.spyOn(bridge, "send_draft").mockResolvedValue({ accepted: true, status: "submitted", revision: "2" });
+    render(<App />);
+    await typeText("Hi all");
+    fireEvent.click(await sendButton());
+    await waitFor(() => expect(bridge.save_draft).toHaveBeenCalled());
+    snapshot = { ...snapshot, conversations: [groupConversation({ group: group({ memberRevision: "4", name: "Updated crew" }) })] };
+    await act(async () => { notify(); });
+    await screen.findByText("Updated crew");
+    await act(async () => { release(); });
+    await waitFor(() => expect(sendDraft).toHaveBeenCalledTimes(1));
+    expect(sentAt(sendDraft, 0)).toMatchObject({ expectedMemberRevision: "3" });
+  });
+
+  it("uses the resolved group's revision when a new compose is sent", async () => {
+    const members = ["+12025550100", "+12025550101"];
+    useSnapshot([groupConversation({ participants: members, group: group({ members, name: "Weekend crew" }) })]);
+    let release = () => {};
+    const save = vi.mocked(bridge.save_draft).getMockImplementation()!;
+    vi.mocked(bridge.save_draft).mockImplementationOnce(async (input) => {
+      await new Promise<void>((resolve) => { release = resolve; });
+      return { ...await save(input), conversationId: GROUP_ID };
+    });
+    const sendDraft = vi.spyOn(bridge, "send_draft").mockResolvedValue({ accepted: true, status: "submitted", revision: "2" });
+    render(<App />);
+    await screen.findAllByText("Weekend crew");
+    fireEvent.click(screen.getByRole("button", { name: "New conversation" }));
+    const recipients = await screen.findByLabelText("Recipients");
+    for (const member of members) {
+      fireEvent.change(recipients, { target: { value: member } });
+      fireEvent.keyDown(recipients, { key: "Enter" });
+      await waitFor(() => expect(recipients).toHaveValue(""));
+    }
+    await typeText("Hi all");
+    fireEvent.click(await sendButton());
+    await waitFor(() => expect(bridge.save_draft).toHaveBeenCalled());
+    await act(async () => { release(); });
+    await waitFor(() => expect(sendDraft).toHaveBeenCalledTimes(1));
+    expect(sentAt(sendDraft, 0)).toMatchObject({ conversationId: GROUP_ID, expectedMemberRevision: "3" });
+  });
 });
 
 describe("send refusals", () => {
+  it("saves reviewed members before resending", async () => {
+    useSnapshot([groupConversation()]);
+    const members = [...MEMBERS, "+15555550123"];
+    const refusal: SendResultView = { accepted: false, status: "failed-before-submit", reason: "members_changed", group: { members, memberRevision: "4" } };
+    const sendDraft = vi.spyOn(bridge, "send_draft").mockResolvedValueOnce(refusal).mockResolvedValue({ accepted: true, status: "submitted", revision: "2" });
+    render(<App />);
+    await typeText("Keep me");
+    fireEvent.click(await sendButton());
+    const alert = await waitFor(() => {
+      const found = document.getElementById("composer-group-changed");
+      expect(found).toBeInTheDocument();
+      return found!;
+    });
+    fireEvent.click(alert.querySelector<HTMLButtonElement>("[data-inline-status-trigger]")!);
+    fireEvent.click(await waitFor(() => {
+      const button = document.getElementById("group-send-updated");
+      expect(button).toBeInTheDocument();
+      return button!;
+    }));
+    await waitFor(() => expect(sendDraft).toHaveBeenCalledTimes(2));
+    expect(sentAt(sendDraft, 1)).toMatchObject({ recipientIds: members, expectedMemberRevision: "4" });
+    const saveIndex = vi.mocked(bridge.save_draft).mock.calls.findIndex(([input]) => JSON.stringify(input.recipientIds) === JSON.stringify(members));
+    expect(saveIndex).toBeGreaterThanOrEqual(0);
+    expect(vi.mocked(bridge.save_draft).mock.invocationCallOrder[saveIndex]).toBeLessThan(sendDraft.mock.invocationCallOrder[1]);
+  });
+
   it("keeps a members-changed draft, shows the new list, and resends only when asked", async () => {
     useSnapshot([groupConversation()]);
     const refusal: SendResultView = { accepted: false, status: "failed-before-submit", reason: "members_changed", group: { members: [...MEMBERS, "+15555550123"], memberRevision: "4" } };
