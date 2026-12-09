@@ -198,11 +198,148 @@ struct MediaViewer {
 type ReleasedMediaCapabilities = Vec<(Arc<Session>, AttachmentId)>;
 type StoredMediaCapability = (OpenMediaView, ReleasedMediaCapabilities);
 
+const STAGED_COMPOSER_SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+const MAX_STAGED_COMPOSER_SNAPSHOTS: usize = 16;
+const DEFERRED_PANEL_STATE_EVENT_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ConfigFileStamp {
+    pub(crate) created: Option<std::time::SystemTime>,
+    pub(crate) modified: Option<std::time::SystemTime>,
+    pub(crate) len: u64,
+    #[cfg(unix)]
+    pub(crate) inode: u64,
+}
+
+pub(crate) fn config_file_stamp(path: &std::path::Path) -> Result<Option<ConfigFileStamp>, ()> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(Some(ConfigFileStamp {
+            created: meta.created().ok(),
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            #[cfg(unix)]
+            inode: {
+                use std::os::unix::fs::MetadataExt;
+                meta.ino()
+            },
+        })),
+        Ok(_) => Err(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+struct CachedConfig {
+    path: PathBuf,
+    stamp: Option<ConfigFileStamp>,
+    config: HostConfig,
+}
+
+struct StagedComposerSnapshot {
+    session: Arc<Session>,
+    conversation: ConversationId,
+    session_invalidation: u64,
+    staged_at: Instant,
+    payload: (Snapshot, DeferredHydration),
+}
+
+#[derive(Default)]
+struct StagedComposerStore {
+    next_ticket: u64,
+    tickets: HashMap<String, u64>,
+    entries: HashMap<String, StagedComposerSnapshot>,
+    panel_consumed: HashMap<String, tokio::sync::oneshot::Sender<()>>,
+}
+
+impl StagedComposerStore {
+    fn evict_expired(&mut self, now: Instant) {
+        self.entries.retain(|_, entry| {
+            now.saturating_duration_since(entry.staged_at) <= STAGED_COMPOSER_SNAPSHOT_TTL
+        });
+    }
+
+    fn reserve_ticket(&mut self, label: &str, now: Instant) -> u64 {
+        self.evict_expired(now);
+        self.next_ticket = self.next_ticket.wrapping_add(1).max(1);
+        let ticket = self.next_ticket;
+        self.entries.remove(label);
+        if !self.tickets.contains_key(label) && self.tickets.len() >= MAX_STAGED_COMPOSER_SNAPSHOTS
+        {
+            if let Some(evict) = self.tickets.keys().next().cloned() {
+                self.tickets.remove(&evict);
+            }
+        }
+        self.tickets.insert(label.to_owned(), ticket);
+        ticket
+    }
+
+    fn finish_stage(&mut self, label: &str, ticket: u64, entry: StagedComposerSnapshot) -> bool {
+        if self.tickets.get(label) != Some(&ticket) {
+            return false;
+        }
+        self.tickets.remove(label);
+        self.evict_expired(entry.staged_at);
+        if !self.entries.contains_key(label) && self.entries.len() >= MAX_STAGED_COMPOSER_SNAPSHOTS
+        {
+            if let Some(oldest_label) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, item)| item.staged_at)
+                .map(|(key, _)| key.clone())
+            {
+                self.entries.remove(&oldest_label);
+            }
+        }
+        self.entries.insert(label.to_owned(), entry);
+        true
+    }
+
+    fn take_valid(
+        &mut self,
+        label: &str,
+        session: &Arc<Session>,
+        effective_conversation: ConversationId,
+        now: Instant,
+    ) -> Option<(Snapshot, DeferredHydration)> {
+        self.tickets.remove(label);
+        let entry = self.entries.remove(label)?;
+        if now.saturating_duration_since(entry.staged_at) > STAGED_COMPOSER_SNAPSHOT_TTL {
+            return None;
+        }
+        if !Arc::ptr_eq(&entry.session, session) || session.cancel.is_cancelled() {
+            return None;
+        }
+        if entry.conversation != effective_conversation {
+            return None;
+        }
+        if entry.session_invalidation != session.staged_invalidation_generation() {
+            return None;
+        }
+        Some(entry.payload)
+    }
+
+    fn purge_all(&mut self) {
+        self.tickets.clear();
+        self.entries.clear();
+    }
+
+    fn purge_label(&mut self, label: &str) {
+        self.tickets.remove(label);
+        self.entries.remove(label);
+        self.panel_consumed.remove(label);
+    }
+}
+
 pub struct AppState {
     root: PathBuf,
     config_path: PathBuf,
     store: Arc<dyn SecretStore>,
     config_lock: Mutex<()>,
+    cached_config: Mutex<Option<CachedConfig>>,
+    #[cfg(test)]
+    config_cache_hits: AtomicU64,
+    staged_composers: Arc<Mutex<StagedComposerStore>>,
     session: tokio::sync::Mutex<Option<Arc<Session>>>,
     /// Serializes session retirement and opening without holding `session` across a worker drain.
     session_open_lock: tokio::sync::Mutex<()>,
@@ -742,11 +879,25 @@ impl AppState {
     pub fn new(root: PathBuf, store: Arc<dyn SecretStore>, notifier: Notifier) -> Self {
         let notifications = Arc::new(NotificationSettings::load(&root));
         let recents = recents::RecentStore::new(&root);
+        let staged_composers = Arc::new(Mutex::new(StagedComposerStore::default()));
+        let notifier: Notifier = {
+            let staged = staged_composers.clone();
+            Arc::new(move || {
+                if let Ok(mut store) = staged.lock() {
+                    store.purge_all();
+                }
+                notifier();
+            })
+        };
         let state = Self {
             config_path: root.join("server.json"),
             root,
             store,
             config_lock: Mutex::new(()),
+            cached_config: Mutex::new(None),
+            #[cfg(test)]
+            config_cache_hits: AtomicU64::new(0),
+            staged_composers,
             session: tokio::sync::Mutex::new(None),
             session_open_lock: tokio::sync::Mutex::new(()),
             composer_scopes: Mutex::new(HashMap::new()),
@@ -800,8 +951,59 @@ impl AppState {
         (self.notifier)();
     }
 
+    fn load_config_locked(&self) -> BridgeResult<HostConfig> {
+        match config_file_stamp(&self.config_path) {
+            Ok(stamp) => {
+                {
+                    let cache = self
+                        .cached_config
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    if let Some(cached) = cache.as_ref() {
+                        if cached.path == self.config_path && cached.stamp == stamp {
+                            #[cfg(test)]
+                            self.config_cache_hits.fetch_add(1, Ordering::Relaxed);
+                            return Ok(cached.config.clone());
+                        }
+                    }
+                }
+                let config = load_config(&self.config_path)?;
+                let mut cache = self
+                    .cached_config
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                *cache = Some(CachedConfig {
+                    path: self.config_path.clone(),
+                    stamp,
+                    config: config.clone(),
+                });
+                Ok(config)
+            }
+            Err(()) => {
+                self.clear_cached_config();
+                load_config(&self.config_path)
+            }
+        }
+    }
+
+    pub(crate) fn clear_cached_config(&self) {
+        *self
+            .cached_config
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn config_cache_hit_count(&self) -> u64 {
+        self.config_cache_hits.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn config(&self) -> BridgeResult<HostConfig> {
-        load_config(&self.config_path)
+        let _guard = self
+            .config_lock
+            .lock()
+            .map_err(|_| BridgeError::host_state())?;
+        self.load_config_locked()
     }
 
     pub(crate) fn update_config(
@@ -812,13 +1014,147 @@ impl AppState {
             .config_lock
             .lock()
             .map_err(|_| BridgeError::host_state())?;
-        let mut config = load_config(&self.config_path)?;
+        let mut config = self.load_config_locked()?;
         update(&mut config);
         save_config(&self.config_path, &config)?;
+        let mut cache = self
+            .cached_config
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *cache = config_file_stamp(&self.config_path)
+            .ok()
+            .map(|stamp| CachedConfig {
+                path: self.config_path.clone(),
+                stamp,
+                config: config.clone(),
+            });
         Ok(config)
     }
 
+    pub(crate) fn staged_purge_hook(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let staged = self.staged_composers.clone();
+        Arc::new(move || {
+            if let Ok(mut store) = staged.lock() {
+                store.purge_all();
+            }
+        })
+    }
+
+    pub(crate) fn purge_staged_composer_snapshots(&self) {
+        if let Ok(mut store) = self.staged_composers.lock() {
+            store.purge_all();
+        }
+    }
+
+    pub(crate) fn purge_staged_composer_snapshot(&self, label: &str) {
+        if let Ok(mut store) = self.staged_composers.lock() {
+            store.purge_label(label);
+        }
+    }
+
+    fn take_staged_composer_snapshot(
+        &self,
+        label: &str,
+        session: &Arc<Session>,
+        effective_conversation: ConversationId,
+    ) -> Option<(Snapshot, DeferredHydration)> {
+        if self.app_locked.load(Ordering::Acquire) {
+            self.purge_staged_composer_snapshots();
+            return None;
+        }
+        let mut store = self.staged_composers.lock().ok()?;
+        store.take_valid(label, session, effective_conversation, Instant::now())
+    }
+
+    pub(crate) fn prestage_composer_snapshot_for_window(
+        &self,
+        label: &str,
+        session: Arc<Session>,
+        conversation: ConversationId,
+    ) -> BridgeResult<bool> {
+        if self.app_locked.load(Ordering::Acquire) || session.cancel.is_cancelled() {
+            return Ok(false);
+        }
+        session.bind_staged_purge(self.staged_purge_hook());
+        let ticket = self
+            .staged_composers
+            .lock()
+            .map_err(|_| BridgeError::host_state())?
+            .reserve_ticket(label, Instant::now());
+        let origin = self.config()?.origin;
+        let preferences = session.notification_preferences(&self.notifications)?;
+        let invalidation = session.staged_invalidation_generation();
+        if let Some(target) = session.redirected_conversation(conversation)? {
+            if target != conversation {
+                if let Ok(mut store) = self.staged_composers.lock() {
+                    if store.tickets.get(label) == Some(&ticket) {
+                        store.tickets.remove(label);
+                    }
+                }
+                return Ok(false);
+            }
+        }
+        let payload = session.snapshot_scoped(
+            &conversation.to_string(),
+            None,
+            head(),
+            origin,
+            preferences,
+        )?;
+        if self.app_locked.load(Ordering::Acquire)
+            || session.cancel.is_cancelled()
+            || session.staged_invalidation_generation() != invalidation
+        {
+            if let Ok(mut store) = self.staged_composers.lock() {
+                if store.tickets.get(label) == Some(&ticket) {
+                    store.tickets.remove(label);
+                }
+            }
+            return Ok(false);
+        }
+        let stored = self
+            .staged_composers
+            .lock()
+            .map_err(|_| BridgeError::host_state())?
+            .finish_stage(
+                label,
+                ticket,
+                StagedComposerSnapshot {
+                    session,
+                    conversation,
+                    session_invalidation: invalidation,
+                    staged_at: Instant::now(),
+                    payload,
+                },
+            );
+        Ok(stored)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn staged_composer_snapshot_count(&self) -> usize {
+        self.staged_composers
+            .lock()
+            .map(|store| store.entries.len())
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn backdate_staged_composer_snapshot(&self, label: &str, age: std::time::Duration) {
+        if let Ok(mut store) = self.staged_composers.lock() {
+            if let Some(entry) = store.entries.get_mut(label) {
+                entry.staged_at = Instant::now() - age;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lock_app_and_purge_staged(&self) {
+        self.app_locked.store(true, Ordering::Release);
+        self.purge_staged_composer_snapshots();
+    }
+
     async fn retire_session_preserving_heads(&self, preserve_heads: bool) -> bool {
+        self.purge_staged_composer_snapshots();
         if let Ok(mut scopes) = self.composer_scopes.lock() {
             scopes.clear();
         }
@@ -882,6 +1218,27 @@ impl AppState {
         _operation: &update_safety::OperationGuard,
         computer_attempt: Option<uuid::Uuid>,
     ) -> BridgeResult<Option<Arc<Session>>> {
+        if computer_attempt.is_none() {
+            if let Ok(_open_guard) = self.session_open_lock.try_lock() {
+                if let Ok(current) = self.session.try_lock() {
+                    if let Some(existing) = current.as_ref() {
+                        if !existing.cancel.is_cancelled() && !existing.is_revoked() {
+                            let config = self.config()?;
+                            if config.active_binding() == Some(&existing.binding)
+                                && enrollment::computer::check_computer_install_access(
+                                    self,
+                                    &existing.binding,
+                                    None,
+                                )
+                                .is_ok()
+                            {
+                                return Ok(Some(existing.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let _opening = self.session_open_lock.lock().await;
         let config = self.config()?;
         let Some(binding) = config.active_binding().cloned() else {
@@ -980,6 +1337,7 @@ impl AppState {
             Ok(session) => Arc::new(session),
             Err(error) => return Err(error),
         };
+        session.bind_staged_purge(self.staged_purge_hook());
         sync::start(&session);
         let mut current = self.session.lock().await;
         if let Some(existing) = current.as_ref() {
@@ -1006,6 +1364,7 @@ impl AppState {
     /// Every session retirement and binding change revokes session-derived capabilities. Plugin
     /// sandboxes are session-derived too, so they are torn down here.
     fn revoke_media_capabilities(&self) {
+        self.purge_staged_composer_snapshots();
         self.plugins.retire();
         if let Ok(mut capabilities) = self.media_capabilities.lock() {
             capabilities.clear();
@@ -1193,7 +1552,7 @@ async fn finalize_snapshot(
         .config_lock
         .lock()
         .map_err(|_| BridgeError::host_state())?;
-    let active_binding = load_config(&state.config_path)?.active_binding().cloned();
+    let active_binding = state.load_config_locked()?.active_binding().cloned();
     if state.app_locked.load(Ordering::Acquire) {
         return Ok(SnapshotFinalization::Locked);
     }
@@ -1215,12 +1574,74 @@ async fn finalize_snapshot(
     }
 }
 
-struct LoadStateOptions {
-    conversation_id: Option<String>,
-    history_from_message_id: Option<String>,
-    origin: Option<String>,
-    preferences: NotificationPreferences,
-    metadata_only: bool,
+pub(crate) fn spawn_staged_composer_snapshot(
+    app: &tauri::AppHandle,
+    session: Arc<Session>,
+    conversation: ConversationId,
+) {
+    let label = format!("{}{}", tray::COMPOSER_PREFIX, conversation);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = blocking(move || {
+            let state = app.state::<AppState>();
+            state.prestage_composer_snapshot_for_window(&label, session, conversation)
+        })
+        .await;
+    });
+}
+
+pub(crate) fn register_deferred_panel_state_event(
+    app: &tauri::AppHandle,
+    label: &str,
+) -> tokio::sync::oneshot::Receiver<()> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let state = app.state::<AppState>();
+    if let Ok(mut store) = state.staged_composers.lock() {
+        store.panel_consumed.insert(label.to_owned(), tx);
+    };
+    rx
+}
+
+pub(crate) fn spawn_deferred_panel_state_event(
+    app: tauri::AppHandle,
+    label: String,
+    rx: tokio::sync::oneshot::Receiver<()>,
+) {
+    tauri::async_runtime::spawn(async move {
+        tokio::select! {
+            _ = rx => {}
+            _ = tokio::time::sleep(DEFERRED_PANEL_STATE_EVENT_TIMEOUT) => {}
+        }
+        if let Some(state) = app.try_state::<AppState>() {
+            if let Ok(mut store) = state.staged_composers.lock() {
+                store.panel_consumed.remove(&label);
+            }
+        }
+        let _ = app.emit(STATE_EVENT, ());
+    });
+}
+
+fn notify_panel_initial_load_complete(state: &AppState, label: &str) {
+    if label == tray::MAIN {
+        return;
+    }
+    let sender = state
+        .staged_composers
+        .lock()
+        .ok()
+        .and_then(|mut store| store.panel_consumed.remove(label));
+    if let Some(tx) = sender {
+        let _ = tx.send(());
+    }
+}
+
+pub(crate) struct LoadStateOptions {
+    pub(crate) conversation_id: Option<String>,
+    pub(crate) history_from_message_id: Option<String>,
+    pub(crate) origin: Option<String>,
+    pub(crate) preferences: NotificationPreferences,
+    pub(crate) metadata_only: bool,
+    pub(crate) conversation_only: Option<bool>,
 }
 
 /// Loads a snapshot using the same window scope policy as the Tauri command.
@@ -1244,12 +1665,13 @@ async fn load_state_for_window(
             origin,
             preferences,
             metadata_only: false,
+            conversation_only: None,
         },
     )
     .await
 }
 
-async fn load_state_for_window_with_options(
+pub(crate) async fn load_state_for_window_with_options(
     state: &AppState,
     label: &str,
     session: Arc<Session>,
@@ -1261,8 +1683,24 @@ async fn load_state_for_window_with_options(
         origin,
         preferences,
         metadata_only,
+        conversation_only,
     } = options;
     if label == tray::MAIN {
+        if conversation_only == Some(true) {
+            if let Some(requested) = conversation_id {
+                return blocking(move || {
+                    session.snapshot_conversation_only(
+                        &requested,
+                        history_from_message_id.as_deref(),
+                        head(),
+                        origin,
+                        preferences,
+                        metadata_only,
+                    )
+                })
+                .await;
+            }
+        }
         return blocking(move || {
             session.snapshot_with_metadata_only(
                 conversation_id.as_deref(),
@@ -1276,6 +1714,17 @@ async fn load_state_for_window_with_options(
         .await;
     }
     let source = tray::composer_conversation(label).ok_or_else(window_error)?;
+    if !metadata_only && history_from_message_id.is_none() {
+        if let Ok(Some(effective_conversation)) =
+            effective_composer_conversation(state, label, &session, conversation_id.as_deref())
+        {
+            if let Some(staged) =
+                state.take_staged_composer_snapshot(label, &session, effective_conversation)
+            {
+                return Ok(staged);
+            }
+        }
+    }
     let redirected = blocking({
         let session = session.clone();
         move || session.redirected_conversation(source)
@@ -1333,10 +1782,12 @@ async fn load_state(
     conversation_id: Option<String>,
     history_from_message_id: Option<String>,
     metadata_only: Option<bool>,
+    conversation_only: Option<bool>,
 ) -> BridgeResult<Snapshot> {
     let result = async {
         let operation = admit_update_operation(&state)?;
         if state.app_locked.load(Ordering::Acquire) {
+            state.purge_staged_composer_snapshots();
             return Ok(locked_snapshot(
                 state.app_lock_checking.load(Ordering::Acquire),
                 state.app_lock_storage_available.load(Ordering::Acquire),
@@ -1353,27 +1804,57 @@ async fn load_state(
             .launch_progress
             .enter(peppy_desktop_api::LaunchPhase::Loading);
         session.consume_deferred_follow_up();
-        let preferences = {
-            let session = session.clone();
-            let settings = state.notifications.clone();
-            blocking(move || session.notification_preferences(&settings)).await?
+        let metadata_only_flag = metadata_only.unwrap_or(false);
+        let prestaged = if window.label() != tray::MAIN
+            && !metadata_only_flag
+            && history_from_message_id.is_none()
+        {
+            effective_composer_conversation(
+                &state,
+                window.label(),
+                &session,
+                conversation_id.as_deref(),
+            )
+            .ok()
+            .flatten()
+            .and_then(|effective_conversation| {
+                state.take_staged_composer_snapshot(
+                    window.label(),
+                    &session,
+                    effective_conversation,
+                )
+            })
+        } else {
+            None
         };
-        let (mut snapshot, deferred) = load_state_for_window_with_options(
-            &state,
-            window.label(),
-            session.clone(),
-            LoadStateOptions {
-                conversation_id,
-                history_from_message_id,
-                origin: origin.clone(),
-                preferences,
-                metadata_only: metadata_only.unwrap_or(false),
-            },
-        )
-        .await?;
+        let (mut snapshot, deferred) = match prestaged {
+            Some(staged) => staged,
+            None => {
+                let preferences = {
+                    let session = session.clone();
+                    let settings = state.notifications.clone();
+                    blocking(move || session.notification_preferences(&settings)).await?
+                };
+                load_state_for_window_with_options(
+                    &state,
+                    window.label(),
+                    session.clone(),
+                    LoadStateOptions {
+                        conversation_id,
+                        history_from_message_id,
+                        origin: origin.clone(),
+                        preferences,
+                        metadata_only: metadata_only_flag,
+                        conversation_only,
+                    },
+                )
+                .await?
+            }
+        };
         session.mark_first_snapshot_served();
         match finalize_snapshot(&state, &session).await? {
             SnapshotFinalization::Locked => {
+                state.purge_staged_composer_snapshots();
                 return Ok(locked_snapshot(
                     state.app_lock_checking.load(Ordering::Acquire),
                     state.app_lock_storage_available.load(Ordering::Acquire),
@@ -1403,6 +1884,7 @@ async fn load_state(
             session.notify_deferred_follow_up();
         }
         start_search_index_driver(app, session);
+        notify_panel_initial_load_complete(&state, window.label());
         Ok(snapshot)
     }
     .await;
@@ -2274,6 +2756,7 @@ fn start_app_lock_check(app: tauri::AppHandle) {
                         .store(true, Ordering::Release);
                     state.app_lock_enabled.store(true, Ordering::Release);
                     state.app_locked.store(true, Ordering::Release);
+                    state.purge_staged_composer_snapshots();
                     state.plugins.retire();
                     clear_network_drafts_on_lock(&state).await;
                 }
@@ -2283,6 +2766,7 @@ fn start_app_lock_check(app: tauri::AppHandle) {
                         .store(false, Ordering::Release);
                     state.app_lock_enabled.store(false, Ordering::Release);
                     state.app_locked.store(true, Ordering::Release);
+                    state.purge_staged_composer_snapshots();
                     state.plugins.retire();
                     clear_network_drafts_on_lock(&state).await;
                 }
@@ -6813,23 +7297,37 @@ async fn new_composer(app: tauri::AppHandle, conversation: Option<String>) -> Br
     let operation = admit_update_operation(&app.state::<AppState>())?;
     let _window_permit = lifecycle::permit_window_creation(&app)?;
     let state = app.state::<AppState>();
-    let conversation = match conversation {
-        Some(id) => ConversationId::from_str(&id).map_err(|_| {
-            BridgeError::new("invalid-conversation", "The conversation ID is invalid.")
-        })?,
+    let (conversation, session) = match conversation {
+        Some(id) => {
+            let conv = ConversationId::from_str(&id).map_err(|_| {
+                BridgeError::new("invalid-conversation", "The conversation ID is invalid.")
+            })?;
+            let sess = state.session_admitted(&operation).await.ok().flatten();
+            (conv, sess)
+        }
         None => {
             let session = state.require_session_admitted(&operation).await?;
-            blocking(move || {
-                session
-                    .client
-                    .recipientless_compose_draft()
-                    .map_err(core_error)
+            let conv = blocking({
+                let session = session.clone();
+                move || {
+                    session
+                        .client
+                        .recipientless_compose_draft()
+                        .map_err(core_error)
+                }
             })
             .await?
-            .conversation_id
+            .conversation_id;
+            (conv, Some(session))
         }
     };
-    tray::open_composer(&app, conversation)
+    let created = tray::open_composer(&app, conversation)?;
+    if created {
+        if let Some(session) = session {
+            spawn_staged_composer_snapshot(&app, session, conversation);
+        }
+    }
+    Ok(())
 }
 
 /// Explicit user action only (main window or tray). `None` starts a new conversation draft.
@@ -7211,6 +7709,9 @@ fn close_composer(window: tauri::WebviewWindow) -> BridgeResult<()> {
             "This command is only available in a composer window.",
         ));
     }
+    if let Some(state) = window.app_handle().try_state::<AppState>() {
+        state.purge_staged_composer_snapshot(window.label());
+    }
     let action = if heads_runtime::is_panel(window.app_handle(), window.label()) {
         lifecycle::Action::Collapse
     } else {
@@ -7251,6 +7752,8 @@ async fn close_head_panel(window: tauri::WebviewWindow, app: tauri::AppHandle) -
     }
     let generation = heads_runtime::head_generation(&app, &conversation.to_string())?;
     let _window_permit = lifecycle::permit_window_creation(&app)?;
+    app.state::<AppState>()
+        .purge_staged_composer_snapshot(window.label());
     lifecycle::request_window_and_wait(&app, window.label(), lifecycle::Action::Close).await?;
     heads_runtime::dismiss_generation(&app, &conversation.to_string(), generation).await
 }
@@ -8119,6 +8622,7 @@ pub fn run() {
             if matches!(event, WindowEvent::Destroyed) {
                 window_chrome::forget_material(window.label());
                 if let Some(state) = window.app_handle().try_state::<AppState>() {
+                    state.purge_staged_composer_snapshot(window.label());
                     if let Ok(mut scopes) = state.composer_scopes.lock() {
                         scopes.remove(window.label());
                     }
@@ -8161,6 +8665,8 @@ pub fn run() {
                     api.prevent_close();
                     if is_main {
                         window_placement::flush(window.app_handle());
+                    } else if let Some(state) = window.app_handle().try_state::<AppState>() {
+                        state.purge_staged_composer_snapshot(window.label());
                     }
                     let operation = lifecycle::close_operation(
                         is_main,

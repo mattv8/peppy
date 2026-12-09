@@ -5624,3 +5624,695 @@ pub(crate) mod network_session {
         );
     }
 }
+
+mod conversation_loading_perf_tests {
+    use super::*;
+    use crate::{
+        credentials::{load_config, save_config},
+        load_state_for_window_with_options,
+        notifications::NotificationPreferences,
+        AppState, LoadStateOptions,
+    };
+    use peppy_client_core::{ConversationId, MessageId};
+    use serde_json::json;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn missing_history_anchor_falls_back_to_initial_history_page() {
+        let fixture = fixture_at("http://127.0.0.1:9");
+        let session = open(&fixture, &fixture.binding, &[]);
+        session
+            .client
+            .unlock(&fixture.profile, &fixture.header, PHRASE)
+            .unwrap();
+
+        let conversation = ConversationId::new();
+        for index in 0..55 {
+            session
+                .client
+                .capture_incoming(IncomingSms {
+                    conversation_id: Some(conversation),
+                    sender_address: "+14155550100".into(),
+                    body: format!("msg-{index}"),
+                    provider_message_id: Some(format!("provider-{index}")),
+                    imported: false,
+                })
+                .unwrap();
+        }
+        let conv_str = conversation.to_string();
+        let missing_anchor = MessageId::new().to_string();
+
+        let (full, _) = session
+            .snapshot(
+                Some(&conv_str),
+                Some(&missing_anchor),
+                crate::head(),
+                None,
+                NotificationPreferences::default(),
+            )
+            .expect("full snapshot must fall back cleanly on missing history anchor");
+        assert_eq!(full.conversations[0].messages.len(), 50);
+        assert_eq!(full.conversations[0].has_older_messages, Some(true));
+
+        let (scoped, _) = session
+            .snapshot_scoped(
+                &conv_str,
+                Some(&missing_anchor),
+                crate::head(),
+                None,
+                NotificationPreferences::default(),
+            )
+            .expect("scoped snapshot must fall back cleanly on missing history anchor");
+        assert_eq!(scoped.conversations.len(), 1);
+        assert_eq!(scoped.conversations[0].messages.len(), 50);
+        assert_eq!(scoped.conversations[0].has_older_messages, Some(true));
+    }
+
+    #[test]
+    fn scoped_snapshot_omits_global_books_sync_and_notifications() {
+        let fixture = fixture_at("http://127.0.0.1:9");
+        let session = open(&fixture, &fixture.binding, &[]);
+        session
+            .client
+            .unlock(&fixture.profile, &fixture.header, PHRASE)
+            .unwrap();
+        session
+            .client
+            .set_server_compaction_state(true, true)
+            .unwrap();
+
+        let book = json!({
+            "id": "book-scoped",
+            "owner_device_id": fixture.binding.device_id,
+            "generation": "1",
+            "state": "active",
+            "capabilities": {"read": true, "write": false},
+            "accounts": [],
+            "policy": {"remote_edits": "off", "large_delete_requires_approval": true}
+        });
+        let contact_a = json!({
+            "id": "c-a",
+            "book_id": "book-scoped",
+            "display_name": "Alice Active",
+            "phones": [{"id": "p-a", "label": "mobile", "value": "+14155550111"}],
+            "provenance": {"source_id": "native:a", "read_only": true}
+        });
+        let contact_b = json!({
+            "id": "c-b",
+            "book_id": "book-scoped",
+            "display_name": "Bob Unrelated",
+            "phones": [{"id": "p-b", "label": "mobile", "value": "+14155550222"}],
+            "provenance": {"source_id": "native:b", "read_only": true}
+        });
+        session
+            .client
+            .capture_contact_book(
+                &json!({"schema_version": 1, "book": book, "contacts": [contact_a, contact_b]})
+                    .to_string(),
+            )
+            .unwrap();
+
+        let conv_a = session
+            .client
+            .capture_incoming(IncomingSms {
+                conversation_id: None,
+                sender_address: "+14155550111".into(),
+                body: "hello from alice".into(),
+                provider_message_id: Some("p-alice".into()),
+                imported: false,
+            })
+            .unwrap()
+            .conversation_id
+            .to_string();
+        session
+            .client
+            .capture_incoming(IncomingSms {
+                conversation_id: None,
+                sender_address: "+14155550222".into(),
+                body: "hello from bob".into(),
+                provider_message_id: Some("p-bob".into()),
+                imported: false,
+            })
+            .unwrap();
+
+        let (scoped, _) = session
+            .snapshot_scoped(
+                &conv_a,
+                None,
+                crate::head(),
+                None,
+                NotificationPreferences::default(),
+            )
+            .unwrap();
+        assert_eq!(scoped.conversations.len(), 1);
+        assert!(scoped.contact_books.is_none());
+        assert!(scoped.contacts_pending_count.is_none());
+        assert!(scoped.contact_sync.is_none());
+        assert!(scoped.notifications.is_empty());
+        let resolved = scoped.contact_resolution.expect("active contact resolved");
+        assert_eq!(resolved["+14155550111"]["displayName"], "Alice Active");
+        assert!(!resolved.contains_key("+14155550222"));
+    }
+
+    #[test]
+    fn snapshot_contacts_uses_cached_avatar_before_attachment_info() {
+        use std::str::FromStr;
+
+        let fixture = fixture_at("http://127.0.0.1:9");
+        let session = open(&fixture, &fixture.binding, &[]);
+        session
+            .client
+            .unlock(&fixture.profile, &fixture.header, PHRASE)
+            .unwrap();
+        session
+            .client
+            .set_server_compaction_state(true, true)
+            .unwrap();
+
+        let owner_device = DeviceId::new();
+        let owner = Client::open(
+            ClientConfig {
+                database_path: fixture.dir.path().join("owner-avatar.db"),
+                vault_id: peppy_client_core::VaultId::from_str(&fixture.binding.vault_id).unwrap(),
+                device_id: owner_device,
+            },
+            DatabaseKey::new(&[9; 32]).unwrap(),
+        )
+        .unwrap();
+        owner
+            .unlock(&fixture.profile, &fixture.header, PHRASE)
+            .unwrap();
+        owner.set_server_compaction_state(true, true).unwrap();
+        let photo_id =
+            crate::contacts::prepare_photo(&owner, fixture.dir.path(), &sample_png(4, 4)).unwrap();
+        owner
+            .mark_attachment_uploaded(photo_id, &uuid::Uuid::new_v4().to_string())
+            .unwrap();
+
+        let book = json!({
+            "id": "book-avatar",
+            "owner_device_id": owner_device.to_string(),
+            "generation": "1",
+            "state": "active",
+            "capabilities": {"read": true, "write": false},
+            "accounts": [],
+            "policy": {"remote_edits": "off", "large_delete_requires_approval": true}
+        });
+        let contact = json!({
+            "id": "c-photo",
+            "book_id": "book-avatar",
+            "display_name": "Cached Photo Contact",
+            "phones": [{"id": "p-1", "label": "mobile", "value": "+14155550333"}],
+            "photo": {"attachment_id": photo_id.to_string()},
+            "provenance": {"source_id": "native:photo", "read_only": true}
+        });
+        owner
+            .capture_contact_book(
+                &json!({"schema_version": 1, "book": book, "contacts": [contact]}).to_string(),
+            )
+            .unwrap();
+        let transfer: serde_json::Value =
+            serde_json::from_str(&owner.contact_photo_transfer_state_json().unwrap()).unwrap();
+        for reg in transfer["registrations"].as_array().unwrap() {
+            owner
+                .acknowledge_contact_photo_reference_json(
+                    &json!({
+                        "schema_version": 1,
+                        "envelope_id": reg["envelope_id"],
+                        "attachment_id": reg["attachment_id"],
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+        }
+        for (idx, envelope) in owner.pending_outbox().unwrap().into_iter().enumerate() {
+            session
+                .client
+                .ingest(&envelope, Cursor(idx as u64 + 1))
+                .unwrap();
+        }
+        session.client.apply_pending(100).unwrap();
+
+        // On `session.client`, `photo_id` has NOT been downloaded (`attachment_info` is not local).
+        // Pre-populating `session.cache_avatar` proves `snapshot_contacts` checks `cached_avatar`
+        // BEFORE querying `client.attachment_info`.
+        session.cache_avatar(photo_id, Some("data:image/jpeg;base64,cached-hit".into()));
+
+        let contacts =
+            crate::contacts::snapshot_contacts(&session, &[("+14155550333".into(), None)]);
+        let view = &contacts.resolution.expect("resolved")["+14155550333"];
+        assert_eq!(view["photoDataUrl"], "data:image/jpeg;base64,cached-hit");
+    }
+
+    #[tokio::test]
+    async fn main_conversation_only_projects_one_conversation_and_composer_enforces_label_scope() {
+        let fixture = fixture_at("http://127.0.0.1:9");
+        let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+        session
+            .client
+            .unlock(&fixture.profile, &fixture.header, PHRASE)
+            .unwrap();
+        let state = AppState::new(
+            fixture.dir.path().to_path_buf(),
+            Arc::new(MemoryStore::default()),
+            noop(),
+        );
+        state.app_locked.store(false, Ordering::Release);
+
+        let conv_a = session
+            .client
+            .capture_incoming(IncomingSms {
+                conversation_id: None,
+                sender_address: "+14155551001".into(),
+                body: "alpha body".into(),
+                provider_message_id: Some("p-a".into()),
+                imported: false,
+            })
+            .unwrap()
+            .conversation_id
+            .to_string();
+        let conv_b = session
+            .client
+            .capture_incoming(IncomingSms {
+                conversation_id: None,
+                sender_address: "+14155551002".into(),
+                body: "beta secret body".into(),
+                provider_message_id: Some("p-b".into()),
+                imported: false,
+            })
+            .unwrap()
+            .conversation_id
+            .to_string();
+        let draft_c = session
+            .save_draft(&super::input("", "", "gamma secret draft", &["+14155551003"], "0"))
+            .unwrap();
+
+        let (main_scoped, _) = load_state_for_window_with_options(
+            &state,
+            crate::tray::MAIN,
+            session.clone(),
+            LoadStateOptions {
+                conversation_id: Some(conv_a.clone()),
+                history_from_message_id: None,
+                origin: None,
+                preferences: NotificationPreferences::default(),
+                metadata_only: false,
+                conversation_only: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(main_scoped.conversations.len(), 1);
+        assert_eq!(main_scoped.conversations[0].id, conv_a);
+        assert_eq!(
+            main_scoped.active_conversation_id.as_deref(),
+            Some(conv_a.as_str())
+        );
+        let wire = serde_json::to_string(&main_scoped).unwrap();
+        for forbidden in [
+            conv_b.as_str(),
+            draft_c.conversation_id.as_str(),
+            "beta secret body",
+            "gamma secret draft",
+            "+14155551002",
+            "+14155551003",
+        ] {
+            assert!(
+                !wire.contains(forbidden),
+                "foreign data leaked into main conversation_only snapshot: {forbidden}"
+            );
+        }
+
+        // Main conversation_only returns `"not-found"` for an unknown conversation ID.
+        let unknown = ConversationId::new().to_string();
+        let err = load_state_for_window_with_options(
+            &state,
+            crate::tray::MAIN,
+            session.clone(),
+            LoadStateOptions {
+                conversation_id: Some(unknown),
+                history_from_message_id: None,
+                origin: None,
+                preferences: NotificationPreferences::default(),
+                metadata_only: false,
+                conversation_only: Some(true),
+            },
+        )
+        .await
+        .err()
+        .expect("unknown conversation must error");
+        assert_eq!(err.code, "not-found");
+
+        // Main conversation_only follows conversation_redirect on merged threads.
+        let first = ConversationId::new();
+        let second = ConversationId::new();
+        for id in [first, second] {
+            session
+                .client
+                .capture_incoming(IncomingSms {
+                    conversation_id: Some(id),
+                    sender_address: "+14155551099".into(),
+                    body: "merged thread".into(),
+                    provider_message_id: Some(uuid::Uuid::new_v4().to_string()),
+                    imported: false,
+                })
+                .unwrap();
+        }
+        while session.client.converge_conversations(16).unwrap() {}
+        let (merged_source, merged_target) = if first.to_string() < second.to_string() {
+            (second.to_string(), first.to_string())
+        } else {
+            (first.to_string(), second.to_string())
+        };
+        let (redirected_snap, _) = load_state_for_window_with_options(
+            &state,
+            crate::tray::MAIN,
+            session.clone(),
+            LoadStateOptions {
+                conversation_id: Some(merged_source.clone()),
+                history_from_message_id: None,
+                origin: None,
+                preferences: NotificationPreferences::default(),
+                metadata_only: false,
+                conversation_only: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(redirected_snap.conversations.len(), 1);
+        assert_eq!(redirected_snap.conversations[0].id, merged_target);
+        assert_eq!(
+            serde_json::to_value(&redirected_snap.requested_redirect).unwrap(),
+            json!({"from": merged_source, "to": merged_target})
+        );
+
+        // Composer-{A} with conversation_id: Some(B) and conversation_only: Some(true)
+        // MUST still refuse B with `"window-context"`!
+        let composer_a = format!("composer-{conv_a}");
+        let scope_err = load_state_for_window_with_options(
+            &state,
+            &composer_a,
+            session.clone(),
+            LoadStateOptions {
+                conversation_id: Some(conv_b.clone()),
+                history_from_message_id: None,
+                origin: None,
+                preferences: NotificationPreferences::default(),
+                metadata_only: false,
+                conversation_only: Some(true),
+            },
+        )
+        .await
+        .err()
+        .expect("composer-A must reject foreign conversation B");
+        assert_eq!(scope_err.code, "window-context");
+
+        // Composer-{A} with conversation_only: Some(false) still enforces A's 1-conversation scope!
+        let (composer_snap, _) = load_state_for_window_with_options(
+            &state,
+            &composer_a,
+            session,
+            LoadStateOptions {
+                conversation_id: Some(conv_a.clone()),
+                history_from_message_id: None,
+                origin: None,
+                preferences: NotificationPreferences::default(),
+                metadata_only: false,
+                conversation_only: Some(false),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(composer_snap.conversations.len(), 1);
+        assert_eq!(composer_snap.conversations[0].id, conv_a);
+    }
+
+    #[test]
+    fn app_state_config_cache_hits_memory_and_tracks_disk_mutations() {
+        let fixture = fixture_at("http://127.0.0.1:9");
+        let state = AppState::new(
+            fixture.dir.path().to_path_buf(),
+            Arc::new(MemoryStore::default()),
+            noop(),
+        );
+
+        assert_eq!(state.config().unwrap().origin, None);
+        let hits_before = state.config_cache_hit_count();
+        assert_eq!(state.config().unwrap().origin, None);
+        assert_eq!(state.config_cache_hit_count(), hits_before + 1);
+
+        state
+            .update_config(|cfg| cfg.select_origin("https://one.example.test"))
+            .unwrap();
+        let hits_after_update = state.config_cache_hit_count();
+        assert_eq!(
+            state.config().unwrap().origin.as_deref(),
+            Some("https://one.example.test")
+        );
+        assert_eq!(state.config_cache_hit_count(), hits_after_update + 1);
+
+        // External atomic write directly to `state.config_path` must invalidate the cache!
+        let mut external = load_config(&state.config_path).unwrap();
+        external.select_origin("https://two.example.test");
+        save_config(&state.config_path, &external).unwrap();
+        assert_eq!(
+            state.config().unwrap().origin.as_deref(),
+            Some("https://two.example.test")
+        );
+
+        // Stamp tracks creation timestamp so same-modified/same-len temp replacements differ,
+        // and `clear_cached_config` forces a fresh disk reload for external `config_lock` writers.
+        let stamp = crate::config_file_stamp(&state.config_path)
+            .expect("valid metadata")
+            .expect("existing config file");
+        let mut altered_created = stamp;
+        altered_created.created = Some(
+            stamp
+                .created
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+                .checked_add(std::time::Duration::from_secs(1))
+                .unwrap(),
+        );
+        assert_ne!(stamp, altered_created);
+
+        let hits_before_clear = state.config_cache_hit_count();
+        state.clear_cached_config();
+        assert_eq!(
+            state.config().unwrap().origin.as_deref(),
+            Some("https://two.example.test")
+        );
+        assert_eq!(state.config_cache_hit_count(), hits_before_clear);
+        assert_eq!(
+            state.config().unwrap().origin.as_deref(),
+            Some("https://two.example.test")
+        );
+        assert_eq!(state.config_cache_hit_count(), hits_before_clear + 1);
+
+        // Direct removal of `server.json` must also be observed.
+        std::fs::remove_file(&state.config_path).unwrap();
+        assert_eq!(state.config().unwrap().origin, None);
+    }
+
+    #[tokio::test]
+    async fn prestaged_composer_snapshot_consumes_once_and_purges_on_invalidation() {
+        let Fixture {
+            dir,
+            store,
+            binding,
+            profile,
+            header,
+        } = fixture_at("http://127.0.0.1:9");
+        let state = AppState::new(dir.path().to_path_buf(), Arc::new(store), noop());
+        state.app_locked.store(false, Ordering::Release);
+        state
+            .update_config(|cfg| {
+                cfg.remember(&binding);
+                cfg.active = Some(binding.clone());
+                cfg.select_origin(&binding.origin);
+            })
+            .unwrap();
+
+        let session = state.session().await.unwrap().expect("active session");
+        session.client.unlock(&profile, &header, PHRASE).unwrap();
+        let conv_id = session
+            .client
+            .capture_incoming(IncomingSms {
+                conversation_id: None,
+                sender_address: "+14155559001".into(),
+                body: "prestaged message".into(),
+                provider_message_id: Some("p-stage-1".into()),
+                imported: false,
+            })
+            .unwrap()
+            .conversation_id;
+        let conv_str = conv_id.to_string();
+        let label = format!("composer-{conv_id}");
+
+        // 1. Pre-stage and consume once.
+        assert!(state
+            .prestage_composer_snapshot_for_window(&label, session.clone(), conv_id)
+            .unwrap());
+        assert_eq!(state.staged_composer_snapshot_count(), 1);
+
+        let (consumed, _) = load_state_for_window_with_options(
+            &state,
+            &label,
+            session.clone(),
+            LoadStateOptions {
+                conversation_id: Some(conv_str.clone()),
+                history_from_message_id: None,
+                origin: Some(binding.origin.clone()),
+                preferences: NotificationPreferences::default(),
+                metadata_only: false,
+                conversation_only: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(consumed.conversations.len(), 1);
+        assert_eq!(consumed.conversations[0].messages.len(), 1);
+        assert_eq!(consumed.conversations[0].messages[0].body, "prestaged message");
+        assert_eq!(state.staged_composer_snapshot_count(), 0);
+        assert!(matches!(
+            crate::finalize_snapshot(&state, &session).await.unwrap(),
+            crate::SnapshotFinalization::Publish
+        ));
+
+        // 2. `Session::notify()` immediately purges pre-staged entries so subsequent load sees new message.
+        assert!(state
+            .prestage_composer_snapshot_for_window(&label, session.clone(), conv_id)
+            .unwrap());
+        assert_eq!(state.staged_composer_snapshot_count(), 1);
+        session
+            .client
+            .capture_incoming(IncomingSms {
+                conversation_id: Some(conv_id),
+                sender_address: "+14155559001".into(),
+                body: "arrived after prestage".into(),
+                provider_message_id: Some("p-stage-2".into()),
+                imported: false,
+            })
+            .unwrap();
+        session.notify();
+        assert_eq!(state.staged_composer_snapshot_count(), 0);
+        let (fresh_after_notify, _) = load_state_for_window_with_options(
+            &state,
+            &label,
+            session.clone(),
+            LoadStateOptions {
+                conversation_id: Some(conv_str.clone()),
+                history_from_message_id: None,
+                origin: Some(binding.origin.clone()),
+                preferences: NotificationPreferences::default(),
+                metadata_only: false,
+                conversation_only: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(fresh_after_notify.conversations[0].messages.len(), 2);
+
+        // 3. Vault lock / epoch advance immediately purges pre-staged entries.
+        assert!(state
+            .prestage_composer_snapshot_for_window(&label, session.clone(), conv_id)
+            .unwrap());
+        assert_eq!(state.staged_composer_snapshot_count(), 1);
+        session.publish_vault_summary(crate::session::VaultSummary {
+            epoch: 2,
+            fingerprint: "b".repeat(64),
+        });
+        assert_eq!(state.staged_composer_snapshot_count(), 0);
+
+        // 3b. Direct `activate_epoch_if_newer` invalidates pre-staged entries immediately when
+        // advancing active_epoch, and does not spuriously invalidate when already at that epoch.
+        let profile2 = peppy_client_core::KeyProfile::new(profile.vault_id, 2).unwrap();
+        let root2 = peppy_crypto::derive_root_key(PHRASE, &profile2).unwrap();
+        let header2 = peppy_crypto::create_vault_check_header(&root2, profile2.clone()).unwrap();
+        session.client.unlock(&profile2, &header2, PHRASE).unwrap();
+        assert!(state
+            .prestage_composer_snapshot_for_window(&label, session.clone(), conv_id)
+            .unwrap());
+        assert_eq!(state.staged_composer_snapshot_count(), 1);
+        let gen_before_activate = session.staged_invalidation_generation();
+        session.activate_epoch_if_newer(2).unwrap();
+        assert_eq!(state.staged_composer_snapshot_count(), 0);
+        assert_eq!(
+            session.staged_invalidation_generation(),
+            gen_before_activate + 1
+        );
+        assert!(state
+            .prestage_composer_snapshot_for_window(&label, session.clone(), conv_id)
+            .unwrap());
+        let gen_at_epoch_2 = session.staged_invalidation_generation();
+        session.activate_epoch_if_newer(2).unwrap();
+        assert_eq!(state.staged_composer_snapshot_count(), 1);
+        assert_eq!(session.staged_invalidation_generation(), gen_at_epoch_2);
+        state.purge_staged_composer_snapshots();
+
+        // 4. App lock purges pre-staged entries and finalize_snapshot returns Locked.
+        assert!(state
+            .prestage_composer_snapshot_for_window(&label, session.clone(), conv_id)
+            .unwrap());
+        assert_eq!(state.staged_composer_snapshot_count(), 1);
+        state.lock_app_and_purge_staged();
+        assert_eq!(state.staged_composer_snapshot_count(), 0);
+        assert!(matches!(
+            crate::finalize_snapshot(&state, &session).await.unwrap(),
+            crate::SnapshotFinalization::Locked
+        ));
+        state.app_locked.store(false, Ordering::Release);
+
+        // 5. Window close purges that label's pre-staged entry.
+        assert!(state
+            .prestage_composer_snapshot_for_window(&label, session.clone(), conv_id)
+            .unwrap());
+        assert_eq!(state.staged_composer_snapshot_count(), 1);
+        state.purge_staged_composer_snapshot(&label);
+        assert_eq!(state.staged_composer_snapshot_count(), 0);
+
+        // 6. 10-second TTL expiry rejects stale entry.
+        assert!(state
+            .prestage_composer_snapshot_for_window(&label, session.clone(), conv_id)
+            .unwrap());
+        state.backdate_staged_composer_snapshot(&label, std::time::Duration::from_secs(11));
+        session
+            .client
+            .capture_incoming(IncomingSms {
+                conversation_id: Some(conv_id),
+                sender_address: "+14155559001".into(),
+                body: "after ttl expiry".into(),
+                provider_message_id: Some("p-stage-3".into()),
+                imported: false,
+            })
+            .unwrap();
+        let (after_ttl, _) = load_state_for_window_with_options(
+            &state,
+            &label,
+            session.clone(),
+            LoadStateOptions {
+                conversation_id: Some(conv_str),
+                history_from_message_id: None,
+                origin: Some(binding.origin.clone()),
+                preferences: NotificationPreferences::default(),
+                metadata_only: false,
+                conversation_only: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(after_ttl.conversations[0].messages.len(), 3);
+
+        // 7. Session retirement purges pre-staged entries and finalize_snapshot returns Empty.
+        assert!(state
+            .prestage_composer_snapshot_for_window(&label, session.clone(), conv_id)
+            .unwrap());
+        assert_eq!(state.staged_composer_snapshot_count(), 1);
+        state.close_session().await;
+        assert_eq!(state.staged_composer_snapshot_count(), 0);
+        assert!(matches!(
+            crate::finalize_snapshot(&state, &session).await.unwrap(),
+            crate::SnapshotFinalization::Empty
+        ));
+    }
+}
+
