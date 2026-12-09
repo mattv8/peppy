@@ -172,7 +172,14 @@ pub(crate) fn carrier_admission_with_route(
     }
     if let Some(mapping) = rcs_group::group_mapping(conn, conversation_id)? {
         if crate::group_member_change::conversation_is_fenced(conn, conversation_id)? {
-            return Ok(CarrierAdmission::Blocked);
+            // Only a linked stream can run the full scan that releases the fence. After an
+            // explicit unlink none will, so the command ends here rather than waiting forever.
+            // The fence itself stays until a relink's full scan releases it.
+            return Ok(if intentional_unlink_is_current(conn)? {
+                CarrierAdmission::GroupRefused(SendRefusalReason::MembersChanged)
+            } else {
+                CarrierAdmission::Blocked
+            });
         }
         if matches!(
             mapping.state,
