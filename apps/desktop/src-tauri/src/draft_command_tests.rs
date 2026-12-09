@@ -49,7 +49,7 @@ async fn end_compose_intent_window_scope_rejects_foreign_and_return_without_resc
         request(&own, Some(foreign.clone())),
     ] {
         assert_eq!(
-            crate::end_compose_intent_for_window(&state, &window, session.clone(), input, &[])
+            crate::end_compose_intent_for_window(&state, &window, session.clone(), input)
                 .await
                 .unwrap_err()
                 .code,
@@ -61,15 +61,10 @@ async fn end_compose_intent_window_scope_rejects_foreign_and_return_without_resc
         .client
         .compose_draft_is_new(draft.id.parse().unwrap())
         .unwrap());
-    let result = crate::end_compose_intent_for_window(
-        &state,
-        &window,
-        session.clone(),
-        request(&own, None),
-        &[],
-    )
-    .await
-    .unwrap();
+    let result =
+        crate::end_compose_intent_for_window(&state, &window, session.clone(), request(&own, None))
+            .await
+            .unwrap();
     assert_eq!(result.conversation_id, own);
     assert!(!session
         .client
@@ -108,7 +103,6 @@ async fn end_compose_intent_rejects_foreign_moved_draft_without_rescoping() {
             expected_revision: "0".into(),
             return_to_conversation_id: None,
         },
-        &[],
     )
     .await
     .unwrap_err();
@@ -152,30 +146,20 @@ async fn scoped_composer_cannot_learn_foreign_destination_of_its_own_old_draft()
         return_to_conversation_id: None,
     };
 
-    let scoped = crate::end_compose_intent_for_window(
-        &state,
-        &label(&source),
-        session.clone(),
-        request(),
-        &[],
-    )
-    .await
-    .unwrap_err();
+    let scoped =
+        crate::end_compose_intent_for_window(&state, &label(&source), session.clone(), request())
+            .await
+            .unwrap_err();
     assert_eq!(scoped.code, "invalid-draft");
     assert_eq!(scoped.conversation_id, None);
     assert_eq!(scoped.draft_id, None);
     assert_eq!(scoped.current_revision, None);
     assert!(state.composer_scopes.lock().unwrap().is_empty());
 
-    let main = crate::end_compose_intent_for_window(
-        &state,
-        crate::tray::MAIN,
-        session.clone(),
-        request(),
-        &[],
-    )
-    .await
-    .unwrap_err();
+    let main =
+        crate::end_compose_intent_for_window(&state, crate::tray::MAIN, session.clone(), request())
+            .await
+            .unwrap_err();
     assert_eq!(main.code, "draft-moved");
     assert_eq!(main.conversation_id, Some(target.clone()));
     assert_eq!(main.draft_id, Some(moved.id.clone()));
@@ -190,460 +174,6 @@ async fn scoped_composer_cannot_learn_foreign_destination_of_its_own_old_draft()
             .text,
         "foreign"
     );
-}
-
-#[tokio::test]
-async fn returned_source_composer_loses_scope_before_its_window_closes() {
-    use peppy_desktop_api::compose::{BeginComposeIntentInput, EndComposeIntentInput};
-    let fixture = fixture_at("http://127.0.0.1:9");
-    let session = Arc::new(open(&fixture, &fixture.binding, &[]));
-    unlock(&session, &fixture);
-    let origin = incoming(&session, "+15555550100", "history");
-    let started = session
-        .begin_compose_intent(&BeginComposeIntentInput {
-            conversation_id: origin.clone(),
-            recipient_ids: vec!["+15555550100".into()],
-        })
-        .unwrap();
-    let moved = session
-        .save_draft(&input(
-            &started.id,
-            &origin,
-            "return me",
-            &["+15555550100", "+15555550101"],
-            &started.revision,
-        ))
-        .unwrap();
-    let fork = moved.conversation_id.clone();
-    let source_label = label(&fork);
-    let state = state(&fixture);
-    let returned = crate::end_compose_intent_for_window(
-        &state,
-        crate::tray::MAIN,
-        session.clone(),
-        EndComposeIntentInput {
-            id: moved.id.clone(),
-            conversation_id: fork.clone(),
-            expected_revision: moved.revision.clone(),
-            return_to_conversation_id: Some(origin.clone()),
-        },
-        std::slice::from_ref(&source_label),
-    )
-    .await
-    .unwrap();
-    assert_eq!(returned.conversation_id, origin);
-
-    // The source window is still open: no close has been acknowledged.
-    let refused = match load_state_for_window(
-        &state,
-        &source_label,
-        session.clone(),
-        Some(fork.clone()),
-        None,
-        None,
-        Default::default(),
-    )
-    .await
-    {
-        Err(error) => error,
-        Ok(_) => panic!("returned source window must not load the origin"),
-    };
-    assert_eq!(refused.code, "window-context");
-    assert!(state
-        .composer_scopes
-        .lock()
-        .unwrap()
-        .get(&source_label)
-        .is_none());
-    for conversation in [&fork, &origin] {
-        assert!(crate::effective_composer_conversation(
-            &state,
-            &source_label,
-            &session,
-            Some(conversation),
-        )
-        .is_err());
-    }
-    let scoped_end = crate::end_compose_intent_for_window(
-        &state,
-        &source_label,
-        session.clone(),
-        EndComposeIntentInput {
-            id: returned.id.clone(),
-            conversation_id: fork.clone(),
-            expected_revision: returned.revision.clone(),
-            return_to_conversation_id: None,
-        },
-        &[],
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(scoped_end.code, "window-context");
-    let scoped_save = save_draft_for_window(
-        &state,
-        &source_label,
-        session.clone(),
-        input(
-            &returned.id,
-            &origin,
-            "scoped write",
-            &["+15555550100"],
-            &returned.revision,
-        ),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(scoped_save.code, "window-context");
-    assert_eq!(
-        session
-            .client
-            .compose_draft(returned.id.parse().unwrap())
-            .unwrap()
-            .unwrap()
-            .text,
-        "return me"
-    );
-
-    // Main keeps following the persisted redirect, and the origin's own composer is unaffected.
-    let (main, _) = load_state_for_window(
-        &state,
-        crate::tray::MAIN,
-        session.clone(),
-        Some(fork.clone()),
-        None,
-        None,
-        Default::default(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        main.active_conversation_id.as_deref(),
-        Some(origin.as_str())
-    );
-    let (origin_composer, _) = load_state_for_window(
-        &state,
-        &label(&origin),
-        session.clone(),
-        Some(origin.clone()),
-        None,
-        None,
-        Default::default(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        origin_composer.active_conversation_id.as_deref(),
-        Some(origin.as_str())
-    );
-}
-
-/// Composer `O` (conversation with history) followed its own recipient change to history-less fork
-/// `B`, so its label still names `O` while its effective conversation is `B`. Returns (`O`, `B`, the
-/// origin `O` to return to, the moved draft).
-async fn own_moved_composer(
-    state: &AppState,
-    session: &Arc<crate::session::Session>,
-) -> (String, String, String, crate::DraftView) {
-    let origin = incoming(session, "+15555550100", "history");
-    let started = session
-        .begin_compose_intent(&peppy_desktop_api::compose::BeginComposeIntentInput {
-            conversation_id: origin.clone(),
-            recipient_ids: vec!["+15555550100".into()],
-        })
-        .unwrap();
-    let moved = save_draft_for_window(
-        state,
-        &label(&origin),
-        session.clone(),
-        input(
-            &started.id,
-            &origin,
-            "moved",
-            &["+15555550100", "+15555550101"],
-            &started.revision,
-        ),
-    )
-    .await
-    .unwrap();
-    let fork = moved.conversation_id.clone();
-    assert_ne!(fork, origin);
-    (origin.clone(), fork, origin, moved)
-}
-
-fn assert_window_refused<T>(result: crate::error::BridgeResult<T>) {
-    let error = match result {
-        Err(error) => error,
-        Ok(_) => panic!("revoked window must be refused"),
-    };
-    assert_eq!(error.code, "window-context");
-    assert_eq!(error.conversation_id, None);
-    assert_eq!(error.draft_id, None);
-    assert_eq!(error.current_revision, None);
-}
-
-fn return_input(
-    moved: &crate::DraftView,
-    conversation: &str,
-    return_to: String,
-) -> peppy_desktop_api::compose::EndComposeIntentInput {
-    peppy_desktop_api::compose::EndComposeIntentInput {
-        id: moved.id.clone(),
-        conversation_id: conversation.into(),
-        expected_revision: moved.revision.clone(),
-        return_to_conversation_id: Some(return_to),
-    }
-}
-
-#[tokio::test]
-async fn return_revokes_composer_that_followed_its_own_move_to_the_fork() {
-    let fixture = fixture_at("http://127.0.0.1:9");
-    let session = Arc::new(open(&fixture, &fixture.binding, &[]));
-    unlock(&session, &fixture);
-    let state = state(&fixture);
-    let (a, b, origin, moved) = own_moved_composer(&state, &session).await;
-    let (label_a, label_b) = (label(&a), label(&b));
-    let windows = [label_a.clone(), label_b.clone()];
-    let returned = crate::end_compose_intent_for_window(
-        &state,
-        crate::tray::MAIN,
-        session.clone(),
-        return_input(&moved, &b, origin.clone()),
-        &windows,
-    )
-    .await
-    .unwrap();
-    assert_eq!(returned.conversation_id, origin);
-    assert!(crate::is_revoked_window(&state, &label_a));
-    assert!(crate::is_revoked_window(&state, &label_b));
-
-    assert_window_refused(
-        load_state_for_window(
-            &state,
-            &label_a,
-            session.clone(),
-            Some(b.clone()),
-            None,
-            None,
-            Default::default(),
-        )
-        .await,
-    );
-    let save = input(
-        &moved.id,
-        &b,
-        "after",
-        &["+15555550100", "+15555550101"],
-        &moved.revision,
-    );
-    assert_window_refused(save_draft_for_window(&state, &label_a, session.clone(), save).await);
-    let send = input(
-        &moved.id,
-        &b,
-        "after",
-        &["+15555550100", "+15555550101"],
-        &moved.revision,
-    );
-    assert_window_refused(send_draft_for_window(&state, &label_a, session.clone(), send).await);
-    let effective = state
-        .composer_scopes
-        .lock()
-        .unwrap()
-        .get(&label_a)
-        .map(|scope| scope.conversation);
-    assert_eq!(
-        effective,
-        Some(b.parse::<peppy_client_core::ConversationId>().unwrap())
-    );
-}
-
-#[tokio::test]
-async fn in_flight_scoped_snapshot_and_save_get_nothing_after_revocation() {
-    let fixture = fixture_at("http://127.0.0.1:9");
-    let session = Arc::new(open(&fixture, &fixture.binding, &[]));
-    unlock(&session, &fixture);
-    let state = state(&fixture);
-    let (a, b, origin, moved) = own_moved_composer(&state, &session).await;
-    let label_a = label(&a);
-    // Admitted and read before the return commits.
-    let (snapshot, deferred) = load_state_for_window(
-        &state,
-        &label_a,
-        session.clone(),
-        Some(a.clone()),
-        None,
-        None,
-        Default::default(),
-    )
-    .await
-    .unwrap();
-    crate::revoke_windows(&state, std::slice::from_ref(&label_a));
-
-    assert_window_refused(crate::fence_snapshot(
-        &state,
-        &label_a,
-        Ok((snapshot, deferred)),
-    ));
-    let moved_error = BridgeError::new("draft-moved", "The draft moved to another conversation.")
-        .with_draft_identity(
-            moved.id.parse::<peppy_client_core::DraftId>().unwrap(),
-            origin.parse::<peppy_client_core::ConversationId>().unwrap(),
-            7,
-        );
-    assert_window_refused(crate::fence_composer_result::<()>(
-        &state,
-        &label_a,
-        Err(moved_error.clone()),
-    ));
-    // A window that is not revoked keeps the move details, as before.
-    let unrevoked = crate::fence_composer_result::<()>(&state, &label(&b), Err(moved_error));
-    assert_eq!(unrevoked.unwrap_err().conversation_id, Some(origin.clone()));
-
-    // A move that completes after revocation installs nothing.
-    crate::remember_composer_target(&state, &label_a, &session, &origin);
-    assert_eq!(
-        state
-            .composer_scopes
-            .lock()
-            .unwrap()
-            .get(&label_a)
-            .map(|scope| scope.conversation),
-        Some(b.parse::<peppy_client_core::ConversationId>().unwrap())
-    );
-}
-
-#[tokio::test]
-async fn failed_return_revokes_nobody_and_a_moved_composer_keeps_working() {
-    let fixture = fixture_at("http://127.0.0.1:9");
-    let session = Arc::new(open(&fixture, &fixture.binding, &[]));
-    unlock(&session, &fixture);
-    let state = state(&fixture);
-    let (a, b, _origin, moved) = own_moved_composer(&state, &session).await;
-    let (label_a, label_b) = (label(&a), label(&b));
-    // The origin has no history, so core refuses the return.
-    let refused = crate::end_compose_intent_for_window(
-        &state,
-        crate::tray::MAIN,
-        session.clone(),
-        return_input(
-            &moved,
-            &b,
-            peppy_client_core::ConversationId::new().to_string(),
-        ),
-        &[label_a.clone(), label_b.clone()],
-    )
-    .await;
-    assert!(refused.is_err());
-    assert!(!crate::is_revoked_window(&state, &label_a));
-    assert!(!crate::is_revoked_window(&state, &label_b));
-
-    load_state_for_window(
-        &state,
-        &label_a,
-        session.clone(),
-        Some(b.clone()),
-        None,
-        None,
-        Default::default(),
-    )
-    .await
-    .unwrap();
-    let save = input(
-        &moved.id,
-        &b,
-        "still working",
-        &["+15555550100", "+15555550101"],
-        &moved.revision,
-    );
-    save_draft_for_window(&state, &label_a, session, save)
-        .await
-        .unwrap();
-}
-
-/// Runs a refused return and a good return on the same source, in the given order. Returns whether
-/// the refused one failed, the good one succeeded, and both windows ended revoked.
-async fn overlapping_return_outcome(bad_first: bool) -> (bool, bool, bool) {
-    let fixture = fixture_at("http://127.0.0.1:9");
-    let session = Arc::new(open(&fixture, &fixture.binding, &[]));
-    unlock(&session, &fixture);
-    let state = state(&fixture);
-    let (a, b, origin, moved) = own_moved_composer(&state, &session).await;
-    let windows = [label(&a), label(&b)];
-    let bad = crate::end_compose_intent_for_window(
-        &state,
-        crate::tray::MAIN,
-        session.clone(),
-        return_input(
-            &moved,
-            &b,
-            peppy_client_core::ConversationId::new().to_string(),
-        ),
-        &windows,
-    );
-    let good = crate::end_compose_intent_for_window(
-        &state,
-        crate::tray::MAIN,
-        session.clone(),
-        return_input(&moved, &b, origin.clone()),
-        &windows,
-    );
-    let (bad_result, good_result) = if bad_first {
-        tokio::join!(bad, good)
-    } else {
-        let (good_result, bad_result) = tokio::join!(good, bad);
-        (bad_result, good_result)
-    };
-    (
-        bad_result.is_err(),
-        good_result.is_ok(),
-        windows
-            .iter()
-            .all(|window| crate::is_revoked_window(&state, window)),
-    )
-}
-
-#[tokio::test]
-async fn overlapping_returns_revoke_windows_when_the_refused_one_runs_first() {
-    assert_eq!(overlapping_return_outcome(true).await, (true, true, true));
-}
-
-#[tokio::test]
-async fn overlapping_returns_revoke_windows_when_the_good_one_runs_first() {
-    assert_eq!(overlapping_return_outcome(false).await, (true, true, true));
-}
-
-#[tokio::test]
-async fn destroyed_revoked_window_label_composes_normally_again() {
-    let fixture = fixture_at("http://127.0.0.1:9");
-    let session = Arc::new(open(&fixture, &fixture.binding, &[]));
-    unlock(&session, &fixture);
-    let state = state(&fixture);
-    let (a, b, origin, moved) = own_moved_composer(&state, &session).await;
-    let label_a = label(&a);
-    crate::end_compose_intent_for_window(
-        &state,
-        crate::tray::MAIN,
-        session.clone(),
-        return_input(&moved, &b, origin),
-        &[label_a.clone(), label(&b)],
-    )
-    .await
-    .unwrap();
-    assert!(crate::is_revoked_window(&state, &label_a));
-
-    // What the window-destroyed hook does for the label.
-    crate::forget_window_revocation(&state, &label_a);
-    state.composer_scopes.lock().unwrap().remove(&label_a);
-    assert!(load_state_for_window(
-        &state,
-        &label_a,
-        session,
-        Some(a),
-        None,
-        None,
-        Default::default(),
-    )
-    .await
-    .is_ok());
 }
 
 #[tokio::test]
@@ -682,7 +212,6 @@ async fn end_compose_intent_main_return_targets_destination_and_closes_source() 
             expected_revision: moved.revision.clone(),
             return_to_conversation_id: Some(origin.clone()),
         },
-        &[],
     )
     .await;
     assert_eq!(result.as_ref().unwrap().conversation_id, origin);

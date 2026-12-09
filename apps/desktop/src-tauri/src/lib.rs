@@ -207,11 +207,6 @@ pub struct AppState {
     /// Serializes session retirement and opening without holding `session` across a worker drain.
     session_open_lock: tokio::sync::Mutex<()>,
     pub(crate) composer_scopes: Mutex<HashMap<String, composer_scope::MovedScope>>,
-    /// Composer windows that a main-window return revoked: they have no scope until destroyed.
-    /// Lock order: `revoked_windows` before `composer_scopes`, never the reverse.
-    revoked_windows: Mutex<HashSet<String>>,
-    /// Serializes return commits: revoke, commit, then undo on failure, one return at a time.
-    return_gate: tokio::sync::Mutex<()>,
     enrollment: Mutex<enrollment::Controller>,
     /// Serializes credential import and post-dialog credential export against configuration changes.
     import_lock: tokio::sync::Mutex<()>,
@@ -395,9 +390,6 @@ fn effective_composer_conversation(
     conversation: Option<&str>,
 ) -> BridgeResult<Option<ConversationId>> {
     let source = tray::composer_conversation(label).ok_or_else(window_error)?;
-    if is_revoked_window(state, label) {
-        return Err(window_error());
-    }
     let requested = conversation
         .and_then(|id| ConversationId::from_str(id).ok())
         .ok_or_else(window_error)?;
@@ -410,110 +402,6 @@ fn effective_composer_conversation(
         .ok_or_else(window_error)
 }
 
-fn revoked_windows(state: &AppState) -> std::sync::MutexGuard<'_, HashSet<String>> {
-    state
-        .revoked_windows
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-}
-
-/// Whether a main-window return revoked this window. A revoked window has no scope at all.
-fn is_revoked_window(state: &AppState, label: &str) -> bool {
-    revoked_windows(state).contains(label)
-}
-
-/// Composer windows whose original or effective conversation is `source`, from the open labels.
-fn windows_scoped_to(
-    state: &AppState,
-    binding: &crate::credentials::Binding,
-    source: ConversationId,
-    open_labels: &[String],
-) -> Vec<String> {
-    let scopes = state
-        .composer_scopes
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    open_labels
-        .iter()
-        .filter(|label| {
-            let Some(original) = tray::composer_conversation(label) else {
-                return false;
-            };
-            let effective = scopes
-                .get(label.as_str())
-                .filter(|scope| &scope.binding == binding)
-                .map_or(original, |scope| scope.conversation);
-            original == source || effective == source
-        })
-        .cloned()
-        .collect()
-}
-
-/// Revokes the labels and returns the ones this call newly added, so an undo removes only those.
-fn revoke_windows(state: &AppState, labels: &[String]) -> Vec<String> {
-    let mut revoked = revoked_windows(state);
-    labels
-        .iter()
-        .filter(|label| revoked.insert((*label).clone()))
-        .cloned()
-        .collect()
-}
-
-fn restore_windows(state: &AppState, labels: &[String]) {
-    let mut revoked = revoked_windows(state);
-    for label in labels {
-        revoked.remove(label);
-    }
-}
-
-/// Window-destroyed hook: a new composer under the same label starts unrevoked.
-fn forget_window_revocation(state: &AppState, label: &str) {
-    revoked_windows(state).remove(label);
-}
-
-/// Installs a scope only while the window is not revoked. The revoked set stays locked across the
-/// write, so a revocation cannot interleave between the check and the insert.
-fn install_composer_scope(
-    state: &AppState,
-    label: &str,
-    scope: composer_scope::MovedScope,
-) -> bool {
-    let revoked = revoked_windows(state);
-    if revoked.contains(label) {
-        return false;
-    }
-    if let Ok(mut scopes) = state.composer_scopes.lock() {
-        scopes.insert(label.to_owned(), scope);
-    }
-    true
-}
-
-/// Response-time fence for a snapshot: a revoked window receives none, whatever it loaded before.
-fn fence_snapshot(
-    state: &AppState,
-    label: &str,
-    result: BridgeResult<(Snapshot, DeferredHydration)>,
-) -> BridgeResult<(Snapshot, DeferredHydration)> {
-    if is_revoked_window(state, label) {
-        return Err(window_error());
-    }
-    result
-}
-
-/// Response-time fence for a composer save or send. A revoked window gets no move details.
-fn fence_composer_result<T>(
-    state: &AppState,
-    label: &str,
-    result: BridgeResult<T>,
-) -> BridgeResult<T> {
-    match result {
-        Err(error) if error.code == "draft-moved" && is_revoked_window(state, label) => {
-            Err(window_error())
-        }
-        result => result,
-    }
-}
-
 /// A scoped composer learns where its draft moved only when that destination is already in its own
 /// scope. Otherwise it gets the refusal a foreign draft gets, with no destination, draft or revision.
 fn scoped_move_refusal(
@@ -522,9 +410,6 @@ fn scoped_move_refusal(
     session: &Arc<Session>,
     error: BridgeError,
 ) -> BridgeError {
-    if is_revoked_window(state, label) {
-        return window_error();
-    }
     if error.code != "draft-moved" {
         return error;
     }
@@ -802,15 +687,14 @@ fn remember_composer_move(
     else {
         return;
     };
-    if !install_composer_scope(
-        state,
-        label,
-        composer_scope::MovedScope {
-            binding: session.binding.clone(),
-            conversation,
-        },
-    ) {
-        return;
+    if let Ok(mut scopes) = state.composer_scopes.lock() {
+        scopes.insert(
+            label.to_owned(),
+            composer_scope::MovedScope {
+                binding: session.binding.clone(),
+                conversation,
+            },
+        );
     }
     let app = state.media_viewers.lock().ok().and_then(|viewers| {
         viewers.values().find_map(|viewer| {
@@ -843,14 +727,15 @@ fn remember_composer_target(
     let Some(conversation) = ConversationId::from_str(conversation).ok() else {
         return;
     };
-    install_composer_scope(
-        state,
-        label,
-        composer_scope::MovedScope {
-            binding: session.binding.clone(),
-            conversation,
-        },
-    );
+    if let Ok(mut scopes) = state.composer_scopes.lock() {
+        scopes.insert(
+            label.to_owned(),
+            composer_scope::MovedScope {
+                binding: session.binding.clone(),
+                conversation,
+            },
+        );
+    }
 }
 
 impl AppState {
@@ -865,8 +750,6 @@ impl AppState {
             session: tokio::sync::Mutex::new(None),
             session_open_lock: tokio::sync::Mutex::new(()),
             composer_scopes: Mutex::new(HashMap::new()),
-            revoked_windows: Mutex::new(HashSet::new()),
-            return_gate: tokio::sync::Mutex::new(()),
             enrollment: Mutex::new(enrollment::Controller::default()),
             import_lock: tokio::sync::Mutex::new(()),
             notifier,
@@ -1393,9 +1276,6 @@ async fn load_state_for_window_with_options(
         .await;
     }
     let source = tray::composer_conversation(label).ok_or_else(window_error)?;
-    if is_revoked_window(state, label) {
-        return Err(window_error());
-    }
     let redirected = blocking({
         let session = session.clone();
         move || session.redirected_conversation(source)
@@ -1417,7 +1297,7 @@ async fn load_state_for_window_with_options(
     let conversation_id =
         effective_composer_conversation(state, label, &session, conversation_id.as_deref())?
             .expect("composer conversation");
-    let result = blocking(move || {
+    blocking(move || {
         let mut result = if metadata_only {
             session.snapshot_scoped_metadata_only(
                 &conversation_id.to_string(),
@@ -1442,8 +1322,7 @@ async fn load_state_for_window_with_options(
         }
         Ok(result)
     })
-    .await;
-    fence_snapshot(state, label, result)
+    .await
 }
 
 #[tauri::command]
@@ -2659,7 +2538,7 @@ async fn save_draft_for_window(
             session.notify();
         }
     }
-    fence_composer_result(state, label, result)
+    result
 }
 
 /// Returns only windows allowed to receive a successful saved draft's sanitized view.
@@ -2682,7 +2561,6 @@ fn draft_event_target_labels_after_save<'a>(
     let Ok(conversation) = ConversationId::from_str(&draft.conversation_id) else {
         return Vec::new();
     };
-    let revoked = revoked_windows(state).clone();
     let Ok(scopes) = state.composer_scopes.lock() else {
         return labels
             .into_iter()
@@ -2699,13 +2577,12 @@ fn draft_event_target_labels_after_save<'a>(
             let Some(source) = tray::composer_conversation(label) else {
                 return false;
             };
-            !revoked.contains(*label)
-                && composer_scope::effective_conversation(
-                    source,
-                    scopes.get(*label),
-                    &session.binding,
-                    source,
-                ) == Some(conversation)
+            composer_scope::effective_conversation(
+                source,
+                scopes.get(*label),
+                &session.binding,
+                source,
+            ) == Some(conversation)
         })
         .map(str::to_owned)
         .collect()
@@ -2823,15 +2700,8 @@ async fn end_compose_intent(
     let session = state.require_session_admitted(&operation).await?;
     let source = input.conversation_id.clone();
     let returning = input.return_to_conversation_id.is_some();
-    let open_labels: Vec<String> = window
-        .app_handle()
-        .webview_windows()
-        .keys()
-        .cloned()
-        .collect();
     let result =
-        end_compose_intent_for_window(&state, window.label(), session.clone(), input, &open_labels)
-            .await;
+        end_compose_intent_for_window(&state, window.label(), session.clone(), input).await;
     if returning && result.is_ok() {
         if let Err(error) = heads_runtime::forget_deleted_conversation(
             window.app_handle(),
@@ -2860,51 +2730,25 @@ async fn end_compose_intent_for_window(
     label: &str,
     session: Arc<Session>,
     input: compose::EndComposeIntentInput,
-    open_labels: &[String],
 ) -> BridgeResult<DraftView> {
     if input.return_to_conversation_id.is_some() {
         require_main(label)?;
-        return end_returning_compose_intent(state, session, input, open_labels).await;
+    } else if label != tray::MAIN {
+        let requested =
+            ConversationId::from_str(&input.conversation_id).map_err(|_| window_error())?;
+        if effective_composer_conversation(state, label, &session, Some(&input.conversation_id))?
+            != Some(requested)
+        {
+            return Err(window_error());
+        }
     }
     if label == tray::MAIN {
         return blocking(move || session.end_compose_intent(&input)).await;
-    }
-    let requested = ConversationId::from_str(&input.conversation_id).map_err(|_| window_error())?;
-    if effective_composer_conversation(state, label, &session, Some(&input.conversation_id))?
-        != Some(requested)
-    {
-        return Err(window_error());
     }
     let checked = session.clone();
     blocking(move || session.end_compose_intent(&input))
         .await
         .map_err(|error| scoped_move_refusal(state, label, &checked, error))
-}
-
-/// Commits a main-window return. Under `return_gate`, every open composer window scoped to the source
-/// is revoked before the core commit, so none can load or act on the origin. The gate is held across
-/// the blocking core call only, never across a webview call. A refused commit restores exactly the
-/// windows this call revoked; a panicked commit (ambiguous) leaves them revoked.
-async fn end_returning_compose_intent(
-    state: &AppState,
-    session: Arc<Session>,
-    input: compose::EndComposeIntentInput,
-    open_labels: &[String],
-) -> BridgeResult<DraftView> {
-    let Ok(source) = ConversationId::from_str(&input.conversation_id) else {
-        return blocking(move || session.end_compose_intent(&input)).await;
-    };
-    let _gate = state.return_gate.lock().await;
-    let candidates = windows_scoped_to(state, &session.binding, source, open_labels);
-    let revoked = revoke_windows(state, &candidates);
-    match blocking(move || Ok(session.end_compose_intent(&input))).await {
-        Ok(Ok(draft)) => Ok(draft),
-        Ok(Err(error)) => {
-            restore_windows(state, &revoked);
-            Err(error)
-        }
-        Err(error) => Err(error),
-    }
 }
 
 #[tauri::command]
@@ -3796,7 +3640,7 @@ async fn send_draft_for_window_traced(
     } else {
         session.notify();
     }
-    fence_composer_result(state, label, result)
+    result
 }
 
 fn permanent_draft_send_rejection(error: &crate::net::NetError) -> Option<BridgeError> {
@@ -8274,7 +8118,6 @@ pub fn run() {
                     if let Ok(mut scopes) = state.composer_scopes.lock() {
                         scopes.remove(window.label());
                     }
-                    forget_window_revocation(&state, window.label());
                     if tray::composer_conversation(window.label()).is_some() {
                         close_media_viewers_for_parent(window.app_handle(), window.label());
                     }
