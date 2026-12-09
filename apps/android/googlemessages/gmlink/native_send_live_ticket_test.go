@@ -219,7 +219,7 @@ func TestNativeRcsLiveMediaCoreRoundTrip(t *testing.T) {
 
 	commitFrame := readNativeLiveTicketFrame(t, scanner, maxNativeRcsCommitJSONBytes+1024)
 	commit, valid := decodeNativeRcsCommit(commitFrame.Commit)
-	if !valid || commit.Media == nil {
+	if !valid || commit.Media == nil || commit.MessageBody != "" {
 		t.Fatal("Rust media commit was rejected before dispatch")
 	}
 	if stage2Code(t, committer(t, link).CommitNativeRcs(prepared.TicketID, commitFrame.Commit)) != "accepted" {
@@ -233,18 +233,11 @@ func TestNativeRcsLiveMediaCoreRoundTrip(t *testing.T) {
 	}
 	sent := requests[0]
 	infos := sent.GetMessagePayload().GetMessageInfo()
-	expectedInfos := 1
-	if commit.MessageBody != "" {
-		expectedInfos = 2
-	}
-	if !sent.GetForceRCS() || len(infos) != expectedInfos {
+	if !sent.GetForceRCS() || len(infos) != 1 {
 		t.Fatalf("media send request has unexpected shape: %#v", sent)
 	}
-	if commit.MessageBody != "" && infos[0].GetMessageContent().GetContent() != commit.MessageBody {
-		t.Fatalf("media send request did not preserve Rust caption: %#v", sent)
-	}
-	media := infos[len(infos)-1].GetMediaContent()
-	if media == nil || media.GetMediaID() != commit.Media.MediaID || !bytes.Equal(media.GetDecryptionKey(), commit.Media.Key) || media.GetMimeType() != commit.Media.MIME || media.GetSize() != commit.Media.Size || media.GetMediaName() != commit.Media.Name {
+	media := infos[0].GetMediaContent()
+	if media == nil || media.GetFormat() != rcsMediaFormat(commit.Media.MIME) || media.GetMediaID() != commit.Media.MediaID || !bytes.Equal(media.GetDecryptionKey(), commit.Media.Key) || media.GetMimeType() != commit.Media.MIME || media.GetSize() != commit.Media.Size || media.GetMediaName() != commit.Media.Name {
 		t.Fatalf("media send request did not preserve Rust media: %#v", sent)
 	}
 	if stage2Code(t, committer(t, link).CommitNativeRcs(prepared.TicketID, commitFrame.Commit)) != "rejected" || phone.countAction("SEND_MESSAGE") != 1 {

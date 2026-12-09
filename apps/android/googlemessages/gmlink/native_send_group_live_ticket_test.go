@@ -176,7 +176,7 @@ func TestNativeRcsLiveGroupMediaCoreRoundTrip(t *testing.T) {
 
 	commitFrame := readNativeLiveTicketFrame(t, scanner, maxNativeRcsCommitJSONBytes+1024)
 	commit, valid := decodeNativeRcsCommit(commitFrame.Commit)
-	if !valid || commit.Target.Class != "Group" || commit.Media == nil || commit.MessageBody == "" {
+	if !valid || commit.Target.Class != "Group" || commit.Media == nil || commit.MessageBody != "" {
 		t.Fatal("Rust group media commit was rejected before dispatch")
 	}
 	if stage2Code(t, link.CommitNativeRcs(prepared.TicketID, commitFrame.Commit)) != "accepted" {
@@ -189,11 +189,11 @@ func TestNativeRcsLiveGroupMediaCoreRoundTrip(t *testing.T) {
 		t.Fatalf("group media commit dispatched %#v", requests)
 	}
 	infos := requests[0].GetMessagePayload().GetMessageInfo()
-	if len(infos) != 2 || infos[0].GetMessageContent().GetContent() != commit.MessageBody {
+	if len(infos) != 1 {
 		t.Fatalf("group media message infos=%#v", infos)
 	}
-	media := infos[1].GetMediaContent()
-	if media == nil || media.GetMediaID() != commit.Media.MediaID || !bytes.Equal(media.GetDecryptionKey(), commit.Media.Key) || media.GetMimeType() != commit.Media.MIME || media.GetSize() != commit.Media.Size || media.GetMediaName() != commit.Media.Name {
+	media := infos[0].GetMediaContent()
+	if media == nil || media.GetFormat() != rcsMediaFormat(commit.Media.MIME) || media.GetMediaID() != commit.Media.MediaID || !bytes.Equal(media.GetDecryptionKey(), commit.Media.Key) || media.GetMimeType() != commit.Media.MIME || media.GetSize() != commit.Media.Size || media.GetMediaName() != commit.Media.Name {
 		t.Fatalf("group media request did not preserve Rust media: %#v", requests[0])
 	}
 	if stage2Code(t, link.CommitNativeRcs(prepared.TicketID, commitFrame.Commit)) != "rejected" || phone.countAction("SEND_MESSAGE") != 1 {

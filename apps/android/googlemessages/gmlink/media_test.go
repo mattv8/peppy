@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	gmcrypto "go.mau.fi/mautrix-gmessages/pkg/libgm/crypto"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
@@ -376,7 +377,7 @@ func TestDownloadRcsMediaDoesNotOverwriteDestinationCreatedDuringTransfer(t *tes
 
 func TestProjectRcsPartsCaptionAndAttachments(t *testing.T) {
 	key := bytes.Repeat([]byte{1}, 32)
-	body, attachments, ok := projectRcsParts([]*gmproto.MessageInfo{
+	body, attachments, ok := projectRcsParts("msg-1", []*gmproto.MessageInfo{
 		{Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "caption"}}},
 		{Data: &gmproto.MessageInfo_MediaContent{MediaContent: &gmproto.MediaContent{MediaID: "a", DecryptionKey: key, MimeType: "application/x-unknown", Size: 1, MediaName: "a"}}},
 		{Data: &gmproto.MessageInfo_MediaContent{MediaContent: &gmproto.MediaContent{MediaID: "b", DecryptionKey: key, MimeType: "image/jpeg", Size: rcsMediaMaxBytes + 1, MediaName: "b"}}},
@@ -386,21 +387,423 @@ func TestProjectRcsPartsCaptionAndAttachments(t *testing.T) {
 	}
 }
 
-func TestValidatedPayloadAddsDeterministicMediaPart(t *testing.T) {
-	conversation := &gmproto.Conversation{ConversationID: "conversation", Type: gmproto.ConversationType_RCS, Status: gmproto.ConversationStatus_ACTIVE, SendMode: gmproto.ConversationSendMode_SEND_MODE_AUTO, DefaultOutgoingID: "self", Participants: []*gmproto.Participant{{IsVisible: true, IsMe: true}, {IsVisible: true, ID: &gmproto.SmallInfo{Number: "peer"}}}}
-	settings := &gmproto.Settings{SIMCards: []*gmproto.SIMCard{{SIMParticipant: &gmproto.SIMParticipant{ID: "self"}, RCSChats: &gmproto.RCSChats{Enabled: true}, SIMData: &gmproto.SIMData{SIMPayload: &gmproto.SIMPayload{}}}}}
-	media := &rcsMediaReference{MediaID: "media", Key: bytes.Repeat([]byte{1}, 32), MIME: "image/jpeg", Size: 1, Name: "photo.jpg"}
-	for _, content := range []string{"", "caption"} {
-		payload, code := validatedPayload(conversation, settings, rcsSendRequest{TmpID: "tmp", GoogleConversationID: "conversation", Content: content, Media: media}, false)
-		if code != "" || !payload.GetForceRCS() || len(payload.GetMessagePayload().GetMessageInfo()) != map[bool]int{true: 2, false: 1}[content != ""] {
-			t.Fatalf("content=%q payload=%#v code=%q", content, payload, code)
+func TestProjectRcsPartsMIMEAndNameFallbacks(t *testing.T) {
+	key := bytes.Repeat([]byte{2}, 32)
+	t.Run("format fallback and synthesized name", func(t *testing.T) {
+		body, attachments, ok := projectRcsParts("msg-format", []*gmproto.MessageInfo{
+			{Data: &gmproto.MessageInfo_MediaContent{MediaContent: &gmproto.MediaContent{
+				Format:        gmproto.MediaFormats_IMAGE_PNG,
+				MediaID:       "full-png",
+				DecryptionKey: key,
+				Size:          1234,
+			}}},
+		})
+		if !ok || body != "" || len(attachments) != 1 {
+			t.Fatalf("ok=%t body=%q attachments=%#v", ok, body, attachments)
 		}
-		infos := payload.GetMessagePayload().GetMessageInfo()
-		if content != "" && infos[0].GetMessageContent().GetContent() != content {
-			t.Fatal("caption not first")
+		if attachments[0].MIME != "image/png" || attachments[0].Name != "attachment.png" || attachments[0].Size != 1234 || attachments[0].TooLarge {
+			t.Fatalf("attachment=%#v", attachments[0])
 		}
-		if infos[len(infos)-1].GetMediaContent().GetMediaID() != media.MediaID {
-			t.Fatal("missing media")
+		var ref rcsMediaReference
+		if err := json.Unmarshal([]byte(attachments[0].MediaRef), &ref); err != nil {
+			t.Fatalf("unmarshal ref: %v", err)
+		}
+		if ref.MediaID != "full-png" || !bytes.Equal(ref.Key, key) || ref.MIME != "image/png" || ref.Name != "attachment.png" || ref.Size != 1234 || ref.ThumbnailOnly || ref.MessageID != "" || ref.ActionMessageID != "" {
+			t.Fatalf("ref=%#v", ref)
+		}
+	})
+
+	t.Run("unknown format falls back to octet-stream and bin", func(t *testing.T) {
+		_, attachments, ok := projectRcsParts("msg-bin", []*gmproto.MessageInfo{
+			{Data: &gmproto.MessageInfo_MediaContent{MediaContent: &gmproto.MediaContent{
+				MediaID:       "full-bin",
+				DecryptionKey: key,
+				Size:          0,
+			}}},
+		})
+		if !ok || len(attachments) != 1 {
+			t.Fatalf("ok=%t attachments=%#v", ok, attachments)
+		}
+		if attachments[0].MIME != "application/octet-stream" || attachments[0].Name != "attachment.bin" || attachments[0].Size != 1 {
+			t.Fatalf("attachment=%#v", attachments[0])
+		}
+	})
+}
+
+func TestProjectRcsPartsThumbnailFallbackAndSkeleton(t *testing.T) {
+	thumbKey := bytes.Repeat([]byte{3}, 32)
+	actionID := "action-91043"
+
+	t.Run("thumbnail only emits metadata for GetFullSizeImage", func(t *testing.T) {
+		body, attachments, ok := projectRcsParts("msg-91043", []*gmproto.MessageInfo{
+			{
+				ActionMessageID: &actionID,
+				Data: &gmproto.MessageInfo_MediaContent{MediaContent: &gmproto.MediaContent{
+					Format:                 gmproto.MediaFormats_IMAGE_JPEG,
+					ThumbnailMediaID:       "thumb-id",
+					ThumbnailDecryptionKey: thumbKey,
+					Size:                   249864,
+				}},
+			},
+		})
+		if !ok || body != "" || len(attachments) != 1 {
+			t.Fatalf("ok=%t body=%q attachments=%#v", ok, body, attachments)
+		}
+		if attachments[0].MIME != "image/jpeg" || attachments[0].Name != "attachment.jpeg" || attachments[0].Size != 249864 || attachments[0].TooLarge {
+			t.Fatalf("attachment=%#v", attachments[0])
+		}
+		var ref rcsMediaReference
+		if err := json.Unmarshal([]byte(attachments[0].MediaRef), &ref); err != nil {
+			t.Fatalf("unmarshal ref: %v", err)
+		}
+		if ref.MediaID != "thumb-id" || !bytes.Equal(ref.Key, thumbKey) || !ref.ThumbnailOnly || ref.MessageID != "msg-91043" || ref.ActionMessageID != actionID || ref.Size != 249864 {
+			t.Fatalf("ref=%#v", ref)
+		}
+	})
+
+	t.Run("thumbnail only with zero size clamps to 1", func(t *testing.T) {
+		_, attachments, ok := projectRcsParts("msg-zero", []*gmproto.MessageInfo{
+			{
+				ActionMessageID: &actionID,
+				Data: &gmproto.MessageInfo_MediaContent{MediaContent: &gmproto.MediaContent{
+					MimeType:               "image/png",
+					ThumbnailMediaID:       "thumb-zero",
+					ThumbnailDecryptionKey: thumbKey,
+					Size:                   0,
+				}},
+			},
+		})
+		if !ok || len(attachments) != 1 || attachments[0].Size != 1 {
+			t.Fatalf("ok=%t attachments=%#v", ok, attachments)
+		}
+		var ref rcsMediaReference
+		if err := json.Unmarshal([]byte(attachments[0].MediaRef), &ref); err != nil {
+			t.Fatal(err)
+		}
+		if ref.Size != 1 || !ref.ThumbnailOnly {
+			t.Fatalf("ref=%#v", ref)
+		}
+	})
+
+	t.Run("skeleton media with caption preserves text", func(t *testing.T) {
+		for _, infos := range [][]*gmproto.MessageInfo{
+			{
+				{Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "look at this"}}},
+				{Data: &gmproto.MessageInfo_MediaContent{MediaContent: &gmproto.MediaContent{Format: gmproto.MediaFormats_IMAGE_JPEG}}},
+			},
+			{
+				{Data: &gmproto.MessageInfo_MediaContent{MediaContent: &gmproto.MediaContent{Format: gmproto.MediaFormats_IMAGE_JPEG}}},
+				{Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: "look at this"}}},
+			},
+		} {
+			body, attachments, ok := projectRcsParts("msg-skeleton", infos)
+			if !ok || body != "look at this" || attachments != nil {
+				t.Fatalf("ok=%t body=%q attachments=%#v", ok, body, attachments)
+			}
+		}
+	})
+
+	t.Run("skeleton media without text is skipped", func(t *testing.T) {
+		body, attachments, ok := projectRcsParts("msg-empty", []*gmproto.MessageInfo{
+			{Data: &gmproto.MessageInfo_MediaContent{MediaContent: &gmproto.MediaContent{Format: gmproto.MediaFormats_IMAGE_JPEG, Size: 500}}},
+		})
+		if ok || body != "" || attachments != nil {
+			t.Fatalf("ok=%t body=%q attachments=%#v", ok, body, attachments)
+		}
+	})
+}
+
+func TestUploadRcsMediaOmitsInboundOnlyFields(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "source.jpg")
+	if err := os.WriteFile(path, []byte("media"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	link := &Link{runCtx: context.Background()}
+	link.uploadMedia = func(_ context.Context, data []byte, name, mime string) (*gmproto.MediaContent, error) {
+		return &gmproto.MediaContent{MediaID: "id", DecryptionKey: bytes.Repeat([]byte{1}, 32), MimeType: mime, Size: int64(len(data)), MediaName: name}, nil
+	}
+	var upload rcsMediaResult
+	if err := json.Unmarshal([]byte(link.UploadRcsMedia(`{"path":"`+path+`","mime":"image/jpeg","name":"source.jpg","size":5}`)), &upload); err != nil || upload.Code != "ok" {
+		t.Fatalf("upload=%#v err=%v", upload, err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(upload.MediaRef), &raw); err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"thumbnail_only", "message_id", "action_message_id"} {
+		if _, present := raw[forbidden]; present {
+			t.Fatalf("outbound upload MediaRef unexpectedly contains %q: %s", forbidden, upload.MediaRef)
 		}
 	}
+	if len(raw) != 5 {
+		t.Fatalf("expected exactly 5 outbound fields, got %#v", raw)
+	}
+}
+
+func TestValidatedPayloadStrictXORAndMediaFormat(t *testing.T) {
+	conversation := &gmproto.Conversation{ConversationID: "conversation", Type: gmproto.ConversationType_RCS, Status: gmproto.ConversationStatus_ACTIVE, SendMode: gmproto.ConversationSendMode_SEND_MODE_AUTO, DefaultOutgoingID: "self", Participants: []*gmproto.Participant{{IsVisible: true, IsMe: true}, {IsVisible: true, ID: &gmproto.SmallInfo{Number: "peer"}}}}
+	settings := &gmproto.Settings{SIMCards: []*gmproto.SIMCard{{SIMParticipant: &gmproto.SIMParticipant{ID: "self"}, RCSChats: &gmproto.RCSChats{Enabled: true}, SIMData: &gmproto.SIMData{SIMPayload: &gmproto.SIMPayload{}}}}}
+	key := bytes.Repeat([]byte{1}, 32)
+
+	// Media-only succeeds with a single MediaContent part and populated Format.
+	for _, tc := range []struct {
+		mime   string
+		format gmproto.MediaFormats
+	}{
+		{"image/jpeg", gmproto.MediaFormats_IMAGE_JPEG},
+		{"image/png", gmproto.MediaFormats_IMAGE_PNG},
+		{"image/webp", gmproto.MediaFormats_IMAGE_UNSPECIFIED},
+		{"video/mp4", gmproto.MediaFormats_VIDEO_MP4},
+		{"application/pdf", gmproto.MediaFormats_APP_PDF},
+	} {
+		media := &rcsMediaReference{MediaID: "media", Key: key, MIME: tc.mime, Size: 1, Name: "file.bin"}
+		payload, code := validatedPayload(conversation, settings, rcsSendRequest{TmpID: "tmp", GoogleConversationID: "conversation", Media: media}, false)
+		if code != "" || payload == nil || !payload.GetForceRCS() {
+			t.Fatalf("mime=%q payload=%#v code=%q", tc.mime, payload, code)
+		}
+		infos := payload.GetMessagePayload().GetMessageInfo()
+		if len(infos) != 1 || infos[0].GetMessageContent() != nil || infos[0].GetMediaContent() == nil {
+			t.Fatalf("mime=%q infos=%#v", tc.mime, infos)
+		}
+		if got := infos[0].GetMediaContent(); got.GetMediaID() != media.MediaID || got.GetFormat() != tc.format {
+			t.Fatalf("mime=%q format=%v want=%v media=%#v", tc.mime, got.GetFormat(), tc.format, got)
+		}
+	}
+
+	// Text-only succeeds with a single MessageContent part.
+	textPayload, code := validatedPayload(conversation, settings, rcsSendRequest{TmpID: "tmp", GoogleConversationID: "conversation", Content: "caption"}, false)
+	if code != "" || textPayload == nil || textPayload.GetForceRCS() {
+		t.Fatalf("text payload=%#v code=%q", textPayload, code)
+	}
+	if infos := textPayload.GetMessagePayload().GetMessageInfo(); len(infos) != 1 || infos[0].GetMessageContent().GetContent() != "caption" || infos[0].GetMediaContent() != nil {
+		t.Fatalf("text infos=%#v", infos)
+	}
+
+	// Combined text + media is rejected (strict XOR).
+	media := &rcsMediaReference{MediaID: "media", Key: key, MIME: "image/jpeg", Size: 1, Name: "photo.jpg"}
+	if payload, code := validatedPayload(conversation, settings, rcsSendRequest{TmpID: "tmp", GoogleConversationID: "conversation", Content: "caption", Media: media}, false); payload != nil || code != "invalid_media" {
+		t.Fatalf("combined text+media = (%#v, %q), want (nil, invalid_media)", payload, code)
+	}
+
+	// Neither text nor media is rejected.
+	if payload, code := validatedPayload(conversation, settings, rcsSendRequest{TmpID: "tmp", GoogleConversationID: "conversation"}, false); payload != nil || code != "invalid_media" {
+		t.Fatalf("empty = (%#v, %q), want (nil, invalid_media)", payload, code)
+	}
+}
+
+func TestDownloadRcsMediaFullSizeUpgradeViaLiveEvent(t *testing.T) {
+	thumbKey := bytes.Repeat([]byte{4}, 32)
+	fullKey := bytes.Repeat([]byte{5}, 32)
+	actionID := "action-1"
+
+	for _, tc := range []struct {
+		name            string
+		incomingAction  string
+	}{
+		{"matching action id", actionID},
+		{"empty action id fallback", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			link := &Link{
+				runCtx:     context.Background(),
+				generation: 7,
+				changes:    make(chan any, 16),
+			}
+			rpcCalled := make(chan struct{})
+			link.getFullSizeImage = func(ctx context.Context, messageID, actionMessageID string) (*gmproto.GetFullSizeImageResponse, error) {
+				if messageID != "msg-1" || actionMessageID != actionID {
+					t.Errorf("unexpected GetFullSizeImage args: %q, %q", messageID, actionMessageID)
+				}
+				close(rpcCalled)
+				go func() {
+					// Verify rpcMu is NOT held while DownloadRcsMedia waits for the event.
+					deadline := time.Now().Add(time.Second)
+					for !link.rpcMu.TryLock() {
+						if time.Now().After(deadline) {
+							t.Errorf("rpcMu remained locked while waiting for full-size image event")
+							return
+						}
+						time.Sleep(time.Millisecond)
+					}
+					link.rpcMu.Unlock()
+
+					info := &gmproto.MessageInfo{
+						Data: &gmproto.MessageInfo_MediaContent{MediaContent: &gmproto.MediaContent{
+							MediaID:       "full-id",
+							DecryptionKey: fullKey,
+							MimeType:      "image/jpeg",
+							Size:          12,
+						}},
+					}
+					if tc.incomingAction != "" {
+						aid := tc.incomingAction
+						info.ActionMessageID = &aid
+					}
+					link.queueEventFor(7, &libgm.WrappedMessage{Message: &gmproto.Message{
+						MessageID:   "msg-1",
+						MessageInfo: []*gmproto.MessageInfo{info},
+					}})
+				}()
+				return &gmproto.GetFullSizeImageResponse{}, nil
+			}
+			var gotID string
+			var gotKey []byte
+			link.downloadMedia = func(_ context.Context, mediaID string, key []byte) (io.ReadCloser, error) {
+				gotID = mediaID
+				gotKey = append([]byte(nil), key...)
+				return io.NopCloser(bytes.NewReader([]byte("fullsize-img"))), nil
+			}
+
+			dest := filepath.Join(t.TempDir(), "out.jpg")
+			mediaRef, _ := json.Marshal(rcsMediaReference{
+				MediaID:         "thumb-id",
+				Key:             thumbKey,
+				MIME:            "image/jpeg",
+				Size:            249864,
+				Name:            "attachment.jpeg",
+				ThumbnailOnly:   true,
+				MessageID:       "msg-1",
+				ActionMessageID: actionID,
+			})
+			req, _ := json.Marshal(rcsMediaDownloadRequest{MediaRef: string(mediaRef), DestPath: dest, MaxBytes: rcsMediaMaxBytes})
+			if result := link.DownloadRcsMedia(string(req)); result != `{"code":"ok","size":12}` {
+				t.Fatalf("result=%s", result)
+			}
+			<-rpcCalled
+			if gotID != "full-id" || !bytes.Equal(gotKey, fullKey) {
+				t.Fatalf("downloaded (%q, %x), want (full-id, %x)", gotID, gotKey, fullKey)
+			}
+			if data, err := os.ReadFile(dest); err != nil || string(data) != "fullsize-img" {
+				t.Fatalf("file=%q err=%v", data, err)
+			}
+		})
+	}
+}
+
+func TestDownloadRcsMediaThumbnailFallbacks(t *testing.T) {
+	thumbKey := bytes.Repeat([]byte{6}, 32)
+
+	t.Run("wait timeout falls back to thumbnail", func(t *testing.T) {
+		prev := rcsFullSizeImageWaitTimeout
+		rcsFullSizeImageWaitTimeout = 20 * time.Millisecond
+		t.Cleanup(func() { rcsFullSizeImageWaitTimeout = prev })
+
+		link := &Link{runCtx: context.Background()}
+		var rpcCount atomic.Int32
+		link.getFullSizeImage = func(_ context.Context, _, _ string) (*gmproto.GetFullSizeImageResponse, error) {
+			rpcCount.Add(1)
+			return &gmproto.GetFullSizeImageResponse{}, nil
+		}
+		var downloadedID string
+		link.downloadMedia = func(_ context.Context, mediaID string, _ []byte) (io.ReadCloser, error) {
+			downloadedID = mediaID
+			return io.NopCloser(bytes.NewReader([]byte("thumb-bytes"))), nil
+		}
+
+		dest := filepath.Join(t.TempDir(), "thumb.jpg")
+		mediaRef, _ := json.Marshal(rcsMediaReference{
+			MediaID:         "thumb-id",
+			Key:             thumbKey,
+			MIME:            "image/jpeg",
+			Size:            249864,
+			Name:            "attachment.jpeg",
+			ThumbnailOnly:   true,
+			MessageID:       "msg-timeout",
+			ActionMessageID: "act-timeout",
+		})
+		req, _ := json.Marshal(rcsMediaDownloadRequest{MediaRef: string(mediaRef), DestPath: dest, MaxBytes: rcsMediaMaxBytes})
+		if result := link.DownloadRcsMedia(string(req)); result != `{"code":"ok","size":11}` {
+			t.Fatalf("result=%s", result)
+		}
+		if rpcCount.Load() != 1 || downloadedID != "thumb-id" {
+			t.Fatalf("rpcCount=%d downloadedID=%q", rpcCount.Load(), downloadedID)
+		}
+	})
+
+	t.Run("rpc error falls back to thumbnail", func(t *testing.T) {
+		link := &Link{runCtx: context.Background()}
+		link.getFullSizeImage = func(_ context.Context, _, _ string) (*gmproto.GetFullSizeImageResponse, error) {
+			return nil, errors.New("rpc_failed")
+		}
+		var downloadedID string
+		link.downloadMedia = func(_ context.Context, mediaID string, _ []byte) (io.ReadCloser, error) {
+			downloadedID = mediaID
+			return io.NopCloser(bytes.NewReader([]byte("thumb-fallback"))), nil
+		}
+
+		dest := filepath.Join(t.TempDir(), "thumb-err.jpg")
+		mediaRef, _ := json.Marshal(rcsMediaReference{
+			MediaID:         "thumb-id",
+			Key:             thumbKey,
+			MIME:            "image/jpeg",
+			Size:            249864,
+			Name:            "attachment.jpeg",
+			ThumbnailOnly:   true,
+			MessageID:       "msg-err",
+			ActionMessageID: "act-err",
+		})
+		req, _ := json.Marshal(rcsMediaDownloadRequest{MediaRef: string(mediaRef), DestPath: dest, MaxBytes: rcsMediaMaxBytes})
+		if result := link.DownloadRcsMedia(string(req)); result != `{"code":"ok","size":14}` {
+			t.Fatalf("result=%s", result)
+		}
+		if downloadedID != "thumb-id" {
+			t.Fatalf("downloadedID=%q", downloadedID)
+		}
+	})
+}
+
+func TestDownloadRcsMediaSizeBounds(t *testing.T) {
+	key := bytes.Repeat([]byte{7}, 32)
+
+	t.Run("accepts actual length differing from declared size within max_bytes", func(t *testing.T) {
+		link := &Link{runCtx: context.Background()}
+		link.downloadMedia = func(_ context.Context, _ string, _ []byte) (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader([]byte("shorter"))), nil
+		}
+		dest := filepath.Join(t.TempDir(), "short.jpg")
+		mediaRef, _ := json.Marshal(rcsMediaReference{MediaID: "id", Key: key, MIME: "image/jpeg", Size: 249864, Name: "a.jpg"})
+		req, _ := json.Marshal(rcsMediaDownloadRequest{MediaRef: string(mediaRef), DestPath: dest, MaxBytes: rcsMediaMaxBytes})
+		if result := link.DownloadRcsMedia(string(req)); result != `{"code":"ok","size":7}` {
+			t.Fatalf("result=%s", result)
+		}
+	})
+
+	t.Run("thumbnail ignores pre-download media.Size exceeding max_bytes when actual fits", func(t *testing.T) {
+		link := &Link{runCtx: context.Background()}
+		link.downloadMedia = func(_ context.Context, _ string, _ []byte) (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader([]byte("tiny"))), nil
+		}
+		dest := filepath.Join(t.TempDir(), "tiny.jpg")
+		mediaRef, _ := json.Marshal(rcsMediaReference{MediaID: "id", Key: key, MIME: "image/jpeg", Size: 500, Name: "a.jpg", ThumbnailOnly: true})
+		req, _ := json.Marshal(rcsMediaDownloadRequest{MediaRef: string(mediaRef), DestPath: dest, MaxBytes: 10})
+		if result := link.DownloadRcsMedia(string(req)); result != `{"code":"ok","size":4}` {
+			t.Fatalf("result=%s", result)
+		}
+	})
+
+	t.Run("rejects written exceeding max_bytes", func(t *testing.T) {
+		link := &Link{runCtx: context.Background()}
+		link.downloadMedia = func(_ context.Context, _ string, _ []byte) (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader([]byte("12345678901"))), nil
+		}
+		dest := filepath.Join(t.TempDir(), "big.jpg")
+		mediaRef, _ := json.Marshal(rcsMediaReference{MediaID: "id", Key: key, MIME: "image/jpeg", Size: 5, Name: "a.jpg"})
+		req, _ := json.Marshal(rcsMediaDownloadRequest{MediaRef: string(mediaRef), DestPath: dest, MaxBytes: 10})
+		if result := link.DownloadRcsMedia(string(req)); result != `{"code":"too_large"}` {
+			t.Fatalf("result=%s", result)
+		}
+	})
+
+	t.Run("rejects empty download with failed", func(t *testing.T) {
+		link := &Link{runCtx: context.Background()}
+		link.downloadMedia = func(_ context.Context, _ string, _ []byte) (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(nil)), nil
+		}
+		dest := filepath.Join(t.TempDir(), "empty.jpg")
+		mediaRef, _ := json.Marshal(rcsMediaReference{MediaID: "id", Key: key, MIME: "image/jpeg", Size: 5, Name: "a.jpg"})
+		req, _ := json.Marshal(rcsMediaDownloadRequest{MediaRef: string(mediaRef), DestPath: dest, MaxBytes: 10})
+		if result := link.DownloadRcsMedia(string(req)); result != `{"code":"failed"}` {
+			t.Fatalf("result=%s", result)
+		}
+	})
 }

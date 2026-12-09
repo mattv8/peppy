@@ -25,6 +25,7 @@ var allowedLibgmCalls = map[string]bool{
 	"Config":           true,                        // Field read of the client config for the account email (link.go).
 	"SetActiveSession": true,                        // Sends GET_UPDATES to activate the session (link.go); a pre-existing read RPC, not a send or membership call.
 	"UploadMedia":      true, "DownloadMedia": true, // Media transfer method values (media.go).
+	"GetFullSizeImage": true,                        // Read-only full-size media fetch RPC (media.go).
 }
 
 // forbiddenRPCNames are the unapproved read, send, open, delete and Bugle-revoke methods. LeaveRCSGroup is
