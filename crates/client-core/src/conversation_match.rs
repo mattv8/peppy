@@ -202,6 +202,7 @@ pub(crate) fn conversation_for_recipients(
 /// The newest conversation `recipients` address. A linked group that can be written to matches
 /// its roster and nothing else; any other roster-bearing conversation is never matched through a
 /// link-stored newest message, which names one sender at most.
+/// Without a message match, the smallest matching linked conversation ID wins.
 pub(crate) fn conversation_for_recipients_among(
     conn: &Connection,
     recipients: &[String],
@@ -239,7 +240,14 @@ pub(crate) fn conversation_for_recipients_among(
             return crate::parse(&conversation_id).map(Some);
         }
     }
-    Ok(None)
+    rostered
+        .0
+        .iter()
+        .filter(|(_, group)| group.is_addressed_by(&expected))
+        .map(|(id, _)| id)
+        .min()
+        .map(|id| crate::parse(id))
+        .transpose()
 }
 
 pub(crate) fn address_conversation(
@@ -301,4 +309,45 @@ pub(crate) fn carrier_conversation_eligible(
     Ok(!mirrored
         && !crate::rcs_mapping::has_live_mapping(conn, conversation)?
         && !crate::rcs_group::is_group_conversation(conn, conversation)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepted_risk_same_roster_metadata_only_groups_use_smallest_id() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE messages (effective_conversation_id TEXT, payload TEXT, sort_at_ms INTEGER, local_order INTEGER)",
+        )
+        .unwrap();
+        let first = ConversationId::new();
+        let second = ConversationId::new();
+        let recipients = vec!["+14155552671".to_owned(), "+14155552672".to_owned()];
+        let roster = recipient_set(&recipients, Some("US"));
+        let rostered = RosteredConversations(
+            [first, second]
+                .into_iter()
+                .map(|id| {
+                    (
+                        id.to_string(),
+                        RosteredConversation {
+                            roster: roster.clone(),
+                            link: Some(GroupLinkState::Live),
+                        },
+                    )
+                })
+                .collect(),
+        );
+        let expected = if first.to_string() < second.to_string() {
+            first
+        } else {
+            second
+        };
+        assert_eq!(
+            conversation_for_recipients_among(&conn, &recipients, "US", &rostered).unwrap(),
+            Some(expected)
+        );
+    }
 }

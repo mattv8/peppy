@@ -46,6 +46,13 @@ pub struct GroupLinkAuthority {
     pub create: GroupCreateSync,
 }
 
+impl GroupLinkAuthority {
+    fn held_elsewhere(&self, holder: Option<DeviceId>) -> bool {
+        self.state.is_active()
+            && holder.is_none_or(|holder| self.writer_device_id != holder.to_string())
+    }
+}
+
 /// Synced link state. Mirrors `GroupMappingState`; `Unlinked` is also the default when none is synced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -89,6 +96,11 @@ impl GroupLinkSync {
             "withdrawn" => Self::Withdrawn,
             _ => return None,
         })
+    }
+
+    /// A link some gateway holds now: live, paused for review, or being proved.
+    pub(crate) fn is_active(self) -> bool {
+        matches!(self, Self::Live | Self::Paused | Self::Proving)
     }
 }
 
@@ -478,23 +490,64 @@ pub(crate) fn publish(
     Ok(metadata.member_revision)
 }
 
-/// Emits the gateway's current link authority when it differs from the last synced one. Callers run
-/// it after every transition; a conversation without a synced roster has nothing to attach to, so
-/// it emits nothing. Returns whether an event was written.
+/// Emits a changed link authority when no active register is held elsewhere, including a register
+/// whose mapping is absent. A conversation without a synced roster has nothing to attach to.
+/// Returns whether an event was written.
 pub(crate) fn sync_link_state(
     conn: &Connection,
     ctx: &Ctx<'_>,
     conversation_id: ConversationId,
     now_ms: i64,
 ) -> Result<bool, Error> {
+    sync_link_state_inner(conn, ctx, conversation_id, now_ms, false)
+}
+
+/// Publishes this gateway as the link writer when it newly links a group, even if the synced state
+/// already matches; periodic reconciliation never does this, so two mapped gateways cannot alternate.
+pub(crate) fn claim_link_authority(
+    conn: &Connection,
+    ctx: &Ctx<'_>,
+    conversation_id: ConversationId,
+    now_ms: i64,
+) -> Result<bool, Error> {
+    if !rcs_group::group_mapping(conn, conversation_id)?
+        .is_some_and(|mapping| mapping.gateway_device_id == ctx.device_id)
+    {
+        return Ok(false);
+    }
+    sync_link_state_inner(conn, ctx, conversation_id, now_ms, true)
+}
+
+fn sync_link_state_inner(
+    conn: &Connection,
+    ctx: &Ctx<'_>,
+    conversation_id: ConversationId,
+    now_ms: i64,
+    claim_writer: bool,
+) -> Result<bool, Error> {
     let Some(current) = stored(conn, conversation_id)? else {
         return Ok(false);
     };
-    // Only the owning gateway publishes link authority. Any other device has neither a mapping
-    // nor a create row, and must never overwrite the gateway's synced state with its own absence.
-    let owns_mapping = rcs_group::group_mapping(conn, conversation_id)?
+    let mapping = rcs_group::group_mapping(conn, conversation_id)?;
+    let owns_mapping = mapping
+        .as_ref()
         .is_some_and(|mapping| mapping.gateway_device_id == ctx.device_id);
-    let (state, create) = local_link(conn, conversation_id)?;
+    if !claim_writer
+        && current
+            .link
+            .as_ref()
+            .is_some_and(|link| link.held_elsewhere(owns_mapping.then_some(ctx.device_id)))
+    {
+        return Ok(false);
+    }
+    let create: GroupCreateSync = rcs_group_create::state(conn, conversation_id)?.into();
+    let state: GroupLinkSync = match &mapping {
+        Some(mapping) => mapping.state.into(),
+        None => current
+            .link
+            .as_ref()
+            .map_or(GroupLinkSync::Unlinked, |link| link.state),
+    };
     let writer = ctx.device_id.to_string();
     let owner = owns_mapping
         || create != GroupCreateSync::None
@@ -511,7 +564,13 @@ pub(crate) fn sync_link_state(
         .map_or((GroupLinkSync::Unlinked, GroupCreateSync::None), |link| {
             (link.state, link.create)
         });
-    if synced == (state, create) {
+    let writer_changed = claim_writer
+        && owns_mapping
+        && current
+            .link
+            .as_ref()
+            .is_some_and(|link| link.writer_device_id != writer);
+    if synced == (state, create) && !writer_changed {
         return Ok(false);
     }
     // Only the link register's own clock advances; name and roster keep their writers and clocks.
@@ -566,17 +625,6 @@ pub(crate) fn sync_all_link_states(
     Ok(())
 }
 
-/// Link and create state as this device's own tables state it. Only the gateway holds these rows.
-fn local_link(
-    conn: &Connection,
-    conversation_id: ConversationId,
-) -> Result<(GroupLinkSync, GroupCreateSync), Error> {
-    let state = rcs_group::group_mapping(conn, conversation_id)?
-        .map_or(GroupLinkSync::Unlinked, |mapping| mapping.state.into());
-    let create = rcs_group_create::state(conn, conversation_id)?.into();
-    Ok((state, create))
-}
-
 /// Group state for desktop and native callers. A device holding the gateway's mapping or create row
 /// reports those rows; every other device derives link state, create state, and the create prompt
 /// from the synced authority. `view` is the local projection the caller already built.
@@ -612,6 +660,40 @@ pub(crate) fn member_revision(
     conversation_id: ConversationId,
 ) -> Result<Option<u64>, Error> {
     Ok(stored(conn, conversation_id)?.map(|metadata| metadata.member_revision))
+}
+
+/// The link authority synced for a conversation, read as stored: a local create row does not hide
+/// it the way `with_synced_authority` does for the desktop view.
+pub(crate) fn synced_link(
+    conn: &Connection,
+    conversation_id: ConversationId,
+) -> Result<Option<GroupLinkAuthority>, Error> {
+    let row = conn.query_row(
+        "SELECT link_logical_revision,link_writer_device_id,link_state,link_create_state FROM conversation_group_meta WHERE conversation_id=?",
+        [conversation_id.to_string()],
+        |row| Ok((row.get::<_, Option<u64>>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, Option<String>>(3)?)),
+    ).optional()?;
+    match row {
+        Some((Some(logical_revision), Some(writer_device_id), Some(state), Some(create))) => {
+            Ok(Some(GroupLinkAuthority {
+                logical_revision,
+                writer_device_id,
+                state: GroupLinkSync::parse(&state).ok_or(Error::Database)?,
+                create: GroupCreateSync::parse(&create).ok_or(Error::Database)?,
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Whether the synced link register names an active link that `holder` did not write. Without a
+/// holder (no local group mapping) every active register counts: a missing mapping proves nothing.
+pub(crate) fn link_held_elsewhere(
+    conn: &Connection,
+    conversation_id: ConversationId,
+    holder: Option<DeviceId>,
+) -> Result<bool, Error> {
+    Ok(synced_link(conn, conversation_id)?.is_some_and(|link| link.held_elsewhere(holder)))
 }
 
 fn stored(conn: &Connection, conversation_id: ConversationId) -> Result<Option<Stored>, Error> {
@@ -728,6 +810,284 @@ fn canonical_member(member: &str) -> bool {
 
 #[cfg(test)]
 mod validation_tests {
+    use crate::{Client, ClientConfig, CommandId, DatabaseKey, DeviceId, VaultId};
+    use peppy_crypto::{KeyProfile, create_vault_check_header, derive_root_key};
+
+    fn publication_client() -> (tempfile::TempDir, Client, DeviceId) {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = VaultId::new();
+        let device = DeviceId::new();
+        let client = Client::open(
+            ClientConfig {
+                database_path: dir.path().join("group.db"),
+                vault_id: vault,
+                device_id: device,
+            },
+            DatabaseKey::new(&[7; 32]).unwrap(),
+        )
+        .unwrap();
+        let profile = KeyProfile::new(vault.0, 1).unwrap();
+        let passphrase = "correct horse battery staple";
+        let root = derive_root_key(passphrase, &profile).unwrap();
+        let header = create_vault_check_header(&root, profile.clone()).unwrap();
+        client.unlock(&profile, &header, passphrase).unwrap();
+        (dir, client, device)
+    }
+
+    fn seed_active_register(
+        conn: &rusqlite::Connection,
+        conversation: crate::ConversationId,
+        writer: DeviceId,
+    ) {
+        conn.execute(
+            "INSERT INTO conversation_group_meta(conversation_id,name_logical_revision,name_writer_device_id,members_logical_revision,members_writer_device_id,member_revision,observed_at_ms,source,link_logical_revision,link_writer_device_id,link_state,link_create_state) VALUES(?,1,?,1,?,1,1,'link',1,?,'live','none')",
+            rusqlite::params![conversation.to_string(), writer.to_string(), writer.to_string(), writer.to_string()],
+        ).unwrap();
+    }
+
+    #[test]
+    fn mapping_owner_publishes_a_changed_writer_with_equal_state() {
+        let (_dir, client, device) = publication_client();
+        let conversation = crate::ConversationId::new();
+        let mut store = client.lock().unwrap();
+        let (conn, ctx) = store.parts();
+        seed_active_register(conn, conversation, DeviceId::new());
+        conn.execute(
+            "INSERT INTO rcs_group_mapping VALUES(?,?,?,'live',1,'digest',1,'token',1,1)",
+            rusqlite::params![conversation.to_string(), "google", device.to_string()],
+        )
+        .unwrap();
+        assert!(super::claim_link_authority(conn, &ctx, conversation, 2).unwrap());
+        let link = super::synced_link(conn, conversation).unwrap().unwrap();
+        assert_eq!(link.writer_device_id, device.to_string());
+        assert_eq!(link.logical_revision, 2);
+    }
+
+    #[test]
+    fn periodic_reconciliation_does_not_reclaim_another_mapped_writer() {
+        let (_dir, client, device) = publication_client();
+        let conversation = crate::ConversationId::new();
+        let other_writer = DeviceId::new();
+        let mut store = client.lock().unwrap();
+        let (conn, ctx) = store.parts();
+        seed_active_register(conn, conversation, other_writer);
+        conn.execute(
+            "INSERT INTO rcs_group_mapping VALUES(?,?,?,'live',1,'digest',1,'token',1,1)",
+            rusqlite::params![conversation.to_string(), "google", device.to_string()],
+        )
+        .unwrap();
+        let outbox_before: i64 = conn
+            .query_row("SELECT count(*) FROM outbox", [], |row| row.get(0))
+            .unwrap();
+        for now in 2..=4 {
+            super::sync_all_link_states(conn, &ctx, now).unwrap();
+            let link = super::synced_link(conn, conversation).unwrap().unwrap();
+            assert_eq!(link.writer_device_id, other_writer.to_string());
+            assert_eq!(link.logical_revision, 1);
+            let outbox_after: i64 = conn
+                .query_row("SELECT count(*) FROM outbox", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(outbox_after, outbox_before);
+        }
+    }
+
+    #[test]
+    fn active_authority_survives_unequal_local_state_and_missing_mapping() {
+        for case in ["paused", "create", "restored"] {
+            let (_dir, client, device) = publication_client();
+            let conversation = crate::ConversationId::new();
+            let writer = if case == "restored" {
+                device
+            } else {
+                DeviceId::new()
+            };
+            let mut store = client.lock().unwrap();
+            let (conn, ctx) = store.parts();
+            seed_active_register(conn, conversation, writer);
+            if case != "restored" {
+                let state = if case == "paused" { "paused" } else { "live" };
+                conn.execute(
+                    "INSERT INTO rcs_group_mapping VALUES(?,?,?,?,1,'digest',1,'token',1,1)",
+                    rusqlite::params![
+                        conversation.to_string(),
+                        "google",
+                        device.to_string(),
+                        state
+                    ],
+                )
+                .unwrap();
+            }
+            if case == "create" {
+                conn.execute(
+                    "INSERT INTO rcs_group_create_ledger(conversation_id,command_id,state,attempted_at_ms) VALUES(?,?,'pending',1)",
+                    rusqlite::params![conversation.to_string(), CommandId::new().to_string()],
+                ).unwrap();
+            }
+            let count = || {
+                conn.query_row("SELECT count(*) FROM outbox", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+            };
+            let before = count();
+            assert!(
+                !super::sync_link_state(conn, &ctx, conversation, 2).unwrap(),
+                "{case}"
+            );
+            super::sync_all_link_states(conn, &ctx, 3).unwrap();
+            let link = super::synced_link(conn, conversation).unwrap().unwrap();
+            assert_eq!(link.writer_device_id, writer.to_string(), "{case}");
+            assert_eq!(link.state, super::GroupLinkSync::Live, "{case}");
+            assert_eq!(link.logical_revision, 1, "{case}");
+            assert_eq!(count(), before, "{case}");
+        }
+    }
+
+    #[test]
+    fn unmapped_same_writer_preserves_withdrawal() {
+        let (_dir, client, device) = publication_client();
+        let conversation = crate::ConversationId::new();
+        let mut store = client.lock().unwrap();
+        let (conn, ctx) = store.parts();
+        seed_active_register(conn, conversation, device);
+        conn.execute(
+            "UPDATE conversation_group_meta SET link_state='withdrawn' WHERE conversation_id=?",
+            [conversation.to_string()],
+        )
+        .unwrap();
+        assert!(!super::sync_link_state(conn, &ctx, conversation, 2).unwrap());
+        assert_eq!(
+            super::synced_link(conn, conversation)
+                .unwrap()
+                .unwrap()
+                .state,
+            super::GroupLinkSync::Withdrawn
+        );
+    }
+
+    #[test]
+    fn create_only_publication_preserves_withdrawal() {
+        let (_dir, client, _) = publication_client();
+        let conversation = crate::ConversationId::new();
+        let mut store = client.lock().unwrap();
+        let (conn, ctx) = store.parts();
+        seed_active_register(conn, conversation, DeviceId::new());
+        conn.execute(
+            "UPDATE conversation_group_meta SET link_state='withdrawn' WHERE conversation_id=?",
+            [conversation.to_string()],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO rcs_group_create_ledger(conversation_id,command_id,state,attempted_at_ms) VALUES(?,?,'pending',1)", rusqlite::params![conversation.to_string(), CommandId::new().to_string()]).unwrap();
+        assert!(super::sync_link_state(conn, &ctx, conversation, 2).unwrap());
+        let link = super::synced_link(conn, conversation).unwrap().unwrap();
+        assert_eq!(link.state, super::GroupLinkSync::Withdrawn);
+        assert_eq!(link.create, super::GroupCreateSync::Pending);
+    }
+
+    #[test]
+    fn create_only_publication_on_unlinked_register() {
+        let (_dir, client, _) = publication_client();
+        let conversation = crate::ConversationId::new();
+        let mut store = client.lock().unwrap();
+        let (conn, ctx) = store.parts();
+        seed_active_register(conn, conversation, DeviceId::new());
+        conn.execute(
+            "UPDATE conversation_group_meta SET link_state='unlinked' WHERE conversation_id=?",
+            [conversation.to_string()],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO rcs_group_create_ledger(conversation_id,command_id,state,attempted_at_ms) VALUES(?,?,'pending',1)", rusqlite::params![conversation.to_string(), CommandId::new().to_string()]).unwrap();
+        assert!(super::sync_link_state(conn, &ctx, conversation, 2).unwrap());
+        let link = super::synced_link(conn, conversation).unwrap().unwrap();
+        assert_eq!(link.state, super::GroupLinkSync::Unlinked);
+        assert_eq!(link.create, super::GroupCreateSync::Pending);
+    }
+
+    #[test]
+    fn owner_transition_and_inactive_takeover_still_publish() {
+        for takeover in [false, true] {
+            let (_dir, client, device) = publication_client();
+            let conversation = crate::ConversationId::new();
+            let mut store = client.lock().unwrap();
+            let (conn, ctx) = store.parts();
+            seed_active_register(
+                conn,
+                conversation,
+                if takeover { DeviceId::new() } else { device },
+            );
+            if takeover {
+                conn.execute("UPDATE conversation_group_meta SET link_state='withdrawn' WHERE conversation_id=?", [conversation.to_string()]).unwrap();
+            }
+            let state = if takeover { "live" } else { "paused" };
+            conn.execute(
+                "INSERT INTO rcs_group_mapping VALUES(?,?,?,?,1,'digest',1,'token',1,1)",
+                rusqlite::params![
+                    conversation.to_string(),
+                    "google",
+                    device.to_string(),
+                    state
+                ],
+            )
+            .unwrap();
+            assert!(super::sync_link_state(conn, &ctx, conversation, 2).unwrap());
+            let link = super::synced_link(conn, conversation).unwrap().unwrap();
+            assert_eq!(link.writer_device_id, device.to_string());
+            assert_eq!(
+                link.state,
+                if takeover {
+                    super::GroupLinkSync::Live
+                } else {
+                    super::GroupLinkSync::Paused
+                }
+            );
+            assert_eq!(link.logical_revision, 2);
+        }
+    }
+
+    #[test]
+    fn link_authority_claim_requires_the_local_mapping_owner() {
+        let (_dir, client, _) = publication_client();
+        let conversation = crate::ConversationId::new();
+        let other_writer = DeviceId::new();
+        let mut store = client.lock().unwrap();
+        let (conn, ctx) = store.parts();
+        seed_active_register(conn, conversation, other_writer);
+        assert!(!super::claim_link_authority(conn, &ctx, conversation, 2).unwrap());
+        conn.execute(
+            "INSERT INTO rcs_group_mapping VALUES(?,?,?,'live',1,'digest',1,'token',1,1)",
+            rusqlite::params![conversation.to_string(), "google", other_writer.to_string()],
+        )
+        .unwrap();
+        assert!(!super::claim_link_authority(conn, &ctx, conversation, 3).unwrap());
+        assert_eq!(
+            super::synced_link(conn, conversation)
+                .unwrap()
+                .unwrap()
+                .writer_device_id,
+            other_writer.to_string()
+        );
+    }
+
+    #[test]
+    fn create_only_device_preserves_other_active_writer_direct_and_periodic() {
+        let (_dir, client, _) = publication_client();
+        let conversation = crate::ConversationId::new();
+        let writer = DeviceId::new();
+        let mut store = client.lock().unwrap();
+        let (conn, ctx) = store.parts();
+        seed_active_register(conn, conversation, writer);
+        conn.execute(
+            "INSERT INTO rcs_group_create_ledger(conversation_id,command_id,state,attempted_at_ms) VALUES(?,?,'pending',1)",
+            rusqlite::params![conversation.to_string(), CommandId::new().to_string()],
+        ).unwrap();
+        assert!(!super::sync_link_state(conn, &ctx, conversation, 2).unwrap());
+        super::sync_all_link_states(conn, &ctx, 3).unwrap();
+        let link = super::synced_link(conn, conversation).unwrap().unwrap();
+        assert_eq!(link.writer_device_id, writer.to_string());
+        assert_eq!(link.state, super::GroupLinkSync::Live);
+        assert_eq!(link.logical_revision, 1);
+    }
+
     use super::*;
 
     #[test]

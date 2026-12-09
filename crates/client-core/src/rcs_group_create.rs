@@ -364,8 +364,8 @@ fn consumed(conn: &Connection, command_id: CommandId) -> Result<bool, Error> {
 }
 
 /// Decides whether a create-requesting send may issue a permit now. Runs inside the caller's
-/// transaction and never changes ledger state: a begun row is in progress, and an unknown row
-/// stays unknown until a new user command confirms a duplicate.
+/// transaction and never changes ledger state: linked or withdrawn groups defer to send admission,
+/// a begun row is in progress, and an unknown row stays unknown until a new command confirms it.
 fn gate(
     conn: &Connection,
     command_id: CommandId,
@@ -376,6 +376,11 @@ fn gate(
     };
     if let Some(reason) = terminal_refusal(conn, command_id)? {
         return Ok(Gate::Refused(reason));
+    }
+    if crate::group_metadata::synced_link(conn, conversation_id)?
+        .is_some_and(|link| link.state != crate::group_metadata::GroupLinkSync::Unlinked)
+    {
+        return Ok(Gate::NotHandled);
     }
     if rcs_group::group_mapping(conn, conversation_id)?.is_some()
         || rcs_group::roster(conn, conversation_id)?.len() < 2
@@ -782,4 +787,71 @@ fn resolve_unknown(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_synced_link_does_not_admit_create() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE metadata(k TEXT PRIMARY KEY, v TEXT NOT NULL);
+             CREATE TABLE rcs_group_create_terminal(command_id TEXT, reason TEXT);
+             CREATE TABLE rcs_group_create_permits(command_id TEXT);
+             CREATE TABLE rcs_group_create_ledger(conversation_id TEXT, state TEXT, attempted_at_ms INTEGER, outcome_code TEXT, google_conversation_id TEXT);
+             CREATE TABLE rcs_group_mapping(conversation_id TEXT, google_conversation_id TEXT, gateway_device_id TEXT, state TEXT, proved_member_revision INTEGER, member_set_digest TEXT, proof_observed_at_ms INTEGER, snapshot_token TEXT);
+             CREATE TABLE conversation_group_meta(conversation_id TEXT, name TEXT, name_logical_revision INTEGER, name_writer_device_id TEXT, members_logical_revision INTEGER, members_writer_device_id TEXT, member_revision INTEGER, link_logical_revision INTEGER, link_writer_device_id TEXT, link_state TEXT, link_create_state TEXT);
+             CREATE TABLE conversation_group_members(conversation_id TEXT, canonical_address TEXT);"
+        ).unwrap();
+        let command = CommandId::new();
+        let conversation = ConversationId::new();
+        let writer = crate::DeviceId::new().to_string();
+        conn.execute(
+            "INSERT INTO metadata VALUES(?,?)",
+            params![
+                format!("rcs_group_send_v1/{command}"),
+                r#"{"group_create":{}}"#
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO metadata VALUES('rcs_link_lifecycle_v1',?)",
+            [r#""linked""#],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversation_group_meta VALUES(?,NULL,1,?,1,?,1,1,?,'live','none')",
+            params![conversation.to_string(), writer, writer, writer],
+        )
+        .unwrap();
+        for member in ["+14155552671", "+14155552672"] {
+            conn.execute(
+                "INSERT INTO conversation_group_members VALUES(?,?)",
+                params![conversation.to_string(), member],
+            )
+            .unwrap();
+        }
+        for state in ["live", "paused", "proving", "withdrawn"] {
+            conn.execute("UPDATE conversation_group_meta SET link_state=?", [state])
+                .unwrap();
+            assert!(
+                matches!(
+                    gate(&conn, command, conversation).unwrap(),
+                    Gate::NotHandled
+                ),
+                "{state}"
+            );
+        }
+        conn.execute(
+            "INSERT INTO rcs_group_create_terminal VALUES(?, 'members_changed')",
+            [command.to_string()],
+        )
+        .unwrap();
+        assert!(matches!(
+            gate(&conn, command, conversation).unwrap(),
+            Gate::Refused(SendRefusalReason::MembersChanged)
+        ));
+    }
 }

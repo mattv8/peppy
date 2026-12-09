@@ -162,6 +162,19 @@ pub struct LinkedGroup {
     pub members: Vec<String>,
     pub member_revision: u64,
     pub state: GroupLinkState,
+    pub owner_device_id: Option<DeviceId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkedGroupRefusal {
+    MembersChanged,
+    NotLinkOwner,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkedGroupSendCheck {
+    pub group: LinkedGroup,
+    pub refusal: Option<LinkedGroupRefusal>,
 }
 
 /// The linked group behind a conversation: a roster of two or more whose link state, local or
@@ -170,15 +183,69 @@ pub(crate) fn linked_group(
     conn: &Connection,
     conversation_id: ConversationId,
 ) -> Result<Option<LinkedGroup>, Error> {
-    let local = crate::rcs_group_create::group_view(conn, conversation_id)?;
-    let view = group_metadata::with_synced_authority(conn, conversation_id, local)?;
+    let mapping = group_mapping(conn, conversation_id)?;
+    let synced = group_metadata::synced_link(conn, conversation_id)?;
+    let active_synced = synced.as_ref().filter(|link| link.state.is_active());
+    let conflicting_link = mapping.as_ref().and_then(|mapping| {
+        active_synced.filter(|link| link.writer_device_id != mapping.gateway_device_id.to_string())
+    });
+    let owner_device_id = match &mapping {
+        Some(mapping) => {
+            if conflicting_link.is_some() {
+                None
+            } else {
+                Some(mapping.gateway_device_id)
+            }
+        }
+        None => active_synced.and_then(|link| link.writer_device_id.parse().ok()),
+    };
+    let mut view = crate::rcs_group_create::group_view(conn, conversation_id)?;
+    if mapping.is_none()
+        && let Some(view) = view.as_mut()
+    {
+        view.state = synced
+            .as_ref()
+            .map_or(GroupLinkState::Unlinked, |link| link.state.into());
+    } else if let (Some(view), Some(link)) = (view.as_mut(), conflicting_link) {
+        view.state = link.state.into();
+    }
     Ok(view
         .filter(|view| view.members.len() >= 2 && view.state != GroupLinkState::Unlinked)
         .map(|view| LinkedGroup {
             members: view.members,
             member_revision: view.member_revision,
             state: view.state,
+            owner_device_id,
         }))
+}
+
+pub(crate) fn check_linked_group_send(
+    conn: &Connection,
+    conversation_id: ConversationId,
+    recipients: &[String],
+    implicit_reply: bool,
+    expected_member_revision: Option<u64>,
+    route_gateway: DeviceId,
+) -> Result<Option<LinkedGroupSendCheck>, Error> {
+    let Some(group) = linked_group(conn, conversation_id)?
+        .filter(|group| group.state != GroupLinkState::Withdrawn)
+    else {
+        return Ok(None);
+    };
+    let refusal = if group.owner_device_id != Some(route_gateway) {
+        Some(LinkedGroupRefusal::NotLinkOwner)
+    } else {
+        let recipients_changed = (!recipients.is_empty() || !implicit_reply)
+            && group_send_members(conn, recipients)? != group.members.iter().cloned().collect();
+        let revision_changed =
+            expected_member_revision.is_some_and(|revision| revision != group.member_revision);
+        if recipients_changed || revision_changed {
+            Some(LinkedGroupRefusal::MembersChanged)
+        } else {
+            None
+        }
+    };
+    Ok(Some(LinkedGroupSendCheck { group, refusal }))
 }
 
 pub(crate) fn roster(
@@ -312,6 +379,11 @@ pub(crate) fn ingest_snapshot(
     let mut handled = BTreeSet::new();
     for mapping in gateway_mappings(conn, ctx.device_id)? {
         handled.insert(mapping.google_conversation_id.clone());
+        // The mapping is dormant while another gateway holds the link.
+        if group_metadata::link_held_elsewhere(conn, mapping.conversation_id, Some(ctx.device_id))?
+        {
+            continue;
+        }
         match records.get(mapping.google_conversation_id.as_str()) {
             None => {
                 if snapshot.unidentified_conversations.is_empty()
@@ -464,6 +536,7 @@ pub(crate) fn link(
             record.google_conversation_id
         ],
     )?;
+    group_metadata::claim_link_authority(conn, ctx, conversation_id, now_ms)?;
     crate::rcs_receive::ensure_group_receive_lane(conn, conversation_id, now_ms)
 }
 
@@ -1043,7 +1116,10 @@ pub(crate) fn prepare_group_send(
             && group
                 .expected_member_revision
                 .is_none_or(|expected| expected == linked.member_revision);
-        if origin == GroupSendOrigin::LocalQueue && !reviewed_roster_is_current {
+        if origin == GroupSendOrigin::LocalQueue
+            && linked.state == GroupLinkState::Withdrawn
+            && !reviewed_roster_is_current
+        {
             return Err(Error::GroupMembersChanged);
         }
         // An established group is replied to, never created again.
@@ -1194,6 +1270,10 @@ pub(crate) fn native_send_authority(
 ) -> Result<GroupSendAuthority, Error> {
     let mapping =
         group_mapping(conn, conversation_id)?.ok_or(Error::InvalidRequest("mapping unproven"))?;
+    if group_metadata::link_held_elsewhere(conn, conversation_id, Some(mapping.gateway_device_id))?
+    {
+        return Err(Error::InvalidRequest("mapping unproven"));
+    }
     match mapping.state {
         GroupMappingState::Live => {}
         GroupMappingState::Paused => return Err(Error::GroupMembersChanged),
@@ -1282,6 +1362,10 @@ pub(crate) fn prove_observation(
     let Some(mapping) = group_mapping(conn, conversation_id)? else {
         return Ok(GroupProofOutcome::Refused);
     };
+    if group_metadata::link_held_elsewhere(conn, conversation_id, Some(mapping.gateway_device_id))?
+    {
+        return Ok(GroupProofOutcome::Refused);
+    }
     if mapping.state != GroupMappingState::Live {
         return Ok(GroupProofOutcome::Refused);
     }
@@ -1335,6 +1419,10 @@ pub(crate) fn native_candidate_digest(
     let Some(mapping) = group_mapping(conn, conversation_id)? else {
         return Ok(None);
     };
+    if group_metadata::link_held_elsewhere(conn, conversation_id, Some(mapping.gateway_device_id))?
+    {
+        return Ok(None);
+    }
     if mapping.state != GroupMappingState::Live
         || send_fields(conn, command_id)?.expected_member_revision
             != Some(mapping.proved_member_revision)
@@ -2451,6 +2539,47 @@ mod tests {
         gateway.mapping_by_google("g1").unwrap().conversation_id
     }
 
+    #[test]
+    fn former_owner_mapping_is_dormant_during_snapshot_ingest() {
+        for missing in [false, true] {
+            let gateway = Gateway::open();
+            let conversation = linked_group_conversation(&gateway);
+            let remote = DeviceId::new();
+            let carried = roster_event(conversation, remote, &[ALEX, SAM], 1, 1);
+            apply_event(&gateway, &link_event(&carried, remote, 50));
+            let before_registers = registers(&gateway, conversation);
+            let before_mapping = gateway.mapping(conversation);
+            let count = || {
+                gateway
+                    .client
+                    .lock()
+                    .unwrap()
+                    .conn
+                    .query_row("SELECT count(*) FROM outbox", [], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .unwrap()
+            };
+            let before_outbox = count();
+            let records = if missing {
+                vec![]
+            } else {
+                vec![group("g1", &[ALEX, LEE], "Weekend", NOW)]
+            };
+            gateway.ingest(&snapshot(2, records)).unwrap();
+            assert_eq!(registers(&gateway, conversation), before_registers);
+            assert_eq!(gateway.mapping(conversation), before_mapping);
+            let link =
+                group_metadata::synced_link(&gateway.client.lock().unwrap().conn, conversation)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(link.writer_device_id, remote.to_string());
+            assert_eq!(link.state, group_metadata::GroupLinkSync::Live);
+            assert_eq!(link.logical_revision, 50);
+            assert_eq!(count(), before_outbox);
+        }
+    }
+
     fn prepare_send(
         gateway: &Gateway,
         conversation: ConversationId,
@@ -2492,9 +2621,19 @@ mod tests {
     }
 
     #[test]
-    fn linked_group_send_is_refused_when_the_revision_or_members_differ() {
+    fn withdrawn_group_send_is_refused_when_the_revision_or_members_differ() {
         let gateway = Gateway::open();
         let conversation = linked_group_conversation(&gateway);
+        gateway
+            .client
+            .lock()
+            .unwrap()
+            .conn
+            .execute(
+                "UPDATE rcs_group_mapping SET state='withdrawn' WHERE conversation_id=?",
+                [conversation.to_string()],
+            )
+            .unwrap();
         let revision = gateway.member_revision(conversation);
         assert_eq!(
             prepare_send(&gateway, conversation, &[ALEX, SAM], Some(revision)).unwrap(),
@@ -2520,6 +2659,319 @@ mod tests {
         assert_eq!(
             prepare_send(&gateway, conversation, &[ALEX, SAM], None).unwrap(),
             Some(GroupSendFields::default())
+        );
+    }
+
+    #[test]
+    fn local_one_recipient_send_to_linked_group_is_refused_before_queue() {
+        let gateway = Gateway::open();
+        let conversation = linked_group_conversation(&gateway);
+        let draft = draft_to(&gateway, &[ALEX]);
+        gateway
+            .client
+            .lock()
+            .unwrap()
+            .conn
+            .execute(
+                "UPDATE compose_drafts SET conversation_id=? WHERE draft_id=?",
+                params![conversation.to_string(), draft.draft_id.to_string()],
+            )
+            .unwrap();
+        assert!(matches!(
+            gateway
+                .client
+                .send_compose_draft(draft.draft_id, draft.revision),
+            Err(Error::GroupMembersChanged)
+        ));
+        assert_eq!(message_count(&gateway, conversation), 0);
+        let saved = gateway
+            .client
+            .compose_draft(draft.draft_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.revision, draft.revision);
+        assert_eq!(saved.text, draft.text);
+    }
+
+    #[test]
+    fn local_wrong_gateway_send_to_linked_group_is_refused_before_queue() {
+        let gateway = Gateway::open();
+        let conversation = linked_group_conversation(&gateway);
+        let draft = draft_to(&gateway, &[ALEX, SAM]);
+        let wrong_route = crate::GatewayRoute::Carrier {
+            gateway_device_id: DeviceId::new(),
+            subscription_id: "sub-1".into(),
+        };
+        gateway
+            .client
+            .lock()
+            .unwrap()
+            .conn
+            .execute(
+                "UPDATE compose_drafts SET conversation_id=?,route=? WHERE draft_id=?",
+                params![
+                    conversation.to_string(),
+                    serde_json::to_string(&wrong_route).unwrap(),
+                    draft.draft_id.to_string()
+                ],
+            )
+            .unwrap();
+        assert!(matches!(
+            gateway
+                .client
+                .send_compose_draft(draft.draft_id, draft.revision),
+            Err(Error::InvalidRequest("group route"))
+        ));
+        assert_eq!(message_count(&gateway, conversation), 0);
+        let saved = gateway
+            .client
+            .compose_draft(draft.draft_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.revision, draft.revision);
+        assert_eq!(saved.text, draft.text);
+    }
+
+    #[test]
+    fn local_split_to_linked_group_is_refused_before_queue() {
+        let gateway = Gateway::open();
+        let conversation = linked_group_conversation(&gateway);
+        gateway
+            .client
+            .lock()
+            .unwrap()
+            .conn
+            .execute(
+                "UPDATE rcs_group_mapping SET state='proving' WHERE conversation_id=?",
+                [conversation.to_string()],
+            )
+            .unwrap();
+        let attachment = gateway
+            .client
+            .prepare_attachment_from_bytes(b"image", "image/png", "image")
+            .unwrap();
+        gateway
+            .client
+            .mark_attachment_uploaded(attachment.attachment_id, &uuid::Uuid::new_v4().to_string())
+            .unwrap();
+        let draft = gateway
+            .client
+            .save_new_compose_draft(crate::ComposeDraftUpdate {
+                text: "hello".into(),
+                recipients: vec![ALEX.into(), SAM.into()],
+                attachment_ids: vec![attachment.attachment_id],
+                route: Some(route_for(&gateway)),
+                group_name: None,
+            })
+            .unwrap();
+        gateway
+            .client
+            .lock()
+            .unwrap()
+            .conn
+            .execute(
+                "UPDATE compose_drafts SET conversation_id=? WHERE draft_id=?",
+                params![conversation.to_string(), draft.draft_id.to_string()],
+            )
+            .unwrap();
+        let options = crate::ComposeSendOptions {
+            parts: Some(crate::DraftSendParts {
+                caption: true,
+                image_groups: vec![vec![attachment.attachment_id]],
+            }),
+            ..Default::default()
+        };
+        assert!(matches!(
+            gateway
+                .client
+                .send_compose_draft_with_options(draft.draft_id, draft.revision, options),
+            Err(Error::InvalidRequest("group split"))
+        ));
+        assert_eq!(message_count(&gateway, conversation), 0);
+        let saved = gateway
+            .client
+            .compose_draft(draft.draft_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.revision, draft.revision);
+        assert_eq!(saved.text, draft.text);
+    }
+
+    #[test]
+    fn local_linked_group_queue_checks_stale_revision_and_accepts_owner() {
+        let gateway = Gateway::open();
+        let conversation = linked_group_conversation(&gateway);
+        let draft = draft_to(&gateway, &[ALEX, SAM]);
+        gateway
+            .client
+            .lock()
+            .unwrap()
+            .conn
+            .execute(
+                "UPDATE compose_drafts SET conversation_id=? WHERE draft_id=?",
+                params![conversation.to_string(), draft.draft_id.to_string()],
+            )
+            .unwrap();
+        let revision = gateway.member_revision(conversation);
+        assert!(matches!(
+            gateway.client.send_compose_draft_for_group(
+                draft.draft_id,
+                draft.revision,
+                group_send(None, Some(revision + 1))
+            ),
+            Err(Error::GroupMembersChanged)
+        ));
+        assert_eq!(message_count(&gateway, conversation), 0);
+        assert_eq!(
+            gateway
+                .client
+                .compose_draft(draft.draft_id)
+                .unwrap()
+                .unwrap()
+                .revision,
+            draft.revision
+        );
+        gateway
+            .client
+            .send_compose_draft_for_group(
+                draft.draft_id,
+                draft.revision,
+                group_send(None, Some(revision)),
+            )
+            .unwrap();
+        assert_eq!(message_count(&gateway, conversation), 1);
+    }
+
+    #[test]
+    fn local_queue_refuses_unknown_owner_after_conflicting_link_event() {
+        let gateway = Gateway::open();
+        let conversation = linked_group_conversation(&gateway);
+        let draft = draft_to(&gateway, &[ALEX, SAM]);
+        gateway
+            .client
+            .lock()
+            .unwrap()
+            .conn
+            .execute(
+                "UPDATE compose_drafts SET conversation_id=? WHERE draft_id=?",
+                params![conversation.to_string(), draft.draft_id.to_string()],
+            )
+            .unwrap();
+        let base = roster_event(conversation, SEEDER.parse().unwrap(), &[ALEX, SAM], 1, 1);
+        apply_event(&gateway, &link_event(&base, DeviceId::new(), 100));
+        assert!(matches!(
+            gateway
+                .client
+                .send_compose_draft(draft.draft_id, draft.revision),
+            Err(Error::InvalidRequest("group route"))
+        ));
+        assert_eq!(message_count(&gateway, conversation), 0);
+        assert_eq!(
+            gateway
+                .client
+                .compose_draft(draft.draft_id)
+                .unwrap()
+                .unwrap()
+                .revision,
+            draft.revision
+        );
+    }
+
+    #[test]
+    fn conflicting_active_link_overrides_inactive_local_mapping_in_preflight() {
+        for state in ["withdrawn", "unlinked"] {
+            let gateway = Gateway::open();
+            let conversation = linked_group_conversation(&gateway);
+            gateway
+                .client
+                .lock()
+                .unwrap()
+                .conn
+                .execute(
+                    "UPDATE rcs_group_mapping SET state=? WHERE conversation_id=?",
+                    params![state, conversation.to_string()],
+                )
+                .unwrap();
+            let other = DeviceId::new();
+            let base = roster_event(conversation, SEEDER.parse().unwrap(), &[ALEX, SAM], 1, 1);
+            apply_event(&gateway, &link_event(&base, other, 100));
+            for route in [gateway.device, other, DeviceId::new()] {
+                let check = gateway
+                    .client
+                    .check_linked_group_send(conversation, &[], true, None, route)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(check.group.state, GroupLinkState::Live, "{state}");
+                assert_eq!(
+                    check.refusal,
+                    Some(LinkedGroupRefusal::NotLinkOwner),
+                    "{state}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn linked_group_send_check_validates_recipients_revision_and_owner() {
+        let gateway = Gateway::open();
+        gateway.own_address(&gateway.device.to_string(), SELF);
+        let alex = "+14155552671";
+        let sam = "+14155552672";
+        gateway
+            .ingest(&snapshot(
+                1,
+                vec![group("g1", &[alex, sam], "Weekend", NOW)],
+            ))
+            .unwrap();
+        let conversation = gateway.mapping_by_google("g1").unwrap().conversation_id;
+        let revision = gateway.member_revision(conversation);
+        let check = |recipients: &[&str], implicit, expected, device| {
+            gateway.client.check_linked_group_send(
+                conversation,
+                &recipients
+                    .iter()
+                    .map(|value| (*value).to_owned())
+                    .collect::<Vec<_>>(),
+                implicit,
+                expected,
+                device,
+            )
+        };
+        let refusal = |recipients: &[&str], implicit, expected, device| {
+            check(recipients, implicit, expected, device)
+                .unwrap()
+                .unwrap()
+                .refusal
+        };
+        assert_eq!(refusal(&[], true, None, gateway.device), None);
+        assert_eq!(
+            refusal(&[], false, None, gateway.device),
+            Some(LinkedGroupRefusal::MembersChanged)
+        );
+        assert_eq!(
+            refusal(&["4155552671", sam, SELF], false, None, gateway.device),
+            None
+        );
+        assert_eq!(
+            refusal(&[SELF], false, None, gateway.device),
+            Some(LinkedGroupRefusal::MembersChanged)
+        );
+        assert!(matches!(
+            check(&["not-a-number"], false, None, gateway.device),
+            Err(Error::InvalidRequest(_))
+        ));
+        assert_eq!(
+            refusal(&[alex, sam], false, Some(revision + 1), gateway.device),
+            Some(LinkedGroupRefusal::MembersChanged)
+        );
+        assert_eq!(
+            refusal(
+                &["not-a-number"],
+                false,
+                Some(revision + 1),
+                DeviceId::new()
+            ),
+            Some(LinkedGroupRefusal::NotLinkOwner)
         );
     }
 
@@ -2550,20 +3002,55 @@ mod tests {
         let gateway = Gateway::open();
         let conversation = linked_group_conversation(&gateway);
         let stale = gateway.member_revision(conversation) + 1;
-        assert_eq!(
-            prepare_send_from(
-                &gateway,
-                conversation,
-                &[ALEX, SAM],
-                Some(stale),
-                GroupSendOrigin::AcceptedIntent,
+        let draft = draft_to(&gateway, &[ALEX, SAM]);
+        {
+            let store = gateway.client.lock().unwrap();
+            store
+                .conn
+                .execute(
+                    "UPDATE compose_drafts SET conversation_id=? WHERE draft_id=?",
+                    params![conversation.to_string(), draft.draft_id.to_string()],
+                )
+                .unwrap();
+            store.conn.execute(
+                "UPDATE draft_sync SET accepted_revision_id=?,pending_revision_id=NULL,authored_dirty=0 WHERE draft_id=?",
+                params![uuid::Uuid::new_v4().to_string(), draft.draft_id.to_string()],
+            ).unwrap();
+        }
+        let intent = gateway
+            .client
+            .begin_draft_send_for_group(
+                draft.draft_id,
+                draft.revision,
+                None,
+                Some(group_send(None, Some(stale))),
             )
-            .unwrap(),
-            Some(GroupSendFields {
-                expected_member_revision: Some(stale),
-                group_create: None,
-            })
-        );
+            .unwrap()
+            .remote
+            .unwrap();
+        gateway
+            .client
+            .send_compose_draft_accepted(draft.draft_id, draft.revision, intent.command_id)
+            .unwrap();
+        let envelopes = gateway.client.pending_outbox().unwrap();
+        let envelope = envelopes
+            .iter()
+            .find(|envelope| envelope.command_id == Some(intent.command_id))
+            .unwrap();
+        let mut store = gateway.client.lock().unwrap();
+        let (_, ctx) = store.parts();
+        match crate::open_payload(&ctx, envelope) {
+            Ok(crate::Opened::Payload(crate::PrivatePayload::SendCommand {
+                message,
+                expected_member_revision,
+                group_create,
+            })) => {
+                assert_eq!(message.recipients, [ALEX, SAM]);
+                assert_eq!(expected_member_revision, Some(stale));
+                assert_eq!(group_create, None);
+            }
+            _ => panic!("expected the accepted command"),
+        }
     }
 
     #[test]
@@ -2601,6 +3088,139 @@ mod tests {
         assert_eq!(classify(gateway.seed_roster(&[ALEX, SAM], None)), None);
         assert_eq!(classify(gateway.seed_roster(&[ALEX], None)), None);
         assert_eq!(classify(ConversationId::new()), None);
+    }
+
+    #[test]
+    fn linked_group_owner_uses_mapping_and_synced_writer_without_substitution() {
+        let gateway = Gateway::open();
+        let conversation = linked_group_conversation(&gateway);
+        gateway
+            .client
+            .lock()
+            .unwrap()
+            .conn
+            .execute(
+                "UPDATE rcs_group_mapping SET state='proving' WHERE conversation_id=?",
+                [conversation.to_string()],
+            )
+            .unwrap();
+        gateway
+            .client
+            .lock()
+            .unwrap()
+            .conn
+            .execute(
+                "UPDATE conversation_group_meta SET link_logical_revision=NULL,link_writer_device_id=NULL,link_state=NULL,link_create_state=NULL WHERE conversation_id=?",
+                [conversation.to_string()],
+            )
+            .unwrap();
+        let group = gateway.client.linked_group(conversation).unwrap().unwrap();
+        assert_eq!(group.state, GroupLinkState::Proving);
+        assert_eq!(group.owner_device_id, Some(gateway.device));
+        let writer = DeviceId::new();
+        let base = roster_event(conversation, SEEDER.parse().unwrap(), &[ALEX, SAM], 1, 1);
+        apply_event(&gateway, &link_event(&base, writer, 100));
+        assert_eq!(
+            gateway
+                .client
+                .linked_group(conversation)
+                .unwrap()
+                .unwrap()
+                .owner_device_id,
+            None
+        );
+        gateway
+            .client
+            .lock()
+            .unwrap()
+            .conn
+            .execute(
+                "DELETE FROM rcs_group_mapping WHERE conversation_id=?",
+                [conversation.to_string()],
+            )
+            .unwrap();
+        assert_eq!(
+            gateway
+                .client
+                .linked_group(conversation)
+                .unwrap()
+                .unwrap()
+                .owner_device_id,
+            Some(writer)
+        );
+    }
+
+    #[test]
+    fn withdrawn_link_preserves_reviewed_members_and_revision_check() {
+        let gateway = Gateway::open();
+        let conversation = linked_group_conversation(&gateway);
+        let revision = gateway.member_revision(conversation);
+        gateway
+            .client
+            .lock()
+            .unwrap()
+            .conn
+            .execute(
+                "UPDATE rcs_group_mapping SET state='withdrawn' WHERE conversation_id=?",
+                [conversation.to_string()],
+            )
+            .unwrap();
+        assert!(prepare_send(&gateway, conversation, &[ALEX, SAM], Some(revision)).is_ok());
+        assert!(matches!(
+            prepare_send(&gateway, conversation, &[ALEX, LEE], Some(revision)),
+            Err(Error::GroupMembersChanged)
+        ));
+        assert!(matches!(
+            prepare_send(&gateway, conversation, &[ALEX, SAM], Some(revision + 1)),
+            Err(Error::GroupMembersChanged)
+        ));
+    }
+
+    #[test]
+    fn fresh_link_claims_the_link_authority_from_another_writer() {
+        let gateway = Gateway::open();
+        let conversation = ConversationId::new();
+        let other = DeviceId::new().to_string();
+        let replayed = group_metadata::ConversationGroupMetadata {
+            conversation_id: conversation,
+            name: Some("Weekend".into()),
+            name_logical_revision: 1,
+            name_writer_device_id: other.clone(),
+            members: vec![ALEX.to_owned(), SAM.to_owned()],
+            members_logical_revision: 1,
+            members_writer_device_id: other.clone(),
+            member_revision: 1,
+            observed_at_ms: NOW,
+            writer_device_id: other.clone(),
+            link: Some(group_metadata::GroupLinkAuthority {
+                logical_revision: 1,
+                writer_device_id: other.clone(),
+                state: group_metadata::GroupLinkSync::Live,
+                create: group_metadata::GroupCreateSync::None,
+            }),
+        };
+        let producer = other.parse().unwrap();
+        assert!(
+            group_metadata::apply(&gateway.client.lock().unwrap().conn, &replayed, producer, 1)
+                .unwrap()
+        );
+
+        gateway
+            .ingest(&snapshot(
+                1,
+                vec![group("g1", &[ALEX, SAM], "Weekend", NOW)],
+            ))
+            .unwrap();
+
+        assert_eq!(
+            gateway.mapping_by_google("g1").unwrap().conversation_id,
+            conversation
+        );
+        let link = group_metadata::synced_link(&gateway.client.lock().unwrap().conn, conversation)
+            .unwrap()
+            .unwrap();
+        assert_eq!(link.writer_device_id, gateway.device.to_string());
+        assert_eq!(link.state, group_metadata::GroupLinkSync::Live);
     }
 
     #[test]
@@ -2907,6 +3527,58 @@ mod tests {
             }
         }
         orders
+    }
+
+    #[test]
+    fn create_row_does_not_hide_synced_active_link() {
+        let gateway = Gateway::open();
+        let conversation = ConversationId::new();
+        let seeder = SEEDER.parse::<DeviceId>().unwrap();
+        let base = roster_event(conversation, seeder, &[ALEX, SAM], 1, 1);
+        apply_event(&gateway, &base);
+        let writer = DeviceId::new();
+        apply_event(&gateway, &link_event(&base, writer, 1));
+        let store = gateway.client.lock().unwrap();
+        store.conn.execute(
+            "INSERT INTO rcs_group_create_ledger(conversation_id,command_id,state,attempted_at_ms) VALUES(?,?,?,?)",
+            rusqlite::params![conversation.to_string(), CommandId::new().to_string(), "pending", NOW],
+        ).unwrap();
+        assert_eq!(
+            linked_group(&store.conn, conversation)
+                .unwrap()
+                .map(|group| group.state),
+            Some(GroupLinkState::Live)
+        );
+        assert_eq!(
+            linked_group(&store.conn, conversation)
+                .unwrap()
+                .unwrap()
+                .owner_device_id,
+            Some(writer)
+        );
+    }
+
+    #[test]
+    fn native_group_authority_holds_on_conflicting_synced_owner() {
+        let group = native_group();
+        let command = native_send(&group, "hello", Some(group.revision)).unwrap();
+        assert!(
+            group
+                .gateway
+                .client
+                .prepare_native_rcs_send(command.command_id, NOW)
+                .is_ok()
+        );
+        let seeder = SEEDER.parse::<DeviceId>().unwrap();
+        let base = roster_event(group.conversation, seeder, &native_members(), 1, 1);
+        apply_event(&group.gateway, &link_event(&base, DeviceId::new(), 100));
+        assert!(matches!(
+            group
+                .gateway
+                .client
+                .prepare_native_rcs_send(command.command_id, NOW),
+            Err(Error::InvalidRequest("mapping unproven"))
+        ));
     }
 
     #[test]
@@ -3445,6 +4117,93 @@ mod tests {
         observation.native_evidence.settings_validated_at_ms = at;
         observation.native_evidence.conversation_observed_at_ms = at;
         observation
+    }
+
+    #[test]
+    fn dormant_reproof_refuses_exact_and_changed_observations() {
+        let group = native_group();
+        let base = roster_event(
+            group.conversation,
+            SEEDER.parse().unwrap(),
+            &native_members(),
+            1,
+            1,
+        );
+        apply_event(&group.gateway, &link_event(&base, DeviceId::new(), 100));
+        let before = group.gateway.mapping(group.conversation).unwrap();
+        let lane = || {
+            group.gateway.client.lock().unwrap().conn.query_row(
+                "SELECT owner, ownership_generation FROM rcs_lane_ownership WHERE conversation_id=?",
+                [group.conversation.to_string()],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            ).optional().unwrap()
+        };
+        let before_lane = lane();
+        let updated_at = || {
+            group
+                .gateway
+                .client
+                .lock()
+                .unwrap()
+                .conn
+                .query_row(
+                    "SELECT updated_at_ms FROM rcs_group_mapping WHERE conversation_id=?",
+                    [group.conversation.to_string()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        let before_updated_at = updated_at();
+        let later = NOW + 5_000;
+        for members in [
+            &native_members()[..],
+            &[NATIVE_ALEX, NATIVE_SAM, NATIVE_LEE][..],
+        ] {
+            assert_eq!(
+                group
+                    .gateway
+                    .client
+                    .verify_rcs_group_observation(
+                        &observation_at(members, group.revision, later),
+                        later
+                    )
+                    .unwrap(),
+                GroupProofOutcome::Refused
+            );
+            let after = group.gateway.mapping(group.conversation).unwrap();
+            assert_eq!(after.proof_observed_at_ms, before.proof_observed_at_ms);
+            assert_eq!(updated_at(), before_updated_at);
+            assert_eq!(after.state, before.state);
+            assert_eq!(lane(), before_lane);
+        }
+    }
+
+    #[test]
+    fn dormant_mapping_has_no_native_candidate_digest() {
+        let group = native_group();
+        let command = native_send(&group, "hello", Some(group.revision)).unwrap();
+        let base = roster_event(
+            group.conversation,
+            SEEDER.parse().unwrap(),
+            &native_members(),
+            1,
+            1,
+        );
+        apply_event(&group.gateway, &link_event(&base, DeviceId::new(), 100));
+        let store = group.gateway.client.lock().unwrap();
+        assert_eq!(
+            native_candidate_digest(
+                &store.conn,
+                group.conversation,
+                command.command_id,
+                &native_members()
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>()
+            )
+            .unwrap(),
+            None
+        );
     }
 
     #[test]

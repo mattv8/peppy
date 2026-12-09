@@ -59,6 +59,7 @@ pub use group_metadata::{GroupNotice, GroupNoticeKind};
 use rcs_group::GroupSendFields;
 pub use rcs_group::{
     GroupDraftSend, GroupIngestReport, GroupProofOutcome, GroupSendAuthority, LinkedGroup,
+    LinkedGroupRefusal, LinkedGroupSendCheck,
 };
 pub use rcs_group_create::{
     GroupCreateBegin, GroupCreateOutcome, GroupCreatePermit, GroupCreateState, GroupLinkState,
@@ -125,7 +126,7 @@ pub use ephemeral_v2::{
     LiveOutbound, LiveOutcome, LiveTypingCause, PeerSessionUpdate,
 };
 #[cfg(feature = "test-support")]
-pub use test_support::NetworkSeed;
+pub use test_support::{LinkedReplyFixture, NetworkSeed};
 mod mcp_commands;
 pub use draft_sync::{
     DraftApplySummary, DraftAttachmentState, DraftConflictVersion, DraftNotice, DraftPush,
@@ -2128,6 +2129,25 @@ impl Client {
         conversation_id: ConversationId,
     ) -> Result<Option<LinkedGroup>, Error> {
         rcs_group::linked_group(&self.lock()?.conn, conversation_id)
+    }
+
+    /// Checks send authority for an active linked group; other conversations return `None`.
+    pub fn check_linked_group_send(
+        &self,
+        conversation_id: ConversationId,
+        recipients: &[String],
+        implicit_reply: bool,
+        expected_member_revision: Option<u64>,
+        route_gateway: DeviceId,
+    ) -> Result<Option<LinkedGroupSendCheck>, Error> {
+        rcs_group::check_linked_group_send(
+            &self.lock()?.conn,
+            conversation_id,
+            recipients,
+            implicit_reply,
+            expected_member_revision,
+            route_gateway,
+        )
     }
 
     /// The definite reason a group send was refused or informed (for example `create_not_rcs`
@@ -4865,6 +4885,35 @@ impl Client {
             .as_ref()
             .is_some_and(|current| current.revision == expected_revision && *current == draft);
         let route = draft.route.as_ref().ok_or(Error::InvalidRequest("route"))?;
+        if is_local_queue && preset_command_id.is_none() {
+            let gateway = match route {
+                GatewayRoute::Carrier {
+                    gateway_device_id, ..
+                }
+                | GatewayRoute::RcsLink { gateway_device_id } => *gateway_device_id,
+            };
+            if let Some(check) = rcs_group::check_linked_group_send(
+                &tx,
+                draft.conversation_id,
+                &draft.recipients,
+                false,
+                group.and_then(|group| group.expected_member_revision),
+                gateway,
+            )? {
+                match check.refusal {
+                    Some(LinkedGroupRefusal::NotLinkOwner) => {
+                        return Err(Error::InvalidRequest("group route"));
+                    }
+                    Some(LinkedGroupRefusal::MembersChanged) => {
+                        return Err(Error::GroupMembersChanged);
+                    }
+                    None => {}
+                }
+                if parts.is_some() {
+                    return Err(Error::InvalidRequest("group split"));
+                }
+            }
+        }
         let transport = compose_transport(
             &draft.recipients,
             &draft.text,

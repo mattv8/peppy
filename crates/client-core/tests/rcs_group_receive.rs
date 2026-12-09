@@ -648,6 +648,25 @@ fn new_message_to(client: &Client, recipients: &[&str]) -> ComposeDraft {
 }
 
 #[test]
+fn new_message_to_metadata_only_linked_group_uses_its_roster() {
+    let (_directory, client, _config, context) = linked_group(&[ALEX, SAM]);
+    assert!(client.messages(context.conversation_id).unwrap().is_empty());
+    let draft = new_message_to(&client, &[SAM, ALEX]);
+    assert_eq!(draft.conversation_id, context.conversation_id);
+}
+
+#[test]
+fn new_message_to_metadata_only_withdrawn_group_starts_elsewhere() {
+    let (_directory, client, config, context) = linked_group(&[ALEX, SAM]);
+    assert!(client.messages(context.conversation_id).unwrap().is_empty());
+    sqlcipher(&config.database_path)
+        .execute("UPDATE rcs_group_mapping SET state='withdrawn'", [])
+        .unwrap();
+    let draft = new_message_to(&client, &[SAM, ALEX]);
+    assert_ne!(draft.conversation_id, context.conversation_id);
+}
+
+#[test]
 fn new_message_to_the_last_sender_is_not_filed_into_the_group() {
     let (_directory, client, _config, context) = linked_group_after_a_link_message();
     let private = new_message_to(&client, &[ALEX]);

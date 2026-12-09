@@ -21,6 +21,109 @@ const SAM: &str = "+14155552672";
 const LEE: &str = "+14155552673";
 const SUBSCRIPTION: &str = "android-subscription-7";
 
+#[test]
+fn linked_reply_fixture_replays_real_group_history() {
+    let directory = tempfile::tempdir().unwrap();
+    let vault = Vault::new();
+    let peer = open(&config(&directory, "peer", &vault));
+    peer.unlock(&vault.profile, &vault.header, PASSPHRASE)
+        .unwrap();
+    let gateway_id = DeviceId::new();
+    let fixture = peppy_client_core::LinkedReplyFixture::new(
+        &peer,
+        &vault.profile,
+        &vault.header,
+        PASSPHRASE,
+        DatabaseKey::new(&DB_KEY).unwrap(),
+        directory.path().join("fixture-gateway.db"),
+        gateway_id,
+        Some(SELF),
+    )
+    .unwrap();
+    let group = peer.linked_group(fixture.conversation_id).unwrap().unwrap();
+    assert_eq!(group.members, [ALEX, SAM]);
+    assert_eq!(group.owner_device_id, Some(gateway_id));
+    assert!(
+        peer.latest_message(fixture.conversation_id)
+            .unwrap()
+            .is_some()
+    );
+    assert!(fixture.pending_commands().unwrap().is_empty());
+}
+
+#[test]
+fn former_gateway_cannot_publish_after_another_gateway_claims() {
+    let directory = tempfile::tempdir().unwrap();
+    let vault = Vault::new();
+    let a_config = config(&directory, "former", &vault);
+    let b_config = config(&directory, "holder", &vault);
+    let a = unlocked(&a_config, &vault);
+    let b = unlocked(&b_config, &vault);
+    let desktop = unlocked(&config(&directory, "desktop", &vault), &vault);
+    let mut server = Server::default();
+    let now = now_ms();
+    let original = snapshot(vec![group_at(GOOGLE, &[ALEX, SAM], now)]);
+    a.ingest_group_candidates(&original, now).unwrap();
+    let db = gateway_connection(&a_config.database_path);
+    let id: String = db
+        .query_row("SELECT conversation_id FROM rcs_group_mapping", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let conversation: ConversationId = id.parse().unwrap();
+    server.upload(&a);
+    server.sync(&b);
+    b.ingest_group_candidates(&original, now + 1).unwrap();
+    server.upload(&b);
+    server.sync(&a);
+    server.sync(&desktop);
+    let expected = desktop.linked_group(conversation).unwrap().unwrap();
+    assert_eq!(expected.owner_device_id, Some(b_config.device_id));
+    let a_command = desktop
+        .queue_send(sms(ConversationId::new(), "reconcile a"), route(&a_config))
+        .unwrap()
+        .command_id;
+    let b_command = desktop
+        .queue_send(sms(ConversationId::new(), "reconcile b"), route(&b_config))
+        .unwrap()
+        .command_id;
+    server.upload(&desktop);
+    server.sync(&a);
+    server.sync(&b);
+    let divergent = snapshot(vec![group_at(GOOGLE, &[ALEX, LEE], now)]);
+    a.ingest_group_candidates(&divergent, now + 2).unwrap();
+    assert!(matches!(
+        a.begin_send_attempt_at(a_command, now + 3).unwrap(),
+        PermitDecision::Permit(_)
+    ));
+    let emitted = decrypted_outbox(&a, &vault);
+    assert!(
+        emitted
+            .iter()
+            .all(|event| event["kind"] != "conversation_group_metadata"),
+        "{emitted:?}"
+    );
+    server.upload(&a);
+    server.sync(&b);
+    server.upload(&b);
+    server.sync(&a);
+    b.ingest_group_candidates(&original, now + 3).unwrap();
+    assert!(matches!(
+        b.begin_send_attempt_at(b_command, now + 4).unwrap(),
+        PermitDecision::Permit(_)
+    ));
+    let holder = b.linked_group(conversation).unwrap().unwrap();
+    assert_eq!(holder.owner_device_id, Some(b_config.device_id));
+    assert_eq!(holder.members, expected.members);
+    assert_eq!(holder.member_revision, expected.member_revision);
+    server.upload(&b);
+    server.sync(&desktop);
+    let actual = desktop.linked_group(conversation).unwrap().unwrap();
+    assert_eq!(actual.owner_device_id, Some(b_config.device_id));
+    assert_eq!(actual.members, expected.members);
+    assert_eq!(actual.member_revision, expected.member_revision);
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
