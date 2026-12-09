@@ -5,7 +5,7 @@ import { acquireWorkerOwner, type OwnerLockManager, type WorkerOwner } from "./o
 import { BrowserSession, BrowserSessionError, type BrowserSessionPhase } from "./session.js";
 import { type BrowserUnlockResult } from "./remembered-unlock.js";
 import { BrowserEnrollment, MCP_ENABLE_UNCONFIRMED_MESSAGE, type EnrollmentView, type InstanceManagement, type VaultInviteView, type VaultRequestView, type VaultSummary } from "./enrollment.js";
-import { BrowserScheduler, type SchedulerSyncProgress } from "./scheduler.js";
+import { BrowserScheduler, type SchedulerConnection, type SchedulerStatus, type SchedulerSyncProgress } from "./scheduler.js";
 import { OriginTransport, TransportError } from "./transport.js";
 import { BannerPresenter, BrowserNotificationAdapter, CoreNotificationSettings, DEFAULT_NOTIFICATION_PREFERENCES, IndexedDbNotificationSettings, notificationPreferences, type BannerContext, type NotificationAdapter, type NotificationPreferences, type NotificationSettings } from "./presentation.js";
 import { publishAttachment, type PublicCopyTransport } from "./publication.js";
@@ -598,11 +598,19 @@ async function dispatchValidatedBrowserRpc(session: HostSession, request: RpcReq
     if (command === "load_state" && session.phase !== "ready") return { id, ok: true, value: safeSnapshot(session.phase) };
     if (command === "load_history" && session.phase !== "ready") throw { code: "locked" };
     if (command === "load_state") {
+      if (args.metadataOnly !== undefined && typeof args.metadataOnly !== "boolean") throw { code: "invalid-request" };
+      if (args.conversationOnly !== undefined && typeof args.conversationOnly !== "boolean") throw { code: "invalid-request" };
       if (legacySettings) await adoptLegacyPreferences(session, legacySettings).catch(() => undefined);
-      const snapshot = await session.query("snapshot", args);
+      const { conversationOnly: rawConversationOnly, ...restArgs } = args;
+      const conversationOnly = rawConversationOnly === true;
+      const snapshotArgs = conversationOnly ? { ...restArgs, conversationOnly: true } : restArgs;
+      const snapshot = await session.query("snapshot", snapshotArgs);
       if (typeof snapshot !== "object" || snapshot === null || Array.isArray(snapshot)) throw { code: "invalid-request" };
       const metadataOnly = args.metadataOnly === true;
-      const contacts = await session.query("contact_snapshot", { addresses: contactAddresses(snapshot as Record<string, unknown>) });
+      const contacts = await session.query("contact_snapshot", {
+        addresses: contactAddresses(snapshot as Record<string, unknown>, conversationOnly),
+        ...(conversationOnly ? { conversationOnly: true } : {}),
+      });
       if (typeof contacts !== "object" || contacts === null || Array.isArray(contacts)) throw { code: "invalid-request" };
       const enriched = metadataOnly
         ? { ...(snapshot as Record<string, unknown>), draft: await addDraftPreviews(session, (snapshot as Record<string, unknown>).draft, { remaining: MAX_PREVIEWS_PER_SNAPSHOT }) }
@@ -761,7 +769,7 @@ class MigratingCoreNotificationSettings implements NotificationSettings {
   }
 }
 
-function contactAddresses(snapshot: Record<string, unknown>): Array<{ address: string; sourceDeviceId?: string }> {
+function contactAddresses(snapshot: Record<string, unknown>, conversationOnly = false): Array<{ address: string; sourceDeviceId?: string }> {
   const addresses = new Map<string, { address: string; sourceDeviceId?: string }>();
   const add = (address: unknown, sourceDeviceId?: unknown) => {
     if (typeof address !== "string" || address.length === 0 || address.length > 512 || addresses.size >= MAX_CONTACT_ADDRESSES) return;
@@ -780,7 +788,7 @@ function contactAddresses(snapshot: Record<string, unknown>): Array<{ address: s
     const draft = snapshot.draft as Record<string, unknown>;
     if (Array.isArray(draft.recipientIds)) draft.recipientIds.forEach(recipient => add(recipient, draft.gatewayId));
   }
-  if (Array.isArray(snapshot.notifications)) {
+  if (!conversationOnly && Array.isArray(snapshot.notifications)) {
     for (const notification of snapshot.notifications) {
       if (typeof notification !== "object" || notification === null || Array.isArray(notification)) continue;
       const value = notification as Record<string, unknown>;
@@ -2124,6 +2132,12 @@ export function browserHostDependencies(locks: OwnerLockManager | undefined, ter
   let polling = false;
   let networkActive = false;
   let pollPromise: Promise<void> | undefined;
+  let activePoll: Promise<SchedulerStatus> | undefined;
+  let activePollStartMutations = 0;
+  let activePollStartGeneration = 0;
+  let lastNotifiedPollState: string | undefined;
+  let lastResolvedConnection: SchedulerConnection | undefined;
+  let lastPollRejected = false;
   let pollDelay = 5_000;
   let syncProgress: SchedulerSyncProgress | undefined;
   let replayPageInFlight = false;
@@ -2131,19 +2145,66 @@ export function browserHostDependencies(locks: OwnerLockManager | undefined, ter
   let typingController: TypingController | undefined;
   const changeListeners = new Set<() => void>();
   const typingListeners = new Set<(signal: TypingSignal) => void>();
-  const draftSyncPrompt = new DraftSyncPrompt(
-    () => polling && scheduler?.isDraftSyncEnabled === true && scheduler.status.connection === "connected",
-    () => { void scheduler?.poll().finally(clearReplayPageInFlight).catch(() => undefined); },
-  );
   const notifyChanges = () => { for (const listener of changeListeners) listener(); };
+  const currentSessionGeneration = (): number => activeSession?.generation ?? 0;
+  const currentSchedulerMutations = (): number => scheduler?.mutationCount ?? 0;
+  const observablePollState = (): string => JSON.stringify({
+    generation: currentSessionGeneration(),
+    scheduler: scheduler?.observableStatusKey() ?? null,
+    resolvedConnection: lastResolvedConnection ?? null,
+    syncProgress: syncProgress ?? null,
+    replayPageInFlight,
+    lastPollRejected,
+  });
   const clearReplayPageInFlight = () => {
     if (!replayPageInFlight) return;
     replayPageInFlight = false;
     notifyChanges();
   };
+  const pollNetwork = (): Promise<SchedulerStatus> | undefined => {
+    const currentScheduler = scheduler;
+    if (!currentScheduler) return undefined;
+    if (activePoll) return activePoll;
+    const before = observablePollState();
+    activePollStartMutations = currentSchedulerMutations();
+    activePollStartGeneration = currentSessionGeneration();
+    lastNotifiedPollState = undefined;
+    const run = currentScheduler.poll()
+      .then(status => {
+        lastResolvedConnection = status.connection;
+        lastPollRejected = false;
+        replayPageInFlight = false;
+        const after = observablePollState();
+        if (after !== before && after !== lastNotifiedPollState) notifyChanges();
+        return status;
+      })
+      .catch((error: unknown) => {
+        const cancelledStop = !networkActive && error instanceof TransportError && error.kind === "cancelled";
+        if (!cancelledStop) lastPollRejected = true;
+        const hadReplayInFlight = replayPageInFlight;
+        replayPageInFlight = false;
+        const after = observablePollState();
+        if (!cancelledStop && (hadReplayInFlight || (after !== before && after !== lastNotifiedPollState))) {
+          notifyChanges();
+        }
+        throw error;
+      })
+      .finally(() => {
+        clearReplayPageInFlight();
+        if (activePoll === run) activePoll = undefined;
+      });
+    activePoll = run;
+    return run;
+  };
+  const draftSyncPrompt = new DraftSyncPrompt(
+    () => polling && scheduler?.isDraftSyncEnabled === true && scheduler.status.connection === "connected",
+    () => { void pollNetwork()?.catch(() => undefined); },
+  );
   const resetSyncProgress = () => {
     syncProgress = undefined;
     replayPageInFlight = false;
+    lastResolvedConnection = undefined;
+    lastPollRejected = false;
     notifyChanges();
   };
   const stopNetwork = async () => {
@@ -2158,22 +2219,21 @@ export function browserHostDependencies(locks: OwnerLockManager | undefined, ter
     enrollmentAbort?.abort();
     retentionAbort?.abort();
     retentionStatus?.clear();
-    await pollPromise?.catch(() => undefined);
+    await Promise.all([activePoll?.catch(() => undefined), pollPromise?.catch(() => undefined)]);
   };
   const schedulePoll = () => {
     if (!polling || !scheduler) return;
-    pollPromise = scheduler.poll().then(status => {
-      notifyChanges();
+    const run = pollNetwork();
+    if (!run) return;
+    pollPromise = run.then(status => {
       if (status.connection === "revoked") {
         polling = false;
         void activeSession?.clearRememberedUnlock().catch(() => undefined);
       }
       pollDelay = status.connection === "connected" ? 5_000 : Math.min(pollDelay * 2, 60_000);
     }).catch(() => {
-      notifyChanges();
       pollDelay = Math.min(pollDelay * 2, 60_000);
     }).finally(() => {
-      clearReplayPageInFlight();
       pollPromise = undefined;
       if (polling) pollTimer = setTimeout(schedulePoll, pollDelay);
     });
@@ -2182,20 +2242,20 @@ export function browserHostDependencies(locks: OwnerLockManager | undefined, ter
     const session = activeSession;
     const sendScheduler = scheduler;
     if (!session || !publicTransport || !sendScheduler) throw { code: "draft-sync-offline" };
-    return sendBrowserDraft({ session, transport: publicTransport, synchronizeDraft: async () => { await sendScheduler.poll().finally(clearReplayPageInFlight); }, args });
+    return sendBrowserDraft({ session, transport: publicTransport, synchronizeDraft: async () => { await pollNetwork(); }, args });
   };
   return {
     locks,
     terminate,
     network: {
       async start() { if (!scheduler || !retentionAbort) return false; networkActive = true; const ready = await scheduler.ensureRetentionNegotiated(retentionAbort.signal); if (!networkActive || retentionAbort.signal.aborted) return false; typingController?.start(); if (!polling) { polling = true; schedulePoll(); } return ready; },
-      wake() { void scheduler?.poll().finally(clearReplayPageInFlight).catch(() => undefined); },
+      wake() { void pollNetwork()?.catch(() => undefined); },
       draftSaved() { draftSyncPrompt.schedule(); },
       flushDraftSync() { draftSyncPrompt.flush(); },
-        startHistorySearch(attemptId) { scheduler?.trackHistorySearch(attemptId); void scheduler?.poll().finally(clearReplayPageInFlight).catch(() => undefined); },
+        startHistorySearch(attemptId) { scheduler?.trackHistorySearch(attemptId); void pollNetwork()?.catch(() => undefined); },
        stopHistorySearch(attemptId) { scheduler?.untrackHistorySearch(attemptId); },
       retryAttachment(id) { scheduler?.retryAttachment(id); },
-      retrySnapshotImport() { scheduler?.retrySnapshotImport(); void scheduler?.poll().finally(clearReplayPageInFlight).catch(() => undefined); },
+      retrySnapshotImport() { scheduler?.retrySnapshotImport(); void pollNetwork()?.catch(() => undefined); },
       async unlockNewEpoch(passphrase) { if (!scheduler) throw { code: "unavailable" }; await scheduler.unlockNewEpoch(passphrase); },
       epochStatus() { const state = scheduler?.epochStatus?.state; return state === "epoch-mismatch" || state === "needs-unlock" ? state : undefined; },
        syncProgress() { return syncProgress; },
@@ -2308,9 +2368,18 @@ export function browserHostDependencies(locks: OwnerLockManager | undefined, ter
              }
            },
             onProgress: progress => {
+             const pollMutated = currentSchedulerMutations() !== activePollStartMutations
+               || currentSessionGeneration() !== activePollStartGeneration;
+             const progressChanged = !sameSyncProgress(syncProgress, progress);
+             if (!progressChanged && !pollMutated && !replayPageInFlight) return;
+             const nextInFlight = progress.phase === "receiving" && (progressChanged || pollMutated || replayPageInFlight);
+             const changed = progressChanged || replayPageInFlight !== nextInFlight;
              syncProgress = progress;
-             replayPageInFlight = progress.phase === "receiving";
-             notifyChanges();
+             replayPageInFlight = nextInFlight;
+             if (changed && progress.phase !== "current") {
+               lastNotifiedPollState = observablePollState();
+               notifyChanges();
+             }
             },
            retention,
         },
@@ -2327,6 +2396,18 @@ export function browserHostDependencies(locks: OwnerLockManager | undefined, ter
       },
     },
   };
+}
+
+function sameSyncProgress(left: SchedulerSyncProgress | undefined, right: SchedulerSyncProgress | undefined): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return left.phase === right.phase
+    && left.receivedThrough === right.receivedThrough
+    && left.processedThrough === right.processedThrough
+    && left.targetHighWater === right.targetHighWater
+    && left.snapshotReceived === right.snapshotReceived
+    && left.snapshotExpected === right.snapshotExpected
+    && left.snapshotRemaining === right.snapshotRemaining;
 }
 
 function isTerminalDraftSendRejection(error: unknown): error is TransportError {

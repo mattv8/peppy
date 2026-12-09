@@ -3212,3 +3212,331 @@ describe("refused append inside a repair import marks the window", () => {
     expect(inWindow.some(request => request.includes("/v1/snapshot/records") || request.includes("/v1/snapshot/manifest"))).toBe(false);
   });
 });
+
+describe("idle poll replay head observation", () => {
+  it("skips redundant _worker_observe_replay_head mutations on unchanged empty polls and observes when high_water_cursor advances", async () => {
+    let highWaterCursor = "42";
+    const mutations: Array<{ command: string; args: Record<string, unknown> }> = [];
+    const session = {
+      hydrate: async () => undefined,
+      query: async (command: string) => {
+        if (command === "pending_outbox") return { envelopes: [] };
+        if (command === "receive_cursor") return { cursor: highWaterCursor };
+        if (command === "sync_progress") return { receivedThrough: highWaterCursor, processedThrough: highWaterCursor, waitingForKeys: "0" };
+        if (command === "sync_work_status") return { pendingApply: false };
+        return [];
+      },
+      mutate: async (command: string, args: Record<string, unknown>) => {
+        mutations.push({ command, args });
+        return { applied: 0, quarantined: 0, drained: 0 };
+      },
+    };
+    const scheduler = new BrowserScheduler(session, {
+      json: async path => path.startsWith("/v1/events") ? { events: [], high_water_cursor: highWaterCursor, next_after: null } : {},
+      upload: async () => undefined,
+      download: async () => new Uint8Array(),
+    });
+
+    await expect(scheduler.poll()).resolves.toEqual({ connection: "connected" });
+    expect(mutations).toEqual([{ command: "_worker_observe_replay_head", args: { highWaterCursor: "42" } }]);
+
+    await expect(scheduler.poll()).resolves.toEqual({ connection: "connected" });
+    expect(mutations).toHaveLength(1);
+
+    highWaterCursor = "43";
+    await expect(scheduler.poll()).resolves.toEqual({ connection: "connected" });
+    expect(mutations).toEqual([
+      { command: "_worker_observe_replay_head", args: { highWaterCursor: "42" } },
+      { command: "_worker_observe_replay_head", args: { highWaterCursor: "43" } },
+    ]);
+  });
+
+  it("retries _worker_observe_replay_head on the next empty poll when the mutation rejects", async () => {
+    let failFirst = true;
+    const observedHeads: unknown[] = [];
+    const session = {
+      hydrate: async () => undefined,
+      query: async (command: string) => {
+        if (command === "pending_outbox") return { envelopes: [] };
+        if (command === "receive_cursor") return { cursor: "42" };
+        if (command === "sync_progress") return { receivedThrough: "42", processedThrough: "42", waitingForKeys: "0" };
+        if (command === "sync_work_status") return { pendingApply: false };
+        return [];
+      },
+      mutate: async (command: string, args: Record<string, unknown>) => {
+        if (command === "_worker_observe_replay_head") {
+          observedHeads.push(args);
+          if (failFirst) {
+            failFirst = false;
+            throw new CoreRejectedError("core");
+          }
+        }
+        return { applied: 0, quarantined: 0, drained: 0 };
+      },
+    };
+    const scheduler = new BrowserScheduler(session, {
+      json: async path => path.startsWith("/v1/events") ? { events: [], high_water_cursor: "42", next_after: null } : {},
+      upload: async () => undefined,
+      download: async () => new Uint8Array(),
+    });
+
+    await expect(scheduler.poll()).resolves.toEqual({ connection: "error" });
+    expect(observedHeads).toEqual([{ highWaterCursor: "42" }]);
+
+    await expect(scheduler.poll()).resolves.toEqual({ connection: "connected" });
+    expect(observedHeads).toEqual([{ highWaterCursor: "42" }, { highWaterCursor: "42" }]);
+
+    await expect(scheduler.poll()).resolves.toEqual({ connection: "connected" });
+    expect(observedHeads).toHaveLength(2);
+  });
+
+  it("records the replay head observed on a non-empty replay page and clears it on stop and snapshot resync", async () => {
+    let mode: "nonEmpty" | "idle" | "resync" = "nonEmpty";
+    const observedHeads: unknown[] = [];
+    const session = {
+      hydrate: async () => undefined,
+      query: async (command: string) => {
+        if (command === "pending_outbox") return { envelopes: [] };
+        if (command === "receive_cursor") return { cursor: "42" };
+        if (command === "sync_progress") return { receivedThrough: "42", processedThrough: "42", waitingForKeys: "0" };
+        if (command === "sync_work_status") return { pendingApply: false };
+        if (command === "snapshot_progress") return { progress: null };
+        return [];
+      },
+      mutate: async (command: string, args: Record<string, unknown>) => {
+        if (command === "_worker_observe_replay_head") observedHeads.push(args);
+        if (command === "begin_snapshot") return { generation: "1", highWater: "42", expectedRecords: "0", receivedRecords: "0", lastCursor: "0" };
+        return { applied: 0, quarantined: 0, drained: 0 };
+      },
+    };
+    const scheduler = new BrowserScheduler(session, {
+      json: async path => {
+        if (path.startsWith("/v1/events")) {
+          if (mode === "resync") {
+            mode = "idle";
+            throw new TransportError("status", 409, "resync_required");
+          }
+          if (mode === "nonEmpty") {
+            mode = "idle";
+            return { events: [{ cursor: "42", envelope: {} }], high_water_cursor: "42", next_after: null };
+          }
+          return { events: [], high_water_cursor: "42", next_after: null };
+        }
+        if (path === "/v1/snapshot") return { high_water_cursor: "42", record_count: "0" };
+        return {};
+      },
+      upload: async () => undefined,
+      download: async () => new Uint8Array(),
+    });
+
+    await scheduler.poll();
+    expect(observedHeads).toEqual([{ highWaterCursor: "42" }]);
+
+    await scheduler.poll();
+    expect(observedHeads).toHaveLength(1);
+
+    scheduler.stop();
+    await scheduler.poll();
+    expect(observedHeads).toHaveLength(2);
+
+    mode = "resync";
+    await scheduler.poll();
+    expect(observedHeads).toHaveLength(3);
+  });
+
+  it("keeps observableStatusKey unchanged for ticking presence ages while changing immediately when a non-gateway peer transitions to non-null revoked_at", async () => {
+    const initialAgeSeconds = 5;
+    const nextAgeSeconds = 25;
+    const postRevokeAgeSeconds = 30;
+    const peerOffsetSeconds = 10;
+    const cursor = "42";
+    let presenceAgeSeconds = initialAgeSeconds;
+    let peerRevokedAt: string | null = null;
+    const session = {
+      hydrate: async () => undefined,
+      query: async (command: string, args: Record<string, unknown>) => {
+        if (command === "pending_outbox") return { envelopes: [] };
+        if (command === "receive_cursor") return { cursor };
+        if (command === "sync_progress") return { receivedThrough: cursor, processedThrough: cursor, waitingForKeys: "0" };
+        if (command === "sync_work_status") return { pendingApply: false };
+        if (command === "_worker_apply_server_context") {
+          return {
+            connection: args.connection,
+            deviceRole: "device",
+            gateways: [
+              {
+                id: "22222222-2222-4222-8222-222222222222",
+                availability: "Delayed",
+                presence: {
+                  state: "seen",
+                  last_seen_age_seconds: presenceAgeSeconds,
+                  lastSeenAgeSeconds: presenceAgeSeconds,
+                },
+              },
+            ],
+          };
+        }
+        return [];
+      },
+      mutate: async () => ({ applied: 0, quarantined: 0, drained: 0 }),
+    };
+    const scheduler = new BrowserScheduler(session, {
+      json: async path => {
+        if (path === "/v1/devices") {
+          return {
+            devices: [
+              {
+                device_id: "11111111-1111-4111-8111-111111111111",
+                role: "device",
+                revoked: false,
+                revoked_at: null,
+                presence: {
+                  state: "connected",
+                  last_seen_age_seconds: presenceAgeSeconds,
+                  lastSeenAgeSeconds: presenceAgeSeconds,
+                },
+              },
+              {
+                device_id: "22222222-2222-4222-8222-222222222222",
+                role: "gateway",
+                revoked: false,
+                revoked_at: null,
+                presence: {
+                  state: "seen",
+                  last_seen_age_seconds: presenceAgeSeconds,
+                  lastSeenAgeSeconds: presenceAgeSeconds,
+                },
+              },
+              {
+                device_id: "33333333-3333-4333-8333-333333333333",
+                role: "device",
+                revoked: false,
+                revoked_at: peerRevokedAt,
+                presence: {
+                  state: "seen",
+                  last_seen_age_seconds: presenceAgeSeconds + peerOffsetSeconds,
+                  lastSeenAgeSeconds: presenceAgeSeconds + peerOffsetSeconds,
+                },
+              },
+            ],
+          };
+        }
+        if (path === "/v1/capabilities") return { capabilities: [] };
+        if (path.startsWith("/v1/events")) return { events: [], high_water_cursor: cursor, next_after: null };
+        return {};
+      },
+      upload: async () => undefined,
+      download: async () => new Uint8Array(),
+    });
+
+    await expect(scheduler.poll()).resolves.toEqual({ connection: "connected" });
+    const baselineMutations = scheduler.mutationCount;
+    const baselineKey = scheduler.observableStatusKey();
+
+    presenceAgeSeconds = nextAgeSeconds;
+    await expect(scheduler.poll()).resolves.toEqual({ connection: "connected" });
+    expect(scheduler.mutationCount).toBe(baselineMutations);
+    expect(scheduler.observableStatusKey()).toBe(baselineKey);
+
+    presenceAgeSeconds = postRevokeAgeSeconds;
+    peerRevokedAt = "2026-12-09T21:00:00Z";
+    await expect(scheduler.poll()).resolves.toEqual({ connection: "connected" });
+    expect(scheduler.mutationCount).toBe(baselineMutations);
+    expect(scheduler.observableStatusKey()).not.toBe(baselineKey);
+  });
+
+  it("changes observableStatusKey when devices transitions between null and an array under connection: error", async () => {
+    const cursor = "42";
+    const badRequestStatus = 400;
+    const serverErrorStatus = 500;
+    let draftSyncFailing = false;
+    let replayFailing = false;
+    const contexts: Record<string, unknown>[] = [];
+    const rosterDevices = [
+      {
+        device_id: "11111111-1111-4111-8111-111111111111",
+        role: "device",
+        revoked: false,
+        revoked_at: null,
+      },
+    ];
+    const session = {
+      hydrate: async () => undefined,
+      query: async (command: string, args: Record<string, unknown>) => {
+        if (command === "_worker_identity_metadata") return { vaultId: "vault-1", deviceId: "11111111-1111-4111-8111-111111111111" };
+        if (command === "key_status") return { activeEpoch: "1", unlockedEpochs: ["1"] };
+        if (command === "compaction_status") return { server_supported: false, server_active: false, backfill_complete: true };
+        if (command === "contact_photo_transfer_state") return { uploads: [], registrations: [], reclaims: [] };
+        if (command === "sync_work_status") return { pendingSeal: false, pendingApply: false, pendingSnapshot: false };
+        if (command === "contact_repair_status") return { repairRequired: false };
+        if (command === "_worker_draft_bootstrap_required") return { required: false };
+        if (command === "_worker_draft_sync_cursor") return { cursor: "1" };
+        if (command === "_worker_draft_review_scan_candidates") return { candidates: [] };
+        if (command === "_worker_draft_pending_pushes") return { pushes: [] };
+        if (command === "_worker_draft_pending_discards") return { draftIds: [] };
+        if (command === "pending_outbox") return { envelopes: [] };
+        if (command === "receive_cursor") return { cursor };
+        if (command === "sync_progress") return { receivedThrough: cursor, processedThrough: cursor, waitingForKeys: "0" };
+        if (command === "_worker_apply_server_context") {
+          contexts.push(args);
+          return { connection: args.connection, deviceRole: "device", gateways: [] };
+        }
+        return [];
+      },
+      mutate: async () => ({ applied: 0, quarantined: 0, drained: 0 }),
+    };
+    const scheduler = new BrowserScheduler(session, {
+      discard: async () => undefined,
+      json: async path => {
+        if (path === "/v1/vault") {
+          return {
+            vault_id: "vault-1",
+            device_id: "11111111-1111-4111-8111-111111111111",
+            key_epoch: 1,
+            profile_fingerprint: "fp-1",
+            public_key_profile: { key_epoch: 1 },
+            encrypted_vault_check_header: btoa("{}"),
+          };
+        }
+        if (path === "/v1/snapshot") return { compaction_supported: false };
+        if (path.startsWith("/v1/drafts?")) {
+          if (draftSyncFailing) throw new TransportError("status", badRequestStatus, "draft_invalid");
+          return { changes: [], next_after: "1", more: false };
+        }
+        if (path.startsWith("/v1/events")) {
+          if (replayFailing) throw new TransportError("status", serverErrorStatus, "internal");
+          return { events: [], high_water_cursor: cursor, next_after: null };
+        }
+        if (path === "/v1/devices") return rosterDevices;
+        if (path === "/v1/capabilities") return [];
+        return {};
+      },
+      upload: async () => undefined,
+      download: async () => new Uint8Array(),
+    });
+
+    await expect(scheduler.poll()).resolves.toEqual({ connection: "connected" });
+    const baselineMutations = scheduler.mutationCount;
+
+    draftSyncFailing = true;
+    await expect(scheduler.poll()).resolves.toEqual({ connection: "error" });
+    expect(contexts.at(-1)).toMatchObject({ connection: "error", devices: rosterDevices });
+    expect(scheduler.mutationCount).toBe(baselineMutations);
+    const errorWithRosterKey = scheduler.observableStatusKey();
+
+    replayFailing = true;
+    await expect(scheduler.poll()).resolves.toEqual({ connection: "error" });
+    expect(contexts.at(-1)).toMatchObject({ connection: "error", devices: null });
+    expect(scheduler.mutationCount).toBe(baselineMutations);
+    const errorWithoutRosterKey = scheduler.observableStatusKey();
+    expect(errorWithoutRosterKey).not.toBe(errorWithRosterKey);
+
+    replayFailing = false;
+    await expect(scheduler.poll()).resolves.toEqual({ connection: "error" });
+    expect(contexts.at(-1)).toMatchObject({ connection: "error", devices: rosterDevices });
+    expect(scheduler.mutationCount).toBe(baselineMutations);
+    const restoredRosterKey = scheduler.observableStatusKey();
+    expect(restoredRosterKey).not.toBe(errorWithoutRosterKey);
+    expect(restoredRosterKey).toBe(errorWithRosterKey);
+  });
+});

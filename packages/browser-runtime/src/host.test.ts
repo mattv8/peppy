@@ -3963,3 +3963,79 @@ describe("send_again host command", () => {
     }
   });
 });
+
+describe("load_state conversationOnly contract", () => {
+  it.each([
+    { conversationOnly: "true" },
+    { conversationOnly: 1 },
+    { conversationOnly: null },
+    { conversationOnly: [] },
+    { conversationOnly: {} },
+    { metadataOnly: "true" },
+    { metadataOnly: 0 },
+  ])("rejects invalid boolean flags %j before querying the session", async invalidArgs => {
+    const session = new FakeSession();
+    const response = await dispatchBrowserRpc(session, { id: 1, command: "load_state", args: invalidArgs });
+    expect(response).toEqual({ id: 1, ok: false, error: { code: "invalid-request", message: "Browser operation failed." } });
+    expect(session.calls).toEqual([]);
+  });
+
+  it("forwards conversationOnly: true to snapshot and contact_snapshot while skipping notification address scanning", async () => {
+    const session = new FakeSession();
+    session.snapshot = {
+      conversations: [{ id: "conversation-1", name: "Aurora", participants: ["+15551234567", "Aurora"] }],
+      draft: { recipientIds: ["+15557654321"], gatewayId: "gateway-1" },
+      notifications: [{ title: "Morgan", target: { sourceDeviceId: "phone-1" } }],
+    };
+
+    await expect(dispatchBrowserRpc(session, {
+      id: 1,
+      command: "load_state",
+      args: { conversationId: "conversation-1", conversationOnly: true },
+    })).resolves.toMatchObject({ id: 1, ok: true });
+
+    expect(session.calls).toEqual([
+      { command: "snapshot", args: { conversationId: "conversation-1", conversationOnly: true }, mutation: false },
+      {
+        command: "contact_snapshot",
+        args: {
+          addresses: [
+            { address: "Aurora" },
+            { address: "+15551234567" },
+            { address: "+15557654321", sourceDeviceId: "gateway-1" },
+          ],
+          conversationOnly: true,
+        },
+        mutation: false,
+      },
+    ]);
+  });
+
+  it("omits conversationOnly when false and retains notification address scanning", async () => {
+    const session = new FakeSession();
+    session.snapshot = {
+      conversations: [{ name: "Aurora", participants: [] }],
+      notifications: [{ title: "Morgan", target: { sourceDeviceId: "phone-1" } }],
+    };
+
+    await expect(dispatchBrowserRpc(session, {
+      id: 2,
+      command: "load_state",
+      args: { conversationId: "conversation-1", conversationOnly: false },
+    })).resolves.toMatchObject({ id: 2, ok: true });
+
+    expect(session.calls).toEqual([
+      { command: "snapshot", args: { conversationId: "conversation-1" }, mutation: false },
+      {
+        command: "contact_snapshot",
+        args: {
+          addresses: [
+            { address: "Aurora" },
+            { address: "Morgan", sourceDeviceId: "phone-1" },
+          ],
+        },
+        mutation: false,
+      },
+    ]);
+  });
+});
