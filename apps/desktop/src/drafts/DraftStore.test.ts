@@ -209,6 +209,48 @@ describe("compose intent", () => {
     expect(persist).not.toHaveBeenCalled();
   });
 
+  it("a flag-only end folded by a redirect during the call keeps the pre-return save path: an attachment added during the call stays a retained copy", async () => {
+    const endReply = deferred<Draft>();
+    const { end } = stubComposeHost({ end: () => endReply.promise });
+    const persist = vi.fn(async (input: DraftInput) => draft({ ...input, revision: "9" }));
+    const store = new DraftStore(persist, events);
+    store.adopt("conversation-one", draft({ id: "draft-one", text: "stored text", recipientIds: [], revision: "1" }));
+    store.adopt("conversation-two", draft({ id: "draft-two", conversationId: "conversation-two", text: "two", recipientIds: [], revision: "1" }));
+    const pending = store.endComposeIntent("conversation-one");
+    await vi.waitFor(() => expect(end).toHaveBeenCalledTimes(1));
+
+    const attached = store.edit("conversation-one", { attachmentIds: ["file-new"] });
+    store.followMerge("conversation-one", "conversation-two");
+    endReply.resolve(draft({ id: "draft-one", conversationId: "conversation-two", text: "stored text", attachmentIds: [], recipientIds: [], revision: "2" }));
+    expect(await pending).toMatchObject({ ok: false, reviewRequired: true, key: "conversation-two" });
+    expect(await attached).toEqual({ ok: true });
+    await drainMicrotasks();
+    expect(persist).not.toHaveBeenCalled();
+    expect(store.get("conversation-two")).toMatchObject({ id: "draft-two", content: { attachmentIds: [] } });
+    expect(store.retainedTexts("conversation-two")).toContain("stored text");
+  });
+
+  it("a begin folded by a redirect during the call keeps the pre-return save path: an attachment added during the call stays a retained copy", async () => {
+    const beginReply = deferred<Draft>();
+    const { begin } = stubComposeHost({ begin: () => beginReply.promise });
+    const persist = vi.fn(async (input: DraftInput) => draft({ ...input, revision: "9" }));
+    const store = new DraftStore(persist, events);
+    store.adopt("conversation-one", draft({ id: "draft-one", text: "stored text", recipientIds: [], revision: "1" }));
+    store.adopt("conversation-two", draft({ id: "draft-two", conversationId: "conversation-two", text: "two", recipientIds: [], revision: "1" }));
+    const pending = store.beginComposeIntent("conversation-one", ["alice"]);
+    await vi.waitFor(() => expect(begin).toHaveBeenCalledTimes(1));
+
+    const attached = store.edit("conversation-one", { attachmentIds: ["file-new"] });
+    store.followMerge("conversation-one", "conversation-two");
+    beginReply.resolve(draft({ id: "draft-one", conversationId: "conversation-two", text: "stored text", attachmentIds: [], recipientIds: ["alice"], revision: "2" }));
+    expect(await pending).toMatchObject({ ok: false, reviewRequired: true, key: "conversation-two" });
+    expect(await attached).toEqual({ ok: true });
+    await drainMicrotasks();
+    expect(persist).not.toHaveBeenCalled();
+    expect(store.get("conversation-two")).toMatchObject({ id: "draft-two", content: { attachmentIds: [] } });
+    expect(store.retainedTexts("conversation-two")).toContain("stored text");
+  });
+
   it("flushes edits before beginning and adopts the returned recipients and revision", async () => {
     const order: string[] = [];
     const persist = vi.fn(async (input: DraftInput) => {

@@ -596,6 +596,8 @@ export class DraftStore {
         return { ok: false, error: "This draft moved before it could be returned. Review it, then close again." };
       if (isDirty(slot) || slot.generation !== before.generation) return this.unsavedOutcome(slot);
       // Nothing is awaited from here to the host call: the origin check, the reservation and the call are one step.
+      // Only a return (a command with a return target) takes the return-specific landing and fold routing; begin and a flag-only end do not.
+      const returning = destination !== undefined;
       const origin = destination ? this.resolve(destination) : undefined;
       if (origin) {
         const refusal = this.returnRefusal(slot, origin);
@@ -605,12 +607,12 @@ export class DraftStore {
       const oldConversationId = slot.conversationId;
       const oldRevision = slot.revision;
       const release = this.reserveReturn(origin);
-      this.returningSlots.add(slot);
+      if (returning) this.returningSlots.add(slot);
       try {
         const draft = await operation();
         if (!draft) return { ok: true };
         if (session !== this.sessionGeneration) return { ok: false, error: DELETED_MESSAGE };
-        if (!this.isCurrent(slot, slot.key, session)) return this.reconcileIntentReply(slot, draft, slot.generation !== before.generation);
+        if (!this.isCurrent(slot, slot.key, session)) return this.reconcileIntentReply(slot, draft, returning && slot.generation !== before.generation);
         // A host event that replaces the source supersedes the reply. A replaced origin does not: the reply lands on it (below).
         if (slot.identity !== before.identity) {
           return { ...this.reviewOutcome(slot), key: slot.key };
