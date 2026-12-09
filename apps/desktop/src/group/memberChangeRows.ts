@@ -31,6 +31,12 @@ const rowChange = (change: MemberChange): MemberRowChange => ({
   ...(change.reason ? { reason: change.reason } : {}),
 });
 
+/** The change a member's row shows: a sending change over older results; otherwise the newest result. */
+function chooseChange(entries: readonly { member: string; change: MemberRowChange }[], member: string): MemberRowChange {
+  const forMember = entries.filter(entry => entry.member === member);
+  return (forMember.find(entry => entry.change.state === "sending") ?? forMember[forMember.length - 1]).change;
+}
+
 /**
  * The member list's rows: pending adds first, in request order, then the roster. A change for a roster
  * member sits on that member's row; a settling add waits as a pending row until the roster has it.
@@ -41,15 +47,14 @@ export function memberRows({ members, memberChanges, settling, refusal }: Member
   // A change now in flight for the member outranks the refusal: the snapshot is the truth.
   const inFlight = (member: string) => memberChanges.some(change => change.member === member && change.state === "sending");
   if (refusal && !inFlight(refusal.member)) entries.push({ member: refusal.member, action: refusal.action, change: { requestId: LOCAL_REFUSAL_ID, action: refusal.action, state: "not_done", detail: refusal.detail } });
-  const pending: MemberRow[] = entries
-    .filter(entry => entry.action === "add" && !onRoster(entry.member))
-    .map(entry => ({ member: entry.member, pending: true, change: entry.change }));
+  // One row per member: several results for one member (a request repeated after a refusal) show as one row, so ids stay unique.
+  const pendingMembers = [...new Set(entries.filter(entry => entry.action === "add" && !onRoster(entry.member)).map(entry => entry.member))];
+  const pending: MemberRow[] = pendingMembers.map(member => ({ member, pending: true, change: chooseChange(entries.filter(entry => entry.action === "add"), member) }));
   const settlingPending: MemberRow[] = settling && settling.action === "add" && !onRoster(settling.member) && !entries.some(entry => entry.member === settling.member)
     ? [{ member: settling.member, pending: true, change: { action: "add", state: "settling" } }]
     : [];
   const roster = members.map((member): MemberRow => {
-    const latest = entries.filter(entry => entry.member === member).pop();
-    if (latest) return { member, pending: false, change: latest.change };
+    if (entries.some(entry => entry.member === member)) return { member, pending: false, change: chooseChange(entries, member) };
     if (settling && settling.action === "remove" && settling.member === member) return { member, pending: false, change: { action: "remove", state: "settling" } };
     return { member, pending: false };
   });

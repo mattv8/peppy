@@ -1200,6 +1200,8 @@ describe("recipient rail close and add people", () => {
   it("shows the header button for an RCS-only group with no participants, and returns focus to it after a close", async () => {
     addGroupConversation({ participants: [] });
     render(<App />);
+    // The details button has its own gate: it is asserted on its own, not through the add-people button.
+    await waitFor(() => expect(document.getElementById("header-group-details")).toBeInTheDocument());
     fireEvent.click(await screen.findByRole("button", { name: "Add people" }));
     await screen.findByLabelText("Recipients");
     expect(bridge.begin_compose_intent).toHaveBeenCalledWith({ conversationId: GROUP_ID, recipientIds: GROUP_MEMBERS });
@@ -1320,6 +1322,20 @@ describe("recipient rail close and add people", () => {
 });
 
 describe("close notices and send reviews", () => {
+  it("drops a refused-close explanation when the rail goes away on the same conversation, without moving anywhere", async () => {
+    host.drafts.set("aurora", draftFor("aurora", ["+12025550100"]));
+    host.composeIntentDraftIds.add("draft-aurora");
+    render(<App />);
+    // The first close is refused; the second succeeds on this same conversation, so the rail goes away here.
+    vi.mocked(bridge.end_compose_intent).mockRejectedValueOnce({ code: "invalid-request", message: "busy" });
+    fireEvent.click(await screen.findByRole("button", { name: "Close recipients panel" }));
+    await waitFor(() => expect(screen.getByText("Can't close yet. Your message is kept. Try again in a moment.")).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "Close recipients panel" }));
+    await waitFor(() => expect(document.getElementById("draft-recipients")).toBeNull());
+    expect(document.querySelector("[data-header-title]")).toHaveTextContent("Aurora");
+    expect(screen.queryByText("Can't close yet. Your message is kept. Try again in a moment.")).toBeNull();
+  });
+
   it("drops a refused-close explanation when the rail goes away while the user is elsewhere", async () => {
     host.drafts.set("aurora", draftFor("aurora", ["+12025550100"]));
     host.composeIntentDraftIds.add("draft-aurora");

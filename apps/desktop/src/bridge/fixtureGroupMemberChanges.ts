@@ -50,15 +50,24 @@ export function settleMemberChange(group: GroupView, requestId: string, outcome:
   group.memberChangeSettling = group.memberChanges.some((entry) => entry.state === "sending");
 }
 
-/** Removes a `not_done` or `unknown` row. */
+/**
+ * Removes a `not_done` or `unknown` row. A `sending` row is refused, as the native dismiss refuses it
+ * (`dismiss_group_member_change`: "request is sending"), and stays.
+ */
 export function dismissMemberChange(group: GroupView, requestId: string): void {
+  if (group.memberChanges.some((entry) => entry.requestId === requestId && entry.state === "sending")) throw new Error("request is sending");
   group.memberChanges = group.memberChanges.filter((entry) => entry.requestId !== requestId);
   group.memberChangeSettling = group.memberChanges.some((entry) => entry.state === "sending");
 }
 
-/** A roster snapshot. Settling ends with the roster it was waiting for, unless another request is still sending. */
+/**
+ * A roster snapshot. An `unknown` change the roster now proves (an add the member is on, a removal they are off)
+ * stops being listed, as the native requester view does (`effective_state` in client-core's group_member_change.rs).
+ * Settling ends with the roster it was waiting for, unless another request is still sending.
+ */
 export function setRoster(group: GroupView, members: string[], memberRevision: string): void {
   group.members = [...members];
   group.memberRevision = memberRevision;
+  group.memberChanges = group.memberChanges.filter((entry) => !(entry.state === "unknown" && (entry.action === "add") === members.includes(entry.member)));
   group.memberChangeSettling = group.memberChanges.some((entry) => entry.state === "sending");
 }
