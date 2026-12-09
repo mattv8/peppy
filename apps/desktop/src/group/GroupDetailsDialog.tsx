@@ -230,19 +230,20 @@ export function GroupDetailsDialog({ group, contactName, toneSeed, onOpenContact
   /** Dismiss: the refused person's own chip goes; focus moves to the control the row leaves behind. */
   const dismiss = (target: MemberChangeRef) => {
     const focus: FocusTarget = target.action === "add" ? { kind: "add" } : { kind: "remove", member: target.member };
-    if (target.requestId === LOCAL_REFUSAL_ID) {
+    // Everything the row stands for goes: a local refusal shown for the member, and every server result the member has.
+    // The row shows one of them, so none may stay hidden behind it.
+    const refusedHere = refusal?.member === target.member;
+    if (refusedHere) {
       // A local refusal is dropped in state, so the focus waits for the render that drops it.
       setRefusal(null);
-      if (target.action === "add") setRecipients(current => current[0] === target.member ? [] : current);
-      pendingFocus.current = focus;
-      return;
+      if (refusal.action === "add") setRecipients(current => current[0] === target.member ? [] : current);
     }
-    // A real dismiss changes nothing here until the snapshot lands, and the row's controls are on the page now.
-    // Every dismissable result for this member goes: the row shows one of them, and none may stay hidden behind it.
+    // A server result changes nothing here until the snapshot lands; the row's controls are on the page now.
     for (const change of memberChanges) {
       if (change.member === target.member && (change.state === "not_done" || change.state === "unknown")) changes?.onDismiss(change.requestId);
     }
-    focusTarget(focus);
+    if (refusedHere) pendingFocus.current = focus;
+    else focusTarget(focus);
   };
 
   const registerIn = (registry: Map<string, HTMLButtonElement>, member: string): RefCallback<HTMLButtonElement> => (element) => {

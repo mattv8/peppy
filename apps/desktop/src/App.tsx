@@ -4593,16 +4593,26 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
         setNotice(outcome.error);
         return;
       }
-      /* The user left for another conversation while the intent was being set: the intent is ended again on the origin, so no session waits there. */
-
-      /* The user left for another conversation while the intent was being set: the intent is ended again on the origin, so no session waits there. */
+      // An abandoned begin ends its intent once, on whichever side of the refresh below the user has left the origin.
+      let intentEnded = false;
+      const endAbandonedIntent = async () => {
+        if (intentEnded) return;
+        intentEnded = true;
+        await store.endComposeIntent(originKey);
+      };
       if (selectedRef.current !== originKey) {
         // The end lands before the refresh: a snapshot taken first would still show the origin's row with its intent.
-        await store.endComposeIntent(originKey);
+        await endAbandonedIntent();
         await refresh().catch(reportRefresh(""));
         return;
       }
-      await refresh(originKey).catch(reportRefresh(""));
+      await refresh().catch(reportRefresh(""));
+      if (selectedRef.current !== originKey) {
+        // The user left while the origin refreshed: the intent ends now, then the conversation they are on is refreshed.
+        await endAbandonedIntent();
+        await refresh().catch(reportRefresh(""));
+        return;
+      }
       /* The user may have moved on, or the app locked, while the intent was being opened: no session opens then. */
       if (!mountedRef.current || selectedRef.current !== originKey || appLockRef.current?.locked || snapshotRef.current?.encryption.state !== "unlocked") return;
       const session = beginComposeSession(originKey);
@@ -4640,8 +4650,6 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     setGroupDetailsFromAdd(fromAdd);
     setGroupDetailsKey(slotKey ?? null);
   };
-  /* A completion for `conversationId` refreshes what is selected now. An explicit refresh of a conversation the user has left would load it over the current one. */
-  const refreshFor = (conversationId: string) => refresh(selectedRef.current === conversationId ? conversationId : undefined);
   /* The roster refresh is awaited before the answer returns, so the dialog's pending state covers the snapshot that carries the change. A rejected call still refreshes, then rethrows. */
   const requestGroupMemberChange = async (conversationId: string, request: MemberChangeRequest): Promise<MemberChangeResult> => {
     try {
@@ -4649,12 +4657,13 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       if (result.accepted) setMemberSettling({ conversationId, member: request.member, action: request.action });
       return result;
     } finally {
-      await refreshFor(conversationId).catch(reportRefresh(""));
+      // A completion refreshes the selection as it is when this refresh starts: a refresh for a conversation the user has left would load it over the current one.
+      await refresh().catch(reportRefresh(""));
     }
   };
   /* A failed dismiss keeps the row and shows nothing: the refresh reports what the snapshot now says. */
-  const dismissGroupMemberChange = (conversationId: string, requestId: string) => {
-    void bridge.dismiss_group_member_change(requestId).catch(() => undefined).then(() => refreshFor(conversationId)).catch(reportRefresh(""));
+  const dismissGroupMemberChange = (requestId: string) => {
+    void bridge.dismiss_group_member_change(requestId).catch(() => undefined).then(() => refresh()).catch(reportRefresh(""));
   };
 
   /* A session never survives a lock: a lock that lands while the intent is being set ends it. */
@@ -4669,7 +4678,8 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
           : undefined;
   /* The details dialog is for one conversation, in the unlocked session: moving to another conversation, re-keying, or locking closes it for good. */
   const groupDetailsOpen = groupDetailsKey !== null && groupDetailsKey === slotKey && Boolean(active?.group) && !addPeopleLocked;
-  useEffect(() => { setGroupDetailsKey(null); }, [slotKey, addPeopleLocked]);
+  // A row that stops being a group, or is re-keyed or locked, takes its dialog with it: a group projection that comes back does not reopen it.
+  useEffect(() => { setGroupDetailsKey(null); }, [slotKey, addPeopleLocked, Boolean(active?.group)]);
   /* The add-people menu belongs to the conversation it opened on, and closes when writes pause. */
   useEffect(() => { setAddMenuOpen(false); }, [active?.id]);
   useEffect(() => { if (addPeopleReason) setAddMenuOpen(false); }, [addPeopleReason?.text]);
@@ -5125,7 +5135,6 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
         return setComposerNotice(current.key, UPDATE_SEND_FAILURE, "warning");
       // A group projection makes the send a group send even when the row carries no MMS participants (an RCS-only group).
       const groupSend = sendContent.recipientIds.length > 1 || (latestConversation?.participants?.length ?? 0) > 1 || Boolean(latestConversation?.group);
-      // The composer's revision: the caller's (a resend after a refusal), else the latest snapshot's.
       // The proof is the revision captured at activation, and only for the conversation it was captured on.
       const expectedMemberRevision = groupSend && current.conversationId === sendConversationId ? sendRevision : undefined;
       // A change to this group that began during the flush holds the send too. The draft is still here: nothing was cleared.
@@ -7338,7 +7347,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
               linkUnhealthy: groupLinkUnhealthy,
               searchContacts: searchRecipientSuggestions,
               onRequest: (request) => requestGroupMemberChange(active.id, request),
-              onDismiss: (requestId) => dismissGroupMemberChange(active.id, requestId),
+              onDismiss: (requestId) => dismissGroupMemberChange(requestId),
             } : undefined}
           />}
           {senderUnblockConfirmation && <SenderUnblockConfirmation
