@@ -14466,12 +14466,17 @@ fn apply_record(
             }
         }
         (EnvelopePurpose::Event, PrivatePayload::GroupMemberChangeCapability { supported }) => {
+            let key_epoch = envelope.key_epoch;
+            let producer_sequence = envelope.producer_sequence.0 as i64;
             conn.execute(
-                "INSERT INTO group_member_change_capabilities(device_id,supported,key_epoch,producer_sequence) VALUES(?,?,?,?) \
-                 ON CONFLICT(device_id) DO UPDATE SET supported=excluded.supported,key_epoch=excluded.key_epoch,producer_sequence=excluded.producer_sequence \
-                 WHERE excluded.key_epoch > group_member_change_capabilities.key_epoch OR \
-                 (excluded.key_epoch = group_member_change_capabilities.key_epoch AND excluded.producer_sequence > group_member_change_capabilities.producer_sequence)",
-                params![producer.to_string(), supported, envelope.key_epoch, envelope.producer_sequence.0 as i64],
+                "INSERT INTO group_member_change_capabilities(device_id,supported,key_epoch,producer_sequence) \
+                 VALUES(?,?,?,?) ON CONFLICT(device_id) DO UPDATE SET \
+                 supported=excluded.supported,key_epoch=excluded.key_epoch, \
+                 producer_sequence=excluded.producer_sequence \
+                 WHERE excluded.key_epoch > group_member_change_capabilities.key_epoch \
+                 OR (excluded.key_epoch = group_member_change_capabilities.key_epoch \
+                 AND excluded.producer_sequence > group_member_change_capabilities.producer_sequence)",
+                params![producer.to_string(), supported, key_epoch, producer_sequence],
             )?;
         }
         (
