@@ -10,6 +10,7 @@ use crate::{
     CommandId, Ctx, Error, GroupCreateRequest, MessagePayload,
     conversation_match::{self, OwnAddressCache, canonical_address, message_recipient_set},
     group_metadata,
+    rcs_group_create::GroupLinkState,
     rcs_mapping::{self, RcsConversationType, RcsLinkState, RcsMappingObservation, RcsSendMode},
     rcs_target::{ConversationCandidateRecord, ConversationCandidateSnapshot},
 };
@@ -152,6 +153,32 @@ pub(crate) fn stored_member_digest(
     Ok(group_mapping(conn, conversation_id)?.and_then(|mapping| {
         (mapping.state == GroupMappingState::Live).then_some(mapping.member_set_digest)
     }))
+}
+
+/// A group conversation the Google Messages link manages. Its roster, not its message history,
+/// says who a message in it goes to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkedGroup {
+    pub members: Vec<String>,
+    pub member_revision: u64,
+    pub state: GroupLinkState,
+}
+
+/// The linked group behind a conversation: a roster of two or more whose link state, local or
+/// synced, is anything but unlinked. `None` for every other conversation.
+pub(crate) fn linked_group(
+    conn: &Connection,
+    conversation_id: ConversationId,
+) -> Result<Option<LinkedGroup>, Error> {
+    let local = crate::rcs_group_create::group_view(conn, conversation_id)?;
+    let view = group_metadata::with_synced_authority(conn, conversation_id, local)?;
+    Ok(view
+        .filter(|view| view.members.len() >= 2 && view.state != GroupLinkState::Unlinked)
+        .map(|view| LinkedGroup {
+            members: view.members,
+            member_revision: view.member_revision,
+            state: view.state,
+        }))
 }
 
 pub(crate) fn roster(
@@ -980,6 +1007,15 @@ pub(crate) fn send_reason(
         .transpose()
 }
 
+/// Where a composer group send is being queued from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GroupSendOrigin {
+    /// Queued on this device now: the reviewed roster and revision are checked here.
+    LocalQueue,
+    /// Already accepted by the draft-sync service: it must still queue, and the gateway decides.
+    AcceptedIntent,
+}
+
 /// Composer-side group fields for a send to `recipients`. A send to two or more other members
 /// with no roster yet writes the roster and its metadata event in the caller's transaction, and
 /// the returned expectation is that new revision. A send to fewer than two other members is not
@@ -990,6 +1026,7 @@ pub(crate) fn prepare_group_send(
     conversation_id: ConversationId,
     recipients: &[String],
     group: &GroupDraftSend,
+    origin: GroupSendOrigin,
     now_ms: i64,
 ) -> Result<Option<GroupSendFields>, Error> {
     let members = group_send_members(conn, recipients)?;
@@ -999,6 +1036,21 @@ pub(crate) fn prepare_group_send(
     let name = group.group_name.as_deref().filter(|name| !name.is_empty());
     if name.is_some_and(|name| name.len() > GROUP_NAME_MAX_BYTES) {
         return Err(Error::InvalidRequest("group name"));
+    }
+    if let Some(linked) = linked_group(conn, conversation_id)? {
+        let reviewed_roster_is_current = members.len() == linked.members.len()
+            && linked.members.iter().all(|member| members.contains(member))
+            && group
+                .expected_member_revision
+                .is_none_or(|expected| expected == linked.member_revision);
+        if origin == GroupSendOrigin::LocalQueue && !reviewed_roster_is_current {
+            return Err(Error::GroupMembersChanged);
+        }
+        // An established group is replied to, never created again.
+        return Ok(Some(GroupSendFields {
+            expected_member_revision: group.expected_member_revision,
+            group_create: None,
+        }));
     }
     let expected_member_revision = if roster_exists(conn, conversation_id)? {
         group.expected_member_revision
@@ -2347,6 +2399,7 @@ mod tests {
             draft.conversation_id,
             &draft.recipients,
             &group_send(Some("Weekend"), None),
+            GroupSendOrigin::LocalQueue,
             NOW,
         )
         .unwrap()
@@ -2366,6 +2419,7 @@ mod tests {
             draft.conversation_id,
             &draft.recipients,
             &group_send(Some("Renamed"), Some(7)),
+            GroupSendOrigin::LocalQueue,
             NOW + 1,
         )
         .unwrap()
@@ -2384,6 +2438,169 @@ mod tests {
             .unwrap(),
             1
         );
+    }
+
+    /// A group of ALEX and SAM linked through a real snapshot ingest.
+    fn linked_group_conversation(gateway: &Gateway) -> ConversationId {
+        gateway
+            .ingest(&snapshot(
+                1,
+                vec![group("g1", &[ALEX, SAM], "Weekend", NOW)],
+            ))
+            .unwrap();
+        gateway.mapping_by_google("g1").unwrap().conversation_id
+    }
+
+    fn prepare_send(
+        gateway: &Gateway,
+        conversation: ConversationId,
+        recipients: &[&str],
+        expected: Option<u64>,
+    ) -> Result<Option<GroupSendFields>, Error> {
+        prepare_send_from(
+            gateway,
+            conversation,
+            recipients,
+            expected,
+            GroupSendOrigin::LocalQueue,
+        )
+    }
+
+    fn prepare_send_from(
+        gateway: &Gateway,
+        conversation: ConversationId,
+        recipients: &[&str],
+        expected: Option<u64>,
+        origin: GroupSendOrigin,
+    ) -> Result<Option<GroupSendFields>, Error> {
+        let recipients = recipients
+            .iter()
+            .map(|recipient| recipient.to_string())
+            .collect::<Vec<_>>();
+        let mut store = gateway.client.lock().unwrap();
+        let (conn, ctx) = store.parts();
+        let tx = conn.transaction().unwrap();
+        prepare_group_send(
+            &tx,
+            &ctx,
+            conversation,
+            &recipients,
+            &group_send(None, expected),
+            origin,
+            NOW,
+        )
+    }
+
+    #[test]
+    fn linked_group_send_is_refused_when_the_revision_or_members_differ() {
+        let gateway = Gateway::open();
+        let conversation = linked_group_conversation(&gateway);
+        let revision = gateway.member_revision(conversation);
+        assert_eq!(
+            prepare_send(&gateway, conversation, &[ALEX, SAM], Some(revision)).unwrap(),
+            Some(GroupSendFields {
+                expected_member_revision: Some(revision),
+                group_create: None,
+            })
+        );
+        for (recipients, expected) in [
+            (&[ALEX, SAM][..], revision + 1),
+            (&[ALEX, LEE][..], revision),
+            (&[ALEX, SAM, LEE][..], revision),
+        ] {
+            assert!(
+                matches!(
+                    prepare_send(&gateway, conversation, recipients, Some(expected)),
+                    Err(Error::GroupMembersChanged)
+                ),
+                "recipients {recipients:?}, revision {expected}"
+            );
+        }
+        // An unreviewed send stays unreviewed: the gateway answers it, the client invents nothing.
+        assert_eq!(
+            prepare_send(&gateway, conversation, &[ALEX, SAM], None).unwrap(),
+            Some(GroupSendFields::default())
+        );
+    }
+
+    #[test]
+    fn peer_without_a_mapping_row_sends_no_create_request_to_a_linked_group() {
+        let gateway = Gateway::open();
+        let conversation = linked_group_conversation(&gateway);
+        let revision = gateway.member_revision(conversation);
+        // Models a device that knows the link only through the synced authority.
+        gateway
+            .client
+            .lock()
+            .unwrap()
+            .conn
+            .execute("DELETE FROM rcs_group_mapping", [])
+            .unwrap();
+        assert_eq!(
+            prepare_send(&gateway, conversation, &[ALEX, SAM], Some(revision)).unwrap(),
+            Some(GroupSendFields {
+                expected_member_revision: Some(revision),
+                group_create: None,
+            })
+        );
+    }
+
+    #[test]
+    fn accepted_linked_group_send_still_queues_with_a_stale_revision() {
+        let gateway = Gateway::open();
+        let conversation = linked_group_conversation(&gateway);
+        let stale = gateway.member_revision(conversation) + 1;
+        assert_eq!(
+            prepare_send_from(
+                &gateway,
+                conversation,
+                &[ALEX, SAM],
+                Some(stale),
+                GroupSendOrigin::AcceptedIntent,
+            )
+            .unwrap(),
+            Some(GroupSendFields {
+                expected_member_revision: Some(stale),
+                group_create: None,
+            })
+        );
+    }
+
+    #[test]
+    fn only_a_roster_of_two_or_more_with_a_link_is_a_linked_group() {
+        let gateway = Gateway::open();
+        let conversation = linked_group_conversation(&gateway);
+        let classify = |conversation| {
+            linked_group(&gateway.client.lock().unwrap().conn, conversation).unwrap()
+        };
+        let linked = classify(conversation).expect("a linked group");
+        assert_eq!(linked.members, [ALEX, SAM]);
+        assert_eq!(
+            linked.member_revision,
+            gateway.member_revision(conversation)
+        );
+        assert_ne!(linked.state, GroupLinkState::Unlinked);
+
+        let set_state = |state: &str| {
+            gateway
+                .client
+                .lock()
+                .unwrap()
+                .conn
+                .execute("UPDATE rcs_group_mapping SET state=?1", [state])
+                .unwrap();
+        };
+        set_state("unlinked");
+        assert_eq!(classify(conversation), None, "a retained unlinked mapping");
+        set_state("withdrawn");
+        assert_eq!(
+            classify(conversation).map(|group| group.state),
+            Some(GroupLinkState::Withdrawn)
+        );
+
+        assert_eq!(classify(gateway.seed_roster(&[ALEX, SAM], None)), None);
+        assert_eq!(classify(gateway.seed_roster(&[ALEX], None)), None);
+        assert_eq!(classify(ConversationId::new()), None);
     }
 
     #[test]

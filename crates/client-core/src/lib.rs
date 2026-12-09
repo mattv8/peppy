@@ -57,7 +57,9 @@ mod gateway_settings;
 mod group_metadata;
 pub use group_metadata::{GroupNotice, GroupNoticeKind};
 use rcs_group::GroupSendFields;
-pub use rcs_group::{GroupDraftSend, GroupIngestReport, GroupProofOutcome, GroupSendAuthority};
+pub use rcs_group::{
+    GroupDraftSend, GroupIngestReport, GroupProofOutcome, GroupSendAuthority, LinkedGroup,
+};
 pub use rcs_group_create::{
     GroupCreateBegin, GroupCreateOutcome, GroupCreatePermit, GroupCreateState, GroupLinkState,
     GroupView,
@@ -2117,6 +2119,15 @@ impl Client {
         let store = self.lock()?;
         let view = rcs_group_create::group_view(&store.conn, conversation_id)?;
         group_metadata::with_synced_authority(&store.conn, conversation_id, view)
+    }
+
+    /// The linked group behind a conversation, whose roster is who a message in it goes to.
+    /// `None` when the conversation is not a group the Google Messages link manages.
+    pub fn linked_group(
+        &self,
+        conversation_id: ConversationId,
+    ) -> Result<Option<LinkedGroup>, Error> {
+        rcs_group::linked_group(&self.lock()?.conn, conversation_id)
     }
 
     /// The definite reason a group send was refused or informed (for example `create_not_rcs`
@@ -4785,6 +4796,13 @@ impl Client {
     /// Returns the recipients used when replying to a stored message.
     pub fn reply_recipients(&self, message_id: MessageId) -> Result<Vec<String>, Error> {
         let message = self.message_by_id(message_id)?.ok_or(Error::NotFound)?;
+        // A message in a linked group names one sender at most; a reply to it is not one-to-one.
+        if self
+            .linked_group(message.payload.record.conversation_id)?
+            .is_some()
+        {
+            return Err(Error::InvalidRequest("group reply"));
+        }
         match (message.payload.transport, message.payload.direction) {
             (_, Direction::Outgoing) => Ok(message.payload.recipients),
             (Transport::Mms, Direction::Incoming) => {
@@ -4883,6 +4901,11 @@ impl Client {
                 draft.conversation_id,
                 &draft.recipients,
                 group,
+                if is_local_queue && preset_command_id.is_none() {
+                    rcs_group::GroupSendOrigin::LocalQueue
+                } else {
+                    rcs_group::GroupSendOrigin::AcceptedIntent
+                },
                 notifications::now_ms(),
             )?,
             _ => None,
@@ -19004,7 +19027,9 @@ fn conversation_for_compose_recipients(
     source_conversation: ConversationId,
     region: &str,
 ) -> Result<Option<ConversationId>, Error> {
-    if let Some(conversation) = conversation_match::conversation_for_recipients(conn, recipients)?
+    let rostered = conversation_match::RosteredConversations::load(conn, region)?;
+    if let Some(conversation) =
+        conversation_match::conversation_for_recipients_among(conn, recipients, region, &rostered)?
         && conversation != source_conversation
     {
         return Ok(Some(conversation));
@@ -19016,6 +19041,13 @@ fn conversation_for_compose_recipients(
     let drafts = statement.query_map(params![source_conversation.to_string()], compose_row)?;
     for draft in drafts {
         let draft = decode_compose_row(draft?)?;
+        // A draft in a linked group may hold a guessed recipient; only the roster addresses it.
+        if rostered
+            .get(&draft.conversation_id.to_string())
+            .is_some_and(|group| group.is_linked() && !group.is_addressed_by(&expected))
+        {
+            continue;
+        }
         if conversation_match::recipient_set(&draft.recipients, Some(region)) == expected {
             return Ok(Some(draft.conversation_id));
         }

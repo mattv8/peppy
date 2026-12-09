@@ -1,7 +1,9 @@
-use crate::{ConversationId, Direction, Error, MessagePayload, Transport};
+use crate::{
+    ConversationId, Direction, Error, MessagePayload, Transport, rcs_group_create::GroupLinkState,
+};
 use phonenumber::{Mode, country, parse};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::str::FromStr;
 
 pub(crate) fn canonical_address(address: &str, region: Option<&str>) -> String {
@@ -132,12 +134,81 @@ pub(crate) fn cached_own_address(
     Ok(own)
 }
 
+/// A conversation with a roster of two or more. Its newest message does not say who is in it.
+pub(crate) struct RosteredConversation {
+    roster: BTreeSet<String>,
+    link: Option<GroupLinkState>,
+}
+
+impl RosteredConversation {
+    /// The Google Messages link manages this group, in any state including withdrawn.
+    pub(crate) fn is_linked(&self) -> bool {
+        self.link.is_some()
+    }
+
+    /// A linked group that can still be written to is addressed by exactly its roster.
+    pub(crate) fn is_addressed_by(&self, recipients: &BTreeSet<String>) -> bool {
+        self.link
+            .is_some_and(|state| state != GroupLinkState::Withdrawn)
+            && self.roster == *recipients
+    }
+}
+
+/// Every roster-bearing conversation, loaded once for one match.
+pub(crate) struct RosteredConversations(HashMap<String, RosteredConversation>);
+
+impl RosteredConversations {
+    pub(crate) fn load(conn: &Connection, region: &str) -> Result<Self, Error> {
+        let mut statement = conn.prepare(
+            "SELECT conversation_id FROM conversation_group_members GROUP BY conversation_id HAVING COUNT(*) >= 2",
+        )?;
+        let ids = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut conversations = HashMap::with_capacity(ids.len());
+        for id in ids {
+            let conversation_id: ConversationId = crate::parse(&id)?;
+            let members = crate::rcs_group::roster(conn, conversation_id)?
+                .into_iter()
+                .collect::<Vec<_>>();
+            let link =
+                crate::rcs_group::linked_group(conn, conversation_id)?.map(|group| group.state);
+            conversations.insert(
+                id,
+                RosteredConversation {
+                    roster: recipient_set(&members, Some(region)),
+                    link,
+                },
+            );
+        }
+        Ok(Self(conversations))
+    }
+
+    pub(crate) fn get(&self, conversation_id: &str) -> Option<&RosteredConversation> {
+        self.0.get(conversation_id)
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn conversation_for_recipients(
     conn: &Connection,
     recipients: &[String],
 ) -> Result<Option<ConversationId>, Error> {
     let region = identity_region(conn)?;
-    let expected = recipient_set(recipients, Some(&region));
+    let rostered = RosteredConversations::load(conn, &region)?;
+    conversation_for_recipients_among(conn, recipients, &region, &rostered)
+}
+
+/// The newest conversation `recipients` address. A linked group that can be written to matches
+/// its roster and nothing else; any other roster-bearing conversation is never matched through a
+/// link-stored newest message, which names one sender at most.
+pub(crate) fn conversation_for_recipients_among(
+    conn: &Connection,
+    recipients: &[String],
+    region: &str,
+    rostered: &RosteredConversations,
+) -> Result<Option<ConversationId>, Error> {
+    let expected = recipient_set(recipients, Some(region));
     if expected.is_empty() {
         return Ok(None);
     }
@@ -151,8 +222,16 @@ pub(crate) fn conversation_for_recipients(
     for row in rows {
         let (conversation_id, payload) = row?;
         let payload: MessagePayload = crate::decode(payload.as_bytes())?;
+        if let Some(group) = rostered.get(&conversation_id) {
+            if group.is_addressed_by(&expected) {
+                return crate::parse(&conversation_id).map(Some);
+            }
+            if group.is_linked() || payload.transport == Transport::Rcs {
+                continue;
+            }
+        }
         let Some(participants) =
-            message_recipient_set(conn, &payload, Some(&region), &mut own_addresses)?
+            message_recipient_set(conn, &payload, Some(region), &mut own_addresses)?
         else {
             continue;
         };

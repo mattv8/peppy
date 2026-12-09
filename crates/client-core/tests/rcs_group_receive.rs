@@ -620,6 +620,104 @@ fn outgoing_mirrored_group_echo_order_preserves_existing_risk() {
     }
 }
 
+/// A linked group of ALEX and SAM whose newest message is a link row from ALEX.
+fn linked_group_after_a_link_message()
+-> (tempfile::TempDir, Client, ClientConfig, RcsReceiveContext) {
+    let (directory, client, config, context) = linked_group(&[ALEX, SAM]);
+    let outcome = client
+        .ingest_rcs_receive_observation(
+            context.conversation_id,
+            context.ownership_generation,
+            incoming(&"a".repeat(36), "hello"),
+            Some(RcsGroupSender::Address(ALEX.into())),
+            RcsObservationProvenance::Live,
+        )
+        .unwrap();
+    assert_eq!(outcome, RcsReceiveOutcome::Inserted);
+    (directory, client, config, context)
+}
+
+fn new_message_to(client: &Client, recipients: &[&str]) -> ComposeDraft {
+    client
+        .save_new_compose_draft(ComposeDraftUpdate {
+            text: "hi".into(),
+            recipients: recipients.iter().map(|r| r.to_string()).collect(),
+            ..Default::default()
+        })
+        .unwrap()
+}
+
+#[test]
+fn new_message_to_the_last_sender_is_not_filed_into_the_group() {
+    let (_directory, client, _config, context) = linked_group_after_a_link_message();
+    let private = new_message_to(&client, &[ALEX]);
+    assert_ne!(private.conversation_id, context.conversation_id);
+}
+
+#[test]
+fn new_message_to_the_last_sender_ignores_a_stale_draft_in_the_group() {
+    let (_directory, client, _config, context) = linked_group_after_a_link_message();
+    // An earlier reply left one guessed recipient on the group's own draft.
+    let reply = client
+        .create_compose_draft(Some(context.conversation_id))
+        .unwrap();
+    let stale = client
+        .save_compose_draft(
+            reply.draft_id,
+            reply.revision,
+            ComposeDraftUpdate {
+                recipients: vec![ALEX.into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(stale.conversation_id, context.conversation_id);
+    let private = new_message_to(&client, &[ALEX]);
+    assert_ne!(private.conversation_id, context.conversation_id);
+}
+
+#[test]
+fn new_message_to_the_whole_roster_is_filed_into_the_linked_group() {
+    let (_directory, client, _config, context) = linked_group_after_a_link_message();
+    let group_message = new_message_to(&client, &[SAM, ALEX]);
+    assert_eq!(group_message.conversation_id, context.conversation_id);
+}
+
+#[test]
+fn new_message_to_the_roster_of_a_withdrawn_group_starts_elsewhere() {
+    let (_directory, client, config, context) = linked_group_after_a_link_message();
+    sqlcipher(&config.database_path)
+        .execute("UPDATE rcs_group_mapping SET state='withdrawn'", [])
+        .unwrap();
+    let after_withdrawal = new_message_to(&client, &[SAM, ALEX]);
+    assert_ne!(after_withdrawal.conversation_id, context.conversation_id);
+}
+
+#[test]
+fn reply_recipients_refuses_a_linked_group_message() {
+    let (_directory, client, _config, context) = linked_group(&[ALEX, SAM]);
+    let outcome = client
+        .ingest_rcs_receive_observation(
+            context.conversation_id,
+            context.ownership_generation,
+            incoming(&"a".repeat(36), "hello"),
+            Some(RcsGroupSender::Address(ALEX.into())),
+            RcsObservationProvenance::Live,
+        )
+        .unwrap();
+    assert_eq!(outcome, RcsReceiveOutcome::Inserted);
+    let message = client
+        .messages(context.conversation_id)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(message.payload.sender_address.as_deref(), Some(ALEX));
+    assert!(matches!(
+        client.reply_recipients(message.payload.record.message_id),
+        Err(peppy_client_core::Error::InvalidRequest("group reply"))
+    ));
+}
+
 #[test]
 fn live_group_resolves_a_receive_context_and_joins_history_recovery() {
     let (_directory, client, _config, context) = linked_group(&[ALEX, SAM]);
