@@ -239,15 +239,13 @@ async fn returned_source_composer_loses_scope_before_its_window_closes() {
         .get(&source_label)
         .is_none());
     for conversation in [&fork, &origin] {
-        assert!(
-            crate::effective_composer_conversation(
-                &state,
-                &source_label,
-                &session,
-                Some(conversation),
-            )
-            .is_err()
-        );
+        assert!(crate::effective_composer_conversation(
+            &state,
+            &source_label,
+            &session,
+            Some(conversation),
+        )
+        .is_err());
     }
     let scoped_end = crate::end_compose_intent_for_window(
         &state,
