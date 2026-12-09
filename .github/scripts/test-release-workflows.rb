@@ -596,7 +596,7 @@ assert.call(play_call.fetch('needs').sort == %w[prepare publish-android signing]
 assert.call(play_call.fetch('uses') == './.github/workflows/play-publish.yml', 'Play must use the verified publisher')
 assert.call(play_call.fetch('permissions') == { 'contents' => 'read', 'attestations' => 'read' }, 'Play call must grant read-only permissions')
 assert.call(play_call.fetch('secrets') == { 'PLAY_SERVICE_ACCOUNT_JSON' => '${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}' }, 'Play call must pass only the Play environment credential by name')
-assert.call(play_call.fetch('with') == { 'release_tag' => 'android-v${{ needs.prepare.outputs.android_version }}', 'track' => 'internal' }, 'Play must publish the prepared Android tag to internal')
+assert.call(play_call.fetch('with') == { 'release_tag' => 'android-v${{ needs.prepare.outputs.android_version }}', 'track' => 'alpha' }, 'Play must publish the prepared Android tag to alpha')
 play_context = {
   event: 'push', ref: 'refs/heads/production', cancelled: false, implicit_success: false,
   results: { 'prepare' => 'success', 'signing' => 'success', 'publish-android' => 'success' },
@@ -636,7 +636,7 @@ Dir.mktmpdir('peppy-play-plan') do |fixture|
     output = File.join(fixture, track)
     _, _, status = Open3.capture3({ 'RELEASE_TAG' => 'android-v1.2.3', 'TRACK' => track, 'GITHUB_OUTPUT' => output }, 'bash', '-e', '-c', play_plan)
     assert.call(status.success? == (track != 'invalid'), "Play must validate track #{track}")
-    assert.call(File.read(output).include?("status=#{track == 'alpha' ? 'draft' : 'completed'}\n"), "Play track #{track} status changed") if status.success?
+    assert.call(File.read(output).include?("status=completed\n"), "Play track #{track} status changed") if status.success?
   end
 end
 verify_play = play_steps.find { |step| step['name'] == 'Download and verify the release AAB' }.fetch('run')
