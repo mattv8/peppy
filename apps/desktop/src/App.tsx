@@ -4594,11 +4594,8 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
         return;
       }
       // An abandoned begin ends its intent once, on whichever side of the refresh below the user has left the origin.
-      let intentEnded = false;
       const endAbandonedIntent = async () => {
-        if (intentEnded) return;
-        intentEnded = true;
-        await store.endComposeIntent(originKey);
+        if (outcome.identity !== undefined) await store.endComposeIntent(originKey, undefined, outcome.identity);
       };
       if (selectedRef.current !== originKey) {
         // The end lands before the refresh: a snapshot taken first would still show the origin's row with its intent.
@@ -4663,7 +4660,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   };
   /* A failed dismiss keeps the row and shows nothing: the refresh reports what the snapshot now says. */
   const dismissGroupMemberChange = (requestId: string) => {
-    void bridge.dismiss_group_member_change(requestId).catch(() => undefined).then(() => refresh()).catch(reportRefresh(""));
+    return bridge.dismiss_group_member_change(requestId).catch(() => undefined).then(() => refresh()).catch(reportRefresh(""));
   };
 
   /* A session never survives a lock: a lock that lands while the intent is being set ends it. */

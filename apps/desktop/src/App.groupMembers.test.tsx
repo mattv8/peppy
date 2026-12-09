@@ -835,6 +835,27 @@ describe("correction round: begin, queue, projection and rows", () => {
     expect(vi.mocked(bridge.end_compose_intent).mock.calls.filter(([input]) => input.conversationId === GROUP)).toHaveLength(1);
   });
 
+  it("does not end a replacement draft when leaving during the begin refresh", async () => {
+    seedGroup();
+    render(<App />);
+    const begin: { release?: () => void } = {};
+    vi.mocked(bridge.begin_compose_intent).mockImplementationOnce((input) => new Promise((resolve) => { begin.release = () => resolve(host.beginComposeIntent(input) as never); }));
+    fireEvent.click(await headerAddButton());
+    fireEvent.click(document.querySelector('[data-add-people-action="new-group"]')!);
+    await waitFor(() => expect(begin.release).toBeDefined());
+    const hold = holdNextLoad(GROUP);
+    act(() => begin.release!());
+    await waitFor(() => expect(hold.release).toBeDefined());
+    const replacement = { ...host.drafts.get(GROUP)!, id: "replacement-draft", text: "replacement", recipientIds: [NEW], revision: "1" };
+    host.drafts.set(GROUP, replacement);
+    act(() => listeners.drafts?.(replacement));
+    fireEvent.click(screen.getByRole("button", { name: /^River/ }));
+    await act(async () => hold.release!());
+    await waitFor(() => expect(screen.getByText("Hello from River")).toBeInTheDocument());
+    expect(vi.mocked(bridge.end_compose_intent).mock.calls.some(([input]) => input.id === replacement.id)).toBe(false);
+    expect(host.drafts.get(GROUP)).toEqual(replacement);
+  });
+
   it("refreshes the conversation the user is on when a completion queued during a refresh starts", async () => {
     seedGroup();
     render(<App />);
@@ -852,10 +873,22 @@ describe("correction round: begin, queue, projection and rows", () => {
     fireEvent.click(document.getElementById("group-member-remove-confirm")!);
     await waitFor(() => expect(release.fn).toBeDefined());
     fireEvent.click(document.getElementById("group-details-close")!);
-    fireEvent.click(screen.getByRole("button", { name: /^River/ }));
     await act(async () => release.fn!());
+    vi.spyOn(bridge, "search_local").mockImplementation(async ({ query }) => ({
+      query, items: [{ kind: "message", conversationId: "river", messageId: "m-river", title: "River", snippet: "Hello from River", timestamp: "now" }],
+      indexState: "ready", hasMore: { conversation: false, message: false, contact: false },
+    }));
+    vi.spyOn(bridge, "load_message_window").mockResolvedValue({
+      conversationId: "river", messages: host.conversations.find(c => c.id === "river")!.messages, hasOlder: false, hasNewer: false,
+    });
+    fireEvent.change(screen.getByRole("combobox", { name: "Search Peppy" }), { target: { value: "river" } });
+    await waitFor(() => expect(document.querySelector('[data-search-hit="message-river-m-river"]')).toBeInTheDocument());
+    fireEvent.click(document.querySelector<HTMLElement>('[data-search-hit="message-river-m-river"]')!);
+    await waitFor(() => expect(bridge.load_message_window).toHaveBeenCalledWith({ direction: "around", conversationId: "river", messageId: "m-river" }));
+    vi.mocked(bridge.load_state).mockClear();
     await act(async () => hold.release!());
-    await waitFor(() => expect(screen.getByText("Hello from River")).toBeInTheDocument());
+    await waitFor(() => expect(bridge.load_state).toHaveBeenCalledWith("river", undefined, expect.anything()));
+    expect(vi.mocked(bridge.load_state).mock.calls.some(([id]) => id === GROUP)).toBe(false);
   });
 
   it("does not reopen the details when the selected row loses its group projection and gets it back", async () => {
@@ -873,8 +906,11 @@ describe("correction round: begin, queue, projection and rows", () => {
     expect(document.getElementById("group-details-dialog")).toBeNull();
   });
 
-  it("dismisses the older server results for a member when the row showing a local refusal is dismissed", async () => {
-    seedGroup({ memberChanges: [{ requestId: "r-old", action: "add", member: NEW, state: "not_done", reason: "busy" }] });
+  it("holds the local refusal until older server results are dismissed and refreshed", async () => {
+    seedGroup({ memberChanges: [
+      { requestId: "r-old", action: "add", member: NEW, state: "not_done", reason: "busy" },
+      { requestId: "r-unknown", action: "add", member: NEW, state: "unknown" },
+    ] });
     render(<App />);
     await openDetails();
     vi.mocked(bridge.request_group_member_change).mockResolvedValueOnce({ accepted: false, reason: "rejected" });
@@ -882,9 +918,53 @@ describe("correction round: begin, queue, projection and rows", () => {
     fireEvent.keyDown(addForm(), { key: "Enter" });
     await waitFor(() => expect(document.querySelector('[data-member-change-dismiss="local-refusal"]')).toBeInTheDocument());
     expect(document.querySelectorAll(`[id="group-member-pending-${NEW}"]`)).toHaveLength(1);
-    fireEvent.click(document.querySelector<HTMLButtonElement>('[data-member-change-dismiss="local-refusal"]')!);
+    const held = new Map<string, () => void>();
+    vi.mocked(bridge.dismiss_group_member_change).mockImplementation((id) => new Promise((resolve) => {
+      held.set(id, () => { host.dismissGroupMemberChange(id); resolve(); });
+    }));
+    const dismiss = document.querySelector<HTMLButtonElement>('[data-member-change-dismiss="local-refusal"]')!;
+    act(() => dismiss.focus());
+    fireEvent.click(dismiss);
     await waitFor(() => expect(bridge.dismiss_group_member_change).toHaveBeenCalledWith("r-old"));
+    expect(bridge.dismiss_group_member_change).toHaveBeenCalledWith("r-unknown");
+    expect(dismiss).toHaveAttribute("aria-disabled", "true");
+    expect(dismiss).toHaveFocus();
+    expect(document.querySelector('[data-member-change-dismiss="r-old"]')).toBeNull();
+    fireEvent.click(dismiss);
+    expect(bridge.dismiss_group_member_change).toHaveBeenCalledTimes(2);
+    await act(async () => held.get("r-old")!());
+    expect(dismiss).toHaveAttribute("aria-disabled", "true");
+    expect(document.querySelector('[data-member-change-dismiss="r-unknown"]')).toBeNull();
+    await act(async () => held.get("r-unknown")!());
     await waitFor(() => expect(document.getElementById(`group-member-pending-${NEW}`)).toBeNull());
+    expect(addInput()).toHaveFocus();
+  });
+
+  it("does not move focus after a pending dismissal's dialog closes", async () => {
+    seedGroup({ memberChanges: [{ requestId: "r-old", action: "add", member: NEW, state: "unknown" }] });
+    render(<App />);
+    await openDetails();
+    vi.mocked(bridge.request_group_member_change).mockResolvedValueOnce({ accepted: false, reason: "rejected" });
+    commitAddress(NEW);
+    fireEvent.keyDown(addForm(), { key: "Enter" });
+    const dismiss = await waitFor(() => {
+      const button = document.querySelector<HTMLButtonElement>('[data-member-change-dismiss="local-refusal"]');
+      expect(button).toBeInTheDocument();
+      return button!;
+    });
+    const held: { release?: () => void } = {};
+    vi.mocked(bridge.dismiss_group_member_change).mockImplementationOnce(id => new Promise(resolve => {
+      held.release = () => { host.dismissGroupMemberChange(id); resolve(); };
+    }));
+    fireEvent.click(dismiss);
+    await waitFor(() => expect(held.release).toBeDefined());
+    fireEvent.click(document.getElementById("group-details-close")!);
+    const river = screen.getByRole("button", { name: /^River/ });
+    fireEvent.click(river);
+    act(() => river.focus());
+    await act(async () => held.release!());
+    await waitFor(() => expect(screen.getByText("Hello from River")).toBeInTheDocument());
+    expect(river).toHaveFocus();
   });
 });
 

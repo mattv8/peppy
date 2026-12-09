@@ -42,6 +42,21 @@ describe("compose intent", () => {
     vi.restoreAllMocks();
   });
 
+  it("ends only the expected draft identity", async () => {
+    const { end } = stubComposeHost({ end: async () => draft({ id: "replacement", revision: "2" }) });
+    const store = new DraftStore(async () => draft(), events);
+    store.adopt("conversation-one", draft({ id: "original" }));
+    const original = store.get("conversation-one")!.identity;
+    store.adopt("conversation-one", draft({ id: "replacement" }));
+    const replacement = store.get("conversation-one")!.identity;
+
+    expect(await store.endComposeIntent("conversation-one", undefined, original)).toEqual({ ok: true });
+    expect(end).not.toHaveBeenCalled();
+    expect(await store.endComposeIntent("conversation-one", undefined, replacement)).toEqual({ ok: true });
+    expect(end).toHaveBeenCalledOnce();
+    expect(end).toHaveBeenCalledWith(expect.objectContaining({ id: "replacement" }));
+  });
+
   it("keeps authoritative recipients and route when text is edited during begin", async () => {
     let finish!: (draft: Draft) => void;
     const begin = vi.fn(() => new Promise<Draft>(resolve => { finish = resolve; }));
@@ -265,7 +280,7 @@ describe("compose intent", () => {
     const store = new DraftStore(persist, events);
     store.adopt("conversation-one", draft());
     void store.edit("conversation-one", { text: "edited" });
-    expect(await store.beginComposeIntent("conversation-one", ["alice"])).toEqual({ ok: true });
+    expect(await store.beginComposeIntent("conversation-one", ["alice"])).toMatchObject({ ok: true });
     expect(order).toEqual(["save", "begin"]);
     expect(store.get("conversation-one")).toMatchObject({ revision: "3", content: { text: "edited", recipientIds: ["alice"] } });
   });
@@ -436,7 +451,7 @@ describe("compose intent", () => {
     store.applyAuthoritative(draft({ revision: "2", recipientIds: ["alice"] }));
     finish(draft({ revision: "2", recipientIds: ["alice"] }));
 
-    expect(await pending).toEqual({ ok: true });
+    expect(await pending).toMatchObject({ ok: true });
     expect(store.get("conversation-one")).toMatchObject({ revision: "2", content: { recipientIds: ["alice"] } });
   });
 
@@ -2780,7 +2795,7 @@ describe("intent replies and returns", () => {
     const store = new DraftStore(async (input: DraftInput) => draft(input), events);
     store.adopt("conversation-one", draft({ id: "draft-a", revision: "1", recipientIds: [] }));
 
-    expect(await store.beginComposeIntent("conversation-one", ["alice"])).toEqual({ ok: true });
+    expect(await store.beginComposeIntent("conversation-one", ["alice"])).toMatchObject({ ok: true });
     store.applyAuthoritative(draft({ id: "draft-x", revision: "3", recipientIds: ["bob"] }));
 
     expect(store.get("conversation-one")).toMatchObject({ id: "draft-x", revision: "3", content: { recipientIds: ["bob"] } });
@@ -2869,7 +2884,7 @@ describe("intent replies and returns", () => {
     const store = new DraftStore(async (input: DraftInput) => draft(input), events);
     store.adopt("conversation-one", draft({ id: "draft-a", revision: "1", recipientIds: [] }));
 
-    expect(await store.beginComposeIntent("conversation-one", ["alice"])).toEqual({ ok: true });
+    expect(await store.beginComposeIntent("conversation-one", ["alice"])).toMatchObject({ ok: true });
     expect(store.get("conversation-one")).toMatchObject({ id: "draft-x", revision: "2", content: { recipientIds: ["alice"] } });
   });
 
