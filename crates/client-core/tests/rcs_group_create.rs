@@ -384,6 +384,14 @@ fn reviewed_send(fixture: &Fixture, conversation: ConversationId) -> CommandId {
         .unwrap()
         .unwrap()
         .member_revision;
+    reviewed_send_with_revision(fixture, conversation, revision)
+}
+
+fn reviewed_send_with_revision(
+    fixture: &Fixture,
+    conversation: ConversationId,
+    revision: u64,
+) -> CommandId {
     let update = ComposeDraftUpdate {
         group_name: None,
         text: "reviewed".into(),
@@ -505,6 +513,9 @@ fn create_only_device_preserves_replayed_withdrawal() {
     let fixture = fixture(true);
     accept_carrier_route(&fixture);
     let (conversation, create_command) = group_send(&fixture, &[ALEX, SAM], false);
+    // Queue a reviewed send before the withdrawal reaches the sender so the create-only
+    // device must refuse both commands on its own side once the synced withdrawal arrives.
+    let reviewed = reviewed_send_with_revision(&fixture, conversation, 1);
     let owner_config = config(
         &fixture._directory,
         "create-withdrawn-owner",
@@ -539,7 +550,6 @@ fn create_only_device_preserves_replayed_withdrawal() {
         server.sync(&fixture.sender);
         server.sync(&fixture.client);
     }
-    let reviewed = reviewed_send(&fixture, conversation);
     let db = sqlcipher(&fixture.config.database_path);
     // The legacy request helper records command metadata, not a local create-state row.
     db.execute(
