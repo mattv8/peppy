@@ -24160,7 +24160,7 @@ mod tests {
             .unwrap();
         set_meta(&store.conn, "decoder_revision:1", "16").unwrap();
         let (conn, ctx) = store.parts();
-        assert!(!decoder_recovery_needs_applied(Some("16")));
+        assert_eq!(decoder_revision_needs_applied(17), Some(false));
         recover_epoch_page(conn, &ctx, 1, 10).unwrap();
         let states: Vec<(String, i64)> = conn
             .prepare("SELECT status,historical FROM journal ORDER BY cursor")

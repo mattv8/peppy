@@ -157,7 +157,7 @@ Battery and scheduling:
 Compatibility:
 
 - Four new `PrivatePayload` kinds: `phone_rules_capability`, `phone_rule_set`, `phone_rule_state` and `phone_rule_match`. They use Event purpose.
-- No `DECODER_REVISION` bump; it remains `17`. A device that updates later relies on the 24-hour republish. Desktops write a rule set only for a gateway whose capability they hold.
+- Phone rules did not bump `DECODER_REVISION`. A device that updates later relies on the 24-hour republish. Desktops write a rule set only for a gateway whose capability they hold.
 - Status and outcome values are plain strings, and the rule set is untyped JSON on the wire.
 - No compaction keys yet. Volume is bounded at the source: a state record only on change or at the 24-hour floor, and at most 200 match records for each (plugin, writer) per UTC day. Each (gateway, plugin, writer) keeps its newest 500 match records. These records stay in the vault's replay and snapshot set.
 
