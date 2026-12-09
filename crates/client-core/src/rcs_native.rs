@@ -37,7 +37,7 @@ pub(crate) fn pending_commands(
 }
 
 /// The upload coordinator must not infer media work from the text candidate list. Only commands
-/// with a materialized, nonterminal media ledger row are returned.
+/// with a materialized, nonterminal media ledger row or an eligible pending caption are returned.
 pub(crate) fn pending_media_commands(
     conn: &Connection,
     active_epoch: Option<u32>,
@@ -185,7 +185,9 @@ fn candidate(
                 .map(|pending| (pending.message, Some(pending.subscription_id)))
         }
         CandidateKind::Media => {
-            if crate::rcs_media::next_attachment(conn, command_id)?.is_none() {
+            if crate::rcs_media::next_attachment(conn, command_id)?.is_none()
+                && !crate::rcs_media::has_pending_caption(conn, command_id)?
+            {
                 return Ok(None);
             }
             crate::unattempted_rcs_media_message(conn, Some(active_epoch), command_id)
@@ -436,13 +438,22 @@ pub enum NativeRcsPreparationTarget {
     Group(GroupSendAuthority),
 }
 
+/// What kind of native RCS commit a `NativeRcsPreparation` represents.
+pub(crate) enum NativeRcsPreparationPayload {
+    Text,
+    Media {
+        attachment_index: u32,
+        media: NativeRcsMedia,
+    },
+    MediaCaption,
+}
+
 /// Core-owned native RCS preparation that retains the stored authority it was captured from.
 pub struct NativeRcsPreparation {
     command_id: CommandId,
     request: NativeRcsPrepareRequest,
     target: NativeRcsPreparationTarget,
-    media: Option<NativeRcsMedia>,
-    attachment_index: Option<u32>,
+    payload: NativeRcsPreparationPayload,
 }
 
 impl NativeRcsPreparation {
@@ -456,8 +467,7 @@ impl NativeRcsPreparation {
             command_id,
             request,
             target: NativeRcsPreparationTarget::OneToOne(mapping),
-            media: None,
-            attachment_index: None,
+            payload: NativeRcsPreparationPayload::Text,
         }
     }
 
@@ -472,14 +482,20 @@ impl NativeRcsPreparation {
             command_id,
             request,
             target: NativeRcsPreparationTarget::Group(authority),
-            media: None,
-            attachment_index: None,
+            payload: NativeRcsPreparationPayload::Text,
         }
     }
 
     pub(crate) fn with_media(mut self, attachment_index: u32, media: NativeRcsMedia) -> Self {
-        self.media = Some(media);
-        self.attachment_index = Some(attachment_index);
+        self.payload = NativeRcsPreparationPayload::Media {
+            attachment_index,
+            media,
+        };
+        self
+    }
+
+    pub(crate) fn with_media_caption(mut self) -> Self {
+        self.payload = NativeRcsPreparationPayload::MediaCaption;
         self
     }
 
@@ -513,13 +529,9 @@ impl NativeRcsPreparation {
     ) -> (
         CommandId,
         NativeRcsPreparationTarget,
-        Option<(u32, NativeRcsMedia)>,
+        NativeRcsPreparationPayload,
     ) {
-        (
-            self.command_id,
-            self.target,
-            self.attachment_index.zip(self.media),
-        )
+        (self.command_id, self.target, self.payload)
     }
 }
 

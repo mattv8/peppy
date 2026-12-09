@@ -2190,3 +2190,295 @@ fn abandoned_admissions_can_be_reacquired_after_reopen() {
         ReceiveDownloadAdmission::Held { .. }
     ));
 }
+
+#[test]
+fn import_rcs_media_download_accepts_mismatched_thumbnail_size_and_rejects_zero_or_oversized() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let gateway_config = config(&directory, "thumb-gateway", &vault);
+    let desktop_config = config(&directory, "thumb-desktop", &vault);
+    let gateway = unlocked(&gateway_config, &vault);
+    let desktop = unlocked(&desktop_config, &vault);
+    publish_current_gateway(&gateway, &gateway_config);
+    let conversation_id = ConversationId::new();
+    let ownership = gateway
+        .begin_rcs_link_ownership(conversation_id, 0)
+        .unwrap();
+    let mut server = Server::default();
+    server.upload(&gateway);
+    server.sync(&desktop);
+
+    let mut record = incoming_media_record();
+    record.attachments = vec![RcsIncomingAttachment {
+        original_index: 0,
+        media_type: "image/jpeg".into(),
+        display_name: "attachment.jpg".into(),
+        plaintext_bytes: 249_864,
+        too_large: false,
+        media_ref: r#"{"media_id":"thumb-id","thumbnail_only":true}"#.into(),
+    }];
+    assert_eq!(
+        gateway
+            .ingest_rcs_projected_record(conversation_id, ownership.ownership_generation, record)
+            .unwrap(),
+        RcsReceiveOutcome::Inserted
+    );
+    let message_id = only_message(&gateway, conversation_id)
+        .payload
+        .record
+        .message_id;
+    server.upload(&gateway);
+    assert_eq!(server.sync(&desktop).quarantined, 0);
+
+    let token = match gateway
+        .admit_rcs_media_download(message_id, 0, Some(u64::MAX))
+        .unwrap()
+    {
+        ReceiveDownloadAdmission::Held { token } => token,
+        other => panic!("unexpected admission: {other:?}"),
+    };
+
+    // 0-byte download is rejected.
+    let empty_path = directory.path().join("empty.jpg");
+    std::fs::write(&empty_path, []).unwrap();
+    assert!(matches!(
+        gateway.import_rcs_media_download(message_id, 0, &token, &empty_path),
+        Err(Error::InvalidRequest("RCS receive plaintext size"))
+    ));
+
+    // > MAX_ATTACHMENT_PLAINTEXT_BYTES (32 MiB) download is rejected.
+    let oversized_path = directory.path().join("oversized.jpg");
+    let oversized = std::fs::File::create(&oversized_path).unwrap();
+    oversized.set_len(32 * 1024 * 1024 + 1).unwrap();
+    drop(oversized);
+    assert!(matches!(
+        gateway.import_rcs_media_download(message_id, 0, &token, &oversized_path),
+        Err(Error::InvalidRequest("RCS receive plaintext size"))
+    ));
+
+    // Actual 92,431-byte thumbnail (vs 249,864 reported) is accepted, prepared with actual length,
+    // finalized, and replicated to desktop without PayloadConflict.
+    let thumb_path = directory.path().join("thumb.jpg");
+    std::fs::write(&thumb_path, vec![9_u8; 92_431]).unwrap();
+    let attachment = gateway
+        .import_rcs_media_download(message_id, 0, &token, &thumb_path)
+        .unwrap();
+    assert_eq!(attachment.plaintext_bytes, 92_431);
+    gateway
+        .mark_attachment_uploaded(attachment.attachment_id, &uuid::Uuid::new_v4().to_string())
+        .unwrap();
+    gateway.finalize_rcs_media_download(message_id, 0).unwrap();
+    server.upload(&gateway);
+    let report = server.sync(&desktop);
+    assert_eq!(report.quarantined, 0, "{report:?}");
+    let view = desktop
+        .rcs_media_receive_view(message_id, 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(view.state, RcsMediaSyncState::Stored);
+    assert_eq!(view.attachment_id, Some(attachment.attachment_id));
+    assert_eq!(view.plaintext_bytes, 249_864);
+}
+
+#[test]
+fn duplicate_incoming_record_attaches_late_manifest_upgrades_ref_and_replicates_cleanly() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let gateway_config = config(&directory, "late-gateway", &vault);
+    let desktop_config = config(&directory, "late-desktop", &vault);
+    let gateway = unlocked(&gateway_config, &vault);
+    let desktop = unlocked(&desktop_config, &vault);
+    publish_current_gateway(&gateway, &gateway_config);
+    let conversation_id = ConversationId::new();
+    let ownership = gateway
+        .begin_rcs_link_ownership(conversation_id, 0)
+        .unwrap();
+    let mut server = Server::default();
+    server.upload(&gateway);
+    server.sync(&desktop);
+
+    // 1. Skeleton caption-only message arrives first with empty attachments.
+    let mut skeleton = incoming_media_record();
+    skeleton.attachments.clear();
+    assert_eq!(
+        gateway
+            .ingest_rcs_projected_record(
+                conversation_id,
+                ownership.ownership_generation,
+                skeleton.clone(),
+            )
+            .unwrap(),
+        RcsReceiveOutcome::Inserted
+    );
+    let message_id = only_message(&gateway, conversation_id)
+        .payload
+        .record
+        .message_id;
+    assert!(gateway.pending_rcs_media_receive_tasks().unwrap().is_empty());
+
+    // 2. Late Duplicate update arrives with thumbnail attachment manifest.
+    let mut with_thumb = skeleton.clone();
+    with_thumb.attachments = vec![RcsIncomingAttachment {
+        original_index: 0,
+        media_type: "image/jpeg".into(),
+        display_name: "attachment.jpg".into(),
+        plaintext_bytes: 249_864,
+        too_large: false,
+        media_ref: r#"{"media_id":"thumb-late","thumbnail_only":true}"#.into(),
+    }];
+    assert_eq!(
+        gateway
+            .ingest_rcs_projected_record(
+                conversation_id,
+                ownership.ownership_generation,
+                with_thumb,
+            )
+            .unwrap(),
+        RcsReceiveOutcome::Duplicate
+    );
+    let tasks = gateway.pending_rcs_media_receive_tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].message_id, message_id);
+    assert_eq!(
+        tasks[0].media_ref,
+        r#"{"media_id":"thumb-late","thumbnail_only":true}"#
+    );
+    server.upload(&gateway);
+    assert_eq!(server.sync(&desktop).quarantined, 0);
+
+    // 3. Another Duplicate update arrives with full-size media_ref (and different name/size);
+    //    upgrades ONLY media_ref while preserving replicated metadata so desktop never quarantines.
+    let mut with_full = skeleton;
+    with_full.attachments = vec![RcsIncomingAttachment {
+        original_index: 0,
+        media_type: "image/png".into(),
+        display_name: "full.png".into(),
+        plaintext_bytes: 512_000,
+        too_large: false,
+        media_ref: r#"{"media_id":"full-late"}"#.into(),
+    }];
+    assert_eq!(
+        gateway
+            .ingest_rcs_projected_record(conversation_id, ownership.ownership_generation, with_full)
+            .unwrap(),
+        RcsReceiveOutcome::Duplicate
+    );
+    let tasks = gateway.pending_rcs_media_receive_tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].media_ref, r#"{"media_id":"full-late"}"#);
+    assert_eq!(tasks[0].display_name, "attachment.jpg");
+
+    let token = match gateway
+        .admit_rcs_media_download(message_id, 0, Some(u64::MAX))
+        .unwrap()
+    {
+        ReceiveDownloadAdmission::Held { token } => token,
+        other => panic!("unexpected admission: {other:?}"),
+    };
+    let full_path = directory.path().join("full-late.jpg");
+    std::fs::write(&full_path, vec![5_u8; 512_000]).unwrap();
+    let attachment = gateway
+        .import_rcs_media_download(message_id, 0, &token, &full_path)
+        .unwrap();
+    gateway
+        .mark_attachment_uploaded(attachment.attachment_id, &uuid::Uuid::new_v4().to_string())
+        .unwrap();
+    gateway.finalize_rcs_media_download(message_id, 0).unwrap();
+    server.upload(&gateway);
+    let report = server.sync(&desktop);
+    assert_eq!(report.quarantined, 0, "{report:?}");
+    let desktop_view = desktop
+        .rcs_media_receive_view(message_id, 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(desktop_view.state, RcsMediaSyncState::Stored);
+    assert_eq!(desktop_view.attachment_id, Some(attachment.attachment_id));
+}
+
+#[test]
+fn duplicate_incoming_record_never_wipes_or_downgrades_full_media_ref() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let gateway_config = config(&directory, "i1-gateway", &vault);
+    let gateway = unlocked(&gateway_config, &vault);
+    publish_current_gateway(&gateway, &gateway_config);
+    let conversation_id = ConversationId::new();
+    let ownership = gateway
+        .begin_rcs_link_ownership(conversation_id, 0)
+        .unwrap();
+
+    // 1. Incoming record arrives with full-size media_ref.
+    let mut initial = incoming_media_record();
+    initial.attachments = vec![RcsIncomingAttachment {
+        original_index: 0,
+        media_type: "image/jpeg".into(),
+        display_name: "full.jpg".into(),
+        plaintext_bytes: 512_000,
+        too_large: false,
+        media_ref: r#"{"media_id":"full-size-ref"}"#.into(),
+    }];
+    assert_eq!(
+        gateway
+            .ingest_rcs_projected_record(
+                conversation_id,
+                ownership.ownership_generation,
+                initial.clone(),
+            )
+            .unwrap(),
+        RcsReceiveOutcome::Inserted
+    );
+    assert_eq!(
+        gateway.pending_rcs_media_receive_tasks().unwrap()[0].media_ref,
+        r#"{"media_id":"full-size-ref"}"#
+    );
+
+    // 2. Duplicate replay with too_large=true and empty media_ref must NOT wipe existing ref.
+    let mut too_large_replay = initial.clone();
+    too_large_replay.attachments = vec![RcsIncomingAttachment {
+        original_index: 0,
+        media_type: "image/jpeg".into(),
+        display_name: "full.jpg".into(),
+        plaintext_bytes: 512_000,
+        too_large: true,
+        media_ref: String::new(),
+    }];
+    assert_eq!(
+        gateway
+            .ingest_rcs_projected_record(
+                conversation_id,
+                ownership.ownership_generation,
+                too_large_replay,
+            )
+            .unwrap(),
+        RcsReceiveOutcome::Duplicate
+    );
+    assert_eq!(
+        gateway.pending_rcs_media_receive_tasks().unwrap()[0].media_ref,
+        r#"{"media_id":"full-size-ref"}"#
+    );
+
+    // 3. Duplicate replay with thumbnail_only=true must NOT downgrade full-size ref.
+    let mut thumb_replay = initial;
+    thumb_replay.attachments = vec![RcsIncomingAttachment {
+        original_index: 0,
+        media_type: "image/jpeg".into(),
+        display_name: "full.jpg".into(),
+        plaintext_bytes: 512_000,
+        too_large: false,
+        media_ref: r#"{"media_id":"thumb-downgrade","thumbnail_only":true}"#.into(),
+    }];
+    assert_eq!(
+        gateway
+            .ingest_rcs_projected_record(
+                conversation_id,
+                ownership.ownership_generation,
+                thumb_replay,
+            )
+            .unwrap(),
+        RcsReceiveOutcome::Duplicate
+    );
+    assert_eq!(
+        gateway.pending_rcs_media_receive_tasks().unwrap()[0].media_ref,
+        r#"{"media_id":"full-size-ref"}"#
+    );
+}

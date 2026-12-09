@@ -17,9 +17,24 @@ use serde::Serialize;
 
 /// Attachments per RCS command: one ledger row each. Shares the MMS ceiling.
 pub(crate) const MAX_RCS_MEDIA_ATTACHMENTS: usize = MAX_MMS_ATTACHMENTS;
-/// Text rides only on index 0 and keeps the existing text-send bound.
+/// Text rides in its own split caption send and keeps the existing text-send bound.
 const MAX_RCS_TEXT_BYTES: usize = 4096;
 pub const RCS_MEDIA_RECEIVE_LOCAL_BUDGET_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Strictly local SQLCipher table tracking the split outgoing caption for RCS media commands.
+/// Initialized idempotently on open without bumping the shared schema version.
+pub(crate) fn initialize_caption_ledger(conn: &Connection) -> Result<(), Error> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS rcs_media_caption_ledger(
+            command_id TEXT PRIMARY KEY,
+            state TEXT NOT NULL CHECK(state IN ('pending','permit_issued','committed','accepted','outcome_unknown','refused')),
+            permit_at_ms INTEGER,
+            tmp_id TEXT NOT NULL UNIQUE,
+            google_conversation_id TEXT
+        );",
+    )?;
+    Ok(())
+}
 
 /// Replicated, renderer-safe identity for one incoming RCS media slot. Google references remain
 /// in `rcs_media_receive_local` and are intentionally not represented here.
@@ -93,6 +108,63 @@ impl LedgerState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CaptionState {
+    Pending,
+    PermitIssued,
+    Committed,
+    Accepted,
+    OutcomeUnknown,
+    Refused,
+}
+
+impl CaptionState {
+    pub(crate) const fn code(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::PermitIssued => "permit_issued",
+            Self::Committed => "committed",
+            Self::Accepted => "accepted",
+            Self::OutcomeUnknown => "outcome_unknown",
+            Self::Refused => "refused",
+        }
+    }
+
+    fn from_code(value: &str) -> Result<Self, Error> {
+        Ok(match value {
+            "pending" => Self::Pending,
+            "permit_issued" => Self::PermitIssued,
+            "committed" => Self::Committed,
+            "accepted" => Self::Accepted,
+            "outcome_unknown" => Self::OutcomeUnknown,
+            "refused" => Self::Refused,
+            _ => return Err(Error::Database),
+        })
+    }
+
+    pub(crate) const fn is_terminal(self) -> bool {
+        matches!(self, Self::Accepted | Self::OutcomeUnknown | Self::Refused)
+    }
+}
+
+/// One materialized gateway-local caption ledger row for a media+caption RCS command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CaptionRow {
+    pub(crate) command_id: CommandId,
+    pub(crate) state: CaptionState,
+    pub(crate) permit_at_ms: Option<i64>,
+    pub(crate) tmp_id: String,
+    pub(crate) google_conversation_id: Option<String>,
+}
+
+/// Side effects the client wrapper applies after `record_caption_outcome`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CaptionOutcomeReport {
+    pub(crate) set_confirmation_at_ms: Option<i64>,
+    pub(crate) clear_confirmation: bool,
+    pub(crate) emit_message_failed: bool,
+}
+
 /// One materialized `(command_id, attachment_index)` ledger row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LedgerRow {
@@ -127,6 +199,7 @@ pub(crate) struct OutcomeReport {
     pub(crate) reason: Option<RcsMediaNotSentReason>,
     pub(crate) refused_indexes: Vec<u32>,
     pub(crate) publish_current: bool,
+    pub(crate) caption_refused_with_accepted_attachment: bool,
 }
 
 /// Plans one ledger row per attachment in index order.
@@ -159,6 +232,17 @@ pub(crate) fn materialize(
     command_id: CommandId,
     plan: &[PlannedAttachment],
 ) -> Result<bool, Error> {
+    materialize_with_caption(tx, command_id, plan, false)
+}
+
+/// Inserts the command's pending attachment ledger rows and, when `has_caption` is true, atomically
+/// inserts its split `rcs_media_caption_ledger` row with a distinct `tmp_id`.
+pub(crate) fn materialize_with_caption(
+    tx: &Transaction<'_>,
+    command_id: CommandId,
+    plan: &[PlannedAttachment],
+    has_caption: bool,
+) -> Result<bool, Error> {
     let existing = ledger_rows(tx, command_id)?;
     if !existing.is_empty() {
         let same = existing.len() == plan.len()
@@ -189,6 +273,13 @@ pub(crate) fn materialize(
                 command_id.to_string(),
                 i64::from(planned.attachment_index)
             ],
+        )?;
+    }
+    if has_caption {
+        let caption_tmp_id = uuid::Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO rcs_media_caption_ledger(command_id,state,tmp_id) VALUES(?,'pending',?)",
+            params![command_id.to_string(), caption_tmp_id],
         )?;
     }
     Ok(true)
@@ -274,6 +365,64 @@ pub(crate) fn echo_slot(
     )
 }
 
+/// Maps a Google tmp ID back to the command that owns the split caption send.
+pub(crate) fn caption_for_tmp_id(
+    conn: &Connection,
+    tmp_id: &str,
+) -> Result<Option<CommandId>, Error> {
+    let row: Option<String> = conn
+        .query_row(
+            "SELECT command_id FROM rcs_media_caption_ledger WHERE tmp_id=?",
+            params![tmp_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    row.map(|command| parse(&command)).transpose()
+}
+
+pub(crate) fn echo_caption(
+    conn: &Connection,
+    device: DeviceId,
+    conversation: ConversationId,
+    google_conversation: &str,
+    tmp_id: &str,
+) -> Result<Option<(CommandId, MessageId)>, Error> {
+    let Some(command) = caption_for_tmp_id(conn, tmp_id)? else {
+        return Ok(None);
+    };
+    let Some(row) = caption_row(conn, command)? else {
+        return Ok(None);
+    };
+    if row.tmp_id != tmp_id
+        || !matches!(
+            row.state,
+            CaptionState::Committed | CaptionState::Accepted | CaptionState::OutcomeUnknown
+        )
+        || row.google_conversation_id.as_deref() != Some(google_conversation)
+    {
+        return Ok(None);
+    }
+    let id: Option<String> = conn
+        .query_row(
+            "SELECT message_id FROM commands WHERE command_id=? AND gateway_device_id=?",
+            params![command.to_string(), device.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(id) = id else {
+        return Ok(None);
+    };
+    let id = parse(&id)?;
+    let Some(message) = load_message(conn, id)? else {
+        return Ok(None);
+    };
+    Ok(
+        (message.direction == Direction::Outgoing
+            && message.record.conversation_id == conversation)
+            .then_some((command, id)),
+    )
+}
+
 pub(crate) fn echo_identity_key(
     google_conversation: &str,
     google_message: &str,
@@ -307,7 +456,7 @@ pub(crate) fn apply_echo_receipt(
             [confirmation_key(command, index)],
         )?;
         let ledger_changed = conn.execute(
-            "UPDATE rcs_media_send_ledger SET state='outcome_unknown' WHERE command_id=? AND attachment_index=? AND state='committed'",
+            "UPDATE rcs_media_send_ledger SET state='outcome_unknown' WHERE command_id=? AND attachment_index=? AND state IN ('committed','accepted')",
             params![command.to_string(), index],
         )?;
         conn.execute(
@@ -320,6 +469,9 @@ pub(crate) fn apply_echo_receipt(
         )?;
         if projection_changed != 0 {
             enqueue_state_checkpoint(conn, ctx, message, index)?;
+        }
+        if next_attachment(conn, command)?.is_none() && !has_accepted_attachment(conn, command)? {
+            refuse_pending_caption(conn, command)?;
         }
         return Ok((ledger_changed != 0 || projection_changed != 0, None));
     }
@@ -370,6 +522,92 @@ pub(crate) fn apply_echo_receipt(
             enqueue_state_checkpoint(conn, ctx, message, index)?;
         }
     }
+    Ok((changed, aggregate_media_status(conn, command, message)?))
+}
+
+/// Applies a verified echo status update for the split outgoing caption of a media command.
+pub(crate) fn apply_caption_echo_receipt(
+    conn: &Connection,
+    command: CommandId,
+    message: MessageId,
+    status: RcsProjectedStatus,
+) -> Result<(bool, Option<RcsMessageStatus>), Error> {
+    let key = caption_verified_receipt_key(command);
+    let failed_key = caption_failed_key(command);
+    let previous = get_meta(conn, &key)?
+        .map(|value| value.parse::<u8>().map_err(|_| Error::Database))
+        .transpose()?
+        .unwrap_or(0);
+    if status == RcsProjectedStatus::Failed {
+        if previous >= 2 {
+            return Ok((false, None));
+        }
+        conn.execute(
+            "DELETE FROM metadata WHERE k=?",
+            [caption_confirmation_key(command)],
+        )?;
+        let ledger_changed = conn.execute(
+            "UPDATE rcs_media_caption_ledger SET state='outcome_unknown' WHERE command_id=? AND state IN ('committed','accepted')",
+            params![command.to_string()],
+        )?;
+        let was_failed = get_meta(conn, &failed_key)?.is_some();
+        if !was_failed {
+            set_meta(conn, &failed_key, "1")?;
+        }
+        return Ok((
+            ledger_changed != 0 || !was_failed,
+            Some(RcsMessageStatus::Failed),
+        ));
+    }
+    let rank = match status {
+        RcsProjectedStatus::Sending => return Ok((false, None)),
+        RcsProjectedStatus::Failed => unreachable!("failed status settles above"),
+        RcsProjectedStatus::Sent => 1,
+        RcsProjectedStatus::Delivered => 2,
+        RcsProjectedStatus::Read => 3,
+    };
+    let failed = get_meta(conn, &failed_key)?.is_some();
+    let receipt_changed = (!failed
+        || matches!(
+            status,
+            RcsProjectedStatus::Delivered | RcsProjectedStatus::Read
+        ))
+        && rank > previous;
+    if receipt_changed {
+        set_meta(conn, &key, &rank.to_string())?;
+        conn.execute(
+            "DELETE FROM metadata WHERE k=?",
+            [caption_confirmation_key(command)],
+        )?;
+        if failed && rank >= 2 {
+            conn.execute("DELETE FROM metadata WHERE k=?", [&failed_key])?;
+        }
+    }
+    let ledger_changed = if failed && rank == 1 {
+        0
+    } else {
+        conn.execute(
+            "UPDATE rcs_media_caption_ledger SET state='accepted' WHERE command_id=? AND state IN ('committed','outcome_unknown')",
+            params![command.to_string()],
+        )?
+    };
+    let changed = receipt_changed || ledger_changed != 0;
+    Ok((changed, aggregate_media_status(conn, command, message)?))
+}
+
+fn aggregate_media_status(
+    conn: &Connection,
+    command: CommandId,
+    message: MessageId,
+) -> Result<Option<RcsMessageStatus>, Error> {
+    let any_failed: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM rcs_media_send_status WHERE message_id=? AND state='send_failed')",
+        [message.to_string()],
+        |row| row.get(0),
+    )?;
+    if any_failed || get_meta(conn, &caption_failed_key(command))?.is_some() {
+        return Ok(None);
+    }
     let mut minimum = 3;
     for row in ledger_rows(conn, command)? {
         let current = get_meta(
@@ -384,28 +622,38 @@ pub(crate) fn apply_echo_receipt(
         .unwrap_or(0);
         minimum = minimum.min(current);
     }
-    let any_failed: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM rcs_media_send_status WHERE message_id=? AND state='send_failed')",
-        [message.to_string()],
-        |row| row.get(0),
-    )?;
-    Ok((
-        changed,
-        if any_failed {
-            None
-        } else {
-            match minimum {
-                1 => Some(RcsMessageStatus::Sent),
-                2 => Some(RcsMessageStatus::Delivered),
-                3 => Some(RcsMessageStatus::Read),
-                _ => None,
-            }
-        },
-    ))
+    if let Some(caption) = caption_row(conn, command)? {
+        if caption.state == CaptionState::Refused {
+            return Ok(None);
+        }
+        let caption_rank = get_meta(conn, &caption_verified_receipt_key(command))?
+            .map(|value| value.parse::<u8>().map_err(|_| Error::Database))
+            .transpose()?
+            .unwrap_or(0);
+        minimum = minimum.min(caption_rank);
+    }
+    Ok(match minimum {
+        1 => Some(RcsMessageStatus::Sent),
+        2 => Some(RcsMessageStatus::Delivered),
+        3 => Some(RcsMessageStatus::Read),
+        _ => None,
+    })
 }
 
 pub(crate) fn confirmation_key(command: CommandId, index: u32) -> String {
     format!("rcs-media-confirm:{command}:{index}")
+}
+
+pub(crate) fn caption_confirmation_key(command: CommandId) -> String {
+    format!("rcs-media-caption-confirm:{command}")
+}
+
+pub(crate) fn caption_verified_receipt_key(command: CommandId) -> String {
+    format!("rcs-media-caption-verified-receipt:{command}")
+}
+
+fn caption_failed_key(command: CommandId) -> String {
+    format!("rcs-media-caption-failed:{command}")
 }
 
 pub(crate) fn ledger_rows(
@@ -601,22 +849,220 @@ struct GoMediaReference {
     name: String,
 }
 
-/// Returns the caption assigned to an attachment. Only index zero carries text.
+/// Media sends are strictly media-only; captions are sent separately via `rcs_media_caption_ledger`.
 pub(crate) fn planned_content(
+    _conn: &Connection,
+    _command_id: CommandId,
+    _attachment_index: u32,
+) -> Result<String, Error> {
+    Ok(String::new())
+}
+
+pub(crate) fn caption_row(
     conn: &Connection,
     command_id: CommandId,
-    attachment_index: u32,
-) -> Result<String, Error> {
-    let payload: String = conn.query_row(
-        "SELECT payload FROM command_ledger WHERE command_id=?",
+) -> Result<Option<CaptionRow>, Error> {
+    let raw: Option<(String, Option<i64>, String, Option<String>)> = conn
+        .query_row(
+            "SELECT state,permit_at_ms,tmp_id,google_conversation_id FROM rcs_media_caption_ledger WHERE command_id=?",
+            params![command_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    raw.map(|(state, permit_at_ms, tmp_id, google_conversation_id)| {
+        Ok(CaptionRow {
+            command_id,
+            state: CaptionState::from_code(&state)?,
+            permit_at_ms,
+            tmp_id,
+            google_conversation_id,
+        })
+    })
+    .transpose()
+}
+
+pub(crate) fn has_accepted_attachment(
+    conn: &Connection,
+    command_id: CommandId,
+) -> Result<bool, Error> {
+    conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1
+            FROM rcs_media_send_ledger l
+            LEFT JOIN commands c ON c.command_id = l.command_id
+            LEFT JOIN rcs_media_send_status s
+                ON s.message_id = c.message_id AND s.attachment_index = l.attachment_index
+            WHERE l.command_id = ?
+              AND l.state = 'accepted'
+              AND (s.state IS NULL OR s.state NOT IN ('send_failed', 'outcome_unknown'))
+        )",
         params![command_id.to_string()],
         |row| row.get(0),
-    )?;
-    let (message, _) = localize(conn, decode(payload.as_bytes())?)?;
-    if attachment_index == 0 {
-        Ok(message.body)
+    )
+    .map_err(Into::into)
+}
+
+/// Caption is eligible only after every attachment is terminal, at least one attachment reached
+/// `accepted`, and the caption row itself is still `pending`.
+pub(crate) fn has_pending_caption(conn: &Connection, command_id: CommandId) -> Result<bool, Error> {
+    let Some(row) = caption_row(conn, command_id)? else {
+        return Ok(false);
+    };
+    if row.state != CaptionState::Pending {
+        return Ok(false);
+    }
+    Ok(next_attachment(conn, command_id)?.is_none() && has_accepted_attachment(conn, command_id)?)
+}
+
+pub(crate) fn require_pending_caption(conn: &Connection, command_id: CommandId) -> Result<(), Error> {
+    if has_pending_caption(conn, command_id)? {
+        Ok(())
     } else {
-        Ok(String::new())
+        Err(Error::InvalidRequest("RCS media caption not ready"))
+    }
+}
+
+pub(crate) fn refuse_pending_caption(
+    conn: &Connection,
+    command_id: CommandId,
+) -> Result<bool, Error> {
+    Ok(conn.execute(
+        "UPDATE rcs_media_caption_ledger SET state='refused' WHERE command_id=? AND state='pending'",
+        params![command_id.to_string()],
+    )? > 0)
+}
+
+pub(crate) fn issue_caption_permit(
+    tx: &Transaction<'_>,
+    command_id: CommandId,
+    google_conversation_id: &str,
+    now_ms: i64,
+) -> Result<String, Error> {
+    require_pending_caption(tx, command_id)?;
+    let row = caption_row(tx, command_id)?
+        .ok_or(Error::InvalidRequest("RCS media caption not found"))?;
+    let changed = tx.execute(
+        "UPDATE rcs_media_caption_ledger SET state='permit_issued',permit_at_ms=?,google_conversation_id=? WHERE command_id=? AND state='pending'",
+        params![now_ms, google_conversation_id, command_id.to_string()],
+    )?;
+    if changed != 1 {
+        return Err(Error::InvalidRequest("RCS media caption state"));
+    }
+    Ok(row.tmp_id)
+}
+
+pub(crate) fn record_caption_commit(
+    tx: &Transaction<'_>,
+    command_id: CommandId,
+) -> Result<(), Error> {
+    let row = caption_row(tx, command_id)?
+        .ok_or(Error::InvalidRequest("RCS media caption not found"))?;
+    if row.state != CaptionState::PermitIssued {
+        return Err(Error::InvalidRequest("RCS media caption state"));
+    }
+    set_caption_state(tx, command_id, CaptionState::PermitIssued, CaptionState::Committed)
+}
+
+pub(crate) fn record_caption_outcome(
+    tx: &Transaction<'_>,
+    command_id: CommandId,
+    code: &str,
+    at_ms: i64,
+) -> Result<CaptionOutcomeReport, Error> {
+    if at_ms < 0 {
+        return Err(Error::InvalidRequest("RCS media caption time"));
+    }
+    if code.is_empty() {
+        return Err(Error::InvalidRequest("RCS media caption outcome"));
+    }
+    let row = caption_row(tx, command_id)?
+        .ok_or(Error::InvalidRequest("RCS media caption not found"))?;
+    match (row.state, code) {
+        (CaptionState::Accepted, _) | (CaptionState::OutcomeUnknown, _) => {
+            Ok(CaptionOutcomeReport {
+                set_confirmation_at_ms: None,
+                clear_confirmation: false,
+                emit_message_failed: false,
+            })
+        }
+        (CaptionState::Refused, "members_changed" | "rejected") => Ok(CaptionOutcomeReport {
+            set_confirmation_at_ms: None,
+            clear_confirmation: false,
+            emit_message_failed: false,
+        }),
+        (CaptionState::Refused, _) => Err(Error::InvalidRequest("RCS media caption state")),
+        (CaptionState::Committed, "ok") => {
+            set_caption_state(tx, command_id, CaptionState::Committed, CaptionState::Accepted)?;
+            let permit_at_ms = row.permit_at_ms.ok_or(Error::Database)?;
+            Ok(CaptionOutcomeReport {
+                set_confirmation_at_ms: Some(permit_at_ms),
+                clear_confirmation: false,
+                emit_message_failed: false,
+            })
+        }
+        (CaptionState::Committed, _) => {
+            set_caption_state(
+                tx,
+                command_id,
+                CaptionState::Committed,
+                CaptionState::OutcomeUnknown,
+            )?;
+            Ok(CaptionOutcomeReport {
+                set_confirmation_at_ms: None,
+                clear_confirmation: true,
+                emit_message_failed: true,
+            })
+        }
+        (CaptionState::PermitIssued, "ok") => {
+            Err(Error::InvalidRequest("RCS media caption outcome"))
+        }
+        (CaptionState::PermitIssued, "members_changed" | "rejected") => {
+            set_caption_state(tx, command_id, CaptionState::PermitIssued, CaptionState::Refused)?;
+            Ok(CaptionOutcomeReport {
+                set_confirmation_at_ms: None,
+                clear_confirmation: true,
+                emit_message_failed: has_accepted_attachment(tx, command_id)?,
+            })
+        }
+        (CaptionState::PermitIssued, _) => {
+            set_caption_state(
+                tx,
+                command_id,
+                CaptionState::PermitIssued,
+                CaptionState::OutcomeUnknown,
+            )?;
+            Ok(CaptionOutcomeReport {
+                set_confirmation_at_ms: None,
+                clear_confirmation: true,
+                emit_message_failed: true,
+            })
+        }
+        (CaptionState::Pending, "members_changed" | "rejected") => {
+            set_caption_state(tx, command_id, CaptionState::Pending, CaptionState::Refused)?;
+            Ok(CaptionOutcomeReport {
+                set_confirmation_at_ms: None,
+                clear_confirmation: true,
+                emit_message_failed: has_accepted_attachment(tx, command_id)?,
+            })
+        }
+        (CaptionState::Pending, _) => Err(Error::InvalidRequest("RCS media caption state")),
+    }
+}
+
+fn set_caption_state(
+    tx: &Transaction<'_>,
+    command_id: CommandId,
+    from: CaptionState,
+    to: CaptionState,
+) -> Result<(), Error> {
+    let changed = tx.execute(
+        "UPDATE rcs_media_caption_ledger SET state=? WHERE command_id=? AND state=?",
+        params![to.code(), command_id.to_string(), from.code()],
+    )?;
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(Error::InvalidRequest("RCS media caption state"))
     }
 }
 
@@ -766,6 +1212,7 @@ pub(crate) fn record_outcome(
                 reason: None,
                 refused_indexes: vec![],
                 publish_current: false,
+                caption_refused_with_accepted_attachment: false,
             });
         }
         if row.state == LedgerState::OutcomeUnknown && code == "ok" {
@@ -774,14 +1221,20 @@ pub(crate) fn record_outcome(
                 reason: None,
                 refused_indexes: vec![],
                 publish_current: false,
+                caption_refused_with_accepted_attachment: false,
             });
         }
         if row.state == LedgerState::OutcomeUnknown
             && failed_projection(tx, command_id, attachment_index)?
         {
             decide_outcome(LedgerState::Committed, code)?;
+            let mut caption_refused_with_accepted_attachment = false;
             let refused_indexes = if code == "members_changed" {
-                refuse_remaining_unattempted(tx, command_id, attachment_index)?
+                let (indexes, caption_refused) =
+                    refuse_remaining_unattempted(tx, command_id, attachment_index)?;
+                caption_refused_with_accepted_attachment =
+                    caption_refused && has_accepted_attachment(tx, command_id)?;
+                indexes
             } else {
                 Vec::new()
             };
@@ -790,6 +1243,7 @@ pub(crate) fn record_outcome(
                 reason: None,
                 refused_indexes,
                 publish_current: false,
+                caption_refused_with_accepted_attachment,
             });
         }
         let sync = match (row.state, code) {
@@ -800,11 +1254,17 @@ pub(crate) fn record_outcome(
             _ => None,
         };
         if let Some(sync) = sync {
+            let caption_refused_with_accepted_attachment = if code == "members_changed" {
+                refuse_pending_caption(tx, command_id)? && has_accepted_attachment(tx, command_id)?
+            } else {
+                false
+            };
             return Ok(OutcomeReport {
                 sync,
                 reason: None,
                 refused_indexes: vec![],
                 publish_current: false,
+                caption_refused_with_accepted_attachment,
             });
         }
     }
@@ -825,9 +1285,20 @@ pub(crate) fn record_outcome(
         }
     }
     let mut refused_indexes = Vec::new();
+    let mut caption_refused = false;
     if refuses_rest {
-        refused_indexes = refuse_remaining_unattempted(tx, command_id, attachment_index)?;
+        let (indexes, refused) = refuse_remaining_unattempted(tx, command_id, attachment_index)?;
+        refused_indexes = indexes;
+        caption_refused |= refused;
     }
+    if next.is_terminal()
+        && next_attachment(tx, command_id)?.is_none()
+        && !has_accepted_attachment(tx, command_id)?
+    {
+        caption_refused |= refuse_pending_caption(tx, command_id)?;
+    }
+    let caption_refused_with_accepted_attachment =
+        caption_refused && has_accepted_attachment(tx, command_id)?;
     let members_changed = code == "members_changed";
     let sync = match next {
         LedgerState::Accepted => RcsMediaSyncState::Sending,
@@ -846,6 +1317,7 @@ pub(crate) fn record_outcome(
         reason,
         refused_indexes,
         publish_current: next != LedgerState::Accepted,
+        caption_refused_with_accepted_attachment,
     })
 }
 
@@ -875,6 +1347,25 @@ pub(crate) fn recover_interrupted(tx: &Transaction<'_>) -> Result<(), Error> {
         [],
     )?;
     tx.execute("DELETE FROM rcs_google_media_refs", [])?;
+    tx.execute(
+        "UPDATE rcs_media_caption_ledger SET state='outcome_unknown' WHERE state IN ('permit_issued','committed')",
+        [],
+    )?;
+    tx.execute(
+        &format!(
+            "UPDATE rcs_media_caption_ledger SET state='refused' WHERE state='pending' \
+             AND NOT EXISTS(SELECT 1 FROM rcs_media_send_ledger l WHERE l.command_id=rcs_media_caption_ledger.command_id AND l.state NOT IN ({TERMINAL_SQL})) \
+             AND NOT EXISTS(\
+                 SELECT 1 FROM rcs_media_send_ledger l \
+                 LEFT JOIN commands c ON c.command_id=l.command_id \
+                 LEFT JOIN rcs_media_send_status s ON s.message_id=c.message_id AND s.attachment_index=l.attachment_index \
+                 WHERE l.command_id=rcs_media_caption_ledger.command_id \
+                   AND l.state='accepted' \
+                   AND (s.state IS NULL OR s.state NOT IN ('send_failed','outcome_unknown'))\
+             )"
+        ),
+        [],
+    )?;
     Ok(())
 }
 
@@ -937,7 +1428,7 @@ fn refuse_remaining_unattempted(
     tx: &Transaction<'_>,
     command_id: CommandId,
     attachment_index: u32,
-) -> Result<Vec<u32>, Error> {
+) -> Result<(Vec<u32>, bool), Error> {
     let mut query = tx.prepare(
         "SELECT attachment_index FROM rcs_media_send_ledger WHERE command_id=? AND attachment_index>? AND state IN ('pending','uploading','reference_ready','permit_issued') ORDER BY attachment_index",
     )?;
@@ -957,7 +1448,8 @@ fn refuse_remaining_unattempted(
         "DELETE FROM rcs_google_media_refs WHERE command_id=? AND attachment_index>? AND EXISTS(SELECT 1 FROM rcs_media_send_ledger l WHERE l.command_id=rcs_google_media_refs.command_id AND l.attachment_index=rcs_google_media_refs.attachment_index AND l.state='refused')",
         params![command_id.to_string(), i64::from(attachment_index)],
     )?;
-    Ok(indexes)
+    let caption_refused = refuse_pending_caption(tx, command_id)?;
+    Ok((indexes, caption_refused))
 }
 
 fn raw_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawRow> {
@@ -1628,6 +2120,14 @@ fn validate_state_content(
         && (!state.is_incoming() || content.metadata.is_none_or(RcsMediaSlotMetadata::is_valid))
 }
 
+pub(crate) fn is_authorized_receive_target(
+    conn: &Connection,
+    device_id: DeviceId,
+    message_id: MessageId,
+) -> Result<bool, Error> {
+    Ok(receive_state_authority(conn, device_id, message_id)? == StateAuthority::Allowed)
+}
+
 fn receive_state_authority(
     conn: &Connection,
     producer: DeviceId,
@@ -2296,26 +2796,116 @@ pub(crate) fn record_receive_manifest(
             "INSERT OR IGNORE INTO rcs_media_receive(message_id,attachment_index,state,media_type,display_name,plaintext_bytes) VALUES(?,?,?,?,?,?)",
             params![message_id.to_string(), i64::from(item.original_index), state.code(), metadata.media_type, metadata.display_name, to_i64(metadata.plaintext_bytes)?],
         )?;
-        // The task row is gateway-local. A replay with the same descriptor is harmless, but a
-        // rebound reference or descriptor is refused rather than silently replacing download
-        // authority.
+        // The task row is gateway-local. A replay with the same descriptor is harmless, and an
+        // unfinalized, unheld slot on the same gateway may upgrade its local `media_ref` (for
+        // example from preview to full-size) without mutating replicated `rcs_media_receive`
+        // metadata. A different source gateway is always refused.
         let changed = tx.execute(
             "INSERT INTO rcs_media_receive_local(message_id,attachment_index,source_gateway_id,media_ref,media_type,display_name,plaintext_bytes) VALUES(?,?,?,?,?,?,?) ON CONFLICT(message_id,attachment_index) DO NOTHING",
             params![message_id.to_string(), i64::from(item.original_index), source_gateway_id.to_string(), item.media_ref.as_bytes(), item.media_type, item.display_name, to_i64(item.plaintext_bytes)?],
         )?;
         if changed == 0 {
-            let same: bool = tx.query_row(
-                "SELECT source_gateway_id=? AND media_ref=? AND media_type=? AND display_name=? AND plaintext_bytes=? FROM rcs_media_receive_local WHERE message_id=? AND attachment_index=?",
-                params![source_gateway_id.to_string(), item.media_ref.as_bytes(), item.media_type, item.display_name, to_i64(item.plaintext_bytes)?, message_id.to_string(), i64::from(item.original_index)],
-                |row| row.get(0),
+            let (
+                existing_gateway,
+                existing_state,
+                prepared_attachment_id,
+                admission_token,
+                existing_media_ref,
+                existing_media_type,
+                existing_display_name,
+                existing_plaintext_bytes,
+            ): (
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+                Vec<u8>,
+                String,
+                String,
+                i64,
+            ) = tx.query_row(
+                "SELECT l.source_gateway_id, r.state, l.prepared_attachment_id, l.admission_token, l.media_ref, l.media_type, l.display_name, l.plaintext_bytes \
+                 FROM rcs_media_receive_local l \
+                 JOIN rcs_media_receive r USING(message_id, attachment_index) \
+                 WHERE l.message_id=? AND l.attachment_index=?",
+                params![message_id.to_string(), i64::from(item.original_index)],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                    ))
+                },
             )?;
-            if !same {
+            if existing_gateway != source_gateway_id.to_string() {
                 return Err(Error::Conflict);
             }
+            if existing_state == RcsMediaSyncState::Stored.code()
+                || prepared_attachment_id.is_some()
+                || admission_token.is_some()
+            {
+                continue;
+            }
+            let item_bytes = to_i64(item.plaintext_bytes)?;
+            if existing_media_ref.as_slice() == item.media_ref.as_bytes()
+                && existing_media_type == item.media_type
+                && existing_display_name == item.display_name
+                && existing_plaintext_bytes == item_bytes
+            {
+                continue;
+            }
+            if !item.too_large
+                && !item.media_ref.is_empty()
+                && existing_media_ref.as_slice() != item.media_ref.as_bytes()
+            {
+                let existing_is_thumbnail = is_thumbnail_only_media_ref(&existing_media_ref);
+                let incoming_is_thumbnail = is_thumbnail_only_media_ref(item.media_ref.as_bytes());
+                if !existing_media_ref.is_empty() && !existing_is_thumbnail && incoming_is_thumbnail
+                {
+                    continue;
+                }
+                tx.execute(
+                    "UPDATE rcs_media_receive_local SET media_ref=? WHERE message_id=? AND attachment_index=?",
+                    params![
+                        item.media_ref.as_bytes(),
+                        message_id.to_string(),
+                        i64::from(item.original_index)
+                    ],
+                )?;
+                if existing_state == RcsMediaSyncState::Failed.code() {
+                    tx.execute(
+                        "UPDATE rcs_media_receive SET state=? WHERE message_id=? AND attachment_index=? AND state='failed'",
+                        params![
+                            RcsMediaSyncState::Downloading.code(),
+                            message_id.to_string(),
+                            i64::from(item.original_index)
+                        ],
+                    )?;
+                    enqueue_state_checkpoint(tx, ctx, message_id, item.original_index)?;
+                }
+            }
+            continue;
         }
         enqueue_state_checkpoint(tx, ctx, message_id, item.original_index)?;
     }
     Ok(())
+}
+
+#[derive(Deserialize)]
+struct MediaRefThumbnailFlag {
+    #[serde(default)]
+    thumbnail_only: bool,
+}
+
+fn is_thumbnail_only_media_ref(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<MediaRefThumbnailFlag>(bytes)
+        .map(|flag| flag.thumbnail_only)
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -2324,7 +2914,12 @@ mod tests {
 
     fn ledger() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS commands(command_id TEXT PRIMARY KEY, message_id TEXT NOT NULL);",
+        )
+        .unwrap();
         conn.execute_batch(RCS_MEDIA_MIGRATION_54).unwrap();
+        initialize_caption_ledger(&conn).unwrap();
         conn
     }
 
@@ -2925,10 +3520,11 @@ mod tests {
         step(&mut conn, |tx| issue_permit(tx, command, 1, 2)).unwrap();
         step(&mut conn, |tx| record_commit(tx, command, 1)).unwrap();
 
-        let refused_indexes =
+        let (refused_indexes, caption_refused) =
             step(&mut conn, |tx| refuse_remaining_unattempted(tx, command, 0)).unwrap();
 
         assert_eq!(refused_indexes, vec![2]);
+        assert!(!caption_refused);
         assert_eq!(state_of(&conn, command, 1), "committed");
         assert_eq!(state_of(&conn, command, 2), "refused");
     }
@@ -4403,5 +4999,924 @@ mod tests {
             pending, 0,
             "authorized and denied candidates are both reconciled"
         );
+    }
+
+    #[test]
+    fn planned_content_is_always_empty_for_all_indexes() {
+        let (_dir, client, device) = client();
+        let message = rcs_message(device, Direction::Outgoing);
+        let command = CommandId::new();
+        let store = client.lock().unwrap();
+        let conn = &store.conn;
+        insert_message(conn, &message).unwrap();
+        conn.execute(
+            "INSERT INTO command_ledger(command_id,key_epoch,subscription_id,payload,historical) VALUES(?,1,'',?,0)",
+            params![command.to_string(), json(&message).unwrap()],
+        )
+        .unwrap();
+        assert_eq!(planned_content(conn, command, 0).unwrap(), "");
+        assert_eq!(planned_content(conn, command, 1).unwrap(), "");
+    }
+
+    #[test]
+    fn caption_ledger_eligibility_waits_for_all_attachments_and_requires_accepted() {
+        let mut conn = ledger();
+        let command = CommandId::new();
+        let attachments = [AttachmentId::new(), AttachmentId::new()];
+        let plan = plan_expansion("hello caption", &attachments).unwrap();
+        step(&mut conn, |tx| {
+            assert!(materialize_with_caption(tx, command, &plan, true)?);
+            // Replayed admission is idempotent and does not replace the caption row.
+            assert!(!materialize_with_caption(tx, command, &plan, true)?);
+            Ok(())
+        })
+        .unwrap();
+        let cap = caption_row(&conn, command).unwrap().unwrap();
+        assert_eq!(cap.state, CaptionState::Pending);
+        assert!(plan.iter().all(|p| p.tmp_id != cap.tmp_id));
+        assert!(!has_pending_caption(&conn, command).unwrap());
+
+        // Accept attachment 0; attachment 1 is still pending -> caption is NOT yet eligible.
+        drive_to_reference_ready(&mut conn, command, 0, 1_000);
+        step(&mut conn, |tx| issue_permit(tx, command, 0, 1_100)).unwrap();
+        step(&mut conn, |tx| record_commit(tx, command, 0)).unwrap();
+        step(&mut conn, |tx| record_outcome(tx, command, 0, "ok")).unwrap();
+        assert!(!has_pending_caption(&conn, command).unwrap());
+
+        // Refuse attachment 1 with too_large -> all attachments terminal, >= 1 accepted -> eligible!
+        step(&mut conn, |tx| mark_uploading(tx, command, 1)).unwrap();
+        step(&mut conn, |tx| record_outcome(tx, command, 1, "too_large")).unwrap();
+        assert!(has_pending_caption(&conn, command).unwrap());
+    }
+
+    #[test]
+    fn caption_transitions_to_refused_on_members_changed_and_zero_accepted_terminal_states() {
+        // 1. members_changed on attachment 1 after attachment 0 was accepted -> caption refused.
+        {
+            let mut conn = ledger();
+            let command = CommandId::new();
+            let plan = plan_expansion("cap", &[AttachmentId::new(), AttachmentId::new()]).unwrap();
+            step(&mut conn, |tx| materialize_with_caption(tx, command, &plan, true)).unwrap();
+            drive_to_reference_ready(&mut conn, command, 0, 1_000);
+            step(&mut conn, |tx| issue_permit(tx, command, 0, 1_100)).unwrap();
+            step(&mut conn, |tx| record_commit(tx, command, 0)).unwrap();
+            step(&mut conn, |tx| record_outcome(tx, command, 0, "ok")).unwrap();
+            step(&mut conn, |tx| mark_uploading(tx, command, 1)).unwrap();
+            let report = step(&mut conn, |tx| {
+                record_outcome(tx, command, 1, "members_changed")
+            })
+            .unwrap();
+            assert!(report.caption_refused_with_accepted_attachment);
+            assert_eq!(
+                caption_row(&conn, command).unwrap().unwrap().state,
+                CaptionState::Refused
+            );
+            assert!(!has_pending_caption(&conn, command).unwrap());
+        }
+
+        // 2. Single attachment terminal with not_allowed_mime / too_large / rejected -> caption refused.
+        for code in ["not_allowed_mime", "too_large", "rejected"] {
+            let mut conn = ledger();
+            let command = CommandId::new();
+            let plan = plan_expansion("cap", &[AttachmentId::new()]).unwrap();
+            step(&mut conn, |tx| materialize_with_caption(tx, command, &plan, true)).unwrap();
+            step(&mut conn, |tx| mark_uploading(tx, command, 0)).unwrap();
+            step(&mut conn, |tx| record_outcome(tx, command, 0, code)).unwrap();
+            assert_eq!(
+                caption_row(&conn, command).unwrap().unwrap().state,
+                CaptionState::Refused,
+                "{code}"
+            );
+        }
+
+        // 3. 3x upload failure cap -> attachment refused, zero accepted -> caption refused.
+        {
+            let mut conn = ledger();
+            let command = CommandId::new();
+            let plan = plan_expansion("cap", &[AttachmentId::new()]).unwrap();
+            step(&mut conn, |tx| materialize_with_caption(tx, command, &plan, true)).unwrap();
+            for _ in 0..MAX_PRE_PERMIT_UPLOAD_FAILURES {
+                step(&mut conn, |tx| mark_uploading(tx, command, 0)).unwrap();
+                step(&mut conn, |tx| record_outcome(tx, command, 0, "busy")).unwrap();
+            }
+            assert_eq!(state_of(&conn, command, 0), "refused");
+            assert_eq!(
+                caption_row(&conn, command).unwrap().unwrap().state,
+                CaptionState::Refused
+            );
+        }
+
+        // 4. All attachments outcome_unknown (zero accepted) -> caption refused.
+        {
+            let mut conn = ledger();
+            let command = CommandId::new();
+            let plan = plan_expansion("cap", &[AttachmentId::new()]).unwrap();
+            step(&mut conn, |tx| materialize_with_caption(tx, command, &plan, true)).unwrap();
+            drive_to_reference_ready(&mut conn, command, 0, 1_000);
+            step(&mut conn, |tx| issue_permit(tx, command, 0, 1_100)).unwrap();
+            step(&mut conn, |tx| record_commit(tx, command, 0)).unwrap();
+            step(&mut conn, |tx| record_outcome(tx, command, 0, "failed")).unwrap();
+            assert_eq!(state_of(&conn, command, 0), "outcome_unknown");
+            assert_eq!(
+                caption_row(&conn, command).unwrap().unwrap().state,
+                CaptionState::Refused
+            );
+        }
+    }
+
+    #[test]
+    fn caption_crash_recovery_marks_in_flight_unknown_and_refuses_zero_accepted_pending() {
+        let mut conn = ledger();
+        let make = |conn: &mut Connection| {
+            let command = CommandId::new();
+            let plan = plan_expansion("cap", &[AttachmentId::new()]).unwrap();
+            step(conn, |tx| materialize_with_caption(tx, command, &plan, true)).unwrap();
+            command
+        };
+        let cmd_permit = make(&mut conn);
+        let cmd_commit = make(&mut conn);
+        let cmd_zero_accepted = make(&mut conn);
+        let cmd_with_accepted = make(&mut conn);
+        let cmd_uploading = make(&mut conn);
+
+        conn.execute_batch(&format!(
+            "UPDATE rcs_media_send_ledger SET state='accepted' WHERE command_id IN ('{cmd_permit}','{cmd_commit}','{cmd_with_accepted}');
+             UPDATE rcs_media_caption_ledger SET state='permit_issued',permit_at_ms=10 WHERE command_id='{cmd_permit}';
+             UPDATE rcs_media_caption_ledger SET state='committed',permit_at_ms=10 WHERE command_id='{cmd_commit}';
+             UPDATE rcs_media_send_ledger SET state='committed' WHERE command_id='{cmd_zero_accepted}';
+             UPDATE rcs_media_send_ledger SET state='uploading' WHERE command_id='{cmd_uploading}';"
+        ))
+        .unwrap();
+
+        step(&mut conn, recover_interrupted).unwrap();
+
+        assert_eq!(
+            caption_row(&conn, cmd_permit).unwrap().unwrap().state,
+            CaptionState::OutcomeUnknown
+        );
+        assert_eq!(
+            caption_row(&conn, cmd_commit).unwrap().unwrap().state,
+            CaptionState::OutcomeUnknown
+        );
+        assert_eq!(state_of(&conn, cmd_zero_accepted, 0), "outcome_unknown");
+        assert_eq!(
+            caption_row(&conn, cmd_zero_accepted).unwrap().unwrap().state,
+            CaptionState::Refused
+        );
+        assert_eq!(
+            caption_row(&conn, cmd_with_accepted).unwrap().unwrap().state,
+            CaptionState::Pending
+        );
+        assert_eq!(state_of(&conn, cmd_uploading, 0), "pending");
+        assert_eq!(
+            caption_row(&conn, cmd_uploading).unwrap().unwrap().state,
+            CaptionState::Pending
+        );
+    }
+
+    #[test]
+    fn caption_outcome_state_machine_handles_ok_refusals_failures_and_idempotency() {
+        // Happy path: permit_issued -> committed -> accepted + confirmation timestamp.
+        {
+            let mut conn = ledger();
+            let command = CommandId::new();
+            let plan = plan_expansion("cap", &[AttachmentId::new()]).unwrap();
+            step(&mut conn, |tx| materialize_with_caption(tx, command, &plan, true)).unwrap();
+            conn.execute(
+                "UPDATE rcs_media_send_ledger SET state='accepted' WHERE command_id=?",
+                [command.to_string()],
+            )
+            .unwrap();
+            let tmp = step(&mut conn, |tx| {
+                issue_caption_permit(tx, command, "g-conv", 5_000)
+            })
+            .unwrap();
+            assert_eq!(caption_for_tmp_id(&conn, &tmp).unwrap(), Some(command));
+            // ok before commit is rejected.
+            assert_eq!(
+                step(&mut conn, |tx| record_caption_outcome(tx, command, "ok", 5_100)),
+                Err(Error::InvalidRequest("RCS media caption outcome"))
+            );
+            step(&mut conn, |tx| record_caption_commit(tx, command)).unwrap();
+            let report =
+                step(&mut conn, |tx| record_caption_outcome(tx, command, "ok", 5_200)).unwrap();
+            assert_eq!(
+                report,
+                CaptionOutcomeReport {
+                    set_confirmation_at_ms: Some(5_000),
+                    clear_confirmation: false,
+                    emit_message_failed: false,
+                }
+            );
+            assert_eq!(
+                caption_row(&conn, command).unwrap().unwrap().state,
+                CaptionState::Accepted
+            );
+            // Duplicate ok is idempotent and does not rewrite confirmation.
+            let dup =
+                step(&mut conn, |tx| record_caption_outcome(tx, command, "ok", 5_300)).unwrap();
+            assert_eq!(dup.set_confirmation_at_ms, None);
+        }
+
+        // PermitIssued + members_changed / rejected -> refused + emit_message_failed.
+        for code in ["members_changed", "rejected"] {
+            let mut conn = ledger();
+            let command = CommandId::new();
+            let plan = plan_expansion("cap", &[AttachmentId::new()]).unwrap();
+            step(&mut conn, |tx| materialize_with_caption(tx, command, &plan, true)).unwrap();
+            conn.execute(
+                "UPDATE rcs_media_send_ledger SET state='accepted' WHERE command_id=?",
+                [command.to_string()],
+            )
+            .unwrap();
+            step(&mut conn, |tx| {
+                issue_caption_permit(tx, command, "g-conv", 5_000)
+            })
+            .unwrap();
+            let report =
+                step(&mut conn, |tx| record_caption_outcome(tx, command, code, 5_100)).unwrap();
+            assert!(report.clear_confirmation);
+            assert!(report.emit_message_failed);
+            assert_eq!(
+                caption_row(&conn, command).unwrap().unwrap().state,
+                CaptionState::Refused
+            );
+        }
+
+        // Committed + failure/timeout -> outcome_unknown + emit_message_failed.
+        {
+            let mut conn = ledger();
+            let command = CommandId::new();
+            let plan = plan_expansion("cap", &[AttachmentId::new()]).unwrap();
+            step(&mut conn, |tx| materialize_with_caption(tx, command, &plan, true)).unwrap();
+            conn.execute(
+                "UPDATE rcs_media_send_ledger SET state='accepted' WHERE command_id=?",
+                [command.to_string()],
+            )
+            .unwrap();
+            step(&mut conn, |tx| {
+                issue_caption_permit(tx, command, "g-conv", 5_000)
+            })
+            .unwrap();
+            step(&mut conn, |tx| record_caption_commit(tx, command)).unwrap();
+            let report = step(&mut conn, |tx| {
+                record_caption_outcome(tx, command, "timeout", 5_500)
+            })
+            .unwrap();
+            assert!(report.clear_confirmation);
+            assert!(report.emit_message_failed);
+            assert_eq!(
+                caption_row(&conn, command).unwrap().unwrap().state,
+                CaptionState::OutcomeUnknown
+            );
+        }
+    }
+
+    #[test]
+    fn aggregate_status_waits_for_both_media_and_caption_and_handles_caption_failure() {
+        let (_dir, client, device) = client();
+        let mut message = rcs_message(device, Direction::Outgoing);
+        let attachment = AttachmentId::new();
+        message.record.attachments.push(AttachmentReference {
+            attachment_id: attachment,
+            pending: true,
+        });
+        let command = CommandId::new();
+        let mut store = client.lock().unwrap();
+        let (conn, ctx) = store.parts();
+        insert_message(conn, &message).unwrap();
+        record_command(conn, command, message.record.message_id, device).unwrap();
+        let tx = conn.transaction().unwrap();
+        materialize_with_caption(&tx, command, &plan_expansion("cap", &[attachment]).unwrap(), true)
+            .unwrap();
+        tx.execute(
+            "UPDATE rcs_media_send_ledger SET state='accepted' WHERE command_id=?",
+            [command.to_string()],
+        )
+        .unwrap();
+        emit_rcs_media_state(&tx, &ctx, command, 0, RcsMediaSyncState::Sending, None).unwrap();
+        issue_caption_permit(&tx, command, "g-conv", 1_000).unwrap();
+        record_caption_commit(&tx, command).unwrap();
+        set_meta(&tx, &caption_confirmation_key(command), "1000").unwrap();
+
+        // Attachment Sent alone must NOT advance message aggregate to Sent while caption is unconfirmed.
+        let (_, aggregate) = apply_echo_receipt(
+            &tx,
+            &ctx,
+            command,
+            0,
+            message.record.message_id,
+            RcsProjectedStatus::Sent,
+        )
+        .unwrap();
+        assert_eq!(aggregate, None);
+
+        // Caption Sent advances aggregate to Sent and clears caption confirmation marker.
+        let (changed, aggregate) = apply_caption_echo_receipt(
+            &tx,
+            command,
+            message.record.message_id,
+            RcsProjectedStatus::Sent,
+        )
+        .unwrap();
+        assert!(changed);
+        assert_eq!(aggregate, Some(RcsMessageStatus::Sent));
+        assert_eq!(
+            get_meta(&tx, &caption_confirmation_key(command)).unwrap(),
+            None
+        );
+        assert_eq!(
+            caption_row(&tx, command).unwrap().unwrap().state,
+            CaptionState::Accepted
+        );
+
+        // Attachment Delivered waits for caption Delivered.
+        let (_, aggregate) = apply_echo_receipt(
+            &tx,
+            &ctx,
+            command,
+            0,
+            message.record.message_id,
+            RcsProjectedStatus::Delivered,
+        )
+        .unwrap();
+        assert_eq!(aggregate, Some(RcsMessageStatus::Sent));
+
+        // Caption Failed settles caption to outcome_unknown and returns Failed aggregate.
+        let (changed, aggregate) = apply_caption_echo_receipt(
+            &tx,
+            command,
+            message.record.message_id,
+            RcsProjectedStatus::Failed,
+        )
+        .unwrap();
+        assert!(changed);
+        assert_eq!(aggregate, Some(RcsMessageStatus::Failed));
+        assert_eq!(
+            caption_row(&tx, command).unwrap().unwrap().state,
+            CaptionState::OutcomeUnknown
+        );
+
+        // Attachment Read cannot advance aggregate while caption is failed.
+        let (_, aggregate) = apply_echo_receipt(
+            &tx,
+            &ctx,
+            command,
+            0,
+            message.record.message_id,
+            RcsProjectedStatus::Read,
+        )
+        .unwrap();
+        assert_eq!(aggregate, None);
+
+        // Caption later Delivered recovers from failed and advances aggregate to Delivered.
+        let (changed, aggregate) = apply_caption_echo_receipt(
+            &tx,
+            command,
+            message.record.message_id,
+            RcsProjectedStatus::Delivered,
+        )
+        .unwrap();
+        assert!(changed);
+        assert_eq!(aggregate, Some(RcsMessageStatus::Delivered));
+        assert_eq!(
+            caption_row(&tx, command).unwrap().unwrap().state,
+            CaptionState::Accepted
+        );
+    }
+
+    #[test]
+    fn caption_confirmation_expiry_settles_to_outcome_unknown_and_emits_failed_status() {
+        let (_dir, client, device) = client();
+        let config = client.lock().unwrap().config.clone();
+        let profile = KeyProfile::new(config.vault_id.0, 1).unwrap();
+        let passphrase = "correct horse battery staple";
+        let root = derive_root_key(passphrase, &profile).unwrap();
+        let header = peppy_crypto::create_vault_check_header(&root, profile.clone()).unwrap();
+        let mut message = rcs_message(device, Direction::Outgoing);
+        let attachment = AttachmentId::new();
+        message.record.attachments.push(AttachmentReference {
+            attachment_id: attachment,
+            pending: true,
+        });
+        let command = CommandId::new();
+        {
+            let mut store = client.lock().unwrap();
+            let tx = store.conn.transaction().unwrap();
+            insert_message(&tx, &message).unwrap();
+            record_command(&tx, command, message.record.message_id, device).unwrap();
+            materialize_with_caption(
+                &tx,
+                command,
+                &plan_expansion("cap", &[attachment]).unwrap(),
+                true,
+            )
+            .unwrap();
+            tx.execute(
+                "UPDATE rcs_media_send_ledger SET state='accepted',permit_at_ms=1000 WHERE command_id=?",
+                [command.to_string()],
+            )
+            .unwrap();
+            issue_caption_permit(&tx, command, "g-conv", 1_000).unwrap();
+            record_caption_commit(&tx, command).unwrap();
+            record_caption_outcome(&tx, command, "ok", 1_050).unwrap();
+            set_meta(&tx, &caption_confirmation_key(command), "1000").unwrap();
+            tx.commit().unwrap();
+        }
+        client.unlock(&profile, &header, passphrase).unwrap();
+        assert_eq!(
+            client.expire_rcs_media_confirmations_at(120_999).unwrap(),
+            0
+        );
+        assert_eq!(
+            client.expire_rcs_media_confirmations_at(121_000).unwrap(),
+            1
+        );
+        assert_eq!(
+            client.expire_rcs_media_confirmations_at(121_001).unwrap(),
+            0
+        );
+        let status = client
+            .rcs_message_status(message.record.message_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.status, RcsMessageStatus::Failed);
+        assert!(status.rcs_reported);
+        let store = client.lock().unwrap();
+        assert_eq!(
+            caption_row(&store.conn, command).unwrap().unwrap().state,
+            CaptionState::OutcomeUnknown
+        );
+        assert_eq!(
+            get_meta(&store.conn, &caption_confirmation_key(command)).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn record_receive_manifest_upgrades_unheld_media_ref_keeps_metadata_and_enforces_gateway_conflict()
+    {
+        let (_dir, client, device) = client();
+        let message = rcs_message(device, Direction::Incoming);
+        let message_id = message.record.message_id;
+        let mut store = client.lock().unwrap();
+        let (conn, ctx) = store.parts();
+        insert_message(conn, &message).unwrap();
+
+        let thumb = RcsIncomingAttachment {
+            original_index: 0,
+            media_type: "image/jpeg".into(),
+            display_name: "attachment.jpg".into(),
+            plaintext_bytes: 249_864,
+            too_large: false,
+            media_ref: r#"{"media_id":"thumb-1","thumbnail_only":true}"#.into(),
+        };
+        let full = RcsIncomingAttachment {
+            original_index: 0,
+            media_type: "image/png".into(),
+            display_name: "IMG_001.png".into(),
+            plaintext_bytes: 500_000,
+            too_large: false,
+            media_ref: r#"{"media_id":"full-1"}"#.into(),
+        };
+
+        // 1. Initial manifest writes Downloading row and one checkpoint.
+        {
+            let tx = conn.transaction().unwrap();
+            record_receive_manifest(&tx, message_id, device, std::slice::from_ref(&thumb), false, &ctx)
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        let outbox_count = |conn: &Connection| -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(outbox_count(conn), 1);
+
+        // 2. Exact match replay is a benign no-op (no duplicate checkpoint).
+        {
+            let tx = conn.transaction().unwrap();
+            record_receive_manifest(&tx, message_id, device, std::slice::from_ref(&thumb), false, &ctx)
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(outbox_count(conn), 1);
+
+        // 3. Different source gateway is always rejected with Error::Conflict.
+        {
+            let tx = conn.transaction().unwrap();
+            assert_eq!(
+                record_receive_manifest(
+                    &tx,
+                    message_id,
+                    DeviceId::new(),
+                    std::slice::from_ref(&thumb),
+                    false,
+                    &ctx,
+                ),
+                Err(Error::Conflict)
+            );
+        }
+
+        // 4. Unheld Downloading slot upgrades media_ref ONLY and preserves rcs_media_receive metadata.
+        {
+            let tx = conn.transaction().unwrap();
+            record_receive_manifest(&tx, message_id, device, std::slice::from_ref(&full), false, &ctx)
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        let tasks = pending_receive_tasks(conn, device).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].media_ref, full.media_ref);
+        assert_eq!(tasks[0].media_type, "image/jpeg");
+        assert_eq!(tasks[0].display_name, "attachment.jpg");
+        assert_eq!(tasks[0].plaintext_bytes, 249_864);
+        let view = receive_view(conn, message_id, 0).unwrap().unwrap();
+        assert_eq!(view.media_type, "image/jpeg");
+        assert_eq!(view.display_name, "attachment.jpg");
+        assert_eq!(view.plaintext_bytes, 249_864);
+        assert_eq!(outbox_count(conn), 1, "downloading state did not change");
+
+        // 5. Failed unheld slot resets to downloading and enqueues checkpoint when media_ref upgrades.
+        {
+            let tx = conn.transaction().unwrap();
+            mark_receive_state(&tx, &ctx, device, message_id, 0, RcsMediaSyncState::Failed)
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        let before_upgrade = outbox_count(conn);
+        let upgraded2 = RcsIncomingAttachment {
+            media_ref: r#"{"media_id":"full-2"}"#.into(),
+            ..full.clone()
+        };
+        {
+            let tx = conn.transaction().unwrap();
+            record_receive_manifest(
+                &tx,
+                message_id,
+                device,
+                std::slice::from_ref(&upgraded2),
+                false,
+                &ctx,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(
+            receive_view(conn, message_id, 0).unwrap().unwrap().state,
+            RcsMediaSyncState::Downloading
+        );
+        assert_eq!(
+            pending_receive_tasks(conn, device).unwrap()[0].media_ref,
+            upgraded2.media_ref
+        );
+        assert_eq!(outbox_count(conn), before_upgrade + 1);
+
+        // 6. Held slot (admission_token IS NOT NULL) is a benign no-op (does NOT overwrite media_ref).
+        {
+            let tx = conn.transaction().unwrap();
+            assert!(matches!(
+                admit_receive_download(&tx, device, message_id, 0, Some(u64::MAX)).unwrap(),
+                ReceiveDownloadAdmission::Held { .. }
+            ));
+            let upgraded3 = RcsIncomingAttachment {
+                media_ref: r#"{"media_id":"full-3"}"#.into(),
+                ..full.clone()
+            };
+            record_receive_manifest(
+                &tx,
+                message_id,
+                device,
+                std::slice::from_ref(&upgraded3),
+                false,
+                &ctx,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(
+            pending_receive_tasks(conn, device).unwrap()[0].media_ref,
+            upgraded2.media_ref
+        );
+
+        // 7. Prepared slot (prepared_attachment_id IS NOT NULL) is a benign no-op.
+        let prepared_id = AttachmentId::new();
+        conn.execute(
+            "UPDATE rcs_media_receive_local SET admission_token=NULL,prepared_attachment_id=? WHERE message_id=? AND attachment_index=0",
+            params![prepared_id.to_string(), message_id.to_string()],
+        )
+        .unwrap();
+        {
+            let tx = conn.transaction().unwrap();
+            record_receive_manifest(
+                &tx,
+                message_id,
+                device,
+                std::slice::from_ref(&thumb),
+                false,
+                &ctx,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(
+            pending_receive_tasks(conn, device).unwrap()[0].media_ref,
+            upgraded2.media_ref
+        );
+
+        // 8. Stored slot is a benign no-op.
+        conn.execute(
+            "UPDATE rcs_media_receive SET state='stored',attachment_id=? WHERE message_id=? AND attachment_index=0",
+            params![prepared_id.to_string(), message_id.to_string()],
+        )
+        .unwrap();
+        let before_stored = outbox_count(conn);
+        {
+            let tx = conn.transaction().unwrap();
+            record_receive_manifest(
+                &tx,
+                message_id,
+                device,
+                std::slice::from_ref(&thumb),
+                false,
+                &ctx,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(outbox_count(conn), before_stored);
+    }
+
+    #[test]
+    fn record_receive_manifest_ignores_too_large_empty_ref_and_thumbnail_downgrade() {
+        let (_dir, client, device) = client();
+        let message = rcs_message(device, Direction::Incoming);
+        let message_id = message.record.message_id;
+        let mut store = client.lock().unwrap();
+        let (conn, ctx) = store.parts();
+        insert_message(conn, &message).unwrap();
+
+        let full = RcsIncomingAttachment {
+            original_index: 0,
+            media_type: "image/jpeg".into(),
+            display_name: "photo.jpg".into(),
+            plaintext_bytes: 512_000,
+            too_large: false,
+            media_ref: r#"{"media_id":"full-1"}"#.into(),
+        };
+        let too_large_empty = RcsIncomingAttachment {
+            original_index: 0,
+            media_type: "image/jpeg".into(),
+            display_name: "photo.jpg".into(),
+            plaintext_bytes: 512_000,
+            too_large: true,
+            media_ref: String::new(),
+        };
+        let thumb_only = RcsIncomingAttachment {
+            original_index: 0,
+            media_type: "image/jpeg".into(),
+            display_name: "photo.jpg".into(),
+            plaintext_bytes: 512_000,
+            too_large: false,
+            media_ref: r#"{"media_id":"thumb-1","thumbnail_only":true}"#.into(),
+        };
+
+        // Initial manifest records full-size media_ref.
+        {
+            let tx = conn.transaction().unwrap();
+            record_receive_manifest(&tx, message_id, device, std::slice::from_ref(&full), false, &ctx)
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(
+            pending_receive_tasks(conn, device).unwrap()[0].media_ref,
+            full.media_ref
+        );
+
+        // 1. too_large replay with empty media_ref must NOT wipe existing media_ref.
+        {
+            let tx = conn.transaction().unwrap();
+            record_receive_manifest(
+                &tx,
+                message_id,
+                device,
+                std::slice::from_ref(&too_large_empty),
+                false,
+                &ctx,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(
+            pending_receive_tasks(conn, device).unwrap()[0].media_ref,
+            full.media_ref
+        );
+
+        // 2. thumbnail_only replay must NOT downgrade full-size media_ref.
+        {
+            let tx = conn.transaction().unwrap();
+            record_receive_manifest(
+                &tx,
+                message_id,
+                device,
+                std::slice::from_ref(&thumb_only),
+                false,
+                &ctx,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(
+            pending_receive_tasks(conn, device).unwrap()[0].media_ref,
+            full.media_ref
+        );
+
+        // 3. Even when slot is Failed, neither too_large nor thumbnail_only wipes/downgrades or resets state.
+        {
+            let tx = conn.transaction().unwrap();
+            mark_receive_state(&tx, &ctx, device, message_id, 0, RcsMediaSyncState::Failed)
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        for replay in [&too_large_empty, &thumb_only] {
+            let tx = conn.transaction().unwrap();
+            record_receive_manifest(&tx, message_id, device, std::slice::from_ref(replay), false, &ctx)
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(
+            receive_view(conn, message_id, 0).unwrap().unwrap().state,
+            RcsMediaSyncState::Failed
+        );
+        let stored_ref: Vec<u8> = conn
+            .query_row(
+                "SELECT media_ref FROM rcs_media_receive_local WHERE message_id=? AND attachment_index=0",
+                [message_id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_ref, full.media_ref.as_bytes());
+    }
+
+    #[test]
+    fn attachment_confirmation_expiry_refuses_pending_caption_when_no_live_accepted_remains() {
+        let (_dir, client, device) = client();
+        let config = client.lock().unwrap().config.clone();
+        let profile = KeyProfile::new(config.vault_id.0, 1).unwrap();
+        let passphrase = "open sesame for caption expiry";
+        let root = derive_root_key(passphrase, &profile).unwrap();
+        let header = peppy_crypto::create_vault_check_header(&root, profile.clone()).unwrap();
+        let attachment = AttachmentId::new();
+        let mut message = rcs_message(device, Direction::Outgoing);
+        message.body = "waiting caption".into();
+        message.record.attachments.push(AttachmentReference {
+            attachment_id: attachment,
+            pending: true,
+        });
+        let command = CommandId::new();
+        {
+            let mut store = client.lock().unwrap();
+            let tx = store.conn.transaction().unwrap();
+            insert_message(&tx, &message).unwrap();
+            record_command(&tx, command, message.record.message_id, device).unwrap();
+            materialize_with_caption(
+                &tx,
+                command,
+                &plan_expansion("waiting caption", &[attachment]).unwrap(),
+                true,
+            )
+            .unwrap();
+            tx.execute(
+                "UPDATE rcs_media_send_ledger SET state='accepted',permit_at_ms=1000 WHERE command_id=?",
+                [command.to_string()],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO rcs_media_send_status(message_id,attachment_index,state,reason) VALUES(?,0,'sending',NULL)",
+                [message.record.message_id.to_string()],
+            )
+            .unwrap();
+            set_meta(&tx, &confirmation_key(command, 0), "1000").unwrap();
+            tx.commit().unwrap();
+        }
+        client.unlock(&profile, &header, passphrase).unwrap();
+        assert!(client.has_pending_rcs_media_caption(command).unwrap());
+
+        assert_eq!(client.expire_rcs_media_confirmations_at(121_000).unwrap(), 1);
+        assert!(!client.has_pending_rcs_media_caption(command).unwrap());
+        let store = client.lock().unwrap();
+        assert_eq!(
+            caption_row(&store.conn, command).unwrap().unwrap().state,
+            CaptionState::Refused
+        );
+        let send_state: String = store
+            .conn
+            .query_row(
+                "SELECT state FROM rcs_media_send_status WHERE message_id=? AND attachment_index=0",
+                [message.record.message_id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(send_state, "outcome_unknown");
+    }
+
+    #[test]
+    fn client_open_recovers_in_flight_captions_to_outcome_unknown_and_queues_failed_status() {
+        let (_dir, client, device) = client();
+        let config = client.lock().unwrap().config.clone();
+        let profile = KeyProfile::new(config.vault_id.0, 1).unwrap();
+        let passphrase = "open sesame for reopen recovery";
+        let root = derive_root_key(passphrase, &profile).unwrap();
+        let header = peppy_crypto::create_vault_check_header(&root, profile.clone()).unwrap();
+        client.unlock(&profile, &header, passphrase).unwrap();
+
+        let make_cmd = |client: &Client, caption_state: &str| -> (CommandId, MessageId) {
+            let attachment = AttachmentId::new();
+            let mut message = rcs_message(device, Direction::Outgoing);
+            message.body = format!("caption-{caption_state}");
+            message.record.attachments.push(AttachmentReference {
+                attachment_id: attachment,
+                pending: true,
+            });
+            let command = CommandId::new();
+            let mut store = client.lock().unwrap();
+            let tx = store.conn.transaction().unwrap();
+            insert_message(&tx, &message).unwrap();
+            record_command(&tx, command, message.record.message_id, device).unwrap();
+            materialize_with_caption(
+                &tx,
+                command,
+                &plan_expansion(&message.body, &[attachment]).unwrap(),
+                true,
+            )
+            .unwrap();
+            tx.execute(
+                "UPDATE rcs_media_send_ledger SET state='accepted',permit_at_ms=1000 WHERE command_id=?",
+                [command.to_string()],
+            )
+            .unwrap();
+            tx.execute(
+                "UPDATE rcs_media_caption_ledger SET state=?,permit_at_ms=1000,google_conversation_id='g-conv' WHERE command_id=?",
+                params![caption_state, command.to_string()],
+            )
+            .unwrap();
+            set_meta(&tx, &caption_confirmation_key(command), "1000").unwrap();
+            tx.commit().unwrap();
+            (command, message.record.message_id)
+        };
+
+        let (cmd_permit, msg_permit) = make_cmd(&client, "permit_issued");
+        let (cmd_commit, msg_commit) = make_cmd(&client, "committed");
+        let outbox_before: i64 = {
+            let store = client.lock().unwrap();
+            store
+                .conn
+                .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
+                .unwrap()
+        };
+        drop(client);
+
+        let reopened = Client::open(config, DatabaseKey::new(&[11; 32]).unwrap()).unwrap();
+        for (command, message_id) in [(cmd_permit, msg_permit), (cmd_commit, msg_commit)] {
+            let status = reopened
+                .rcs_message_status(message_id)
+                .unwrap()
+                .expect("RcsMessageStatus::Failed should be persisted on reopen");
+            assert_eq!(status.status, RcsMessageStatus::Failed);
+            assert!(status.rcs_reported);
+
+            let store = reopened.lock().unwrap();
+            assert_eq!(
+                caption_row(&store.conn, command).unwrap().unwrap().state,
+                CaptionState::OutcomeUnknown
+            );
+            assert_eq!(
+                get_meta(&store.conn, &caption_confirmation_key(command)).unwrap(),
+                None
+            );
+        }
+        let queued_failed: Vec<MessageId> = {
+            let store = reopened.lock().unwrap();
+            let mut stmt = store
+                .conn
+                .prepare("SELECT plain FROM outbox WHERE seq > ? ORDER BY seq")
+                .unwrap();
+            stmt.query_map([outbox_before], |row| row.get::<_, Vec<u8>>(0))
+                .unwrap()
+                .filter_map(|plain| {
+                    let bytes = plain.ok()?;
+                    match serde_json::from_slice::<PrivatePayload>(&bytes).ok()? {
+                        PrivatePayload::RcsMessageStatus {
+                            message_id,
+                            status: RcsMessageStatus::Failed,
+                            rcs_reported: true,
+                        } => Some(message_id),
+                        _ => None,
+                    }
+                })
+                .collect()
+        };
+        assert!(queued_failed.contains(&msg_permit));
+        assert!(queued_failed.contains(&msg_commit));
     }
 }
