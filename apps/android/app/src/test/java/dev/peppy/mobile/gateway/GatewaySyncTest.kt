@@ -39,7 +39,9 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import uniffi.peppy_mobile_bindings.NativeClient
 import uniffi.peppy_mobile_bindings.NativeClientInterface
+import uniffi.peppy_mobile_bindings.NativeComposeDraftUpdate
 import uniffi.peppy_mobile_bindings.NativeIncomingSms
+import uniffi.peppy_mobile_bindings.NativePendingAttachmentRetentionOperation
 import uniffi.peppy_mobile_bindings.InternalException
 import uniffi.peppy_mobile_bindings.MobileBindingsException
 import uniffi.peppy_mobile_bindings.NativePhoneRuleEntry
@@ -53,6 +55,8 @@ import uniffi.peppy_mobile_bindings.NativeSnapshotManifestProgress
 import uniffi.peppy_mobile_bindings.NativeSnapshotProgress
 import uniffi.peppy_mobile_bindings.NativeSnapshotProjectionState
 import uniffi.peppy_mobile_bindings.NativeSnapshotPurpose
+import java.io.File
+import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -83,6 +87,7 @@ class GatewaySyncTest : GatewayTestBase() {
     private var compactionCapabilityResponse = LoopbackHttpServer.Response(204)
     private var capabilitiesResponse = LoopbackHttpServer.Response(204)
     private var retentionCapabilityResponse = LoopbackHttpServer.Response(404)
+    private var retentionUseResponder: ((LoopbackHttpServer.Request) -> LoopbackHttpServer.Response)? = null
     private var snapshotCompactionSupported = false
     private var snapshotCompactionActive = false
     private var snapshotOriginTagsSupported: Boolean? = null
@@ -99,6 +104,20 @@ class GatewaySyncTest : GatewayTestBase() {
         when {
             unauthorized || request.headers["authorization"] != "Bearer $TEST_TOKEN" -> LoopbackHttpServer.Response(401)
             request.method == "PUT" && path == "/v1/devices/self/retention-capability" -> retentionCapabilityResponse
+            request.method == "POST" && path.startsWith("/v1/attachments/") && path.endsWith("/retention-uses") ->
+                retentionUseResponder?.invoke(request) ?: run {
+                    val body = JSONObject(request.body)
+                    LoopbackHttpServer.Response(
+                        200,
+                        JSONObject()
+                            .put("use_id", body.getString("use_id"))
+                            .put("attachment_id", body.getString("attachment_id"))
+                            .put("device_id", body.getString("device_id"))
+                            .put("kind", body.getString("kind"))
+                            .put("state", "registered")
+                            .toString(),
+                    )
+                }
             request.method == "POST" && path == "/v1/capabilities" -> capabilitiesResponse
             request.method == "POST" && path == "/v1/compaction/capability" -> compactionCapabilityResponse
             request.method == "GET" && path == "/v1/events" ->
@@ -180,6 +199,7 @@ class GatewaySyncTest : GatewayTestBase() {
     private fun sync(
         client: NativeClientInterface,
         carrier: FakeCarrier = FakeCarrier(),
+        http: GatewayHttp = GatewayHttp(server.origin, TEST_TOKEN),
         dispatch: () -> DispatchSummary = { SmsDispatcher(context, client, carrier, routes, sendPermissionGranted = true).dispatch() },
         media: () -> MmsTransferResult = { MmsTransferResult(false, 0, 0, emptyList()) },
         contacts: () -> Boolean = { false },
@@ -195,7 +215,7 @@ class GatewaySyncTest : GatewayTestBase() {
         messagingApp: () -> Unit = {},
         phoneRules: () -> Boolean = { false },
     ) = GatewaySync(
-        client, GatewayHttp(server.origin, TEST_TOKEN), state, deviceId,
+        client, http, state, deviceId,
         dispatch = dispatch,
         capabilities = SimRoutes.capabilityReport(routes, sendPermissionGranted = true),
         media = media,
@@ -2673,6 +2693,253 @@ class GatewaySyncTest : GatewayTestBase() {
         assertNull(result.failure)
         assertFalse(result.more)
         assertEquals(listOf("PUT /v1/devices/self/retention-capability"), requests.map { it.first })
+    }
+
+    private data class DesktopMediaCommand(
+        val commandId: String,
+        val attachmentId: String,
+        val wire: String,
+        val cipherBytes: ByteArray,
+    )
+
+    private fun desktopMediaCommandEnvelope(
+        route: String,
+        body: String,
+        recipients: List<String> = listOf(nextTestRecipient()),
+    ): DesktopMediaCommand {
+        val desktop = SharedVault.desktop
+        val picture = File.createTempFile("gateway-sync-picture", ".png").apply {
+            writeBytes(byteArrayOf(1, 2, 3, 4))
+            deleteOnExit()
+        }
+        val prepared = desktop.prepareAttachment(picture.path, "image/png", "photo.png")
+        val draft = desktop.createComposeDraft(null)
+        val routeJson = JSONObject().put("gateway_device_id", deviceId).put("subscription_id", route).toString()
+        val saved = desktop.saveComposeDraft(
+            draft.draftId,
+            draft.revision,
+            NativeComposeDraftUpdate(body, recipients, listOf(prepared.attachmentId), routeJson),
+        )
+        val queued = desktop.sendComposeDraft(saved.draftId, saved.revision)
+        desktop.markAttachmentUploaded(prepared.attachmentId, UUID.randomUUID().toString())
+        val wire = desktop.pendingOutboxJson().single { JSONObject(it).getString("envelope_id") == queued.envelopeId }
+        desktop.ackOutbox(queued.envelopeId)
+        val cipherBytes = File(desktop.nativeCipherFileForUpload(prepared.attachmentId)).readBytes()
+        return DesktopMediaCommand(queued.commandId, prepared.attachmentId, wire, cipherBytes)
+    }
+
+    @Test
+    fun postReceiveRetentionRegistersNewlyReceivedMediaCommandBeforeDispatch() {
+        retentionCapabilityResponse = LoopbackHttpServer.Response(204)
+        val client = live()
+        val command = desktopMediaCommandEnvelope(SimRoutes.routeId(3), "photo caption")
+        events = JSONArray().put(record(1, command.wire))
+        assertFalse(client.attachmentRetentionPreparationPending())
+
+        val http = GatewayHttp(server.origin, TEST_TOKEN)
+        var pendingAtMedia: Boolean? = null
+        var pendingOpsAtMedia: Int? = null
+        var permitAtDispatch: NativePermitState? = null
+        val result = sync(
+            client,
+            http = http,
+            media = {
+                pendingAtMedia = client.attachmentRetentionPreparationPending()
+                pendingOpsAtMedia = client.pendingAttachmentRetentionOperations().size
+                val downloaded = File.createTempFile("gateway-sync-download", ".ppss").apply {
+                    writeBytes(command.cipherBytes)
+                    deleteOnExit()
+                }
+                client.installDownloadedAttachment(command.attachmentId, downloaded.path)
+                MmsTransferResult(false, 0, 1, emptyList())
+            },
+            dispatch = {
+                permitAtDispatch = client.beginSendAttempt(command.commandId).state
+                DispatchSummary(1, 0, 0, false)
+            },
+        ).run()
+
+        assertNull(result.failure)
+        assertFalse(result.more)
+        assertTrue(result.producersReady)
+        assertTrue(http.attachmentProducerReady())
+        assertEquals(false, pendingAtMedia)
+        assertEquals(0, pendingOpsAtMedia)
+        assertEquals("pending_send registered before DISPATCH unblocks permit", NativePermitState.PERMIT, permitAtDispatch)
+
+        val receiveIndex = requests.indexOfFirst { it.first == "GET /v1/events?after=0&limit=50" }
+        val registerTarget = "POST /v1/attachments/${command.attachmentId}/retention-uses"
+        val registerIndex = requests.indexOfFirst { it.first == registerTarget }
+        assertTrue("receive runs before post-receive retention register", receiveIndex in 0 until registerIndex)
+        assertEquals("pending_send", JSONObject(requests[registerIndex].second).getString("kind"))
+    }
+
+    @Test
+    fun postReceiveRetentionMakesNoExtraHttpCallWhenNothingNewIsPending() {
+        retentionCapabilityResponse = LoopbackHttpServer.Response(204)
+        val client = live()
+        val (_, wire) = desktopCommandEnvelope(SimRoutes.routeId(3), "plain text without media")
+        events = JSONArray().put(record(1, wire))
+        assertFalse(client.attachmentRetentionPreparationPending())
+
+        val result = sync(client).run()
+
+        assertNull(result.failure)
+        assertFalse(result.more)
+        assertTrue(result.producersReady)
+        val receiveIndex = requests.indexOfFirst { it.first == "GET /v1/events?after=0&limit=50" }
+        assertTrue(receiveIndex >= 0)
+        val postReceiveRetentionCalls = requests.drop(receiveIndex + 1).filter { (target, _) ->
+            target == "PUT /v1/devices/self/retention-capability" || target.contains("/retention-uses")
+        }
+        assertEquals("no post-receive retention HTTP requests when nothing is pending", emptyList<Pair<String, String>>(), postReceiveRetentionCalls)
+    }
+
+    @Test
+    fun postReceiveRetentionMoreSetsContinuationAndDisablesProducers() {
+        retentionCapabilityResponse = LoopbackHttpServer.Response(204)
+        val client = live()
+        var pendingAfterApply = false
+        var prepareCallsAfterApply = 0
+        val pendingClient = object : NativeClientInterface by client {
+            override fun applyPending(limit: ULong) = client.applyPending(limit).also {
+                pendingAfterApply = true
+            }
+
+            override fun attachmentRetentionPreparationPending(): Boolean =
+                if (pendingAfterApply) true else client.attachmentRetentionPreparationPending()
+
+            override fun prepareAttachmentRetentionOperations(limit: ULong): List<NativePendingAttachmentRetentionOperation> =
+                if (pendingAfterApply) {
+                    prepareCallsAfterApply++
+                    emptyList()
+                } else {
+                    client.prepareAttachmentRetentionOperations(limit)
+                }
+        }
+        val http = GatewayHttp(server.origin, TEST_TOKEN)
+        var contactsCalled = false
+        var contactPhotosCalled = false
+        var dispatchCalled = false
+
+        val result = sync(
+            pendingClient,
+            http = http,
+            contacts = { contactsCalled = true; false },
+            contactPhotos = { contactPhotosCalled = true; false },
+            dispatch = { dispatchCalled = true; DispatchSummary(0, 0, 0, false) },
+        ).run()
+
+        assertNull(result.failure)
+        assertFalse(result.accountPaused)
+        assertTrue("MORE requests another pass", result.more)
+        assertFalse("MORE disables producers", result.producersReady)
+        assertFalse(http.attachmentProducerReady())
+        assertEquals(4, prepareCallsAfterApply)
+        assertFalse(contactsCalled)
+        assertFalse(contactPhotosCalled)
+        assertTrue(dispatchCalled)
+    }
+
+    @Test
+    fun postReceiveRetentionPolicyDenialDisablesProducersAndMarksAccountPausedWithoutFailure() {
+        retentionCapabilityResponse = LoopbackHttpServer.Response(204)
+        retentionUseResponder = { policyDenial }
+        val client = live()
+        val command = desktopMediaCommandEnvelope(SimRoutes.routeId(3), "paused media send")
+        events = JSONArray().put(record(1, command.wire))
+        val http = GatewayHttp(server.origin, TEST_TOKEN)
+        var contactsCalled = false
+        var contactPhotosCalled = false
+
+        val result = sync(
+            client,
+            http = http,
+            contacts = { contactsCalled = true; false },
+            contactPhotos = { contactPhotosCalled = true; false },
+            dispatch = { DispatchSummary(0, 0, 0, false) },
+        ).run()
+
+        assertNull(result.failure)
+        assertTrue(result.accountPaused)
+        assertFalse(result.producersReady)
+        assertFalse(http.attachmentProducerReady())
+        assertFalse(contactsCalled)
+        assertFalse(contactPhotosCalled)
+    }
+
+    @Test
+    fun postReceiveRetentionTransportFailureDisablesProducersAndRecordsFailure() {
+        retentionCapabilityResponse = LoopbackHttpServer.Response(204)
+        retentionUseResponder = { LoopbackHttpServer.Response(503, """{"code":"busy"}""") }
+        val client = live()
+        val command = desktopMediaCommandEnvelope(SimRoutes.routeId(3), "transient failure media send")
+        events = JSONArray().put(record(1, command.wire))
+        val http = GatewayHttp(server.origin, TEST_TOKEN)
+        var contactsCalled = false
+        var contactPhotosCalled = false
+
+        val result = sync(
+            client,
+            http = http,
+            contacts = { contactsCalled = true; false },
+            contactPhotos = { contactPhotosCalled = true; false },
+            dispatch = { DispatchSummary(0, 0, 0, false) },
+        ).run()
+
+        assertTrue(result.failure is GatewayTransportException)
+        assertFalse(result.accountPaused)
+        assertFalse(result.producersReady)
+        assertFalse(http.attachmentProducerReady())
+        assertFalse(contactsCalled)
+        assertFalse(contactPhotosCalled)
+    }
+
+    @Test
+    fun postReceiveRetentionStaleSessionAbortsPassImmediately() {
+        retentionCapabilityResponse = LoopbackHttpServer.Response(204)
+        var current = true
+        retentionUseResponder = { request ->
+            current = false
+            val body = JSONObject(request.body)
+            LoopbackHttpServer.Response(
+                200,
+                JSONObject()
+                    .put("use_id", body.getString("use_id"))
+                    .put("attachment_id", body.getString("attachment_id"))
+                    .put("device_id", body.getString("device_id"))
+                    .put("kind", body.getString("kind"))
+                    .put("state", "registered")
+                    .toString(),
+            )
+        }
+        val client = live()
+        val command = desktopMediaCommandEnvelope(SimRoutes.routeId(3), "stale session media send")
+        events = JSONArray().put(record(1, command.wire))
+        val http = GatewayHttp(server.origin, TEST_TOKEN)
+        var contactsCalled = false
+        var mediaCalled = false
+        var contactPhotosCalled = false
+        var dispatchCalled = false
+
+        val result = sync(
+            client,
+            http = http,
+            sessionCurrent = { current },
+            contacts = { contactsCalled = true; false },
+            media = { mediaCalled = true; MmsTransferResult(false, 0, 0, emptyList()) },
+            contactPhotos = { contactPhotosCalled = true; false },
+            dispatch = { dispatchCalled = true; DispatchSummary(0, 0, 0, false) },
+        ).run()
+
+        assertNull(result.failure)
+        assertFalse(result.more)
+        assertFalse(result.producersReady)
+        assertFalse(http.attachmentProducerReady())
+        assertFalse(contactsCalled)
+        assertFalse(mediaCalled)
+        assertFalse(contactPhotosCalled)
+        assertFalse(dispatchCalled)
     }
 
     @Test

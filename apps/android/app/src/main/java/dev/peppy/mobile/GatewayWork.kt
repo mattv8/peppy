@@ -463,28 +463,7 @@ class GatewaySync(
             phase(GatewayPhase.RECOVERY_WITHDRAW) { publish(SimRoutes.capabilityReport(emptyList(), sendPermissionGranted = false)); false }
             return PassResult(false, failure, false, accountPaused)
         }
-        try {
-            http.setAttachmentProducerReady(false)
-            val retention = AttachmentRetentionDriver(client, http, sessionCurrent)
-            when (retention.run()) {
-                AttachmentRetentionDriver.Outcome.STALE -> return PassResult(false, null, false)
-                AttachmentRetentionDriver.Outcome.DEFERRED -> {
-                    retentionAllowsProducers = false
-                    if (retention.accountPaused) accountPaused = true
-                    else failure = GatewayTransportException("retention negotiation deferred")
-                }
-                AttachmentRetentionDriver.Outcome.MORE -> { retentionAllowsProducers = false; more = true }
-                AttachmentRetentionDriver.Outcome.DRAINED, AttachmentRetentionDriver.Outcome.LEGACY -> {
-                    retentionAllowsProducers = true
-                    http.setAttachmentProducerReady(true)
-                }
-            }
-        } catch (error: GatewayAuthException) {
-            throw error
-        } catch (error: Exception) {
-            retentionAllowsProducers = false
-            failure = error
-        }
+        if (!runAttachmentRetention()) return PassResult(false, null, false)
         ensureEffectsPermitted()
         phase(GatewayPhase.CAPABILITIES) {
             publish(capabilitiesForPhase())
@@ -522,6 +501,11 @@ class GatewaySync(
                 phase(GatewayPhase.NOTIFICATION_PHONE_READS) { NotificationMirrorService.runPhoneReads(); false }
                 // Synthetic records are core-only, so retire them without listener access.
                 phase(GatewayPhase.NOTIFICATION_TEST_DISMISSALS) { NotificationTestCapture.applyDismissals(client); false }
+                // Drain newly queued retention uses (such as pending_send from received media
+                // commands or releases from cancellations/retirements) before producer, media,
+                // and dispatch phases check retention.
+                ensureEffectsPermitted()
+                if (!runAttachmentRetention(onlyIfPending = true)) return PassResult(false, null, false)
                 // Contacts follow receive/apply so incoming edits are journaled first.
                 // The contact-photo phase scans the outbox backlog and waits for accepted uploads.
                 if (mayEmit() && retentionAllowsProducers && !client.contactRepairRequired()) phase(GatewayPhase.CONTACTS) { contacts() }
@@ -550,6 +534,45 @@ class GatewaySync(
 
     private fun mayEmit() = state.phase == SyncPhase.LIVE && state.outboxRejection == null
     private fun mayPrepare() = mayEmit() && state.softRejection == null
+
+    /**
+     * Runs the core-owned retention driver. Returns `false` only when the gateway session became
+     * stale mid-flight so the caller can abort the obsolete pass immediately.
+     */
+    private fun runAttachmentRetention(onlyIfPending: Boolean = false): Boolean {
+        try {
+            if (onlyIfPending && (!retentionAllowsProducers || !client.attachmentRetentionProtocolEnabled() || !client.attachmentRetentionPreparationPending())) {
+                return true
+            }
+            http.setAttachmentProducerReady(false)
+            val retention = AttachmentRetentionDriver(client, http, sessionCurrent)
+            when (retention.run()) {
+                AttachmentRetentionDriver.Outcome.STALE -> return false
+                AttachmentRetentionDriver.Outcome.DEFERRED -> {
+                    retentionAllowsProducers = false
+                    if (retention.accountPaused) accountPaused = true
+                    else if (failure == null) failure = GatewayTransportException("retention negotiation deferred")
+                }
+                AttachmentRetentionDriver.Outcome.MORE -> {
+                    retentionAllowsProducers = false
+                    more = true
+                }
+                AttachmentRetentionDriver.Outcome.DRAINED, AttachmentRetentionDriver.Outcome.LEGACY -> {
+                    retentionAllowsProducers = true
+                    http.setAttachmentProducerReady(true)
+                }
+            }
+        } catch (error: GatewayAuthException) {
+            throw error
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            retentionAllowsProducers = false
+            http.setAttachmentProducerReady(false)
+            if (failure == null) failure = error
+        }
+        return true
+    }
 
     private fun phase(phase: GatewayPhase, block: () -> Boolean) {
         try {
