@@ -9,6 +9,7 @@ const MAX_CIPHERTEXT_MEDIA_BYTES = 33 * 1024 * 1024;
 const MAX_PLUGIN_ARCHIVE_BYTES = 32 * 1024 * 1024;
 const MAX_PLUGIN_ARCHIVE_CIPHERTEXT_BYTES = 33 * 1024 * 1024;
 const MAX_PREVIEW_URL_BYTES = 2 * 1024 * 1024;
+const PREVIEW_CACHE_LIMIT = 256;
 const CIPHER_FILE = /^client\.db\.media\/cipher\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.ppss$/;
 const REMEMBERED_UNLOCK_BOOT_TIMEOUT_MS = 3_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -519,7 +520,11 @@ export class BrowserSession {
     this.requireReady();
     if (!/^[0-9a-f-]{36}$/.test(id)) return undefined;
     const cached = this.previews.get(id);
-    if (cached) return cached;
+    if (cached !== undefined) {
+      this.previews.delete(id);
+      this.previews.set(id, cached);
+      return cached;
+    }
     if (this.previewedIds.has(id)) return undefined;
     let previewUrl: unknown;
     try {
@@ -535,11 +540,17 @@ export class BrowserSession {
     } catch {
       return undefined;
     }
+    if (this.lifetime.signal.aborted || this.phaseValue !== "ready") return undefined;
     if (typeof previewUrl !== "string" || previewUrl.length > MAX_PREVIEW_URL_BYTES || !/^data:image\/png;base64,[A-Za-z0-9+/]*={0,2}$/.test(previewUrl)) {
       this.previewedIds.add(id);
       return undefined;
     }
-    if (this.previews.size >= 32) this.previews.delete(this.previews.keys().next().value!);
+    if (this.previews.has(id)) {
+      this.previews.delete(id);
+    } else if (this.previews.size >= PREVIEW_CACHE_LIMIT) {
+      const oldest = this.previews.keys().next().value;
+      if (oldest !== undefined) this.previews.delete(oldest);
+    }
     this.previews.set(id, previewUrl);
     return previewUrl;
   }
@@ -616,6 +627,8 @@ export class BrowserSession {
   public async shutdown(): Promise<void> {
     if (this.phaseValue === "closed") return;
     this.lifetime.abort();
+    this.previews.clear();
+    this.previewedIds.clear();
     const liveTeardown = this.options.liveTeardown;
     if (liveTeardown) await liveTeardown().catch(() => undefined);
     this.phaseValue = "closed";

@@ -70,6 +70,9 @@ export class BrowserScheduler {
   private protocol?: SchedulerProtocol;
   private epochValue?: VaultRefresh;
   private targetHighWater?: string;
+  private lastObservedReplayHead: string | undefined;
+  private mutationCountValue = 0;
+  private appliedContextFingerprint = "";
   private readonly historyAttempts = new Set<string>();
   private lastPublishedProgress?: string;
   /** True when this round stopped outbox delivery on a coded server refusal; reset at each round start. */
@@ -82,14 +85,38 @@ export class BrowserScheduler {
   private snapshotTooLargeAt?: number;
   private reviewOffset = 0;
 
+  private readonly session: SchedulerSession;
+
   public constructor(
-    private readonly session: SchedulerSession,
+    session: SchedulerSession,
     private readonly transport: SchedulerTransport,
     private readonly options: BrowserSchedulerOptions = {},
-  ) {}
+  ) {
+    this.session = {
+      query: (command, args) => session.query(command, args),
+      mutate: async (command, args) => {
+        this.mutationCountValue += 1;
+        return session.mutate(command, args);
+      },
+      hydrate: id => session.hydrate(id),
+      ...(session.hydrateDraftMedia ? { hydrateDraftMedia: () => session.hydrateDraftMedia!() } : {}),
+    };
+  }
 
   public get status(): SchedulerStatus { return this.statusValue; }
   public get epochStatus(): VaultRefresh | undefined { return this.epochValue; }
+  public get mutationCount(): number { return this.mutationCountValue; }
+
+  public observableStatusKey(): string {
+    return JSON.stringify({
+      mutationCount: this.mutationCountValue,
+      connection: this.statusValue.connection,
+      epoch: this.epochValue ?? null,
+      producersReady: this.retentionNegotiationResolved,
+      draftSyncEnabled: this.isDraftSyncEnabled,
+      context: this.appliedContextFingerprint,
+    });
+  }
 
   public async ensureRetentionNegotiated(signal: AbortSignal): Promise<boolean> {
     await this.options.retention?.negotiate(signal);
@@ -102,6 +129,7 @@ export class BrowserScheduler {
 
   public async unlockNewEpoch(passphrase: string): Promise<void> {
     if (!this.protocol || !this.options.rotateEpoch) throw new TransportError("invalid");
+    this.mutationCountValue += 1;
     this.epochValue = await this.protocol.unlockNewEpoch(passphrase, this.options.rotateEpoch, this.controller?.signal);
     this.options.onEpochUnlocked?.();
   }
@@ -125,7 +153,10 @@ export class BrowserScheduler {
     return this.running;
   }
 
-  public stop(): void { this.controller?.abort(); }
+  public stop(): void {
+    this.lastObservedReplayHead = undefined;
+    this.controller?.abort();
+  }
 
   /** Registers trusted host-owned interest; renderer input never reaches this scheduler API. */
   public trackHistorySearch(attemptId: string): void {
@@ -138,6 +169,7 @@ export class BrowserScheduler {
   /** User-requested retry (Reload): clears the window so the next round attempts one fresh import. */
   public retrySnapshotImport(): void {
     this.snapshotTooLargeAt = undefined;
+    this.lastObservedReplayHead = undefined;
   }
 
   public retryAttachment(id: string): void {
@@ -432,9 +464,13 @@ export class BrowserScheduler {
         throw error;
       }
       const events = array(page.events);
-      this.targetHighWater = optionalDecimal(page.high_water_cursor);
+      const highWater = optionalDecimal(page.high_water_cursor);
+      this.targetHighWater = highWater;
       if (events.length === 0) {
-        if (this.targetHighWater !== undefined) await this.session.mutate("_worker_observe_replay_head", { highWaterCursor: this.targetHighWater });
+        if (highWater !== undefined && highWater !== this.lastObservedReplayHead) {
+          await this.session.mutate("_worker_observe_replay_head", { highWaterCursor: highWater });
+          if (!signal.aborted) this.lastObservedReplayHead = highWater;
+        }
         await this.publishProgress("applying");
         await this.observeHistorySearch(attempts, context, page);
         return "caughtUp";
@@ -444,7 +480,10 @@ export class BrowserScheduler {
         await this.session.mutate("ingest_batch", { events: batch });
         await this.publishProgress("receiving");
       }
-      if (this.targetHighWater !== undefined) await this.session.mutate("_worker_observe_replay_head", { highWaterCursor: this.targetHighWater });
+      if (highWater !== undefined) {
+        await this.session.mutate("_worker_observe_replay_head", { highWaterCursor: highWater });
+        if (!signal.aborted) this.lastObservedReplayHead = highWater;
+      }
       await this.apply(signal);
       // Duplicate or quarantine-only pages may apply nothing; settle the page's final phase from durable frontiers.
       await this.publishProgress("applying");
@@ -510,6 +549,7 @@ export class BrowserScheduler {
 
   private async snapshot(signal: AbortSignal): Promise<void> {
     if (this.snapshotRetryBlocked()) throw new CoreRejectedError("snapshot-too-large");
+    this.lastObservedReplayHead = undefined;
     let attempt = 0;
     let fresh = false;
     let manifestAllowed = true;
@@ -665,14 +705,16 @@ export class BrowserScheduler {
     throwIfAborted(signal);
     const capabilities = await this.transport.json("/v1/capabilities", { method: "GET", signal });
     const connection = this.draftSyncFailed ? "error" : "connected";
-    await this.session.query("_worker_apply_server_context", {
+    const contextArgs: Record<string, unknown> = {
       devices,
       capabilities,
       connection,
       outboxRejected: this.outboxRejected,
       syncCurrent: connection === "connected" && await this.serverHeadApplied(),
       ...(this.snapshotTooLargeAt !== undefined ? { snapshotTooLarge: true } : {}),
-    });
+    };
+    const applied = await this.session.query("_worker_apply_server_context", contextArgs);
+    this.recordAppliedContext(contextArgs, applied);
   }
 
   /**
@@ -697,12 +739,14 @@ export class BrowserScheduler {
         this.transport.json("/v1/devices", { method: "GET", signal }),
         this.transport.json("/v1/capabilities", { method: "GET", signal }),
       ]);
-      await this.session.query("_worker_apply_server_context", {
+      const contextArgs: Record<string, unknown> = {
         devices,
         capabilities,
         connection: "connected",
         snapshotTooLarge: true,
-      });
+      };
+      const applied = await this.session.query("_worker_apply_server_context", contextArgs);
+      this.recordAppliedContext(contextArgs, applied);
     } catch {
       // The handled core rejection remains the visible state; polling will retry context refresh.
     }
@@ -717,15 +761,29 @@ export class BrowserScheduler {
     if (signal.aborted) return;
     try {
       // Every context write carries the refusal, or the host would clear a window that is still open.
-      await this.session.query("_worker_apply_server_context", {
+      const contextArgs: Record<string, unknown> = {
         devices: null,
         capabilities: null,
         connection,
         ...(this.snapshotTooLargeAt !== undefined ? { snapshotTooLarge: true } : {}),
-      });
+      };
+      const applied = await this.session.query("_worker_apply_server_context", contextArgs);
+      this.recordAppliedContext(contextArgs, applied);
     } catch {
       // Context is advisory; retain the original sync error and prior Rust-validated gateways.
     }
+  }
+
+  private recordAppliedContext(contextArgs: Record<string, unknown>, result: unknown): void {
+    this.appliedContextFingerprint = JSON.stringify({
+      connection: contextArgs.connection,
+      outboxRejected: contextArgs.outboxRejected === true,
+      syncCurrent: contextArgs.syncCurrent === true,
+      snapshotTooLarge: contextArgs.snapshotTooLarge === true,
+      hasRoster: contextArgs.devices !== null && contextArgs.devices !== undefined,
+      roster: stripVolatilePresenceAges(contextArgs.devices ?? null),
+      context: stripVolatilePresenceAges(result),
+    });
   }
 
   private setStatus(connection: SchedulerConnection): SchedulerStatus {
@@ -924,3 +982,13 @@ function isTerminalHistoryStatus(value: unknown): boolean {
 }
 function decimal(value: unknown): bigint { const text = requiredString(value); if (!/^(?:0|[1-9][0-9]*)$/.test(text)) throw new TransportError("invalid"); return BigInt(text); }
 function throwIfAborted(signal: AbortSignal): void { if (signal.aborted) throw new TransportError("cancelled"); }
+function stripVolatilePresenceAges(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stripVolatilePresenceAges);
+  if (typeof value !== "object" || value === null) return value;
+  const cleaned: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (key === "lastSeenAgeSeconds" || key === "last_seen_age_seconds") continue;
+    cleaned[key] = stripVolatilePresenceAges(entry);
+  }
+  return cleaned;
+}

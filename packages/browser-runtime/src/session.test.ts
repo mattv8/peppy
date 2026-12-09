@@ -40,6 +40,8 @@ vi.mock("./live.js", async importOriginal => {
   return {
     ...actual,
     LiveSupervisor: class {
+      public start(): void {}
+      public transmit(): boolean { return false; }
       public async stop(): Promise<void> { await productionHostFixture.liveTeardown; }
     },
   };
@@ -1456,5 +1458,317 @@ describe("BrowserSession", () => {
     expect(core.attachmentCommands).not.toContain(command === "publish_attachment" ? "public_image" : "export_attachment");
     expect(session.phase).toBe("ready");
     expect(upload).not.toHaveBeenCalled();
+  });
+
+  it("retains up to 256 attachment previews with LRU promotion on hit and clears them on shutdown", async () => {
+    const ids = Array.from({ length: 257 }, (_, index) => `123e4567-e89b-12d3-a456-${String(index + 1).padStart(12, "0")}`);
+    const files = [
+      { path: "client.db", bytes: encoder.encode("encrypted database") },
+      ...ids.map(attachmentId => ({ path: cipherPathFor(attachmentId), bytes: encoder.encode(`cipher-${attachmentId}`) })),
+    ];
+    const { core, session } = await unlockedAttachmentSession("ready", files, ids);
+
+    for (let index = 0; index < 256; index += 1) {
+      await expect(session.previewAttachment(ids[index]!)).resolves.toBe("data:image/png;base64,cHJldmlldw==");
+    }
+    expect(core.attachmentCommands.filter(command => command === "preview_attachment")).toHaveLength(256);
+
+    // Hit index 40 (> 32 old cap) and index 0 (promoting index 0 ahead of index 1 in LRU order).
+    await expect(session.previewAttachment(ids[40]!)).resolves.toBe("data:image/png;base64,cHJldmlldw==");
+    await expect(session.previewAttachment(ids[0]!)).resolves.toBe("data:image/png;base64,cHJldmlldw==");
+    expect(core.attachmentCommands.filter(command => command === "preview_attachment")).toHaveLength(256);
+
+    // Inserting the 257th preview evicts index 1 (least recently used), keeping promoted index 0 cached.
+    await expect(session.previewAttachment(ids[256]!)).resolves.toBe("data:image/png;base64,cHJldmlldw==");
+    expect(core.attachmentCommands.filter(command => command === "preview_attachment")).toHaveLength(257);
+
+    await expect(session.previewAttachment(ids[0]!)).resolves.toBe("data:image/png;base64,cHJldmlldw==");
+    expect(core.attachmentCommands.filter(command => command === "preview_attachment")).toHaveLength(257);
+
+    await expect(session.previewAttachment(ids[1]!)).resolves.toBe("data:image/png;base64,cHJldmlldw==");
+    expect(core.attachmentCommands.filter(command => command === "preview_attachment")).toHaveLength(258);
+
+    await session.shutdown();
+    expect((session as unknown as { previews: Map<string, string> }).previews.size).toBe(0);
+    await expect(session.previewAttachment(ids[0]!)).rejects.toThrow(BrowserSessionError);
+  });
+
+  it("skips IndexedDB checkpoint commits and changed broadcasts on unchanged 5s idle polls, then commits and notifies when high_water_cursor advances", async () => {
+    let highWaterCursor = "42";
+    let lastSeenAgeSeconds = 5;
+    let eventsCalls = 0;
+    let contextCalls = 0;
+    const observedHeads: string[] = [];
+    const nextTurn = (): Promise<void> => new Promise(resolve => {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = () => { channel.port1.close(); channel.port2.close(); resolve(); };
+      channel.port2.postMessage(null);
+    });
+    const flushAsync = async (predicate: () => boolean) => {
+      for (let step = 0; step < 200; step += 1) {
+        if (predicate()) return;
+        await nextTurn();
+      }
+      throw new Error("condition was not met");
+    };
+
+    class IdlePollCore extends TrustedCore {
+      public override async invoke(request: { command: string; args: Record<string, unknown> }): Promise<CoreResult> {
+        const { command, args } = request;
+        if (command === "_worker_identity_metadata") return { vaultId: id, deviceId: id };
+        if (command === "_worker_transport_token") return { deviceToken: "a".repeat(96) };
+        if (command === "_worker_attachment_retention_capability_request") {
+          return { method: "PUT", relativePath: "/v1/devices/self/retention-capability", jsonBody: "{}", protocolHeader: null, expectedSuccessStatus: 204 };
+        }
+        if (command === "key_status") return { activeEpoch: "1", unlockedEpochs: ["1"] };
+        if (command === "compaction_status") return { server_supported: false, server_active: false, backfill_complete: true };
+        if (command === "contact_photo_transfer_state") return { uploads: [], registrations: [], reclaims: [] };
+        if (command === "contact_repair_status") return { repairRequired: false };
+        if (command === "sync_work_status") return { pendingSeal: false, pendingApply: false, pendingSnapshot: false };
+        if (command === "_worker_draft_bootstrap_required") return { required: false };
+        if (command === "_worker_draft_sync_cursor") return { cursor: "0" };
+        if (command === "_worker_draft_review_scan_candidates") return { candidates: [] };
+        if (command === "_worker_draft_pending_uploads") return { uploads: [] };
+        if (command === "_worker_draft_pending_pushes") return { pushes: [] };
+        if (command === "_worker_draft_pending_discards") return { draftIds: [] };
+        if (command === "pending_outbox") return { envelopes: [] };
+        if (command === "pending_uploads" || command === "pending_downloads") return [];
+        if (command === "receive_cursor") return { cursor: highWaterCursor };
+        if (command === "sync_progress") return { receivedThrough: highWaterCursor, processedThrough: highWaterCursor, waitingForKeys: "0" };
+        if (command === "_worker_observe_replay_head") {
+          observedHeads.push(String(args.highWaterCursor));
+          return {};
+        }
+        if (command === "_worker_apply_server_context") {
+          contextCalls += 1;
+          return {
+            connection: args.connection,
+            deviceRole: "owner",
+            gateways: [{ id, name: "Phone", online: false, lastSeenAgeSeconds, presence: { state: "seen", last_seen_age_seconds: lastSeenAgeSeconds } }],
+          };
+        }
+        if (command === "search_local") return { indexState: "ready", hits: [] };
+        if (command === "_worker_typing_context_key") return { contextKey: null };
+        if (command === "pending_banner_candidates") return [];
+        return super.invoke(request);
+      }
+    }
+
+    const core = new IdlePollCore();
+    const fs = new MemoryFs();
+    const seededStore = new IndexedDbCheckpointStore("peppy-browser-v1");
+    await seededStore.commit(checkpoint(seededStore ? (await seededStore.load().then(loaded => loaded.kind === "present" ? loaded.checkpoint.manifest.generation : 0)) : 0));
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    productionHostFixture.core = core;
+    productionHostFixture.filesystem = fs;
+    const commitSpy = vi.spyOn(IndexedDbCheckpointStore.prototype, "commit");
+
+    vi.stubGlobal("self", { location: { origin: "https://peppy.test" } });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), "https://peppy.test");
+      const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+      if (url.pathname === "/web/config.json" || url.pathname === "/v1/devices/self/retention-capability" || url.pathname === "/v1/compaction/capability") {
+        return json({ code: "not_found" }, 404);
+      }
+      if (url.pathname === "/v1/drafts/changes") return json({ changes: [], next_after: "0", more: false });
+      if (url.pathname === "/v1/vault") {
+        return json({ vault_id: id, device_id: id, key_epoch: 1, profile_fingerprint: "fp-1", public_key_profile: {}, encrypted_vault_check_header: btoa("{}") });
+      }
+      if (url.pathname === "/v1/events") {
+        eventsCalls += 1;
+        return json({ events: [], high_water_cursor: highWaterCursor, next_after: null });
+      }
+      if (url.pathname === "/v1/devices") {
+        return json({ devices: [{ device_id: id, role: "owner", revoked: false, presence: { state: "seen", last_seen_age_seconds: lastSeenAgeSeconds } }] });
+      }
+      if (url.pathname === "/v1/capabilities") return json({ capabilities: [] });
+      if (url.pathname === "/v1/live/tickets") return new Response(null, { status: 204 });
+      throw new Error(`unexpected fetch: ${url.pathname}`);
+    }));
+
+    const deps = browserHostDependencies(locks(), () => undefined);
+    let networkChanges = 0;
+    let unsubscribe: (() => void) | undefined;
+    const host = new BrowserWorkerHost(deps);
+    const attached = workerPort();
+    try {
+      await host.attach(attached);
+      unsubscribe = deps.network?.subscribeChanges?.(() => { networkChanges += 1; });
+      attached.emit({ id: 1, command: "unlock", args: { passphrase: "correct-passphrase" } });
+      await flushAsync(() => contextCalls === 1 && attached.messages.some(message => typeof message === "object" && message !== null && "id" in message && message.id === 1));
+      await nextTurn();
+
+      expect(eventsCalls).toBe(1);
+      expect(observedHeads).toEqual(["42"]);
+      // Poll #1 itself emitted exactly 1 network change notification (not 2!).
+      expect(networkChanges).toBe(1);
+
+      const changedCount = () => attached.messages.filter(message => JSON.stringify(message) === JSON.stringify({ event: "changed" })).length;
+      const changesAfterPoll1 = changedCount();
+      const commitsAfterPoll1 = commitSpy.mock.calls.length;
+
+      // Poll #2 (5s later): same high_water_cursor "42", offline last_seen_age_seconds ticks to 10.
+      lastSeenAgeSeconds = 10;
+      await vi.advanceTimersByTimeAsync(5_000);
+      await flushAsync(() => contextCalls === 2);
+      await nextTurn();
+
+      expect(eventsCalls).toBe(2);
+      expect(observedHeads).toEqual(["42"]);
+      expect(commitSpy.mock.calls.length).toBe(commitsAfterPoll1);
+      expect(networkChanges).toBe(1);
+      expect(changedCount()).toBe(changesAfterPoll1);
+
+      // Poll #3 (5s later): high_water_cursor advances to "43".
+      highWaterCursor = "43";
+      lastSeenAgeSeconds = 15;
+      await vi.advanceTimersByTimeAsync(5_000);
+      await flushAsync(() => contextCalls === 3);
+      await nextTurn();
+
+      expect(eventsCalls).toBe(3);
+      expect(observedHeads).toEqual(["42", "43"]);
+      expect(commitSpy.mock.calls.length).toBe(commitsAfterPoll1 + 1);
+      expect(networkChanges).toBe(2);
+      expect(changedCount()).toBe(changesAfterPoll1 + 1);
+    } finally {
+      unsubscribe?.();
+      await host.stop();
+      commitSpy.mockRestore();
+      productionHostFixture.core = undefined;
+      productionHostFixture.filesystem = undefined;
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it("retries _worker_observe_replay_head and broadcasts changed when an earlier idle poll head mutation rejected", async () => {
+    let failObserveHead = true;
+    let contextCalls = 0;
+    const observedHeads: string[] = [];
+    const nextTurn = (): Promise<void> => new Promise(resolve => {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = () => { channel.port1.close(); channel.port2.close(); resolve(); };
+      channel.port2.postMessage(null);
+    });
+    const flushAsync = async (predicate: () => boolean) => {
+      for (let step = 0; step < 200; step += 1) {
+        if (predicate()) return;
+        await nextTurn();
+      }
+      throw new Error("condition was not met");
+    };
+
+    class RejectOnceIdleCore extends TrustedCore {
+      public override async invoke(request: { command: string; args: Record<string, unknown> }): Promise<CoreResult> {
+        const { command, args } = request;
+        if (command === "_worker_identity_metadata") return { vaultId: id, deviceId: id };
+        if (command === "_worker_transport_token") return { deviceToken: "a".repeat(96) };
+        if (command === "_worker_attachment_retention_capability_request") {
+          return { method: "PUT", relativePath: "/v1/devices/self/retention-capability", jsonBody: "{}", protocolHeader: null, expectedSuccessStatus: 204 };
+        }
+        if (command === "key_status") return { activeEpoch: "1", unlockedEpochs: ["1"] };
+        if (command === "compaction_status") return { server_supported: false, server_active: false, backfill_complete: true };
+        if (command === "contact_photo_transfer_state") return { uploads: [], registrations: [], reclaims: [] };
+        if (command === "contact_repair_status") return { repairRequired: false };
+        if (command === "sync_work_status") return { pendingSeal: false, pendingApply: false, pendingSnapshot: false };
+        if (command === "_worker_draft_bootstrap_required") return { required: false };
+        if (command === "_worker_draft_sync_cursor") return { cursor: "0" };
+        if (command === "_worker_draft_review_scan_candidates") return { candidates: [] };
+        if (command === "_worker_draft_pending_uploads") return { uploads: [] };
+        if (command === "_worker_draft_pending_pushes") return { pushes: [] };
+        if (command === "_worker_draft_pending_discards") return { draftIds: [] };
+        if (command === "pending_outbox") return { envelopes: [] };
+        if (command === "pending_uploads" || command === "pending_downloads") return [];
+        if (command === "receive_cursor") return { cursor: "42" };
+        if (command === "sync_progress") return { receivedThrough: "42", processedThrough: "42", waitingForKeys: "0" };
+        if (command === "_worker_observe_replay_head") {
+          observedHeads.push(String(args.highWaterCursor));
+          if (failObserveHead) {
+            failObserveHead = false;
+            throw new CoreRejectedError("core");
+          }
+          return {};
+        }
+        if (command === "_worker_apply_server_context") {
+          contextCalls += 1;
+          return { connection: args.connection, deviceRole: "owner", gateways: [] };
+        }
+        if (command === "search_local") return { indexState: "ready", hits: [] };
+        if (command === "_worker_typing_context_key") return { contextKey: null };
+        if (command === "pending_banner_candidates") return [];
+        return super.invoke(request);
+      }
+    }
+
+    const seededStore = new IndexedDbCheckpointStore("peppy-browser-v1");
+    const prior = await seededStore.load();
+    await seededStore.commit(checkpoint(prior.kind === "present" ? prior.checkpoint.manifest.generation : 0));
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    productionHostFixture.core = new RejectOnceIdleCore();
+    productionHostFixture.filesystem = new MemoryFs();
+
+    vi.stubGlobal("self", { location: { origin: "https://peppy.test" } });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), "https://peppy.test");
+      const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+      if (url.pathname === "/web/config.json" || url.pathname === "/v1/devices/self/retention-capability" || url.pathname === "/v1/compaction/capability") {
+        return json({ code: "not_found" }, 404);
+      }
+      if (url.pathname === "/v1/drafts/changes") return json({ changes: [], next_after: "0", more: false });
+      if (url.pathname === "/v1/vault") {
+        return json({ vault_id: id, device_id: id, key_epoch: 1, profile_fingerprint: "fp-1", public_key_profile: {}, encrypted_vault_check_header: btoa("{}") });
+      }
+      if (url.pathname === "/v1/events") return json({ events: [], high_water_cursor: "42", next_after: null });
+      if (url.pathname === "/v1/devices") return json({ devices: [{ device_id: id, role: "owner", revoked: false }] });
+      if (url.pathname === "/v1/capabilities") return json({ capabilities: [] });
+      if (url.pathname === "/v1/live/tickets") return new Response(null, { status: 204 });
+      throw new Error(`unexpected fetch: ${url.pathname}`);
+    }));
+
+    const deps = browserHostDependencies(locks(), () => undefined);
+    let networkChanges = 0;
+    let unsubscribe: (() => void) | undefined;
+    const host = new BrowserWorkerHost(deps);
+    const attached = workerPort();
+    try {
+      await host.attach(attached);
+      unsubscribe = deps.network?.subscribeChanges?.(() => { networkChanges += 1; });
+      attached.emit({ id: 1, command: "unlock", args: { passphrase: "correct-passphrase" } });
+      await flushAsync(() => contextCalls === 1 && attached.messages.some(message => typeof message === "object" && message !== null && "id" in message && message.id === 1));
+      await nextTurn();
+
+      expect(observedHeads).toEqual(["42"]);
+      expect(networkChanges).toBe(1);
+      const changedCount = () => attached.messages.filter(message => JSON.stringify(message) === JSON.stringify({ event: "changed" })).length;
+      const changesAfterFailedPoll = changedCount();
+
+      // Poll #1 rejected ("error"), so backoff is 10_000ms; Poll #2 retries "42", succeeds, and broadcasts changed.
+      await vi.advanceTimersByTimeAsync(10_000);
+      await flushAsync(() => contextCalls === 2);
+      await nextTurn();
+
+      expect(observedHeads).toEqual(["42", "42"]);
+      expect(networkChanges).toBe(2);
+      expect(changedCount()).toBe(changesAfterFailedPoll + 1);
+
+      // Poll #3 (5s later, same "42"): now settled, 0 mutations and 0 changed broadcasts.
+      await vi.advanceTimersByTimeAsync(5_000);
+      await flushAsync(() => contextCalls === 3);
+      await nextTurn();
+
+      expect(observedHeads).toEqual(["42", "42"]);
+      expect(networkChanges).toBe(2);
+      expect(changedCount()).toBe(changesAfterFailedPoll + 1);
+    } finally {
+      unsubscribe?.();
+      await host.stop();
+      productionHostFixture.core = undefined;
+      productionHostFixture.filesystem = undefined;
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
   });
 });
