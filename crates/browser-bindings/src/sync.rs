@@ -545,7 +545,7 @@ impl BrowserCore {
                 let gateways = self
                     .gateways_known
                     .then(|| self.context.gateways.as_deref().unwrap_or(&[]));
-                let prepared = compose::prepare_draft_send_reviewed(client, &input, gateways)
+                let prepared = compose::prepare_draft_send(client, &input, gateways)
                     .map_err(compose_failure)?;
                 match prepared {
                     compose::PreparedDraftSend::Ready(input) => serde_json::to_value(input),
@@ -1575,6 +1575,139 @@ mod tests {
     fn response(core: &mut BrowserCore, command: &str, args: Value) -> Value {
         serde_json::from_str(&core.dispatch(&json!({"command": command, "args": args}).to_string()))
             .unwrap()
+    }
+
+    fn linked_reply_prepare(stored_recipients: Vec<String>) -> (Value, u64, u64, u64, Vec<String>) {
+        use peppy_client_core::{ComposeDraftUpdate, DeviceId, LinkedReplyFixture, VaultId};
+
+        let root = tempfile::tempdir().unwrap();
+        let vault = VaultId::new();
+        let device = DeviceId::new();
+        let gateway = DeviceId::new();
+        let profile = peppy_client_core::KeyProfile::new(vault.0, 1).unwrap();
+        let header = create_vault_check_header(
+            &derive_root_key("passphrase", &profile).unwrap(),
+            profile.clone(),
+        )
+        .unwrap();
+        let client = Client::open(
+            ClientConfig {
+                database_path: root.path().join("client.db"),
+                vault_id: vault,
+                device_id: device,
+            },
+            DatabaseKey::new(&[7; 32]).unwrap(),
+        )
+        .unwrap();
+        client.unlock(&profile, &header, "passphrase").unwrap();
+        crate::test_support::settle_setup_capability(&client, &profile, "passphrase");
+        let fixture = LinkedReplyFixture::new(
+            &client,
+            &profile,
+            &header,
+            "passphrase",
+            DatabaseKey::new(&[8; 32]).unwrap(),
+            root.path().join("gateway.db"),
+            gateway,
+            None,
+        )
+        .unwrap();
+        let group = client
+            .linked_group(fixture.conversation_id)
+            .unwrap()
+            .unwrap();
+        let draft = client
+            .create_compose_draft(Some(fixture.conversation_id))
+            .unwrap();
+        let draft = client
+            .save_compose_draft(
+                draft.draft_id,
+                draft.revision,
+                ComposeDraftUpdate {
+                    text: "reply".into(),
+                    recipients: stored_recipients.clone(),
+                    route: Some(GatewayRoute::Carrier {
+                        gateway_device_id: gateway,
+                        subscription_id: "sim-1".into(),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut core = BrowserCore::new(root.path().to_owned());
+        core.client = Some(client);
+        core.device_id = Some(device);
+        let context = response(
+            &mut core,
+            "_worker_apply_server_context",
+            json!({
+                "connection": "connected",
+                "devices": {"devices": [
+                    {"device_id": device, "role": "device", "revoked": false},
+                    {"device_id": gateway, "role": "gateway", "revoked": false}
+                ]},
+                "capabilities": {"capabilities": [
+                    {"device_id": gateway, "simulator": false, "capabilities": {"sims": [
+                        {"subscription_id": "sim-1", "sms": "available", "mms": "available", "mms_content_version": 2}
+                    ]}}
+                ]}
+            }),
+        );
+        assert_eq!(context["ok"], true, "{context}");
+        let result = response(
+            &mut core,
+            "_worker_draft_prepare_send",
+            json!({"input": {
+                "id": draft.draft_id.to_string(),
+                "conversationId": fixture.conversation_id.to_string(),
+                "text": "reply",
+                "recipientIds": stored_recipients,
+                "attachmentIds": [],
+                "gatewayId": gateway.to_string(),
+                "simId": "sim-1",
+                "expectedRevision": draft.revision.to_string(),
+                "expectedMemberRevision": group.member_revision.to_string()
+            }}),
+        );
+        let current_revision = core
+            .client()
+            .unwrap()
+            .compose_draft(draft.draft_id)
+            .unwrap()
+            .unwrap()
+            .revision;
+        (
+            result,
+            draft.revision,
+            current_revision,
+            group.member_revision,
+            group.members,
+        )
+    }
+
+    #[test]
+    fn worker_prepare_linked_reply_refuses_changed_members_as_json() {
+        let (result, revision, current_revision, member_revision, roster) =
+            linked_reply_prepare(vec!["+14155552671".into()]);
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(
+            result["value"],
+            json!({
+                "accepted": false,
+                "status": "failed-before-submit",
+                "reason": "members_changed",
+                "revision": revision.to_string(),
+                "group": {"members": roster, "memberRevision": member_revision.to_string()}
+            })
+        );
+        assert_eq!(current_revision, revision);
+    }
+
+    #[test]
+    fn worker_prepare_linked_reply_with_empty_recipients_returns_roster() {
+        let (result, _, _, _, roster) = linked_reply_prepare(vec![]);
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["value"]["recipientIds"], json!(roster));
     }
 
     #[test]

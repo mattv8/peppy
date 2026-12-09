@@ -1098,6 +1098,169 @@ fn put_response(conflict: bool, duplicate: bool, revision_id: &str) -> String {
 }
 
 #[tokio::test]
+async fn linked_reply_refusal_and_reviewed_hosted_resend() {
+    let (origin, seen) = crate::contacts::tests::mock_server(|method, path, body| {
+        if method == "PUT" && path.starts_with("/v1/drafts/") {
+            return (
+                200,
+                put_response(false, false, path.rsplit('/').next().unwrap()),
+            );
+        }
+        if method == "POST" && path.ends_with("/send") {
+            let command_id = serde_json::from_str::<serde_json::Value>(body).unwrap()["command_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            return (
+                200,
+                json!({ "command_id": command_id, "duplicate": false }).to_string(),
+            );
+        }
+        (404, "{}".into())
+    })
+    .await;
+    let fixture = fixture_at(&origin);
+    let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+    unlock(&session, &fixture);
+    let gateway_id = known_gateway(&session);
+    let linked = peppy_client_core::LinkedReplyFixture::new(
+        &session.client,
+        &fixture.profile,
+        &fixture.header,
+        PHRASE,
+        peppy_client_core::DatabaseKey::new(&[7; 32]).unwrap(),
+        fixture.dir.path().join("linked-gateway.db"),
+        gateway_id.parse().unwrap(),
+        None,
+    )
+    .unwrap();
+    let group = session
+        .client
+        .linked_group(linked.conversation_id)
+        .unwrap()
+        .unwrap();
+    session.client.set_draft_sync_supported(true).unwrap();
+    let draft = session
+        .client
+        .create_compose_draft(Some(linked.conversation_id))
+        .unwrap();
+    let draft = session
+        .client
+        .save_compose_draft(
+            draft.draft_id,
+            draft.revision,
+            peppy_client_core::ComposeDraftUpdate {
+                text: "reply".into(),
+                recipients: vec!["+14155552679".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let push = session.client.pending_draft_pushes().unwrap().remove(0);
+    session
+        .client
+        .record_draft_push(
+            push.draft_id,
+            push.revision_id,
+            DraftPushOutcome::Accepted {
+                branch_id: uuid::Uuid::from_u128(1),
+                expires_at_ms: 4_102_444_800_000,
+                conflict: false,
+            },
+        )
+        .unwrap();
+    let target = linked.conversation_id.to_string();
+    let mut request = routed(
+        input(
+            &draft.draft_id.to_string(),
+            &target,
+            "",
+            &[],
+            &draft.revision.to_string(),
+        ),
+        &gateway_id,
+        "sim-1",
+    );
+    request.expected_member_revision = Some(group.member_revision.to_string());
+    let refused =
+        send_draft_for_window(&state(&fixture), &label(&target), session.clone(), request)
+            .await
+            .unwrap();
+    assert!(!refused.accepted);
+    assert_eq!(refused.reason.as_deref(), Some("members_changed"));
+    assert_eq!(
+        refused.revision.as_deref(),
+        Some(draft.revision.to_string().as_str())
+    );
+    let reviewed = refused.group.unwrap();
+    assert_eq!(reviewed.members, group.members);
+    assert_eq!(reviewed.member_revision, group.member_revision.to_string());
+    assert_eq!(
+        session
+            .client
+            .compose_draft(draft.draft_id)
+            .unwrap()
+            .unwrap()
+            .revision,
+        draft.revision
+    );
+    assert!(seen
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|request| !request.path.starts_with("/v1/drafts")));
+    linked.replay_peer(&session.client).unwrap();
+    assert!(linked.pending_commands().unwrap().is_empty());
+
+    let members: Vec<&str> = reviewed.members.iter().map(String::as_str).collect();
+    let saved = save_draft_for_window(
+        &state(&fixture),
+        &label(&target),
+        session.clone(),
+        input(
+            &draft.draft_id.to_string(),
+            &target,
+            "reply",
+            &members,
+            &draft.revision.to_string(),
+        ),
+    )
+    .await
+    .unwrap();
+    let mut request = pending_send_input(&target, &saved, &gateway_id);
+    request.expected_member_revision = Some(reviewed.member_revision.clone());
+    let sent = send_draft_for_window(&state(&fixture), &label(&target), session.clone(), request)
+        .await
+        .unwrap();
+    assert!(sent.accepted);
+    assert_eq!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.method == "POST"
+                && request.path.starts_with("/v1/drafts/")
+                && request.path.ends_with("/send"))
+            .count(),
+        1
+    );
+    linked.replay_peer(&session.client).unwrap();
+    let commands = linked.pending_commands().unwrap();
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].message.recipients, reviewed.members);
+    let seen = seen.lock().unwrap();
+    let post = seen
+        .iter()
+        .find(|request| request.method == "POST" && request.path.ends_with("/send"))
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_str(&post.body).unwrap();
+    assert_eq!(body["command_id"], commands[0].command_id.to_string());
+    assert_eq!(
+        linked.stored_group_fields(commands[0].command_id).unwrap(),
+        (Some(group.member_revision), false)
+    );
+}
+
+#[tokio::test]
 async fn pending_synced_draft_send_pushes_then_remotely_accepts_once() {
     let (origin, seen) = crate::contacts::tests::mock_server(|method, path, body| {
         if method == "PUT" && path.starts_with("/v1/drafts/") {
@@ -1871,13 +2034,17 @@ async fn pre_post_refusal_aborts_only_fresh_intent() {
     let (target, _, pending) = synced_pending_draft(&session);
     let input = pending_send_input(&target, &pending, &gateway);
     let (gateways, known) = session.gateways();
-    let prepared = peppy_desktop_api::compose::prepare_draft_send(
-        &session.client,
-        &input,
-        known.then_some(gateways.as_slice()),
-    )
-    .map_err(crate::session::compose_error)
-    .unwrap();
+    let peppy_desktop_api::compose::PreparedDraftSend::Ready(prepared) =
+        peppy_desktop_api::compose::prepare_draft_send(
+            &session.client,
+            &input,
+            known.then_some(gateways.as_slice()),
+        )
+        .map_err(crate::session::compose_error)
+        .unwrap()
+    else {
+        panic!("expected a prepared draft");
+    };
     let revision = prepared.expected_revision.parse().unwrap();
     let id = prepared.id.parse().unwrap();
     let lock = session.draft_push_lock(id);

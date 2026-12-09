@@ -1,6 +1,6 @@
 import "fake-indexeddb/auto";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { BrowserCoreError, CoreRejectedError } from "./core.js";
+import { BrowserCore, BrowserCoreError, CoreRejectedError, type EmscriptenCoreModule } from "./core.js";
 import { BrowserEnrollment, type EnrollmentSession } from "./enrollment.js";
 import { browserRememberedUnlock, BrowserWorkerHost, DraftSyncPrompt, dispatchBrowserRpc, sendBrowserDraft, type BrowserPort, type HostSession, type RpcRequest } from "./host.js";
 import { FakeLocks } from "./test-support/locks.js";
@@ -2457,6 +2457,49 @@ describe("browser host RPC", () => {
     await eventually(() => blocked.messages.some(message => typeof message === "object" && message !== null && "id" in message && message.id === 2));
     expect(blockedSend).not.toHaveBeenCalled();
     expect(blockedSession.calls).not.toContainEqual(expect.objectContaining({ command: "_worker_draft_prepare_send" }));
+  });
+
+  it.each([
+    ["named", "group-route-not-owner", "choose Pixel 7 to message this group.", "group-route-not-owner", "choose Pixel 7 to message this group."],
+    ["fallback", "group-route-not-owner", "the phone linked to this group isn't available.", "group-route-not-owner", "the phone linked to this group isn't available."],
+    ["unknown code", "private-error", "secret", "unavailable", "Browser operation failed."],
+    ["other allowed code", "invalid-recipient", "secret", "invalid-recipient", "Browser operation failed."],
+    ["maximum length message", "group-route-not-owner", "x".repeat(512), "group-route-not-owner", "x".repeat(512)],
+    ["long message", "group-route-not-owner", "x".repeat(513), "group-route-not-owner", "Browser operation failed."],
+    ["non-string message", "group-route-not-owner", 42, "group-route-not-owner", "Browser operation failed."],
+  ])("round trips a %s preparation rejection without starting an intent or transport", async (_case, code, message, expectedCode, expectedMessage) => {
+    const wasm: EmscriptenCoreModule = {
+      HEAPU8: new Uint8Array(1024), UTF8ToString: () => JSON.stringify({ ok: false, error: { code, message } }),
+      _peppy_browser_alloc: () => 8, _peppy_browser_dispatch: () => 512,
+      _peppy_browser_free_request: () => undefined, _peppy_browser_free_response: () => undefined,
+    };
+    const core = new BrowserCore(async () => wasm);
+    const session = new FakeSession();
+    const mutate = vi.fn((command: string, args: Record<string, unknown>) => core.invoke({ command, args }));
+    const json = vi.fn();
+    const discard = vi.fn();
+    const synchronizeDraft = vi.fn();
+    const host = new BrowserWorkerHost({
+      locks: locks(), boot: async () => session,
+      network: {
+        start: async () => undefined, stop: async () => undefined, producerReady: () => true,
+        sendDraft: async (args: Record<string, unknown>) => sendBrowserDraft({
+          session: { mutate, signal: new AbortController().signal }, transport: { json, discard }, synchronizeDraft, args,
+        }),
+      } as unknown as import("./host.js").BrowserNetwork,
+    });
+    const attached = port();
+    await host.attach(attached);
+    const input = { id: "00000000-0000-4000-8000-000000000001", expectedRevision: "3" };
+    attached.emit({ id: 1, command: "send_draft", args: { input } });
+    await eventually(() => response(attached, 1) !== undefined);
+    expect(response(attached, 1)).toEqual({ id: 1, ok: false, error: { code: expectedCode, message: expectedMessage } });
+    expect(mutate).toHaveBeenCalledTimes(1);
+    expect(mutate).toHaveBeenCalledWith("_worker_draft_prepare_send", { input });
+    expect(json).not.toHaveBeenCalled();
+    expect(discard).not.toHaveBeenCalled();
+    expect(synchronizeDraft).not.toHaveBeenCalled();
+    await host.stop();
   });
 
   it("returns a preparation refusal without starting an intent or transport", async () => {

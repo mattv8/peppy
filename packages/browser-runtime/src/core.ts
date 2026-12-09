@@ -1,4 +1,5 @@
 const MAX_REQUEST_BYTES = 8 * 1024 * 1024;
+const MAX_UI_ERROR_MESSAGE_LENGTH = 512;
 
 export interface EmscriptenCoreModule {
   HEAPU8: Uint8Array;
@@ -22,6 +23,7 @@ export type CoreErrorDetails = Readonly<{
   conversationId?: string;
   currentRevision?: string;
   draftId?: string;
+  uiMessage?: string;
 }>;
 
 export class BrowserCoreError extends Error {
@@ -71,7 +73,7 @@ function responseResult(json: string): CoreResult {
 
 function coreErrorDetails(error: unknown): BrowserCoreError {
   if (typeof error !== "object" || error === null || Array.isArray(error)) return new BrowserCoreError("core-error");
-  const candidate = error as { code?: unknown; conversationId?: unknown; currentRevision?: unknown; draftId?: unknown };
+  const candidate = error as { code?: unknown; conversationId?: unknown; currentRevision?: unknown; draftId?: unknown; message?: unknown };
   if (typeof candidate.code !== "string" || candidate.code === "core-poisoned" || !/^[a-z][a-z0-9-]{0,63}$/.test(candidate.code)) {
     return new BrowserCoreError("core-error");
   }
@@ -80,6 +82,7 @@ function coreErrorDetails(error: unknown): BrowserCoreError {
     ...(safeErrorId(candidate.conversationId) ? { conversationId: candidate.conversationId } : {}),
     ...(typeof candidate.currentRevision === "string" && /^(0|[1-9][0-9]{0,19})$/.test(candidate.currentRevision) && BigInt(candidate.currentRevision) <= 18_446_744_073_709_551_615n ? { currentRevision: candidate.currentRevision } : {}),
     ...(safeErrorId(candidate.draftId) ? { draftId: candidate.draftId } : {}),
+    ...(code === "group-route-not-owner" && typeof candidate.message === "string" && candidate.message.length <= MAX_UI_ERROR_MESSAGE_LENGTH ? { uiMessage: candidate.message } : {}),
   };
   return new CoreRejectedError(code, Object.keys(details).length > 0 ? details : undefined);
 }

@@ -3138,7 +3138,7 @@ async fn send_draft_for_window_traced(
         move || {
             session.check_draft_media_distribution(&input, true)?;
             let (gateways, known) = session.gateways();
-            compose::prepare_draft_send_reviewed(
+            compose::prepare_draft_send(
                 &session.client,
                 &input,
                 known.then_some(gateways.as_slice()),
