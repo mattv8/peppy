@@ -31,6 +31,36 @@ describe("StartupScreen", () => {
     expect(container.querySelector("#startup-screen")).toHaveFocus();
   });
 
+  it("renders singular Loading conversation… for composer loading and ready phases and announces slow state without tick repeats", () => {
+    vi.useFakeTimers();
+    const { container, rerender } = render(
+      <StartupScreen
+        variant="composer"
+        progress={{ phase: "loading", elapsedMs: 9000, steps: [{ phase: "opening", durationMs: 400 }] }}
+      />,
+    );
+    expect(document.getElementById("startup-title")).toHaveTextContent("Loading conversation…");
+    expect(document.getElementById("startup-announcer")).toHaveTextContent("Loading conversation…");
+    expect(container.querySelector("#startup-steps")).toBeNull();
+
+    act(() => vi.advanceTimersByTime(1000));
+    expect(container.querySelector("#startup-steps")).toBeNull();
+    expect(document.getElementById("startup-announcer")).toHaveTextContent(
+      "Loading conversation… This is taking longer than usual. Peppy is still working.",
+    );
+
+    const announcerNode = document.getElementById("startup-announcer")!;
+    const slowText = announcerNode.textContent;
+    act(() => vi.advanceTimersByTime(1000));
+    expect(document.getElementById("startup-announcer")?.textContent).toBe(slowText);
+
+    rerender(<StartupScreen variant="composer" progress={{ phase: "ready", elapsedMs: 500, steps: [] }} />);
+    expect(document.getElementById("startup-title")).toHaveTextContent("Loading conversation…");
+
+    rerender(<StartupScreen variant="main" progress={{ phase: "loading", elapsedMs: 500, steps: [] }} />);
+    expect(document.getElementById("startup-title")).toHaveTextContent("Loading conversations…");
+  });
+
   it.each(["ready", "missing"] as const)("uses mount time for %s and never lists ready steps", phase => {
     vi.useFakeTimers();
     const progress = phase === "ready" ? { phase: "ready" as const, elapsedMs: 600000, steps: [{ phase: "opening" as const, durationMs: 400 }] } : undefined;

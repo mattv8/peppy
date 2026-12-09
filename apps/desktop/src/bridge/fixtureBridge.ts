@@ -1197,6 +1197,55 @@ export const fixtureBridge: DesktopBridge = {
   },
   load_state: async (conversationId, historyFromMessageId, options) => {
     const redirectedTo = conversationId ? fixtureRedirects.get(conversationId) : undefined;
+    if (options?.conversationOnly) {
+      if (!conversationId) throw fixtureError("not-found", "The requested stored item was not found.");
+      const targetId = redirectedTo ?? conversationId;
+      if (!fixtureConversationIds().includes(targetId)) {
+        throw fixtureError("not-found", "The requested stored item was not found.");
+      }
+      const requestedRedirect = redirectedTo ? { from: conversationId, to: redirectedTo } : undefined;
+      const stored = fixtureSnapshot.conversations.find(candidate => candidate.id === targetId);
+      const draft = fixtureDrafts.get(targetId);
+      const scopedConversation = stored
+        ? (() => {
+            const composeIntent = fixtureDraftHasIntent(draft);
+            const conversation = { ...stored, composeIntent, draftOnly: composeIntent && stored.messages.length === 0 };
+            if (options?.metadataOnly) return { ...conversation, messages: [] };
+            const anchorIndex = historyFromMessageId === undefined ? -1 : conversation.messages.findIndex(message => message.id === historyFromMessageId);
+            const messages = historyFromMessageId === undefined || anchorIndex < 0
+              ? conversation.messages.slice(-50)
+              : conversation.messages.slice(anchorIndex);
+            const hasOlderMessages = historyFromMessageId === undefined || anchorIndex < 0
+              ? conversation.messages.length > messages.length
+              : anchorIndex > 0;
+            return { ...conversation, messages, hasOlderMessages };
+          })()
+        : fixtureDraftConversations().find(candidate => candidate.id === targetId)!;
+      const scopedAddresses = new Set<string>([
+        scopedConversation.name,
+        ...(scopedConversation.participants ?? []),
+        ...(draft?.recipientIds ?? []),
+      ]);
+      const scopedResolution = fixtureSnapshot.contactResolution
+        ? Object.fromEntries(
+            Object.entries(fixtureSnapshot.contactResolution).filter(([address]) => scopedAddresses.has(address)),
+          )
+        : undefined;
+      const scopedConflicts = fixtureSnapshot.contactNameConflicts?.filter(address => scopedAddresses.has(address));
+      const { contactBooks: _books, contactsPendingCount: _pending, contactSync: _sync, ...baseSnapshot } = fixtureSnapshot;
+      return {
+        ...baseSnapshot,
+        conversations: [scopedConversation],
+        notifications: [],
+        appFilters: [],
+        notificationDismissalBlocks: [],
+        contactResolution: scopedResolution,
+        ...(scopedConflicts ? { contactNameConflicts: scopedConflicts } : {}),
+        activeConversationId: targetId,
+        draft,
+        ...(requestedRedirect ? { requestedRedirect } : {}),
+      };
+    }
     const active = redirectedTo ?? (conversationId && fixtureConversationIds().includes(conversationId) ? conversationId : fixtureSnapshot.activeConversationId!);
     const requestedRedirect = redirectedTo && conversationId ? { from: conversationId, to: redirectedTo } : undefined;
     const conversations = fixtureSnapshot.conversations.map(stored => {
@@ -1205,9 +1254,8 @@ export const fixtureBridge: DesktopBridge = {
       const conversation = { ...stored, composeIntent, draftOnly: composeIntent && stored.messages.length === 0 };
       if (conversation.id !== active || options?.metadataOnly) return { ...conversation, messages: [] };
       const anchorIndex = historyFromMessageId === undefined ? -1 : conversation.messages.findIndex(message => message.id === historyFromMessageId);
-      if (historyFromMessageId !== undefined && anchorIndex < 0) throw fixtureError("not-found", "The requested stored item was not found.");
-      const messages = historyFromMessageId === undefined ? conversation.messages.slice(-50) : conversation.messages.slice(anchorIndex);
-      return { ...conversation, messages, hasOlderMessages: historyFromMessageId === undefined ? conversation.messages.length > messages.length : anchorIndex > 0 };
+      const messages = historyFromMessageId === undefined || anchorIndex < 0 ? conversation.messages.slice(-50) : conversation.messages.slice(anchorIndex);
+      return { ...conversation, messages, hasOlderMessages: historyFromMessageId === undefined || anchorIndex < 0 ? conversation.messages.length > messages.length : anchorIndex > 0 };
     });
     return { ...fixtureSnapshot, conversations: [...conversations, ...fixtureDraftConversations()], activeConversationId: active, draft: fixtureDrafts.get(active), ...(requestedRedirect ? { requestedRedirect } : {}) };
   },

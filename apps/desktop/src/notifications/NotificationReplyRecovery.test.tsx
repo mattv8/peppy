@@ -108,10 +108,57 @@ it("shows the checking label while every reply is uncertain", async () => {
 
 it("shows a one-line load error with a retry that reloads", async () => {
   const native = bridge();
-  native.load.mockRejectedValueOnce(new Error("offline")).mockRejectedValueOnce(new Error("offline")).mockResolvedValue({ sessionGeneration: "generation-1", items: [recovery] });
+  native.load.mockRejectedValueOnce(new Error("offline")).mockResolvedValue({ sessionGeneration: "generation-1", items: [recovery] });
   render(<NotificationReplyRecovery bridge={native} conversationId="conversation-1" sessionKey="session-1" unlocked draftText="" onAppend={vi.fn()} />);
   expect(await screen.findByRole("alert")).toHaveTextContent(peppyCopy.composer_status_unsent_replies_error);
   fireEvent.click(screen.getByRole("button", { name: peppyCopy.composer_status_unsent_replies_retry }));
   expect(await screen.findByRole("button", { name: "Unsent replies (1)" })).toBeInTheDocument();
-  expect(native.load).toHaveBeenCalledTimes(3);
+  expect(native.load).toHaveBeenCalledTimes(2);
+});
+
+it("loads once on mount, once when conversationId and refreshSignal change together, and refreshes when refreshSignal changes on the same conversation", async () => {
+  const native = bridge();
+  const { rerender } = render(
+    <NotificationReplyRecovery
+      bridge={native}
+      conversationId="conversation-1"
+      sessionKey="session-1"
+      refreshSignal={1}
+      unlocked
+      draftText=""
+      onAppend={vi.fn()}
+    />,
+  );
+  await waitFor(() => expect(native.load).toHaveBeenCalledTimes(1));
+  expect(native.load).toHaveBeenLastCalledWith("conversation-1");
+
+  // Switching conversationId AND refreshSignal together must invoke load ONCE, not twice.
+  rerender(
+    <NotificationReplyRecovery
+      bridge={native}
+      conversationId="conversation-2"
+      sessionKey="session-1"
+      refreshSignal={2}
+      unlocked
+      draftText=""
+      onAppend={vi.fn()}
+    />,
+  );
+  await waitFor(() => expect(native.load).toHaveBeenCalledTimes(2));
+  expect(native.load).toHaveBeenLastCalledWith("conversation-2");
+
+  // Updating refreshSignal on the SAME conversationId still triggers one reload.
+  rerender(
+    <NotificationReplyRecovery
+      bridge={native}
+      conversationId="conversation-2"
+      sessionKey="session-1"
+      refreshSignal={3}
+      unlocked
+      draftText=""
+      onAppend={vi.fn()}
+    />,
+  );
+  await waitFor(() => expect(native.load).toHaveBeenCalledTimes(3));
+  expect(native.load).toHaveBeenLastCalledWith("conversation-2");
 });

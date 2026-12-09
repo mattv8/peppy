@@ -1,0 +1,809 @@
+import "@testing-library/jest-dom/vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { App, mergeConversationOnlySnapshot } from "./App";
+import {
+  bridge,
+  fixtureBridge,
+  type AttachmentView,
+  type ConversationView,
+  type DesktopSnapshot,
+  type MessageView,
+} from "./bridge/bridge";
+import { deferred, openComposerWindow } from "./test-support/appFixtures";
+
+class ImmediateVisibleObserver {
+  private readonly callback: IntersectionObserverCallback;
+  constructor(callback: IntersectionObserverCallback) {
+    this.callback = callback;
+  }
+  observe(target: Element) {
+    const rect = {
+      width: 120,
+      height: 120,
+      top: 10,
+      bottom: 130,
+      left: 0,
+      right: 120,
+      x: 0,
+      y: 10,
+      toJSON() {},
+    };
+    this.callback(
+      [
+        {
+          target,
+          isIntersecting: true,
+          intersectionRatio: 1,
+          boundingClientRect: rect,
+          intersectionRect: rect,
+        } as unknown as IntersectionObserverEntry,
+      ],
+      this as unknown as IntersectionObserver,
+    );
+  }
+  unobserve() {}
+  disconnect() {}
+  takeRecords() {
+    return [];
+  }
+}
+
+const makeMessage = (id: string, body: string, overrides: Partial<MessageView> = {}): MessageView => ({
+  id,
+  revision: "1",
+  sender: "other",
+  body,
+  timestamp: "1788434460000",
+  attachments: [],
+  ...overrides,
+});
+
+const makeConversation = (
+  id: string,
+  name: string,
+  participants: string[],
+  messages: MessageView[],
+): ConversationView => ({
+  id,
+  name,
+  participants,
+  preview: messages.at(-1)?.body ?? "No messages",
+  unread: 0,
+  recipientlessDraft: false,
+  draftOnly: false,
+  composeIntent: false,
+  pinned: false,
+  folder: "inbox",
+  canUnblock: false,
+  messages,
+  hasOlderMessages: false,
+});
+
+describe("App conversation switching performance & caching", () => {
+  let baseSnapshot: DesktopSnapshot;
+  let stateListener: (() => void) | undefined;
+
+  beforeEach(async () => {
+    vi.restoreAllMocks();
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "visible",
+    });
+    const raw = structuredClone(await fixtureBridge.load_state());
+    const convA = makeConversation(
+      "conv-a",
+      "+12025550101",
+      ["+12025550101"],
+      [makeMessage("msg-a-1", "First message from Alice"), makeMessage("msg-a-2", "Second message from Alice")],
+    );
+    const convB = makeConversation(
+      "conv-b",
+      "+12025550102",
+      ["+12025550102"],
+      [makeMessage("msg-b-1", "Hello from Bob")],
+    );
+    const convC = makeConversation(
+      "conv-c",
+      "+12025550103",
+      ["+12025550103"],
+      [makeMessage("msg-c-1", "Hello from Carol")],
+    );
+    baseSnapshot = {
+      ...raw,
+      mode: "native",
+      sessionScopeId: "session-alpha",
+      connection: { state: "connected", origin: "https://peppy.example" },
+      encryption: { state: "unlocked", profileFingerprint: "fp-alpha" },
+      activeConversationId: "conv-a",
+      conversations: [convA, convB, convC],
+      contactResolution: {
+        "+12025550101": { contactId: "c-1", bookId: "book-1", displayName: "Alice Adams" },
+        "+12025550102": { contactId: "c-2", bookId: "book-1", displayName: "Bob Baker" },
+        "+12025550103": { contactId: "c-3", bookId: "book-1", displayName: "Carol Clark" },
+      },
+      contactNameConflicts: ["+12025550103"],
+      toneOverrides: { "+12025550101": 12 },
+    };
+    stateListener = undefined;
+    vi.spyOn(bridge, "subscribe").mockImplementation((listener) => {
+      stateListener = listener;
+      return () => {
+        if (stateListener === listener) stateListener = undefined;
+      };
+    });
+    vi.spyOn(bridge, "subscribe_drafts").mockImplementation(() =>
+      Object.assign(() => undefined, { ready: Promise.resolve() }),
+    );
+    vi.spyOn(bridge, "subscribe_lifecycle").mockReturnValue(() => undefined);
+    vi.spyOn(bridge, "subscribe_lifecycle_finished").mockReturnValue(() => undefined);
+    vi.spyOn(bridge, "set_notification_context").mockResolvedValue();
+    vi.spyOn(bridge, "mark_seen").mockResolvedValue();
+    vi.spyOn(bridge, "get_app_lock_status").mockResolvedValue({
+      enabled: false,
+      locked: false,
+      storageAvailable: true,
+      pending: false,
+    });
+    vi.spyOn(bridge, "billing_summary").mockResolvedValue({
+      provider: "none",
+      manageableIn: "website",
+      planActive: true,
+      storagePacks: 0,
+      storageRenewsWithoutPlan: false,
+      deletionPending: false,
+    });
+    vi.spyOn(bridge, "purchase_options").mockResolvedValue({ appStore: false, website: true });
+    vi.spyOn(bridge, "notification_reply_recoveries").mockResolvedValue({
+      sessionGeneration: "gen-1",
+      items: [],
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    localStorage.clear();
+    window.history.replaceState({}, "", "/");
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  const buildFullSnapshot = (activeId = "conv-a"): DesktopSnapshot => {
+    const clone = structuredClone(baseSnapshot);
+    clone.activeConversationId = activeId;
+    clone.conversations = clone.conversations.map((conversation) =>
+      conversation.id === activeId ? conversation : { ...conversation, messages: [] },
+    );
+    return clone;
+  };
+
+  const buildScopedPartial = (conversationId: string, historyFromMessageId?: string): DesktopSnapshot => {
+    const source = baseSnapshot.conversations.find((item) => item.id === conversationId);
+    if (!source) throw { code: "not-found", message: "Conversation not found" };
+    const clone = structuredClone(source);
+    if (historyFromMessageId) {
+      const anchorIndex = clone.messages.findIndex((msg) => msg.id === historyFromMessageId);
+      if (anchorIndex >= 0) {
+        clone.messages = clone.messages.slice(anchorIndex);
+        clone.hasOlderMessages = anchorIndex > 0;
+      }
+    }
+    const participant = clone.participants?.[0] ?? clone.name;
+    const resolved = baseSnapshot.contactResolution?.[participant];
+    return {
+      ...structuredClone(baseSnapshot),
+      activeConversationId: conversationId,
+      conversations: [clone],
+      notifications: [],
+      appFilters: [],
+      notificationDismissalBlocks: [],
+      contactBooks: undefined,
+      contactsPendingCount: undefined,
+      contactSync: undefined,
+      contactResolution: resolved ? { [participant]: resolved } : {},
+      contactNameConflicts: baseSnapshot.contactNameConflicts?.includes(participant) ? [participant] : [],
+    };
+  };
+
+  const waitForMessageInList = (text: string) =>
+    waitFor(() => expect(within(document.getElementById("message-list")!).getByText(text)).toBeInTheDocument());
+
+  it("uses conversationOnly partial merge on uncached switch, renders cached revisits in 0 ms without aria-busy, and purges on lock", async () => {
+    const switchToB = deferred<DesktopSnapshot>();
+    const revalidateA = deferred<DesktopSnapshot>();
+    const postLockLoadA = deferred<DesktopSnapshot>();
+    let lockedMode = false;
+
+    vi.spyOn(bridge, "load_state").mockImplementation(async (conversationId, historyFromMessageId, options) => {
+      if (lockedMode) {
+        return {
+          ...buildFullSnapshot("conv-a"),
+          encryption: { state: "locked" },
+          conversations: [],
+          notifications: [],
+          activeConversationId: undefined,
+        };
+      }
+      if (options?.conversationOnly) {
+        if (conversationId === "conv-b") return switchToB.promise;
+        if (conversationId === "conv-a") return revalidateA.promise;
+      }
+      if (conversationId === "conv-a" && postLockLoadA) {
+        // Initial load vs post-unlock load
+      }
+      return buildFullSnapshot(conversationId ?? "conv-a");
+    });
+
+    render(<App />);
+    await screen.findByText("First message from Alice");
+    expect(screen.getByRole("button", { name: /^Alice Adams/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Bob Baker/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Carol Clark/ })).toBeInTheDocument();
+
+    // 1. Switch to uncached Conv B: shows Loading conversation… + aria-busy="true", calls conversationOnly
+    vi.mocked(bridge.notification_reply_recoveries!).mockClear();
+    fireEvent.click(screen.getByRole("button", { name: /^Bob Baker/ }));
+
+    const logDuringUncachedSwitch = document.getElementById("message-list")!;
+    expect(logDuringUncachedSwitch).toHaveAttribute("aria-busy", "true");
+    expect(logDuringUncachedSwitch.querySelector("p")).toHaveTextContent("Loading conversation…");
+    expect(bridge.load_state).toHaveBeenLastCalledWith("conv-b", undefined, { conversationOnly: true });
+
+    await act(async () => {
+      switchToB.resolve(buildScopedPartial("conv-b"));
+    });
+    const messageLog = () => within(document.getElementById("message-list")!);
+    await messageLog().findByText("Hello from Bob");
+    expect(document.getElementById("message-list")).not.toHaveAttribute("aria-busy");
+
+    // Partial merge MUST preserve all 3 sidebar conversations, contact resolutions, and notification_reply_recoveries fired ONCE!
+    expect(screen.getByRole("button", { name: /^Alice Adams/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Bob Baker/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Carol Clark/ })).toBeInTheDocument();
+    expect(bridge.notification_reply_recoveries).toHaveBeenCalledTimes(1);
+    expect(bridge.notification_reply_recoveries).toHaveBeenCalledWith("conv-b");
+
+    // 2. Switch back to cached Conv A: 0 ms synchronous render BEFORE revalidateA resolves!
+    fireEvent.click(screen.getByRole("button", { name: /^Alice Adams/ }));
+
+    const logDuringCachedRevisit = document.getElementById("message-list")!;
+    expect(messageLog().getByText("First message from Alice")).toBeInTheDocument();
+    expect(messageLog().getByText("Second message from Alice")).toBeInTheDocument();
+    expect(messageLog().queryByText("Loading conversation…")).not.toBeInTheDocument();
+    expect(logDuringCachedRevisit).not.toHaveAttribute("aria-busy");
+    expect(bridge.load_state).toHaveBeenLastCalledWith("conv-a", "msg-a-1", { conversationOnly: true });
+
+    // Background revalidation appends a newly synced message on Conv A
+    baseSnapshot.conversations[0].messages.push(makeMessage("msg-a-3", "New background message from Alice"));
+    await act(async () => {
+      revalidateA.resolve(buildScopedPartial("conv-a", "msg-a-1"));
+    });
+    await messageLog().findByText("New background message from Alice");
+    expect(messageLog().getByText("First message from Alice")).toBeInTheDocument();
+
+    // 3. Vault lock purges ConversationWindowCache immediately
+    lockedMode = true;
+    await act(async () => {
+      stateListener?.();
+    });
+    await waitFor(() => expect(screen.queryByText("First message from Alice")).not.toBeInTheDocument());
+
+    // Unlock again, with Conv B load held pending: switching to Conv B MUST NOT have cached messages from before lock!
+    lockedMode = false;
+    const postUnlockSwitchB = deferred<DesktopSnapshot>();
+    vi.mocked(bridge.load_state).mockImplementation(async (conversationId, _anchor, options) => {
+      if (options?.conversationOnly && conversationId === "conv-b") return postUnlockSwitchB.promise;
+      return buildFullSnapshot(conversationId ?? "conv-a");
+    });
+    await act(async () => {
+      stateListener?.();
+    });
+    await messageLog().findByText("First message from Alice");
+
+    fireEvent.click(screen.getByRole("button", { name: /^Bob Baker/ }));
+    expect(messageLog().queryByText("Hello from Bob")).not.toBeInTheDocument();
+    expect(document.getElementById("message-list")).toHaveAttribute("aria-busy", "true");
+    expect(document.getElementById("message-list")?.querySelector("p")).toHaveTextContent("Loading conversation…");
+    await act(async () => {
+      postUnlockSwitchB.resolve(buildScopedPartial("conv-b"));
+    });
+    await messageLog().findByText("Hello from Bob");
+    void postLockLoadA;
+  });
+
+  it("caches hydrated media previews across MessageList remounts in 0 ms and purges them on app lock", async () => {
+    vi.stubGlobal("IntersectionObserver", ImmediateVisibleObserver);
+    const photoAttachment: AttachmentView = {
+      id: "att-photo-a",
+      name: "trip.jpg",
+      mediaType: "image/jpeg",
+      byteSize: 1024,
+      state: "ready",
+      mediaMeta: {
+        thumbnail: {
+          id: "thumb-photo-a",
+          name: "thumb.jpg",
+          mediaType: "image/jpeg",
+          byteSize: 256,
+          state: "ready",
+        },
+      },
+    };
+    baseSnapshot.conversations[0].messages = [
+      makeMessage("msg-photo-a", "", { transport: "mms", attachments: [photoAttachment] }),
+    ];
+
+    const hydratePreview = vi.fn(async (_messageId: string, attachmentId: string): Promise<AttachmentView> => ({
+      ...photoAttachment,
+      id: attachmentId,
+      mediaMeta: {
+        thumbnail: {
+          ...photoAttachment.mediaMeta!.thumbnail!,
+          previewUrl: "blob:hydrated-photo-a",
+        },
+      },
+    }));
+    (bridge as DesktopSnapshot & typeof bridge).hydrate_media_preview = hydratePreview;
+    vi.spyOn(bridge, "load_state").mockImplementation(async (conversationId, anchor, options) => {
+      if (options?.conversationOnly && conversationId) return buildScopedPartial(conversationId, anchor);
+      return buildFullSnapshot(conversationId ?? "conv-a");
+    });
+
+    render(<App />);
+    await waitFor(() =>
+      expect(document.querySelector('[data-media-attachment="att-photo-a"]')).toHaveAttribute("data-state", "ready"),
+    );
+    expect(document.querySelector('[data-media-attachment="att-photo-a"] img')).toHaveAttribute(
+      "src",
+      "blob:hydrated-photo-a",
+    );
+    expect(hydratePreview).toHaveBeenCalledTimes(1);
+
+    // Switch Conv A -> Conv B (unmounts Conv A's MessageList)
+    fireEvent.click(screen.getByRole("button", { name: /^Bob Baker/ }));
+    await waitForMessageInList("Hello from Bob");
+
+    // Switch Conv B -> Conv A: MediaTile renders ready synchronously in 0 ms with ZERO extra hydrate_media_preview calls!
+    const slowRevalidateA = deferred<DesktopSnapshot>();
+    vi.mocked(bridge.load_state).mockImplementationOnce(async () => slowRevalidateA.promise);
+    fireEvent.click(screen.getByRole("button", { name: /^Alice Adams/ }));
+
+    const tile = document.querySelector('[data-media-attachment="att-photo-a"]')!;
+    expect(tile).toHaveAttribute("data-state", "ready");
+    expect(tile.querySelector("img")).toHaveAttribute("src", "blob:hydrated-photo-a");
+    expect(hydratePreview).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      slowRevalidateA.resolve(buildScopedPartial("conv-a", "msg-photo-a"));
+    });
+
+    // App lock purges HydratedPreviewCache so unlocking must re-hydrate
+    vi.mocked(bridge.get_app_lock_status).mockResolvedValue({
+      enabled: true,
+      locked: true,
+      storageAvailable: true,
+      pending: false,
+    });
+    vi.mocked(bridge.load_state).mockResolvedValueOnce({
+      ...buildFullSnapshot("conv-a"),
+      connection: { state: "offline", origin: "https://peppy.example", errorCode: "app-locked" },
+      encryption: { state: "locked" },
+      conversations: [],
+      notifications: [],
+      activeConversationId: undefined,
+    });
+    await act(async () => {
+      stateListener?.();
+    });
+    await screen.findByRole("heading", { name: "Peppy is locked" });
+
+    vi.spyOn(bridge, "unlock_app").mockResolvedValue(true);
+    vi.mocked(bridge.get_app_lock_status).mockResolvedValue({
+      enabled: true,
+      locked: false,
+      storageAvailable: true,
+      pending: false,
+    });
+    vi.mocked(bridge.load_state).mockImplementation(async (conversationId) =>
+      buildFullSnapshot(conversationId ?? "conv-a"),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Unlock" }));
+    await waitFor(() => expect(hydratePreview).toHaveBeenCalledTimes(2));
+  });
+
+  it("loads Conv B immediately without waiting behind a slow background load_state for Conv A, and drops A's late response", async () => {
+    const slowBackgroundA = deferred<DesktopSnapshot>();
+    const fastSwitchB = deferred<DesktopSnapshot>();
+
+    vi.spyOn(bridge, "load_state").mockImplementation(async (conversationId, anchor, options) => {
+      if (options?.conversationOnly && conversationId === "conv-b") return fastSwitchB.promise;
+      return buildFullSnapshot(conversationId ?? "conv-a");
+    });
+
+    render(<App />);
+    await screen.findByText("First message from Alice");
+
+    // Start a slow background full refresh for Conv A
+    vi.mocked(bridge.load_state).mockImplementationOnce(async () => slowBackgroundA.promise);
+    await act(async () => {
+      stateListener?.();
+    });
+    expect(bridge.load_state).toHaveBeenLastCalledWith("conv-a", "msg-a-1");
+
+    // Click Conv B while slowBackgroundA is STILL pending: must fire immediately!
+    fireEvent.click(screen.getByRole("button", { name: /^Bob Baker/ }));
+    expect(bridge.load_state).toHaveBeenLastCalledWith("conv-b", undefined, { conversationOnly: true });
+
+    await act(async () => {
+      fastSwitchB.resolve(buildScopedPartial("conv-b"));
+    });
+    const messageLog = () => within(document.getElementById("message-list")!);
+    await messageLog().findByText("Hello from Bob");
+
+    // Now resolve slowBackgroundA late: Conv B MUST remain selected with its messages intact!
+    await act(async () => {
+      slowBackgroundA.resolve(buildFullSnapshot("conv-a"));
+    });
+    expect(messageLog().getByText("Hello from Bob")).toBeInTheDocument();
+    expect(messageLog().queryByText("First message from Alice")).not.toBeInTheDocument();
+  });
+
+  it("falls back to full load_state on conversationOnly not-found and keeps cached timeline on background revalidation error", async () => {
+    vi.spyOn(bridge, "load_state").mockImplementation(async (conversationId, anchor, options) => {
+      if (options?.conversationOnly && conversationId === "conv-c") {
+        throw { code: "not-found", message: "Conversation missing in scoped read" };
+      }
+      if (options?.conversationOnly && conversationId) {
+        return buildScopedPartial(conversationId, anchor);
+      }
+      return buildFullSnapshot(conversationId ?? "conv-a");
+    });
+
+    render(<App />);
+    await screen.findByText("First message from Alice");
+
+    // 1. Clicking Conv C gets not-found on conversationOnly -> seamlessly falls back to full load_state("conv-c")
+    fireEvent.click(screen.getByRole("button", { name: /^Carol Clark/ }));
+    await waitForMessageInList("Hello from Carol");
+    expect(bridge.load_state).toHaveBeenCalledWith("conv-c", undefined, { conversationOnly: true });
+    expect(bridge.load_state).toHaveBeenCalledWith("conv-c");
+
+    // 2. Switching back to cached Conv A when background revalidation fails keeps Conv A's cached timeline visible!
+    vi.mocked(bridge.load_state).mockRejectedValueOnce(new Error("Transient IPC timeout"));
+    fireEvent.click(screen.getByRole("button", { name: /^Alice Adams/ }));
+
+    await waitFor(() =>
+      expect(document.querySelector('[data-app-notice-source="refresh"]')).toHaveTextContent("Transient IPC timeout"),
+    );
+    expect(screen.getByText("First message from Alice")).toBeInTheDocument();
+    expect(screen.queryByText("Loading conversation…")).not.toBeInTheDocument();
+    expect(document.getElementById("message-list")).not.toHaveAttribute("aria-busy");
+  });
+
+  it("defers peppy://state refreshes while document.visibilityState is hidden and flushes once when visible", async () => {
+    vi.spyOn(bridge, "load_state").mockImplementation(async (conversationId) =>
+      buildFullSnapshot(conversationId ?? "conv-a"),
+    );
+
+    render(<App />);
+    await screen.findByText("First message from Alice");
+    const callsAfterMount = vi.mocked(bridge.load_state).mock.calls.length;
+
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "hidden",
+    });
+
+    await act(async () => {
+      stateListener?.();
+      stateListener?.();
+      stateListener?.();
+    });
+    expect(bridge.load_state).toHaveBeenCalledTimes(callsAfterMount);
+
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "visible",
+    });
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await waitFor(() => expect(bridge.load_state).toHaveBeenCalledTimes(callsAfterMount + 1));
+  });
+
+  it("boots composer/head windows with singular startup copy, themed shell, single load_state, and zero main-window IPCs", async () => {
+    localStorage.setItem("peppy.layout.v1", JSON.stringify({ theme: "dark", accentColor: 99 }));
+    const initialLoad = deferred<DesktopSnapshot>();
+    vi.spyOn(bridge, "load_state").mockImplementation(async () => initialLoad.promise);
+    const originalLaunchProgress = bridge.launch_progress;
+    const originalSubscribeLaunchProgress = bridge.subscribe_launch_progress;
+    bridge.launch_progress = vi.fn().mockResolvedValue({ phase: "loading", elapsedMs: 120, steps: [] });
+    bridge.subscribe_launch_progress = vi
+      .fn()
+      .mockImplementation(() => Object.assign(() => undefined, { ready: Promise.resolve() }));
+
+    try {
+      openComposerWindow("conv-a", true);
+      render(<App />);
+
+      const shellWhileLoading = document.getElementById("composer-shell")!;
+      expect(shellWhileLoading).toHaveClass("theme-dark", "head-panel-shell");
+      expect(shellWhileLoading).toHaveAttribute("data-accent", "99");
+      await waitFor(() => expect(document.getElementById("startup-title")).toHaveTextContent("Loading conversation…"));
+
+      await act(async () => {
+        initialLoad.resolve({
+          ...buildScopedPartial("conv-a"),
+          head: { enabled: true, capability: "supported", panel: true },
+        });
+      });
+      await waitForMessageInList("First message from Alice");
+
+      expect(bridge.load_state).toHaveBeenCalledTimes(1);
+      expect(bridge.get_app_lock_status).not.toHaveBeenCalled();
+      expect(bridge.billing_summary).not.toHaveBeenCalled();
+      expect(bridge.purchase_options).not.toHaveBeenCalled();
+    } finally {
+      bridge.launch_progress = originalLaunchProgress;
+      bridge.subscribe_launch_progress = originalSubscribeLaunchProgress;
+    }
+  });
+
+  it("clears stale rcsStatus and syncProgress to undefined and updates counts when switching via conversationOnly partial merge", async () => {
+    const gatewayId = baseSnapshot.gateways[0].id;
+    const expiresAtMs = String(Date.now() + 60_000);
+    baseSnapshot.gateways = [{ ...baseSnapshot.gateways[0], simulated: false }];
+    baseSnapshot.rcsStatus = {
+      gateways: [
+        {
+          gatewayId,
+          state: "linked",
+          current: true,
+          available: true,
+          healthy: true,
+          phoneResponsive: true,
+          observedAtMs: "0",
+          capabilityRevision: "1",
+          expiresAtMs,
+        },
+      ],
+      eligibilities: [
+        {
+          conversationId: "conv-a",
+          gatewayId,
+          eligibility: "eligible",
+          observedAtMs: "0",
+          mappingRevision: "1",
+          expiresAtMs,
+        },
+      ],
+    };
+    baseSnapshot.syncProgress = {
+      phase: "updating",
+      receivedThrough: "10",
+      processedThrough: "5",
+      updateCompleted: "5",
+      updateTotal: "10",
+    };
+    baseSnapshot.pendingCount = 5;
+    baseSnapshot.quarantineCount = 2;
+    baseSnapshot.conversations[1] = {
+      ...baseSnapshot.conversations[1],
+      rcsEncryption: true,
+      messages: [makeMessage("msg-b-1", "Hello from Bob", { transport: "rcs" })],
+    };
+
+    vi.spyOn(bridge, "load_state").mockImplementation(async (conversationId, anchor, options) => {
+      if (options?.conversationOnly && conversationId === "conv-b") {
+        return {
+          ...buildScopedPartial("conv-b", anchor),
+          rcsStatus: undefined,
+          syncProgress: undefined,
+          pendingCount: 0,
+          quarantineCount: 9,
+        };
+      }
+      if (options?.conversationOnly && conversationId) {
+        return buildScopedPartial(conversationId, anchor);
+      }
+      return buildFullSnapshot(conversationId ?? "conv-a");
+    });
+
+    render(<App />);
+    await screen.findByText("First message from Alice");
+    expect(document.querySelector('[data-disclosure="history"]')).toHaveAttribute("data-history-phase", "updating");
+
+    fireEvent.click(screen.getByRole("button", { name: /^Bob Baker/ }));
+    await waitForMessageInList("Hello from Bob");
+
+    // Direct partial-merge contract: rcsStatus and syncProgress clear to undefined, and pendingCount/quarantineCount update
+    const merged = mergeConversationOnlySnapshot(
+      buildFullSnapshot("conv-a"),
+      {
+        ...buildScopedPartial("conv-b"),
+        rcsStatus: undefined,
+        syncProgress: undefined,
+        pendingCount: 0,
+        quarantineCount: 9,
+      },
+      undefined,
+      "conv-b",
+    );
+    expect(merged.rcsStatus).toBeUndefined();
+    expect(merged.syncProgress).toBeUndefined();
+    expect(merged.pendingCount).toBe(0);
+    expect(merged.quarantineCount).toBe(9);
+
+    // Cleared syncProgress (undefined) must not retain Conv A's "updating" status
+    expect(document.querySelector('[data-disclosure="history"]')).toBeNull();
+
+    // Cleared rcsStatus (undefined) must not leak Conv A's linked gatewayStatus onto known-RCS Conv B and block Send
+    const textarea = document.getElementById("composer-textarea")!;
+    fireEvent.change(textarea, { target: { value: "Reply without stale RCS block" } });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Send" })).toBeEnabled());
+  });
+
+  it("evicts cached conversation windows immediately on intermediate connection.errorCode === 'revoked' snapshots", async () => {
+    let mode: "normal" | "revoked-refresh" | "hold-a" | "revoked-partial-b" = "normal";
+    const heldLoadA = deferred<DesktopSnapshot>();
+
+    vi.spyOn(bridge, "load_state").mockImplementation(async (conversationId, anchor, options) => {
+      if (mode === "revoked-refresh") {
+        return {
+          ...buildFullSnapshot("conv-b"),
+          connection: { state: "offline", origin: "https://peppy.example", errorCode: "revoked" },
+          encryption: { state: "unlocked", profileFingerprint: "fp-alpha" },
+        };
+      }
+      if (mode === "hold-a" && options?.conversationOnly && conversationId === "conv-a") {
+        return heldLoadA.promise;
+      }
+      if (mode === "revoked-partial-b" && options?.conversationOnly && conversationId === "conv-b") {
+        return {
+          ...buildScopedPartial("conv-b", anchor),
+          connection: { state: "offline", origin: "https://peppy.example", errorCode: "revoked" },
+          encryption: { state: "unlocked", profileFingerprint: "fp-alpha" },
+        };
+      }
+      if (options?.conversationOnly && conversationId) {
+        return buildScopedPartial(conversationId, anchor);
+      }
+      return buildFullSnapshot(conversationId ?? "conv-a");
+    });
+
+    render(<App />);
+    await screen.findByText("First message from Alice");
+
+    // Switch Conv A -> Conv B so Conv A is cached in ConversationWindowCache
+    fireEvent.click(screen.getByRole("button", { name: /^Bob Baker/ }));
+    await waitForMessageInList("Hello from Bob");
+
+    // 1. Intermediate revoked snapshot (while encryption.state is still "unlocked") purges caches immediately
+    mode = "revoked-refresh";
+    await act(async () => {
+      stateListener?.();
+    });
+    await waitFor(() => expect(document.querySelector("[data-header-title]")).toHaveTextContent("Set up Peppy"));
+
+    // Recover connection on Conv B, then click Conv A: Conv A MUST NOT render pre-revocation cached messages
+    mode = "hold-a";
+    await act(async () => {
+      stateListener?.();
+    });
+    await waitForMessageInList("Hello from Bob");
+
+    fireEvent.click(screen.getByRole("button", { name: /^Alice Adams/ }));
+    const logAfterRevoke = document.getElementById("message-list")!;
+    expect(within(logAfterRevoke).queryByText("First message from Alice")).not.toBeInTheDocument();
+    expect(logAfterRevoke).toHaveAttribute("aria-busy", "true");
+
+    await act(async () => {
+      heldLoadA.resolve(buildScopedPartial("conv-a"));
+    });
+    await waitForMessageInList("First message from Alice");
+
+    // 2. If performConversationSwitch receives partial.connection.errorCode === "revoked", it clears caches and falls back to full refresh
+    mode = "revoked-partial-b";
+    vi.mocked(bridge.load_state).mockClear();
+    fireEvent.click(screen.getByRole("button", { name: /^Bob Baker/ }));
+    await waitFor(() => expect(bridge.load_state).toHaveBeenCalledWith("conv-b"));
+  });
+
+  it("clears data-revalidating when a concurrent peppy://state refresh or not-found fallback supersedes revalidation", async () => {
+    const revalidateA = deferred<DesktopSnapshot>();
+    let failCachedBWithNotFound = false;
+
+    vi.spyOn(bridge, "load_state").mockImplementation(async (conversationId, anchor, options) => {
+      if (options?.conversationOnly && conversationId === "conv-a") {
+        return revalidateA.promise;
+      }
+      if (options?.conversationOnly && conversationId === "conv-b" && failCachedBWithNotFound) {
+        throw { code: "not-found", message: "Conversation missing in scoped read" };
+      }
+      if (options?.conversationOnly && conversationId) {
+        return buildScopedPartial(conversationId, anchor);
+      }
+      return buildFullSnapshot(conversationId ?? "conv-a");
+    });
+
+    render(<App />);
+    await screen.findByText("First message from Alice");
+
+    // Switch Conv A -> Conv B (caches both A and B)
+    fireEvent.click(screen.getByRole("button", { name: /^Bob Baker/ }));
+    await waitForMessageInList("Hello from Bob");
+
+    // 1. Switch back to cached Conv A: data-revalidating="true" while revalidateA is pending
+    fireEvent.click(screen.getByRole("button", { name: /^Alice Adams/ }));
+    expect(document.getElementById("message-list")).toHaveAttribute("data-revalidating", "true");
+
+    // Concurrent peppy://state refresh runs and finishes while revalidateA is in flight
+    await act(async () => {
+      stateListener?.();
+    });
+    await waitFor(() => expect(document.getElementById("message-list")).not.toHaveAttribute("data-revalidating"));
+
+    await act(async () => {
+      revalidateA.resolve(buildScopedPartial("conv-a", "msg-a-1"));
+    });
+    expect(document.getElementById("message-list")).not.toHaveAttribute("data-revalidating");
+
+    // 2. Switch to cached Conv B when conversationOnly rejects with not-found -> fallback full refresh must also clear data-revalidating
+    failCachedBWithNotFound = true;
+    fireEvent.click(screen.getByRole("button", { name: /^Bob Baker/ }));
+    await waitFor(() => expect(bridge.load_state).toHaveBeenCalledWith("conv-b"));
+    await waitFor(() => expect(document.getElementById("message-list")).not.toHaveAttribute("data-revalidating"));
+  });
+
+  it("preserves active conversation hasOlderMessages when an out-of-order explicit refresh settles for another conversation", async () => {
+    baseSnapshot.conversations[1] = {
+      ...baseSnapshot.conversations[1],
+      hasOlderMessages: true,
+    };
+    baseSnapshot.conversations[2] = {
+      ...baseSnapshot.conversations[2],
+      hasOlderMessages: false,
+    };
+
+    const pinDeferred = deferred<void>();
+    vi.spyOn(bridge, "list_contact_name_candidates").mockResolvedValue({
+      candidates: [{ bookId: "book-1", contactId: "c-3", displayName: "Carol Clark" }],
+      pinned: null,
+      moreIndexing: false,
+    });
+    vi.spyOn(bridge, "set_contact_name_pin").mockImplementation(() => pinDeferred.promise);
+    vi.spyOn(bridge, "load_state").mockImplementation(async (conversationId, anchor, options) => {
+      if (options?.conversationOnly && conversationId) {
+        return buildScopedPartial(conversationId, anchor);
+      }
+      return buildFullSnapshot(conversationId ?? "conv-a");
+    });
+
+    render(<App />);
+    await screen.findByText("First message from Alice");
+
+    // 1. Open Conv C (which has a contact conflict) and start saving a contact-name pin
+    fireEvent.click(screen.getByRole("button", { name: /^Carol Clark/ }));
+    await waitForMessageInList("Hello from Carol");
+    fireEvent.click(document.getElementById("conversation-contact-chooser")!);
+    const radio = await screen.findByRole("radio");
+    fireEvent.click(radio);
+    fireEvent.click(document.querySelector<HTMLButtonElement>('[data-action="remember-contact-name"]')!);
+    expect(bridge.set_contact_name_pin).toHaveBeenCalledTimes(1);
+
+    // 2. Before set_contact_name_pin settles, switch to Conv B (which has hasOlderMessages: true)
+    fireEvent.click(screen.getByRole("button", { name: /^Bob Baker/ }));
+    await waitForMessageInList("Hello from Bob");
+    expect(document.getElementById("history-load-button")).toBeInTheDocument();
+
+    // 3. Resolve set_contact_name_pin -> triggers explicit refresh("conv-c") while Conv B is active
+    await act(async () => {
+      pinDeferred.resolve();
+    });
+    await waitFor(() => expect(bridge.load_state).toHaveBeenCalledWith("conv-c"));
+
+    // Conv B must remain active AND retain its hasOlderMessages: true ("Load older messages" button)!
+    expect(within(document.getElementById("message-list")!).getByText("Hello from Bob")).toBeInTheDocument();
+    expect(document.getElementById("history-load-button")).toBeInTheDocument();
+  });
+});

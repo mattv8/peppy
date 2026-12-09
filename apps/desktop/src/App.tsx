@@ -160,6 +160,7 @@ import { ComposerPluginActions } from "./plugin-slots/ComposerPluginActions";
 import { PluginGlyph, PluginTabPanel, PluginViewPane, pluginRailItems } from "./plugin-slots/PluginViewPane";
 import { PluginOverflowMenu } from "./plugin-slots/PluginOverflowMenu";
 import { MediaActionsProvider, type SaveOutcome as GallerySaveOutcome } from "./media/MediaActionsContext";
+import { ConversationWindowCache, HydratedPreviewCache } from "./conversations/conversationCache";
 import { clipboardImageSupported } from "./media/clipboard";
 import { InlineMedia } from "./media/InlineMedia";
 import { MessageText } from "./message-links";
@@ -251,6 +252,7 @@ import { IsolatedText } from "./notices/IsolatedText";
 type RefreshRequest = {
   conversationId?: string;
   explicit: boolean;
+  beforeCommit?: () => Promise<void>;
   waiters: Array<{ resolve: () => void; reject: (error: unknown) => void }>;
 };
 
@@ -271,10 +273,139 @@ export type PendingSend = {
 
 /** A stable empty list, so effects keyed on the snapshot's notifications do not re-run while no snapshot is loaded. */
 const EMPTY_NOTIFICATIONS: MirroredNotification[] = [];
+const EMPTY_TONE_OVERRIDES: Record<string, number> = {};
+const EMPTY_CONVERSATION_ROWS: Conversation[] = [];
+const EMPTY_FOLDER_COUNTS: Record<ConversationFolder, number> = { inbox: 0, archived: 0, spam: 0 };
+const EMPTY_BURST = { hiddenTimeIds: new Set<string>(), hiddenStatusIds: new Set<string>(), burstEndIds: new Set<string>() };
+const EMPTY_SENDER_EDGES = new Map<string, { start: boolean; end: boolean }>();
 const PENDING_SEND_ECHO_WINDOW_MS = 5 * 60_000;
 /** Recent wheel input permits temporary reaction-hint suppression while unfocused. */
 const SCROLL_ATTENTION_MS = 1_000;
 const EMPTY_REACTION_IDS: ReadonlySet<string> = new Set();
+
+function shallowEqualNumberRecords(
+  left: Record<string, number> | undefined,
+  right: Record<string, number> | undefined,
+): boolean {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (const key of leftKeys) {
+    if (!Object.hasOwn(right, key) || left[key] !== right[key]) return false;
+  }
+  return true;
+}
+
+function preserveToneOverridesIdentity(
+  previous: Record<string, number> | undefined,
+  incoming: Record<string, number> | undefined,
+): Record<string, number> | undefined {
+  if (!incoming) return undefined;
+  return shallowEqualNumberRecords(previous, incoming) ? previous : incoming;
+}
+
+function activeCacheSessionKey(snapshot: DesktopSnapshot | null, appLocked: boolean): string {
+  if (
+    !snapshot ||
+    snapshot.encryption.state !== "unlocked" ||
+    snapshot.connection.errorCode === "revoked" ||
+    appLocked
+  ) {
+    return "";
+  }
+  return `${createSearchSessionKey(snapshot, false)}\u0000${snapshot.sessionScopeId ?? ""}`;
+}
+
+export function mergeConversationOnlySnapshot(
+  prev: DesktopSnapshot,
+  partial: DesktopSnapshot,
+  historyFromMessageId: string | undefined,
+  requestedConversationId: string,
+): DesktopSnapshot {
+  const redirect = partial.requestedRedirect?.from === requestedConversationId ? partial.requestedRedirect : undefined;
+  const partialActive = partial.conversations.find((item) => item.id === partial.activeConversationId) ?? partial.conversations[0];
+  const previousConversation = prev.conversations.find((item) => item.id === partialActive?.id)
+    ?? (redirect ? prev.conversations.find((item) => item.id === redirect.from) : undefined);
+  const mergedMessages = partialActive
+    ? historyFromMessageId && previousConversation && prev.activeConversationId === requestedConversationId
+      ? mergeAnchoredMessages(previousConversation.messages, partialActive.messages)
+      : partialActive.messages.map((message) => {
+          const prior = previousConversation?.messages.find((candidate) => candidate.id === message.id);
+          return prior ? retainAttachmentPreviews(prior, message) : message;
+        })
+    : [];
+  const mergedConversation = partialActive
+    ? { ...partialActive, messages: mergedMessages }
+    : undefined;
+  const baseConversations = redirect
+    ? prev.conversations.filter((item) => item.id !== redirect.from)
+    : prev.conversations;
+  let nextConversations: ConversationView[];
+  if (!mergedConversation) {
+    nextConversations = baseConversations;
+  } else if (partial.conversations.length > 1) {
+    const prevById = new Map(baseConversations.map((item) => [item.id, item]));
+    nextConversations = partial.conversations.map((item) => {
+      if (item.id === mergedConversation.id) return mergedConversation;
+      const prior = prevById.get(item.id);
+      if (!prior || item.messages.length > 0) return item;
+      return {
+        ...item,
+        messages: prior.messages,
+        hasOlderMessages: prior.hasOlderMessages ?? item.hasOlderMessages,
+      };
+    });
+  } else {
+    nextConversations = baseConversations.some((item) => item.id === mergedConversation.id)
+      ? baseConversations.map((item) => (item.id === mergedConversation.id ? mergedConversation : item))
+      : [mergedConversation, ...baseConversations];
+  }
+  const mergedContactResolution: ContactResolutionMap | undefined =
+    prev.contactResolution || partial.contactResolution
+      ? { ...(prev.contactResolution ?? {}), ...(partial.contactResolution ?? {}) }
+      : undefined;
+  const prevConflicts = prev.contactNameConflicts ?? [];
+  const partialConflicts = partial.contactNameConflicts ?? [];
+  const partialConflictSet = new Set(partialConflicts);
+  const activeResolvedWithoutConflict = new Set(
+    Object.keys(partial.contactResolution ?? {}).filter((address) => !partialConflictSet.has(address)),
+  );
+  const mergedConflicts = prevConflicts.length || partialConflicts.length
+    ? [...new Set([...prevConflicts.filter((address) => !activeResolvedWithoutConflict.has(address)), ...partialConflicts])]
+    : prev.contactNameConflicts;
+  return {
+    ...prev,
+    writesPaused: partial.writesPaused,
+    connection: partial.connection,
+    encryption: partial.encryption,
+    gateways: partial.gateways,
+    conversations: nextConversations,
+    activeConversationId: partial.activeConversationId,
+    requestedRedirect: partial.requestedRedirect,
+    draft: partial.draft,
+    rcsStatus: partial.rcsStatus,
+    syncProgress: partial.syncProgress,
+    pendingCount: partial.pendingCount,
+    quarantineCount: partial.quarantineCount,
+    toneOverrides: preserveToneOverridesIdentity(prev.toneOverrides, partial.toneOverrides),
+    contactResolution: mergedContactResolution,
+    contactNameConflicts: mergedConflicts,
+    notifications: partial.notifications.length > 0 ? partial.notifications : prev.notifications,
+    appFilters: partial.appFilters.length > 0 ? partial.appFilters : prev.appFilters,
+    notificationDismissalBlocks: partial.notificationDismissalBlocks?.length
+      ? partial.notificationDismissalBlocks
+      : prev.notificationDismissalBlocks,
+    notificationPreferences: partial.notificationPreferences ?? prev.notificationPreferences,
+    contactBooks: partial.contactBooks ?? prev.contactBooks,
+    contactsPendingCount: partial.contactsPendingCount ?? prev.contactsPendingCount,
+    contactSync: partial.contactSync ?? prev.contactSync,
+    desktop: partial.desktop ?? prev.desktop,
+    head: partial.head ?? prev.head,
+    deviceRole: partial.deviceRole ?? prev.deviceRole,
+  };
+}
 
 /**
  * Pending bubbles to show for the active conversation. Nothing is shown while a mid-history window is open.
@@ -1011,6 +1142,7 @@ const HISTORY_REVEAL_MARKER_MS = 200;
 function MessageList({
   conversation,
   loading,
+  revalidating = false,
   historyHidden = false,
   historyRevealed = false,
   suppressEmptyPrompt = false,
@@ -1059,6 +1191,7 @@ function MessageList({
   pendingReactionId,
   reactionFeedback,
   seenReactions,
+  seenReactionsRevision = 0,
   pendingSeenReactionIds,
   badgeObservation,
   captureReactionLayout,
@@ -1087,6 +1220,7 @@ function MessageList({
   takeSendCancellationSequence?(): number;
   onSendCancellationRequested?(message: MessageView, sequence: number): void;
   loading: boolean;
+  revalidating?: boolean;
   /** Hides the list while a compose's recipients move drafts and the earlier history is still unsettled. */
   historyHidden?: boolean;
   suppressEmptyPrompt?: boolean;
@@ -1141,6 +1275,7 @@ function MessageList({
   pendingReactionId?: string;
   reactionFeedback?: { reactionId: string; message: string };
   seenReactions: SeenReactionLedger;
+  seenReactionsRevision?: number;
   pendingSeenReactionIds: ReadonlySet<string>;
   badgeObservation: { root: HTMLElement | null; obscuredBottom: number | null; enabled: boolean; canRecord(): boolean; onSeen(ids: readonly string[]): void };
   captureReactionLayout(): ReactionLayoutSnapshot | null;
@@ -1377,10 +1512,79 @@ function MessageList({
     badges: [...reactions.badges].flatMap(([id, badges]) => badges.map(badge => ({ key: JSON.stringify([id, badge.emoji]), reactionIds: badge.reactionIds }))),
     prepaintOwnTextBadges,
   });
-  const suppressed = new Set(conversation?.messages.filter(message => reactions.notices.has(message.id)
-    && (seenReactions.has(conversation.id, message.id) || pendingSeenReactionIds.has(message.id) || visibleOwnTextReactionIds.has(message.id)) && !showsReactionNoticeMeta(message)
+  const suppressed = useMemo(() => new Set((conversation?.messages ?? []).filter(message => reactions.notices.has(message.id)
+    && (seenReactions.has(conversation!.id, message.id) || pendingSeenReactionIds.has(message.id) || visibleOwnTextReactionIds.has(message.id)) && !showsReactionNoticeMeta(message)
     && pendingReactionId !== message.id && reactionFeedback?.reactionId !== message.id
-    && searchTargetId !== message.id && focusedNoticeId !== message.id).map(message => message.id));
+    && searchTargetId !== message.id && focusedNoticeId !== message.id).map(message => message.id)),
+  [conversation, focusedNoticeId, pendingReactionId, pendingSeenReactionIds, reactionFeedback?.reactionId, reactions.notices, searchTargetId, seenReactions, seenReactionsRevision, visibleOwnTextReactionIds]);
+  const pendingById = useMemo(() => new Map(pendingSends.map((pending) => [pending.id, pending])), [pendingSends]);
+  const visualMessages = useMemo<MessageView[]>(() => !conversation ? [] : [
+    ...conversation.messages.filter(message => message.sendCancellation?.state !== "confirmed" && !suppressed.has(message.id)),
+    ...pendingSends.map((pending): MessageView => ({
+      id: pending.id,
+      revision: "pending",
+      sender: "self",
+      body: pending.content.text,
+      timestamp: new Date(pending.createdAt).toISOString(),
+      status: "queued-local",
+      attachments: [],
+    })),
+  ], [conversation, pendingSends, suppressed]);
+  const chains = useMemo(() => resendChains(visualMessages, {
+    transientLink: (id) => sendAgainStore?.sentAgainFor(id),
+    keepVisible: (message) => Boolean(badgesFor(message)?.length || message.ownReactionRequest ||
+      reactions.notices.has(message.id) || hasCancellationAction(message) || cancellationState(message) ||
+      (message.sendCancellation && message.sendCancellation.state !== "none") ||
+      message.id === searchTargetId || pendingById.has(message.id)),
+  }), [localCancellationStates, messagesById, pendingById, pendingRequests, reactions, searchTargetId, sendAgainStore, textOwnStatus, visualMessages]);
+  const shownMessages = useMemo(() => visualMessages.filter((message) => !chains.hidden.has(message.id)), [chains, visualMessages]);
+  const isGroup = Boolean(conversation?.group) || (conversation?.participants?.length ?? 0) > 1;
+  const timeline = useMemo(
+    () => !conversation ? [] : interleaveGroupNotices(groupMessages(shownMessages), groupNoticeItems(conversation.group?.notices)),
+    [conversation, shownMessages],
+  );
+  const metaFacts = useMemo(
+    () => compactTimestamps
+      ? new Map(shownMessages.map((message) => [message.id, messageMetaFacts(message, chains.byLatest.get(message.id), sendAgainStore?.sentAgainFor(message.id))]))
+      : undefined,
+    [chains, compactTimestamps, sendAgainStore, shownMessages],
+  );
+  const factsOf = (message: MessageView) => metaFacts!.get(message.id)!;
+  const burst = useMemo(
+    () => compactTimestamps && metaFacts
+      ? consolidateBurstMeta(timeline.flatMap((item): BurstTimelineEntry<MessageView>[] => item.kind === "notice"
+        ? [{ kind: "boundary" }]
+        : item.group.messages.map((message) => reactions.notices.has(message.id) ? { kind: "boundary" } : { kind: "message", message })), {
+        id: (message) => message.id,
+        senderKey: (message) => message.sender === "self" ? "self" : !isGroup ? "other" : message.senderAddress ? `other:${message.senderAddress}` : undefined,
+        timestamp: (message) => message.timestamp,
+        statusAt: (message) => message.statusAt,
+        timeShown: (message) => metaFacts.get(message.id)!.validTime,
+        statusKey: (message) => metaFacts.get(message.id)!.consolidatableStatus,
+      })
+      : EMPTY_BURST,
+    [compactTimestamps, isGroup, metaFacts, reactions.notices, timeline],
+  );
+  const senderEdges = useMemo(
+    () => isGroup && timeline.length
+      ? senderRunEdges(timeline, {
+        key: (item) => item.id,
+        identity: (item) => {
+          if (item.kind === "notice") return { kind: "boundary" };
+          const message = item.group.messages[0];
+          if (message.sender === "self") return { kind: "outgoing" };
+          if (reactions.notices.has(message.id)) return { kind: "boundary" };
+          return { kind: "incoming", address: message.senderAddress };
+        },
+        endsRunAfter: (item) => {
+          if (!compactTimestamps || item.kind === "notice") return false;
+          const message = item.group.messages.at(-1)!;
+          return burst.burstEndIds.has(message.id);
+        },
+      })
+      : EMPTY_SENDER_EDGES,
+    [burst, compactTimestamps, isGroup, reactions.notices, timeline],
+  );
   if (loading || historyHidden)
     return (
       <div
@@ -1433,51 +1637,11 @@ function MessageList({
     );
   const conversationToneSeed = conversationAvatar({ id: conversation.id, name: conversation.name, participants: conversation.participants, recipientless: conversation.recipientlessDraft }).seed;
   const incomingMessageTone = (message: MessageView) => message.sender === "other" ? toneStyle(incomingToneSeed(conversationToneSeed, message.senderAddress), toneOverrides) : undefined;
-  const pendingById = new Map(pendingSends.map((pending) => [pending.id, pending]));
-  const visualMessages = [
-    ...conversation.messages.filter(message => message.sendCancellation?.state !== "confirmed" && !suppressed.has(message.id)),
-    ...pendingSends.map((pending): MessageView => ({
-      id: pending.id,
-      revision: "pending",
-      sender: "self",
-      body: pending.content.text,
-      timestamp: new Date(pending.createdAt).toISOString(),
-      status: "queued-local",
-      attachments: [],
-    })),
-  ];
-  const chains = resendChains(visualMessages, {
-    transientLink: (id) => sendAgainStore?.sentAgainFor(id),
-    keepVisible: (message) => Boolean(badgesFor(message)?.length || message.ownReactionRequest ||
-      reactions.notices.has(message.id) || hasCancellationAction(message) || cancellationState(message) ||
-      (message.sendCancellation && message.sendCancellation.state !== "none") ||
-      message.id === searchTargetId || pendingById.has(message.id)),
-  });
-  const shownMessages = visualMessages.filter((message) => !chains.hidden.has(message.id));
   const registerMessageRow = (message: MessageView, row: HTMLElement | null) => {
     registerRow(message.id, row);
     const chain = chains.byLatest.get(message.id);
     registerResendRows(chain, row, registerRow);
   };
-  const isGroup = Boolean(conversation.group) || (conversation.participants?.length ?? 0) > 1;
-  const messageGroups = groupMessages(shownMessages);
-  const timeline = interleaveGroupNotices(messageGroups, groupNoticeItems(conversation.group?.notices));
-  const metaFacts = compactTimestamps
-    ? new Map(shownMessages.map((message) => [message.id, messageMetaFacts(message, chains.byLatest.get(message.id), sendAgainStore?.sentAgainFor(message.id))]))
-    : undefined;
-  const factsOf = (message: MessageView) => metaFacts!.get(message.id)!;
-  const burst = compactTimestamps
-    ? consolidateBurstMeta(timeline.flatMap((item): BurstTimelineEntry<MessageView>[] => item.kind === "notice"
-      ? [{ kind: "boundary" }]
-      : item.group.messages.map((message) => reactions.notices.has(message.id) ? { kind: "boundary" } : { kind: "message", message })), {
-      id: (message) => message.id,
-      senderKey: (message) => message.sender === "self" ? "self" : !isGroup ? "other" : message.senderAddress ? `other:${message.senderAddress}` : undefined,
-      timestamp: (message) => message.timestamp,
-      statusAt: (message) => message.statusAt,
-      timeShown: (message) => factsOf(message).validTime,
-      statusKey: (message) => factsOf(message).consolidatableStatus,
-    })
-    : { hiddenTimeIds: new Set<string>(), hiddenStatusIds: new Set<string>(), burstEndIds: new Set<string>() };
   const hiddenMetaTitle = (message: MessageView) => {
     const timeHidden = burst.hiddenTimeIds.has(message.id);
     const statusHidden = burst.hiddenStatusIds.has(message.id);
@@ -1485,23 +1649,6 @@ function MessageList({
     const facts = factsOf(message);
     return [timeHidden ? facts.formattedTime : undefined, statusHidden ? facts.consolidatableLabel(timeHidden) : undefined].filter(Boolean).join(", ") || undefined;
   };
-  const senderEdges = isGroup
-    ? senderRunEdges(timeline, {
-      key: (item) => item.id,
-      identity: (item) => {
-        if (item.kind === "notice") return { kind: "boundary" };
-        const message = item.group.messages[0];
-        if (message.sender === "self") return { kind: "outgoing" };
-        if (reactions.notices.has(message.id)) return { kind: "boundary" };
-        return { kind: "incoming", address: message.senderAddress };
-      },
-      endsRunAfter: (item) => {
-        if (!compactTimestamps || item.kind === "notice") return false;
-        const message = item.group.messages.at(-1)!;
-        return burst.burstEndIds.has(message.id);
-      },
-    })
-    : new Map<string, { start: boolean; end: boolean }>();
   const senderRun = (group: ReturnType<typeof groupMessages>[number]) => {
     const message = group.messages[0];
     const edge = senderEdges.get(group.id);
@@ -1522,6 +1669,7 @@ function MessageList({
       id="message-list"
       role="log"
       aria-label="Messages"
+      data-revalidating={revalidating ? "true" : undefined}
       data-history-revealed={historyRevealed ? "" : undefined}
       tabIndex={-1}
       onScroll={onScroll}
@@ -1922,11 +2070,14 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   const browserHost = hostKind === "browser";
   const narrowBrowserViewport = useNarrowBrowserViewport(browserHost);
   useUpdateActivity(!browserHost);
-  useEffect(() => browserHost ? undefined : installHostedSessionRenewal(renewHostedSession), [browserHost]);
   const [composerConversation] = useState(() =>
     typeof window === "undefined"
       ? null
       : readComposerConversation(window.location.search),
+  );
+  useEffect(
+    () => (browserHost || composerConversation ? undefined : installHostedSessionRenewal(renewHostedSession)),
+    [browserHost, composerConversation],
   );
   const [headPanelBootstrap] = useState(() =>
     typeof window !== "undefined" && new URLSearchParams(window.location.search).get("head") === "1",
@@ -1981,6 +2132,12 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   }, []);
   const announcerFor = useCallback((scope: string) => (text: string, alert = false) => announceIn(scope, text, alert), [announceIn]);
   const [pendingReactionStore] = useState(() => new PendingReactionStore());
+  const [conversationCache] = useState(() => new ConversationWindowCache());
+  const [previewCache] = useState(() => new HydratedPreviewCache());
+  const [revalidatingConversationId, setRevalidatingConversationId] = useState<string>();
+  const revalidationSequenceRef = useRef(0);
+  const [stateRefreshRevision, setStateRefreshRevision] = useState(0);
+  const refreshDeferredWhileHiddenRef = useRef(false);
   const [cancelledSendRestore, setCancelledSendRestore] = useState<CancelledSendRestore>();
   const cancelledSendSequence = useRef(0);
   const appliedCancelledSendSequence = useRef(0);
@@ -1990,9 +2147,11 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     if (pendingSendSessionScope.current !== undefined && pendingSendSessionScope.current !== snapshot?.sessionScopeId) {
       setPendingSends([]);
       pendingReactionStore.reset();
+      conversationCache.clear();
+      previewCache.clear();
     }
     pendingSendSessionScope.current = snapshot?.sessionScopeId;
-  }, [snapshot?.sessionScopeId]);
+  }, [conversationCache, pendingReactionStore, previewCache, snapshot?.sessionScopeId]);
   useEffect(() => {
     if (snapshot) pendingReactionStore.retainConversations(new Set(snapshot.conversations.map((conversation) => conversation.id)));
   }, [snapshot?.conversations, pendingReactionStore]);
@@ -2664,6 +2823,10 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     searchReadGate.current = false;
   };
   const currentSearchSessionKey = () => createSearchSessionKey(snapshotRef.current, Boolean(appLockRef.current?.locked));
+  const currentCacheSessionKey = () => activeCacheSessionKey(snapshotRef.current, Boolean(appLockRef.current?.locked));
+  const cacheSessionKey = activeCacheSessionKey(snapshot, Boolean(appLock?.locked));
+  conversationCache.syncSession(cacheSessionKey);
+  previewCache.syncSession(cacheSessionKey);
   const applyAuthoritativeDraft = (draft: Draft, readAt?: number) => {
     rememberHostDraft(draft);
     store.applyAuthoritative(draft, readAt);
@@ -2704,6 +2867,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
    * follows in place; choose() is not called, so scroll, history window and folder view stay as they are.
    */
   const followRequestedRedirect = (redirect: { from: string; to: string }, survivorDraft?: Draft, readAt?: number) => {
+    conversationCache.rekey(redirect.from, redirect.to);
     followMergedDraft(redirect.from, redirect.to, survivorDraft, readAt);
     if (store.get(redirect.from)?.error?.code === "send-clear-conflict" && store.resolve(redirect.from) !== redirect.to) return;
     if (latestRequiredConversationRef.current === redirect.from) latestRequiredConversationRef.current = redirect.to;
@@ -3001,6 +3165,12 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     if (key) setFolderView(snapshotRef.current?.conversations.find((conversation) => conversation.id === key)?.folder ?? "inbox");
     if (selectedRef.current !== key) invalidateReactionNavigation();
     if (detachedHistoryRef.current && detachedHistoryRef.current.conversationId !== key) clearDetached();
+    if (pendingRefreshRef.current) {
+      pendingRefreshRef.current.conversationId = undefined;
+      pendingRefreshRef.current.explicit = false;
+    }
+    revalidationSequenceRef.current += 1;
+    setRevalidatingConversationId(undefined);
     loadSequence.current += 1;
     historySequence.current += 1;
     historyLoadingRef.current = false;
@@ -3081,7 +3251,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   };
 
   /** Loads host state for one conversation; responses superseded by a newer request are dropped. */
-  const performRefresh = async (conversationId = selectedRef.current) => {
+  const performRefresh = async (conversationId = selectedRef.current, beforeCommit?: () => Promise<void>) => {
     const sequence = ++loadSequence.current;
     const sessionKey = currentSearchSessionKey();
     const requestedConversationId = conversationId && !isLocalDraftKey(conversationId)
@@ -3096,11 +3266,17 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       : undefined;
     const historyFromMessageId = detached || latestRequired ? undefined : loadedConversation?.messages[0]?.id;
     const readAt = store.mark();
-    const state = detached
-      ? await bridge.load_state(requestedConversationId, undefined, { metadataOnly: true })
+    const statePromise = detached
+      ? bridge.load_state(requestedConversationId, undefined, { metadataOnly: true })
       : historyFromMessageId
-      ? await bridge.load_state(requestedConversationId, historyFromMessageId)
-      : await bridge.load_state(requestedConversationId);
+      ? bridge.load_state(requestedConversationId, historyFromMessageId)
+      : bridge.load_state(requestedConversationId);
+    if (beforeCommit) {
+      statePromise.catch(() => {});
+      await beforeCommit();
+      if (!mountedRef.current || sequence !== loadSequence.current) return;
+    }
+    const state = await statePromise;
     const redirect = state.requestedRedirect?.from === conversationId ? state.requestedRedirect : undefined;
     const survivorId = redirect?.to ?? conversationId;
     // A redirected snapshot is written with the redirect itself, so the view never shows a half-applied merge.
@@ -3109,8 +3285,11 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       sessionKey === currentSearchSessionKey() &&
       state.encryption.state !== "unlocked" &&
       !redirect
-    )
+    ) {
+      revalidationSequenceRef.current += 1;
+      setRevalidatingConversationId(undefined);
       setSnapshot(state);
+    }
     if (
       !mountedRef.current ||
       sequence !== loadSequence.current ||
@@ -3155,6 +3334,8 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
         else adoptHostDraft(state.activeConversationId, state.draft, readAt);
       }
       reconcileMissingRequestedConversation(requestedConversationId, state, readAt);
+      revalidationSequenceRef.current += 1;
+      setRevalidatingConversationId(undefined);
       setRefreshNotice("");
       return;
     }
@@ -3175,9 +3356,13 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     let refreshedDetached: DetachedHistory | undefined;
     const shouldPreserveScrollPosition = Boolean(!nearBottom.current && !historyLoadingRef.current);
     if (shouldPreserveScrollPosition) historyAnchorRef.current = captureHistoryAnchor(historyFromMessageId);
-    const updateSnapshot = () => setSnapshot((current) => {
+    const computeNextSnapshot = (current: DesktopSnapshot | null): DesktopSnapshot => {
+      const withStableTones = (candidate: DesktopSnapshot): DesktopSnapshot => ({
+        ...candidate,
+        toneOverrides: preserveToneOverridesIdentity(current?.toneOverrides, candidate.toneOverrides),
+      });
       const conflict = redirectedConflictSnapshot(current);
-      if (conflict) return conflict;
+      if (conflict) return withStableTones(conflict);
       if (detached && refreshedWindow && current?.activeConversationId === conversationId) {
         const currentMessages = current.conversations.find((item) => item.id === conversationId)?.messages ?? [];
         const detachedMessages = mergeDetachedMessages(currentMessages, refreshedWindow.messages, "refresh").messages;
@@ -3188,36 +3373,67 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
           hasOlder: refreshedWindow.hasOlder,
           hasNewer: refreshedWindow.hasNewer,
         };
-        return {
+        return withStableTones({
           ...state,
           activeConversationId: survivorId,
           conversations: state.conversations.map((item) => item.id === survivorId
             ? { ...item, messages: detachedMessages, hasOlderMessages: refreshedWindow.hasOlder }
             : item),
-        };
+        });
+      }
+      // Protect an active conversation B if an explicit refresh requested another conversation A without redirect.
+      const activeSelected = selectedRef.current;
+      if (
+        !composerConversation &&
+        current &&
+        state.encryption.state === "unlocked" &&
+        state.sessionScopeId === current.sessionScopeId &&
+        activeSelected &&
+        !isLocalDraftKey(activeSelected) &&
+        conversationId !== activeSelected &&
+        redirect?.to !== activeSelected &&
+        current.activeConversationId === activeSelected
+      ) {
+        const preserved = current.conversations.find((item) => item.id === activeSelected);
+        if (preserved && state.conversations.some((item) => item.id === activeSelected)) {
+          return withStableTones({
+            ...state,
+            activeConversationId: activeSelected,
+            conversations: state.conversations.map((item) =>
+              item.id === activeSelected
+                ? { ...item, messages: preserved.messages, hasOlderMessages: preserved.hasOlderMessages }
+                : item,
+            ),
+          });
+        }
       }
       const previous = historyFromMessageId && mergesHistory && current && current.activeConversationId === conversationId
         ? current.conversations.find((item) => item.id === conversationId)
         : undefined;
-      if (!previous || !refreshed) return state;
-      return {
+      if (!previous || !refreshed) return withStableTones(state);
+      return withStableTones({
         ...state,
         conversations: state.conversations.map((item) => item.id === refreshed.id
           ? { ...item, messages: mergeAnchoredMessages(previous.messages, refreshed.messages) }
           : item),
-      };
-    });
+      });
+    };
+    const updateSnapshot = () =>
+      setSnapshot((current) => {
+        const next = computeNextSnapshot(current);
+        snapshotRef.current = next;
+        return next;
+      });
     const commitSnapshot = () => {
       followRedirect();
       if (redirect && detachedIsCurrent()) setDetached({ ...detached!, conversationId: survivorId });
       updateSnapshot();
     };
-    if (shouldPreserveScrollPosition) {
-      flushSync(commitSnapshot);
-      correctHistoryAnchorScroll(historyAnchorRef.current);
-    } else {
-      flushSync(commitSnapshot);
-    }
+    flushSync(commitSnapshot);
+    if (shouldPreserveScrollPosition) correctHistoryAnchorScroll(historyAnchorRef.current);
+    revalidationSequenceRef.current += 1;
+    setRevalidatingConversationId(undefined);
+    setStateRefreshRevision((value) => value + 1);
     if (refreshedDetached && detachedIsCurrent()) setDetached(refreshedDetached);
     if (latestRequiredConversationRef.current === survivorId && !detached) {
       latestRequiredConversationRef.current = undefined;
@@ -3230,13 +3446,21 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     setRefreshNotice("");
     if (!composerConversation && !selectedRef.current && state.activeConversationId) choose(state.activeConversationId);
     const responseHasOlder = refreshedDetached?.hasOlder ?? refreshed?.hasOlderMessages ?? false;
-    const currentAnchor = snapshotRef.current?.activeConversationId === survivorId
-      ? snapshotRef.current.conversations.find((item) => item.id === survivorId)?.messages[0]?.id
-      : undefined;
-    if (currentAnchor === historyFromMessageId || !currentAnchor || detached) {
-      hasOlderMessagesRef.current = responseHasOlder;
-      setHasOlderMessages(responseHasOlder);
-      if (responseHasOlder) setHistoryExhausted(false);
+    const responseConversationId = refreshedDetached ? survivorId : state.activeConversationId;
+    if (snapshotRef.current?.activeConversationId === responseConversationId) {
+      const currentAnchor = responseConversationId
+        ? snapshotRef.current?.conversations.find((item) => item.id === responseConversationId)?.messages[0]?.id
+        : undefined;
+      if (
+        currentAnchor === historyFromMessageId ||
+        currentAnchor === refreshed?.messages[0]?.id ||
+        !currentAnchor ||
+        detached
+      ) {
+        hasOlderMessagesRef.current = responseHasOlder;
+        setHasOlderMessages(responseHasOlder);
+        if (responseHasOlder) setHistoryExhausted(false);
+      }
     }
     bindDraftSubscriptionAfterRefreshRef.current?.();
   };
@@ -3244,7 +3468,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     refreshInFlightRef.current = true;
     setRefreshing(true);
     const conversationId = request.explicit ? request.conversationId : selectedRef.current;
-    const run = performRefresh(conversationId);
+    const run = performRefresh(conversationId, request.beforeCommit);
     run.then(
       () => {
         if (!reenrolEnrollmentRef.current) setReenrolRequired(false);
@@ -3265,8 +3489,13 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       if (mountedRef.current) setRefreshing(false);
     });
   };
-  const refresh = (conversationId?: string) => new Promise<void>((resolve, reject) => {
-    const request = { conversationId, explicit: conversationId !== undefined, waiters: [{ resolve, reject }] };
+  const refresh = (conversationId?: string, beforeCommit?: () => Promise<void>) => new Promise<void>((resolve, reject) => {
+    const request: RefreshRequest = {
+      conversationId,
+      explicit: conversationId !== undefined,
+      beforeCommit,
+      waiters: [{ resolve, reject }],
+    };
     if (!refreshInFlightRef.current) {
       startRefresh(request);
       return;
@@ -3277,6 +3506,13 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       return;
     }
     pending.waiters.push({ resolve, reject });
+    if (request.beforeCommit) {
+      const priorBeforeCommit = pending.beforeCommit;
+      const nextBeforeCommit = request.beforeCommit;
+      pending.beforeCommit = priorBeforeCommit
+        ? async () => { await priorBeforeCommit(); await nextBeforeCommit(); }
+        : nextBeforeCommit;
+    }
     if (request.explicit) {
       pending.conversationId = request.conversationId;
       pending.explicit = true;
@@ -3314,6 +3550,152 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     setHistoryExhausted(!hasOlder);
   };
 
+  /** Fast O(1) main-window conversation switch load that does not queue behind background state refreshes. */
+  const performConversationSwitch = async (conversationId: string, cachedAnchor?: string) => {
+    const sequence = ++loadSequence.current;
+    const revalidationSeq = ++revalidationSequenceRef.current;
+    const sessionKey = currentSearchSessionKey();
+    const latestRequired = latestRequiredConversationRef.current === conversationId;
+    const historyFromMessageId = latestRequired ? undefined : cachedAnchor;
+    const readAt = store.mark();
+    if (cachedAnchor !== undefined || snapshotRef.current?.activeConversationId === conversationId) {
+      setRevalidatingConversationId(conversationId);
+    } else {
+      setRevalidatingConversationId(undefined);
+    }
+    let partial: DesktopSnapshot;
+    try {
+      partial = await bridge.load_state(conversationId, historyFromMessageId, { conversationOnly: true });
+    } catch (error) {
+      if (!mountedRef.current || sequence !== loadSequence.current || sessionKey !== currentSearchSessionKey()) return;
+      if (errorCode(error) === "not-found") {
+        conversationCache.delete(conversationId);
+        latestRequiredConversationRef.current = conversationId;
+        if (revalidationSeq === revalidationSequenceRef.current) setRevalidatingConversationId(undefined);
+        await refresh(conversationId);
+        return;
+      }
+      if (errorCode(error) === "database-key-unavailable") setReenrolRequired(true);
+      throw error;
+    } finally {
+      if (mountedRef.current && revalidationSeq === revalidationSequenceRef.current) {
+        setRevalidatingConversationId(undefined);
+      }
+    }
+
+    if (!mountedRef.current || sequence !== loadSequence.current || sessionKey !== currentSearchSessionKey()) return;
+    const prev = snapshotRef.current;
+    if (
+      !prev ||
+      prev.encryption.state !== "unlocked" ||
+      prev.connection.errorCode === "revoked" ||
+      partial.encryption.state !== "unlocked" ||
+      partial.connection.errorCode === "revoked" ||
+      partial.sessionScopeId !== prev.sessionScopeId
+    ) {
+      conversationCache.clear();
+      previewCache.clear();
+      latestRequiredConversationRef.current = conversationId;
+      await refresh(conversationId);
+      return;
+    }
+    const redirect = partial.requestedRedirect?.from === conversationId ? partial.requestedRedirect : undefined;
+    if (
+      redirect &&
+      selectedRef.current === redirect.from &&
+      store.get(redirect.from)?.error?.code === "send-clear-conflict" &&
+      store.resolve(redirect.from) !== redirect.to
+    ) {
+      await refresh(conversationId);
+      return;
+    }
+    if (partial.conversations.length === 0) {
+      await refresh(conversationId);
+      return;
+    }
+    if (!reenrolEnrollmentRef.current) setReenrolRequired(false);
+    resetDraftAttachmentCache(partial.sessionScopeId);
+
+    const survivorId = redirect?.to ?? conversationId;
+    const refreshed = partial.conversations.find((item) => item.id === partial.activeConversationId) ?? partial.conversations[0];
+    const shouldPreserveScrollPosition = Boolean(
+      !nearBottom.current && !historyLoadingRef.current && prev.activeConversationId === conversationId,
+    );
+    if (shouldPreserveScrollPosition) historyAnchorRef.current = captureHistoryAnchor(historyFromMessageId);
+
+    const commitPartial = () => {
+      if (redirect) followRequestedRedirect(redirect, survivorDraftOf(partial, redirect.to), readAt);
+      const currentSnapshot = snapshotRef.current;
+      if (
+        currentSnapshot &&
+        currentSnapshot.encryption.state === "unlocked" &&
+        currentSnapshot.connection.errorCode !== "revoked" &&
+        partial.connection.errorCode !== "revoked" &&
+        currentSnapshot.sessionScopeId === partial.sessionScopeId
+      ) {
+        snapshotRef.current = mergeConversationOnlySnapshot(
+          currentSnapshot,
+          partial,
+          historyFromMessageId,
+          conversationId,
+        );
+      }
+      setSnapshot((current) => {
+        if (
+          !current ||
+          current.encryption.state !== "unlocked" ||
+          current.connection.errorCode === "revoked" ||
+          partial.connection.errorCode === "revoked" ||
+          current.sessionScopeId !== partial.sessionScopeId
+        ) {
+          return current;
+        }
+        const merged = mergeConversationOnlySnapshot(current, partial, historyFromMessageId, conversationId);
+        snapshotRef.current = merged;
+        return merged;
+      });
+    };
+    if (shouldPreserveScrollPosition) {
+      flushSync(commitPartial);
+      correctHistoryAnchorScroll(historyAnchorRef.current);
+    } else if (redirect) {
+      flushSync(commitPartial);
+    } else {
+      commitPartial();
+    }
+    const nextCacheSessionKey = currentCacheSessionKey();
+    if (nextCacheSessionKey && partial.conversations.length > 1) {
+      for (const item of partial.conversations) {
+        if (item.id !== survivorId && item.messages.length > 0) {
+          conversationCache.set(nextCacheSessionKey, item.id, {
+            messages: item.messages,
+            hasOlderMessages: Boolean(item.hasOlderMessages),
+            historyExhausted: false,
+          });
+        }
+      }
+    }
+
+    if (latestRequiredConversationRef.current === survivorId) {
+      latestRequiredConversationRef.current = undefined;
+    }
+    if (partial.activeConversationId) {
+      if (partial.draft && store.isHydrated(partial.activeConversationId)) applyAuthoritativeDraft(partial.draft, readAt);
+      else adoptHostDraft(partial.activeConversationId, partial.draft, readAt);
+    }
+    setRefreshNotice("");
+    const responseHasOlder = refreshed?.hasOlderMessages ?? false;
+    const currentAnchor = snapshotRef.current?.activeConversationId === survivorId
+      ? snapshotRef.current.conversations.find((item) => item.id === survivorId)?.messages[0]?.id
+      : undefined;
+    if (currentAnchor === historyFromMessageId || currentAnchor === refreshed?.messages[0]?.id || !currentAnchor) {
+      hasOlderMessagesRef.current = responseHasOlder;
+      setHasOlderMessages(responseHasOlder);
+      if (responseHasOlder) setHistoryExhausted(false);
+    }
+    bindDraftSubscriptionAfterRefreshRef.current?.();
+  };
+
   const select = (key: string) => {
     notificationNavigationEpoch.current += 1;
     const previous = selectedRef.current;
@@ -3321,11 +3703,60 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       if (detachedHistoryRef.current?.conversationId === key) void loadLatest(key).catch(reportAction("Could not load the latest messages: "));
       return;
     }
+    const activeSessionKey = currentCacheSessionKey();
+    if (
+      activeSessionKey &&
+      previous &&
+      !isLocalDraftKey(previous) &&
+      !detachedHistoryRef.current &&
+      !searchReadGate.current &&
+      snapshotRef.current?.activeConversationId === previous
+    ) {
+      const previousConversation = snapshotRef.current.conversations.find((item) => item.id === previous);
+      if (previousConversation) {
+        conversationCache.set(activeSessionKey, previous, {
+          messages: previousConversation.messages,
+          hasOlderMessages: hasOlderMessagesRef.current,
+          historyExhausted,
+        });
+      }
+    }
     if (previous) void store.flush(previous);
     choose(key);
     if (newComposeKey && key !== newComposeKey && !isLocalDraftKey(key)) setNewComposeKey(null);
     setNotice("");
-    if (!isLocalDraftKey(key)) void refresh(key).catch(reportRefresh(""));
+    if (isLocalDraftKey(key)) return;
+
+    const canSwitchFast =
+      !composerConversation &&
+      snapshotRef.current !== null &&
+      snapshotRef.current.encryption.state === "unlocked" &&
+      snapshotRef.current.connection.errorCode !== "revoked" &&
+      !appLockRef.current?.locked &&
+      !detachedHistoryRef.current &&
+      !searchReadGate.current;
+    if (canSwitchFast) {
+      const cached = activeSessionKey ? conversationCache.get(activeSessionKey, key) : undefined;
+      if (cached && snapshotRef.current!.conversations.some((item) => item.id === key)) {
+        const hydratedSnapshot: DesktopSnapshot = {
+          ...snapshotRef.current!,
+          activeConversationId: key,
+          conversations: snapshotRef.current!.conversations.map((item) =>
+            item.id === key
+              ? { ...item, messages: cached.messages, hasOlderMessages: cached.hasOlderMessages }
+              : item,
+          ),
+        };
+        snapshotRef.current = hydratedSnapshot;
+        setSnapshot(hydratedSnapshot);
+        hasOlderMessagesRef.current = cached.hasOlderMessages;
+        setHasOlderMessages(cached.hasOlderMessages);
+        setHistoryExhausted(Boolean(cached.historyExhausted) && !cached.hasOlderMessages);
+      }
+      void performConversationSwitch(key, cached?.messages[0]?.id).catch(reportRefresh(""));
+      return;
+    }
+    void refresh(key).catch(reportRefresh(""));
   };
 
   const flushBeforeNavigation = async (failurePrefix: string) => {
@@ -3444,10 +3875,24 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
 
   useEffect(() => {
     mountedRef.current = true;
-    const unsubscribe = bridge.subscribe(() => {
+    const runStateHintRefresh = () => {
+      refreshDeferredWhileHiddenRef.current = false;
       setMediaStateHint(current => current + 1);
       void retryPendingSaves();
       void refresh().then(() => notificationDrain.current?.retry()).catch(reportRefresh(""));
+    };
+    const flushHiddenStateRefresh = () => {
+      if (document.visibilityState === "visible" && refreshDeferredWhileHiddenRef.current) {
+        runStateHintRefresh();
+      }
+    };
+    document.addEventListener("visibilitychange", flushHiddenStateRefresh);
+    const unsubscribe = bridge.subscribe(() => {
+      if (document.visibilityState === "hidden") {
+        refreshDeferredWhileHiddenRef.current = true;
+        return;
+      }
+      runStateHintRefresh();
     });
     let unsubscribeDrafts: () => void = () => undefined;
     let subscriptionAttempt = 0;
@@ -3479,30 +3924,43 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       }) ?? Object.assign(() => undefined, { ready: Promise.resolve() });
       unsubscribeDrafts = subscription;
       void (async () => {
-        try {
-          await (subscription.ready ?? Promise.resolve());
-        } catch (error) {
-          if (mountedRef.current && attempt === subscriptionAttempt) {
-            setDraftSubscriptionError(errorText(error));
-            draftNoticeSequence.current += 1;
-            setDraftNotice({
-              key: selectedRef.current,
-              event: "send-failed",
-              detail: `Draft updates unavailable: ${errorText(error)}`,
-              sequence: draftNoticeSequence.current,
-              persistent: true,
-            });
-          }
-          if (mountedRef.current && attempt === subscriptionAttempt) setLoading(false);
-          return;
-        }
-          if (!mountedRef.current || attempt !== subscriptionAttempt) return;
+        await Promise.resolve();
+        if (!mountedRef.current || attempt !== subscriptionAttempt) return;
+        let readyFailed: { error: unknown } | undefined;
+        const awaitSubscriptionReady = async () => {
           try {
-            bindDraftSubscriptionAfterRefreshRef.current = bindAfterVerifiedRefresh;
-            // A composer window follows its conversation through a merge; its selection is the survivor after one.
-            await refresh(composerConversation ? selectedRef.current || composerConversation : undefined);
-            if (!mountedRef.current || attempt !== subscriptionAttempt) return;
+            await (subscription.ready ?? Promise.resolve());
+          } catch (error) {
+            readyFailed = { error };
+            throw error;
+          }
+        };
+        bindDraftSubscriptionAfterRefreshRef.current = bindAfterVerifiedRefresh;
+        try {
+          // Run initial load_state concurrently with draft listener registration, gating commit on subscription.ready.
+          // A composer window follows its conversation through a merge; its selection is the survivor after one.
+          await refresh(
+            composerConversation ? selectedRef.current || composerConversation : undefined,
+            awaitSubscriptionReady,
+          );
+          if (!mountedRef.current || attempt !== subscriptionAttempt) return;
         } catch (error) {
+          if (readyFailed) {
+            bindDraftSubscriptionAfterRefreshRef.current = undefined;
+            if (mountedRef.current && attempt === subscriptionAttempt) {
+              const readyError = readyFailed.error;
+              setDraftSubscriptionError(errorText(readyError));
+              draftNoticeSequence.current += 1;
+              setDraftNotice({
+                key: selectedRef.current,
+                event: "send-failed",
+                detail: `Draft updates unavailable: ${errorText(readyError)}`,
+                sequence: draftNoticeSequence.current,
+                persistent: true,
+              });
+            }
+            return;
+          }
           if (mountedRef.current && attempt === subscriptionAttempt) reportRefresh("")(error);
         } finally {
           if (mountedRef.current && attempt === subscriptionAttempt) setLoading(false);
@@ -3525,6 +3983,8 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       suspendDraftSubscriptionRef.current = undefined;
       draftSubscriptionSessionRef.current = undefined;
       bindDraftSubscriptionAfterRefreshRef.current = undefined;
+      refreshDeferredWhileHiddenRef.current = false;
+      document.removeEventListener("visibilitychange", flushHiddenStateRefresh);
       mountedRef.current = false;
       const pending = pendingRefreshRef.current;
       pendingRefreshRef.current = undefined;
@@ -3545,12 +4005,42 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
        attachmentSessionRef.current = undefined;
        setAttachmentViews({});
        setDraftViews({});
+       conversationCache.clear();
+       previewCache.clear();
        store.reset();
        endComposeSession();
        setCancelledSendRestore(undefined);
        draftNoticesRef.current.clear();
     };
   }, []);
+  useEffect(() => {
+    if (
+      snapshot?.encryption.state === "unlocked" &&
+      snapshot.connection.errorCode !== "revoked" &&
+      !appLock?.locked
+    ) {
+      return;
+    }
+    revalidationSequenceRef.current += 1;
+    setRevalidatingConversationId(undefined);
+    conversationCache.clear();
+    previewCache.clear();
+  }, [appLock?.locked, conversationCache, previewCache, snapshot?.connection.errorCode, snapshot?.encryption.state]);
+  useEffect(() => {
+    if (!cacheSessionKey || !snapshot?.activeConversationId || detachedHistory || detachedHistoryRef.current || searchReadGate.current) {
+      return;
+    }
+    const activeConversation = snapshot.conversations.find((item) => item.id === snapshot.activeConversationId);
+    if (!activeConversation) return;
+    const effectiveHasOlder = selectedRef.current === activeConversation.id
+      ? hasOlderMessages
+      : Boolean(activeConversation.hasOlderMessages);
+    conversationCache.set(cacheSessionKey, activeConversation.id, {
+      messages: activeConversation.messages,
+      hasOlderMessages: effectiveHasOlder,
+      historyExhausted: selectedRef.current === activeConversation.id ? historyExhausted : false,
+    });
+  }, [cacheSessionKey, conversationCache, detachedHistory, hasOlderMessages, historyExhausted, snapshot]);
   useEffect(() => {
     if (snapshot?.encryption.state !== "locked" && !appLock?.locked) return;
     draftStoreGeneration.current += 1;
@@ -3756,6 +4246,8 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     const previousSessionKey = previousSearchSessionKeyRef.current;
     if (previousSessionKey === renderedSearchSessionKey) return;
     previousSearchSessionKeyRef.current = renderedSearchSessionKey;
+    conversationCache.clear();
+    previewCache.clear();
     if (!previousSessionKey.includes(":unavailable:")) {
       draftStoreGeneration.current += 1;
       draftSessionGenerationRef.current += 1;
@@ -3792,11 +4284,11 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     }
   };
   useEffect(() => {
-    if (browserHost) return;
+    if (browserHost || composerConversation) return;
     let active = true;
     void getAppLockStatus(() => active).catch(() => {});
     return () => { active = false; };
-  }, [browserHost]);
+  }, [browserHost, composerConversation]);
   const lockCode = snapshot?.connection.errorCode;
   const appLockSnapshotLoaded = snapshot !== null;
   useEffect(() => {
@@ -3804,11 +4296,11 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     previousLockCode.current = lockCode;
     const leftChecking = previous === "app-lock-checking" && lockCode !== "app-lock-checking";
     const pendingWithoutCheckingSnapshot = appLock?.pending === true && appLockSnapshotLoaded && lockCode !== "app-lock-checking";
-    if (browserHost || (!leftChecking && !pendingWithoutCheckingSnapshot)) return;
+    if (browserHost || composerConversation || (!leftChecking && !pendingWithoutCheckingSnapshot)) return;
     let active = true;
     void getAppLockStatus(() => active).catch(() => {});
     return () => { active = false; };
-  }, [appLock?.pending, appLockSnapshotLoaded, browserHost, lockCode]);
+  }, [appLock?.pending, appLockSnapshotLoaded, browserHost, composerConversation, lockCode]);
   const changeAppLock = async (enabled: boolean): Promise<boolean> => {
     const changed = await bridge.set_app_lock(enabled);
     await getAppLockStatus();
@@ -3854,6 +4346,10 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   const pluginTabs = useMemo(() => pluginTabEntries(installedPlugins, pluginTabNetwork), [installedPlugins, pluginTabNetwork]);
   const openPluginTab = pluginTabs.find(tab => tab.id === conversationTab);
   const openPluginTabPlugin = installedPlugins.find(plugin => plugin.id === openPluginTab?.pluginId);
+  const effectiveConversationTab: ConversationTab =
+    conversationTab.startsWith("plugin:") && !openPluginTab && !plugins.loading && plugins.supported
+      ? "messages"
+      : conversationTab;
   const pluginConversationTabs = useMemo(() => pluginTabs.map(tab => ({
     id: tab.id,
     label: `${tab.title} (${tab.pluginName})`,
@@ -3862,8 +4358,8 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     icon: <PluginGlyph iconDataUrl={tab.iconDataUrl} size={16} />,
   })), [pluginTabs]);
   useEffect(() => {
-    if (conversationTab.startsWith("plugin:") && !openPluginTab && !plugins.loading && plugins.supported) setConversationTab("messages");
-  }, [conversationTab, openPluginTab, plugins.loading, plugins.supported]);
+    if (effectiveConversationTab !== conversationTab) setConversationTab("messages");
+  }, [conversationTab, effectiveConversationTab]);
   const features = conversationFeatures(active?.source);
   /** Why a network conversation cannot send right now: its account is not connected. */
   const networkBlock = active?.source ? networkSendBlock(active.source) : undefined;
@@ -4079,7 +4575,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
         setSnapshot((previous) => {
         if (!previous || previous.activeConversationId !== conversationId) return previous;
         return { ...previous, conversations: previous.conversations.map((item) => item.id === conversationId
-          ? { ...item, messages: mergeMessages(page.messages, item.messages) }
+          ? { ...item, messages: mergeMessages(page.messages, item.messages), hasOlderMessages: page.hasMore }
           : item) };
         });
       });
@@ -4929,6 +5425,9 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       if (current.id)
         await bridge.discard_draft({ id: current.id, conversationId: current.conversationId, expectedRevision: current.revision });
       if (!isCurrent()) return;
+      const evicted = conversationCache.peek(currentCacheSessionKey(), conversationId);
+      conversationCache.delete(conversationId);
+      if (evicted) previewCache.deleteForMessages(evicted.messages.map((item) => item.id));
       store.remove(conversationId);
       setDeleteConfirmationId(null);
       setNewComposeKey((current) =>
@@ -5317,7 +5816,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
         }
         return setComposerNotice(current.key, `Send failed: ${errorText(error)}`);
       }
-      await refresh(current.conversationId).catch(reportRefresh(""));
+      await refresh(selectedRef.current === current.conversationId ? current.conversationId : undefined).catch(reportRefresh(""));
     } finally {
       inFlightSend.settle("unsent");
       if (inFlightSendRef.current === inFlightSend) inFlightSendRef.current = null;
@@ -5758,10 +6257,13 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   // Rows depend on draft identity and recipients, not draft text.
   const localDraftRowsKey = JSON.stringify([...store.localDrafts(), ...store.conflictedDrafts()].map((local) => [local.key, local.content.recipientIds, local.error?.code]));
   const localDraftRows = useMemo(
-    () => [...store.localDrafts(), ...store.conflictedDrafts().filter(local => !isLocalDraftKey(local.key))].map((local) => ({ key: local.key, recipientIds: local.content.recipientIds, conflict: local.error?.code === "send-clear-conflict" })),
-    [localDraftRowsKey, store],
+    () => composerConversation !== null
+      ? []
+      : [...store.localDrafts(), ...store.conflictedDrafts().filter(local => !isLocalDraftKey(local.key))].map((local) => ({ key: local.key, recipientIds: local.content.recipientIds, conflict: local.error?.code === "send-clear-conflict" })),
+    [composerConversation, localDraftRowsKey, store],
   );
   const conversationRows = useMemo<Conversation[]>(() => {
+    if (composerConversation !== null) return EMPTY_CONVERSATION_ROWS;
     const combined = [
       ...localDraftRows.filter(({ key, conflict }) => !conflict || !snapshot?.conversations.some(conversation => conversation.id === key)).map(({ key, recipientIds, conflict }) => ({
         id: key,
@@ -5794,16 +6296,29 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     })),
     ];
     return [...combined.filter((conversation) => conversation.pinned && !conversation.draftOnly), ...combined.filter((conversation) => !conversation.pinned || conversation.draftOnly)];
-  }, [localDraftRows, resolution, snapshot?.conversations]);
-  const conversations = useMemo(() => conversationRows.filter((conversation) => (conversation.folder ?? "inbox") === folderView), [conversationRows, folderView]);
-  const folderCounts = useMemo<Record<ConversationFolder, number>>(() => conversationRows.reduce<Record<ConversationFolder, number>>((counts, conversation) => {
-    counts[conversation.folder ?? "inbox"] += 1;
-    return counts;
-  }, { inbox: 0, archived: 0, spam: 0 }), [conversationRows]);
-  const folderUnread = useMemo<Record<ConversationFolder, number>>(() => (snapshot?.conversations ?? []).reduce<Record<ConversationFolder, number>>((counts, conversation) => {
-    counts[conversation.folder ?? "inbox"] += conversation.unread;
-    return counts;
-  }, { inbox: 0, archived: 0, spam: 0 }), [snapshot?.conversations]);
+  }, [composerConversation, localDraftRows, resolution, snapshot?.conversations]);
+  const conversations = useMemo(
+    () => composerConversation !== null ? EMPTY_CONVERSATION_ROWS : conversationRows.filter((conversation) => (conversation.folder ?? "inbox") === folderView),
+    [composerConversation, conversationRows, folderView],
+  );
+  const folderCounts = useMemo<Record<ConversationFolder, number>>(
+    () => composerConversation !== null
+      ? EMPTY_FOLDER_COUNTS
+      : conversationRows.reduce<Record<ConversationFolder, number>>((counts, conversation) => {
+          counts[conversation.folder ?? "inbox"] += 1;
+          return counts;
+        }, { inbox: 0, archived: 0, spam: 0 }),
+    [composerConversation, conversationRows],
+  );
+  const folderUnread = useMemo<Record<ConversationFolder, number>>(
+    () => composerConversation !== null
+      ? EMPTY_FOLDER_COUNTS
+      : (snapshot?.conversations ?? []).reduce<Record<ConversationFolder, number>>((counts, conversation) => {
+          counts[conversation.folder ?? "inbox"] += conversation.unread;
+          return counts;
+        }, { inbox: 0, archived: 0, spam: 0 }),
+    [composerConversation, snapshot?.conversations],
+  );
   const searchLocal = useCallback(async (request: LocalSearchRequest) => {
     const page = await bridge.search_local(request);
     return {
@@ -5944,7 +6459,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
 
   /* Native and enrolled only. Refetches when a notice appears or changes kind, so a failed read is not kept for the session. */
   useEffect(() => {
-    if (browserHost || !enrolled || !accountIdentityKey) return;
+    if (browserHost || composerConversation || !enrolled || !accountIdentityKey) return;
     let active = true;
     const identityKey = accountIdentityKey;
     void Promise.allSettled([bridge.billing_summary(), bridge.purchase_options()]).then(([summary, options]) => {
@@ -5956,7 +6471,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       });
     });
     return () => { active = false; };
-  }, [browserHost, enrolled, accountIdentityKey, accountNoticeKind]);
+  }, [browserHost, composerConversation, enrolled, accountIdentityKey, accountNoticeKind]);
   /* Facts read for another account are unresolved, in the same render as the identity change. */
   const ribbonFacts = ribbonBilling?.identityKey === accountIdentityKey ? ribbonBilling : null;
 
@@ -5983,7 +6498,17 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     </>;
 
   if (loading && composerConversation)
-    return <main ref={mainRef} id="composer-shell" data-platform={platform}><StartupScreen variant="composer" progress={launchProgress} /></main>;
+    return (
+      <main
+        ref={mainRef}
+        id="composer-shell"
+        className={`theme-${theme}${headPanel ? " head-panel-shell" : ""}`}
+        data-accent={accentAttribute(accentColor)}
+        data-platform={platform}
+      >
+        <StartupScreen variant="composer" progress={launchProgress} />
+      </main>
+    );
 
   const canUnlock = snapshot?.mode === "native"
     ? snapshot.encryption.state !== "unlocked" && nativeCredentialed
@@ -6034,7 +6559,9 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   const activeDisplay = active
     ? displayConversation(active.name, active.participants, resolution, active.id, active.recipientlessDraft)
     : undefined;
-  const toneOverrides = snapshot?.toneOverrides ?? {};
+  const toneOverrides = snapshot?.toneOverrides && Object.keys(snapshot.toneOverrides).length > 0
+    ? snapshot.toneOverrides
+    : EMPTY_TONE_OVERRIDES;
   const saveTone = async (seed: string, paletteIndex: number | null) => {
     const current = snapshotRef.current;
     if (!mountedRef.current || !current || isWritesPaused(current) || current.encryption.state !== "unlocked" || appLockRef.current?.locked) return;
@@ -6676,7 +7203,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
               bridge={notificationRecoveryBridge}
               conversationId={active?.id}
               sessionKey={renderedSearchSessionKey}
-              refreshSignal={snapshot}
+              refreshSignal={stateRefreshRevision}
               unlocked={snapshot?.encryption.state === "unlocked" && !appLock?.locked}
               draftText={content.text}
               onAppend={async body => {
@@ -6786,10 +7313,10 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   };
   const goToLatest = () => { if (active?.id) void loadLatest(active.id).catch(reportAction("Could not load the latest messages: ")); };
   const messages = (
-    <MediaActionsProvider publicCopies={publicCopies} onSave={saveGalleryAttachment} onPublish={publishGalleryAttachment} onRetry={(id) => bridge.retry_attachment(id)} requestDownload={(id) => bridge.request_attachment_download(id)} requestMediaSync={bridge.media_sync_request ? attachmentIds => bridge.media_sync_request!(attachmentIds) : undefined} loadOriginal={requestOriginal} releaseMedia={releaseMedia} canCopyImage={browserHost && clipboardImageSupported()} copyNativeImage={copyNativeImage} hydrateMediaPreview={hydrateMediaPreview}>
+    <MediaActionsProvider publicCopies={publicCopies} onSave={saveGalleryAttachment} onPublish={publishGalleryAttachment} onRetry={(id) => bridge.retry_attachment(id)} requestDownload={(id) => bridge.request_attachment_download(id)} requestMediaSync={bridge.media_sync_request ? attachmentIds => bridge.media_sync_request!(attachmentIds) : undefined} loadOriginal={requestOriginal} releaseMedia={releaseMedia} canCopyImage={browserHost && clipboardImageSupported()} copyNativeImage={copyNativeImage} hydrateMediaPreview={hydrateMediaPreview} previewCache={previewCache}>
       <RcsMediaActionsProvider retryBlock={rcsRetryBlock} retryDownload={(messageId, attachmentIndex) => bridge.retryRcsMediaDownload(messageId, attachmentIndex)} openStorageSettings={openStorageSettings}>
       <TypingAnnouncer text={!groupLeft && typing.announcement ? isGroup ? typingLabel : peppyCopy.typing_announce_direct : ""} />
-      <div id="tabpanel-messages" role={conversationTabsShown ? "tabpanel" : undefined} aria-labelledby={conversationTabsShown ? "tab-messages" : undefined} hidden={conversationTab !== "messages"}>
+      <div id="tabpanel-messages" role={conversationTabsShown ? "tabpanel" : undefined} aria-labelledby={conversationTabsShown ? "tab-messages" : undefined} hidden={effectiveConversationTab !== "messages"}>
       <MessageList
       key={reactionScopeKey}
       pendingReactionStore={pendingReactionStore}
@@ -6799,6 +7326,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       reactionRouteOffline={Boolean(active?.reactionGatewayId) && snapshot?.gateways.find((gateway) => gateway.id === active?.reactionGatewayId)?.online !== true}
       attachmentViews={attachmentViews}
       loading={Boolean(active) && !conversationLoaded}
+      revalidating={Boolean(active) && revalidatingConversationId === active?.id}
       historyHidden={historyHidden}
       historyRevealed={viewIdentity !== undefined && revealedHistoryIdentity === viewIdentity}
       suppressEmptyPrompt={isNewConversation}
@@ -6847,6 +7375,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       pendingReactionId={pendingReactionId}
       reactionFeedback={reactionFeedback}
       seenReactions={seenReactions}
+      seenReactionsRevision={reactionSeenRevision}
       pendingSeenReactionIds={pendingSeenReactions?.scope === reactionScopeKey ? pendingSeenReactions.ids : EMPTY_REACTION_IDS}
       captureReactionLayout={captureReactionLayout}
       restoreReactionLayout={restoreReactionLayout}
@@ -6967,13 +7496,13 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
           <RailAnnouncer announcement={railAnnouncement} />
           {!headPanel && <AppTitlebar
             isComposer platform={platform} title={revoked ? "Peppy" : title}
-            viewSwitch={revoked ? undefined : <ConversationViewTabs value={conversationTab} onChange={setConversationTab} extraTabs={pluginConversationTabs} />}
+            viewSwitch={revoked ? undefined : <ConversationViewTabs value={effectiveConversationTab} onChange={setConversationTab} extraTabs={pluginConversationTabs} />}
             status={composerConnectionDot}
             onMinimize={browserHost ? undefined : () => {}} onMaximize={browserHost ? undefined : () => {}} onClose={browserHost ? undefined : handlers.current.close}
           />}
           {headPanel && <header id="head-panel-header" aria-label={revoked ? "Peppy" : `Floating conversation with ${title ?? "Conversation"}`} data-tauri-drag-region>
             <strong data-tauri-drag-region>{revoked ? "Peppy" : title ?? "Conversation"}</strong>
-            {!revoked && <ConversationViewTabs value={conversationTab} onChange={setConversationTab} extraTabs={pluginConversationTabs} />}
+            {!revoked && <ConversationViewTabs value={effectiveConversationTab} onChange={setConversationTab} extraTabs={pluginConversationTabs} />}
             <span className="head-panel-status">{composerConnectionDot}</span>
             <button id="head-panel-collapse" type="button" aria-label="Collapse to bubble" title="Collapse" onClick={handlers.current.collapse}><Minus size={14} strokeWidth={1.75} aria-hidden /></button>
             <button id="head-panel-close" type="button" aria-label={closingHead ? "Closing…" : "Close bubble"} title="Close" disabled={closingHead} aria-busy={closingHead || undefined} onClick={handlers.current.closeHead}><X size={14} strokeWidth={1.75} aria-hidden /></button>
@@ -7304,7 +7833,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
               >
                 <Info size={16} aria-hidden />
               </button>}
-              {conversationLoaded && <ConversationViewTabs value={conversationTab} onChange={setConversationTab} extraTabs={pluginConversationTabs} />}
+              {conversationLoaded && <ConversationViewTabs value={effectiveConversationTab} onChange={setConversationTab} extraTabs={pluginConversationTabs} />}
               {(chooserState || chooserOpen) && <div className="contact-source-anchor" data-contact-source-anchor>
                 {chooserState && <button id="conversation-contact-chooser" type="button" className="link-button" data-name-state={chooserState} aria-haspopup="dialog" aria-expanded={Boolean(chooserOpen)} onClick={event => chooserOpen ? closeNameChooser() : setNameChooser({ address: chooserAddress!, conversationId: active!.id, returnFocus: event.currentTarget })}>
                   {chooserState === "conflict" ? "Choose contact" : chooserState === "pinned" ? "Name chosen" : "Contact sources"}
