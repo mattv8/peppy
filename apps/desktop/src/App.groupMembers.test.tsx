@@ -795,6 +795,99 @@ describe("final fix C4: the begin path", () => {
   });
 });
 
+describe("correction round: begin, queue, projection and rows", () => {
+  /**
+   * Holds the next load of `id` until the test releases it. The App loads through bridge.load_state, so the hold
+   * wraps the spy and leaves every other load as the host answers it.
+   */
+  function holdNextLoad(id: string) {
+    const hold: { arm: boolean; release?: () => void; held?: Promise<void> } = { arm: true };
+    const real = vi.mocked(bridge.load_state).getMockImplementation()!;
+    vi.mocked(bridge.load_state).mockImplementation(async (...args) => {
+      if (args[0] === id && hold.arm) {
+        hold.arm = false;
+        await new Promise<void>((resolve) => { hold.release = resolve; });
+      }
+      return real(...args);
+    });
+    return hold;
+  }
+
+  it("ends an abandoned begin once when the user leaves during the refresh that follows it, and keeps the new conversation loaded", async () => {
+    seedGroup();
+    render(<App />);
+    const begin: { release?: () => void } = {};
+    vi.mocked(bridge.begin_compose_intent).mockImplementationOnce((input) => new Promise((resolve) => { begin.release = () => resolve(host.beginComposeIntent(input) as never); }));
+    fireEvent.click(await headerAddButton());
+    fireEvent.click(document.querySelector('[data-add-people-action="new-group"]')!);
+    await waitFor(() => expect(begin.release).toBeDefined());
+    const hold = holdNextLoad(GROUP);
+    act(() => begin.release!());
+    await waitFor(() => expect(hold.release).toBeDefined());
+    fireEvent.click(screen.getByRole("button", { name: /^River/ }));
+    // The follow-up refresh for the group is still in flight, so River's own load queues behind it: release it now.
+    await act(async () => hold.release!());
+    await waitFor(() => expect(vi.mocked(bridge.end_compose_intent).mock.calls.filter(([input]) => input.conversationId === GROUP)).toHaveLength(1));
+    await waitFor(() => expect(screen.getByText("Hello from River")).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: /^Weekend crew/ }));
+    await waitFor(() => expect(document.querySelector("[data-header-title]")).toHaveTextContent("Weekend crew"));
+    await waitFor(() => expect(document.getElementById("draft-recipients")).toBeNull());
+    expect(vi.mocked(bridge.end_compose_intent).mock.calls.filter(([input]) => input.conversationId === GROUP)).toHaveLength(1);
+  });
+
+  it("refreshes the conversation the user is on when a completion queued during a refresh starts", async () => {
+    seedGroup();
+    render(<App />);
+    await headerAddButton();
+    const hold = holdNextLoad(GROUP);
+    act(() => {
+      for (const listener of [...listeners.hintListeners]) listener();
+    });
+    await waitFor(() => expect(hold.release).toBeDefined());
+    // A completion for the group arrives while its refresh is in flight: it is queued, and the user moves on before it starts.
+    const release: { fn?: () => void } = {};
+    vi.mocked(bridge.request_group_member_change).mockImplementationOnce((input) => new Promise((resolve) => { release.fn = () => resolve(host.requestGroupMemberChange(input) as never); }));
+    await openDetails();
+    fireEvent.click(removeButton(SAM));
+    fireEvent.click(document.getElementById("group-member-remove-confirm")!);
+    await waitFor(() => expect(release.fn).toBeDefined());
+    fireEvent.click(document.getElementById("group-details-close")!);
+    fireEvent.click(screen.getByRole("button", { name: /^River/ }));
+    await act(async () => release.fn!());
+    await act(async () => hold.release!());
+    await waitFor(() => expect(screen.getByText("Hello from River")).toBeInTheDocument());
+  });
+
+  it("does not reopen the details when the selected row loses its group projection and gets it back", async () => {
+    seedGroup();
+    render(<App />);
+    await openDetails();
+    const row = host.conversations.find((conversation) => conversation.id === GROUP)!;
+    const group = row.group;
+    row.group = undefined;
+    broadcast();
+    await waitFor(() => expect(document.getElementById("group-details-dialog")).toBeNull());
+    row.group = group;
+    broadcast();
+    await waitFor(() => expect(document.getElementById("header-group-details")).toBeInTheDocument());
+    expect(document.getElementById("group-details-dialog")).toBeNull();
+  });
+
+  it("dismisses the older server results for a member when the row showing a local refusal is dismissed", async () => {
+    seedGroup({ memberChanges: [{ requestId: "r-old", action: "add", member: NEW, state: "not_done", reason: "busy" }] });
+    render(<App />);
+    await openDetails();
+    vi.mocked(bridge.request_group_member_change).mockResolvedValueOnce({ accepted: false, reason: "rejected" });
+    commitAddress(NEW);
+    fireEvent.keyDown(addForm(), { key: "Enter" });
+    await waitFor(() => expect(document.querySelector('[data-member-change-dismiss="local-refusal"]')).toBeInTheDocument());
+    expect(document.querySelectorAll(`[id="group-member-pending-${NEW}"]`)).toHaveLength(1);
+    fireEvent.click(document.querySelector<HTMLButtonElement>('[data-member-change-dismiss="local-refusal"]')!);
+    await waitFor(() => expect(bridge.dismiss_group_member_change).toHaveBeenCalledWith("r-old"));
+    await waitFor(() => expect(document.getElementById(`group-member-pending-${NEW}`)).toBeNull());
+  });
+});
+
 describe("final fix C: rows for one member, menu keys", () => {
   it("shows one pending row for an absent member with several results, with unique ids", async () => {
     seedGroup({ memberChanges: [
