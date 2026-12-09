@@ -127,7 +127,10 @@ type Link struct {
 	sessionEvidenceRequestedAt      time.Time
 	uploadMedia                     func(context.Context, []byte, string, string) (*gmproto.MediaContent, error)
 	downloadMedia                   func(context.Context, string, []byte) (io.ReadCloser, error)
+	getFullSizeImage                func(context.Context, string, string) (*gmproto.GetFullSizeImageResponse, error)
 	transferMu                      sync.Mutex
+	fullSizeMu                      sync.Mutex
+	fullSizeWaiters                 map[fullSizeMediaKey][]chan fullSizeMediaRef
 
 	ownerVerification *ownerVerification
 }
@@ -1496,6 +1499,9 @@ func (link *Link) queueEventFor(generation uint64, event any) {
 	select {
 	case link.changes <- queued:
 		link.mu.Unlock()
+		if wrapped, ok := event.(*libgm.WrappedMessage); ok && wrapped != nil {
+			link.notifyFullSizeWaiters(wrapped.Message)
+		}
 		if emitIndexStale {
 			link.emitFor(generation, "index", "stale", 0)
 		}

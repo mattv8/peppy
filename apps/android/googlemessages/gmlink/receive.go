@@ -135,7 +135,7 @@ func projectRcsMessage(wrapped *libgm.WrappedMessage, conversation *gmproto.Conv
 	if !ok {
 		return rcsProjection{Code: "status_unproven"}
 	}
-	body, attachments, ok := projectRcsParts(message.GetMessageInfo())
+	body, attachments, ok := projectRcsParts(message.GetMessageID(), message.GetMessageInfo())
 	if !ok {
 		return rcsProjection{Code: "unsupported_message"}
 	}
@@ -322,7 +322,7 @@ func projectRcsPage(page *gmproto.ListMessagesResponse, conversation *gmproto.Co
 	return result
 }
 
-func projectRcsParts(infos []*gmproto.MessageInfo) (string, []rcsMediaAttachment, bool) {
+func projectRcsParts(messageID string, infos []*gmproto.MessageInfo) (string, []rcsMediaAttachment, bool) {
 	var body string
 	attachments := make([]rcsMediaAttachment, 0)
 	for _, info := range infos {
@@ -337,20 +337,70 @@ func projectRcsParts(infos []*gmproto.MessageInfo) (string, []rcsMediaAttachment
 			continue
 		}
 		media := info.GetMediaContent()
-		if media == nil || media.GetMimeType() == "" || media.GetSize() <= 0 || media.GetMediaName() == "" {
+		if media == nil {
 			return "", nil, false
 		}
-		attachment := rcsMediaAttachment{Index: len(attachments), MIME: media.GetMimeType(), Size: media.GetSize(), Name: media.GetMediaName(), TooLarge: media.GetSize() > rcsMediaMaxBytes}
-		if !attachment.TooLarge {
-			encoded, err := json.Marshal(rcsMediaReference{MediaID: media.GetMediaID(), Key: media.GetDecryptionKey(), MIME: media.GetMimeType(), Size: media.GetSize(), Name: media.GetMediaName()})
-			if err != nil || !validNativeMedia(&rcsMediaReference{MediaID: media.GetMediaID(), Key: media.GetDecryptionKey(), MIME: media.GetMimeType(), Size: media.GetSize(), Name: media.GetMediaName()}) {
-				return "", nil, false
-			}
-			attachment.MediaRef = string(encoded)
+		mime := resolvedRcsMediaMIME(media)
+		name := resolvedRcsMediaName(media, mime)
+		rawSize := media.GetSize()
+		if rawSize > rcsMediaMaxBytes {
+			attachments = append(attachments, rcsMediaAttachment{
+				Index:    len(attachments),
+				MIME:     mime,
+				Size:     rawSize,
+				Name:     name,
+				TooLarge: true,
+			})
+			continue
 		}
-		attachments = append(attachments, attachment)
+		size := rawSize
+		if size <= 0 {
+			size = 1
+		}
+		var ref rcsMediaReference
+		switch {
+		case media.GetMediaID() != "" && len(media.GetDecryptionKey()) == 32:
+			ref = rcsMediaReference{
+				MediaID: media.GetMediaID(),
+				Key:     media.GetDecryptionKey(),
+				MIME:    mime,
+				Size:    size,
+				Name:    name,
+			}
+		case media.GetThumbnailMediaID() != "" && len(media.GetThumbnailDecryptionKey()) == 32:
+			ref = rcsMediaReference{
+				MediaID:         media.GetThumbnailMediaID(),
+				Key:             media.GetThumbnailDecryptionKey(),
+				MIME:            mime,
+				Size:            size,
+				Name:            name,
+				ThumbnailOnly:   true,
+				MessageID:       messageID,
+				ActionMessageID: info.GetActionMessageID(),
+			}
+		default:
+			// Skeleton media event without downloadable media or thumbnail; keep any caption text.
+			continue
+		}
+		if !validNativeMedia(&ref) {
+			return "", nil, false
+		}
+		encoded, err := json.Marshal(ref)
+		if err != nil {
+			return "", nil, false
+		}
+		attachments = append(attachments, rcsMediaAttachment{
+			Index:    len(attachments),
+			MIME:     mime,
+			Size:     size,
+			Name:     name,
+			MediaRef: string(encoded),
+		})
 	}
-	return body, attachments, body != "" || len(attachments) != 0
+	if len(attachments) == 0 {
+		return body, nil, body != ""
+	}
+	return body, attachments, true
 }
 
 func projectRcsStatus(status gmproto.MessageStatusType) (direction, projection string, ok bool) {

@@ -25,14 +25,24 @@ func TestNativeCommitReplyOptionalCombinations(t *testing.T) {
 		if mask&4 != 0 {
 			fields += `,"reply_to_google_message_id":"reply-id"`
 		}
-		input := strings.Replace(nativeCommitFixture(t), `"command_id"`, strings.TrimPrefix(fields, ",")+`,"command_id"`, 1)
+		base := nativeCommitFixture(t)
+		if mask&2 != 0 {
+			// Media commits must carry an empty message_body (strict XOR).
+			base = strings.Replace(base, `"message_body":"schema body"`, `"message_body":""`, 1)
+		}
+		input := strings.Replace(base, `"command_id"`, strings.TrimPrefix(fields, ",")+`,"command_id"`, 1)
 		if fields == "" {
-			input = nativeCommitFixture(t)
+			input = base
 		}
 		commit, ok := decodeNativeRcsCommit(input)
 		if !ok || (commit.ReplyToGoogleMessageID == "reply-id") != (mask&4 != 0) {
 			t.Fatalf("mask %d: commit=%#v ok=%t", mask, commit, ok)
 		}
+	}
+	// Combined non-empty message_body + media must be rejected by strict XOR.
+	combined := strings.Replace(nativeCommitFixture(t), `"command_id"`, `"media":{"media_id":"media","key":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"mime":"image/jpeg","size":1,"name":"a.jpg"},"command_id"`, 1)
+	if _, ok := decodeNativeRcsCommit(combined); ok {
+		t.Fatal("accepted combined message_body and media commit")
 	}
 	for _, value := range []string{`""`, `null`, `123`, `"` + strings.Repeat("x", 513) + `"`, `"\ud800"`} {
 		input := strings.Replace(nativeCommitFixture(t), `"command_id"`, `"reply_to_google_message_id":`+value+`,"command_id"`, 1)

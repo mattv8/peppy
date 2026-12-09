@@ -66,11 +66,14 @@ type commitRcsPermit struct {
 }
 
 type rcsMediaReference struct {
-	MediaID string `json:"media_id"`
-	Key     []byte `json:"key"`
-	MIME    string `json:"mime"`
-	Size    int64  `json:"size"`
-	Name    string `json:"name"`
+	MediaID         string `json:"media_id"`
+	Key             []byte `json:"key"`
+	MIME            string `json:"mime"`
+	Size            int64  `json:"size"`
+	Name            string `json:"name"`
+	ThumbnailOnly   bool   `json:"thumbnail_only,omitempty"`
+	MessageID       string `json:"message_id,omitempty"`
+	ActionMessageID string `json:"action_message_id,omitempty"`
 }
 
 type preparedRcsTicket struct {
@@ -410,13 +413,20 @@ func validatedPayload(conversation *gmproto.Conversation, settings *gmproto.Sett
 	if simPayload == nil {
 		return nil, "sim_unavailable"
 	}
-	infos := make([]*gmproto.MessageInfo, 0, 2)
-	if request.Content != "" {
-		infos = append(infos, &gmproto.MessageInfo{Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: request.Content}}})
-	}
+	var info *gmproto.MessageInfo
 	if request.Media != nil {
-		infos = append(infos, &gmproto.MessageInfo{Data: &gmproto.MessageInfo_MediaContent{MediaContent: &gmproto.MediaContent{MediaID: request.Media.MediaID, DecryptionKey: request.Media.Key, MimeType: request.Media.MIME, Size: request.Media.Size, MediaName: request.Media.Name}}})
+		info = &gmproto.MessageInfo{Data: &gmproto.MessageInfo_MediaContent{MediaContent: &gmproto.MediaContent{
+			Format:        rcsMediaFormat(request.Media.MIME),
+			MediaID:       request.Media.MediaID,
+			DecryptionKey: request.Media.Key,
+			MimeType:      request.Media.MIME,
+			Size:          request.Media.Size,
+			MediaName:     request.Media.Name,
+		}}}
+	} else {
+		info = &gmproto.MessageInfo{Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: request.Content}}}
 	}
+	infos := []*gmproto.MessageInfo{info}
 	payload := &gmproto.SendMessageRequest{
 		ConversationID: conversation.GetConversationID(), SIMPayload: simPayload, TmpID: request.TmpID, ForceRCS: request.Media != nil,
 		MessagePayload: &gmproto.MessagePayload{TmpID: request.TmpID, TmpID2: request.TmpID, ConversationID: conversation.GetConversationID(), ParticipantID: outgoingID, MessageInfo: infos},
@@ -428,15 +438,15 @@ func validatedPayload(conversation *gmproto.Conversation, settings *gmproto.Sett
 }
 
 func validCommitContent(content string, media *rcsMediaReference) bool {
-	return len(content) <= maxRcsBodyBytes && (content != "" || media != nil)
+	return len(content) <= maxRcsBodyBytes && (content != "") != (media != nil)
 }
 
 func validNativeMedia(media *rcsMediaReference) bool {
-	return media == nil || (media.MediaID != "" && len(media.MediaID) <= maxOpaqueIDBytes && len(media.Key) != 0 && media.MIME != "" && media.Size > 0 && media.Size <= rcsMediaMaxBytes && media.Name != "")
+	return media == nil || (media.MediaID != "" && len(media.MediaID) <= maxOpaqueIDBytes && len(media.Key) != 0 && media.MIME != "" && media.Size > 0 && media.Size <= rcsMediaMaxBytes && media.Name != "" && len(media.MessageID) <= maxMessageIDBytes && len(media.ActionMessageID) <= maxMessageIDBytes)
 }
 
 func validOutboundRcsMedia(media *rcsMediaReference) bool {
-	return validNativeMedia(media) && (media == nil || allowedRcsMIME(media.MIME))
+	return validNativeMedia(media) && (media == nil || (!media.ThumbnailOnly && media.MessageID == "" && media.ActionMessageID == "" && allowedRcsMIME(media.MIME)))
 }
 
 func sendJSON(result rcsSendResult) string {
