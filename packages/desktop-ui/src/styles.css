@@ -539,6 +539,8 @@ select:focus-visible {
   --conversation-row-surface: transparent;
   width: 100%;
   height: 56px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 56px;
   display: flex;
   align-items: center;
   padding: 0;
@@ -546,6 +548,12 @@ select:focus-visible {
   background: transparent;
   color: var(--peppy-text-primary);
   text-align: left;
+}
+.conversation-row.selected,
+.conversation-row[data-row-menu],
+.conversation-row[data-row-keep-visible="true"],
+.conversation-row:focus-within {
+  content-visibility: visible;
 }
 .conversation-select { display: flex; width: 100%; min-width: 0; height: 100%; align-items: center; gap: 8px; padding: 8px; border: 0; background: transparent; color: inherit; text-align: left; }
 [data-conversation-actions] { position: absolute; inset-block: 0; right: 6px; display: flex; align-items: center; gap: 2px; background: var(--conversation-row-surface); opacity: 0; pointer-events: none; transition: opacity var(--peppy-duration-fast) var(--peppy-ease-out); }

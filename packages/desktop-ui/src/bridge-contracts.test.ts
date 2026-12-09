@@ -1,5 +1,23 @@
-import { describe, expect, it, vi } from "vitest";
-import { notificationPersistence, readAccountAccess, type AccountAccessResult } from "./bridge-contracts";
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
+import {
+  notificationPersistence,
+  readAccountAccess,
+  type AccountAccessResult,
+  type DesktopBridge,
+  type LoadStateOptions,
+} from "./bridge-contracts";
+
+describe("load_state bridge options contract", () => {
+  it("accepts metadataOnly and conversationOnly on LoadStateOptions", () => {
+    const metadataOpts: LoadStateOptions = { metadataOnly: true };
+    const conversationOpts: LoadStateOptions = { conversationOnly: true };
+    const combinedOpts: LoadStateOptions = { metadataOnly: false, conversationOnly: true };
+    expectTypeOf<Parameters<DesktopBridge["load_state"]>[2]>().toEqualTypeOf<LoadStateOptions | undefined>();
+    expect(metadataOpts).toEqual({ metadataOnly: true });
+    expect(conversationOpts).toEqual({ conversationOnly: true });
+    expect(combinedOpts).toEqual({ metadataOnly: false, conversationOnly: true });
+  });
+});
 
 describe("account access bridge contract", () => {
   const notice: AccountAccessResult = {
