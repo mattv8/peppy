@@ -737,13 +737,19 @@ impl InboundTyping {
 fn typing_event_targets<'a>(
     conversation_id: ConversationId,
     binding: &crate::credentials::Binding,
+    revoked: &HashSet<String>,
     composers: impl IntoIterator<Item = (&'a str, Option<&'a crate::composer_scope::MovedScope>)>,
 ) -> Vec<String> {
     let mut targets = vec![crate::tray::MAIN.to_owned()];
     targets.extend(composers.into_iter().filter_map(|(label, moved)| {
         let source = crate::tray::composer_conversation(label)?;
-        (crate::composer_scope::effective_conversation(source, moved, binding, conversation_id)
-            == Some(conversation_id))
+        (!revoked.contains(label)
+            && crate::composer_scope::effective_conversation(
+                source,
+                moved,
+                binding,
+                conversation_id,
+            ) == Some(conversation_id))
         .then(|| label.to_owned())
     }));
     targets
@@ -790,6 +796,7 @@ fn emit_events(
     };
     use tauri::{Emitter as _, Manager as _};
     let state = app.state::<AppState>();
+    let revoked = crate::revoked_windows(&state).clone();
     let scopes = state
         .composer_scopes
         .lock()
@@ -803,7 +810,9 @@ fn emit_events(
             .keys()
             .filter(|label| crate::tray::composer_conversation(label).is_some())
             .map(|label| (label.as_str(), scopes.get(label)));
-        for target in typing_event_targets(event.conversation_id, &session.binding, composers) {
+        for target in
+            typing_event_targets(event.conversation_id, &session.binding, &revoked, composers)
+        {
             let _ = app.emit_to(target, TYPING_EVENT, event.clone());
         }
     }
@@ -2783,12 +2792,29 @@ mod tests {
             typing_event_targets(
                 moved_to,
                 &binding,
+                &HashSet::new(),
                 [
                     (source_label.as_str(), Some(&moved)),
                     (target_label.as_str(), None),
                 ],
             ),
-            vec![crate::tray::MAIN.to_owned(), source_label, target_label]
+            vec![
+                crate::tray::MAIN.to_owned(),
+                source_label.clone(),
+                target_label
+            ]
+        );
+
+        // A revoked window gets no typing event, even when its installed scope names the conversation.
+        let revoked = HashSet::from([source_label.clone()]);
+        assert_eq!(
+            typing_event_targets(
+                moved_to,
+                &binding,
+                &revoked,
+                [(source_label.as_str(), Some(&moved))],
+            ),
+            vec![crate::tray::MAIN.to_owned()]
         );
     }
 
