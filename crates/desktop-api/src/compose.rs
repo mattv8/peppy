@@ -796,6 +796,36 @@ pub fn prepare_draft_send(
     } else {
         derived_recipients
     };
+    if linked.is_some()
+        && roster.is_none()
+        && stored.recipients.is_empty()
+        && let Some(check) = client
+            .check_linked_group_send(
+                stored.conversation_id,
+                &recipients,
+                false,
+                member_revision,
+                route_gateway,
+            )
+            .map_err(|error| match error {
+                CoreError::InvalidRequest(_) => invalid_group_recipients(),
+                other => ComposeError::Core(other),
+            })?
+        && check.refusal == Some(LinkedGroupRefusal::MembersChanged)
+    {
+        return Ok(PreparedDraftSend::Refused(SendResultView {
+            accepted: false,
+            status: "failed-before-submit",
+            reason: Some(SendRefusalReason::MembersChanged.code().to_owned()),
+            revision: Some(expected.to_string()),
+            parts: None,
+            group: Some(GroupRefusalView {
+                members: check.group.members,
+                member_revision: check.group.member_revision.to_string(),
+            }),
+            refused_attachment_ids: None,
+        }));
+    }
     if recipients.is_empty() {
         return Err(ui(
             "invalid-recipient",
@@ -2971,18 +3001,26 @@ mod tests {
         let mut request = linked_reply_draft(&desktop, conversation);
         request.expected_member_revision = None;
         let gateways = [gateway(GatewayAvailability::Connected)];
-        // Without a proved revision the host neither substitutes the roster nor invents a revision.
-        let prepared = prepared(prepare_draft_send(&desktop, &request, Some(&gateways)));
-        assert_eq!(prepared.recipient_ids, ["+14155552671"]);
-        assert_eq!(prepared.expected_member_revision, None);
+        let draft_id: DraftId = request.id.parse().unwrap();
+        let before = desktop.compose_draft(draft_id).unwrap().unwrap();
         let group = desktop.linked_group(conversation).unwrap().unwrap();
-        let refusal = queue_prepared_draft_send(&desktop, &prepared, Some(&gateways))
-            .unwrap_or_else(|_| panic!("expected members-changed result"));
+        // Without a proved revision the host refuses before saving or creating a send intent.
+        let refusal = match prepare_draft_send(&desktop, &request, Some(&gateways)) {
+            Ok(PreparedDraftSend::Refused(view)) => view,
+            _ => panic!("expected members-changed refusal"),
+        };
         assert!(!refusal.accepted);
         assert_eq!(refusal.reason.as_deref(), Some("members_changed"));
+        assert_eq!(
+            refusal.revision.as_deref(),
+            Some(request.expected_revision.as_str())
+        );
         let view = refusal.group.expect("the current roster");
         assert_eq!(view.members, group.members);
         assert_eq!(view.member_revision, group.member_revision.to_string());
+        let after = desktop.compose_draft(draft_id).unwrap().unwrap();
+        assert_eq!(after.revision, before.revision);
+        assert!(after.recipients.is_empty());
         replay_linked_reply_outbox(&desktop, &phone);
         assert!(phone.pending_automatic_commands().unwrap().is_empty());
     }
@@ -3099,10 +3137,21 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(matches!(
-            prepare_draft_send(&desktop, &input(&reviewed), Some(&gateways)),
-            Ok(PreparedDraftSend::Ready(_))
+        let mut reviewed_input = input(&reviewed);
+        reviewed_input.expected_member_revision = Some(
+            desktop
+                .linked_group(conversation)
+                .unwrap()
+                .unwrap()
+                .member_revision
+                .to_string(),
+        );
+        let ready = prepared(prepare_draft_send(
+            &desktop,
+            &reviewed_input,
+            Some(&gateways),
         ));
+        assert_eq!(ready.recipient_ids, ["+14155552671", "+14155552672"]);
     }
 
     #[test]
@@ -3806,13 +3855,26 @@ mod tests {
         let fresh = prepared(prepare_draft_send(client, &current, Some(&gateways)));
         assert_eq!(fresh.recipient_ids, NEW_ROSTER);
 
-        // Absent expectation: no substitution. The draft has no stored recipients, so production
-        // derives them from the conversation's history (the last message's recipients, i.e. the
-        // roster the history was sent to), not from the current group roster.
+        // Absent expectation: no substitution, and derived history recipients (`OLD_ROSTER`) do
+        // not match `NEW_ROSTER`, so prepare refuses before mutating or queueing the draft.
         let draft = empty_reply(client, conversation);
-        let absent = prepared(prepare_draft_send(client, &input(&draft), Some(&gateways)));
-        assert_eq!(absent.recipient_ids, OLD_ROSTER);
-        assert_ne!(absent.recipient_ids, NEW_ROSTER);
+        let refusal = match prepare_draft_send(client, &input(&draft), Some(&gateways)) {
+            Ok(PreparedDraftSend::Refused(view)) => view,
+            _ => panic!("expected members-changed refusal"),
+        };
+        assert!(!refusal.accepted);
+        assert_eq!(refusal.reason.as_deref(), Some("members_changed"));
+        let view = refusal.group.expect("the current roster");
+        assert_eq!(view.members, NEW_ROSTER);
+        assert_eq!(view.member_revision, shown.member_revision.to_string());
+        assert_eq!(
+            client
+                .compose_draft(draft.draft_id)
+                .unwrap()
+                .unwrap()
+                .revision,
+            draft.revision
+        );
     }
 
     #[test]

@@ -3090,7 +3090,12 @@ mod tests {
         gateway
             .ingest(&snapshot(
                 2,
-                vec![group("g1", &[ALEX, SAM, "+15551230003"], "Weekend", NOW + 1_000)],
+                vec![group(
+                    "g1",
+                    &[ALEX, SAM, "+15551230003"],
+                    "Weekend",
+                    NOW + 1_000,
+                )],
             ))
             .unwrap();
         assert!(gateway.member_revision(conversation) > original_revision);

@@ -950,6 +950,8 @@ mod tests {
              CREATE TABLE rcs_group_mapping(conversation_id TEXT, google_conversation_id TEXT, gateway_device_id TEXT, state TEXT, proved_member_revision INTEGER, member_set_digest TEXT, proof_observed_at_ms INTEGER, snapshot_token TEXT);
              CREATE TABLE conversation_group_meta(conversation_id TEXT, name TEXT, name_logical_revision INTEGER, name_writer_device_id TEXT, members_logical_revision INTEGER, members_writer_device_id TEXT, member_revision INTEGER, link_logical_revision INTEGER, link_writer_device_id TEXT, link_state TEXT, link_create_state TEXT);
              CREATE TABLE conversation_group_members(conversation_id TEXT, canonical_address TEXT);
+             CREATE TABLE group_member_change_requests(request_id TEXT, conversation_id TEXT);
+             CREATE TABLE group_member_change_attempts(request_id TEXT, finished_at_ms INTEGER, commit_seq INTEGER, fence_released_at_ms INTEGER);
              CREATE TABLE metadata(k TEXT PRIMARY KEY, v TEXT NOT NULL);",
         ).unwrap();
         let id = ConversationId::new();

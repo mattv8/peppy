@@ -26789,7 +26789,12 @@ mod rcs_group_reply_and_draft_tests {
                 imported: false,
             })
             .unwrap();
-        seed_linked_group(&client, survivor, device_id, &["+15555550101", "+15555550102"]);
+        seed_linked_group(
+            &client,
+            survivor,
+            device_id,
+            &["+15555550101", "+15555550102"],
+        );
         client
             .lock()
             .unwrap()
