@@ -124,6 +124,261 @@ fn former_gateway_cannot_publish_after_another_gateway_claims() {
     assert_eq!(actual.member_revision, expected.member_revision);
 }
 
+struct MediaTransfer {
+    _directory: tempfile::TempDir,
+    vault: Vault,
+    a: Client,
+    b: Client,
+    a_config: ClientConfig,
+    server: Server,
+    command: CommandId,
+    snapshot: String,
+    now: i64,
+}
+
+impl MediaTransfer {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let vault = Vault::new();
+        let a_config = config(&directory, "media-former", &vault);
+        let b_config = config(&directory, "media-holder", &vault);
+        let a = unlocked(&a_config, &vault);
+        let b = unlocked(&b_config, &vault);
+        let sender = unlocked(&config(&directory, "media-sender", &vault), &vault);
+        let mut server = Server::default();
+        let now = now_ms();
+        a.record_rcs_link_lifecycle(RcsCapabilityState::Linked, true, true, true, now, now)
+            .unwrap();
+        let snapshot = snapshot(vec![group_at(GOOGLE, &[ALEX, SAM], now)]);
+        a.ingest_group_candidates(&snapshot, now).unwrap();
+        server.upload(&a);
+        server.sync(&b);
+        server.sync(&sender);
+        let picture = directory.path().join("transfer.png");
+        fs::write(
+            &picture,
+            [b"\x89PNG\r\n\x1a\n".as_slice(), &[1; 256]].concat(),
+        )
+        .unwrap();
+        let attachment = sender
+            .prepare_attachment(&picture, "image/png", "transfer.png")
+            .unwrap();
+        let draft = sender
+            .save_new_compose_draft(ComposeDraftUpdate {
+                group_name: None,
+                text: "media".into(),
+                recipients: vec![ALEX.into(), SAM.into()],
+                attachment_ids: vec![attachment.attachment_id],
+                route: Some(route(&a_config)),
+            })
+            .unwrap();
+        let command = sender
+            .send_compose_draft_for_group(
+                draft.draft_id,
+                draft.revision,
+                GroupDraftSend {
+                    group_name: None,
+                    expected_member_revision: Some(1),
+                    group_create_confirm_duplicate: false,
+                },
+            )
+            .unwrap()
+            .command_id;
+        let mut objects = Objects::default();
+        objects.upload_all(&sender);
+        server.upload(&sender);
+        server.sync(&a);
+        for download in a.pending_downloads().unwrap() {
+            let path = directory.path().join("media-download");
+            objects.download_to(&download, &path);
+            a.install_downloaded_attachment(download.attachment_id, &path)
+                .unwrap();
+        }
+        Self {
+            _directory: directory,
+            vault,
+            a,
+            b,
+            a_config,
+            server,
+            command,
+            snapshot,
+            now,
+        }
+    }
+
+    fn transfer(&mut self) {
+        self.b
+            .ingest_group_candidates(&self.snapshot, self.now + 1)
+            .unwrap();
+        self.server.upload(&self.b);
+        self.server.sync(&self.a);
+    }
+}
+
+#[test]
+fn former_owner_cannot_authorize_prelisted_group_media() {
+    let mut fixture = MediaTransfer::new();
+    assert!(
+        fixture
+            .a
+            .pending_rcs_media_commands(fixture.now)
+            .unwrap()
+            .iter()
+            .any(|c| c.command_id == fixture.command)
+    );
+    let attachment = fixture
+        .a
+        .next_rcs_media_attachment(fixture.command, fixture.now)
+        .unwrap()
+        .unwrap();
+    fixture.transfer();
+    let before = decrypted_outbox(&fixture.a, &fixture.vault);
+    assert!(matches!(
+        fixture
+            .a
+            .mark_rcs_media_uploading(fixture.command, attachment.attachment_index),
+        Err(Error::InvalidRequest(GROUP_LINK_HELD_REASON))
+    ));
+    let state: String = gateway_connection(&fixture.a_config.database_path)
+        .query_row(
+            "SELECT state FROM rcs_media_send_ledger WHERE command_id=?",
+            [fixture.command.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "pending");
+    assert_eq!(decrypted_outbox(&fixture.a, &fixture.vault), before);
+}
+
+#[test]
+fn former_owner_does_not_list_previously_materialized_group_media() {
+    let mut fixture = MediaTransfer::new();
+    assert!(
+        fixture
+            .a
+            .pending_rcs_media_commands(fixture.now)
+            .unwrap()
+            .iter()
+            .any(|c| c.command_id == fixture.command)
+    );
+    fixture.transfer();
+    assert!(
+        !fixture
+            .a
+            .pending_rcs_media_commands(fixture.now)
+            .unwrap()
+            .iter()
+            .any(|c| c.command_id == fixture.command)
+    );
+    assert!(
+        fixture
+            .a
+            .next_rcs_media_attachment(fixture.command, fixture.now)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn former_owner_does_not_reset_expired_group_media_reference() {
+    let mut fixture = MediaTransfer::new();
+    fixture.a.pending_rcs_media_commands(fixture.now).unwrap();
+    let attachment = fixture
+        .a
+        .next_rcs_media_attachment(fixture.command, fixture.now)
+        .unwrap()
+        .unwrap();
+    fixture
+        .a
+        .mark_rcs_media_uploading(fixture.command, attachment.attachment_index)
+        .unwrap();
+    let reference = json!({
+        "media_id": "media",
+        "key": format!("{}=", "A".repeat(43)),
+        "mime": "image/png",
+        "size": 264,
+        "name": "transfer.png",
+    })
+    .to_string();
+    fixture
+        .a
+        .mark_rcs_media_reference_ready(
+            fixture.command,
+            attachment.attachment_index,
+            &reference,
+            fixture.now,
+        )
+        .unwrap();
+    fixture.transfer();
+    assert!(
+        fixture
+            .a
+            .next_rcs_media_attachment(fixture.command, fixture.now + 365 * 24 * 60 * 60 * 1000)
+            .unwrap()
+            .is_none()
+    );
+    let state: String = gateway_connection(&fixture.a_config.database_path)
+        .query_row(
+            "SELECT state FROM rcs_media_send_ledger WHERE command_id=?",
+            [fixture.command.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "reference_ready");
+}
+
+#[test]
+fn former_owner_does_not_discover_or_materialize_group_media() {
+    let mut fixture = MediaTransfer::new();
+    fixture.transfer();
+    assert!(
+        !fixture
+            .a
+            .pending_rcs_media_commands(fixture.now)
+            .unwrap()
+            .iter()
+            .any(|c| c.command_id == fixture.command)
+    );
+    assert!(
+        fixture
+            .a
+            .next_rcs_media_attachment(fixture.command, fixture.now)
+            .unwrap()
+            .is_none()
+    );
+    let count: i64 = gateway_connection(&fixture.a_config.database_path)
+        .query_row(
+            "SELECT COUNT(*) FROM rcs_media_send_ledger WHERE command_id=?",
+            [fixture.command.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn current_owner_can_authorize_group_media() {
+    let fixture = MediaTransfer::new();
+    assert!(
+        fixture
+            .a
+            .pending_rcs_media_commands(fixture.now)
+            .unwrap()
+            .iter()
+            .any(|c| c.command_id == fixture.command)
+    );
+    let attachment = fixture
+        .a
+        .next_rcs_media_attachment(fixture.command, fixture.now)
+        .unwrap()
+        .unwrap();
+    fixture
+        .a
+        .mark_rcs_media_uploading(fixture.command, attachment.attachment_index)
+        .unwrap();
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

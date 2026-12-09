@@ -1805,6 +1805,9 @@ impl Store {
 #[derive(Clone)]
 pub struct Client(Arc<Mutex<Store>>);
 
+/// Core error reason for a send held for another group's linked phone.
+pub const GROUP_LINK_HELD_REASON: &str = "held for the phone linked to this group";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HistoryBlock {
     Repairing,
@@ -6877,8 +6880,9 @@ impl Client {
         Ok(preparation.with_media(attachment_index, media))
     }
 
-    /// The next attachment to upload. Nothing is returned, reset or written for a command that a
-    /// phone rule holds or refuses: an upload not yet authorized must not start.
+    /// The next attachment to upload. Nothing is returned, reset or written when a phone rule holds
+    /// or refuses the command, or another phone owns the group's active link: an upload not yet
+    /// authorized must not start.
     pub fn next_rcs_media_attachment(
         &self,
         command_id: CommandId,
@@ -6890,6 +6894,9 @@ impl Client {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if phone_rules::evaluate::send_fenced(&tx, &device_id, command_id, now_ms)? {
+            return Ok(None);
+        }
+        if command_group_link_held(&tx, command_id)? {
             return Ok(None);
         }
         let Some(row) = rcs_media::next_attachment(&tx, command_id)? else {
@@ -6911,8 +6918,9 @@ impl Client {
     }
 
     /// Authorizes the upload of one attachment: Pending becomes Uploading and the send is marked as
-    /// sending. A phone rule that holds or refuses the command refuses this before anything is
-    /// written. An upload authorized earlier is not recalled; its RCS send still needs native begin.
+    /// sending. It is refused before anything is written when a phone rule holds or refuses the
+    /// command, or another phone owns the group's active link. An upload authorized earlier is not
+    /// recalled; its RCS send still needs native begin.
     pub fn mark_rcs_media_uploading(
         &self,
         command_id: CommandId,
@@ -6928,6 +6936,9 @@ impl Client {
             notifications::now_ms(),
         )? {
             return Err(Error::InvalidRequest(phone_rules::PHONE_RULE_HELD_REASON));
+        }
+        if command_group_link_held(&tx, command_id)? {
+            return Err(Error::InvalidRequest(GROUP_LINK_HELD_REASON));
         }
         rcs_media::mark_uploading(&tx, command_id, attachment_index)?;
         emit_rcs_media_state(
@@ -17925,6 +17936,26 @@ fn require_native_rcs_body(body: &str) -> Result<(), Error> {
         .contains(&body.len())
         .then_some(())
         .ok_or(Error::InvalidRequest("RCS body out of bounds"))
+}
+
+fn command_group_link_held(conn: &Connection, command_id: CommandId) -> Result<bool, Error> {
+    let payload: Option<String> = conn
+        .query_row(
+            "SELECT payload FROM command_ledger WHERE command_id=?",
+            [command_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(payload) = payload else {
+        return Ok(false);
+    };
+    let message: MessagePayload = decode(payload.as_bytes())?;
+    let conversation_id = message.record.conversation_id;
+    group_metadata::link_held_elsewhere(
+        conn,
+        conversation_id,
+        rcs_group::group_mapping(conn, conversation_id)?.map(|mapping| mapping.gateway_device_id),
+    )
 }
 
 fn rcs_media_route_eligible(

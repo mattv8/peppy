@@ -991,7 +991,12 @@ pub enum MobileBindingsError {
 impl From<CoreError> for MobileBindingsError {
     fn from(value: CoreError) -> Self {
         match value {
-            CoreError::InvalidRequest(reason) if reason == PHONE_RULE_HELD_REASON => Self::RuleHeld,
+            CoreError::InvalidRequest(reason)
+                if reason == PHONE_RULE_HELD_REASON
+                    || reason == peppy_client_core::GROUP_LINK_HELD_REASON =>
+            {
+                Self::RuleHeld
+            }
             CoreError::InvalidDatabaseKey => Self::InvalidDatabaseKey,
             CoreError::WrongDatabaseKey => Self::WrongDatabaseKey,
             CoreError::Database => Self::Database,
@@ -1059,6 +1064,16 @@ mod draft_sync_error_tests {
         assert!(matches!(
             MobileBindingsError::from(CoreError::InvalidRequest("invalid command id")),
             MobileBindingsError::InvalidRequest
+        ));
+    }
+
+    #[test]
+    fn a_group_link_hold_maps_to_rule_held() {
+        assert!(matches!(
+            MobileBindingsError::from(CoreError::InvalidRequest(
+                "held for the phone linked to this group"
+            )),
+            MobileBindingsError::RuleHeld
         ));
     }
 }
