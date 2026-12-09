@@ -207,6 +207,9 @@ pub struct AppState {
     /// Serializes session retirement and opening without holding `session` across a worker drain.
     session_open_lock: tokio::sync::Mutex<()>,
     pub(crate) composer_scopes: Mutex<HashMap<String, composer_scope::MovedScope>>,
+    /// Source conversations whose composer a main-window return moved away from. Process-lifetime
+    /// by design: the persisted redirect outlives the window, so the mark must too.
+    returned_sources: Mutex<HashSet<ConversationId>>,
     enrollment: Mutex<enrollment::Controller>,
     /// Serializes credential import and post-dialog credential export against configuration changes.
     import_lock: tokio::sync::Mutex<()>,
@@ -390,6 +393,9 @@ fn effective_composer_conversation(
     conversation: Option<&str>,
 ) -> BridgeResult<Option<ConversationId>> {
     let source = tray::composer_conversation(label).ok_or_else(window_error)?;
+    if is_returned_source(state, source) {
+        return Err(window_error());
+    }
     let requested = conversation
         .and_then(|id| ConversationId::from_str(id).ok())
         .ok_or_else(window_error)?;
@@ -400,6 +406,64 @@ fn effective_composer_conversation(
     composer_scope::effective_conversation(source, scopes.get(label), &session.binding, requested)
         .map(Some)
         .ok_or_else(window_error)
+}
+
+/// Whether a main-window return moved this composer's source away. Its persisted redirect names the
+/// origin, so the composer has no valid conversation until its window closes.
+fn is_returned_source(state: &AppState, source: ConversationId) -> bool {
+    state
+        .returned_sources
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .contains(&source)
+}
+
+/// Returns `true` when the source was newly marked.
+fn mark_returned_source(state: &AppState, source: ConversationId) -> bool {
+    state
+        .returned_sources
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(source)
+}
+
+fn unmark_returned_source(state: &AppState, source: ConversationId) {
+    state
+        .returned_sources
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .remove(&source);
+}
+
+/// A scoped composer learns where its draft moved only when that destination is already in its own
+/// scope. Otherwise it gets the refusal a foreign draft gets, with no destination, draft or revision.
+fn scoped_move_refusal(
+    state: &AppState,
+    label: &str,
+    session: &Arc<Session>,
+    error: BridgeError,
+) -> BridgeError {
+    if error.code != "draft-moved" {
+        return error;
+    }
+    let within_scope = error
+        .conversation_id
+        .as_deref()
+        .and_then(|id| ConversationId::from_str(id).ok())
+        .is_some_and(|destination| {
+            effective_composer_conversation(state, label, session, Some(&destination.to_string()))
+                .ok()
+                .flatten()
+                == Some(destination)
+        });
+    if within_scope {
+        error
+    } else {
+        BridgeError::new(
+            "invalid-draft",
+            "The draft does not belong to this conversation.",
+        )
+    }
 }
 
 /// Parses only labels minted by `open_media_viewer`: `media-<uuid>-<counter>`.
@@ -719,6 +783,7 @@ impl AppState {
             session: tokio::sync::Mutex::new(None),
             session_open_lock: tokio::sync::Mutex::new(()),
             composer_scopes: Mutex::new(HashMap::new()),
+            returned_sources: Mutex::new(HashSet::new()),
             enrollment: Mutex::new(enrollment::Controller::default()),
             import_lock: tokio::sync::Mutex::new(()),
             notifier,
@@ -1245,6 +1310,9 @@ async fn load_state_for_window_with_options(
         .await;
     }
     let source = tray::composer_conversation(label).ok_or_else(window_error)?;
+    if is_returned_source(state, source) {
+        return Err(window_error());
+    }
     let redirected = blocking({
         let session = session.clone();
         move || session.redirected_conversation(source)
@@ -2546,12 +2614,13 @@ fn draft_event_target_labels_after_save<'a>(
             let Some(source) = tray::composer_conversation(label) else {
                 return false;
             };
-            composer_scope::effective_conversation(
-                source,
-                scopes.get(*label),
-                &session.binding,
-                source,
-            ) == Some(conversation)
+            !is_returned_source(state, source)
+                && composer_scope::effective_conversation(
+                    source,
+                    scopes.get(*label),
+                    &session.binding,
+                    source,
+                ) == Some(conversation)
         })
         .map(str::to_owned)
         .collect()
@@ -2702,16 +2771,41 @@ async fn end_compose_intent_for_window(
 ) -> BridgeResult<DraftView> {
     if input.return_to_conversation_id.is_some() {
         require_main(label)?;
-    } else if label != tray::MAIN {
-        let requested =
-            ConversationId::from_str(&input.conversation_id).map_err(|_| window_error())?;
-        if effective_composer_conversation(state, label, &session, Some(&input.conversation_id))?
-            != Some(requested)
-        {
-            return Err(window_error());
+        return end_returning_compose_intent(state, session, input).await;
+    }
+    if label == tray::MAIN {
+        return blocking(move || session.end_compose_intent(&input)).await;
+    }
+    let requested = ConversationId::from_str(&input.conversation_id).map_err(|_| window_error())?;
+    if effective_composer_conversation(state, label, &session, Some(&input.conversation_id))?
+        != Some(requested)
+    {
+        return Err(window_error());
+    }
+    let checked = session.clone();
+    blocking(move || session.end_compose_intent(&input))
+        .await
+        .map_err(|error| scoped_move_refusal(state, label, &checked, error))
+}
+
+/// Commits a main-window return. The source is marked before the core commit, so its composer loses
+/// scope with no window in between; a failed return that left no redirect releases the mark.
+async fn end_returning_compose_intent(
+    state: &AppState,
+    session: Arc<Session>,
+    input: compose::EndComposeIntentInput,
+) -> BridgeResult<DraftView> {
+    let source = ConversationId::from_str(&input.conversation_id).ok();
+    let marked = source.filter(|source| mark_returned_source(state, *source));
+    let retry_session = session.clone();
+    let result = blocking(move || session.end_compose_intent(&input)).await;
+    if let (Err(_), Some(source)) = (&result, marked) {
+        let redirected = blocking(move || retry_session.redirected_conversation(source)).await;
+        if matches!(redirected, Ok(None)) {
+            unmark_returned_source(state, source);
         }
     }
-    blocking(move || session.end_compose_intent(&input)).await
+    result
 }
 
 #[tauri::command]
