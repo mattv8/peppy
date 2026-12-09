@@ -238,7 +238,10 @@ export function GroupDetailsDialog({ group, contactName, toneSeed, onOpenContact
       return;
     }
     // A real dismiss changes nothing here until the snapshot lands, and the row's controls are on the page now.
-    changes?.onDismiss(target.requestId);
+    // Every dismissable result for this member goes: the row shows one of them, and none may stay hidden behind it.
+    for (const change of memberChanges) {
+      if (change.member === target.member && (change.state === "not_done" || change.state === "unknown")) changes?.onDismiss(change.requestId);
+    }
     focusTarget(focus);
   };
 

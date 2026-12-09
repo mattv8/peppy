@@ -13,6 +13,7 @@ import { conversationWireDefaults } from "./test-support/conversationWireDefault
 type Host = ReturnType<typeof createHost>;
 
 const GROUP = "conv-capable";
+const SECOND = "conv-second-crew";
 // 555 is not a number the phone-number input accepts; these use the 202 area code the rail tests use.
 const ALEX = "+12025550142";
 const SAM = "+12025550199";
@@ -575,6 +576,275 @@ describe("fix round 1b: owner link health", () => {
     expect(document.getElementById("group-member-change-note")).toHaveTextContent(peppyCopy.group_member_change_link_note);
     expect(submitButton()).toHaveAttribute("aria-disabled", "true");
     expect(removeButton(SAM)).toHaveAttribute("aria-disabled", "true");
+  });
+});
+
+/** A second live group with the same members, for the switch between groups. */
+function seedSecondGroup() {
+  host.conversations.push({
+    ...conversationWireDefaults,
+    id: SECOND,
+    name: "Second crew",
+    preview: "",
+    unread: 0,
+    participants: [ALEX, SAM, OTHER],
+    messages: [],
+    group: { name: "Second crew", members: [ALEX, SAM, OTHER], state: "live", memberRevision: "1", canCreate: false, createNeedsConfirmation: false, canChangeMembers: true, memberChanges: [], memberChangeSettling: false, notices: [] },
+  } as ConversationView);
+}
+
+describe("final fix C: send and navigation", () => {
+  /** Holds the next draft save until the test releases it, so a change can land during the flush. */
+  function deferNextSave() {
+    const hold: { release?: () => void } = {};
+    vi.mocked(bridge.save_draft).mockImplementationOnce((input) => new Promise((resolve) => { hold.release = () => resolve(host.save(input)); }));
+    return hold;
+  }
+  const sendButton = () => waitFor(() => {
+    const send = screen.getByRole("button", { name: "Send" });
+    expect(send).toBeEnabled();
+    return send;
+  });
+
+  it("sends the roster the user saw at activation, not one that landed during the draft flush", async () => {
+    seedGroup();
+    render(<App />);
+    const textarea = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Message" });
+    const save = deferNextSave();
+    fireEvent.change(textarea, { target: { value: "Saturday works" } });
+    fireEvent.click(await sendButton());
+    await waitFor(() => expect(save.release).toBeDefined());
+    host.setGroupRoster(GROUP, [ALEX, SAM, OTHER, NEW], "4");
+    broadcast();
+    await act(async () => save.release!());
+    await waitFor(() => expect(bridge.send_draft).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(bridge.send_draft).mock.calls[0][0]).toMatchObject({ expectedMemberRevision: "3" });
+  });
+
+  it("holds the send, and keeps the draft, when a member change starts during the draft flush", async () => {
+    seedGroup();
+    render(<App />);
+    const textarea = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Message" });
+    const save = deferNextSave();
+    fireEvent.change(textarea, { target: { value: "Saturday works" } });
+    fireEvent.click(await sendButton());
+    await waitFor(() => expect(save.release).toBeDefined());
+    host.requestGroupMemberChange({ conversationId: GROUP, action: "add", member: NEW });
+    broadcast();
+    await act(async () => save.release!());
+    await waitFor(() => expect(document.getElementById("composer-group-member-sending")).toBeInTheDocument());
+    expect(bridge.send_draft).not.toHaveBeenCalled();
+    expect(textarea).toHaveValue("Saturday works");
+  });
+
+  it("closes the group details when the user moves to another group, so a confirmation cannot act on the first group", async () => {
+    seedGroup();
+    seedSecondGroup();
+    render(<App />);
+    await openDetails();
+    fireEvent.click(removeButton(SAM));
+    expect(document.getElementById("group-member-remove-confirmation")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Second crew"));
+    await waitFor(() => expect(document.getElementById("group-details-dialog")).toBeNull());
+    expect(bridge.request_group_member_change).not.toHaveBeenCalled();
+    await openDetails();
+    expect(document.getElementById("group-member-remove-confirmation")).toBeNull();
+    expect(document.querySelector("[data-recipient-id]")).toBeNull();
+  });
+
+  it("closes the group details when the app locks, and does not reopen them on unlock", async () => {
+    seedGroup();
+    render(<App />);
+    await openDetails();
+    const load = host.load;
+    host.load = (id?: string) => ({ ...load(id), encryption: { ...load(id).encryption, state: "locked" } } as ReturnType<Host["load"]>);
+    broadcast();
+    await waitFor(() => expect(document.getElementById("group-details-dialog")).toBeNull());
+    host.load = load;
+    broadcast();
+    await waitFor(() => expect(document.getElementById("header-group-details")).toBeInTheDocument());
+    expect(document.getElementById("group-details-dialog")).toBeNull();
+  });
+
+  it("keeps the conversation the user moved to loaded when a member-change request for the previous one completes", async () => {
+    seedGroup();
+    render(<App />);
+    await openDetails();
+    const release: { fn?: () => void } = {};
+    vi.mocked(bridge.request_group_member_change).mockImplementationOnce((input) => new Promise((resolve) => { release.fn = () => resolve(host.requestGroupMemberChange(input) as never); }));
+    fireEvent.click(removeButton(SAM));
+    fireEvent.click(document.getElementById("group-member-remove-confirm")!);
+    await waitFor(() => expect(release.fn).toBeDefined());
+    fireEvent.click(document.getElementById("group-details-close")!);
+    fireEvent.click(screen.getByText("River"));
+    await waitFor(() => expect(screen.getByText("Hello from River")).toBeInTheDocument());
+    await act(async () => release.fn!());
+    await waitFor(() => expect(bridge.request_group_member_change).toHaveBeenCalledTimes(1));
+    expect(screen.getByText("Hello from River")).toBeInTheDocument();
+  });
+
+  it("keeps focus in the number the user is discarding when the header's close is pressed", async () => {
+    seedGroup();
+    render(<App />);
+    fireEvent.click(await headerAddButton());
+    fireEvent.click(document.querySelector('[data-add-people-action="new-group"]')!);
+    await screen.findByLabelText("Recipients");
+    // The rail remounts once the session starts: the field is read again, not kept from before.
+    act(() => screen.getByLabelText("Recipients").focus());
+    fireEvent.change(screen.getByLabelText("Recipients"), { target: { value: NEW } });
+    const header = await headerAddButton();
+    // A real mouse press: its default action moves focus to the header unless the press is cancelled.
+    const focusMoves = fireEvent.mouseDown(header);
+    if (focusMoves) header.focus();
+    expect(focusMoves).toBe(false);
+    expect(screen.getByLabelText("Recipients")).toHaveFocus();
+  });
+});
+
+describe("final fix C2: closing discards the uncommitted number", () => {
+  /** A number another conversation already has, typed into an open session and not committed. */
+  const TYPED = "+12025550100";
+  const LATER = "+12025550166";
+
+  /** Opens the add-people session on the group and types a number into its field, without committing it. */
+  async function openSessionWithTyped(address: string) {
+    fireEvent.click(await headerAddButton());
+    fireEvent.click(document.querySelector('[data-add-people-action="new-group"]')!);
+    await screen.findByLabelText("Recipients");
+    act(() => screen.getByLabelText("Recipients").focus());
+    fireEvent.change(screen.getByLabelText("Recipients"), { target: { value: address } });
+    return screen.getByLabelText("Recipients");
+  }
+
+  /** Nothing was committed for the number: no save carries it, and the draft is still the group's. */
+  function expectNothingCommitted(address: string) {
+    expect(vi.mocked(bridge.save_draft).mock.calls.some(([saved]) => saved.recipientIds.includes(address))).toBe(false);
+    expect([...host.drafts.values()].some((draft) => draft.recipientIds.includes(address))).toBe(false);
+    expect(host.drafts.get(GROUP)?.recipientIds).not.toContain(address);
+  }
+
+  it("discards the number when the rail's close button is pressed, with the press's real focus transfer", async () => {
+    seedGroup();
+    render(<App />);
+    await openSessionWithTyped(TYPED);
+    const close = document.getElementById("recipient-panel-close")!;
+    if (fireEvent.mouseDown(close)) close.focus();
+    fireEvent.click(close);
+    await waitFor(() => expect(document.getElementById("draft-recipients")).toBeNull());
+    expectNothingCommitted(TYPED);
+  });
+
+  it("discards the number when Escape closes the rail", async () => {
+    seedGroup();
+    render(<App />);
+    const input = await openSessionWithTyped(TYPED);
+    fireEvent.keyDown(input, { key: "Escape" });
+    await waitFor(() => expect(document.getElementById("draft-recipients")).toBeNull());
+    expectNothingCommitted(TYPED);
+  });
+
+  it("discards the number when the header's close is pressed, with the press's real focus transfer", async () => {
+    seedGroup();
+    render(<App />);
+    await openSessionWithTyped(TYPED);
+    const header = await headerAddButton();
+    if (fireEvent.mouseDown(header)) header.focus();
+    fireEvent.click(header);
+    await waitFor(() => expect(document.getElementById("draft-recipients")).toBeNull());
+    expectNothingCommitted(TYPED);
+  });
+
+  it("keeps the field empty when a close is refused, and a later blur with a newly typed number still commits", async () => {
+    seedGroup();
+    render(<App />);
+    await openSessionWithTyped(TYPED);
+    vi.mocked(bridge.end_compose_intent).mockRejectedValueOnce({ code: "invalid-request", message: "busy" });
+    const close = document.getElementById("recipient-panel-close")!;
+    if (fireEvent.mouseDown(close)) close.focus();
+    fireEvent.click(close);
+    await waitFor(() => expect(screen.getByText("Can't close yet. Your message is kept. Try again in a moment.")).toBeInTheDocument());
+    expect(document.getElementById("draft-recipients")).toBeInTheDocument();
+    expect(screen.getByLabelText("Recipients")).toHaveValue("");
+    fireEvent.change(screen.getByLabelText("Recipients"), { target: { value: LATER } });
+    act(() => screen.getByRole("textbox", { name: "Message" }).focus());
+    await waitFor(() => expect(document.querySelector(`[data-recipient-id="${LATER}"]`)).toBeInTheDocument());
+  });
+});
+
+describe("final fix C4: the begin path", () => {
+  it("keeps the conversation the user moved to loaded when a begin for the previous one succeeds, and ends that intent", async () => {
+    seedGroup();
+    render(<App />);
+    const begin: { release?: () => void } = {};
+    vi.mocked(bridge.begin_compose_intent).mockImplementationOnce((input) => new Promise((resolve) => { begin.release = () => resolve(host.beginComposeIntent(input) as never); }));
+    fireEvent.click(await headerAddButton());
+    fireEvent.click(document.querySelector('[data-add-people-action="new-group"]')!);
+    await waitFor(() => expect(begin.release).toBeDefined());
+    fireEvent.click(screen.getByRole("button", { name: /^River/ }));
+    await waitFor(() => expect(screen.getByText("Hello from River")).toBeInTheDocument());
+    const loadsBefore = vi.mocked(bridge.load_state).mock.calls.length;
+    await act(async () => begin.release!());
+    await waitFor(() => expect(bridge.end_compose_intent).toHaveBeenCalledWith(expect.objectContaining({ conversationId: GROUP })));
+    expect(screen.getByText("Hello from River")).toBeInTheDocument();
+    // No explicit refresh of the conversation the user left: the completion reloads only what is selected now.
+    expect(vi.mocked(bridge.load_state).mock.calls.slice(loadsBefore).some(([id]) => id === GROUP)).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: /^Weekend crew/ }));
+    await waitFor(() => expect(document.querySelector("[data-header-title]")).toHaveTextContent("Weekend crew"));
+    // The revisit shows no rail: the group's row has no intent, and no session waits on it.
+    await waitFor(() => expect(document.getElementById("draft-recipients")).toBeNull());
+  });
+});
+
+describe("final fix C: rows for one member, menu keys", () => {
+  it("shows one pending row for an absent member with several results, with unique ids", async () => {
+    seedGroup({ memberChanges: [
+      { requestId: "r-1", action: "add", member: NEW, state: "not_done", reason: "busy" },
+      { requestId: "r-2", action: "add", member: NEW, state: "not_done", reason: "expired" },
+    ] });
+    render(<App />);
+    await openDetails();
+    expect(document.querySelectorAll(`[id="group-member-pending-${NEW}"]`)).toHaveLength(1);
+    expect(document.querySelectorAll(`[id="group-member-change-detail-${NEW}"]`)).toHaveLength(1);
+    expect(document.querySelectorAll("[data-member-change-dismiss]")).toHaveLength(1);
+  });
+
+  it("dismisses every result for that member, and a sending change shows over the older results", async () => {
+    seedGroup({ memberChanges: [
+      { requestId: "r-1", action: "add", member: NEW, state: "not_done", reason: "busy" },
+      { requestId: "r-2", action: "add", member: NEW, state: "sending" },
+    ] });
+    render(<App />);
+    await openDetails();
+    expect(document.getElementById(`group-member-pending-${NEW}`)).toHaveAttribute("data-member-change-state", "sending");
+    host.settleGroupMemberChange("r-2", { state: "not_done", reason: "rejected" });
+    broadcast();
+    await waitFor(() => expect(document.getElementById(`group-member-pending-${NEW}`)).toHaveAttribute("data-member-change-state", "not_done"));
+    fireEvent.click(document.querySelector<HTMLButtonElement>("[data-member-change-dismiss]")!);
+    await waitFor(() => expect(bridge.dismiss_group_member_change).toHaveBeenCalledWith("r-1"));
+    expect(bridge.dismiss_group_member_change).toHaveBeenCalledWith("r-2");
+  });
+});
+
+describe("final fix C: header menu keys", () => {
+  it("opens on the first item again after an ArrowUp open", async () => {
+    seedGroup();
+    render(<App />);
+    const button = await headerAddButton();
+    fireEvent.keyDown(button, { key: "ArrowUp" });
+    expect(document.activeElement).toBe(document.querySelector('[data-add-people-action="new-group"]'));
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    fireEvent.click(button);
+    expect(document.activeElement).toBe(document.querySelector('[data-add-people-action="this-group"]'));
+  });
+
+  it("returns focus to the header button when Tab leaves the menu, so focus continues from the trigger", async () => {
+    seedGroup();
+    render(<App />);
+    const button = await headerAddButton();
+    fireEvent.click(button);
+    fireEvent.keyDown(document.activeElement!, { key: "Tab" });
+    expect(document.getElementById("header-add-people-menu")).toBeNull();
+    expect(document.activeElement).toBe(button);
   });
 });
 

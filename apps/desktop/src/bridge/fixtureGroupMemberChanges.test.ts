@@ -67,8 +67,32 @@ describe("member change hosts", () => {
     expect(host.requestGroupMemberChange({ conversationId: "conv-capable", action: "add", member: NEW_MEMBER })).toEqual({ accepted: true, requestId: "member-change-1" });
     expect(host.memberChangeRequests).toEqual([{ conversationId: "conv-capable", action: "add", member: NEW_MEMBER }]);
     expect(host.groupOf("conv-capable")?.memberChangeSettling).toBe(true);
+    host.settleGroupMemberChange("member-change-1", { state: "not_done", reason: "busy" });
     host.dismissGroupMemberChange("member-change-1");
     expect(host.dismissedMemberChanges).toEqual(["member-change-1"]);
+  });
+
+  it("refuses to dismiss a sending entry, as the native dismiss does, and keeps the row", () => {
+    const group = liveGroup();
+    requestMemberChange(group, add(NEW_MEMBER), "r1");
+    expect(() => dismissMemberChange(group, "r1")).toThrow(/request is sending/);
+    expect(group.memberChanges).toEqual([{ requestId: "r1", action: "add", member: NEW_MEMBER, state: "sending" }]);
+  });
+
+  it("drops an unknown entry once the roster proves the change, as the native requester view does", () => {
+    const group = liveGroup();
+    requestMemberChange(group, add(NEW_MEMBER), "r1");
+    settleMemberChange(group, "r1", "unknown");
+    setRoster(group, [...MEMBERS, NEW_MEMBER], "4");
+    expect(group.memberChanges).toEqual([]);
+  });
+
+  it("keeps an unknown entry the roster does not prove", () => {
+    const group = liveGroup();
+    requestMemberChange(group, add(NEW_MEMBER), "r1");
+    settleMemberChange(group, "r1", "unknown");
+    setRoster(group, [...MEMBERS], "4");
+    expect(group.memberChanges).toEqual([{ requestId: "r1", action: "add", member: NEW_MEMBER, state: "unknown" }]);
   });
 
   it("refuses a request the fixture bridge cannot route to a capable group", async () => {
