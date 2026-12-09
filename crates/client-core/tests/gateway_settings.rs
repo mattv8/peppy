@@ -22,6 +22,7 @@ fn roll_back_migrations_after_version_25(conn: &rusqlite::Connection) {
          DROP INDEX IF EXISTS messages_latest_mms_context;
          DROP INDEX IF EXISTS messages_effective_latest_mms;
          DROP INDEX IF EXISTS messages_effective_latest_mms_context;
+         DROP INDEX IF EXISTS messages_conversation_summary_cover;
          DROP TRIGGER IF EXISTS network_messages_search_insert;
          DROP TRIGGER IF EXISTS network_messages_search_update;
          DROP TRIGGER IF EXISTS network_messages_search_delete;

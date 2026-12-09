@@ -22,6 +22,7 @@ mod contact_takeover;
 mod contacts_flow;
 mod contacts_sort;
 mod conversation_folders;
+mod conversation_loading_perf;
 mod conversation_merge_events;
 mod conversation_pinning;
 mod conversation_split;

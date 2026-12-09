@@ -32,7 +32,8 @@ pub(super) fn effective_folder_sql(latest: &str) -> String {
 
 pub(super) fn winner_sql(conversation: &str) -> String {
     format!(
-        "SELECT f2.conversation_id FROM conversation_folders f2 WHERE COALESCE((SELECT target_id FROM conversation_merges WHERE source_id=f2.conversation_id),f2.conversation_id)={conversation} ORDER BY f2.logical_revision DESC,f2.writer_device_id DESC,f2.source_sequence DESC,f2.conversation_id DESC LIMIT 1"
+        "SELECT f2.conversation_id FROM conversation_folders f2 WHERE f2.conversation_id IN ({}) ORDER BY f2.logical_revision DESC,f2.writer_device_id DESC,f2.source_sequence DESC,f2.conversation_id DESC LIMIT 1",
+        conversation_pinning::canonical_members_sql(conversation)
     )
 }
 
@@ -146,15 +147,14 @@ fn current_folder(
     conversation_id: ConversationId,
 ) -> Result<ConversationFolder, Error> {
     let latest = "COALESCE((SELECT MAX(sort_at_ms) FROM messages WHERE effective_conversation_id=?1),(SELECT MAX(sent_at_ms) FROM network_messages WHERE conversation_id=?1))";
-    let folder: String = conn.query_row(
-        &format!(
-            "SELECT {} FROM (SELECT 1) LEFT JOIN conversation_folders f ON f.conversation_id=({})",
-            effective_folder_sql(latest),
-            winner_sql("?1")
-        ),
-        [conversation_id.to_string()],
-        |row| row.get(0),
-    )?;
+    let sql = format!(
+        "SELECT {} FROM (SELECT 1) LEFT JOIN conversation_folders f ON f.conversation_id=({})",
+        effective_folder_sql(latest),
+        winner_sql("?1")
+    );
+    let folder: String = conn
+        .prepare_cached(&sql)?
+        .query_row([conversation_id.to_string()], |row| row.get(0))?;
     ConversationFolder::from_db(&folder)
 }
 
@@ -181,7 +181,10 @@ fn write_folder(
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(0);
     let existing: Option<i64> = tx.query_row(
-        "SELECT MAX(logical_revision) FROM conversation_folders WHERE COALESCE((SELECT target_id FROM conversation_merges WHERE source_id=conversation_folders.conversation_id),conversation_id)=?",
+        &format!(
+            "SELECT MAX(logical_revision) FROM conversation_folders WHERE conversation_id IN ({})",
+            conversation_pinning::canonical_members_sql("?1")
+        ),
         [conversation_id.to_string()],
         |row| row.get(0),
     )?;

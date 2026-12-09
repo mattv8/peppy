@@ -240,7 +240,8 @@ pub use rcs_native::{
     NativeSettingsProvenance, PendingNativeRcsCommand, restricted_native_rcs_handoff_schema,
 };
 pub use rcs_receive::{
-    RcsContextExpectation, RcsConversationMetadata, RcsConversationTransport, RcsCutover,
+    PageRcsProjection, RcsContextExpectation, RcsConversationMetadata, RcsConversationTransport,
+    RcsCutover,
     RcsCutoverAlerts, RcsGroupSender, RcsIdentityOutcome, RcsIncomingAttachment,
     RcsLinkOwnershipClaim, RcsLinkOwnershipClaimOutcome, RcsMessageStatusProjection,
     RcsObservationProvenance, RcsOwnerUnlinkCutoverCandidate, RcsOwnership, RcsProjectedRecord,
@@ -1317,6 +1318,44 @@ pub struct Conversation {
     pub reaction_support: ReactionSupport,
     /// Gateway the native route uses; `None` for text and unsupported conversations.
     pub reaction_gateway_id: Option<DeviceId>,
+}
+
+/// Summary fields of a conversation's newest non-cancelled message, decoded without send evidence,
+/// reaction queries, or attachment localization.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LatestMessageSummary {
+    pub direction: Direction,
+    pub sender_address: Option<String>,
+    pub recipients: Vec<String>,
+    pub body: String,
+    pub has_attachments: bool,
+    pub sent_at_ms: Option<i64>,
+    pub ordered_at_ms: Option<i64>,
+}
+
+impl LatestMessageSummary {
+    fn from_payload(payload: MessagePayload) -> Self {
+        Self {
+            direction: payload.direction,
+            sender_address: payload.sender_address,
+            recipients: payload.recipients,
+            body: payload.body,
+            has_attachments: !payload.record.attachments.is_empty(),
+            sent_at_ms: payload.sent_at_ms,
+            ordered_at_ms: payload.ordered_at_ms,
+        }
+    }
+}
+
+/// One carrier conversation's list projection, newest message summary, MMS reply recipients, RCS
+/// conversation metadata, and sort activity timestamp read together under a single store lock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConversationProjectionRow {
+    pub summary: Conversation,
+    pub latest: Option<LatestMessageSummary>,
+    pub mms_recipients: Option<Vec<String>>,
+    pub rcs_metadata: Option<RcsConversationMetadata>,
+    pub activity_ms: i64,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2688,6 +2727,7 @@ impl Client {
         }
         registry.retain(|_, weak| weak.strong_count() > 0);
         let conn = Connection::open(&path)?;
+        conn.set_prepared_statement_cache_capacity(128);
         apply_database_key(&conn, &db_key)?;
         let media_dir = media::prepare_media_root(&path)?;
         let mut store = Store {
@@ -4355,10 +4395,177 @@ impl Store {
     }
 
     pub(crate) fn project_reactions_all(&self, messages: &mut [Message]) -> Result<(), Error> {
-        messages
-            .iter_mut()
-            .try_for_each(|message| self.project_reactions(message))
+        reactions::project_messages(
+            &self.conn,
+            self.config.device_id,
+            self.active_epoch,
+            messages,
+        )
     }
+}
+
+fn list_conversations_sql() -> String {
+    let members = conversation_pinning::canonical_members_sql("c.conversation_id");
+    format!(
+        "WITH newest AS (SELECT effective_conversation_id AS conversation_id,SUM(seen=0) AS unread,MAX(sort_at_ms) AS sort_at_ms FROM messages m WHERE NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed') GROUP BY effective_conversation_id) SELECT c.conversation_id,c.unread,COALESCE((SELECT p.pinned FROM conversation_pins p WHERE p.conversation_id IN ({members}) ORDER BY p.logical_revision DESC,p.writer_device_id DESC,p.source_sequence DESC,p.conversation_id DESC LIMIT 1),0),{} FROM newest c LEFT JOIN conversation_folders f ON f.conversation_id=({}) ORDER BY c.sort_at_ms DESC,(SELECT MAX(n.local_order) FROM messages n WHERE n.effective_conversation_id=c.conversation_id AND n.sort_at_ms=c.sort_at_ms AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=n.id AND x.state='confirmed')) DESC",
+        conversation_folders::effective_folder_sql("c.sort_at_ms"),
+        conversation_folders::winner_sql("c.conversation_id")
+    )
+}
+
+fn list_conversation_projections_sql() -> String {
+    let members = conversation_pinning::canonical_members_sql("c.conversation_id");
+    format!(
+        "WITH newest AS (SELECT effective_conversation_id AS conversation_id,SUM(seen=0) AS unread,MAX(sort_at_ms) AS sort_at_ms FROM messages m WHERE NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed') GROUP BY effective_conversation_id) \
+         SELECT c.conversation_id,c.unread,\
+         COALESCE((SELECT p.pinned FROM conversation_pins p WHERE p.conversation_id IN ({members}) ORDER BY p.logical_revision DESC,p.writer_device_id DESC,p.source_sequence DESC,p.conversation_id DESC LIMIT 1),0),\
+         {},\
+         c.sort_at_ms,\
+         (SELECT n.payload FROM messages n WHERE n.effective_conversation_id=c.conversation_id AND n.sort_at_ms=c.sort_at_ms AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=n.id AND x.state='confirmed') ORDER BY n.local_order DESC LIMIT 1),\
+         rcs.rcs_encryption,rcs.rcs_history_gap,rcs.logical_revision,rcs.writer_device_id \
+         FROM newest c \
+         LEFT JOIN conversation_folders f ON f.conversation_id=({}) \
+         LEFT JOIN rcs_conversation_metadata rcs ON rcs.conversation_id=c.conversation_id \
+         ORDER BY c.sort_at_ms DESC,(SELECT MAX(n.local_order) FROM messages n WHERE n.effective_conversation_id=c.conversation_id AND n.sort_at_ms=c.sort_at_ms AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=n.id AND x.state='confirmed')) DESC",
+        conversation_folders::effective_folder_sql("c.sort_at_ms"),
+        conversation_folders::winner_sql("c.conversation_id")
+    )
+}
+
+fn single_conversation_projection_sql() -> String {
+    let members = conversation_pinning::canonical_members_sql("?1");
+    format!(
+        "WITH newest AS (SELECT ?1 AS conversation_id,SUM(seen=0) AS unread,MAX(sort_at_ms) AS sort_at_ms,COUNT(*) AS total FROM messages m WHERE m.effective_conversation_id=?1 AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed')) \
+         SELECT c.conversation_id,c.unread,\
+         COALESCE((SELECT p.pinned FROM conversation_pins p WHERE p.conversation_id IN ({members}) ORDER BY p.logical_revision DESC,p.writer_device_id DESC,p.source_sequence DESC,p.conversation_id DESC LIMIT 1),0),\
+         {},\
+         c.sort_at_ms,\
+         (SELECT n.payload FROM messages n WHERE n.effective_conversation_id=?1 AND n.sort_at_ms=c.sort_at_ms AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=n.id AND x.state='confirmed') ORDER BY n.local_order DESC LIMIT 1),\
+         rcs.rcs_encryption,rcs.rcs_history_gap,rcs.logical_revision,rcs.writer_device_id \
+         FROM newest c \
+         LEFT JOIN conversation_folders f ON f.conversation_id=({}) \
+         LEFT JOIN rcs_conversation_metadata rcs ON rcs.conversation_id=?1 \
+         WHERE c.total>0",
+        conversation_folders::effective_folder_sql("c.sort_at_ms"),
+        conversation_folders::winner_sql("?1")
+    )
+}
+
+type RawProjectionRow = (
+    String,
+    i64,
+    bool,
+    String,
+    i64,
+    Option<String>,
+    Option<i64>,
+    Option<bool>,
+    Option<i64>,
+    Option<String>,
+);
+
+fn raw_projection_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawProjectionRow> {
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+        r.get(6)?,
+        r.get(7)?,
+        r.get(8)?,
+        r.get(9)?,
+    ))
+}
+
+fn build_conversation_projection_row(
+    conn: &Connection,
+    active_epoch: Option<u32>,
+    row: RawProjectionRow,
+    folder_context: &mut sender_blocklist::FolderContext,
+    support_context: &mut reactions::SupportContext,
+    cached_region: &mut Option<String>,
+) -> Result<ConversationProjectionRow, Error> {
+    let (
+        id_str,
+        unread,
+        pinned,
+        folder_str,
+        activity_ms,
+        latest_payload,
+        rcs_encryption,
+        rcs_history_gap,
+        rcs_logical_revision,
+        rcs_writer_device_id,
+    ) = row;
+    let conversation_id: ConversationId = parse(&id_str)?;
+    let folder = ConversationFolder::from_db(&folder_str)?;
+    let (folder_reason, unblock, can_unblock) =
+        folder_context.state(conn, conversation_id, folder)?;
+    let reactions = support_context.support_view(conn, active_epoch, conversation_id, true)?;
+    let summary = Conversation {
+        conversation_id,
+        unread_count: u64::try_from(unread).map_err(|_| Error::Database)?,
+        pinned,
+        folder,
+        folder_reason,
+        unblock,
+        can_unblock,
+        reaction_support: reactions.support,
+        reaction_gateway_id: reactions.gateway_id,
+    };
+    let latest = latest_payload
+        .map(|json| decode::<MessagePayload>(json.as_bytes()).map(LatestMessageSummary::from_payload))
+        .transpose()?;
+    let mms_recipients = match cached_region.as_deref() {
+        Some(region) => mms_identity::mms_reply_context_with_region(conn, conversation_id, Some(region))
+            .ok()
+            .map(|ctx| ctx.recipients),
+        None => {
+            // Probe whether this conversation has any MMS row first via mms_reply_context_with_region;
+            // only materialize and cache `identity_region` once an MMS conversation is actually seen.
+            let has_mms: bool = conn
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM messages WHERE effective_conversation_id=? AND json_extract(payload,'$.transport')='mms')",
+                )?
+                .query_row([&id_str], |r| r.get(0))?;
+            if has_mms {
+                let region = conversation_match::identity_region(conn)?;
+                let res = mms_identity::mms_reply_context_with_region(
+                    conn,
+                    conversation_id,
+                    Some(&region),
+                )
+                .ok()
+                .map(|ctx| ctx.recipients);
+                *cached_region = Some(region);
+                res
+            } else {
+                None
+            }
+        }
+    };
+    let rcs_metadata = match (rcs_history_gap, rcs_logical_revision, rcs_writer_device_id) {
+        (Some(rcs_history_gap), Some(logical_revision), Some(writer_device_id)) => {
+            Some(RcsConversationMetadata {
+                conversation_id,
+                transport: RcsConversationTransport::Rcs,
+                rcs_encryption: rcs_encryption.map(|value| value != 0),
+                rcs_history_gap,
+                logical_revision: u64::try_from(logical_revision).map_err(|_| Error::Database)?,
+                writer_device_id,
+            })
+        }
+        _ => None,
+    };
+    Ok(ConversationProjectionRow {
+        summary,
+        latest,
+        mms_recipients,
+        rcs_metadata,
+        activity_ms,
+    })
 }
 
 impl Client {
@@ -4484,6 +4691,22 @@ impl Client {
         load_compose_draft(&self.lock()?.conn, "draft_id", &draft_id.to_string())
     }
 
+    /// Single-lock `O(1)` lookup of the compose draft targeting `conversation_id` together with
+    /// its [`Client::compose_draft_is_new`] intent flag, or `Ok(None)` when absent.
+    pub fn compose_draft_for_conversation(
+        &self,
+        conversation_id: ConversationId,
+    ) -> Result<Option<(ComposeDraft, bool)>, Error> {
+        let guard = self.lock()?;
+        let Some(draft) =
+            load_compose_draft(&guard.conn, "conversation_id", &conversation_id.to_string())?
+        else {
+            return Ok(None);
+        };
+        let is_new = is_draft_only(&guard.conn, draft.draft_id)?;
+        Ok(Some((draft, is_new)))
+    }
+
     /// Returns the original conversation for a live draft or a redirected draft ID.
     pub fn compose_draft_source_conversation(
         &self,
@@ -4501,7 +4724,7 @@ impl Client {
     /// All compose drafts, including draft-only conversations, in creation order.
     pub fn compose_drafts(&self) -> Result<Vec<ComposeDraft>, Error> {
         let s = self.lock()?;
-        let mut query = s.conn.prepare(&format!(
+        let mut query = s.conn.prepare_cached(&format!(
             "SELECT {COMPOSE_COLUMNS} FROM compose_drafts ORDER BY local_order"
         ))?;
         let rows = query
@@ -8365,9 +8588,8 @@ impl Client {
     /// Conversations ordered by their most recent deterministic chronological message.
     pub fn list_conversations(&self) -> Result<Vec<Conversation>, Error> {
         let s = self.lock()?;
-        let mut query = s.conn.prepare(
-            &format!("WITH newest AS (SELECT effective_conversation_id AS conversation_id,SUM(seen=0) AS unread,MAX(sort_at_ms) AS sort_at_ms FROM messages m WHERE NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed') GROUP BY effective_conversation_id) SELECT c.conversation_id,c.unread,COALESCE((SELECT p.pinned FROM conversation_pins p WHERE COALESCE((SELECT target_id FROM conversation_merges WHERE source_id=p.conversation_id),p.conversation_id)=c.conversation_id ORDER BY p.logical_revision DESC,p.writer_device_id DESC,p.source_sequence DESC,p.conversation_id DESC LIMIT 1),0),{} FROM newest c LEFT JOIN conversation_folders f ON f.conversation_id=({}) ORDER BY c.sort_at_ms DESC,(SELECT MAX(n.local_order) FROM messages n WHERE n.effective_conversation_id=c.conversation_id AND n.sort_at_ms=c.sort_at_ms AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=n.id AND x.state='confirmed')) DESC", conversation_folders::effective_folder_sql("c.sort_at_ms"), conversation_folders::winner_sql("c.conversation_id")),
-        )?;
+        let sql = list_conversations_sql();
+        let mut query = s.conn.prepare_cached(&sql)?;
         let rows = query
             .query_map([], |r| {
                 Ok((
@@ -8379,13 +8601,15 @@ impl Client {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut folder_context = sender_blocklist::FolderContext::default();
+        let mut support_context = reactions::SupportContext::default();
         rows.into_iter()
             .map(|(id, unread, pinned, folder)| {
                 let conversation_id = parse(&id)?;
                 let folder = ConversationFolder::from_db(&folder)?;
                 let (folder_reason, unblock, can_unblock) =
                     folder_context.state(&s.conn, conversation_id, folder)?;
-                let reactions = reactions::support_view(&s.conn, s.active_epoch, conversation_id)?;
+                let reactions =
+                    support_context.support_view(&s.conn, s.active_epoch, conversation_id, true)?;
                 Ok(Conversation {
                     conversation_id,
                     unread_count: u64::try_from(unread).map_err(|_| Error::Database)?,
@@ -8399,6 +8623,182 @@ impl Client {
                 })
             })
             .collect()
+    }
+
+    /// Batched single-lock carrier conversation list projection: conversation summary, newest
+    /// non-cancelled message summary, MMS reply recipients, RCS conversation metadata, and sort
+    /// activity timestamp in [`Client::list_conversations`] order.
+    pub fn list_conversation_projections(&self) -> Result<Vec<ConversationProjectionRow>, Error> {
+        let s = self.lock()?;
+        let sql = list_conversation_projections_sql();
+        let rows = {
+            let mut query = s.conn.prepare_cached(&sql)?;
+            query
+                .query_map([], raw_projection_row)?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let mut folder_context = sender_blocklist::FolderContext::default();
+        let mut support_context = reactions::SupportContext::default();
+        let mut cached_region = None;
+        rows.into_iter()
+            .map(|row| {
+                build_conversation_projection_row(
+                    &s.conn,
+                    s.active_epoch,
+                    row,
+                    &mut folder_context,
+                    &mut support_context,
+                    &mut cached_region,
+                )
+            })
+            .collect()
+    }
+
+    /// Single-lock `O(1)` carrier conversation projection for `conversation_id`, or `Ok(None)`
+    /// when `conversation_id` has no non-cancelled carrier messages.
+    pub fn single_conversation_projection(
+        &self,
+        conversation_id: ConversationId,
+    ) -> Result<Option<ConversationProjectionRow>, Error> {
+        let s = self.lock()?;
+        let sql = single_conversation_projection_sql();
+        let id_str = conversation_id.to_string();
+        let row = {
+            let mut query = s.conn.prepare_cached(&sql)?;
+            query.query_row([&id_str], raw_projection_row).optional()?
+        };
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let mut folder_context = sender_blocklist::FolderContext::default();
+        let mut support_context = reactions::SupportContext::default();
+        let mut cached_region = None;
+        build_conversation_projection_row(
+            &s.conn,
+            s.active_epoch,
+            row,
+            &mut folder_context,
+            &mut support_context,
+            &mut cached_region,
+        )
+        .map(Some)
+    }
+
+    /// All [`DraftId`]s whose [`Client::compose_draft_is_new`] intent is true, in one SQL query.
+    pub fn new_compose_draft_ids(&self) -> Result<HashSet<DraftId>, Error> {
+        let guard = self.lock()?;
+        let mut stmt = guard
+            .conn
+            .prepare_cached("SELECT draft_id FROM compose_drafts WHERE draft_only!=0")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut ids = HashSet::new();
+        for row in rows {
+            ids.insert(parse(&row?)?);
+        }
+        Ok(ids)
+    }
+
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn connection_cache_size(&self) -> Result<i64, Error> {
+        let store = self.lock()?;
+        Ok(store.conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?)
+    }
+
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn contact_resolution_dirty_flag(&self) -> Result<Option<String>, Error> {
+        let store = self.lock()?;
+        get_meta(&store.conn, "contact_resolution_dirty")
+    }
+
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn insert_contact_resolution_sentinel_for_test(&self) -> Result<(), Error> {
+        let store = self.lock()?;
+        store.conn.execute(
+            "INSERT OR REPLACE INTO contact_resolution_projection(book_id,contact_id,revision) VALUES('__clean_fastpath_sentinel__','c',1)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn has_contact_resolution_sentinel_for_test(&self) -> Result<bool, Error> {
+        let store = self.lock()?;
+        Ok(store.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM contact_resolution_projection WHERE book_id='__clean_fastpath_sentinel__')",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_rolled_back_contact_write_preserves_clean_dirty_flag(
+        &self,
+    ) -> Result<Option<String>, Error> {
+        let mut store = self.lock()?;
+        let mut sp = store.conn.savepoint()?;
+        sp.execute(
+            "UPDATE contact_books SET state='retired' WHERE id='book-main'",
+            [],
+        )?;
+        let observed = get_meta(&sp, "contact_resolution_dirty")?;
+        sp.rollback()?;
+        Ok(observed)
+    }
+
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn explain_conversation_loading_plans(&self) -> Result<BTreeMap<String, Vec<String>>, Error> {
+        let store = self.lock()?;
+        let explain = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Result<Vec<String>, Error> {
+            let mut stmt = store.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+            let rows = stmt.query_map(params, |row| row.get::<_, String>(3))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        };
+        let mut plans = BTreeMap::new();
+        plans.insert(
+            "list_conversations".into(),
+            explain(&list_conversations_sql(), &[])?,
+        );
+        plans.insert(
+            "list_conversation_projections".into(),
+            explain(&list_conversation_projections_sql(), &[])?,
+        );
+        plans.insert(
+            "single_conversation_projection".into(),
+            explain(&single_conversation_projection_sql(), &[&"conv-1"])?,
+        );
+        plans.insert(
+            "reaction_support_eligibility".into(),
+            explain(reactions::ELIGIBILITY_LOOKUP_SQL, &[&"conv-1"])?,
+        );
+        plans.insert(
+            "reaction_own_request".into(),
+            explain(&reactions::own_request_sql(), &[&"msg-1", &"dev-1"])?,
+        );
+        plans.insert(
+            "reaction_latest_failed".into(),
+            explain(&reactions::latest_failed_request_sql(), &[&"conv-1", &"dev-1"])?,
+        );
+        plans.insert(
+            "compose_draft_for_conversation".into(),
+            explain(
+                &format!("SELECT {COMPOSE_COLUMNS} FROM compose_drafts WHERE conversation_id=?"),
+                &[&"conv-1"],
+            )?,
+        );
+        plans.insert(
+            "network_conversation".into(),
+            explain(
+                networks::store::SINGLE_NETWORK_CONVERSATION_SQL,
+                &[&"conv-1"],
+            )?,
+        );
+        Ok(plans)
     }
 
     /// One page of [`Client::list_conversations`] order, with the total count. Bounded: the page
@@ -8466,10 +8866,12 @@ impl Client {
 
     pub fn messages(&self, conversation_id: ConversationId) -> Result<Vec<Message>, Error> {
         let s = self.lock()?;
-        let mut query = s.conn.prepare(MESSAGE_FULL_SELECT)?;
-        let rows = query
-            .query_map(params![conversation_id.to_string()], message_row)?
-            .collect::<Result<Vec<_>, _>>()?;
+        let rows = {
+            let mut query = s.conn.prepare_cached(MESSAGE_FULL_SELECT)?;
+            query
+                .query_map(params![conversation_id.to_string()], message_row)?
+                .collect::<Result<Vec<_>, _>>()?
+        };
         let mut messages = messages_from_rows(&s.conn, rows)?;
         s.project_reactions_all(&mut messages)?;
         Ok(messages)
@@ -8520,10 +8922,13 @@ impl Client {
         conversation_id: ConversationId,
     ) -> Result<Option<Message>, Error> {
         let s = self.lock()?;
-        let mut query = s.conn.prepare(LATEST_MESSAGE_SELECT)?;
-        let mut latest = query
-            .query_row(params![conversation_id.to_string()], message_row)
-            .optional()?
+        let row = {
+            let mut query = s.conn.prepare_cached(LATEST_MESSAGE_SELECT)?;
+            query
+                .query_row(params![conversation_id.to_string()], message_row)
+                .optional()?
+        };
+        let mut latest = row
             .map(|row| message_from_stored(&s.conn, row))
             .transpose()?;
         if let Some(message) = latest.as_mut() {
@@ -8535,14 +8940,13 @@ impl Client {
     /// Returns one validated, decrypted message by its durable ID.
     pub fn message_by_id(&self, message_id: MessageId) -> Result<Option<Message>, Error> {
         let store = self.lock()?;
-        let Some(mut message) = store
-            .conn
-            .query_row(
-                MESSAGE_BY_ID_SELECT,
-                params![message_id.to_string()],
-                message_row,
-            )
-            .optional()?
+        let row = {
+            let mut query = store.conn.prepare_cached(MESSAGE_BY_ID_SELECT)?;
+            query
+                .query_row(params![message_id.to_string()], message_row)
+                .optional()?
+        };
+        let Some(mut message) = row
             .map(|row| message_from_stored(&store.conn, row))
             .transpose()?
         else {
@@ -8567,18 +8971,20 @@ impl Client {
             .map(|id| history_anchor_order(&s.conn, conversation_id, id))
             .transpose()?;
         let limit = limit.min(MAX_HISTORY_PAGE);
-        let mut query = s.conn.prepare(MESSAGE_PAGE_SELECT)?;
-        let rows = query
-            .query_map(
-                params![
-                    conversation_id.to_string(),
-                    before_order.as_ref().map(|anchor| anchor.sort_at_ms),
-                    before_order.as_ref().map(|anchor| anchor.local_order),
-                    to_i64((limit + 1) as u64)?
-                ],
-                message_row,
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
+        let rows = {
+            let mut query = s.conn.prepare_cached(MESSAGE_PAGE_SELECT)?;
+            query
+                .query_map(
+                    params![
+                        conversation_id.to_string(),
+                        before_order.as_ref().map(|anchor| anchor.sort_at_ms),
+                        before_order.as_ref().map(|anchor| anchor.local_order),
+                        to_i64((limit + 1) as u64)?
+                    ],
+                    message_row,
+                )?
+                .collect::<Result<Vec<_>, _>>()?
+        };
         let has_more = rows.len() > limit;
         let mut messages = messages_from_rows(&s.conn, rows.into_iter().take(limit).collect())?;
         s.project_reactions_all(&mut messages)?;
@@ -8673,17 +9079,19 @@ impl Client {
     ) -> Result<Vec<Message>, Error> {
         let s = self.lock()?;
         let from_order = history_anchor_order(&s.conn, conversation_id, from)?;
-        let mut query = s.conn.prepare(MESSAGE_SINCE_SELECT)?;
-        let rows = query
-            .query_map(
-                params![
-                    conversation_id.to_string(),
-                    from_order.sort_at_ms,
-                    from_order.local_order
-                ],
-                message_row,
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
+        let rows = {
+            let mut query = s.conn.prepare_cached(MESSAGE_SINCE_SELECT)?;
+            query
+                .query_map(
+                    params![
+                        conversation_id.to_string(),
+                        from_order.sort_at_ms,
+                        from_order.local_order
+                    ],
+                    message_row,
+                )?
+                .collect::<Result<Vec<_>, _>>()?
+        };
         let mut messages = messages_from_rows(&s.conn, rows)?;
         s.project_reactions_all(&mut messages)?;
         Ok(messages)
@@ -8793,7 +9201,14 @@ impl Client {
     /// Freezes the IDs currently unread in batches that keep later writes bounded.
     pub fn unread_message_batches(&self) -> Result<Vec<Vec<MessageId>>, Error> {
         let store = self.lock()?;
-        let mut query = store.conn.prepare(&format!("SELECT msg.id FROM messages msg WHERE msg.seen=0 AND NOT EXISTS (SELECT 1 FROM conversation_folders f WHERE f.conversation_id=({}) AND ({})!='inbox')", conversation_folders::winner_sql("msg.effective_conversation_id"), conversation_folders::effective_folder_sql("(SELECT MAX(m.sort_at_ms) FROM messages m WHERE m.effective_conversation_id=msg.effective_conversation_id)")))?;
+        let sql = format!(
+            "SELECT msg.id FROM messages msg WHERE msg.seen=0 AND NOT EXISTS (SELECT 1 FROM conversation_folders f WHERE f.conversation_id=({}) AND ({})!='inbox') ORDER BY msg.local_order",
+            conversation_folders::winner_sql("msg.effective_conversation_id"),
+            conversation_folders::effective_folder_sql(
+                "(SELECT MAX(m.sort_at_ms) FROM messages m WHERE m.effective_conversation_id=msg.effective_conversation_id)"
+            )
+        );
+        let mut query = store.conn.prepare_cached(&sql)?;
         let ids = query
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
@@ -10348,8 +10763,9 @@ pub(crate) fn media_metadata_for(
     message_id: MessageId,
     attachment_id: AttachmentId,
 ) -> Result<Option<MediaMetadata>, Error> {
-    let row: Option<MediaMetaColumns> = conn.query_row(
+    let row: Option<MediaMetaColumns> = conn.prepare_cached(
         "SELECT width,height,duration_ms,thumbnail_attachment_id FROM message_media_meta WHERE message_id=? AND attachment_id=? AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=message_media_meta.message_id AND x.state='confirmed')",
+    )?.query_row(
         params![message_id.to_string(), attachment_id.to_string()],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     ).optional()?;
@@ -10540,13 +10956,16 @@ macro_rules! message_select {
     ($suffix:literal) => {
         concat!(
             "SELECT m.payload, m.seen, selected_status.state, selected_status.status_at_ms, selected_status.refusal_reason, ",
-            "(SELECT o.state FROM commands c JOIN outbox o ON o.command_id=c.command_id WHERE c.message_id=m.id), ",
-            "EXISTS(SELECT 1 FROM commands c WHERE c.message_id=m.id), ",
-            "(SELECT c.gateway_device_id FROM commands c WHERE c.message_id=m.id ORDER BY c.rowid LIMIT 1), ",
+            "primary_outbox.state, ",
+            "(primary_cmd.command_id IS NOT NULL), ",
+            "primary_cmd.gateway_device_id, ",
             "EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id), ",
             "m.id, ",
-            "(SELECT c.command_id FROM commands c WHERE c.message_id=m.id ORDER BY c.rowid LIMIT 1) ",
-            "FROM messages m LEFT JOIN send_status selected_status ON selected_status.rowid=(SELECT st.rowid FROM commands c JOIN send_status st ON st.command_id=c.command_id AND st.producer_device_id=c.gateway_device_id WHERE c.message_id=m.id ORDER BY c.rowid LIMIT 1) ",
+            "primary_cmd.command_id ",
+            "FROM messages m ",
+            "LEFT JOIN commands primary_cmd ON primary_cmd.rowid=(SELECT c.rowid FROM commands c WHERE c.message_id=m.id ORDER BY c.rowid LIMIT 1) ",
+            "LEFT JOIN outbox primary_outbox ON primary_cmd.command_id IS NOT NULL AND primary_outbox.command_id=primary_cmd.command_id ",
+            "LEFT JOIN send_status selected_status ON selected_status.rowid=(SELECT st.rowid FROM send_status st WHERE primary_cmd.command_id IS NOT NULL AND st.command_id=primary_cmd.command_id AND st.producer_device_id=primary_cmd.gateway_device_id ORDER BY st.rowid LIMIT 1) ",
             $suffix,
         )
     };
@@ -10583,7 +11002,7 @@ fn cancellation_state_code(state: SendCancellationState) -> &'static str {
     }
 }
 
-fn cancellation_state(value: &str) -> Result<SendCancellationState, Error> {
+pub(crate) fn cancellation_state(value: &str) -> Result<SendCancellationState, Error> {
     match value {
         "requested" => Ok(SendCancellationState::Requested),
         "confirmed" => Ok(SendCancellationState::Confirmed),
@@ -10597,20 +11016,20 @@ fn cancellation_row(
     conn: &Connection,
     message_id: MessageId,
 ) -> Result<Option<SendCancellationView>, Error> {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT state,target_gateway_id FROM send_cancellations WHERE message_id=?",
-        [message_id.to_string()],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-    )
+    )?
+    .query_row([message_id.to_string()], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })
     .optional()?
     .map(|(state, target)| {
         let state = cancellation_state(&state)?;
         let supported: Option<bool> = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT supported FROM send_cancellation_capabilities WHERE device_id=?",
-                [target],
-                |row| row.get(0),
-            )
+            )?
+            .query_row([target], |row| row.get(0))
             .optional()?;
         Ok(SendCancellationView {
             state,
@@ -10636,13 +11055,28 @@ fn cancellation_view(
             requires_gateway_update: false,
         });
     };
-    let target: Option<(String, String)> = conn.query_row("SELECT command_id,gateway_device_id FROM commands WHERE message_id=? ORDER BY command_id LIMIT 1", [message_id.to_string()], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
+    let target: Option<(String, String)> = conn
+        .prepare_cached(
+            "SELECT command_id,gateway_device_id FROM commands WHERE message_id=? ORDER BY command_id LIMIT 1",
+        )?
+        .query_row([message_id.to_string()], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
     let eligible = target
         .as_ref()
         .map(|(command, _)| cancellation_request_eligible(conn, parse(command)?))
         .transpose()?
         .unwrap_or(false);
-    let supported = target.as_ref().map(|(_, target)| conn.query_row("SELECT supported FROM send_cancellation_capabilities WHERE device_id=? AND key_epoch=?", params![target, active_epoch], |row| row.get::<_, bool>(0)).optional()).transpose()?.flatten();
+    let supported = target
+        .as_ref()
+        .map(|(_, target)| {
+            conn.prepare_cached(
+                "SELECT supported FROM send_cancellation_capabilities WHERE device_id=? AND key_epoch=?",
+            )?
+            .query_row(params![target, active_epoch], |row| row.get::<_, bool>(0))
+            .optional()
+        })
+        .transpose()?
+        .flatten();
     Ok(SendCancellationView {
         state: SendCancellationState::None,
         can_request: eligible && supported == Some(true),
@@ -10650,21 +11084,25 @@ fn cancellation_view(
     })
 }
 
-fn cancellation_request_eligible(conn: &Connection, command_id: CommandId) -> Result<bool, Error> {
+pub(crate) fn cancellation_request_eligible(
+    conn: &Connection,
+    command_id: CommandId,
+) -> Result<bool, Error> {
     let locally_submitted = matches!(
         attempt_state(conn, command_id)?,
         Some(SendState::SubmittedToOs | SendState::Sent | SendState::Delivered)
     );
-    let remotely_submitted: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM send_status s JOIN commands c ON c.command_id=s.command_id WHERE s.command_id=? AND s.producer_device_id=c.gateway_device_id AND s.state IN ('submitted_to_os','sent','delivered'))",
-        [command_id.to_string()],
-        |row| row.get(0),
-    )?;
-    let media_submitted: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM rcs_media_send_ledger WHERE command_id=? AND state IN ('submitted','accepted'))",
-        [command_id.to_string()],
-        |row| row.get(0),
-    )?;
+    let id_str = command_id.to_string();
+    let remotely_submitted: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM send_status s JOIN commands c ON c.command_id=s.command_id WHERE s.command_id=? AND s.producer_device_id=c.gateway_device_id AND s.state IN ('submitted_to_os','sent','delivered'))",
+        )?
+        .query_row([&id_str], |row| row.get(0))?;
+    let media_submitted: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM rcs_media_send_ledger WHERE command_id=? AND state IN ('submitted','accepted'))",
+        )?
+        .query_row([&id_str], |row| row.get(0))?;
     Ok(!locally_submitted && !remotely_submitted && !media_submitted)
 }
 
@@ -10822,7 +11260,7 @@ fn read_evidence(conn: &Connection, rows: &[StoredMessage]) -> Result<ReadEviden
         }
     }
     let json = serde_json::to_string(&keys).map_err(|_| Error::Database)?;
-    let mut query = conn.prepare(
+    let mut query = conn.prepare_cached(
         "SELECT k,v,EXISTS(SELECT 1 FROM messages x WHERE x.id=metadata.v) FROM metadata WHERE k IN (SELECT value FROM json_each(?1))",
     )?;
     let found = query
@@ -10856,7 +11294,7 @@ fn read_evidence(conn: &Connection, rows: &[StoredMessage]) -> Result<ReadEviden
     let mut authored: HashMap<String, String> = HashMap::new();
     if !missing.is_empty() {
         let json = serde_json::to_string(&missing).map_err(|_| Error::Database)?;
-        let mut query = conn.prepare(
+        let mut query = conn.prepare_cached(
             "SELECT command_id,route FROM outbox WHERE purpose='command' AND route IS NOT NULL AND command_id IN (SELECT value FROM json_each(?1))",
         )?;
         for row in query.query_map([json], |row| {
@@ -10951,8 +11389,10 @@ fn history_anchor_order(
     conversation_id: ConversationId,
     message_id: MessageId,
 ) -> Result<HistoryAnchor, Error> {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT sort_at_ms,local_order FROM messages WHERE id=? AND effective_conversation_id=?",
+    )?
+    .query_row(
         params![message_id.to_string(), conversation_id.to_string()],
         |row| {
             Ok(HistoryAnchor {
@@ -12638,17 +13078,19 @@ fn apply_database_key(conn: &Connection, key: &DatabaseKey) -> Result<(), Error>
     Ok(())
 }
 
-/// Browser (emscripten) SQLCipher page cache per connection, in KiB. Measured on the same WASM
-/// binary: the default 8192-page (32 MiB) cache took the 100k-message search from 203.8 ms to
-/// 122 ms, so the default is raised to this size. It is volatile and set per connection, so it
-/// does not touch the persistent header or the native, Android, and iOS caches.
-#[cfg(target_os = "emscripten")]
-const BROWSER_CACHE_KIB: i64 = 32 * 1024;
+/// Desktop and browser (emscripten) SQLCipher page cache per connection, in KiB. Measured on the
+/// WASM binary: the default 8192-page (32 MiB) cache took the 100k-message search from 203.8 ms to
+/// 122 ms, and desktop vaults exceed SQLite's 2 MiB default cache, so both use this size. It is
+/// volatile and set per connection, so it does not touch the persistent header or Android/iOS caches.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const DESKTOP_AND_BROWSER_CACHE_KIB: i64 = 32 * 1024;
 
 fn initialize(store: &mut Store) -> Result<(), Error> {
     let conn = &mut store.conn;
-    #[cfg(target_os = "emscripten")]
-    conn.execute_batch(&format!("PRAGMA cache_size = -{BROWSER_CACHE_KIB};"))?;
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    conn.execute_batch(&format!(
+        "PRAGMA cache_size = -{DESKTOP_AND_BROWSER_CACHE_KIB};"
+    ))?;
     conn.execute_batch("CREATE TABLE IF NOT EXISTS schema_meta(version INTEGER NOT NULL)")?;
     contacts::initialize(conn)?;
     message_history_requests::initialize(conn)?;
@@ -13005,6 +13447,8 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
     initialize_battery_lookup_indexes(conn)?;
     mms_identity::install_query_indexes(conn)?;
     install_snapshot_apply_index(conn)?;
+    install_conversation_query_indexes(conn)?;
+    contact_resolution::install_dirty_triggers(conn)?;
     adopt_search_backfill_counter(conn)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     for (key, value) in [
@@ -13053,6 +13497,22 @@ fn initialize(store: &mut Store) -> Result<(), Error> {
 fn install_snapshot_apply_index(conn: &Connection) -> Result<(), Error> {
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS journal_apply_eligible ON journal(key_epoch,cursor) WHERE status='pending' AND reason IS NOT 'snapshot_rcs_isolated';",
+    )?;
+    Ok(())
+}
+
+fn install_conversation_query_indexes(conn: &Connection) -> Result<(), Error> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS messages_conversation_summary_cover
+           ON messages(effective_conversation_id, sort_at_ms DESC, local_order DESC, seen, id);
+         CREATE INDEX IF NOT EXISTS rcs_link_eligibility_by_conversation
+           ON rcs_link_eligibility_projection(conversation_id, eligibility, observed_at_ms DESC, producer_sequence DESC);
+         CREATE INDEX IF NOT EXISTS reaction_requests_by_message
+           ON reaction_requests(message_id, requester_device_id, state, requested_at_ms DESC);
+         CREATE INDEX IF NOT EXISTS reaction_requests_by_conversation
+           ON reaction_requests(conversation_id, requester_device_id, requested_at_ms DESC);
+         CREATE INDEX IF NOT EXISTS addresses_by_conversation
+           ON addresses(conversation_id);",
     )?;
     Ok(())
 }
@@ -19487,23 +19947,18 @@ fn load_compose_draft(
     column: &'static str,
     value: &str,
 ) -> Result<Option<ComposeDraft>, Error> {
-    conn.query_row(
-        &format!("SELECT {COMPOSE_COLUMNS} FROM compose_drafts WHERE {column}=?"),
-        params![value],
-        compose_row,
-    )
-    .optional()?
-    .map(decode_compose_row)
-    .transpose()
+    let sql = format!("SELECT {COMPOSE_COLUMNS} FROM compose_drafts WHERE {column}=?");
+    conn.prepare_cached(&sql)?
+        .query_row(params![value], compose_row)
+        .optional()?
+        .map(decode_compose_row)
+        .transpose()
 }
 
 fn is_draft_only(conn: &Connection, draft_id: DraftId) -> Result<bool, Error> {
-    conn.query_row(
-        "SELECT draft_only FROM compose_drafts WHERE draft_id=?",
-        params![draft_id.to_string()],
-        |row| row.get::<_, bool>(0),
-    )
-    .map_err(Into::into)
+    conn.prepare_cached("SELECT draft_only FROM compose_drafts WHERE draft_id=?")?
+        .query_row(params![draft_id.to_string()], |row| row.get::<_, bool>(0))
+        .map_err(Into::into)
 }
 
 fn is_discardable(conn: &Connection, draft: &ComposeDraft) -> Result<bool, Error> {

@@ -98,12 +98,10 @@ pub(crate) fn group_mapping(
     conn: &Connection,
     conversation_id: ConversationId,
 ) -> Result<Option<GroupMapping>, Error> {
+    let sql = format!("{MAPPING_SELECT} WHERE conversation_id=?");
     Ok(conn
-        .query_row(
-            &format!("{MAPPING_SELECT} WHERE conversation_id=?"),
-            [conversation_id.to_string()],
-            read_mapping,
-        )
+        .prepare_cached(&sql)?
+        .query_row([conversation_id.to_string()], read_mapping)
         .optional()?)
 }
 
@@ -253,7 +251,7 @@ pub(crate) fn roster(
     conn: &Connection,
     conversation_id: ConversationId,
 ) -> Result<BTreeSet<String>, Error> {
-    conn.prepare("SELECT canonical_address FROM conversation_group_members WHERE conversation_id=? ORDER BY canonical_address")?
+    conn.prepare_cached("SELECT canonical_address FROM conversation_group_members WHERE conversation_id=? ORDER BY canonical_address")?
         .query_map([conversation_id.to_string()], |row| row.get(0))?
         .collect::<Result<BTreeSet<_>, _>>()
         .map_err(Into::into)

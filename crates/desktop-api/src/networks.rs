@@ -342,17 +342,38 @@ fn attachment_view(message_id: MessageId, attachment: &StoredAttachment) -> Atta
 
 /// Network conversations, newest first, as list rows.
 pub fn network_conversations(client: &Client) -> Result<Vec<ConversationView>, Error> {
-    client
-        .network_conversations()?
+    let rows = client.network_conversations()?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let accounts: std::collections::HashMap<(String, String), NetworkAccountView> = client
+        .network_accounts()?
+        .into_iter()
+        .map(|account| ((account.network.clone(), account.account_id.clone()), account))
+        .collect();
+    Ok(rows
         .iter()
         .map(|row| {
-            let account = client.network_account(&row.network, &row.account_id)?;
-            Ok(network_conversation_view_with_account(
-                row,
-                account.as_ref(),
-            ))
+            let account = accounts.get(&(row.network.clone(), row.account_id.clone()));
+            network_conversation_view_with_account(row, account)
         })
-        .collect()
+        .collect())
+}
+
+/// `O(1)` lookup of one network conversation as a list row, with its connector account state
+/// attached when available.
+pub fn network_conversation(
+    client: &Client,
+    conversation_id: ConversationId,
+) -> Result<Option<ConversationView>, Error> {
+    let Some(row) = client.network_conversation(conversation_id)? else {
+        return Ok(None);
+    };
+    let account = client.network_account(&row.network, &row.account_id)?;
+    Ok(Some(network_conversation_view_with_account(
+        &row,
+        account.as_ref(),
+    )))
 }
 
 /// One page of a network conversation, newest first. `before` is the `(sent_at_ms, local_order)`
@@ -733,5 +754,62 @@ mod tests {
         assert_eq!(rendered[2].state, AttachmentStateDto::Failed);
         assert_eq!(rendered[2].error.as_deref(), Some("quota_full"));
         assert_eq!(rendered[2].retryable, None);
+    }
+
+    #[test]
+    fn network_conversations_attaches_preloaded_accounts_in_one_batch() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let db_path = directory.path().join("networks-batch.db");
+        let client = Client::open(
+            peppy_client_core::ClientConfig {
+                database_path: db_path.clone(),
+                vault_id: peppy_client_core::VaultId::new(),
+                device_id: peppy_client_core::DeviceId::new(),
+            },
+            peppy_client_core::DatabaseKey::new(&[7; 32]).unwrap(),
+        )
+        .unwrap();
+        {
+            let db = rusqlite::Connection::open(&db_path).unwrap();
+            db.execute_batch(
+                "PRAGMA key = \"x'0707070707070707070707070707070707070707070707070707070707070707'\";",
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO network_accounts(network,account_id,producer_device_id,display_name,state,observed_at_ms,producer_sequence,authorized_by_cursor) VALUES('whatsapp','acct-1','dev-1','Primary WA','connected',10,1,1)",
+                [],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO network_conversations(conversation_id,network,account_id,producer_device_id,remote_ref,kind,title,participants_json,ephemeral_timer_s,updated_at_ms,producer_sequence,authorized_by_cursor) VALUES('7a8b0c1d-2e3f-8a4b-9c5d-6e7f8a9b0c1d','whatsapp','acct-1','dev-1','chat-1','direct','Alice','[]',NULL,20,1,1),('7a8b0c1d-2e3f-8a4b-9c5d-6e7f8a9b0c1e','whatsapp','acct-2','dev-1','chat-2','direct','Bob','[]',NULL,10,2,1)",
+                [],
+            )
+            .unwrap();
+        }
+        assert_eq!(client.network_accounts().unwrap().len(), 1);
+        let rows = network_conversations(&client).unwrap();
+        assert_eq!(rows.len(), 2);
+        let first = serde_json::to_value(&rows[0]).unwrap();
+        assert_eq!(first["source"]["accountState"], "connected");
+        assert_eq!(first["source"]["accountLabel"], "Primary WA");
+        let second = serde_json::to_value(&rows[1]).unwrap();
+        assert!(second["source"].get("accountState").is_none());
+        assert!(second["source"].get("accountLabel").is_none());
+
+        let conv_a: ConversationId = "7a8b0c1d-2e3f-8a4b-9c5d-6e7f8a9b0c1d".parse().unwrap();
+        let conv_b: ConversationId = "7a8b0c1d-2e3f-8a4b-9c5d-6e7f8a9b0c1e".parse().unwrap();
+        let single_a = network_conversation(&client, conv_a)
+            .unwrap()
+            .expect("conv_a must exist");
+        let single_b = network_conversation(&client, conv_b)
+            .unwrap()
+            .expect("conv_b must exist");
+        assert_eq!(serde_json::to_value(&single_a).unwrap(), first);
+        assert_eq!(serde_json::to_value(&single_b).unwrap(), second);
+        assert!(
+            network_conversation(&client, ConversationId::new())
+                .unwrap()
+                .is_none()
+        );
     }
 }

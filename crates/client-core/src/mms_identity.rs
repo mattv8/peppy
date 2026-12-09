@@ -97,12 +97,18 @@ pub(crate) fn mms_reply_context_for(
     conn: &rusqlite::Connection,
     conversation_id: ConversationId,
 ) -> Result<MmsReplyContext, Error> {
+    mms_reply_context_with_region(conn, conversation_id, None)
+}
+
+pub(crate) fn mms_reply_context_with_region(
+    conn: &rusqlite::Connection,
+    conversation_id: ConversationId,
+    cached_region: Option<&str>,
+) -> Result<MmsReplyContext, Error> {
+    let conv = conversation_id.to_string();
     let payload: Option<crate::MessagePayload> = conn
-        .query_row(
-            LATEST_MMS_SQL,
-            params![conversation_id.to_string()],
-            |row| row.get::<_, String>(0),
-        )
+        .prepare_cached(LATEST_MMS_SQL)?
+        .query_row(params![&conv], |row| row.get::<_, String>(0))
         .optional()?
         .map(|json| crate::decode(json.as_bytes()))
         .transpose()?;
@@ -112,11 +118,8 @@ pub(crate) fn mms_reply_context_for(
     // Locally created outgoing replies have no provider source; retain the latest immutable
     // incoming/contextual source in this conversation for own-address confirmation.
     let contextual: Option<crate::MessagePayload> = conn
-        .query_row(
-            LATEST_CONTEXTUAL_MMS_SQL,
-            params![conversation_id.to_string()],
-            |row| row.get::<_, String>(0),
-        )
+        .prepare_cached(LATEST_CONTEXTUAL_MMS_SQL)?
+        .query_row(params![&conv], |row| row.get::<_, String>(0))
         .optional()?
         .map(|json| crate::decode(json.as_bytes()))
         .transpose()?;
@@ -133,15 +136,17 @@ pub(crate) fn mms_reply_context_for(
             })
         });
     let own = match identity {
-            Some((message, context)) => conn
-                .query_row(
-                    "SELECT address FROM mms_own_addresses WHERE source_device_id=? AND subscription_id=?",
-                    params![message.source_device_id.to_string(), context.subscription_id],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?,
-            None => None,
-        };
+        Some((message, context)) => conn
+            .prepare_cached(
+                "SELECT address FROM mms_own_addresses WHERE source_device_id=? AND subscription_id=?",
+            )?
+            .query_row(
+                params![message.source_device_id.to_string(), context.subscription_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?,
+        None => None,
+    };
     let sender = payload.sender_address.clone();
     let candidates = match payload.direction {
         crate::Direction::Incoming => payload
@@ -153,28 +158,35 @@ pub(crate) fn mms_reply_context_for(
         // insert-address-token), never a reply recipient.
         crate::Direction::Outgoing => payload.recipients,
     };
-    let region = crate::conversation_match::identity_region(conn)?;
+    let owned_region;
+    let region = match cached_region {
+        Some(region) => region,
+        None => {
+            owned_region = crate::conversation_match::identity_region(conn)?;
+            &owned_region
+        }
+    };
     let mut unique_keys = BTreeSet::new();
     let unique = candidates
         .into_iter()
         .filter(|address| {
             unique_keys.insert(crate::conversation_match::canonical_address(
                 address,
-                Some(&region),
+                Some(region),
             ))
         })
         .collect::<Vec<_>>();
     let group = unique.len() > 1;
     let confirmed_own = own.as_deref().filter(|own| {
         unique.iter().any(|address| {
-            crate::conversation_match::confirmed_own_address(own, address, Some(&region))
+            crate::conversation_match::confirmed_own_address(own, address, Some(region))
         })
     });
     let recipients = match confirmed_own {
         Some(own) => unique
             .into_iter()
             .filter(|address| {
-                !crate::conversation_match::confirmed_own_address(own, address, Some(&region))
+                !crate::conversation_match::confirmed_own_address(own, address, Some(region))
             })
             .collect(),
         None if payload.direction == crate::Direction::Incoming
