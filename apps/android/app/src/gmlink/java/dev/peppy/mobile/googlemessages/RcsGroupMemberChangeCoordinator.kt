@@ -3,7 +3,7 @@ package dev.peppy.mobile.googlemessages
 import dev.peppy.mobile.diagnostics.recordGoogleMessagesLinkEvent
 import java.util.concurrent.atomic.AtomicBoolean
 import org.json.JSONObject
-import uniffi.peppy_mobile_bindings.NativeClient
+import uniffi.peppy_mobile_bindings.NativeClientInterface
 import uniffi.peppy_mobile_bindings.NativeGroupMemberChangeAction
 import uniffi.peppy_mobile_bindings.NativeGroupMemberChangeAttemptDecision
 import uniffi.peppy_mobile_bindings.NativeGroupMemberChangeJob
@@ -315,8 +315,18 @@ internal class RcsGroupMemberChangeCoordinator(
     )
 }
 
+/**
+ * The core for one drain pass. The opener is called once; discovery, begin, record and the post-attempt fence calls all
+ * go to that same client, so an outcome is written to the gateway that issued the permit even if the enrolment is
+ * replaced mid-pass. Null when no client is open: the pass does not start.
+ */
+internal fun pinnedGroupMemberChangeCore(open: () -> NativeClientInterface?): RcsGroupMemberChangeCoreAdapter? {
+    val client = open() ?: return null
+    return RcsGroupMemberChangeCoreAdapter { client }
+}
+
 /** Production core port over the generated gateway client. Missing client means no attempt or fence work can be made. */
-internal class RcsGroupMemberChangeCoreAdapter(private val client: () -> NativeClient?) : RcsGroupMemberChangeCore {
+internal class RcsGroupMemberChangeCoreAdapter(private val client: () -> NativeClientInterface?) : RcsGroupMemberChangeCore {
     // Fails like the other calls when the client is absent: an empty ledger here would read as a settled discovery.
     override fun pendingJobs(): List<NativeGroupMemberChangeJob> =
         client()?.pendingGroupMemberChangeJobs() ?: throw IllegalStateException("group_member_client_unavailable")

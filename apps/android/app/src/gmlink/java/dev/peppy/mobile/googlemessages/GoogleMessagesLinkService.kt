@@ -1102,8 +1102,9 @@ class GoogleMessagesLinkService : Service() {
 
     private fun publishTerminalGroupMemberChangeUnsupported(generation: Long) {
         deps.notificationExecutor.execute {
+            // An unknown value is a fresh process: core may still hold true from the previous one, so it counts as possibly true.
             val shouldPublish = synchronized(activeLock) {
-                serviceGeneration == generation && lastPublishedGroupMemberChangeSupport == true
+                serviceGeneration == generation && lastPublishedGroupMemberChangeSupport != false
             }
             if (shouldPublish) deliverGroupMemberCapability(false)
         }
@@ -1113,9 +1114,11 @@ class GoogleMessagesLinkService : Service() {
     private fun runGroupMemberChangePass() {
         val lease = LinkRuntime.handleLease(this) ?: return
         val generation = lifecycleGeneration
+        // Pinned for the whole pass: settlement and its fence calls use the gateway client that issued the permit.
+        val core = pinnedGroupMemberChangeCore { NativeGateway.open(applicationContext) } ?: return
         RcsGroupMemberChangeCoordinator(
             go = RcsGroupMemberChangeGoAdapter(lease),
-            core = groupMemberChangeCore(),
+            core = core,
             scan = { scanAndIngestRcsGroups(lease, LinkHandle::refreshConversationIndex) },
             wakeSends = ::wakeNativeRcsSends,
             requestUpload = ::requestGroupMemberResultUpload,
@@ -1155,8 +1158,9 @@ class GoogleMessagesLinkService : Service() {
 
     private fun publishTerminalReactionUnsupported(generation: Long) {
         deps.notificationExecutor.execute {
+            // Same rule as the group-member terminal: an unknown value may be a persisted true from a previous process.
             val shouldPublish = synchronized(activeLock) {
-                serviceGeneration == generation && lastPublishedReactionSupport == true
+                serviceGeneration == generation && lastPublishedReactionSupport != false
             }
             if (!shouldPublish) return@execute
             runCatching { deps.publishReactionCapability(applicationContext, false) }
@@ -1280,6 +1284,8 @@ class GoogleMessagesLinkService : Service() {
         private val groupMemberReadinessPolicy = FenceReadinessPolicy()
         @Volatile private var groupMemberFirstDrainRan = false
         internal fun resetReactionSupportForTest() = synchronized(activeLock) { lastPublishedReactionSupport = null }
+        /** Test seam: a fresh process has published nothing, so the group-member cache is unknown. */
+        internal fun resetGroupMemberSupportForTest() = synchronized(activeLock) { lastPublishedGroupMemberChangeSupport = null }
         @Volatile internal var nativeRcsSendExecutorEnabledForTest: Boolean? = null
         internal fun nativeRcsEnabled(): Boolean = nativeRcsSendExecutorEnabledForTest ?: NATIVE_RCS_ENABLED
         /** The phone can execute reaction jobs only while native RCS is on and the link is running. */

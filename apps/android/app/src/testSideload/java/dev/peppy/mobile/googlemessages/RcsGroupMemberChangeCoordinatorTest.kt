@@ -3,6 +3,7 @@ package dev.peppy.mobile.googlemessages
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -12,6 +13,7 @@ import uniffi.peppy_mobile_bindings.NativeGroupMemberChangeAction
 import uniffi.peppy_mobile_bindings.NativeGroupMemberChangeAttemptDecision
 import uniffi.peppy_mobile_bindings.NativeGroupMemberChangeJob
 import uniffi.peppy_mobile_bindings.NativeGroupMemberChangeOutcome
+import uniffi.peppy_mobile_bindings.NativeClientInterface
 import uniffi.peppy_mobile_bindings.NativeGroupMemberChangeRefusal
 
 @RunWith(RobolectricTestRunner::class)
@@ -735,6 +737,23 @@ class RcsGroupMemberChangeCoordinatorTest {
         assertEquals(1, uploads)
     }
 
+    @Test fun `a pass with no gateway client does not start, and one pass settles every outcome on the client that issued its permit`() {
+        assertNull(pinnedGroupMemberChangeCore { null })
+
+        val issuing = FakeGatewayClient(pending = listOf(job()), begin = permit())
+        val replacement = FakeGatewayClient(pending = listOf(job()), begin = NativeGroupMemberChangeAttemptDecision.NotPending)
+        var opens = 0
+        // The opener returns the issuing client once, then a replacement, as re-enrolment would.
+        val core = pinnedGroupMemberChangeCore { if (++opens == 1) issuing.client else replacement.client }!!
+        RcsGroupMemberChangeCoordinator(
+            FakeMemberGo(mutableListOf(), prepareReply = "busy"), core, scan = { error("no scan") }, wakeSends = {},
+            requestUpload = {}, uploadLatch = tripped(),
+        ).drain()
+
+        assertEquals(listOf("pending", "begin", "record"), issuing.calls)
+        assertEquals(emptyList<String>(), replacement.calls)
+    }
+
     private fun ready(token: String) = RcsGroupScan(indexReady = true, ingested = true, snapshotToken = token)
 
     /** A latch another path already tripped, so only the per-drain request counts in the test. */
@@ -886,3 +905,31 @@ private class CountingFenceCore(
         return releaseCount
     }
 }
+
+/**
+ * A gateway client the test can script: the five calls one drain pass makes are recorded and answered; anything else
+ * fails the test. The generated interface is implemented with a dynamic proxy, so no native library is needed.
+ */
+private class FakeGatewayClient(
+    private val pending: List<NativeGroupMemberChangeJob>,
+    private val begin: NativeGroupMemberChangeAttemptDecision,
+) {
+    val calls = mutableListOf<String>()
+
+    val client: NativeClientInterface = java.lang.reflect.Proxy.newProxyInstance(
+        NativeClientInterface::class.java.classLoader,
+        arrayOf(NativeClientInterface::class.java),
+    ) { _, method, _ ->
+        when (method.name) {
+            "pendingGroupMemberChangeJobs" -> { calls += "pending"; pending }
+            "beginGroupMemberChangeAttempt" -> { calls += "begin"; begin }
+            "recordGroupMemberChangeOutcome" -> { calls += "record"; null }
+            "beginGroupMemberChangeRefresh" -> { calls += "marker"; 0L }
+            "releaseGroupMemberChangeFences" -> { calls += "release"; 0 }
+            else -> throw UnsupportedOperationException(method.name)
+        }
+    } as NativeClientInterface
+
+}
+
+private fun job() = NativeGroupMemberChangeJob("request-1", "conversation-1", "g-conversation", NativeGroupMemberChangeAction.ADD, "+15551230001", "digest-1")
