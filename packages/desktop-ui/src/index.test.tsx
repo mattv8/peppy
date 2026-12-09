@@ -324,7 +324,7 @@ function firePointer(target: Element, type: string, pointerId: number, clientX: 
 }
 
 describe("closable recipient panel", () => {
-  it("suppresses blur during close without suppressing a later blur", () => {
+  it("discards the typed number when a close starts, so a later blur does not commit it, while a newly typed number still commits", () => {
     const onCommit = vi.fn();
     let input: HTMLElement;
     renderRecipientPanel({ onCommit, onClose: () => fireEvent.blur(input, { relatedTarget: null }) });
@@ -333,8 +333,13 @@ describe("closable recipient panel", () => {
     expect(fireEvent.mouseDown(screen.getByRole("button", { name: "Close recipients panel" }))).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: "Close recipients panel" }));
     expect(onCommit).not.toHaveBeenCalled();
+    expect(input).toHaveValue("");
     fireEvent.blur(input, { relatedTarget: null });
-    expect(onCommit).toHaveBeenCalledWith(["+14155551234"]);
+    expect(onCommit).not.toHaveBeenCalled();
+    act(() => input.focus());
+    fireEvent.change(input, { target: { value: "4155559999" } });
+    fireEvent.blur(input, { relatedTarget: null });
+    expect(onCommit).toHaveBeenCalledWith(["+14155559999"]);
   });
 
   it("suppresses blur during Escape and stops propagation", () => {
