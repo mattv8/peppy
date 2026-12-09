@@ -767,11 +767,12 @@ pub fn composer_url(conversation: ConversationId, head_panel: bool) -> String {
 
 /// Opens or converts the one composer window for a conversation. This is an
 /// explicit action and therefore focuses the resulting editable window.
+/// Returns `Ok(true)` when a brand-new `WebviewWindow` was created (`Ok(false)` if reused).
 pub fn open_composer_mode(
     app: &AppHandle,
     conversation: ConversationId,
     head_panel: bool,
-) -> BridgeResult<()> {
+) -> BridgeResult<bool> {
     let effective_panel =
         head_panel || crate::heads_runtime::conversation_is_panel(app, &conversation.to_string());
     let label = format!("{COMPOSER_PREFIX}{conversation}");
@@ -779,7 +780,7 @@ pub fn open_composer_mode(
         configure_composer(&window, effective_panel);
         crate::window_chrome::show_when_ready(&window)
             .map_err(|_| BridgeError::new("window", "Could not show the composer window."))?;
-        return Ok(());
+        return Ok(false);
     }
     let config = composer_window_config(conversation, effective_panel);
     let builder = WebviewWindowBuilder::from_config(app, &config)
@@ -792,14 +793,14 @@ pub fn open_composer_mode(
     crate::window_chrome::prepare_material(&window, effective_panel);
     crate::window_chrome::show_when_ready(&window)
         .map_err(|_| BridgeError::new("window", "Could not show the composer window."))?;
-    Ok(())
+    Ok(true)
 }
 
-pub fn open_composer(app: &AppHandle, conversation: ConversationId) -> BridgeResult<()> {
+pub fn open_composer(app: &AppHandle, conversation: ConversationId) -> BridgeResult<bool> {
     open_composer_mode(app, conversation, false)
 }
 
-pub fn open_head_panel(app: &AppHandle, conversation: ConversationId) -> BridgeResult<()> {
+pub fn open_head_panel(app: &AppHandle, conversation: ConversationId) -> BridgeResult<bool> {
     open_composer_mode(app, conversation, true)
 }
 

@@ -86,23 +86,20 @@ const MAX_DEFERRED_FOLLOW_UPS: usize =
 const PREVIEW_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(1);
 const MAX_PREVIEW_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 /// Per-session decoded contact avatar entries, isolated from attachment previews.
-const MAX_AVATAR_CACHE: usize = 256;
+const MAX_AVATAR_CACHE: usize = 2048;
 const MAX_SEEN_IDS: usize = 1000;
 pub const GATEWAYS_FILE: &str = "gateways.json";
 const REVOKED_DEVICES_FILE: &str = "revoked-devices.json";
 const MAX_REVOKED_DEVICES: usize = 1024;
 
 /// Which conversations a snapshot projects: every conversation for the main window, or only the
-/// requested conversation for a composer or floating panel.
+/// requested conversation for a composer, floating panel, or `conversation_only` main-window read.
 enum SnapshotScope<'a> {
     All(Option<&'a str>),
-    Conversation(&'a str),
-}
-
-impl SnapshotScope<'_> {
-    fn includes(&self, conversation: ConversationId, active: Option<ConversationId>) -> bool {
-        matches!(self, Self::All(_)) || Some(conversation) == active
-    }
+    Conversation {
+        requested: &'a str,
+        allow_redirect: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -664,6 +661,8 @@ pub struct Session {
     replay_target_high_water: Mutex<Option<Cursor>>,
     replay_page_in_flight: AtomicBool,
     deferred_follow_up: DeferredFollowUp,
+    staged_invalidation: AtomicU64,
+    staged_purge: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 pub(crate) struct ReplayPageInFlight<'a>(&'a Session);
@@ -697,13 +696,25 @@ impl BoundedCache {
         }
     }
 
-    fn get(&self, id: &AttachmentId) -> Option<Option<String>> {
-        self.entries.get(id).cloned()
+    fn touch(&mut self, id: &AttachmentId) {
+        if self.insertion_order.back() != Some(id) {
+            if let Some(pos) = self.insertion_order.iter().position(|cached| cached == id) {
+                self.insertion_order.remove(pos);
+            }
+            self.insertion_order.push_back(*id);
+        }
+    }
+
+    fn get(&mut self, id: &AttachmentId) -> Option<Option<String>> {
+        let value = self.entries.get(id).cloned()?;
+        self.touch(id);
+        Some(value)
     }
 
     fn insert(&mut self, id: AttachmentId, value: Option<String>) {
         self.retry_after.remove(&id);
         if self.entries.insert(id, value).is_some() {
+            self.touch(&id);
             return;
         }
         if self.entries.len() > self.capacity {
@@ -1128,6 +1139,8 @@ pub(crate) fn open_session_with_progress(
         history_views: Mutex::new(HashMap::new()),
         history_replay_wakes: Mutex::new(HashMap::new()),
         deferred_follow_up: DeferredFollowUp::default(),
+        staged_invalidation: AtomicU64::new(0),
+        staged_purge: Mutex::new(None),
     })
 }
 
@@ -1488,7 +1501,31 @@ impl Session {
             .remove(&attempt);
     }
 
+    pub(crate) fn bind_staged_purge(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .staged_purge
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(hook);
+    }
+
+    pub(crate) fn staged_invalidation_generation(&self) -> u64 {
+        self.staged_invalidation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn invalidate_staged_snapshots(&self) {
+        self.staged_invalidation.fetch_add(1, Ordering::AcqRel);
+        let purge = self
+            .staged_purge
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        if let Some(purge) = purge {
+            purge();
+        }
+    }
+
     pub fn notify(&self) {
+        self.invalidate_staged_snapshots();
         self.deferred_follow_up.reset();
         self.live_context_wake.notify_one();
         (self.notifier)();
@@ -1568,6 +1605,7 @@ impl Session {
                 .unwrap_or_else(|p| p.into_inner());
             self.mismatch.swap(mismatch, Ordering::AcqRel) != mismatch
         };
+        self.invalidate_staged_snapshots();
         if mismatch {
             self.plugin_fence.trip();
         }
@@ -1602,6 +1640,7 @@ impl Session {
             }
         };
         if accepted {
+            self.invalidate_staged_snapshots();
             self.plugin_fence.trip();
         }
         if changed {
@@ -1860,7 +1899,7 @@ impl Session {
                     self.previews
                         .lock()
                         .ok()
-                        .and_then(|cache| cache.get(id))
+                        .and_then(|mut cache| cache.get(id))
                         .flatten()
                 });
                 let mut view = dto::attachment_view(&info, errors.get(id).cloned(), preview);
@@ -2126,6 +2165,7 @@ impl Session {
     /// Drops every in-memory network draft and fences saves and sends admitted before now. Called
     /// on app lock, sign-out and binding change.
     pub(crate) fn clear_network_drafts(&self) {
+        self.invalidate_staged_snapshots();
         let mut drafts = self
             .network_drafts
             .lock()
@@ -2308,18 +2348,26 @@ impl Session {
     }
 
     pub(crate) fn activate_epoch_if_newer(&self, epoch: u32) -> BridgeResult<()> {
-        let _gate = self
-            .read_authority_gate
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if self
-            .client
-            .key_status()
-            .map_err(core_error)?
-            .active_epoch
-            .is_some_and(|active| active < epoch)
-        {
-            self.client.activate_epoch(epoch).map_err(core_error)?;
+        let activated = {
+            let _gate = self
+                .read_authority_gate
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if self
+                .client
+                .key_status()
+                .map_err(core_error)?
+                .active_epoch
+                .is_some_and(|active| active < epoch)
+            {
+                self.client.activate_epoch(epoch).map_err(core_error)?;
+                true
+            } else {
+                false
+            }
+        };
+        if activated {
+            self.invalidate_staged_snapshots();
         }
         Ok(())
     }
@@ -3685,6 +3733,123 @@ impl Session {
         )
     }
 
+    fn load_active_carrier_messages(
+        &self,
+        conversation_id: ConversationId,
+        history_from_message_id: Option<&str>,
+    ) -> BridgeResult<(Vec<Message>, bool)> {
+        if let Some(anchor) = history_from_message_id {
+            let anchor = MessageId::from_str(anchor)
+                .map_err(|_| BridgeError::new("invalid-request", "The message ID is invalid."))?;
+            let anchored = self
+                .client
+                .messages_page(conversation_id, Some(anchor), 1)
+                .and_then(|older| {
+                    let has_more = !older.messages.is_empty();
+                    self.client
+                        .messages_since(conversation_id, anchor)
+                        .map(|messages| (messages, has_more))
+                });
+            match anchored {
+                Ok(result) => return Ok(result),
+                Err(peppy_client_core::Error::InvalidRequest("history anchor")) => {}
+                Err(error) => return Err(core_error(error)),
+            }
+        }
+        self.client
+            .messages_page(conversation_id, None, INITIAL_HISTORY_MESSAGES)
+            .map(|page| (page.messages, page.has_more))
+            .map_err(core_error)
+    }
+
+    fn build_carrier_row(
+        &self,
+        row: &peppy_client_core::ConversationProjectionRow,
+        draft: Option<(&peppy_client_core::ComposeDraft, bool)>,
+        active_history: Option<Option<&str>>,
+        reaction_gateways: &[GatewayView],
+        hydration_state: (&mut usize, &mut DeferredHydration),
+        tie_index: usize,
+    ) -> BridgeResult<EstablishedRow<ConversationView>> {
+        let (budget, hydration) = hydration_state;
+        let conversation = &row.summary;
+        let last = row.latest.as_ref();
+        let (draft_ref, compose_intent) = match draft {
+            Some((d, is_new)) => (Some(d), is_new),
+            None => (None, false),
+        };
+        let draft_only = compose_intent && last.is_none();
+        let name = last
+            .map(latest_counterpart)
+            .or_else(|| draft_ref.map(|d| d.recipients.join(", ")))
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "Conversation".into());
+        let preview = last
+            .map(|m| {
+                if m.body.is_empty() && m.has_attachments {
+                    "Attachment".into()
+                } else {
+                    m.body.clone()
+                }
+            })
+            .unwrap_or_default();
+        let (message_views, has_older_messages) = match active_history {
+            Some(history_anchor) => {
+                let (messages, has_more) = self
+                    .load_active_carrier_messages(conversation.conversation_id, history_anchor)?;
+                let eligible = snapshot_preview_ids(&messages);
+                (
+                    self.message_views(messages, budget, hydration, Some(&eligible))?,
+                    Some(has_more),
+                )
+            }
+            None => (Vec::new(), None),
+        };
+        let (rcs_encryption, rcs_history_gap) = rcs_conversation_flags(Ok(row.rcs_metadata.clone()));
+        let reactions = peppy_desktop_api::reactions::conversation_reactions(
+            conversation,
+            reaction_gateways,
+            draft_ref.and_then(|d| d.route.as_ref()),
+        );
+        let mut group =
+            peppy_desktop_api::conversation_group_view(&self.client, conversation.conversation_id)
+                .map_err(core_error)?;
+        if let Some(group) = &mut group {
+            group.can_change_members = group.can_change_members
+                && self
+                    .group_member_owner_available(conversation.conversation_id, reaction_gateways)?;
+        }
+        Ok(EstablishedRow {
+            pinned: conversation.pinned,
+            own_key: row.activity_ms,
+            id: conversation.conversation_id,
+            tie: (0, tie_index, String::new()),
+            view: ConversationView {
+                source: None,
+                id: conversation.conversation_id.to_string(),
+                name,
+                preview,
+                unread: conversation.unread_count,
+                messages: message_views,
+                has_older_messages,
+                participants: row.mms_recipients.clone(),
+                recipientless_draft: false,
+                draft_only,
+                compose_intent,
+                pinned: conversation.pinned,
+                folder: conversation.folder,
+                folder_reason: conversation.folder_reason,
+                unblock: conversation.unblock,
+                can_unblock: conversation.can_unblock,
+                rcs_encryption,
+                rcs_history_gap,
+                group,
+                reaction_support: Some(reactions.support),
+                reaction_gateway_id: reactions.gateway_id,
+            },
+        })
+    }
+
     fn snapshot_projected(
         &self,
         history_from_message_id: Option<&str>,
@@ -3696,7 +3861,7 @@ impl Session {
     ) -> BridgeResult<(Snapshot, DeferredHydration)> {
         let mut requested = match scope {
             SnapshotScope::All(requested) => requested,
-            SnapshotScope::Conversation(requested) => Some(requested),
+            SnapshotScope::Conversation { requested, .. } => Some(requested),
         };
         if !self.networks_shown() {
             if let Some(id) = requested.and_then(|id| ConversationId::from_str(id).ok()) {
@@ -3705,11 +3870,25 @@ impl Session {
                     .network_conversation_exists(id)
                     .map_err(core_error)?
                 {
-                    if matches!(scope, SnapshotScope::Conversation(_)) {
-                        self.require_networks()?;
+                    match scope {
+                        SnapshotScope::Conversation {
+                            allow_redirect: false,
+                            ..
+                        } => self.require_networks()?,
+                        SnapshotScope::Conversation {
+                            allow_redirect: true,
+                            ..
+                        } => {
+                            return Err(BridgeError::new(
+                                "not-found",
+                                "The requested stored item was not found.",
+                            ));
+                        }
+                        SnapshotScope::All(_) => {
+                            // A stale main-window selection must not prevent the inbox from loading.
+                            requested = None;
+                        }
                     }
-                    // A stale main-window selection must not prevent the inbox from loading.
-                    requested = None;
                 }
             }
             if let Some(pinned) = head.pinned_conversation_ids.as_mut() {
@@ -3729,287 +3908,354 @@ impl Session {
                 *pinned = visible;
             }
         }
-        let conversations = self.client.list_conversations().map_err(core_error)?;
-        let network = if self.networks_shown() {
-            self.client.network_conversations().map_err(core_error)?
-        } else {
-            Vec::new()
-        };
-        let network_ids: HashSet<ConversationId> =
-            network.iter().map(|view| view.conversation_id).collect();
-        let drafts = self.client.compose_drafts().map_err(core_error)?;
         let (reaction_gateways, _) = self.gateways();
-        let drafts_by_conversation: HashMap<ConversationId, _> = drafts
-            .iter()
-            .map(|draft| (draft.conversation_id, draft))
-            .collect();
-        let known: HashSet<ConversationId> = conversations
-            .iter()
-            .map(|c| c.conversation_id)
-            .chain(drafts.iter().map(|d| d.conversation_id))
-            .chain(network_ids.iter().copied())
-            .collect();
-        let explicitly_requested = requested.is_some();
-        let requested_id = requested.and_then(|id| ConversationId::from_str(id).ok());
-        let conversation_ids: HashSet<_> = conversations
-            .iter()
-            .map(|c| c.conversation_id)
-            .chain(network_ids.iter().copied())
-            .collect();
-        let redirect_target = match requested_id {
-            Some(id) if !conversation_ids.contains(&id) => self.redirected_conversation(id)?,
-            _ => None,
-        };
-        let (requested_conversation, redirected, allow_fallback) = resolve_requested_conversation(
-            requested_id,
-            redirect_target,
-            &conversation_ids,
-            &known,
-        );
-        let requested_redirect =
-            requested_id
-                .zip(redirected)
-                .map(|(from, to)| peppy_desktop_api::RequestedRedirect {
-                    from: from.to_string(),
-                    to: to.to_string(),
-                });
-        let active = if !allow_fallback {
-            requested_conversation
-        } else {
-            requested_conversation
-                .or_else(|| conversations.first().map(|c| c.conversation_id))
-                .or_else(|| network.first().map(|view| view.conversation_id))
-                .or_else(|| drafts.first().map(|d| d.conversation_id))
-        };
-        if let SnapshotScope::Conversation(id) = scope {
-            if active.map(|active| active.to_string()).as_deref() != Some(id) {
-                return Err(BridgeError::new(
-                    "not-found",
-                    "The requested stored item was not found.",
-                ));
-            }
-        }
         let (mut budget, mut hydration) = (MAX_PREVIEWS_PER_SNAPSHOT, DeferredHydration::default());
-        let mut views = Vec::new();
-        let mut established: Vec<EstablishedRow<ConversationView>> = Vec::new();
-        for conversation in &conversations {
-            if !scope.includes(conversation.conversation_id, active) {
-                continue;
-            }
-            let latest = self
-                .client
-                .latest_message(conversation.conversation_id)
-                .map_err(core_error)?;
-            let last = latest.as_ref();
-            let draft = drafts_by_conversation
-                .get(&conversation.conversation_id)
-                .copied();
-            let compose_intent = draft
-                .map(|draft| self.client.compose_draft_is_new(draft.draft_id))
-                .transpose()
-                .map_err(core_error)?
-                .unwrap_or(false);
-            let draft_only = compose_intent && latest.is_none();
-            let name = last
-                .map(dto::counterpart)
-                .or_else(|| draft.map(|d| d.recipients.join(", ")))
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| "Conversation".into());
-            let preview = last
-                .map(|m| {
-                    if m.payload.body.is_empty() && !m.payload.record.attachments.is_empty() {
-                        "Attachment".into()
+        let (
+            views,
+            active,
+            explicitly_requested,
+            requested_conversation,
+            requested_redirect,
+            draft,
+            notification_snapshot,
+            contacts,
+        ) = match scope {
+            SnapshotScope::Conversation {
+                requested: scoped_requested,
+                allow_redirect,
+            } => {
+                let not_found =
+                    || BridgeError::new("not-found", "The requested stored item was not found.");
+                let requested_id =
+                    ConversationId::from_str(scoped_requested).map_err(|_| not_found())?;
+                let mut carrier_row = self
+                    .client
+                    .single_conversation_projection(requested_id)
+                    .map_err(core_error)?;
+                let mut network_row = if carrier_row.is_none() && self.networks_shown() {
+                    peppy_desktop_api::networks::network_conversation(&self.client, requested_id)
+                        .map_err(core_error)?
+                } else {
+                    None
+                };
+                let (active_id, requested_redirect, preloaded_draft) =
+                    if carrier_row.is_some() || network_row.is_some() {
+                        (requested_id, None, None)
                     } else {
-                        m.payload.body.clone()
-                    }
-                })
-                .unwrap_or_default();
-            let (message_views, has_older_messages) = if !metadata_only
-                && Some(conversation.conversation_id) == active
-            {
-                let history_from_message_id = (requested_conversation.is_some()
-                    && Some(conversation.conversation_id) == active)
-                    .then_some(history_from_message_id)
-                    .flatten();
-                let (messages, has_more) = match history_from_message_id {
-                    Some(anchor) => {
-                        let anchor = MessageId::from_str(anchor).map_err(|_| {
-                            BridgeError::new("invalid-request", "The message ID is invalid.")
-                        })?;
-                        let has_more = !self
-                            .client
-                            .messages_page(conversation.conversation_id, Some(anchor), 1)
-                            .map_err(core_error)?
-                            .messages
-                            .is_empty();
-                        self.client
-                            .messages_since(conversation.conversation_id, anchor)
-                            .map(|messages| (messages, has_more))
-                    }
+                        let redirected_target = self.redirected_conversation(requested_id)?;
+                        let mut target_carrier = None;
+                        let mut target_network = None;
+                        if let Some(target) = redirected_target {
+                            target_carrier = self
+                                .client
+                                .single_conversation_projection(target)
+                                .map_err(core_error)?;
+                            if target_carrier.is_none() && self.networks_shown() {
+                                target_network = peppy_desktop_api::networks::network_conversation(
+                                    &self.client,
+                                    target,
+                                )
+                                .map_err(core_error)?;
+                            }
+                        }
+                        if let Some(target) = redirected_target
+                            .filter(|_| target_carrier.is_some() || target_network.is_some())
+                        {
+                            if !allow_redirect && target != requested_id {
+                                return Err(not_found());
+                            }
+                            carrier_row = target_carrier;
+                            network_row = target_network;
+                            let redirect = (target != requested_id).then(|| {
+                                peppy_desktop_api::RequestedRedirect {
+                                    from: requested_id.to_string(),
+                                    to: target.to_string(),
+                                }
+                            });
+                            (target, redirect, None)
+                        } else {
+                            let draft_entry = self
+                                .client
+                                .compose_draft_for_conversation(requested_id)
+                                .map_err(core_error)?;
+                            if draft_entry.is_none() {
+                                return Err(not_found());
+                            }
+                            (requested_id, None, draft_entry)
+                        }
+                    };
+                let active_draft = match preloaded_draft {
+                    Some(entry) => Some(entry),
                     None => self
                         .client
-                        .messages_page(conversation.conversation_id, None, INITIAL_HISTORY_MESSAGES)
-                        .map(|page| (page.messages, page.has_more)),
-                }
-                .map_err(core_error)?;
-                let eligible = snapshot_preview_ids(&messages);
-                (
-                    self.message_views(messages, &mut budget, &mut hydration, Some(&eligible))?,
-                    Some(has_more),
-                )
-            } else {
-                (Vec::new(), None)
-            };
-            let reply_context = self
-                .client
-                .mms_reply_context(conversation.conversation_id)
-                .ok();
-            let (rcs_encryption, rcs_history_gap) = rcs_conversation_flags(
-                self.client
-                    .rcs_conversation_metadata(conversation.conversation_id),
-            );
-            let reactions = peppy_desktop_api::reactions::conversation_reactions(
-                conversation,
-                &reaction_gateways,
-                draft.and_then(|draft| draft.route.as_ref()),
-            );
-            let mut group = peppy_desktop_api::conversation_group_view(
-                &self.client,
-                conversation.conversation_id,
-            )
-            .map_err(core_error)?;
-            if let Some(group) = &mut group {
-                group.can_change_members = group.can_change_members
-                    && self.group_member_owner_available(
-                        conversation.conversation_id,
+                        .compose_draft_for_conversation(active_id)
+                        .map_err(core_error)?,
+                };
+                let is_network = network_row.is_some();
+                let mut views = Vec::with_capacity(1);
+                if let Some(row) = carrier_row.as_ref() {
+                    let active_history = (!metadata_only).then_some(history_from_message_id);
+                    let built = self.build_carrier_row(
+                        row,
+                        active_draft.as_ref().map(|(d, is_new)| (d, *is_new)),
+                        active_history,
                         &reaction_gateways,
+                        (&mut budget, &mut hydration),
+                        0,
                     )?;
-            }
-            established.push(EstablishedRow {
-                pinned: conversation.pinned,
-                own_key: message_activity_ms(last),
-                id: conversation.conversation_id,
-                tie: (0, established.len(), String::new()),
-                view: ConversationView {
-                    source: None,
-                    id: conversation.conversation_id.to_string(),
-                    name,
-                    preview,
-                    unread: conversation.unread_count,
-                    messages: message_views,
-                    has_older_messages,
-                    participants: reply_context
+                    views.push(built.view);
+                } else if let Some(mut row) = network_row {
+                    let network_pins = self.pin_states(&[active_id])?;
+                    let (pinned, folder) = network_pins
+                        .get(&active_id)
+                        .copied()
+                        .unwrap_or((false, ConversationFolder::Inbox));
+                    row.pinned = pinned;
+                    row.folder = folder;
+                    if !metadata_only {
+                        let (messages, has_more) = self.network_newest_history(active_id)?;
+                        row.messages = messages;
+                        row.has_older_messages = Some(has_more);
+                    }
+                    views.push(row);
+                } else if let Some((draft_item, _)) = active_draft.as_ref() {
+                    views.push(draft_only_conversation_view(draft_item));
+                }
+                let draft = if is_network {
+                    self.network_draft_snapshot(active_id)
+                } else {
+                    active_draft
                         .as_ref()
-                        .map(|context| context.recipients.clone()),
-                    recipientless_draft: false,
-                    draft_only,
-                    compose_intent,
-                    pinned: conversation.pinned,
-                    folder: conversation.folder,
-                    folder_reason: conversation.folder_reason,
-                    unblock: conversation.unblock,
-                    can_unblock: conversation.can_unblock,
-                    rcs_encryption,
-                    rcs_history_gap,
-                    group,
-                    reaction_support: Some(reactions.support),
-                    reaction_gateway_id: reactions.gateway_id,
-                },
-            });
-        }
-        let network_in_scope: Vec<_> = network
-            .iter()
-            .filter(|view| scope.includes(view.conversation_id, active))
-            .collect();
-        let network_pins = self.pin_states(
-            &network_in_scope
-                .iter()
-                .map(|view| view.conversation_id)
-                .collect::<Vec<_>>(),
-        )?;
-        for network_view in network_in_scope {
-            let account = self
-                .client
-                .network_account(&network_view.network, &network_view.account_id)
-                .map_err(core_error)?;
-            let mut row = peppy_desktop_api::networks::network_conversation_view_with_account(
-                network_view,
-                account.as_ref(),
-            );
-            let (pinned, folder) = network_pins
-                .get(&network_view.conversation_id)
-                .copied()
-                .unwrap_or((false, ConversationFolder::Inbox));
-            row.pinned = pinned;
-            row.folder = folder;
-            if !metadata_only && Some(network_view.conversation_id) == active {
-                let (messages, has_more) =
-                    self.network_newest_history(network_view.conversation_id)?;
-                row.messages = messages;
-                row.has_older_messages = Some(has_more);
+                        .map(|(draft_item, _)| self.draft_view_if_present(draft_item))
+                        .transpose()?
+                        .flatten()
+                };
+                let mut addresses: Vec<(String, Option<String>)> = Vec::new();
+                for view in &views {
+                    for address in view.participants.iter().flatten().chain([&view.name]) {
+                        addresses.push((address.clone(), None));
+                    }
+                    for message in &view.messages {
+                        if let Some(sender) = &message.sender_address {
+                            addresses.push((sender.clone(), None));
+                        }
+                    }
+                }
+                if let Some((draft_item, _)) = active_draft.as_ref() {
+                    let source = draft_item.route.as_ref().map(|route| match route {
+                        GatewayRoute::Carrier {
+                            gateway_device_id, ..
+                        }
+                        | GatewayRoute::RcsLink { gateway_device_id } => {
+                            gateway_device_id.to_string()
+                        }
+                    });
+                    for recipient in &draft_item.recipients {
+                        addresses.push((recipient.clone(), source.clone()));
+                    }
+                }
+                let contacts = crate::contacts::snapshot_contacts_resolution_only(self, &addresses);
+                let empty_notifications = peppy_client_core::NotificationSnapshot {
+                    notifications: Vec::new(),
+                    app_filters: Vec::new(),
+                    dismissal_blocks: Vec::new(),
+                };
+                (
+                    views,
+                    Some(active_id),
+                    true,
+                    Some(active_id),
+                    requested_redirect,
+                    draft,
+                    empty_notifications,
+                    contacts,
+                )
             }
-            // A network row's own key is 0: the batched activity key carries its newest message.
-            established.push(EstablishedRow {
-                pinned,
-                own_key: 0,
-                id: network_view.conversation_id,
-                tie: (1, 0, network_view.conversation_id.to_string()),
-                view: row,
-            });
-        }
-        // Established rows (carrier and network) sort like the carrier list: pinned first, then
-        // newest activity, using the batched activity key from the store.
-        let ids: Vec<ConversationId> = established.iter().map(|row| row.id).collect();
-        let activity = self.activity_keys(&ids)?;
-        views.extend(order_established(established, &activity));
-        for draft in drafts
-            .iter()
-            .filter(|d| !conversation_ids.contains(&d.conversation_id))
-            .filter(|d| scope.includes(d.conversation_id, active))
-        {
-            views.push(ConversationView {
-                source: None,
-                id: draft.conversation_id.to_string(),
-                name: if draft.recipients.is_empty() {
-                    "New message".into()
+            SnapshotScope::All(_) => {
+                let conversations = self
+                    .client
+                    .list_conversation_projections()
+                    .map_err(core_error)?;
+                let network = if self.networks_shown() {
+                    peppy_desktop_api::networks::network_conversations(&self.client)
+                        .map_err(core_error)?
                 } else {
-                    draft.recipients.join(", ")
-                },
-                preview: if draft.text.is_empty() {
-                    "Draft".into()
+                    Vec::new()
+                };
+                let network_with_ids: Vec<(ConversationId, ConversationView)> = network
+                    .into_iter()
+                    .filter_map(|view| {
+                        ConversationId::from_str(&view.id)
+                            .ok()
+                            .map(|id| (id, view))
+                    })
+                    .collect();
+                let network_id_list: Vec<ConversationId> =
+                    network_with_ids.iter().map(|(id, _)| *id).collect();
+                let network_ids: HashSet<ConversationId> =
+                    network_id_list.iter().copied().collect();
+                let drafts = self.client.compose_drafts().map_err(core_error)?;
+                let new_draft_ids = if drafts.is_empty() {
+                    HashSet::new()
                 } else {
-                    format!("Draft: {}", draft.text.chars().take(80).collect::<String>())
-                },
-                unread: 0,
-                messages: Vec::new(),
-                has_older_messages: None,
-                participants: None,
-                recipientless_draft: draft.recipients.is_empty(),
-                draft_only: true,
-                compose_intent: true,
-                pinned: false,
-                folder: ConversationFolder::Inbox,
-                folder_reason: None,
-                unblock: None,
-                can_unblock: false,
-                rcs_encryption: None,
-                rcs_history_gap: false,
-                group: None,
-                reaction_support: None,
-                reaction_gateway_id: None,
-            });
-        }
-        let draft = match active {
-            Some(id) if network_ids.contains(&id) => self.network_draft_snapshot(id),
-            _ => active
-                .and_then(|id| drafts_by_conversation.get(&id).copied())
-                .map(|draft| self.draft_view_if_present(draft))
-                .transpose()?
-                .flatten(),
+                    self.client.new_compose_draft_ids().map_err(core_error)?
+                };
+                let drafts_by_conversation: HashMap<ConversationId, _> = drafts
+                    .iter()
+                    .map(|draft| (draft.conversation_id, draft))
+                    .collect();
+                let known: HashSet<ConversationId> = conversations
+                    .iter()
+                    .map(|c| c.summary.conversation_id)
+                    .chain(drafts.iter().map(|d| d.conversation_id))
+                    .chain(network_ids.iter().copied())
+                    .collect();
+                let explicitly_requested = requested.is_some();
+                let requested_id = requested.and_then(|id| ConversationId::from_str(id).ok());
+                let conversation_ids: HashSet<_> = conversations
+                    .iter()
+                    .map(|c| c.summary.conversation_id)
+                    .chain(network_ids.iter().copied())
+                    .collect();
+                let redirect_target = match requested_id {
+                    Some(id) if !conversation_ids.contains(&id) => {
+                        self.redirected_conversation(id)?
+                    }
+                    _ => None,
+                };
+                let (requested_conversation, redirected, allow_fallback) =
+                    resolve_requested_conversation(
+                        requested_id,
+                        redirect_target,
+                        &conversation_ids,
+                        &known,
+                    );
+                let requested_redirect = requested_id.zip(redirected).map(|(from, to)| {
+                    peppy_desktop_api::RequestedRedirect {
+                        from: from.to_string(),
+                        to: to.to_string(),
+                    }
+                });
+                let active = if !allow_fallback {
+                    requested_conversation
+                } else {
+                    requested_conversation
+                        .or_else(|| conversations.first().map(|c| c.summary.conversation_id))
+                        .or_else(|| network_with_ids.first().map(|(id, _)| *id))
+                        .or_else(|| drafts.first().map(|d| d.conversation_id))
+                };
+                let mut views =
+                    Vec::with_capacity(conversations.len() + network_with_ids.len() + drafts.len());
+                let mut established: Vec<EstablishedRow<ConversationView>> =
+                    Vec::with_capacity(conversations.len() + network_with_ids.len());
+                for row in &conversations {
+                    let conv_id = row.summary.conversation_id;
+                    let draft_entry = drafts_by_conversation
+                        .get(&conv_id)
+                        .copied()
+                        .map(|d| (d, new_draft_ids.contains(&d.draft_id)));
+                    let active_history = (!metadata_only && Some(conv_id) == active).then(|| {
+                        (requested_conversation.is_some() && Some(conv_id) == active)
+                            .then_some(history_from_message_id)
+                            .flatten()
+                    });
+                    let tie_index = established.len();
+                    established.push(self.build_carrier_row(
+                        row,
+                        draft_entry,
+                        active_history,
+                        &reaction_gateways,
+                        (&mut budget, &mut hydration),
+                        tie_index,
+                    )?);
+                }
+                let network_pins = if network_id_list.is_empty() {
+                    HashMap::new()
+                } else {
+                    self.pin_states(&network_id_list)?
+                };
+                for (conv_id, mut row) in network_with_ids {
+                    let (pinned, folder) = network_pins
+                        .get(&conv_id)
+                        .copied()
+                        .unwrap_or((false, ConversationFolder::Inbox));
+                    row.pinned = pinned;
+                    row.folder = folder;
+                    if !metadata_only && Some(conv_id) == active {
+                        let (messages, has_more) = self.network_newest_history(conv_id)?;
+                        row.messages = messages;
+                        row.has_older_messages = Some(has_more);
+                    }
+                    established.push(EstablishedRow {
+                        pinned,
+                        own_key: 0,
+                        id: conv_id,
+                        tie: (1, 0, conv_id.to_string()),
+                        view: row,
+                    });
+                }
+                let activity = if network_id_list.is_empty() {
+                    HashMap::new()
+                } else {
+                    self.activity_keys(&network_id_list)?
+                };
+                views.extend(order_established(established, &activity));
+                for draft in drafts
+                    .iter()
+                    .filter(|d| !conversation_ids.contains(&d.conversation_id))
+                {
+                    views.push(draft_only_conversation_view(draft));
+                }
+                let draft = match active {
+                    Some(id) if network_ids.contains(&id) => self.network_draft_snapshot(id),
+                    _ => active
+                        .and_then(|id| drafts_by_conversation.get(&id).copied())
+                        .map(|draft| self.draft_view_if_present(draft))
+                        .transpose()?
+                        .flatten(),
+                };
+                let notification_snapshot =
+                    self.client.notification_snapshot().map_err(core_error)?;
+                let mut addresses: Vec<(String, Option<String>)> = Vec::new();
+                for view in &views {
+                    for address in view.participants.iter().flatten().chain([&view.name]) {
+                        addresses.push((address.clone(), None));
+                    }
+                }
+                for draft in &drafts {
+                    let source = draft.route.as_ref().map(|route| match route {
+                        GatewayRoute::Carrier {
+                            gateway_device_id, ..
+                        }
+                        | GatewayRoute::RcsLink { gateway_device_id } => {
+                            gateway_device_id.to_string()
+                        }
+                    });
+                    for recipient in &draft.recipients {
+                        addresses.push((recipient.clone(), source.clone()));
+                    }
+                }
+                for notification in &notification_snapshot.notifications {
+                    addresses.push((
+                        notification.title.clone(),
+                        Some(notification.target.source_device_id.clone()),
+                    ));
+                }
+                let contacts = crate::contacts::snapshot_contacts(self, &addresses);
+                (
+                    views,
+                    active,
+                    explicitly_requested,
+                    requested_conversation,
+                    requested_redirect,
+                    draft,
+                    notification_snapshot,
+                    contacts,
+                )
+            }
         };
         let pending = self.client.pending_outbox_count().map_err(core_error)? as u64;
         let quarantine = self.client.quarantine_count().map_err(core_error)? as u64;
-        let notification_snapshot = self.client.notification_snapshot().map_err(core_error)?;
         let keys = self.client.key_status().map_err(core_error)?;
         let status = self
             .status
@@ -4094,33 +4340,6 @@ impl Session {
             )
             .map_err(core_error)?
         };
-        let mut addresses: Vec<(String, Option<String>)> = Vec::new();
-        for view in &views {
-            for address in view.participants.iter().flatten().chain([&view.name]) {
-                addresses.push((address.clone(), None));
-            }
-        }
-        for draft in drafts
-            .iter()
-            .filter(|draft| scope.includes(draft.conversation_id, active))
-        {
-            let source = draft.route.as_ref().map(|route| match route {
-                GatewayRoute::Carrier {
-                    gateway_device_id, ..
-                }
-                | GatewayRoute::RcsLink { gateway_device_id } => gateway_device_id.to_string(),
-            });
-            for recipient in &draft.recipients {
-                addresses.push((recipient.clone(), source.clone()));
-            }
-        }
-        for notification in &notification_snapshot.notifications {
-            addresses.push((
-                notification.title.clone(),
-                Some(notification.target.source_device_id.clone()),
-            ));
-        }
-        let contacts = crate::contacts::snapshot_contacts(self, &addresses);
         let sync_progress = self.sync_progress()?;
         let status = self
             .status
@@ -4163,6 +4382,28 @@ impl Session {
         Ok((snapshot, hydration))
     }
 
+    pub(crate) fn snapshot_conversation_only(
+        &self,
+        requested: &str,
+        history_from_message_id: Option<&str>,
+        head: Head,
+        origin: Option<String>,
+        notification_preferences: NotificationPreferences,
+        metadata_only: bool,
+    ) -> BridgeResult<(Snapshot, DeferredHydration)> {
+        self.snapshot_projected(
+            history_from_message_id,
+            head,
+            origin,
+            notification_preferences,
+            metadata_only,
+            SnapshotScope::Conversation {
+                requested,
+                allow_redirect: true,
+            },
+        )
+    }
+
     pub fn snapshot_scoped(
         &self,
         requested: &str,
@@ -4177,7 +4418,10 @@ impl Session {
             origin,
             notification_preferences,
             false,
-            SnapshotScope::Conversation(requested),
+            SnapshotScope::Conversation {
+                requested,
+                allow_redirect: false,
+            },
         )
     }
 
@@ -4194,7 +4438,10 @@ impl Session {
             origin,
             notification_preferences,
             true,
-            SnapshotScope::Conversation(requested),
+            SnapshotScope::Conversation {
+                requested,
+                allow_redirect: false,
+            },
         )
     }
 
@@ -4241,6 +4488,7 @@ impl Session {
 
     /// Publishes only a non-regressing authenticated server vault observation.
     pub(crate) fn publish_vault_summary(&self, candidate: VaultSummary) {
+        let mut updated = false;
         {
             let _gate = self
                 .read_authority_gate
@@ -4252,9 +4500,13 @@ impl Session {
                     .as_ref()
                     .is_none_or(|current| candidate.epoch > current.epoch || candidate == *current)
                 {
+                    updated = status.vault.as_ref() != Some(&candidate);
                     status.vault = Some(candidate);
                 }
             });
+        }
+        if updated {
+            self.invalidate_staged_snapshots();
         }
         self.live_context_wake.notify_one();
     }
@@ -4286,6 +4538,7 @@ impl Session {
             }
         };
         if changed {
+            self.invalidate_staged_snapshots();
             self.live_context_wake.notify_one();
         }
     }
@@ -4490,17 +4743,51 @@ fn order_established<T>(
     keyed.into_iter().map(|(_, _, _, view)| view).collect()
 }
 
-/// The carrier list's activity key: the message's actual send time, else its ordering time.
-fn message_activity_ms(message: Option<&Message>) -> i64 {
-    message
-        .and_then(|message| {
-            message
-                .payload
-                .sent_at_ms
-                .filter(|time| *time > 0)
-                .or(message.payload.ordered_at_ms.filter(|time| *time > 0))
-        })
-        .unwrap_or(0)
+pub(crate) fn latest_counterpart(latest: &peppy_client_core::LatestMessageSummary) -> String {
+    match latest.direction {
+        peppy_client_core::Direction::Incoming => latest
+            .sender_address
+            .clone()
+            .unwrap_or_else(|| "Unknown sender".into()),
+        peppy_client_core::Direction::Outgoing if latest.recipients.is_empty() => {
+            "Unknown recipient".into()
+        }
+        peppy_client_core::Direction::Outgoing => latest.recipients.join(", "),
+    }
+}
+
+fn draft_only_conversation_view(draft: &peppy_client_core::ComposeDraft) -> ConversationView {
+    ConversationView {
+        source: None,
+        id: draft.conversation_id.to_string(),
+        name: if draft.recipients.is_empty() {
+            "New message".into()
+        } else {
+            draft.recipients.join(", ")
+        },
+        preview: if draft.text.is_empty() {
+            "Draft".into()
+        } else {
+            format!("Draft: {}", draft.text.chars().take(80).collect::<String>())
+        },
+        unread: 0,
+        messages: Vec::new(),
+        has_older_messages: None,
+        participants: None,
+        recipientless_draft: draft.recipients.is_empty(),
+        draft_only: true,
+        compose_intent: true,
+        pinned: false,
+        folder: ConversationFolder::Inbox,
+        folder_reason: None,
+        unblock: None,
+        can_unblock: false,
+        rcs_encryption: None,
+        rcs_history_gap: false,
+        group: None,
+        reaction_support: None,
+        reaction_gateway_id: None,
+    }
 }
 
 fn now_ms() -> i64 {
@@ -5966,5 +6253,28 @@ mod activity_order_tests {
             &activity,
         );
         assert_eq!(networks, vec!["network-smaller-id", "network-larger-id"]);
+    }
+
+    #[test]
+    fn bounded_cache_evicts_least_recently_used_and_avatar_capacity_is_2048() {
+        assert_eq!(MAX_AVATAR_CACHE, 2048);
+        let mut cache = BoundedCache::new(3);
+        let a = AttachmentId::new();
+        let b = AttachmentId::new();
+        let c = AttachmentId::new();
+        let d = AttachmentId::new();
+
+        cache.insert(a, Some("a".into()));
+        cache.insert(b, Some("b".into()));
+        cache.insert(c, Some("c".into()));
+
+        // Accessing `a` promotes it to most-recently-used so `b` becomes least-recently-used.
+        assert_eq!(cache.get(&a), Some(Some("a".into())));
+        cache.insert(d, Some("d".into()));
+
+        assert_eq!(cache.get(&a), Some(Some("a".into())));
+        assert_eq!(cache.get(&b), None);
+        assert_eq!(cache.get(&c), Some(Some("c".into())));
+        assert_eq!(cache.get(&d), Some(Some("d".into())));
     }
 }

@@ -931,16 +931,25 @@ fn prune_stale_pins(
     result
 }
 
-/// Serializes pin membership changes with refresh's epoch checks.
+/// Serializes pin membership changes and `pin_epoch` advancement under `rt.state` so refresh
+/// and popout commit checks stay linearizable.
+fn change_pins_in<T>(
+    state_lock: &Mutex<RuntimeState>,
+    pins: &PinStore,
+    change: impl FnOnce(&PinStore) -> Result<T, String>,
+) -> BridgeResult<T> {
+    let mut state = state_lock.lock().map_err(|_| BridgeError::host_state())?;
+    let result = change(pins);
+    state.bump_pin_epoch();
+    result.map_err(|message| BridgeError::new("heads", message))
+}
+
 fn change_pins<T>(
     app: &AppHandle,
     change: impl FnOnce(&PinStore) -> Result<T, String>,
 ) -> BridgeResult<T> {
     let rt = runtime(app);
-    let mut state = rt.state.lock().map_err(|_| BridgeError::host_state())?;
-    let result = change(&rt.pins);
-    state.bump_pin_epoch();
-    result.map_err(|message| BridgeError::new("heads", message))
+    change_pins_in(&rt.state, &rt.pins, change)
 }
 
 /// Pushes the displayed typing flag of one head to the native layer on the main thread.
@@ -1843,28 +1852,34 @@ fn resolve_one(
         ));
     }
     let tone_overrides = unlocked_tone_overrides(session)?;
-    let drafts = session.client.compose_drafts().map_err(core_error)?;
-    if let Some(found) = session
+    let draft = session
         .client
-        .list_conversations()
+        .compose_draft_for_conversation(conversation)
         .map_err(core_error)?
-        .into_iter()
-        .find(|item| item.conversation_id == conversation)
+        .map(|(draft, _)| draft);
+    if let Some(projection) = session
+        .client
+        .single_conversation_projection(conversation)
+        .map_err(core_error)?
     {
-        let latest = session
-            .client
-            .latest_message(conversation)
-            .map_err(core_error)?;
-        let failed_message = head_failure(session, conversation, latest.as_ref())?;
-        let name = latest
+        let latest_for_failure = if projection
+            .latest
             .as_ref()
-            .map(crate::dto::counterpart)
-            .or_else(|| {
-                drafts
-                    .iter()
-                    .find(|draft| draft.conversation_id == conversation)
-                    .map(|draft| draft.recipients.join(", "))
-            })
+            .is_some_and(|latest| latest.direction == Direction::Outgoing)
+        {
+            session
+                .client
+                .latest_message(conversation)
+                .map_err(core_error)?
+        } else {
+            None
+        };
+        let failed_message = head_failure(session, conversation, latest_for_failure.as_ref())?;
+        let name = projection
+            .latest
+            .as_ref()
+            .map(crate::session::latest_counterpart)
+            .or_else(|| draft.as_ref().map(|draft| draft.recipients.join(", ")))
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| "Conversation".into());
         return Ok(resolve_one_raw_head(
@@ -1872,29 +1887,19 @@ fn resolve_one(
             RawHead {
                 id: conversation.to_string(),
                 name,
-                participants: session
-                    .client
-                    .mms_reply_context(conversation)
-                    .ok()
-                    .map(|context| context.recipients),
+                participants: projection.mms_recipients,
                 stored: true,
-                draft_recipients: drafts
-                    .iter()
-                    .find(|draft| draft.conversation_id == conversation)
-                    .map(|draft| draft.recipients.clone()),
+                draft_recipients: draft.map(|draft| draft.recipients),
                 draft_name: None,
                 recipientless: false,
-                unread: found.unread_count,
+                unread: projection.summary.unread_count,
                 failed_message,
             },
             photos,
             &tone_overrides,
         ));
     }
-    if let Some(draft) = drafts
-        .into_iter()
-        .find(|draft| draft.conversation_id == conversation)
-    {
+    if let Some(draft) = draft {
         let name = draft.recipients.join(", ");
         return Ok(resolve_one_raw_head(
             session,
@@ -2726,6 +2731,7 @@ async fn activate(
     };
     let id = conversation_id.to_owned();
     let recent_binding = token.binding.clone();
+    let stage_session = token.session.clone();
     let result = on_main_if_current(app, token.clone(), move |app| {
         let label = format!("{}{}", tray::COMPOSER_PREFIX, id);
         if app
@@ -2755,9 +2761,12 @@ async fn activate(
                 ),
             }
         } else {
-            let opened = tray::open_head_panel(app, conversation).map(|()| {
+            let opened = tray::open_head_panel(app, conversation).map(|created| {
                 if let Some(frame) = frame.as_ref() {
                     tray::place_head_panel(app, &id, frame);
+                }
+                if created {
+                    crate::spawn_staged_composer_snapshot(app, stage_session, conversation);
                 }
             });
             ActivationUi::Expand(opened)
@@ -2853,27 +2862,33 @@ pub async fn popout(app: &AppHandle, conversation: ConversationId) -> BridgeResu
         })
         .await?;
     }
-    // Read pins before resolving, so a pin that refresh moves meanwhile fails the commit check.
-    let (saved, saved_pin_epoch) = {
-        let rt = runtime(app);
-        let state = rt.state.lock().map_err(|_| BridgeError::host_state())?;
-        let saved = rt
-            .pins
-            .pins(&binding)
-            .map_err(|message| BridgeError::new("heads", message))?;
-        (saved, state.pin_epoch)
-    };
+    // Read pin epoch before resolving without holding `rt.state` across disk I/O, so any pin move
+    // or membership change meanwhile bumps `pin_epoch` and triggers `pin_at_commit` revalidation.
+    let saved_pin_epoch = runtime(app)
+        .state
+        .lock()
+        .map_err(|_| BridgeError::host_state())?
+        .pin_epoch;
     let conversation_id = conversation.to_string();
+    let photos = runtime(app).photos.clone();
+    let (saved, head) = crate::sync::blocking({
+        let app = app.clone();
+        let binding = binding.clone();
+        let session = session.clone();
+        move || {
+            let saved = runtime(&app)
+                .pins
+                .pins(&binding)
+                .map_err(|message| BridgeError::new("heads", message))?;
+            let head = resolve_one(&session, conversation, &photos)?;
+            Ok::<_, BridgeError>((saved, head))
+        }
+    })
+    .await?;
     let mut persisted = saved
         .iter()
         .find(|pin| pin.conversation_id == conversation_id)
         .cloned();
-    let photos = runtime(app).photos.clone();
-    let head = crate::sync::blocking({
-        let session = session.clone();
-        move || resolve_one(&session, conversation, &photos)
-    })
-    .await?;
     if !revalidate_after_await(app, &token).await {
         return Err(BridgeError::new(
             "session-changed",
@@ -2968,7 +2983,16 @@ pub async fn popout(app: &AppHandle, conversation: ConversationId) -> BridgeResu
         conversation_id: spec.conversation_id.clone(),
         generation: token.generation,
     };
-    persist_acknowledgement(app, &token, &spec.conversation_id);
+    crate::sync::blocking({
+        let app = app.clone();
+        let token = token.clone();
+        let id = spec.conversation_id.clone();
+        move || {
+            persist_acknowledgement(&app, &token, &id);
+            Ok::<_, BridgeError>(())
+        }
+    })
+    .await?;
 
     let mut spec_for_ui = spec.clone();
     let native = on_main_if_current(app, token.clone(), move |app| {
@@ -2996,10 +3020,13 @@ pub async fn popout(app: &AppHandle, conversation: ConversationId) -> BridgeResu
     };
     if let Some(message) = native_error {
         restore_prior(app, &spec.conversation_id, prior);
-        let _ = on_main_if_current(app, token, move |app| {
+        let fallback_opened = on_main_if_current(app, token, move |app| {
             tray::open_composer(app, conversation)
         })
         .await?;
+        if matches!(fallback_opened, Some(Ok(true))) {
+            crate::spawn_staged_composer_snapshot(app, session.clone(), conversation);
+        }
         return Ok(PopoutResult {
             head_created: false,
             warning: Some(format!(
@@ -3010,16 +3037,18 @@ pub async fn popout(app: &AppHandle, conversation: ConversationId) -> BridgeResu
 
     let created = persisted.is_none();
     if created {
-        if let Err(error) = change_pins(app, |pins| {
-            pins.upsert(
-                &binding,
-                Pin {
-                    conversation_id: spec.conversation_id.clone(),
-                    position: spec.position.clone(),
-                    acknowledged_failure: None,
-                },
-            )
-        }) {
+        let upsert_result = crate::sync::blocking({
+            let app = app.clone();
+            let binding = binding.clone();
+            let pin = Pin {
+                conversation_id: spec.conversation_id.clone(),
+                position: spec.position.clone(),
+                acknowledged_failure: None,
+            };
+            move || change_pins(&app, |pins| pins.upsert(&binding, pin))
+        })
+        .await;
+        if let Err(error) = upsert_result {
             if prior.is_none() {
                 let id = spec.conversation_id.clone();
                 let _ = on_main_if_current(app, token.clone(), move |app| {
@@ -3034,38 +3063,64 @@ pub async fn popout(app: &AppHandle, conversation: ConversationId) -> BridgeResu
             restore_prior(app, &spec.conversation_id, prior);
             return Err(error);
         }
-        persist_acknowledgement(app, &token, &spec.conversation_id);
+        crate::sync::blocking({
+            let app = app.clone();
+            let token = token.clone();
+            let id = spec.conversation_id.clone();
+            move || {
+                persist_acknowledgement(&app, &token, &id);
+                Ok::<_, BridgeError>(())
+            }
+        })
+        .await?;
     }
 
     let id = spec.conversation_id.clone();
+    let panel_label = format!("{}{}", tray::COMPOSER_PREFIX, spec.conversation_id);
+    let panel_label_for_main = panel_label.clone();
+    let stage_session = session.clone();
     let frame = runtime(app)
         .state
         .lock()
         .ok()
         .and_then(|state| state.heads.get(&id).and_then(|head| head.frame.clone()));
     let panel = on_main_if_current(app, token.clone(), move |app| {
-        tray::open_head_panel(app, conversation)?;
+        let created_window = tray::open_head_panel(app, conversation)?;
         if let Some(frame) = frame.as_ref() {
             tray::place_head_panel(app, &id, frame);
         }
-        Ok::<_, BridgeError>(())
+        let deferred_rx = if created_window {
+            let rx = crate::register_deferred_panel_state_event(app, &panel_label_for_main);
+            crate::spawn_staged_composer_snapshot(app, stage_session, conversation);
+            Some(rx)
+        } else {
+            None
+        };
+        Ok::<_, BridgeError>((created_window, deferred_rx))
     })
     .await?;
-    if !matches!(panel, Some(Ok(()))) {
-        set_panel(app, &spec.conversation_id, false);
-        let _ = app.emit(STATE_EVENT, ());
-        return match panel {
-            Some(Err(error)) => Err(error),
-            _ => Err(BridgeError::new(
-                "session-changed",
-                "The active account changed.",
-            )),
-        };
-    }
+    let (_created_window, deferred_state_rx) = match panel {
+        Some(Ok(opened)) => opened,
+        _ => {
+            set_panel(app, &spec.conversation_id, false);
+            let _ = app.emit(STATE_EVENT, ());
+            return match panel {
+                Some(Err(error)) => Err(error),
+                _ => Err(BridgeError::new(
+                    "session-changed",
+                    "The active account changed.",
+                )),
+            };
+        }
+    };
     app.state::<AppState>()
         .record_recent(&binding, &spec.conversation_id);
     update_tray_menu(app, Some(&token)).await;
-    let _ = app.emit(STATE_EVENT, ());
+    if let Some(rx) = deferred_state_rx {
+        crate::spawn_deferred_panel_state_event(app.clone(), panel_label, rx);
+    } else {
+        let _ = app.emit(STATE_EVENT, ());
+    }
     Ok(PopoutResult {
         head_created: created,
         warning: None,
@@ -3159,7 +3214,13 @@ pub(crate) async fn dismiss_generation(
             "The active account changed.",
         ));
     }
-    let removed = change_pins(app, |pins| pins.remove(&binding, conversation_id))?;
+    let removed = crate::sync::blocking({
+        let app = app.clone();
+        let binding = binding.clone();
+        let id = conversation_id.to_owned();
+        move || change_pins(&app, |pins| pins.remove(&binding, &id))
+    })
+    .await?;
     let id = conversation_id.to_owned();
     let hidden = on_main_if_current(app, token.clone(), move |app| {
         crate::close_media_viewers_for_parent(app, &format!("{}{}", tray::COMPOSER_PREFIX, id));
@@ -3168,7 +3229,12 @@ pub(crate) async fn dismiss_generation(
     .await?;
     if !matches!(hidden, Some(Ok(()))) {
         if let Some(pin) = removed {
-            let _ = change_pins(app, |pins| pins.upsert(&binding, pin));
+            let _ = crate::sync::blocking({
+                let app = app.clone();
+                let binding = binding.clone();
+                move || change_pins(&app, |pins| pins.upsert(&binding, pin))
+            })
+            .await;
         }
         return match hidden {
             Some(Err(message)) => Err(BridgeError::new("heads", message)),
@@ -5566,5 +5632,115 @@ mod tests {
         };
         cache_layout(&mut state, &other, 2, &id, Some(old));
         assert!(state.layout_cache.is_empty());
+    }
+
+    #[test]
+    fn resolve_one_matches_resolve_heads_for_carrier_and_draft_conversations() {
+        use crate::tests::{fixture_at, input, open, PHRASE};
+        use peppy_client_core::IncomingSms;
+
+        let fixture = fixture_at("http://127.0.0.1:9");
+        let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+        session
+            .client
+            .unlock(&fixture.profile, &fixture.header, PHRASE)
+            .unwrap();
+
+        let conv_incoming = session
+            .client
+            .capture_incoming(IncomingSms {
+                conversation_id: None,
+                sender_address: "+14155553001".into(),
+                body: "incoming".into(),
+                provider_message_id: Some("p-head-1".into()),
+                imported: false,
+            })
+            .unwrap()
+            .conversation_id;
+        session
+            .save_draft(&input(
+                "",
+                &conv_incoming.to_string(),
+                "reply draft",
+                &[],
+                "0",
+            ))
+            .unwrap();
+
+        let draft_only = session
+            .save_draft(&input("", "", "new draft", &["+14155553002"], "0"))
+            .unwrap();
+        let draft_conv: ConversationId = draft_only.conversation_id.parse().unwrap();
+
+        let wanted: HashSet<String> = [conv_incoming.to_string(), draft_conv.to_string()]
+            .into_iter()
+            .collect();
+        let batch = resolve_heads(&session, &wanted, &photo_cache())
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch.len(), 2);
+
+        for target in [conv_incoming, draft_conv] {
+            let single = resolve_one(&session, target, &photo_cache()).unwrap();
+            let expected = batch
+                .iter()
+                .find(|item| item.id == target.to_string())
+                .unwrap();
+            assert_eq!(single.id, expected.id);
+            assert_eq!(single.name, expected.name);
+            assert_eq!(single.color, expected.color);
+            assert_eq!(single.label, expected.label);
+            assert_eq!(single.unread, expected.unread);
+            assert_eq!(single.failed_message, expected.failed_message);
+        }
+    }
+
+    #[test]
+    fn change_pins_holds_state_lock_and_increments_pin_epoch_monotonically_by_one() {
+        let root = tempfile::tempdir().unwrap();
+        let pins = PinStore::new(root.path());
+        let state_lock = Mutex::new(RuntimeState::new(1));
+        let binding = Binding {
+            origin: "https://example.test".into(),
+            vault_id: "vault".into(),
+            device_id: "device".into(),
+        };
+        let id = "00000000-0000-0000-0000-000000000001";
+        let pin = Pin {
+            conversation_id: id.into(),
+            position: position(),
+            acknowledged_failure: None,
+        };
+
+        assert_eq!(state_lock.lock().unwrap().pin_epoch, 0);
+
+        change_pins_in(&state_lock, &pins, |store| {
+            assert!(
+                state_lock.try_lock().is_err(),
+                "rt.state lock must remain held across PinStore mutation"
+            );
+            store.upsert(&binding, pin.clone())
+        })
+        .unwrap();
+        assert_eq!(state_lock.lock().unwrap().pin_epoch, 1);
+
+        let removed = change_pins_in(&state_lock, &pins, |store| {
+            assert!(
+                state_lock.try_lock().is_err(),
+                "rt.state lock must remain held across PinStore removal"
+            );
+            store.remove(&binding, id)
+        })
+        .unwrap();
+        assert!(removed.is_some());
+        assert_eq!(state_lock.lock().unwrap().pin_epoch, 2);
+
+        let err = change_pins_in::<()>(&state_lock, &pins, |_| {
+            assert!(state_lock.try_lock().is_err());
+            Err("simulated io error".into())
+        })
+        .unwrap_err();
+        assert_eq!(err.code, "heads");
+        assert_eq!(state_lock.lock().unwrap().pin_epoch, 3);
     }
 }

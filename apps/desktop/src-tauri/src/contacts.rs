@@ -652,9 +652,43 @@ pub struct SnapshotContacts {
     pub sync: Option<Value>,
 }
 
+fn resolve_contact_avatar(
+    session: &Session,
+    budget: &mut usize,
+    id: AttachmentId,
+) -> Option<String> {
+    session.check_attachment_distribution(id).ok()?;
+    if let Some(cached) = session.cached_avatar(&id) {
+        return cached;
+    }
+    if !session
+        .client
+        .attachment_info(id)
+        .is_ok_and(|info| info.state.is_local())
+    {
+        return None;
+    }
+    session_avatar(session, budget, id)
+}
+
 pub fn snapshot_contacts(
     session: &Session,
     addresses: &[(String, Option<String>)],
+) -> SnapshotContacts {
+    snapshot_contacts_projected(session, addresses, true)
+}
+
+pub(crate) fn snapshot_contacts_resolution_only(
+    session: &Session,
+    addresses: &[(String, Option<String>)],
+) -> SnapshotContacts {
+    snapshot_contacts_projected(session, addresses, false)
+}
+
+fn snapshot_contacts_projected(
+    session: &Session,
+    addresses: &[(String, Option<String>)],
+    include_books_and_sync: bool,
 ) -> SnapshotContacts {
     let (resolved, conflicts) = resolve_addresses_and_conflicts(&session.client, addresses);
     let mut budget = SNAPSHOT_AVATARS;
@@ -673,32 +707,31 @@ pub fn snapshot_contacts(
             }
             if let Some(url) = contact
                 .photo
-                .filter(|id| {
-                    session
-                        .client
-                        .attachment_info(*id)
-                        .is_ok_and(|info| info.state.is_local())
-                })
-                .and_then(|id| session_avatar(session, &mut budget, id))
+                .and_then(|id| resolve_contact_avatar(session, &mut budget, id))
             {
                 view["photoDataUrl"] = json!(url);
             }
             (address, view)
         })
         .collect::<Map<_, _>>();
-    let books = list_books(session).ok();
-    let pending_count = books.as_ref().map(|books| {
-        books
-            .iter()
-            .filter_map(|book| book.get("pendingEditCount").and_then(Value::as_u64))
-            .sum()
-    });
+    let (books, pending_count, sync) = if include_books_and_sync {
+        let books = list_books(session).ok();
+        let pending_count = books.as_ref().map(|books| {
+            books
+                .iter()
+                .filter_map(|book| book.get("pendingEditCount").and_then(Value::as_u64))
+                .sum()
+        });
+        (books, pending_count, Some(sync_status(&session.client)))
+    } else {
+        (None, None, None)
+    };
     SnapshotContacts {
         resolution: (!resolution.is_empty()).then_some(resolution),
         name_conflicts: (!conflicts.is_empty()).then_some(conflicts),
         books,
         pending_count,
-        sync: Some(sync_status(&session.client)),
+        sync,
     }
 }
 
@@ -780,12 +813,7 @@ pub fn search_recipients(
         .flatten()
         .filter_map(|row| {
             shared::recipient_view(row, &mut |id| {
-                session
-                    .client
-                    .attachment_info(id)
-                    .is_ok_and(|info| info.state.is_local())
-                    .then(|| session_avatar(session, &mut budget, id))
-                    .flatten()
+                resolve_contact_avatar(session, &mut budget, id)
             })
         })
         .collect())

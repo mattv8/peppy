@@ -508,6 +508,7 @@ fn finish_computer_install_rollback(
     }
 
     crate::credentials::save_config(&state.config_path, &marker.previous_config)?;
+    state.clear_cached_config();
     clear_computer_install_rollback(state, marker)
 }
 
