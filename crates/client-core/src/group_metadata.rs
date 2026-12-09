@@ -322,7 +322,9 @@ pub(crate) fn apply(
             )?;
         }
     }
-    if members_wins { crate::group_member_change::settle_visible_roster_changes(conn, metadata.conversation_id)?; }
+    if members_wins {
+        crate::group_member_change::settle_visible_roster_changes(conn, metadata.conversation_id)?;
+    }
     if existing {
         record_notices(conn, metadata, &stored, name_wins, members_changed)?;
     }
@@ -615,7 +617,10 @@ pub(crate) fn member_revision(
     Ok(stored(conn, conversation_id)?.map(|metadata| metadata.member_revision))
 }
 
-pub(crate) fn link_owner(conn: &Connection, conversation_id: ConversationId) -> Result<Option<Option<DeviceId>>, Error> {
+pub(crate) fn link_owner(
+    conn: &Connection,
+    conversation_id: ConversationId,
+) -> Result<Option<Option<DeviceId>>, Error> {
     let Some(link) = stored(conn, conversation_id)?.and_then(|metadata| metadata.link) else {
         return Ok(None);
     };

@@ -1387,7 +1387,7 @@ mod group_member_change_binding_tests {
         ] {
             let request = uuid::Uuid::new_v4().to_string();
             let requester = uuid::Uuid::new_v4().to_string();
-            db.execute("INSERT INTO group_member_change_requests(request_id,conversation_id,target_gateway_id,action,member,expected_member_revision,requested_at_ms,requester_device_id,key_epoch,state,updated_at_ms,from_snapshot) VALUES(?1,?2,?3,'add','+15551230003',1,?4,?5,1,'sending',?4,0)", rusqlite::params![request, conversation, device, now, requester]).unwrap();
+            db.execute("INSERT INTO group_member_change_requests(request_id,conversation_id,target_gateway_id,action,member,expected_member_revision,requested_at_ms,requester_device_id,key_epoch,state,updated_at_ms,from_snapshot,epoch_verified) VALUES(?1,?2,?3,'add','+15551230003',1,?4,?5,1,'sending',?4,0,1)", rusqlite::params![request, conversation, device, now, requester]).unwrap();
             assert!(matches!(
                 client
                     .begin_group_member_change_attempt(request.clone())

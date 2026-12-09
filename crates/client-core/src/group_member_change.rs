@@ -38,6 +38,9 @@ impl Drop for TestExecutorSession {
         TEST_EXECUTOR_SESSION.with(|value| value.set(self.0));
     }
 }
+/// Discovery's predicate: this gateway's current, unfinished, attempt-less requester requests.
+/// `group_member_change_requests_pending` is partial on the same `state`/`from_snapshot` literals.
+const PENDING_DISCOVERY_SQL: &str = "SELECT request_id FROM group_member_change_requests r WHERE target_gateway_id=? AND state='sending' AND from_snapshot=0 AND NOT EXISTS(SELECT 1 FROM group_member_change_attempts a WHERE a.request_id=r.request_id) ORDER BY requested_at_ms,rowid";
 pub(crate) const GROUP_MEMBER_CHANGE_SETTLING_REASON: &str = "group member change settling";
 pub const GROUP_MEMBER_CHANGE_SETTLE_MS: i64 = 180_000;
 
@@ -194,7 +197,7 @@ impl Client {
         let revision = group_metadata::member_revision(&tx, conversation_id)?.unwrap_or(0);
         let request_id = peppy_domain::GroupMemberChangeRequestId::new();
         let now = notifications::now_ms();
-        tx.execute("INSERT INTO group_member_change_requests(request_id,conversation_id,target_gateway_id,action,member,expected_member_revision,requested_at_ms,requester_device_id,key_epoch,state,updated_at_ms,from_snapshot) VALUES(?,?,?,?,?,?,?,?,?,'sending',?,0)",
+        tx.execute("INSERT INTO group_member_change_requests(request_id,conversation_id,target_gateway_id,action,member,expected_member_revision,requested_at_ms,requester_device_id,key_epoch,state,updated_at_ms,from_snapshot,epoch_verified) VALUES(?,?,?,?,?,?,?,?,?,'sending',?,0,1)",
             params![request_id.to_string(), conversation_id.to_string(), gateway.to_string(), action.as_wire(), member, revision, now, ctx.device_id.to_string(), epoch, now])?;
         enqueue(
             &tx,
@@ -210,6 +213,7 @@ impl Client {
                 member,
                 expected_member_revision: revision,
                 requested_at_ms: now,
+                admission_key_epoch: Some(epoch),
             },
         )?;
         tx.commit()?;
@@ -282,7 +286,20 @@ struct GatewayRequest {
     revision: u64,
     requested_at_ms: i64,
     key_epoch: u32,
+    epoch_verified: bool,
     historical: bool,
+}
+
+/// The stored columns of one request, as `gateway_request` reads them.
+struct StoredGatewayRequest {
+    conversation: String,
+    action: String,
+    member: String,
+    revision: u64,
+    requested_at_ms: i64,
+    key_epoch: u32,
+    historical: bool,
+    epoch_verified: bool,
 }
 
 fn gateway_request(
@@ -290,24 +307,36 @@ fn gateway_request(
     request_id: GroupMemberChangeRequestId,
     device: DeviceId,
 ) -> Result<Option<GatewayRequest>, Error> {
-    let row: Option<(String, String, String, u64, i64, u32, bool)> = conn.query_row(
-        "SELECT conversation_id,action,member,expected_member_revision,requested_at_ms,key_epoch,from_snapshot FROM group_member_change_requests r WHERE request_id=? AND target_gateway_id=? AND state='sending' AND NOT EXISTS(SELECT 1 FROM group_member_change_attempts a WHERE a.request_id=r.request_id)",
-        params![request_id.to_string(), device.to_string()],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
-    ).optional()?;
-    let Some((conversation, action, member, revision, requested_at_ms, key_epoch, historical)) =
-        row
-    else {
+    let row = conn
+        .query_row(
+            "SELECT conversation_id,action,member,expected_member_revision,requested_at_ms,key_epoch,from_snapshot,epoch_verified FROM group_member_change_requests r WHERE request_id=? AND target_gateway_id=? AND state='sending' AND NOT EXISTS(SELECT 1 FROM group_member_change_attempts a WHERE a.request_id=r.request_id)",
+            params![request_id.to_string(), device.to_string()],
+            |row| {
+                Ok(StoredGatewayRequest {
+                    conversation: row.get(0)?,
+                    action: row.get(1)?,
+                    member: row.get(2)?,
+                    revision: row.get(3)?,
+                    requested_at_ms: row.get(4)?,
+                    key_epoch: row.get(5)?,
+                    historical: row.get(6)?,
+                    epoch_verified: row.get(7)?,
+                })
+            },
+        )
+        .optional()?;
+    let Some(row) = row else {
         return Ok(None);
     };
     Ok(Some(GatewayRequest {
-        conversation: crate::parse(&conversation)?,
-        action: GroupMemberChangeAction::from_wire(&action),
-        member,
-        revision,
-        requested_at_ms,
-        key_epoch,
-        historical,
+        conversation: crate::parse(&row.conversation)?,
+        action: GroupMemberChangeAction::from_wire(&row.action),
+        member: row.member,
+        revision: row.revision,
+        requested_at_ms: row.requested_at_ms,
+        key_epoch: row.key_epoch,
+        epoch_verified: row.epoch_verified,
+        historical: row.historical,
     }))
 }
 
@@ -333,7 +362,8 @@ fn gateway_unrunnable_reason(
     mapping: Option<&rcs_group::GroupMapping>,
     now: i64,
 ) -> Result<Option<GroupMemberChangeRefusal>, Error> {
-    if request.key_epoch != ctx.active_epoch.ok_or(Error::KeysUnavailable)?
+    if !request.epoch_verified
+        || request.key_epoch != ctx.active_epoch.ok_or(Error::KeysUnavailable)?
         || request.requested_at_ms
             < now.saturating_sub(GROUP_MEMBER_CHANGE_TTL_MS + crate::REACTION_REQUEST_SKEW_MS)
         || request.requested_at_ms > now.saturating_add(crate::REACTION_REQUEST_SKEW_MS)
@@ -446,8 +476,11 @@ impl Client {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = notifications::now_ms();
         settle_gateway_attempts(&tx, &ctx, executor_session, now)?;
-        let ids = tx.prepare("SELECT request_id FROM group_member_change_requests r WHERE target_gateway_id=? AND state='sending' AND from_snapshot=0 AND NOT EXISTS(SELECT 1 FROM group_member_change_attempts a WHERE a.request_id=r.request_id) ORDER BY requested_at_ms,rowid")?
-            .query_map(params![ctx.device_id.to_string()], |row| row.get::<_, String>(0))?
+        let ids = tx
+            .prepare(PENDING_DISCOVERY_SQL)?
+            .query_map(params![ctx.device_id.to_string()], |row| {
+                row.get::<_, String>(0)
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut jobs = Vec::new();
         for id in ids {
@@ -732,10 +765,16 @@ fn effective_rows(
     now: i64,
 ) -> Result<Vec<EffectiveRow>, Error> {
     let roster = rcs_group::roster(conn, conversation_id)?;
-    let mut query = conn.prepare("SELECT request_id,action,member,state,refusal,requested_at_ms,expected_member_revision,updated_at_ms FROM group_member_change_requests WHERE conversation_id=? AND requester_device_id=? AND state IN ('sending','not_done','unknown','done') ORDER BY requested_at_ms,rowid")?;
+    // Terminal `done` rows matter only while they can settle the view; older ones are history.
+    let settle_cutoff = now.saturating_sub(GROUP_MEMBER_CHANGE_SETTLE_MS);
+    let mut query = conn.prepare("SELECT request_id,action,member,state,refusal,requested_at_ms,expected_member_revision,updated_at_ms FROM group_member_change_requests WHERE conversation_id=? AND requester_device_id=? AND state IN ('sending','not_done','unknown','done') AND (state<>'done' OR updated_at_ms>?) ORDER BY requested_at_ms,rowid")?;
     let rows = query
         .query_map(
-            params![conversation_id.to_string(), device.to_string()],
+            params![
+                conversation_id.to_string(),
+                device.to_string(),
+                settle_cutoff
+            ],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -850,6 +889,7 @@ mod tests {
                     member: "+15551230001".into(),
                     expected_member_revision: 1,
                     requested_at_ms: 1,
+                    admission_key_epoch: Some(1),
                 },
             ),
             (
@@ -902,7 +942,7 @@ mod tests {
                 "kind": "group_member_change_request", "request_id": request,
                 "conversation_id": conversation, "target_gateway_id": gateway,
                 "action": "future_action", "member": "+15551230001",
-                "expected_member_revision": 1, "requested_at_ms": 1
+                "expected_member_revision": 1, "requested_at_ms": 1, "admission_key_epoch": 1
             }),
             serde_json::json!({
                 "kind": "group_member_change_result", "request_id": request,
@@ -937,6 +977,7 @@ mod tests {
             member: "+15551230001".into(),
             expected_member_revision: 1,
             requested_at_ms: 1,
+            admission_key_epoch: Some(1),
         };
         let result = PrivatePayload::GroupMemberChangeResult {
             request_id,
@@ -974,6 +1015,7 @@ mod tests {
             member: "+15551230001".into(),
             expected_member_revision: 1,
             requested_at_ms: 1,
+            admission_key_epoch: Some(1),
         };
         assert_eq!(
             fixture
@@ -1229,6 +1271,7 @@ mod tests {
             member: "+15551230001".into(),
             expected_member_revision: 1,
             requested_at_ms: 1,
+            admission_key_epoch: Some(1),
         };
         let reaction = PrivatePayload::ReactionCapability { supported: true };
         fixture
@@ -1279,6 +1322,7 @@ mod tests {
             member: "+15551230001".into(),
             expected_member_revision: 1,
             requested_at_ms: 1,
+            admission_key_epoch: Some(1),
         };
         fixture.apply(&fixture.event(fixture.device_id, 1, 1, request), 1);
         let result = PrivatePayload::GroupMemberChangeResult {
@@ -1324,6 +1368,11 @@ mod tests {
             [], |row| row.get(0),
         ).unwrap();
         assert_eq!(count, 3);
+        let pending_index: i64 = store.conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='group_member_change_requests_pending'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(pending_index, 1);
     }
 }
 
@@ -1380,7 +1429,7 @@ mod requester_tests {
                 (other, DeviceId::new(), "+15551230003"),
                 (unmatched, fixture.device_id, "+15551230004"),
             ] {
-                fixture.execute(&format!("INSERT INTO group_member_change_requests(request_id,conversation_id,target_gateway_id,action,member,expected_member_revision,requested_at_ms,requester_device_id,key_epoch,state,updated_at_ms,from_snapshot) VALUES('{id}','{group}','{gateway}','{}','{member}',1,{now},'{device}',1,'unknown',{now},0)", action.as_wire()));
+                fixture.execute(&format!("INSERT INTO group_member_change_requests(request_id,conversation_id,target_gateway_id,action,member,expected_member_revision,requested_at_ms,requester_device_id,key_epoch,state,updated_at_ms,from_snapshot,epoch_verified) VALUES('{id}','{group}','{gateway}','{}','{member}',1,{now},'{device}',1,'unknown',{now},0,1)", action.as_wire()));
             }
             let read_only = || {
                 let before = fixture.client.lock().unwrap().conn.total_changes();
@@ -1981,6 +2030,36 @@ mod requester_tests {
                 .member_change_settling
         );
     }
+
+    #[test]
+    fn group_member_change_requester_view_bounds_terminal_history_to_the_settle_window() {
+        let fixture = Fixture::new();
+        let (group, _) = live_group(&fixture, &["+15551230001", "+15551230002"]);
+        let request = fixture
+            .client
+            .request_group_member_change(group, GroupMemberChangeAction::Add, "+15551230003")
+            .unwrap()
+            .request_id
+            .unwrap();
+        fixture.execute(&format!(
+            "UPDATE group_member_change_requests SET state='done',updated_at_ms=0 WHERE request_id='{request}'"
+        ));
+        let old = fixture.client.group_view(group).unwrap().unwrap();
+        assert!(old.member_changes.is_empty());
+        assert!(!old.member_change_settling);
+        fixture.execute(&format!(
+            "UPDATE group_member_change_requests SET state='not_done',updated_at_ms=0 WHERE request_id='{request}'"
+        ));
+        let old_not_done = fixture.client.group_view(group).unwrap().unwrap();
+        assert_eq!(old_not_done.member_changes.len(), 1);
+        fixture.execute(&format!(
+            "UPDATE group_member_change_requests SET state='done',updated_at_ms={} WHERE request_id='{request}'",
+            notifications::now_ms()
+        ));
+        let recent = fixture.client.group_view(group).unwrap().unwrap();
+        assert!(recent.member_changes.is_empty());
+        assert!(recent.member_change_settling);
+    }
 }
 
 #[cfg(test)]
@@ -1999,7 +2078,7 @@ mod gateway_tests {
         for address in ["+15551230001", "+15551230002"] {
             fixture.execute(&format!("INSERT INTO conversation_group_members(conversation_id,canonical_address) VALUES('{conversation}','{address}')"));
         }
-        fixture.execute(&format!("INSERT INTO group_member_change_requests(request_id,conversation_id,target_gateway_id,action,member,expected_member_revision,requested_at_ms,requester_device_id,key_epoch,state,updated_at_ms,from_snapshot) VALUES('{request}','{conversation}','{device}','add','+15551230003',1,{now},'{}',1,'sending',{now},0)", DeviceId::new()));
+        fixture.execute(&format!("INSERT INTO group_member_change_requests(request_id,conversation_id,target_gateway_id,action,member,expected_member_revision,requested_at_ms,requester_device_id,key_epoch,state,updated_at_ms,from_snapshot,epoch_verified) VALUES('{request}','{conversation}','{device}','add','+15551230003',1,{now},'{}',1,'sending',{now},0,1)", DeviceId::new()));
         (fixture, conversation, request)
     }
 
@@ -2152,7 +2231,7 @@ mod gateway_tests {
             .unwrap();
         let other = GroupMemberChangeRequestId::new();
         let now = notifications::now_ms();
-        fixture.execute(&format!("INSERT INTO group_member_change_requests(request_id,conversation_id,target_gateway_id,action,member,expected_member_revision,requested_at_ms,requester_device_id,key_epoch,state,updated_at_ms,from_snapshot) VALUES('{other}','{conversation}','{}','add','+15551230004',2,{now},'{}',1,'sending',{now},0)", fixture.device_id, DeviceId::new()));
+        fixture.execute(&format!("INSERT INTO group_member_change_requests(request_id,conversation_id,target_gateway_id,action,member,expected_member_revision,requested_at_ms,requester_device_id,key_epoch,state,updated_at_ms,from_snapshot,epoch_verified) VALUES('{other}','{conversation}','{}','add','+15551230004',2,{now},'{}',1,'sending',{now},0,1)", fixture.device_id, DeviceId::new()));
         let jobs = fixture.client.pending_group_member_change_jobs().unwrap();
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].request_id, other);
@@ -2375,7 +2454,7 @@ mod gateway_tests {
         );
         let other = GroupMemberChangeRequestId::new();
         let now = notifications::now_ms();
-        fixture.execute(&format!("INSERT INTO group_member_change_requests(request_id,conversation_id,target_gateway_id,action,member,expected_member_revision,requested_at_ms,requester_device_id,key_epoch,state,updated_at_ms,from_snapshot) VALUES('{other}','{conversation}','{}','add','+15551230004',1,{now},'{}',1,'sending',{now},0)", fixture.device_id, DeviceId::new()));
+        fixture.execute(&format!("INSERT INTO group_member_change_requests(request_id,conversation_id,target_gateway_id,action,member,expected_member_revision,requested_at_ms,requester_device_id,key_epoch,state,updated_at_ms,from_snapshot,epoch_verified) VALUES('{other}','{conversation}','{}','add','+15551230004',1,{now},'{}',1,'sending',{now},0,1)", fixture.device_id, DeviceId::new()));
         assert_eq!(
             fixture
                 .client
@@ -2749,7 +2828,7 @@ mod gateway_tests {
             .unwrap();
         let own = GroupMemberChangeRequestId::new();
         let now = notifications::now_ms();
-        fixture.execute(&format!("INSERT INTO group_member_change_requests(request_id,conversation_id,target_gateway_id,action,member,expected_member_revision,requested_at_ms,requester_device_id,key_epoch,state,updated_at_ms,from_snapshot) VALUES('{own}','{conversation}','{}','add','+15551230001',1,{now},'{}',1,'unknown',{now},0)", fixture.device_id, fixture.device_id));
+        fixture.execute(&format!("INSERT INTO group_member_change_requests(request_id,conversation_id,target_gateway_id,action,member,expected_member_revision,requested_at_ms,requester_device_id,key_epoch,state,updated_at_ms,from_snapshot,epoch_verified) VALUES('{own}','{conversation}','{}','add','+15551230001',1,{now},'{}',1,'unknown',{now},0,1)", fixture.device_id, fixture.device_id));
         fixture
             .client
             .ingest_group_candidates(&snapshot.to_string(), now)
@@ -2973,7 +3052,7 @@ mod gateway_tests {
         for requester in [fixture.device_id, DeviceId::new()] {
             let request = GroupMemberChangeRequestId::new();
             let now = notifications::now_ms();
-            fixture.execute(&format!("INSERT INTO group_member_change_requests(request_id,conversation_id,target_gateway_id,action,member,expected_member_revision,requested_at_ms,requester_device_id,key_epoch,state,updated_at_ms,from_snapshot) VALUES('{request}','{conversation}','{}','add','+15551230004',1,{now},'{requester}',1,'sending',{now},0)", fixture.device_id));
+            fixture.execute(&format!("INSERT INTO group_member_change_requests(request_id,conversation_id,target_gateway_id,action,member,expected_member_revision,requested_at_ms,requester_device_id,key_epoch,state,updated_at_ms,from_snapshot,epoch_verified) VALUES('{request}','{conversation}','{}','add','+15551230004',1,{now},'{requester}',1,'sending',{now},0,1)", fixture.device_id));
             assert_eq!(
                 fixture
                     .client
@@ -3092,47 +3171,7 @@ mod gateway_tests {
             fixture.execute(&format!(
                 "DELETE FROM group_member_change_requests WHERE request_id='{dummy}'"
             ));
-            let requester = Client::open(
-                crate::ClientConfig {
-                    database_path: fixture.database_path.with_file_name("requester.db"),
-                    vault_id: fixture.vault_id,
-                    device_id: DeviceId::new(),
-                },
-                crate::DatabaseKey::new(&[42; 32]).unwrap(),
-            )
-            .unwrap();
-            let root =
-                peppy_crypto::derive_root_key("correct horse battery staple", &fixture.profile)
-                    .unwrap();
-            let header =
-                peppy_crypto::create_vault_check_header(&root, fixture.profile.clone()).unwrap();
-            requester
-                .unlock(&fixture.profile, &header, "correct horse battery staple")
-                .unwrap();
-            let gateway = fixture.device_id;
-            let metadata = crate::group_metadata::ConversationGroupMetadata {
-                conversation_id: conversation,
-                name: None,
-                name_logical_revision: 1,
-                name_writer_device_id: gateway.to_string(),
-                members: vec!["+15551230001".into(), "+15551230002".into()],
-                members_logical_revision: 1,
-                members_writer_device_id: gateway.to_string(),
-                member_revision: 1,
-                observed_at_ms: 1,
-                writer_device_id: gateway.to_string(),
-                link: Some(crate::group_metadata::GroupLinkAuthority {
-                    logical_revision: 1,
-                    writer_device_id: gateway.to_string(),
-                    state: crate::group_metadata::GroupLinkSync::Live,
-                    create: crate::group_metadata::GroupCreateSync::None,
-                }),
-            };
-            {
-                let store = requester.lock().unwrap();
-                assert!(crate::group_metadata::apply(&store.conn, &metadata, gateway, 1).unwrap());
-                store.conn.execute("INSERT INTO group_member_change_capabilities(device_id,supported,key_epoch,producer_sequence) VALUES(?,1,1,1)", [gateway.to_string()]).unwrap();
-            }
+            let requester = open_requester(&fixture, conversation);
             let request = requester
                 .request_group_member_change(
                     conversation,
@@ -3183,5 +3222,260 @@ mod gateway_tests {
                 .unwrap();
             assert_eq!(state, expected);
         }
+    }
+
+    /// A requester whose device is a member of `conversation`'s live group, with the gateway's
+    /// capability for epoch 1 already synced.
+    fn open_requester(fixture: &Fixture, conversation: ConversationId) -> Client {
+        let requester = Client::open(
+            crate::ClientConfig {
+                database_path: fixture.database_path.with_file_name("requester.db"),
+                vault_id: fixture.vault_id,
+                device_id: DeviceId::new(),
+            },
+            crate::DatabaseKey::new(&[42; 32]).unwrap(),
+        )
+        .unwrap();
+        let root = peppy_crypto::derive_root_key("correct horse battery staple", &fixture.profile)
+            .unwrap();
+        let header =
+            peppy_crypto::create_vault_check_header(&root, fixture.profile.clone()).unwrap();
+        requester
+            .unlock(&fixture.profile, &header, "correct horse battery staple")
+            .unwrap();
+        let gateway = fixture.device_id;
+        let metadata = crate::group_metadata::ConversationGroupMetadata {
+            conversation_id: conversation,
+            name: None,
+            name_logical_revision: 1,
+            name_writer_device_id: gateway.to_string(),
+            members: vec!["+15551230001".into(), "+15551230002".into()],
+            members_logical_revision: 1,
+            members_writer_device_id: gateway.to_string(),
+            member_revision: 1,
+            observed_at_ms: 1,
+            writer_device_id: gateway.to_string(),
+            link: Some(crate::group_metadata::GroupLinkAuthority {
+                logical_revision: 1,
+                writer_device_id: gateway.to_string(),
+                state: crate::group_metadata::GroupLinkSync::Live,
+                create: crate::group_metadata::GroupCreateSync::None,
+            }),
+        };
+        {
+            let store = requester.lock().unwrap();
+            assert!(crate::group_metadata::apply(&store.conn, &metadata, gateway, 1).unwrap());
+            store.conn.execute("INSERT INTO group_member_change_capabilities(device_id,supported,key_epoch,producer_sequence) VALUES(?,1,1,1)", [gateway.to_string()]).unwrap();
+        }
+        requester
+    }
+
+    /// Epoch 2 of the vault, one header shared by every client, as a real vault would hold it.
+    fn epoch_two(
+        vault_id: crate::VaultId,
+    ) -> (peppy_crypto::KeyProfile, peppy_crypto::VaultCheckHeader) {
+        let profile = peppy_crypto::KeyProfile::new(vault_id.0, 2).unwrap();
+        let root = peppy_crypto::derive_root_key("correct horse battery staple", &profile).unwrap();
+        let header = peppy_crypto::create_vault_check_header(&root, profile.clone()).unwrap();
+        (profile, header)
+    }
+
+    fn activate_epoch_two(
+        client: &Client,
+        epoch: &(peppy_crypto::KeyProfile, peppy_crypto::VaultCheckHeader),
+    ) {
+        client
+            .unlock(&epoch.0, &epoch.1, "correct horse battery staple")
+            .unwrap();
+        client.activate_epoch(2).unwrap();
+    }
+
+    /// The requester admits a request under epoch 1. With `backlogged`, the row is left unsealed
+    /// past admission (a full outbox), so the epoch-2 activation seals it under the new epoch.
+    /// Both sides then run at epoch 2; the returned envelope is the request's wire form.
+    fn request_across_rotation(
+        backlogged: bool,
+    ) -> (Fixture, GroupMemberChangeRequestId, crate::Envelope) {
+        let (fixture, conversation, dummy) = setup();
+        fixture.execute(&format!(
+            "DELETE FROM group_member_change_requests WHERE request_id='{dummy}'"
+        ));
+        let epoch = epoch_two(fixture.vault_id);
+        let requester = open_requester(&fixture, conversation);
+        if backlogged {
+            // Two full seal passes of backlog run under epoch 1 before the rotation (admission and
+            // the unlock that precedes activation), so the request is still plaintext when epoch 2
+            // activates and its seal pass takes it under the new epoch.
+            let mut store = requester.lock().unwrap();
+            let (conn, ctx) = store.parts();
+            for _ in 0..2 * crate::MAX_SEAL_BATCH {
+                crate::enqueue_without_sealing(
+                    conn,
+                    &ctx,
+                    EnvelopePurpose::Event,
+                    None,
+                    None,
+                    &PrivatePayload::GroupMemberChangeCapability { supported: true },
+                )
+                .unwrap();
+            }
+        }
+        let request = requester
+            .request_group_member_change(conversation, GroupMemberChangeAction::Add, "+15551230003")
+            .unwrap()
+            .request_id
+            .unwrap();
+        let (envelope_id, state): (String, String) = requester
+            .lock()
+            .unwrap()
+            .conn
+            .query_row(
+                "SELECT envelope_id,state FROM outbox ORDER BY seq DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, if backlogged { "unsealed" } else { "queued" });
+        activate_epoch_two(&requester, &epoch);
+        let wire = requester
+            .pending_outbox_without_capability()
+            .unwrap()
+            .into_iter()
+            .find(|envelope| envelope.envelope_id.to_string() == envelope_id)
+            .unwrap();
+        assert_eq!(wire.key_epoch, if backlogged { 2 } else { 1 });
+        activate_epoch_two(&fixture.client, &epoch);
+        fixture.execute(&format!(
+            "UPDATE group_member_change_capabilities SET key_epoch=2 WHERE device_id='{}'",
+            fixture.device_id
+        ));
+        (fixture, request, wire)
+    }
+
+    #[test]
+    fn group_member_change_request_admitted_before_rotation_is_refused_when_sealed_late() {
+        let (fixture, request, wire) = request_across_rotation(true);
+        fixture.client.ingest(&wire, crate::Cursor(1)).unwrap();
+        assert_eq!(fixture.client.apply_pending(100).unwrap().applied, 1);
+        let results_before = fixture
+            .client
+            .pending_outbox_without_capability()
+            .unwrap()
+            .len();
+        assert_eq!(
+            fixture.client.pending_group_member_change_jobs().unwrap()[0].request_id,
+            request
+        );
+        assert_eq!(
+            fixture
+                .client
+                .begin_group_member_change_attempt(request)
+                .unwrap(),
+            GroupMemberChangeAttemptDecision::Refused(GroupMemberChangeRefusal::Expired)
+        );
+        assert_eq!(
+            fixture
+                .client
+                .pending_outbox_without_capability()
+                .unwrap()
+                .len(),
+            results_before + 1
+        );
+        assert_eq!(
+            fixture
+                .query_text(&format!(
+                    "SELECT COUNT(*) FROM group_member_change_attempts WHERE request_id='{request}'"
+                ))
+                .as_deref(),
+            Some("0")
+        );
+    }
+
+    #[test]
+    fn group_member_change_request_without_admission_epoch_is_ingested_unverified() {
+        let (fixture, conversation, dummy) = setup();
+        fixture.execute(&format!(
+            "DELETE FROM group_member_change_requests WHERE request_id='{dummy}'"
+        ));
+        let request = GroupMemberChangeRequestId::new();
+        let payload = serde_json::json!({
+            "kind": "group_member_change_request", "request_id": request,
+            "conversation_id": conversation, "target_gateway_id": fixture.device_id,
+            "action": "add", "member": "+15551230003",
+            "expected_member_revision": 1, "requested_at_ms": notifications::now_ms()
+        });
+        let report = fixture.apply(&fixture.event(DeviceId::new(), 1, 1, payload), 1);
+        assert_eq!((report.applied, report.quarantined), (1, 0));
+        assert_eq!(
+            fixture.client.pending_group_member_change_jobs().unwrap()[0].request_id,
+            request
+        );
+        let before = fixture
+            .client
+            .pending_outbox_without_capability()
+            .unwrap()
+            .len();
+        assert_eq!(
+            fixture
+                .client
+                .begin_group_member_change_attempt(request)
+                .unwrap(),
+            GroupMemberChangeAttemptDecision::Refused(GroupMemberChangeRefusal::Expired)
+        );
+        assert_eq!(
+            fixture
+                .client
+                .pending_outbox_without_capability()
+                .unwrap()
+                .len(),
+            before + 1
+        );
+        assert_eq!(
+            fixture
+                .query_text(&format!(
+                    "SELECT epoch_verified FROM group_member_change_requests WHERE request_id='{request}'"
+                ))
+                .as_deref(),
+            Some("0")
+        );
+    }
+
+    #[test]
+    fn group_member_change_discovery_uses_the_pending_index() {
+        let (fixture, _, _) = setup();
+        let store = fixture.client.lock().unwrap();
+        let mut statement = store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {PENDING_DISCOVERY_SQL}"))
+            .unwrap();
+        let details: Vec<String> = statement
+            .query_map([fixture.device_id.to_string()], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            details
+                .iter()
+                .any(|detail| detail.contains("INDEX group_member_change_requests_pending (")),
+            "{details:?}"
+        );
+    }
+
+    #[test]
+    fn group_member_change_request_sealed_before_rotation_is_refused_as_before() {
+        let (fixture, request, wire) = request_across_rotation(false);
+        fixture.client.ingest(&wire, crate::Cursor(1)).unwrap();
+        assert_eq!(fixture.client.apply_pending(100).unwrap().applied, 1);
+        assert_eq!(
+            fixture.client.pending_group_member_change_jobs().unwrap()[0].request_id,
+            request
+        );
+        assert_eq!(
+            fixture
+                .client
+                .begin_group_member_change_attempt(request)
+                .unwrap(),
+            GroupMemberChangeAttemptDecision::Refused(GroupMemberChangeRefusal::Expired)
+        );
     }
 }

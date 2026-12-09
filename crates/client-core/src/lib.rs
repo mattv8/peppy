@@ -272,10 +272,10 @@ use zeroize::Zeroizing;
 
 mod group_member_change;
 pub use group_member_change::{
-    GroupMemberChangeAction, GroupMemberChangeAttemptDecision, GroupMemberChangeJob,
-    GroupMemberChangeOutcome, GroupMemberChangeRefusal, GroupMemberChangeState,
-    GroupMemberChangeSubmit, OwnGroupMemberChange, GROUP_MEMBER_CHANGE_SETTLE_MS,
-    GROUP_MEMBER_CHANGE_TTL_MS,
+    GROUP_MEMBER_CHANGE_SETTLE_MS, GROUP_MEMBER_CHANGE_TTL_MS, GroupMemberChangeAction,
+    GroupMemberChangeAttemptDecision, GroupMemberChangeJob, GroupMemberChangeOutcome,
+    GroupMemberChangeRefusal, GroupMemberChangeState, GroupMemberChangeSubmit,
+    OwnGroupMemberChange,
 };
 
 const SCHEMA_VERSION: i64 = 69;
@@ -765,6 +765,10 @@ pub enum PrivatePayload {
         member: String,
         expected_member_revision: u64,
         requested_at_ms: i64,
+        /// The key epoch the requester admitted this request under. The gateway runs it only when
+        /// the envelope it arrived in carries the same epoch; an absent epoch is never verified.
+        #[serde(default)]
+        admission_key_epoch: Option<u32>,
     },
     GroupMemberChangeResult {
         request_id: peppy_domain::GroupMemberChangeRequestId,
@@ -12108,9 +12112,11 @@ CREATE TABLE IF NOT EXISTS group_member_change_requests(
  requested_at_ms INTEGER NOT NULL, requester_device_id TEXT NOT NULL, key_epoch INTEGER NOT NULL,
  state TEXT NOT NULL, refusal TEXT, updated_at_ms INTEGER NOT NULL,
  from_snapshot INTEGER NOT NULL DEFAULT 0 CHECK(from_snapshot IN (0,1)),
- result_received INTEGER NOT NULL DEFAULT 0 CHECK(result_received IN (0,1))
+ result_received INTEGER NOT NULL DEFAULT 0 CHECK(result_received IN (0,1)),
+ epoch_verified INTEGER NOT NULL DEFAULT 0 CHECK(epoch_verified IN (0,1))
 );
 CREATE INDEX IF NOT EXISTS group_member_change_requests_owner ON group_member_change_requests(conversation_id,requester_device_id,requested_at_ms);
+CREATE INDEX IF NOT EXISTS group_member_change_requests_pending ON group_member_change_requests(target_gateway_id,requested_at_ms) WHERE state='sending' AND from_snapshot=0;
 CREATE TABLE IF NOT EXISTS group_member_change_capabilities(
  device_id TEXT PRIMARY KEY, supported INTEGER NOT NULL CHECK(supported IN (0,1)),
  key_epoch INTEGER NOT NULL, producer_sequence INTEGER NOT NULL
@@ -14468,28 +14474,58 @@ fn apply_record(
                 params![producer.to_string(), supported, envelope.key_epoch, envelope.producer_sequence.0 as i64],
             )?;
         }
-        (EnvelopePurpose::Event, PrivatePayload::GroupMemberChangeRequest {
-            request_id, conversation_id, target_gateway_id, action, member,
-            expected_member_revision, requested_at_ms,
-        }) => {
-            if let (Some(_), Ok(revision)) = (GroupMemberChangeAction::from_wire(&action), i64::try_from(expected_member_revision)) {
+        (
+            EnvelopePurpose::Event,
+            PrivatePayload::GroupMemberChangeRequest {
+                request_id,
+                conversation_id,
+                target_gateway_id,
+                action,
+                member,
+                expected_member_revision,
+                requested_at_ms,
+                admission_key_epoch,
+            },
+        ) => {
+            if let (Some(_), Ok(revision)) = (
+                GroupMemberChangeAction::from_wire(&action),
+                i64::try_from(expected_member_revision),
+            ) {
+                // Only a payload whose admission epoch equals this envelope's epoch is verified.
+                // Anything else, including an absent epoch, stays non-executable at the gateway.
+                let epoch_verified = admission_key_epoch == Some(envelope.key_epoch);
                 conn.execute(
-                    "INSERT INTO group_member_change_requests(request_id,conversation_id,target_gateway_id,action,member,expected_member_revision,requested_at_ms,requester_device_id,key_epoch,state,updated_at_ms,from_snapshot) \
-                     VALUES(?,?,?,?,?,?,?,?,?,'sending',?,?) ON CONFLICT(request_id) DO NOTHING",
+                    "INSERT INTO group_member_change_requests(request_id,conversation_id,target_gateway_id,action,member,expected_member_revision,requested_at_ms,requester_device_id,key_epoch,state,updated_at_ms,from_snapshot,epoch_verified) \
+                     VALUES(?,?,?,?,?,?,?,?,?,'sending',?,?,?) ON CONFLICT(request_id) DO NOTHING",
                     params![request_id.to_string(), conversation_id.to_string(), target_gateway_id.to_string(), action, member,
-                        revision, requested_at_ms, producer.to_string(), envelope.key_epoch, notifications::now_ms(), historical],
+                        revision, requested_at_ms, producer.to_string(), envelope.key_epoch, notifications::now_ms(), historical, epoch_verified],
                 )?;
             }
         }
-        (EnvelopePurpose::Event, PrivatePayload::GroupMemberChangeResult {
-            request_id, conversation_id, target_gateway_id, state, reason,
-        }) => {
+        (
+            EnvelopePurpose::Event,
+            PrivatePayload::GroupMemberChangeResult {
+                request_id,
+                conversation_id,
+                target_gateway_id,
+                state,
+                reason,
+            },
+        ) => {
             if producer != target_gateway_id {
                 return Ok(Some(Q::InvalidPayload));
             }
             if matches!(state.as_str(), "done" | "not_done" | "unknown") {
-                group_member_change::settle(conn, conversation_id, ctx.device_id, notifications::now_ms())?;
-                let refusal = reason.as_deref().and_then(GroupMemberChangeRefusal::from_wire).map(GroupMemberChangeRefusal::as_wire);
+                group_member_change::settle(
+                    conn,
+                    conversation_id,
+                    ctx.device_id,
+                    notifications::now_ms(),
+                )?;
+                let refusal = reason
+                    .as_deref()
+                    .and_then(GroupMemberChangeRefusal::from_wire)
+                    .map(GroupMemberChangeRefusal::as_wire);
                 conn.execute(
                     "UPDATE group_member_change_requests SET state=?,refusal=?,updated_at_ms=?,result_received=1 WHERE request_id=? AND conversation_id=? AND target_gateway_id=? AND requester_device_id=? AND result_received=0 AND (state='sending' OR (state='not_done' AND refusal='expired'))",
                     params![state, refusal, notifications::now_ms(), request_id.to_string(), conversation_id.to_string(), target_gateway_id.to_string(), ctx.device_id.to_string()],
