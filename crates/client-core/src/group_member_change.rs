@@ -125,8 +125,10 @@ impl Client {
                 &PrivatePayload::GroupMemberChangeCapability { supported },
             )?;
             tx.execute(
-                "INSERT INTO group_member_change_capabilities(device_id,supported,key_epoch,producer_sequence) VALUES(?,?,?,?) \
-                 ON CONFLICT(device_id) DO UPDATE SET supported=excluded.supported,key_epoch=excluded.key_epoch,producer_sequence=excluded.producer_sequence",
+                "INSERT INTO group_member_change_capabilities(device_id,supported,key_epoch,producer_sequence) \
+                 VALUES(?,?,?,?) ON CONFLICT(device_id) DO UPDATE SET \
+                 supported=excluded.supported,key_epoch=excluded.key_epoch, \
+                 producer_sequence=excluded.producer_sequence",
                 params![ctx.device_id.to_string(), supported, epoch, sequence as i64],
             )?;
         }
