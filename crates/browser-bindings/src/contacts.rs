@@ -59,7 +59,7 @@ struct ContactSnapshot {
     name_conflicts: Option<Vec<String>>,
     books: Option<Vec<Value>>,
     pending_count: Option<u64>,
-    sync: Value,
+    sync: Option<Value>,
 }
 
 fn projection_state_display(
@@ -140,6 +140,7 @@ impl BrowserCore {
     fn snapshot_contacts(
         &self,
         addresses: &[(String, Option<String>)],
+        conversation_only: bool,
     ) -> Result<ContactSnapshot, Failure> {
         let mut resolution = serde_json::Map::new();
         let mut seen_conflicts = std::collections::HashSet::new();
@@ -178,6 +179,15 @@ impl BrowserCore {
                 }
             }
         }
+        if conversation_only {
+            return Ok(ContactSnapshot {
+                resolution: (!resolution.is_empty()).then_some(resolution),
+                name_conflicts: (!conflicts.is_empty()).then_some(conflicts),
+                books: None,
+                pending_count: None,
+                sync: None,
+            });
+        }
         let books = self
             .contact_books()
             .ok()
@@ -211,11 +221,16 @@ impl BrowserCore {
             name_conflicts: (!conflicts.is_empty()).then_some(conflicts),
             books,
             pending_count: pending,
-            sync,
+            sync: Some(sync),
         })
     }
 
     fn contact_snapshot(&self, args: Value) -> Result<Value, Failure> {
+        let conversation_only = match args.get("conversationOnly") {
+            Some(Value::Bool(value)) => *value,
+            Some(_) => return Err(invalid()),
+            None => false,
+        };
         let addresses = args
             .get("addresses")
             .and_then(Value::as_array)
@@ -233,13 +248,19 @@ impl BrowserCore {
                 ))
             })
             .collect::<Result<Vec<_>, Failure>>()?;
-        let snapshot = self.snapshot_contacts(&addresses)?;
-        let mut view = json!({
-            "contactResolution": snapshot.resolution,
-            "contactBooks": snapshot.books,
-            "contactsPendingCount": snapshot.pending_count,
-            "contactSync": snapshot.sync,
-        });
+        let snapshot = self.snapshot_contacts(&addresses, conversation_only)?;
+        let mut view = if conversation_only {
+            json!({
+                "contactResolution": snapshot.resolution,
+            })
+        } else {
+            json!({
+                "contactResolution": snapshot.resolution,
+                "contactBooks": snapshot.books,
+                "contactsPendingCount": snapshot.pending_count,
+                "contactSync": snapshot.sync,
+            })
+        };
         if let Some(conflicts) = snapshot.name_conflicts {
             view["contactNameConflicts"] = json!(conflicts);
         }
@@ -1518,5 +1539,69 @@ mod tests {
             fixture.error("restore_contact", json!({"bookId": BOOK_ID}))["code"],
             "invalid-contact-edit"
         );
+    }
+
+    #[test]
+    fn contact_snapshot_conversation_only_resolves_names_and_conflicts_while_omitting_books_and_sync()
+    {
+        let mut fixture = ContactFixture::new();
+        fixture.capture_book(
+            OTHER_BOOK_ID,
+            true,
+            vec![contact_in_book(
+                OTHER_BOOK_ID,
+                "other",
+                "Different Ada",
+                "+12025550100",
+            )],
+        );
+        fixture.deliver_owner_to_browser();
+
+        assert_eq!(
+            fixture.error(
+                "contact_snapshot",
+                json!({"addresses": [], "conversationOnly": "true"}),
+            )["code"],
+            "invalid-request"
+        );
+
+        let partial = fixture.command(
+            "contact_snapshot",
+            json!({
+                "addresses": [
+                    {"address": "+12025550100"},
+                    {"address": "+12025550101"},
+                ],
+                "conversationOnly": true,
+            }),
+        );
+        assert_eq!(
+            partial["contactResolution"]["+12025550101"]["displayName"],
+            "Grace Lovelace"
+        );
+        assert_eq!(partial["contactNameConflicts"], json!(["+12025550100"]));
+        assert!(
+            partial.get("contactBooks").is_none(),
+            "conversationOnly contact_snapshot must omit contactBooks: {partial}"
+        );
+        assert!(
+            partial.get("contactsPendingCount").is_none(),
+            "conversationOnly contact_snapshot must omit contactsPendingCount: {partial}"
+        );
+        assert!(
+            partial.get("contactSync").is_none(),
+            "conversationOnly contact_snapshot must omit contactSync: {partial}"
+        );
+
+        let full = fixture.command(
+            "contact_snapshot",
+            json!({
+                "addresses": [{"address": "+12025550101"}],
+                "conversationOnly": false,
+            }),
+        );
+        assert_eq!(full["contactBooks"].as_array().unwrap().len(), 3);
+        assert!(full.get("contactsPendingCount").is_some());
+        assert!(full["contactSync"].is_object());
     }
 }
