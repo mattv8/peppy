@@ -2314,7 +2314,12 @@ fn duplicate_incoming_record_attaches_late_manifest_upgrades_ref_and_replicates_
         .payload
         .record
         .message_id;
-    assert!(gateway.pending_rcs_media_receive_tasks().unwrap().is_empty());
+    assert!(
+        gateway
+            .pending_rcs_media_receive_tasks()
+            .unwrap()
+            .is_empty()
+    );
 
     // 2. Late Duplicate update arrives with thumbnail attachment manifest.
     let mut with_thumb = skeleton.clone();
