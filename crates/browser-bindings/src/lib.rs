@@ -117,11 +117,7 @@ fn is_network_conversation(client: &Client, conversation_id: &str) -> Result<boo
     let Ok(id) = ConversationId::from_str(conversation_id) else {
         return Ok(false);
     };
-    Ok(client
-        .network_conversations()
-        .map_err(core)?
-        .iter()
-        .any(|conversation| conversation.conversation_id == id))
+    client.network_conversation_exists(id).map_err(core)
 }
 
 fn window_conversation_id(request: &peppy_client_core::MessageWindowRequest) -> &str {
@@ -289,6 +285,14 @@ fn connection_snapshot(context: &HostContext) -> (&'static str, Option<&'static 
         Some("error") => ("error", None),
         _ => ("offline", Some("connecting")),
     }
+}
+
+struct SingleConversationResolution {
+    active_id: ConversationId,
+    view: dto::ConversationView,
+    draft: Option<peppy_client_core::ComposeDraft>,
+    is_existing: bool,
+    redirect: Option<dto::RequestedRedirect>,
 }
 
 impl BrowserCore {
@@ -613,6 +617,220 @@ impl BrowserCore {
             && owner.is_some_and(|owner| self.context.verified_gateways.contains(&owner)))
     }
 
+    fn project_carrier_conversation_view(
+        &self,
+        client: &Client,
+        row: peppy_client_core::ConversationProjectionRow,
+        draft: Option<(&peppy_client_core::ComposeDraft, bool)>,
+        load_messages: bool,
+        history_from_message_id: Option<MessageId>,
+        revoked: &HashSet<String>,
+    ) -> Result<dto::ConversationView, Failure> {
+        let reaction_gateways = self.context.gateways.as_deref().unwrap_or_default();
+        let conversation = &row.summary;
+        let draft_ref = draft.map(|(draft, _)| draft);
+        let compose_intent = draft.is_some_and(|(_, is_new)| is_new);
+        let reactions = peppy_desktop_api::reactions::conversation_reactions(
+            conversation,
+            reaction_gateways,
+            draft_ref.and_then(|draft| draft.route.as_ref()),
+        );
+        let draft_only = compose_intent && row.latest.is_none();
+        let name = row
+            .latest
+            .as_ref()
+            .map(latest_counterpart)
+            .or_else(|| draft_ref.map(|draft| draft.recipients.join(", ")))
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "Conversation".into());
+        let preview = row
+            .latest
+            .as_ref()
+            .map(|message| {
+                if message.body.is_empty() && message.has_attachments {
+                    "Attachment".into()
+                } else {
+                    message.body.clone()
+                }
+            })
+            .unwrap_or_default();
+        let (messages, has_older_messages) = if load_messages {
+            let (messages, has_more) = load_carrier_history(
+                client,
+                conversation.conversation_id,
+                history_from_message_id,
+                revoked,
+            )?;
+            (messages, Some(has_more))
+        } else {
+            (Vec::new(), None)
+        };
+        let mut group =
+            dto::conversation_group_view(client, conversation.conversation_id).map_err(core)?;
+        if let Some(group) = &mut group {
+            group.can_change_members = group.can_change_members
+                && self.member_change_gateway_available(conversation.conversation_id)?;
+        }
+        Ok(dto::ConversationView {
+            source: None,
+            id: conversation.conversation_id.to_string(),
+            name,
+            preview,
+            unread: conversation.unread_count,
+            messages,
+            has_older_messages,
+            participants: row.mms_recipients,
+            recipientless_draft: false,
+            draft_only,
+            compose_intent,
+            pinned: conversation.pinned,
+            folder: conversation.folder,
+            folder_reason: conversation.folder_reason,
+            unblock: conversation.unblock,
+            can_unblock: conversation.can_unblock,
+            rcs_encryption: row
+                .rcs_metadata
+                .as_ref()
+                .and_then(|item| item.rcs_encryption),
+            rcs_history_gap: row
+                .rcs_metadata
+                .as_ref()
+                .is_some_and(|item| item.rcs_history_gap),
+            group,
+            reaction_support: Some(reactions.support),
+            reaction_gateway_id: reactions.gateway_id,
+        })
+    }
+
+    fn resolve_single_conversation(
+        &self,
+        client: &Client,
+        requested_id: ConversationId,
+        metadata_only: bool,
+        history_from_message_id: Option<MessageId>,
+        revoked: &HashSet<String>,
+    ) -> Result<SingleConversationResolution, Failure> {
+        if let Some(row) = client
+            .single_conversation_projection(requested_id)
+            .map_err(core)?
+        {
+            let draft_entry = client
+                .compose_draft_for_conversation(requested_id)
+                .map_err(core)?;
+            let view = self.project_carrier_conversation_view(
+                client,
+                row,
+                draft_entry
+                    .as_ref()
+                    .map(|(draft, is_new)| (draft, *is_new)),
+                !metadata_only,
+                history_from_message_id,
+                revoked,
+            )?;
+            return Ok(SingleConversationResolution {
+                active_id: requested_id,
+                view,
+                draft: draft_entry.map(|(draft, _)| draft),
+                is_existing: true,
+                redirect: None,
+            });
+        }
+        if let Some(mut view) = dto::networks::network_conversation(client, requested_id).map_err(core)? {
+            if !metadata_only {
+                populate_active_network_messages(client, requested_id, &mut view)?;
+            }
+            let draft = client
+                .compose_draft_for_conversation(requested_id)
+                .map_err(core)?
+                .map(|(draft, _)| draft);
+            return Ok(SingleConversationResolution {
+                active_id: requested_id,
+                view,
+                draft,
+                is_existing: false,
+                redirect: None,
+            });
+        }
+        if let Some(target_id) = client.conversation_redirect(requested_id).map_err(core)? {
+            let redirect = || {
+                Some(dto::RequestedRedirect {
+                    from: requested_id.to_string(),
+                    to: target_id.to_string(),
+                })
+            };
+            if let Some(row) = client
+                .single_conversation_projection(target_id)
+                .map_err(core)?
+            {
+                let draft_entry = client
+                    .compose_draft_for_conversation(target_id)
+                    .map_err(core)?;
+                let view = self.project_carrier_conversation_view(
+                    client,
+                    row,
+                    draft_entry
+                        .as_ref()
+                        .map(|(draft, is_new)| (draft, *is_new)),
+                    !metadata_only,
+                    history_from_message_id,
+                    revoked,
+                )?;
+                return Ok(SingleConversationResolution {
+                    active_id: target_id,
+                    view,
+                    draft: draft_entry.map(|(draft, _)| draft),
+                    is_existing: true,
+                    redirect: redirect(),
+                });
+            }
+            if let Some(mut view) =
+                dto::networks::network_conversation(client, target_id).map_err(core)?
+            {
+                if !metadata_only {
+                    populate_active_network_messages(client, target_id, &mut view)?;
+                }
+                let draft = client
+                    .compose_draft_for_conversation(target_id)
+                    .map_err(core)?
+                    .map(|(draft, _)| draft);
+                return Ok(SingleConversationResolution {
+                    active_id: target_id,
+                    view,
+                    draft,
+                    is_existing: false,
+                    redirect: redirect(),
+                });
+            }
+            if let Some((draft, _)) = client
+                .compose_draft_for_conversation(target_id)
+                .map_err(core)?
+            {
+                let view = draft_only_conversation_view(&draft);
+                return Ok(SingleConversationResolution {
+                    active_id: target_id,
+                    view,
+                    draft: Some(draft),
+                    is_existing: false,
+                    redirect: redirect(),
+                });
+            }
+        }
+        if let Some((draft, _)) = client
+            .compose_draft_for_conversation(requested_id)
+            .map_err(core)?
+        {
+            let view = draft_only_conversation_view(&draft);
+            return Ok(SingleConversationResolution {
+                active_id: requested_id,
+                view,
+                draft: Some(draft),
+                is_existing: false,
+                redirect: None,
+            });
+        }
+        Err(core(CoreError::NotFound))
+    }
+
     fn snapshot(&self, args: Value) -> Result<Value, Failure> {
         let revoked = self.context.revoked_device_ids.clone();
         let metadata_only = match args.get("metadataOnly") {
@@ -620,228 +838,175 @@ impl BrowserCore {
             Some(_) => return Err(invalid()),
             None => false,
         };
-        let explicitly_requested = args.get("conversationId").is_some();
-        let requested = args
-            .get("conversationId")
-            .and_then(Value::as_str)
-            .and_then(|id| ConversationId::from_str(id).ok());
+        let conversation_only = match args.get("conversationOnly") {
+            Some(Value::Bool(value)) => *value,
+            Some(_) => return Err(invalid()),
+            None => false,
+        };
         let client = self.client()?;
-        let conversations = client.list_conversations().map_err(core)?;
-        let drafts = client.compose_drafts().map_err(core)?;
-        let drafts_by_conversation: HashMap<ConversationId, _> = drafts
-            .iter()
-            .map(|draft| (draft.conversation_id, draft))
-            .collect();
-        let conversation_ids: HashSet<_> = conversations
-            .iter()
-            .map(|conversation| conversation.conversation_id)
-            .collect();
-        let network_conversations = client.network_conversations().map_err(core)?;
-        let network_ids: HashSet<_> = network_conversations
-            .iter()
-            .map(|conversation| conversation.conversation_id)
-            .collect();
-        let redirect_target = match requested {
-            Some(id) if !conversation_ids.contains(&id) && !network_ids.contains(&id) => {
-                client.conversation_redirect(id).map_err(core)?
-            }
-            _ => None,
-        };
-        let redirected = redirect_target.filter(|id| conversation_ids.contains(id));
-        let requested_redirect =
-            requested
-                .zip(redirected)
-                .map(|(from, to)| dto::RequestedRedirect {
-                    from: from.to_string(),
-                    to: to.to_string(),
-                });
-        let requested = redirected.or_else(|| {
-            requested.filter(|id| {
-                conversation_ids.contains(id)
-                    || network_ids.contains(id)
-                    || drafts.iter().any(|draft| draft.conversation_id == *id)
-            })
-        });
-        let history_from_message_id = if requested.is_some() {
-            args.get("historyFromMessageId")
-                .and_then(Value::as_str)
-                .map(|id| MessageId::from_str(id).map_err(|_| invalid()))
-                .transpose()?
-        } else {
-            None
-        };
-        let active = if redirect_target.is_some() && redirected.is_none() {
-            requested
-        } else {
-            requested
-                .or_else(|| conversations.first().map(|c| c.conversation_id))
-                .or_else(|| drafts.first().map(|d| d.conversation_id))
-        };
-        let mut views = Vec::new();
-        let reaction_gateways = self.context.gateways.as_deref().unwrap_or_default();
-        for conversation in &conversations {
-            let latest = client
-                .latest_message(conversation.conversation_id)
-                .map_err(core)?;
-            let draft = drafts_by_conversation
-                .get(&conversation.conversation_id)
-                .copied();
-            let reactions = peppy_desktop_api::reactions::conversation_reactions(
-                conversation,
-                reaction_gateways,
-                draft.and_then(|draft| draft.route.as_ref()),
-            );
-            let compose_intent = draft
-                .map(|draft| client.compose_draft_is_new(draft.draft_id))
-                .transpose()
-                .map_err(core)?
-                .unwrap_or(false);
-            let draft_only = compose_intent && latest.is_none();
-            let name = latest
-                .as_ref()
-                .map(dto::counterpart)
-                .or_else(|| draft.map(|draft| draft.recipients.join(", ")))
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| "Conversation".into());
-            let preview = latest
-                .map(|message| {
-                    if message.payload.body.is_empty()
-                        && !message.payload.record.attachments.is_empty()
-                    {
-                        "Attachment".into()
-                    } else {
-                        message.payload.body.clone()
+        let (views, active, active_is_existing, requested_redirect, active_draft_view) =
+            if conversation_only {
+                let requested_id = args
+                    .get("conversationId")
+                    .and_then(Value::as_str)
+                    .and_then(|id| ConversationId::from_str(id).ok())
+                    .ok_or_else(invalid)?;
+                let history_from_message_id = match args.get("historyFromMessageId") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(id)) => {
+                        Some(MessageId::from_str(id).map_err(|_| invalid())?)
                     }
-                })
-                .unwrap_or_default();
-            let (messages, has_older_messages) = if !metadata_only
-                && Some(conversation.conversation_id) == active
-            {
-                let (history, has_more) = match history_from_message_id {
-                    Some(anchor) => {
-                        let has_more = !client
-                            .messages_page(conversation.conversation_id, Some(anchor), 1)
-                            .map_err(core)?
-                            .messages
-                            .is_empty();
-                        client
-                            .messages_since(conversation.conversation_id, anchor)
-                            .map(|messages| (messages, has_more))
-                    }
-                    None => client
-                        .messages_page(conversation.conversation_id, None, HISTORY_PAGE_SIZE)
-                        .map(|page| (page.messages, page.has_more)),
-                }
-                .map_err(core)?;
-                let replies = rcs_receive::page_replies(client, &history)?;
-                let messages = history
-                    .iter()
-                    .map(|message| rcs_receive::message_view(client, message, &revoked, &replies))
-                    .collect::<Result<Vec<_>, _>>()?;
-                (messages, Some(has_more))
-            } else {
-                (Vec::new(), None)
-            };
-            let reply_context = client.mms_reply_context(conversation.conversation_id).ok();
-            let rcs_metadata = client
-                .rcs_conversation_metadata(conversation.conversation_id)
-                .map_err(core)?;
-            let mut group =
-                dto::conversation_group_view(client, conversation.conversation_id).map_err(core)?;
-            if let Some(group) = &mut group {
-                group.can_change_members = group.can_change_members
-                    && self.member_change_gateway_available(conversation.conversation_id)?;
-            }
-            views.push(dto::ConversationView {
-                source: None,
-                id: conversation.conversation_id.to_string(),
-                name,
-                preview,
-                unread: conversation.unread_count,
-                messages,
-                has_older_messages,
-                participants: reply_context
-                    .as_ref()
-                    .map(|context| context.recipients.clone()),
-                recipientless_draft: false,
-                draft_only,
-                compose_intent,
-                pinned: conversation.pinned,
-                folder: conversation.folder,
-                folder_reason: conversation.folder_reason,
-                unblock: conversation.unblock,
-                can_unblock: conversation.can_unblock,
-                rcs_encryption: rcs_metadata.as_ref().and_then(|item| item.rcs_encryption),
-                rcs_history_gap: rcs_metadata.is_some_and(|item| item.rcs_history_gap),
-                group,
-                reaction_support: Some(reactions.support),
-                reaction_gateway_id: reactions.gateway_id,
-            });
-        }
-        // Network conversations are read-only here: rows carry `source`, the active one carries its
-        // newest page, and nothing is sent from them (see `send_draft`).
-        for conversation in &network_conversations {
-            let mut view = dto::networks::network_conversation_view(conversation);
-            if !metadata_only && Some(conversation.conversation_id) == active {
-                let page_size =
-                    u32::try_from(HISTORY_PAGE_SIZE + 1).map_err(|_| core(CoreError::Database))?;
-                let mut page = dto::networks::network_message_page(
+                    Some(_) => return Err(invalid()),
+                };
+                let resolved = self.resolve_single_conversation(
                     client,
-                    &conversation.conversation_id.to_string(),
-                    None,
-                    page_size,
+                    requested_id,
+                    metadata_only,
+                    history_from_message_id,
+                    &revoked,
+                )?;
+                let draft_view = resolved
+                    .draft
+                    .as_ref()
+                    .map(|draft| Self::draft_view_with_browser_attachments(client, draft))
+                    .transpose()
+                    .map_err(core)?;
+                (
+                    vec![resolved.view],
+                    Some(resolved.active_id),
+                    resolved.is_existing,
+                    resolved.redirect,
+                    draft_view,
                 )
-                .map_err(core)?;
-                let has_more = page.len() > HISTORY_PAGE_SIZE;
-                page.truncate(HISTORY_PAGE_SIZE);
-                view.messages = page;
-                view.has_older_messages = Some(has_more);
-            }
-            views.push(view);
-        }
-        for draft in drafts
-            .iter()
-            .filter(|draft| !conversation_ids.contains(&draft.conversation_id))
-        {
-            views.push(dto::ConversationView {
-                source: None,
-                id: draft.conversation_id.to_string(),
-                name: if draft.recipients.is_empty() {
-                    "New message".into()
+            } else {
+                let explicitly_requested = args.get("conversationId").is_some();
+                let requested = args
+                    .get("conversationId")
+                    .and_then(Value::as_str)
+                    .and_then(|id| ConversationId::from_str(id).ok());
+                let projections = client.list_conversation_projections().map_err(core)?;
+                let drafts = client.compose_drafts().map_err(core)?;
+                let new_draft_ids = client.new_compose_draft_ids().map_err(core)?;
+                let drafts_by_conversation: HashMap<ConversationId, _> = drafts
+                    .iter()
+                    .map(|draft| (draft.conversation_id, draft))
+                    .collect();
+                let conversation_ids: HashSet<_> = projections
+                    .iter()
+                    .map(|row| row.summary.conversation_id)
+                    .collect();
+                let network_views = dto::networks::network_conversations(client).map_err(core)?;
+                let network_ids: HashSet<_> = network_views
+                    .iter()
+                    .filter_map(|view| ConversationId::from_str(&view.id).ok())
+                    .collect();
+                let redirect_target = match requested {
+                    Some(id) if !conversation_ids.contains(&id) && !network_ids.contains(&id) => {
+                        client.conversation_redirect(id).map_err(core)?
+                    }
+                    _ => None,
+                };
+                let redirected = redirect_target.filter(|id| {
+                    conversation_ids.contains(id)
+                        || network_ids.contains(id)
+                        || drafts_by_conversation.contains_key(id)
+                });
+                let requested_redirect =
+                    requested
+                        .zip(redirected)
+                        .map(|(from, to)| dto::RequestedRedirect {
+                            from: from.to_string(),
+                            to: to.to_string(),
+                        });
+                let requested = redirected.or_else(|| {
+                    requested.filter(|id| {
+                        conversation_ids.contains(id)
+                            || network_ids.contains(id)
+                            || drafts_by_conversation.contains_key(id)
+                    })
+                });
+                let history_from_message_id = if requested.is_some() {
+                    args.get("historyFromMessageId")
+                        .and_then(Value::as_str)
+                        .map(|id| MessageId::from_str(id).map_err(|_| invalid()))
+                        .transpose()?
                 } else {
-                    draft.recipients.join(", ")
-                },
-                preview: if draft.text.is_empty() {
-                    "Draft".into()
+                    None
+                };
+                let active = if redirect_target.is_some() && redirected.is_none() {
+                    requested
                 } else {
-                    format!("Draft: {}", draft.text.chars().take(80).collect::<String>())
-                },
-                unread: 0,
-                messages: Vec::new(),
-                has_older_messages: None,
-                participants: None,
-                // Old recipientless compose rows predate the persisted intent bit. A row that
-                // has no history is still a draft-only row for presentation purposes.
-                recipientless_draft: draft.recipients.is_empty(),
-                draft_only: true,
-                compose_intent: true,
-                pinned: false,
-                folder: ConversationFolder::Inbox,
-                folder_reason: None,
-                unblock: None,
-                can_unblock: false,
-                rcs_encryption: None,
-                rcs_history_gap: false,
-                group: None,
-                reaction_support: None,
-                reaction_gateway_id: None,
-            });
-        }
+                    requested
+                        .or_else(|| projections.first().map(|row| row.summary.conversation_id))
+                        .or_else(|| drafts.first().map(|draft| draft.conversation_id))
+                };
+                let mut views =
+                    Vec::with_capacity(projections.len() + network_views.len() + drafts.len());
+                for row in projections {
+                    let conversation_id = row.summary.conversation_id;
+                    let draft = drafts_by_conversation
+                        .get(&conversation_id)
+                        .copied()
+                        .map(|draft| (draft, new_draft_ids.contains(&draft.draft_id)));
+                    let load_messages = !metadata_only && Some(conversation_id) == active;
+                    views.push(self.project_carrier_conversation_view(
+                        client,
+                        row,
+                        draft,
+                        load_messages,
+                        history_from_message_id,
+                        &revoked,
+                    )?);
+                }
+                // Network conversations are read-only here: rows carry `source`, the active one carries its
+                // newest page, and nothing is sent from them (see `send_draft`).
+                for mut view in network_views {
+                    let conversation_id =
+                        ConversationId::from_str(&view.id).map_err(|_| core(CoreError::Database))?;
+                    if !metadata_only && Some(conversation_id) == active {
+                        populate_active_network_messages(client, conversation_id, &mut view)?;
+                    }
+                    views.push(view);
+                }
+                for draft in drafts
+                    .iter()
+                    .filter(|draft| !conversation_ids.contains(&draft.conversation_id))
+                {
+                    views.push(draft_only_conversation_view(draft));
+                }
+                let active_is_existing = active.is_some_and(|id| conversation_ids.contains(&id))
+                    && (!explicitly_requested || requested.is_some());
+                let draft_view = active
+                    .and_then(|id| drafts_by_conversation.get(&id).copied())
+                    .map(|draft| Self::draft_view_with_browser_attachments(client, draft))
+                    .transpose()
+                    .map_err(core)?;
+                (
+                    views,
+                    active,
+                    active_is_existing,
+                    requested_redirect,
+                    draft_view,
+                )
+            };
         let keys = client.key_status().map_err(core)?;
         let unlocked = keys
             .active_epoch
             .is_some_and(|epoch| keys.unlocked_epochs.contains(&epoch));
-        let notices = client.notification_snapshot().map_err(core)?;
+        let (notifications, app_filters, notification_dismissal_blocks) = if conversation_only {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            let notices = client.notification_snapshot().map_err(core)?;
+            (
+                notices.notifications,
+                notices.app_filters,
+                notices
+                    .dismissal_blocks
+                    .into_iter()
+                    .map(dto::NotificationDismissalBlock::from)
+                    .collect(),
+            )
+        };
         let replay_progress = client.replay_progress().map_err(core)?;
         let (connection_state, connection_error_code) = connection_snapshot(&self.context);
         let rcs_status = dto::rcs_status::snapshot_at(
@@ -850,8 +1015,7 @@ impl BrowserCore {
             &self.context.revoked_device_ids,
             dto::rcs_status::SnapshotAccess {
                 active_conversation: active,
-                active_is_existing: active.is_some_and(|id| conversation_ids.contains(&id))
-                    && (!explicitly_requested || requested.is_some()),
+                active_is_existing,
                 roster_validated: self.context.rcs_roster_validated,
                 unlocked,
                 now_ms: now_ms(),
@@ -873,24 +1037,16 @@ impl BrowserCore {
             },
             gateways: self.context.gateways.clone().unwrap_or_default(),
             conversations: views,
-            notifications: notices.notifications,
-            app_filters: notices.app_filters,
-            notification_dismissal_blocks: notices
-                .dismissal_blocks
-                .into_iter()
-                .map(dto::NotificationDismissalBlock::from)
-                .collect(),
+            notifications,
+            app_filters,
+            notification_dismissal_blocks,
             notification_preferences: client
                 .notification_preferences()
                 .map_err(core)?
                 .unwrap_or_default(),
             active_conversation_id: active.map(|id| id.to_string()),
             requested_redirect,
-            draft: active
-                .and_then(|id| drafts_by_conversation.get(&id).copied())
-                .map(|draft| Self::draft_view_with_browser_attachments(client, draft))
-                .transpose()
-                .map_err(core)?,
+            draft: active_draft_view,
             head: dto::Head {
                 enabled: false,
                 capability: "unsupported",
@@ -1290,6 +1446,122 @@ impl BrowserCore {
         }
         Ok(path)
     }
+}
+
+fn latest_counterpart(latest: &peppy_client_core::LatestMessageSummary) -> String {
+    match latest.direction {
+        peppy_client_core::Direction::Incoming => latest
+            .sender_address
+            .clone()
+            .unwrap_or_else(|| "Unknown sender".into()),
+        peppy_client_core::Direction::Outgoing if latest.recipients.is_empty() => {
+            "Unknown recipient".into()
+        }
+        peppy_client_core::Direction::Outgoing => latest.recipients.join(", "),
+    }
+}
+
+fn draft_only_conversation_view(
+    draft: &peppy_client_core::ComposeDraft,
+) -> dto::ConversationView {
+    dto::ConversationView {
+        source: None,
+        id: draft.conversation_id.to_string(),
+        name: if draft.recipients.is_empty() {
+            "New message".into()
+        } else {
+            draft.recipients.join(", ")
+        },
+        preview: if draft.text.is_empty() {
+            "Draft".into()
+        } else {
+            format!("Draft: {}", draft.text.chars().take(80).collect::<String>())
+        },
+        unread: 0,
+        messages: Vec::new(),
+        has_older_messages: None,
+        participants: None,
+        // Old recipientless compose rows predate the persisted intent bit. A row that
+        // has no history is still a draft-only row for presentation purposes.
+        recipientless_draft: draft.recipients.is_empty(),
+        draft_only: true,
+        compose_intent: true,
+        pinned: false,
+        folder: ConversationFolder::Inbox,
+        folder_reason: None,
+        unblock: None,
+        can_unblock: false,
+        rcs_encryption: None,
+        rcs_history_gap: false,
+        group: None,
+        reaction_support: None,
+        reaction_gateway_id: None,
+    }
+}
+
+fn load_carrier_history(
+    client: &Client,
+    conversation_id: ConversationId,
+    history_from_message_id: Option<MessageId>,
+    revoked: &HashSet<String>,
+) -> Result<(Vec<dto::MessageView>, bool), Failure> {
+    let (history, has_more) = match history_from_message_id {
+        Some(anchor) => match client.messages_page(conversation_id, Some(anchor), 1) {
+            Ok(older_probe) => {
+                let has_more = !older_probe.messages.is_empty();
+                match client.messages_since(conversation_id, anchor) {
+                    Ok(messages) => (messages, has_more),
+                    Err(CoreError::InvalidRequest("history anchor")) => {
+                        let page = client
+                            .messages_page(conversation_id, None, HISTORY_PAGE_SIZE)
+                            .map_err(core)?;
+                        (page.messages, page.has_more)
+                    }
+                    Err(err) => return Err(core(err)),
+                }
+            }
+            Err(CoreError::InvalidRequest("history anchor")) => {
+                let page = client
+                    .messages_page(conversation_id, None, HISTORY_PAGE_SIZE)
+                    .map_err(core)?;
+                (page.messages, page.has_more)
+            }
+            Err(err) => return Err(core(err)),
+        },
+        None => {
+            let page = client
+                .messages_page(conversation_id, None, HISTORY_PAGE_SIZE)
+                .map_err(core)?;
+            (page.messages, page.has_more)
+        }
+    };
+    let replies = rcs_receive::page_replies(client, &history)?;
+    let messages = history
+        .iter()
+        .map(|message| rcs_receive::message_view(client, message, revoked, &replies))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((messages, has_more))
+}
+
+fn populate_active_network_messages(
+    client: &Client,
+    conversation_id: ConversationId,
+    view: &mut dto::ConversationView,
+) -> Result<(), Failure> {
+    let page_size =
+        u32::try_from(HISTORY_PAGE_SIZE + 1).map_err(|_| core(CoreError::Database))?;
+    let mut page = dto::networks::network_message_page(
+        client,
+        &conversation_id.to_string(),
+        None,
+        page_size,
+    )
+    .map_err(core)?;
+    let has_more = page.len() > HISTORY_PAGE_SIZE;
+    page.truncate(HISTORY_PAGE_SIZE);
+    view.messages = page;
+    view.has_older_messages = Some(has_more);
+    Ok(())
 }
 
 fn now_ms() -> i64 {
@@ -2775,5 +3047,331 @@ mod tests {
         assert_eq!(snapshot["pendingCount"], 1001);
         assert_eq!(snapshot["quarantineCount"], 1);
         assert!(!snapshot.to_string().contains("not an envelope"));
+    }
+
+    #[test]
+    fn conversation_only_snapshot_projects_single_thread_parity_redirects_and_not_found() {
+        use peppy_client_core::NotificationCapture;
+        use peppy_client_core::networks::payload::{
+            NetworkAccountStatus, NetworkConversation, NetworkConversationKind, NetworkDirection,
+            NetworkMessage, NetworkPlaceholder, network_conversation_id, network_message_id,
+        };
+        use peppy_client_core::NetworkSeed;
+
+        let root = tempfile::tempdir().unwrap();
+        let vault = VaultId::new();
+        let device = DeviceId::new();
+        let connector = DeviceId::new();
+        let mut core = BrowserCore::new(root.path().to_path_buf());
+        open(&mut core, vault, device, [7; 32]);
+        let profile = KeyProfile::new(vault.0, 1).unwrap();
+        let header = create_vault_check_header(
+            &derive_root_key("passphrase", &profile).unwrap(),
+            profile.clone(),
+        )
+        .unwrap();
+        value(&core.dispatch(
+            &json!({"command":"unlock","args":{"profile":profile,"header":header,"passphrase":"passphrase"}}).to_string(),
+        ));
+
+        let client = core.client().unwrap();
+        let carrier_a = client
+            .capture_incoming(IncomingSms {
+                conversation_id: None,
+                sender_address: "+15555550111".into(),
+                body: "alpha".into(),
+                provider_message_id: Some("conv-only-alpha".into()),
+                imported: false,
+            })
+            .unwrap()
+            .conversation_id;
+        let carrier_b = client
+            .capture_incoming(IncomingSms {
+                conversation_id: None,
+                sender_address: "+15555550222".into(),
+                body: "bravo".into(),
+                provider_message_id: Some("conv-only-bravo".into()),
+                imported: false,
+            })
+            .unwrap()
+            .conversation_id;
+        client
+            .set_conversation_pinned(carrier_a, true)
+            .unwrap();
+        let reply_draft = client.create_compose_draft(Some(carrier_a)).unwrap();
+        client
+            .save_compose_draft(
+                reply_draft.draft_id,
+                reply_draft.revision,
+                ComposeDraftUpdate {
+                    group_name: None,
+                    text: "replying to alpha".into(),
+                    recipients: Vec::new(),
+                    attachment_ids: Vec::new(),
+                    route: None,
+                },
+            )
+            .unwrap();
+        let standalone_draft = client.create_compose_draft(None).unwrap();
+        let standalone_draft = client
+            .save_compose_draft(
+                standalone_draft.draft_id,
+                standalone_draft.revision,
+                ComposeDraftUpdate {
+                    group_name: None,
+                    text: "brand new thread".into(),
+                    recipients: vec!["+15555550999".into()],
+                    attachment_ids: Vec::new(),
+                    route: None,
+                },
+            )
+            .unwrap();
+
+        // Seed a network conversation and account state.
+        let net_conv = NetworkConversation {
+            conversation_id: network_conversation_id("whatsapp", "acct-1", "chat-conv-only"),
+            network: "whatsapp".into(),
+            account_id: "acct-1".into(),
+            remote_ref: "chat-conv-only".into(),
+            kind: NetworkConversationKind::Direct,
+            title: "Alice WA".into(),
+            participants: Vec::new(),
+            ephemeral_timer_s: None,
+            updated_at_ms: 50,
+        };
+        {
+            let mut seed =
+                NetworkSeed::register(client, connector, vec!["whatsapp".into()]).unwrap();
+            seed.conversation(net_conv.clone()).unwrap();
+            seed.message(NetworkMessage {
+                message_id: network_message_id("whatsapp", "acct-1", "chat-conv-only", "m1"),
+                conversation_id: net_conv.conversation_id,
+                conversation_ref: net_conv.remote_ref.clone(),
+                network: "whatsapp".into(),
+                account_id: "acct-1".into(),
+                remote_id: "m1".into(),
+                request_id: None,
+                direction: NetworkDirection::Incoming,
+                sender_ref: "alice".into(),
+                sender_name: Some("Alice WA".into()),
+                body: "hello over network".into(),
+                reply_to_remote_id: None,
+                sent_at_ms: 50,
+                attachments: Vec::new(),
+                placeholder: NetworkPlaceholder::None,
+                imported: false,
+            })
+            .unwrap();
+        }
+        {
+            let db = rusqlite::Connection::open(root.path().join("client.db")).unwrap();
+            db.execute_batch(
+                "PRAGMA key = \"x'0707070707070707070707070707070707070707070707070707070707070707'\";",
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO network_accounts(network,account_id,producer_device_id,display_name,state,observed_at_ms,producer_sequence,authorized_by_cursor) VALUES('whatsapp','acct-1',?,'Primary WA','connected',50,1,1)",
+                [connector.to_string()],
+            )
+            .unwrap();
+        }
+        let _ = NetworkAccountStatus::Connected;
+
+        // Seed a mirrored notification + muted app filter so full snapshot has non-empty notices.
+        client
+            .capture_notification(NotificationCapture {
+                notification_key: "n-1".into(),
+                instance: "inst-1".into(),
+                package_name: "dev.fixture".into(),
+                app_name: "Fixture".into(),
+                title: "Notice title".into(),
+                text: "Notice text".into(),
+                category: None,
+                posted_at: 100,
+                dismissible: true,
+                app_icon_png_base64: None,
+                mark_read_supported: false,
+            })
+            .unwrap();
+        client
+            .set_app_muted(&device.to_string(), "dev.fixture", "Fixture", true)
+            .unwrap();
+
+        // Check `is_network_conversation` O(1) helper directly.
+        assert!(is_network_conversation(client, &net_conv.conversation_id.to_string()).unwrap());
+        assert!(!is_network_conversation(client, &carrier_a.to_string()).unwrap());
+        assert!(!is_network_conversation(client, &standalone_draft.conversation_id.to_string()).unwrap());
+        assert!(!is_network_conversation(client, "not-a-uuid").unwrap());
+
+        // Reject invalid `conversationOnly` types and missing/invalid `conversationId` when `conversationOnly: true`.
+        for bad_args in [
+            json!({"conversationId": carrier_a, "conversationOnly": "true"}),
+            json!({"conversationOnly": true}),
+            json!({"conversationId": "not-a-uuid", "conversationOnly": true}),
+        ] {
+            let err: Value = serde_json::from_str(
+                &core.dispatch(&json!({"command":"snapshot","args":bad_args}).to_string()),
+            )
+            .unwrap();
+            assert_eq!(err["ok"], false, "{err}");
+            assert_eq!(err["error"]["code"], "invalid-request", "{err}");
+        }
+
+        // Parity check for carrier_a, net_conv, and standalone_draft between full snapshot and conversationOnly: true.
+        for target_id in [
+            carrier_a,
+            carrier_b,
+            net_conv.conversation_id,
+            standalone_draft.conversation_id,
+        ] {
+            let full = value(&core.dispatch(
+                &json!({"command":"snapshot","args":{"conversationId":target_id}}).to_string(),
+            ));
+            assert!(full["conversations"].as_array().unwrap().len() >= 4);
+            assert!(!full["appFilters"].as_array().unwrap().is_empty());
+
+            let single = value(&core.dispatch(
+                &json!({"command":"snapshot","args":{"conversationId":target_id,"conversationOnly":true}}).to_string(),
+            ));
+            let single_rows = single["conversations"].as_array().unwrap();
+            assert_eq!(single_rows.len(), 1, "conversationOnly must project 1 row");
+            let expected_row = full["conversations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == target_id.to_string())
+                .unwrap();
+            assert_eq!(&single_rows[0], expected_row);
+            assert_eq!(single["activeConversationId"], full["activeConversationId"]);
+            assert_eq!(single["draft"], full["draft"]);
+            assert_eq!(single["encryption"], full["encryption"]);
+            assert_eq!(single["connection"], full["connection"]);
+            assert_eq!(single["rcsStatus"], full["rcsStatus"]);
+            assert_eq!(single["notifications"], json!([]));
+            assert_eq!(single["appFilters"], json!([]));
+            assert_eq!(single["notificationDismissalBlocks"], json!([]));
+        }
+
+        // Redirects: merged carrier conversation, draft ghost merged into carrier, draft-to-draft redirect, and missing conversation.
+        let merged_source = ConversationId::new();
+        let ghost_draft = core
+            .client()
+            .unwrap()
+            .create_compose_draft(None)
+            .unwrap()
+            .conversation_id;
+        let redirected_draft_source = ConversationId::new();
+        let dangling_source = ConversationId::new();
+        {
+            let db = rusqlite::Connection::open(root.path().join("client.db")).unwrap();
+            db.execute_batch(
+                "PRAGMA key = \"x'0707070707070707070707070707070707070707070707070707070707070707'\";",
+            )
+            .unwrap();
+            for (from, to) in [
+                (merged_source, carrier_a),
+                (ghost_draft, carrier_a),
+                (redirected_draft_source, standalone_draft.conversation_id),
+                (dangling_source, ConversationId::new()),
+            ] {
+                db.execute(
+                    "INSERT INTO conversation_merges(source_id, target_id) VALUES(?, ?)",
+                    rusqlite::params![from.to_string(), to.to_string()],
+                )
+                .unwrap();
+            }
+        }
+
+        for (from, expected_to) in [
+            (merged_source, carrier_a),
+            (ghost_draft, carrier_a),
+            (redirected_draft_source, standalone_draft.conversation_id),
+        ] {
+            let redirected = value(&core.dispatch(
+                &json!({"command":"snapshot","args":{"conversationId":from,"conversationOnly":true}}).to_string(),
+            ));
+            assert_eq!(redirected["conversations"].as_array().unwrap().len(), 1);
+            assert_eq!(redirected["conversations"][0]["id"], expected_to.to_string());
+            assert_eq!(redirected["activeConversationId"], expected_to.to_string());
+            assert_eq!(
+                redirected["requestedRedirect"],
+                json!({"from": from.to_string(), "to": expected_to.to_string()})
+            );
+        }
+
+        for missing_id in [ConversationId::new(), dangling_source] {
+            let not_found: Value = serde_json::from_str(&core.dispatch(
+                &json!({"command":"snapshot","args":{"conversationId":missing_id,"conversationOnly":true}}).to_string(),
+            ))
+            .unwrap();
+            assert_eq!(not_found["ok"], false, "{not_found}");
+            assert_eq!(not_found["error"]["code"], "not-found", "{not_found}");
+        }
+    }
+
+    #[test]
+    fn snapshot_falls_back_to_latest_page_when_history_from_message_id_anchor_is_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let vault = VaultId::new();
+        let device = DeviceId::new();
+        let mut core = BrowserCore::new(root.path().to_path_buf());
+        open(&mut core, vault, device, [7; 32]);
+        let profile = KeyProfile::new(vault.0, 1).unwrap();
+        let header = create_vault_check_header(
+            &derive_root_key("passphrase", &profile).unwrap(),
+            profile.clone(),
+        )
+        .unwrap();
+        value(&core.dispatch(
+            &json!({"command":"unlock","args":{"profile":profile,"header":header,"passphrase":"passphrase"}}).to_string(),
+        ));
+
+        let client = core.client().unwrap();
+        let conversation = client
+            .capture_incoming(IncomingSms {
+                conversation_id: None,
+                sender_address: "+15555550333".into(),
+                body: "msg-0".into(),
+                provider_message_id: Some("anchor-fallback-0".into()),
+                imported: false,
+            })
+            .unwrap()
+            .conversation_id;
+        for index in 1..55 {
+            client
+                .capture_incoming(IncomingSms {
+                    conversation_id: Some(conversation),
+                    sender_address: "+15555550333".into(),
+                    body: format!("msg-{index}"),
+                    provider_message_id: Some(format!("anchor-fallback-{index}")),
+                    imported: false,
+                })
+                .unwrap();
+        }
+        let stale_anchor = MessageId::new();
+
+        for conversation_only in [false, true] {
+            let snapshot = value(&core.dispatch(
+                &json!({
+                    "command": "snapshot",
+                    "args": {
+                        "conversationId": conversation,
+                        "historyFromMessageId": stale_anchor,
+                        "conversationOnly": conversation_only,
+                    }
+                })
+                .to_string(),
+            ));
+            let row = snapshot["conversations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == conversation.to_string())
+                .unwrap();
+            let messages = row["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), HISTORY_PAGE_SIZE);
+            assert_eq!(row["hasOlderMessages"], true);
+            assert_eq!(messages.last().unwrap()["body"], "msg-54");
+        }
     }
 }

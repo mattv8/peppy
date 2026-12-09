@@ -2,7 +2,7 @@ import type {
   AppLockStatus, AttachmentView, BridgeError, ComputerClaimantView, ContactBookView, ContactEditOutcome,
   ContactEditRequestInput, ContactEditStatus, ContactScanStatus, ContactSyncStatus, ContactView,
   DesktopBridge, DesktopSnapshot, DeviceRosterView, Draft, DraftInput, HistoryPage,
-  HistorySearchAttemptInput, HistorySearchSnapshot, LocalSearchPage, LocalSearchRequest, MaximizeButtonRegion, MediaCursor, MediaOpen, MediaPage, MessageWindow,
+  HistorySearchAttemptInput, HistorySearchSnapshot, LoadStateOptions, LocalSearchPage, LocalSearchRequest, MaximizeButtonRegion, MediaCursor, MediaOpen, MediaPage, MessageWindow,
   MessageWindowRequest, NotificationCheck, NotificationDismissResult, NotificationPreferences, NotificationTarget, OneTimeCodeTarget, PublicCopy,
   ContactNameCandidates, RecipientSuggestion, RestorableContact, SearchIndexProgress, SendDraftInput, SendResultView, StartHistorySearchInput,
   BillingSummaryView, HostedSignInProvider, PurchaseOptions, StartupStatus, StoreProduct,
@@ -509,11 +509,12 @@ export class BrowserBridge implements DesktopBridge {
     }
     this.stop("disconnected");
   }
-  public load_state(conversationId?: string, historyFromMessageId?: string, options?: { metadataOnly?: boolean }): Promise<DesktopSnapshot> {
+  public load_state(conversationId?: string, historyFromMessageId?: string, options?: LoadStateOptions): Promise<DesktopSnapshot> {
     return this.call<DesktopSnapshot>("load_state", {
       ...(conversationId ? { conversationId } : {}),
       ...(historyFromMessageId ? { historyFromMessageId } : {}),
       ...(options?.metadataOnly === undefined ? {} : { metadataOnly: options.metadataOnly }),
+      ...(options?.conversationOnly === undefined ? {} : { conversationOnly: options.conversationOnly }),
     }).then(normalizeGroupSnapshot).then(snapshot => {
       for (const conversation of snapshot.conversations ?? []) {
         if (conversation.source !== undefined) this.networkConversationIds.add(conversation.id);
