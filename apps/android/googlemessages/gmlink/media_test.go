@@ -597,8 +597,8 @@ func TestDownloadRcsMediaFullSizeUpgradeViaLiveEvent(t *testing.T) {
 	actionID := "action-1"
 
 	for _, tc := range []struct {
-		name            string
-		incomingAction  string
+		name           string
+		incomingAction string
 	}{
 		{"matching action id", actionID},
 		{"empty action id fallback", ""},

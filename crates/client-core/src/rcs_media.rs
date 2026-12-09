@@ -914,7 +914,10 @@ pub(crate) fn has_pending_caption(conn: &Connection, command_id: CommandId) -> R
     Ok(next_attachment(conn, command_id)?.is_none() && has_accepted_attachment(conn, command_id)?)
 }
 
-pub(crate) fn require_pending_caption(conn: &Connection, command_id: CommandId) -> Result<(), Error> {
+pub(crate) fn require_pending_caption(
+    conn: &Connection,
+    command_id: CommandId,
+) -> Result<(), Error> {
     if has_pending_caption(conn, command_id)? {
         Ok(())
     } else {
@@ -939,8 +942,8 @@ pub(crate) fn issue_caption_permit(
     now_ms: i64,
 ) -> Result<String, Error> {
     require_pending_caption(tx, command_id)?;
-    let row = caption_row(tx, command_id)?
-        .ok_or(Error::InvalidRequest("RCS media caption not found"))?;
+    let row =
+        caption_row(tx, command_id)?.ok_or(Error::InvalidRequest("RCS media caption not found"))?;
     let changed = tx.execute(
         "UPDATE rcs_media_caption_ledger SET state='permit_issued',permit_at_ms=?,google_conversation_id=? WHERE command_id=? AND state='pending'",
         params![now_ms, google_conversation_id, command_id.to_string()],
@@ -955,12 +958,17 @@ pub(crate) fn record_caption_commit(
     tx: &Transaction<'_>,
     command_id: CommandId,
 ) -> Result<(), Error> {
-    let row = caption_row(tx, command_id)?
-        .ok_or(Error::InvalidRequest("RCS media caption not found"))?;
+    let row =
+        caption_row(tx, command_id)?.ok_or(Error::InvalidRequest("RCS media caption not found"))?;
     if row.state != CaptionState::PermitIssued {
         return Err(Error::InvalidRequest("RCS media caption state"));
     }
-    set_caption_state(tx, command_id, CaptionState::PermitIssued, CaptionState::Committed)
+    set_caption_state(
+        tx,
+        command_id,
+        CaptionState::PermitIssued,
+        CaptionState::Committed,
+    )
 }
 
 pub(crate) fn record_caption_outcome(
@@ -975,8 +983,8 @@ pub(crate) fn record_caption_outcome(
     if code.is_empty() {
         return Err(Error::InvalidRequest("RCS media caption outcome"));
     }
-    let row = caption_row(tx, command_id)?
-        .ok_or(Error::InvalidRequest("RCS media caption not found"))?;
+    let row =
+        caption_row(tx, command_id)?.ok_or(Error::InvalidRequest("RCS media caption not found"))?;
     match (row.state, code) {
         (CaptionState::Accepted, _) | (CaptionState::OutcomeUnknown, _) => {
             Ok(CaptionOutcomeReport {
@@ -992,7 +1000,12 @@ pub(crate) fn record_caption_outcome(
         }),
         (CaptionState::Refused, _) => Err(Error::InvalidRequest("RCS media caption state")),
         (CaptionState::Committed, "ok") => {
-            set_caption_state(tx, command_id, CaptionState::Committed, CaptionState::Accepted)?;
+            set_caption_state(
+                tx,
+                command_id,
+                CaptionState::Committed,
+                CaptionState::Accepted,
+            )?;
             let permit_at_ms = row.permit_at_ms.ok_or(Error::Database)?;
             Ok(CaptionOutcomeReport {
                 set_confirmation_at_ms: Some(permit_at_ms),
@@ -1017,7 +1030,12 @@ pub(crate) fn record_caption_outcome(
             Err(Error::InvalidRequest("RCS media caption outcome"))
         }
         (CaptionState::PermitIssued, "members_changed" | "rejected") => {
-            set_caption_state(tx, command_id, CaptionState::PermitIssued, CaptionState::Refused)?;
+            set_caption_state(
+                tx,
+                command_id,
+                CaptionState::PermitIssued,
+                CaptionState::Refused,
+            )?;
             Ok(CaptionOutcomeReport {
                 set_confirmation_at_ms: None,
                 clear_confirmation: true,
@@ -2805,67 +2823,49 @@ pub(crate) fn record_receive_manifest(
             params![message_id.to_string(), i64::from(item.original_index), source_gateway_id.to_string(), item.media_ref.as_bytes(), item.media_type, item.display_name, to_i64(item.plaintext_bytes)?],
         )?;
         if changed == 0 {
-            let (
-                existing_gateway,
-                existing_state,
-                prepared_attachment_id,
-                admission_token,
-                existing_media_ref,
-                existing_media_type,
-                existing_display_name,
-                existing_plaintext_bytes,
-            ): (
-                String,
-                String,
-                Option<String>,
-                Option<String>,
-                Vec<u8>,
-                String,
-                String,
-                i64,
-            ) = tx.query_row(
+            let existing = tx.query_row(
                 "SELECT l.source_gateway_id, r.state, l.prepared_attachment_id, l.admission_token, l.media_ref, l.media_type, l.display_name, l.plaintext_bytes \
                  FROM rcs_media_receive_local l \
                  JOIN rcs_media_receive r USING(message_id, attachment_index) \
                  WHERE l.message_id=? AND l.attachment_index=?",
                 params![message_id.to_string(), i64::from(item.original_index)],
                 |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                        row.get(6)?,
-                        row.get(7)?,
-                    ))
+                    Ok(ExistingReceiveSlot {
+                        gateway: row.get(0)?,
+                        state: row.get(1)?,
+                        prepared_attachment_id: row.get(2)?,
+                        admission_token: row.get(3)?,
+                        media_ref: row.get(4)?,
+                        media_type: row.get(5)?,
+                        display_name: row.get(6)?,
+                        plaintext_bytes: row.get(7)?,
+                    })
                 },
             )?;
-            if existing_gateway != source_gateway_id.to_string() {
+            if existing.gateway != source_gateway_id.to_string() {
                 return Err(Error::Conflict);
             }
-            if existing_state == RcsMediaSyncState::Stored.code()
-                || prepared_attachment_id.is_some()
-                || admission_token.is_some()
+            if existing.state == RcsMediaSyncState::Stored.code()
+                || existing.prepared_attachment_id.is_some()
+                || existing.admission_token.is_some()
             {
                 continue;
             }
             let item_bytes = to_i64(item.plaintext_bytes)?;
-            if existing_media_ref.as_slice() == item.media_ref.as_bytes()
-                && existing_media_type == item.media_type
-                && existing_display_name == item.display_name
-                && existing_plaintext_bytes == item_bytes
+            if existing.media_ref.as_slice() == item.media_ref.as_bytes()
+                && existing.media_type == item.media_type
+                && existing.display_name == item.display_name
+                && existing.plaintext_bytes == item_bytes
             {
                 continue;
             }
             if !item.too_large
                 && !item.media_ref.is_empty()
-                && existing_media_ref.as_slice() != item.media_ref.as_bytes()
+                && existing.media_ref.as_slice() != item.media_ref.as_bytes()
             {
-                let existing_is_thumbnail = is_thumbnail_only_media_ref(&existing_media_ref);
+                let existing_is_thumbnail = is_thumbnail_only_media_ref(&existing.media_ref);
                 let incoming_is_thumbnail = is_thumbnail_only_media_ref(item.media_ref.as_bytes());
-                if !existing_media_ref.is_empty() && !existing_is_thumbnail && incoming_is_thumbnail
+                if !existing.media_ref.is_empty() && !existing_is_thumbnail && incoming_is_thumbnail
                 {
                     continue;
                 }
@@ -2877,7 +2877,7 @@ pub(crate) fn record_receive_manifest(
                         i64::from(item.original_index)
                     ],
                 )?;
-                if existing_state == RcsMediaSyncState::Failed.code() {
+                if existing.state == RcsMediaSyncState::Failed.code() {
                     tx.execute(
                         "UPDATE rcs_media_receive SET state=? WHERE message_id=? AND attachment_index=? AND state='failed'",
                         params![
@@ -2894,6 +2894,17 @@ pub(crate) fn record_receive_manifest(
         enqueue_state_checkpoint(tx, ctx, message_id, item.original_index)?;
     }
     Ok(())
+}
+
+struct ExistingReceiveSlot {
+    gateway: String,
+    state: String,
+    prepared_attachment_id: Option<String>,
+    admission_token: Option<String>,
+    media_ref: Vec<u8>,
+    media_type: String,
+    display_name: String,
+    plaintext_bytes: i64,
 }
 
 #[derive(Deserialize)]
@@ -5056,7 +5067,10 @@ mod tests {
             let mut conn = ledger();
             let command = CommandId::new();
             let plan = plan_expansion("cap", &[AttachmentId::new(), AttachmentId::new()]).unwrap();
-            step(&mut conn, |tx| materialize_with_caption(tx, command, &plan, true)).unwrap();
+            step(&mut conn, |tx| {
+                materialize_with_caption(tx, command, &plan, true)
+            })
+            .unwrap();
             drive_to_reference_ready(&mut conn, command, 0, 1_000);
             step(&mut conn, |tx| issue_permit(tx, command, 0, 1_100)).unwrap();
             step(&mut conn, |tx| record_commit(tx, command, 0)).unwrap();
@@ -5079,7 +5093,10 @@ mod tests {
             let mut conn = ledger();
             let command = CommandId::new();
             let plan = plan_expansion("cap", &[AttachmentId::new()]).unwrap();
-            step(&mut conn, |tx| materialize_with_caption(tx, command, &plan, true)).unwrap();
+            step(&mut conn, |tx| {
+                materialize_with_caption(tx, command, &plan, true)
+            })
+            .unwrap();
             step(&mut conn, |tx| mark_uploading(tx, command, 0)).unwrap();
             step(&mut conn, |tx| record_outcome(tx, command, 0, code)).unwrap();
             assert_eq!(
@@ -5094,7 +5111,10 @@ mod tests {
             let mut conn = ledger();
             let command = CommandId::new();
             let plan = plan_expansion("cap", &[AttachmentId::new()]).unwrap();
-            step(&mut conn, |tx| materialize_with_caption(tx, command, &plan, true)).unwrap();
+            step(&mut conn, |tx| {
+                materialize_with_caption(tx, command, &plan, true)
+            })
+            .unwrap();
             for _ in 0..MAX_PRE_PERMIT_UPLOAD_FAILURES {
                 step(&mut conn, |tx| mark_uploading(tx, command, 0)).unwrap();
                 step(&mut conn, |tx| record_outcome(tx, command, 0, "busy")).unwrap();
@@ -5111,7 +5131,10 @@ mod tests {
             let mut conn = ledger();
             let command = CommandId::new();
             let plan = plan_expansion("cap", &[AttachmentId::new()]).unwrap();
-            step(&mut conn, |tx| materialize_with_caption(tx, command, &plan, true)).unwrap();
+            step(&mut conn, |tx| {
+                materialize_with_caption(tx, command, &plan, true)
+            })
+            .unwrap();
             drive_to_reference_ready(&mut conn, command, 0, 1_000);
             step(&mut conn, |tx| issue_permit(tx, command, 0, 1_100)).unwrap();
             step(&mut conn, |tx| record_commit(tx, command, 0)).unwrap();
@@ -5130,7 +5153,10 @@ mod tests {
         let make = |conn: &mut Connection| {
             let command = CommandId::new();
             let plan = plan_expansion("cap", &[AttachmentId::new()]).unwrap();
-            step(conn, |tx| materialize_with_caption(tx, command, &plan, true)).unwrap();
+            step(conn, |tx| {
+                materialize_with_caption(tx, command, &plan, true)
+            })
+            .unwrap();
             command
         };
         let cmd_permit = make(&mut conn);
@@ -5160,11 +5186,17 @@ mod tests {
         );
         assert_eq!(state_of(&conn, cmd_zero_accepted, 0), "outcome_unknown");
         assert_eq!(
-            caption_row(&conn, cmd_zero_accepted).unwrap().unwrap().state,
+            caption_row(&conn, cmd_zero_accepted)
+                .unwrap()
+                .unwrap()
+                .state,
             CaptionState::Refused
         );
         assert_eq!(
-            caption_row(&conn, cmd_with_accepted).unwrap().unwrap().state,
+            caption_row(&conn, cmd_with_accepted)
+                .unwrap()
+                .unwrap()
+                .state,
             CaptionState::Pending
         );
         assert_eq!(state_of(&conn, cmd_uploading, 0), "pending");
@@ -5181,7 +5213,10 @@ mod tests {
             let mut conn = ledger();
             let command = CommandId::new();
             let plan = plan_expansion("cap", &[AttachmentId::new()]).unwrap();
-            step(&mut conn, |tx| materialize_with_caption(tx, command, &plan, true)).unwrap();
+            step(&mut conn, |tx| {
+                materialize_with_caption(tx, command, &plan, true)
+            })
+            .unwrap();
             conn.execute(
                 "UPDATE rcs_media_send_ledger SET state='accepted' WHERE command_id=?",
                 [command.to_string()],
@@ -5194,12 +5229,16 @@ mod tests {
             assert_eq!(caption_for_tmp_id(&conn, &tmp).unwrap(), Some(command));
             // ok before commit is rejected.
             assert_eq!(
-                step(&mut conn, |tx| record_caption_outcome(tx, command, "ok", 5_100)),
+                step(&mut conn, |tx| record_caption_outcome(
+                    tx, command, "ok", 5_100
+                )),
                 Err(Error::InvalidRequest("RCS media caption outcome"))
             );
             step(&mut conn, |tx| record_caption_commit(tx, command)).unwrap();
-            let report =
-                step(&mut conn, |tx| record_caption_outcome(tx, command, "ok", 5_200)).unwrap();
+            let report = step(&mut conn, |tx| {
+                record_caption_outcome(tx, command, "ok", 5_200)
+            })
+            .unwrap();
             assert_eq!(
                 report,
                 CaptionOutcomeReport {
@@ -5213,8 +5252,10 @@ mod tests {
                 CaptionState::Accepted
             );
             // Duplicate ok is idempotent and does not rewrite confirmation.
-            let dup =
-                step(&mut conn, |tx| record_caption_outcome(tx, command, "ok", 5_300)).unwrap();
+            let dup = step(&mut conn, |tx| {
+                record_caption_outcome(tx, command, "ok", 5_300)
+            })
+            .unwrap();
             assert_eq!(dup.set_confirmation_at_ms, None);
         }
 
@@ -5223,7 +5264,10 @@ mod tests {
             let mut conn = ledger();
             let command = CommandId::new();
             let plan = plan_expansion("cap", &[AttachmentId::new()]).unwrap();
-            step(&mut conn, |tx| materialize_with_caption(tx, command, &plan, true)).unwrap();
+            step(&mut conn, |tx| {
+                materialize_with_caption(tx, command, &plan, true)
+            })
+            .unwrap();
             conn.execute(
                 "UPDATE rcs_media_send_ledger SET state='accepted' WHERE command_id=?",
                 [command.to_string()],
@@ -5233,8 +5277,10 @@ mod tests {
                 issue_caption_permit(tx, command, "g-conv", 5_000)
             })
             .unwrap();
-            let report =
-                step(&mut conn, |tx| record_caption_outcome(tx, command, code, 5_100)).unwrap();
+            let report = step(&mut conn, |tx| {
+                record_caption_outcome(tx, command, code, 5_100)
+            })
+            .unwrap();
             assert!(report.clear_confirmation);
             assert!(report.emit_message_failed);
             assert_eq!(
@@ -5248,7 +5294,10 @@ mod tests {
             let mut conn = ledger();
             let command = CommandId::new();
             let plan = plan_expansion("cap", &[AttachmentId::new()]).unwrap();
-            step(&mut conn, |tx| materialize_with_caption(tx, command, &plan, true)).unwrap();
+            step(&mut conn, |tx| {
+                materialize_with_caption(tx, command, &plan, true)
+            })
+            .unwrap();
             conn.execute(
                 "UPDATE rcs_media_send_ledger SET state='accepted' WHERE command_id=?",
                 [command.to_string()],
@@ -5287,8 +5336,13 @@ mod tests {
         insert_message(conn, &message).unwrap();
         record_command(conn, command, message.record.message_id, device).unwrap();
         let tx = conn.transaction().unwrap();
-        materialize_with_caption(&tx, command, &plan_expansion("cap", &[attachment]).unwrap(), true)
-            .unwrap();
+        materialize_with_caption(
+            &tx,
+            command,
+            &plan_expansion("cap", &[attachment]).unwrap(),
+            true,
+        )
+        .unwrap();
         tx.execute(
             "UPDATE rcs_media_send_ledger SET state='accepted' WHERE command_id=?",
             [command.to_string()],
@@ -5455,7 +5509,7 @@ mod tests {
 
     #[test]
     fn record_receive_manifest_upgrades_unheld_media_ref_keeps_metadata_and_enforces_gateway_conflict()
-    {
+     {
         let (_dir, client, device) = client();
         let message = rcs_message(device, Direction::Incoming);
         let message_id = message.record.message_id;
@@ -5483,8 +5537,15 @@ mod tests {
         // 1. Initial manifest writes Downloading row and one checkpoint.
         {
             let tx = conn.transaction().unwrap();
-            record_receive_manifest(&tx, message_id, device, std::slice::from_ref(&thumb), false, &ctx)
-                .unwrap();
+            record_receive_manifest(
+                &tx,
+                message_id,
+                device,
+                std::slice::from_ref(&thumb),
+                false,
+                &ctx,
+            )
+            .unwrap();
             tx.commit().unwrap();
         }
         let outbox_count = |conn: &Connection| -> i64 {
@@ -5496,8 +5557,15 @@ mod tests {
         // 2. Exact match replay is a benign no-op (no duplicate checkpoint).
         {
             let tx = conn.transaction().unwrap();
-            record_receive_manifest(&tx, message_id, device, std::slice::from_ref(&thumb), false, &ctx)
-                .unwrap();
+            record_receive_manifest(
+                &tx,
+                message_id,
+                device,
+                std::slice::from_ref(&thumb),
+                false,
+                &ctx,
+            )
+            .unwrap();
             tx.commit().unwrap();
         }
         assert_eq!(outbox_count(conn), 1);
@@ -5521,8 +5589,15 @@ mod tests {
         // 4. Unheld Downloading slot upgrades media_ref ONLY and preserves rcs_media_receive metadata.
         {
             let tx = conn.transaction().unwrap();
-            record_receive_manifest(&tx, message_id, device, std::slice::from_ref(&full), false, &ctx)
-                .unwrap();
+            record_receive_manifest(
+                &tx,
+                message_id,
+                device,
+                std::slice::from_ref(&full),
+                false,
+                &ctx,
+            )
+            .unwrap();
             tx.commit().unwrap();
         }
         let tasks = pending_receive_tasks(conn, device).unwrap();
@@ -5684,8 +5759,15 @@ mod tests {
         // Initial manifest records full-size media_ref.
         {
             let tx = conn.transaction().unwrap();
-            record_receive_manifest(&tx, message_id, device, std::slice::from_ref(&full), false, &ctx)
-                .unwrap();
+            record_receive_manifest(
+                &tx,
+                message_id,
+                device,
+                std::slice::from_ref(&full),
+                false,
+                &ctx,
+            )
+            .unwrap();
             tx.commit().unwrap();
         }
         assert_eq!(
@@ -5740,8 +5822,15 @@ mod tests {
         }
         for replay in [&too_large_empty, &thumb_only] {
             let tx = conn.transaction().unwrap();
-            record_receive_manifest(&tx, message_id, device, std::slice::from_ref(replay), false, &ctx)
-                .unwrap();
+            record_receive_manifest(
+                &tx,
+                message_id,
+                device,
+                std::slice::from_ref(replay),
+                false,
+                &ctx,
+            )
+            .unwrap();
             tx.commit().unwrap();
         }
         assert_eq!(
@@ -5802,7 +5891,10 @@ mod tests {
         client.unlock(&profile, &header, passphrase).unwrap();
         assert!(client.has_pending_rcs_media_caption(command).unwrap());
 
-        assert_eq!(client.expire_rcs_media_confirmations_at(121_000).unwrap(), 1);
+        assert_eq!(
+            client.expire_rcs_media_confirmations_at(121_000).unwrap(),
+            1
+        );
         assert!(!client.has_pending_rcs_media_caption(command).unwrap());
         let store = client.lock().unwrap();
         assert_eq!(

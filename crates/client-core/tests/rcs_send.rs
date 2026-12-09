@@ -3153,7 +3153,7 @@ fn native_media_reply_names_the_target_only_on_its_first_image() {
 
 #[test]
 fn media_with_caption_splits_into_media_then_caption_with_distinct_tmp_ids_echo_and_aggregate_status()
-{
+ {
     let directory = tempfile::TempDir::new().unwrap();
     let vault = Vault::new();
     let sender_config = config(&directory, "split-sender", &vault);
@@ -3279,7 +3279,11 @@ fn media_with_caption_splits_into_media_then_caption_with_distinct_tmp_ids_echo_
     let pending = gateway.pending_rcs_media_commands(1_000).unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].command_id, queued.command_id);
-    assert!(!gateway.has_pending_rcs_media_caption(queued.command_id).unwrap());
+    assert!(
+        !gateway
+            .has_pending_rcs_media_caption(queued.command_id)
+            .unwrap()
+    );
     assert!(
         gateway
             .prepare_native_rcs_media_caption_send(queued.command_id, 1_000)
@@ -3308,7 +3312,10 @@ fn media_with_caption_splits_into_media_then_caption_with_distinct_tmp_ids_echo_
         let projection = gateway
             .begin_native_rcs_send(preparation, &send_observation, 1_000)
             .unwrap();
-        assert_eq!(projection.message_body, "", "attachment {index} is media-only");
+        assert_eq!(
+            projection.message_body, "",
+            "attachment {index} is media-only"
+        );
         assert!(projection.media.is_some());
         assert_eq!(
             projection.reply_to_google_message_id.as_deref(),
@@ -3323,12 +3330,20 @@ fn media_with_caption_splits_into_media_then_caption_with_distinct_tmp_ids_echo_
             .record_rcs_media_outcome(queued.command_id, index, "ok")
             .unwrap();
         if index == 0 {
-            assert!(!gateway.has_pending_rcs_media_caption(queued.command_id).unwrap());
+            assert!(
+                !gateway
+                    .has_pending_rcs_media_caption(queued.command_id)
+                    .unwrap()
+            );
         }
     }
 
     // All attachments accepted -> caption is now eligible and command stays in pending_rcs_media_commands.
-    assert!(gateway.has_pending_rcs_media_caption(queued.command_id).unwrap());
+    assert!(
+        gateway
+            .has_pending_rcs_media_caption(queued.command_id)
+            .unwrap()
+    );
     let pending_for_caption = gateway.pending_rcs_media_commands(1_050).unwrap();
     assert_eq!(pending_for_caption.len(), 1);
     assert_eq!(pending_for_caption[0].command_id, queued.command_id);
@@ -3351,8 +3366,17 @@ fn media_with_caption_splits_into_media_then_caption_with_distinct_tmp_ids_echo_
     gateway
         .record_rcs_media_caption_outcome(queued.command_id, "ok", 1_060)
         .unwrap();
-    assert!(!gateway.has_pending_rcs_media_caption(queued.command_id).unwrap());
-    assert!(gateway.pending_rcs_media_commands(1_060).unwrap().is_empty());
+    assert!(
+        !gateway
+            .has_pending_rcs_media_caption(queued.command_id)
+            .unwrap()
+    );
+    assert!(
+        gateway
+            .pending_rcs_media_commands(1_060)
+            .unwrap()
+            .is_empty()
+    );
 
     // Outgoing echoes for attachments and caption match to the same Peppy message.
     let echo_attachment = |name: &str, media_ref: &str| RcsIncomingAttachment {
@@ -3380,7 +3404,11 @@ fn media_with_caption_splits_into_media_then_caption_with_distinct_tmp_ids_echo_
                         rcs_reported: true,
                         e2ee_reported: Some(true),
                         attachments: vec![echo_attachment(
-                            if index == 0 { "first.png" } else { "second.png" },
+                            if index == 0 {
+                                "first.png"
+                            } else {
+                                "second.png"
+                            },
                             &format!("ref-{index}"),
                         )],
                     },
@@ -3457,7 +3485,12 @@ fn media_with_caption_splits_into_media_then_caption_with_distinct_tmp_ids_echo_
         RcsReceiveOutcome::Duplicate
     );
     // Outgoing command duplicate with attachments must never attach a receive manifest.
-    assert!(gateway.pending_rcs_media_receive_tasks().unwrap().is_empty());
+    assert!(
+        gateway
+            .pending_rcs_media_receive_tasks()
+            .unwrap()
+            .is_empty()
+    );
 
     // Aggregate RcsMessageStatus waits for BOTH attachments AND caption.
     for index in 0..2 {
@@ -3841,9 +3874,7 @@ fn accept_media_slot(
     send_obs: &RcsMappingObservation,
     now_ms: i64,
 ) -> String {
-    gateway
-        .mark_rcs_media_uploading(command_id, index)
-        .unwrap();
+    gateway.mark_rcs_media_uploading(command_id, index).unwrap();
     let reference = serde_json::json!({
         "media_id": format!("media-{index}"),
         "key": format!("{}=", "A".repeat(43)),
@@ -3892,7 +3923,11 @@ fn refused_caption_failed_status_survives_late_attachment_delivered_and_read() {
         );
 
         let att_tmp_id = accept_media_slot(&gateway, queued.command_id, 0, &send_obs, 1_000);
-        assert!(gateway.has_pending_rcs_media_caption(queued.command_id).unwrap());
+        assert!(
+            gateway
+                .has_pending_rcs_media_caption(queued.command_id)
+                .unwrap()
+        );
 
         // Ingest attachment 0 echo.
         assert_eq!(
@@ -3992,7 +4027,11 @@ fn accepted_attachment_failed_echo_transitions_ledger_and_refuses_pending_captio
     ) = setup_media_caption_command(&directory, &vault, "b2-failed-echo", 1, "orphan guard");
 
     let att_tmp_id = accept_media_slot(&gateway, queued.command_id, 0, &send_obs, 1_000);
-    assert!(gateway.has_pending_rcs_media_caption(queued.command_id).unwrap());
+    assert!(
+        gateway
+            .has_pending_rcs_media_caption(queued.command_id)
+            .unwrap()
+    );
 
     assert_eq!(
         gateway
@@ -4090,7 +4129,11 @@ fn retiring_media_command_with_accepted_attachment_refuses_pending_caption_and_e
         ) = setup_media_caption_command(&directory, &vault, "b3-epoch", 1, "epoch caption");
 
         accept_media_slot(&gateway, queued.command_id, 0, &send_obs, 1_000);
-        assert!(gateway.has_pending_rcs_media_caption(queued.command_id).unwrap());
+        assert!(
+            gateway
+                .has_pending_rcs_media_caption(queued.command_id)
+                .unwrap()
+        );
 
         let epoch_two = Vault::epoch(vault.id, 2);
         gateway
@@ -4152,7 +4195,11 @@ fn retiring_media_command_with_accepted_attachment_refuses_pending_caption_and_e
         ) = setup_media_caption_command(&directory, &vault, "b3-revoke", 1, "revoked caption");
 
         accept_media_slot(&gateway, queued.command_id, 0, &send_obs, 1_000);
-        assert!(gateway.has_pending_rcs_media_caption(queued.command_id).unwrap());
+        assert!(
+            gateway
+                .has_pending_rcs_media_caption(queued.command_id)
+                .unwrap()
+        );
 
         let retired = gateway
             .retire_unattempted_commands_from_producers(&[sender_config.device_id])
@@ -4545,7 +4592,12 @@ fn duplicate_incoming_record_with_attachments_against_outgoing_command_creates_n
             .unwrap(),
         RcsReceiveOutcome::Duplicate
     );
-    assert!(gateway.pending_rcs_media_receive_tasks().unwrap().is_empty());
+    assert!(
+        gateway
+            .pending_rcs_media_receive_tasks()
+            .unwrap()
+            .is_empty()
+    );
     let receive_rows: i64 = encrypted_connection(&gateway_config)
         .query_row(
             "SELECT COUNT(*) FROM rcs_media_receive WHERE message_id=?",
