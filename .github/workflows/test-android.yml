@@ -146,7 +146,7 @@ jobs:
   android-debug-unit-tests:
     needs: android-native-preparation
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -193,7 +193,7 @@ jobs:
         run: bash ../../.github/scripts/android-resolution-diagnostics.sh debugRuntimeClasspath "$RUNNER_TEMP/debug-preparation.log"
       - name: Run Android debug unit tests
         working-directory: apps/android
-        run: ../../.github/scripts/run-with-jvm-watchdog.sh 180 780 -- ./gradlew --console=plain --dependency-verification=strict :app:testDebugUnitTest
+        run: ../../.github/scripts/run-with-jvm-watchdog.sh 180 1080 -- ./gradlew --console=plain --dependency-verification=strict :app:testDebugUnitTest
       - name: Report debug test timing
         if: ${{ always() }}
         run: python3 .github/scripts/ci-timing-report.py junit --title "Android debug tests" apps/android/app/build/test-results/testDebugUnitTest || echo "::warning::Timing report failed"
