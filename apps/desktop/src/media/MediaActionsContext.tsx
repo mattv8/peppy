@@ -5,7 +5,8 @@ import { errorCode } from "../bridge/bridgeErrors";
 import type { GalleryAttachment } from "./grouping";
 import { retryTarget } from "./mediaState";
 import { MediaPendingError, originalAsPng, writeImageToClipboard } from "./clipboard";
-import { createPreviewHydrator, type HydratePreview, type HydrationOutcome } from "./previewHydration";
+import { createPreviewHydrator, type HydratedPreview, type HydratePreview, type HydrationOutcome } from "./previewHydration";
+import { HydratedPreviewCache } from "../conversations/conversationCache";
 import { expiryText } from "./publicCopyExpiry";
 import "./media-actions.css";
 
@@ -26,6 +27,8 @@ export type MediaActionsProviderProps = {
   /** Native clipboard export by original attachment ID; when present it replaces the browser clipboard path. */
   copyNativeImage?(attachmentId: string): Promise<void>;
   hydrateMediaPreview?: HydratePreview;
+  /** Session-scoped hydrated preview cache owned by `App`; falls back to a provider-scoped cache when omitted. */
+  previewCache?: HydratedPreviewCache;
   children: ReactNode;
 };
 
@@ -45,6 +48,8 @@ export type MediaActions = {
   requestMediaSync?(attachmentIds: string[]): Promise<void>;
   /** Classified outcome: `busy` is retryable; `terminal` and `settled` without a preview are not. */
   hydratePreview?(messageId: string, attachmentId: string, signal?: AbortSignal): Promise<HydrationOutcome>;
+  getCachedPreview?(messageId: string, attachmentId: string): HydratedPreview | undefined;
+  setCachedPreview?(preview: HydratedPreview): void;
   /** Native Copy also runs for pending originals: it demands the download and reports that it is pending. */
   nativeCopy: boolean;
 };
@@ -88,6 +93,21 @@ export function MediaActionsProvider(props: MediaActionsProviderProps): JSX.Elem
   const mediaSyncHandler = useRef(props.requestMediaSync);
   mediaSyncHandler.current = props.requestMediaSync;
   const copyingIds = useRef(new Set<string>());
+  const fallbackPreviewCacheRef = useRef<HydratedPreviewCache | null>(null);
+  if (!props.previewCache && !fallbackPreviewCacheRef.current) {
+    const localCache = new HydratedPreviewCache();
+    localCache.syncSession("provider-local");
+    fallbackPreviewCacheRef.current = localCache;
+  }
+  const activePreviewCacheRef = useRef<HydratedPreviewCache>(props.previewCache ?? fallbackPreviewCacheRef.current!);
+  activePreviewCacheRef.current = props.previewCache ?? fallbackPreviewCacheRef.current!;
+  const getCachedPreview = useCallback(
+    (messageId: string, attachmentId: string) => activePreviewCacheRef.current.get(messageId, attachmentId),
+    [],
+  );
+  const setCachedPreview = useCallback((preview: HydratedPreview) => {
+    activePreviewCacheRef.current.set(preview);
+  }, []);
   const hydratePreview = useMemo(() => props.hydrateMediaPreview && createPreviewHydrator(props.hydrateMediaPreview), [props.hydrateMediaPreview]);
   const canCopyImage = Boolean(props.copyNativeImage) || props.canCopyImage;
 
@@ -95,6 +115,7 @@ export function MediaActionsProvider(props: MediaActionsProviderProps): JSX.Elem
     mounted.current = true;
     return () => {
       mounted.current = false;
+      fallbackPreviewCacheRef.current?.clear();
       window.clearTimeout(clearTimer.current);
       if (animationFrame.current !== undefined) cancelAnimationFrame(animationFrame.current);
     };
@@ -232,8 +253,10 @@ export function MediaActionsProvider(props: MediaActionsProviderProps): JSX.Elem
     canRequestMediaSync: Boolean(props.requestMediaSync),
     requestMediaSync: props.requestMediaSync ? requestMediaSync : undefined,
     hydratePreview,
+    getCachedPreview,
+    setCachedPreview,
     nativeCopy: Boolean(props.copyNativeImage),
-  }), [canCopyImage, copyImage, hydratePreview, props.copyNativeImage, props.loadOriginal, props.releaseMedia, props.onPublish, props.publicCopies, props.requestMediaSync, requestDownload, requestMediaSync, retry, save, savingIds, shareLink]);
+  }), [canCopyImage, copyImage, getCachedPreview, hydratePreview, props.copyNativeImage, props.loadOriginal, props.releaseMedia, props.onPublish, props.publicCopies, props.requestMediaSync, requestDownload, requestMediaSync, retry, save, savingIds, setCachedPreview, shareLink]);
 
   const statusNode = <div id="media-action-status" role="status" aria-live="polite" aria-atomic="true" data-tone={status.tone}>{status.text}</div>;
   return <MediaActionsContext.Provider value={actions}>{props.children}{createPortal(statusNode, status.host ?? document.body)}</MediaActionsContext.Provider>;

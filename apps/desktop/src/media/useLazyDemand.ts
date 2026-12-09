@@ -61,6 +61,8 @@ export type PreviewHydrationState = {
 export function usePreviewHydration(ref: RefObject<Element | null>, messageId: string, attachment: GalleryAttachment): PreviewHydrationState {
   const actions = useMediaActions();
   const hydratePreview = actions?.hydratePreview;
+  const getCachedPreview = actions?.getCachedPreview;
+  const setCachedPreview = actions?.setCachedPreview;
   const needed = hydratePreview !== undefined && needsPreviewHydration(attachment);
   const attachmentId = attachment.id;
   const sourceKey = previewSourceKey(attachment);
@@ -74,8 +76,15 @@ export function usePreviewHydration(ref: RefObject<Element | null>, messageId: s
   // Read at settle time: a native answer is validated against the snapshot the tile shows now.
   const latestAttachment = useRef(attachment);
   latestAttachment.current = attachment;
+  const currentRequest = { messageId, attachmentId, sourceKey };
+  const cachedPreview = needed ? getCachedPreview?.(messageId, attachmentId) : undefined;
+  const effectivePreview = isCurrentHydration(hydrated, currentRequest)
+    ? hydrated
+    : isCurrentHydration(cachedPreview, currentRequest)
+      ? cachedPreview
+      : undefined;
   const requestKey = `${messageId}\u0000${attachmentId}\u0000${sourceKey}\u0000${attempt}`;
-  const hasPreview = isCurrentHydration(hydrated, { messageId, attachmentId, sourceKey });
+  const hasPreview = effectivePreview !== undefined;
   const exhausted = !hasPreview && missed !== undefined && missed.messageId === messageId && missed.attachmentId === attachmentId && missed.sourceKey === sourceKey && missed.attempt === attempt;
 
   useEffect(() => {
@@ -110,16 +119,18 @@ export function usePreviewHydration(ref: RefObject<Element | null>, messageId: s
       }
       const candidates = outcome.status === "settled" ? hydratedPreviewCandidates(request, outcome.view) : [];
       const preview = applicableHydration(latestAttachment.current, messageId, candidates);
-      if (preview) setHydrated(preview);
-      else setMissed({ ...request, attempt });
+      if (preview) {
+        setCachedPreview?.(preview);
+        setHydrated(preview);
+      } else setMissed({ ...request, attempt });
     });
     return () => {
       live = false;
       controller.abort();
       window.clearTimeout(retryTimer);
     };
-  }, [attachmentId, attempt, exhausted, hasPreview, hydratePreview, messageId, needed, requestKey, retryTick, sourceKey, visible]);
+  }, [attachmentId, attempt, exhausted, hasPreview, hydratePreview, messageId, needed, requestKey, retryTick, setCachedPreview, sourceKey, visible]);
 
   const retry = useCallback(() => setAttempt((count) => count + 1), []);
-  return { preview: hasPreview ? hydrated : undefined, exhausted, retry };
+  return { preview: effectivePreview, exhausted, retry };
 }

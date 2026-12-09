@@ -3176,7 +3176,7 @@ describe("new-recipient drafts", () => {
 
     fireEvent.change(omni, { target: { value: "+1 202 555 0100" } });
     fireEvent.click(await screen.findByText("Start conversation with (202) 555-0100"));
-    await waitFor(() => expect(bridge.load_state).toHaveBeenLastCalledWith("single"));
+    await waitFor(() => expect(bridge.load_state).toHaveBeenLastCalledWith("single", undefined, { conversationOnly: true }));
     await waitFor(() => expect(document.activeElement).toBe(document.getElementById("composer-textarea")));
 
     host.failSaves = { code: "offline", message: "offline" };
@@ -3588,25 +3588,26 @@ describe("floating conversation actions", () => {
 });
 
 describe("conversation selection", () => {
-  it("keeps an explicit selection refresh when a state refresh is in flight", async () => {
+  it("dispatches an explicit selection load immediately without queueing behind an in-flight state refresh", async () => {
     const inFlight = deferred<DesktopSnapshot>();
-    const trailing = deferred<DesktopSnapshot>();
+    const selectedLoad = deferred<DesktopSnapshot>();
     render(<App />);
     await screen.findByText("Hello from Aurora");
     const callsBeforeRefresh = vi.mocked(bridge.load_state).mock.calls.length;
     vi.mocked(bridge.load_state)
       .mockReturnValueOnce(inFlight.promise)
-      .mockReturnValueOnce(trailing.promise);
+      .mockReturnValueOnce(selectedLoad.promise);
 
     await act(async () => hint?.());
     await waitFor(() => expect(bridge.load_state).toHaveBeenCalledTimes(callsBeforeRefresh + 1));
     fireEvent.click(screen.getByRole("button", { name: /^River/ }));
-    expect(bridge.load_state).toHaveBeenCalledTimes(callsBeforeRefresh + 1);
+    expect(bridge.load_state).toHaveBeenCalledTimes(callsBeforeRefresh + 2);
+    expect(bridge.load_state).toHaveBeenLastCalledWith("river", undefined, { conversationOnly: true });
 
+    await act(async () => selectedLoad.resolve(host.load("river")));
+    await screen.findByText("Hello from River");
     await act(async () => inFlight.resolve(host.load("aurora")));
-    await waitFor(() => expect(bridge.load_state).toHaveBeenCalledTimes(callsBeforeRefresh + 2));
-    expect(bridge.load_state).toHaveBeenLastCalledWith("river");
-    await act(async () => trailing.resolve(host.load("river")));
+    expect(screen.getByText("Hello from River")).toBeInTheDocument();
   });
 
   it("loads the selected conversation's messages and stored draft from the host", async () => {
@@ -3623,7 +3624,7 @@ describe("conversation selection", () => {
     type("aurora text");
     fireEvent.click(screen.getByRole("button", { name: /^River/ }));
     await waitFor(() =>
-      expect(bridge.load_state).toHaveBeenLastCalledWith("river"),
+      expect(bridge.load_state).toHaveBeenLastCalledWith("river", undefined, { conversationOnly: true }),
     );
     expect(await screen.findByText("Hello from River")).toBeInTheDocument();
     expect(screen.queryByText("Hello from Aurora")).not.toBeInTheDocument();
@@ -4941,7 +4942,7 @@ describe("draft durability", () => {
     const riverLoad = deferred<DesktopSnapshot>();
     vi.mocked(bridge.load_state).mockReturnValueOnce(riverLoad.promise);
     fireEvent.click(screen.getByRole("button", { name: /^River/ }));
-    await waitFor(() => expect(bridge.load_state).toHaveBeenCalledWith("river"));
+    await waitFor(() => expect(bridge.load_state).toHaveBeenCalledWith("river", undefined, { conversationOnly: true }));
     await act(async () => sendResult.reject({ code }));
     await act(async () => riverLoad.resolve(host.load("river")));
     expect(await screen.findByText("Hello from River")).toBeInTheDocument();
@@ -5098,7 +5099,7 @@ describe("draft durability", () => {
     expect(bridge.send_draft).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole("button", { name: /^Third/ }));
     await screen.findByText("Hello from Third");
-    await waitFor(() => expect(bridge.load_state).toHaveBeenCalledWith("third"));
+    await waitFor(() => expect(bridge.load_state).toHaveBeenCalledWith("third", undefined, { conversationOnly: true }));
     await act(async () => lifecycle?.({ id: "redirect-offscreen", action: "close" }));
     await waitFor(() => expect(bridge.acknowledge_lifecycle).toHaveBeenCalledWith("redirect-offscreen", false));
     await act(async () => lifecycleFinished?.({ id: "redirect-offscreen", ok: false }));

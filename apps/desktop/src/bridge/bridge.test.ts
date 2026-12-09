@@ -168,25 +168,52 @@ describe("bridge subscriptions", () => {
     expect(eventMock.stop).toHaveBeenCalledOnce();
   });
 
-  it("catches up once after state registration", async () => {
+  it("does not invoke the state listener on initial healthy registration before an event arrives", async () => {
     const listener = vi.fn();
     const dispose = tauriBridge.subscribe(listener);
-    await vi.waitFor(() => expect(listener).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(eventMock.listen).toHaveBeenCalledOnce());
+    await vi.dynamicImportSettled();
+    expect(listener).not.toHaveBeenCalled();
+    eventMock.handler?.({ payload: null });
+    expect(listener).toHaveBeenCalledOnce();
     dispose();
   });
 
-  it("keeps the registration when the catch-up listener throws", async () => {
+  it("keeps the registration when the retry catch-up listener throws", async () => {
     vi.useFakeTimers();
+    eventMock.listen.mockRejectedValueOnce(new Error("listen failed"));
     const listener = vi.fn().mockImplementationOnce(() => { throw new Error("listener failed"); });
     const dispose = tauriBridge.subscribe(listener);
     await vi.dynamicImportSettled();
+    expect(listener).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1000);
     expect(listener).toHaveBeenCalledOnce();
     await vi.advanceTimersByTimeAsync(60_000);
-    expect(eventMock.listen).toHaveBeenCalledOnce();
+    expect(eventMock.listen).toHaveBeenCalledTimes(2);
     eventMock.handler?.({ payload: null });
     expect(listener).toHaveBeenCalledTimes(2);
     dispose();
     expect(eventMock.stop).toHaveBeenCalledOnce();
+  });
+
+  it("forwards conversationOnly and metadataOnly options through tauriBridge.load_state and supports conversationOnly in fixtureBridge", async () => {
+    invokeMock.mockResolvedValueOnce({});
+    await tauriBridge.load_state("conv-aurora", "message-aurora-1", { conversationOnly: true });
+    expect(invokeMock).toHaveBeenCalledWith("load_state", {
+      conversationId: "conv-aurora",
+      historyFromMessageId: "message-aurora-1",
+      metadataOnly: undefined,
+      conversationOnly: true,
+    });
+
+    const scoped = await fixtureBridge.load_state("conv-river", undefined, { conversationOnly: true });
+    expect(scoped.activeConversationId).toBe("conv-river");
+    expect(scoped.conversations.map((item) => item.id)).toEqual(["conv-river"]);
+    expect(scoped.notifications).toEqual([]);
+    expect(scoped.contactBooks).toBeUndefined();
+    await expect(fixtureBridge.load_state("conv-missing-id", undefined, { conversationOnly: true })).rejects.toMatchObject({
+      code: "not-found",
+    });
   });
 
   it("unlistens without catching up when state registration finishes after disposal", async () => {

@@ -64,15 +64,30 @@ export function NotificationReplyRecovery({ bridge, conversationId, sessionKey, 
       if (current(request)) setError(peppyCopy.composer_status_unsent_replies_error);
     });
   };
+  const previousScopeRef = useRef<{
+    bridge?: RecoveryBridge;
+    conversationId?: string;
+    sessionKey: string;
+    unlocked: boolean;
+  } | undefined>(undefined);
   useEffect(() => {
-    inFlight.current = false;
-    setBusy(false); setOpen(false); setSelectedId(undefined); setAckPending(undefined); setConfirmDiscard(false); setError("");
-    setRecoveries(undefined); reload();
+    const previous = previousScopeRef.current;
+    const scopeChanged =
+      !previous ||
+      previous.bridge !== bridge ||
+      previous.conversationId !== conversationId ||
+      previous.sessionKey !== sessionKey ||
+      previous.unlocked !== unlocked;
+    previousScopeRef.current = { bridge, conversationId, sessionKey, unlocked };
+    if (scopeChanged) {
+      inFlight.current = false;
+      setBusy(false); setOpen(false); setSelectedId(undefined); setAckPending(undefined); setConfirmDiscard(false); setError("");
+      setRecoveries(undefined);
+    }
+    reload();
   // Context values are read from the render-updated ref by reload.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bridge, conversationId, sessionKey, unlocked]);
-  useEffect(() => { reload(); /* subscription-driven snapshot refresh */ // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [refreshSignal]);
+  }, [bridge, conversationId, sessionKey, unlocked, refreshSignal]);
   useEffect(() => {
     if (open && selectedId) document.getElementById("notification-reply-recovery-heading")?.focus();
   }, [open, selectedId]);
