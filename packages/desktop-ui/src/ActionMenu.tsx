@@ -24,6 +24,8 @@ export type ActionMenuProps<T extends ActionMenuItem = ActionMenuItem> = {
   unavailableReason?: string;
   focusLast?: boolean;
   restoreFocusOnEscape?: boolean;
+  /** Tab closes the menu and leaves focus on the trigger, so the browser's Tab continues from there. The row menu does not set it. */
+  restoreFocusOnTab?: boolean;
   onSelect(item: T): void;
   onDismiss(reason: ActionMenuDismissal): void;
   rootAttributes?: Record<`data-${string}`, string>;
@@ -56,7 +58,7 @@ function nextIndex(key: string, current: number, count: number): number | undefi
   return undefined;
 }
 
-export function ActionMenu<T extends ActionMenuItem>({ id, label, entries, anchor, trigger, noteId, unavailableReason, focusLast = false, restoreFocusOnEscape = false, onSelect, onDismiss, rootAttributes, itemAttribute = "data-action-menu-item" }: ActionMenuProps<T>): ReactPortal {
+export function ActionMenu<T extends ActionMenuItem>({ id, label, entries, anchor, trigger, noteId, unavailableReason, focusLast = false, restoreFocusOnEscape = false, restoreFocusOnTab = false, onSelect, onDismiss, rootAttributes, itemAttribute = "data-action-menu-item" }: ActionMenuProps<T>): ReactPortal {
   const menuRef = useRef<HTMLDivElement>(null);
   const latest = useRef({ onSelect, onDismiss });
   useLayoutEffect(() => { latest.current = { onSelect, onDismiss }; });
@@ -102,8 +104,9 @@ export function ActionMenu<T extends ActionMenuItem>({ id, label, entries, ancho
       return;
     }
     if (event.key === "Tab") {
-      // No preventDefault: the parent focuses the ⋯ and the browser's Tab moves on from there.
+      // No preventDefault: the browser's Tab moves on from wherever focus is. Focus is on the trigger when the caller asks for it.
       event.stopPropagation();
+      if (restoreFocusOnTab) trigger.focus({ preventScroll: true });
       latest.current.onDismiss("tab");
       return;
     }

@@ -50,7 +50,7 @@ import {
 } from "./composerPaste";
 import type { DraftAttachmentState } from "./bridge-contracts";
 import { formatComposerReason, InlineStatus, type InlineStatusItem, type InlineStatusLabels } from "./InlineStatus";
-export { ActionMenu, actionMenuPosition } from "./ActionMenu";
+export { ActionMenu } from "./ActionMenu";
 export type { ActionMenuAnchor, ActionMenuDismissal, ActionMenuEntry, ActionMenuItem, ActionMenuProps } from "./ActionMenu";
 export { ComposerAttachmentTray, type Attachment, type AttachmentLayout } from "./ComposerAttachmentTray";
 export {
@@ -338,6 +338,8 @@ export type RecipientChipInputProps = {
   variant?: "inline" | "standalone";
   maxRecipients?: number;
   onLimit?(): void;
+  /** Each change discards the field's uncommitted text and suppresses blur-commit until the field is focused or typed in again. */
+  discardSignal?: number;
 };
 
 type RecipientSuggestionRow = { suggestion: RecipientSuggestion; rowId: string };
@@ -407,8 +409,11 @@ export function RecipientChipInput({
   variant = "inline",
   maxRecipients,
   onLimit,
+  discardSignal = 0,
 }: RecipientChipInputProps): ReactElement {
   const inputRef = useRef<HTMLInputElement>(null);
+  // A discarded token must not come back on the focus move that follows a close: blur-commit waits for the next focus or keystroke.
+  const suppressBlurCommitRef = useRef(false);
   const chipsRef = useRef<HTMLUListElement>(null);
   const pendingFocusRef = useRef<{ target: string } | null>(null);
   const dismissSuggestionsRef = useContext(RecipientSuggestionsContext);
@@ -566,6 +571,13 @@ export function RecipientChipInput({
     setValue(formatted);
   };
 
+  useLayoutEffect(() => {
+    if (!discardSignal) return;
+    suppressBlurCommitRef.current = true;
+    setValue("");
+    setError(null);
+  }, [discardSignal]);
+
   const rootClass = ["recipient-chip-input", variant === "standalone" ? "recipient-chip-input--standalone" : undefined].filter(Boolean).join(" ");
   const describedByIds = [resolvedHintId, error ? resolvedErrorId : undefined, describedBy].filter(Boolean).join(" ");
 
@@ -583,7 +595,11 @@ export function RecipientChipInput({
       inputMode="tel"
       placeholder={recipients.length ? placeholder : emptyPlaceholder}
       value={value}
-      onChange={(event) => updateValue(event.target.value, event.target.selectionStart, (event.nativeEvent as InputEvent).isComposing)}
+      onChange={(event) => {
+        suppressBlurCommitRef.current = false;
+        updateValue(event.target.value, event.target.selectionStart, (event.nativeEvent as InputEvent).isComposing);
+      }}
+      onFocus={() => { suppressBlurCommitRef.current = false; }}
       onKeyDown={(event) => {
         if (event.nativeEvent.isComposing) return;
         if (suggestions.length && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
@@ -618,6 +634,7 @@ export function RecipientChipInput({
         }
       }}
       onBlur={(event) => {
+        if (suppressBlurCommitRef.current) return;
         const nextTarget = event.relatedTarget as HTMLElement | null;
         if (suggestions.length && !normalizePhoneNumber(value) && /[^\d\s().+-]/.test(value)) return;
         if (event.currentTarget.closest('[data-recipient-closing="true"]') || skipBlurCommitRef.current || nextTarget?.matches("[data-recipient-remove], #recipient-panel-close")) {
@@ -662,6 +679,13 @@ export function RecipientChipInput({
   </div>;
 }
 
+/** Escape from the rail's grip, close control, or its recipient input closes it; a chip's remove button or any other control does not. */
+function railEscapeOwner(element: Element): boolean {
+  if (element.closest('[data-rail-escape="ignore"]')) return false;
+  if (element.closest("#recipient-panel-grip, #recipient-panel-close")) return true;
+  return element instanceof HTMLInputElement && element.closest("[data-recipient-chip-input]") !== null;
+}
+
 export function RecipientPanel({
   recipients,
   onCommit,
@@ -679,6 +703,7 @@ export function RecipientPanel({
   closeLabel = "Close recipients panel",
   hintVisible,
   inputRef: externalInputRef,
+  discardSignal = 0,
 }: {
   recipients: RecipientChip[];
   onCommit(ids: string[]): void;
@@ -700,8 +725,12 @@ export function RecipientPanel({
   closeLabel?: string;
   hintVisible?: boolean;
   inputRef?: RefObject<HTMLInputElement | null>;
+  /** The host changes this when a close starts: the field's uncommitted text is discarded, and its blur does not commit it. */
+  discardSignal?: number;
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
+  // The rail's own close (its button or Escape) discards the field before it asks the host to close.
+  const [closeDiscards, setCloseDiscards] = useState(0);
   const dismissSuggestionsRef = useRef<(() => boolean) | null>(null);
   const panelRef = useRef<HTMLElement>(null);
   const statusRef = useRef<HTMLDivElement>(null);
@@ -866,8 +895,8 @@ export function RecipientPanel({
       data-closable={onClose ? "true" : undefined}
       onKeyDown={(event) => {
         if (event.key !== "Escape" || event.nativeEvent.isComposing || event.defaultPrevented) return;
-        /* A field the host marks data-rail-escape="ignore" (such as the group name) keeps its own Escape. Only the grip, the recipient input and the close button close the rail. */
-        if (event.target instanceof Element && event.target.closest('[data-rail-escape="ignore"]')) return;
+        /* Only the grip, the recipient input and the close button close the rail; a field the host marks data-rail-escape="ignore" (such as the group name) keeps its own Escape. */
+        if (!(event.target instanceof Element) || !railEscapeOwner(event.target)) return;
         if (dismissSuggestionsRef.current?.()) {
           event.preventDefault();
           event.stopPropagation();
@@ -876,6 +905,7 @@ export function RecipientPanel({
         if (!onClose) return;
         event.preventDefault();
         event.stopPropagation();
+        setCloseDiscards(count => count + 1);
         event.currentTarget.dataset.recipientClosing = "true";
         try { onClose(); } finally { delete event.currentTarget.dataset.recipientClosing; }
       }}
@@ -899,6 +929,7 @@ export function RecipientPanel({
       <RecipientChipInput
         recipients={recipients}
         onCommit={onCommit}
+        discardSignal={discardSignal + closeDiscards}
         searchContacts={searchContacts}
         onSuggestionChosen={onSuggestionChosen}
         onPendingChange={onPendingChange}
@@ -913,6 +944,7 @@ export function RecipientPanel({
       />
       {nameField}
       {onClose && <button id="recipient-panel-close" type="button" aria-label={closeLabel} title={closeLabel} onMouseDown={(event) => event.preventDefault()} onClick={(event) => {
+        setCloseDiscards(count => count + 1);
         const panel = event.currentTarget.closest<HTMLElement>("#draft-recipients");
         if (panel) panel.dataset.recipientClosing = "true";
         try { onClose(); } finally { if (panel) delete panel.dataset.recipientClosing; }
