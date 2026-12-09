@@ -3150,3 +3150,1408 @@ fn native_media_reply_names_the_target_only_on_its_first_image() {
         .unwrap();
     assert_eq!(accepted, 2);
 }
+
+#[test]
+fn media_with_caption_splits_into_media_then_caption_with_distinct_tmp_ids_echo_and_aggregate_status()
+{
+    let directory = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let sender_config = config(&directory, "split-sender", &vault);
+    let gateway_config = config(&directory, "split-gateway", &vault);
+    let sender = unlocked(&sender_config, &vault);
+    let gateway = unlocked(&gateway_config, &vault);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    gateway
+        .record_rcs_link_lifecycle(RcsCapabilityState::Linked, true, true, true, 1, 1_000)
+        .unwrap();
+    let current = observation("peer-local", 1);
+    gateway
+        .publish_rcs_capability(
+            &RcsLinkStatusEvent {
+                gateway_device_id: gateway_config.device_id,
+                state: RcsCapabilityState::Linked,
+                availability: true,
+                health: true,
+                phone_responsive: true,
+                observed_at_ms: now_ms,
+                capability_revision: 2,
+                feature_bits: 1,
+                linked_since_ms: Some(now_ms),
+            },
+            &[],
+            now_ms,
+        )
+        .unwrap();
+
+    let target = sender
+        .capture_incoming(IncomingSms {
+            conversation_id: None,
+            sender_address: "peer-local".into(),
+            body: "reply target".into(),
+            provider_message_id: Some("provider-target".into()),
+            imported: true,
+        })
+        .unwrap();
+    let mut attachment_ids = Vec::new();
+    for name in ["first.png", "second.png"] {
+        let picture = directory.path().join(name);
+        let bytes = [b"\x89PNG\r\n\x1a\n".as_slice(), &[name.len() as u8; 256]].concat();
+        fs::write(&picture, bytes).unwrap();
+        attachment_ids.push(
+            sender
+                .prepare_attachment(&picture, "image/png", name)
+                .unwrap()
+                .attachment_id,
+        );
+    }
+    let draft = sender
+        .create_compose_draft(Some(target.conversation_id))
+        .unwrap();
+    let draft = sender
+        .save_compose_draft(
+            draft.draft_id,
+            draft.revision,
+            ComposeDraftUpdate {
+                group_name: None,
+                text: "two of them".into(),
+                recipients: vec!["peer-local".into()],
+                route: Some(GatewayRoute::Carrier {
+                    gateway_device_id: gateway_config.device_id,
+                    subscription_id: "android-subscription-7".into(),
+                }),
+                attachment_ids,
+            },
+        )
+        .unwrap();
+    let queued = sender
+        .send_compose_draft_with_options(
+            draft.draft_id,
+            draft.revision,
+            ComposeSendOptions {
+                reply_to: Some(target.message_id),
+                ..ComposeSendOptions::default()
+            },
+        )
+        .unwrap();
+    let mut objects = crate::c4_media::Objects::default();
+    assert_eq!(objects.upload_all(&sender), 2);
+    let mut server = Server::default();
+    server.upload(&sender);
+    server.sync(&gateway);
+    for (position, download) in gateway.pending_downloads().unwrap().iter().enumerate() {
+        let path = directory.path().join(format!("download-{position}.bin"));
+        objects.download_to(download, &path);
+        gateway
+            .install_downloaded_attachment(download.attachment_id, &path)
+            .unwrap();
+    }
+    assert!(matches!(
+        gateway.verify_rcs_mapping(&current, 1_000).unwrap(),
+        RcsMappingOutcome::Mapped(_)
+    ));
+    let ownership = gateway
+        .begin_rcs_link_ownership(target.conversation_id, 0)
+        .unwrap();
+    encrypted_connection(&gateway_config)
+        .execute(
+            "INSERT INTO rcs_message_identities(google_message_id,google_conversation_id,conversation_id,ownership_generation,message_id) VALUES(?,?,?,?,?)",
+            rusqlite::params![
+                "google-target",
+                "conversation-local",
+                target.conversation_id.to_string(),
+                ownership.ownership_generation as i64,
+                target.message_id.to_string()
+            ],
+        )
+        .unwrap();
+    let send_observation = observation("peer-local", 2);
+    assert!(matches!(
+        gateway
+            .verify_rcs_send_mapping(&send_observation, queued.command_id, 1_000)
+            .unwrap(),
+        RcsMappingOutcome::Mapped(_)
+    ));
+
+    // Discovery materializes attachment rows + pending caption row.
+    let pending = gateway.pending_rcs_media_commands(1_000).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].command_id, queued.command_id);
+    assert!(!gateway.has_pending_rcs_media_caption(queued.command_id).unwrap());
+    assert!(
+        gateway
+            .prepare_native_rcs_media_caption_send(queued.command_id, 1_000)
+            .is_err()
+    );
+
+    let mut media_tmp_ids = Vec::new();
+    for index in 0..2_u32 {
+        gateway
+            .mark_rcs_media_uploading(queued.command_id, index)
+            .unwrap();
+        let reference = serde_json::json!({
+            "media_id": format!("media-{index}"),
+            "key": format!("{}=", "A".repeat(43)),
+            "mime": "image/png",
+            "size": 264,
+            "name": if index == 0 { "first.png" } else { "second.png" },
+        })
+        .to_string();
+        gateway
+            .mark_rcs_media_reference_ready(queued.command_id, index, &reference, 1_000)
+            .unwrap();
+        let preparation = gateway
+            .prepare_native_rcs_media_send(queued.command_id, index, 1_000)
+            .unwrap();
+        let projection = gateway
+            .begin_native_rcs_send(preparation, &send_observation, 1_000)
+            .unwrap();
+        assert_eq!(projection.message_body, "", "attachment {index} is media-only");
+        assert!(projection.media.is_some());
+        assert_eq!(
+            projection.reply_to_google_message_id.as_deref(),
+            (index == 0).then_some("google-target"),
+            "reply_to stays only on attachment 0"
+        );
+        media_tmp_ids.push(projection.tmp_id);
+        gateway
+            .record_rcs_media_commit(queued.command_id, index)
+            .unwrap();
+        gateway
+            .record_rcs_media_outcome(queued.command_id, index, "ok")
+            .unwrap();
+        if index == 0 {
+            assert!(!gateway.has_pending_rcs_media_caption(queued.command_id).unwrap());
+        }
+    }
+
+    // All attachments accepted -> caption is now eligible and command stays in pending_rcs_media_commands.
+    assert!(gateway.has_pending_rcs_media_caption(queued.command_id).unwrap());
+    let pending_for_caption = gateway.pending_rcs_media_commands(1_050).unwrap();
+    assert_eq!(pending_for_caption.len(), 1);
+    assert_eq!(pending_for_caption[0].command_id, queued.command_id);
+
+    let caption_prep = gateway
+        .prepare_native_rcs_media_caption_send(queued.command_id, 1_050)
+        .unwrap();
+    let caption_projection = gateway
+        .begin_native_rcs_send(caption_prep, &send_observation, 1_050)
+        .unwrap();
+    assert_eq!(caption_projection.message_body, "two of them");
+    assert_eq!(caption_projection.media, None);
+    assert_eq!(caption_projection.reply_to_google_message_id, None);
+    assert!(!media_tmp_ids.contains(&caption_projection.tmp_id));
+    let caption_tmp_id = caption_projection.tmp_id;
+
+    gateway
+        .record_rcs_media_caption_commit(queued.command_id)
+        .unwrap();
+    gateway
+        .record_rcs_media_caption_outcome(queued.command_id, "ok", 1_060)
+        .unwrap();
+    assert!(!gateway.has_pending_rcs_media_caption(queued.command_id).unwrap());
+    assert!(gateway.pending_rcs_media_commands(1_060).unwrap().is_empty());
+
+    // Outgoing echoes for attachments and caption match to the same Peppy message.
+    let echo_attachment = |name: &str, media_ref: &str| RcsIncomingAttachment {
+        original_index: 0,
+        media_type: "image/png".into(),
+        display_name: name.into(),
+        plaintext_bytes: 264,
+        too_large: false,
+        media_ref: media_ref.into(),
+    };
+    for (index, tmp_id) in media_tmp_ids.iter().enumerate() {
+        assert_eq!(
+            gateway
+                .ingest_rcs_projected_record(
+                    target.conversation_id,
+                    ownership.ownership_generation,
+                    RcsProjectedRecord {
+                        google_message_id: format!("gm-att-{index}"),
+                        google_conversation_id: "conversation-local".into(),
+                        direction: Direction::Outgoing,
+                        body: String::new(),
+                        sent_at_ms: Some(1_100 + index as i64),
+                        tmp_id: Some(tmp_id.clone()),
+                        alternate_message_ids: vec![],
+                        rcs_reported: true,
+                        e2ee_reported: Some(true),
+                        attachments: vec![echo_attachment(
+                            if index == 0 { "first.png" } else { "second.png" },
+                            &format!("ref-{index}"),
+                        )],
+                    },
+                )
+                .unwrap(),
+            RcsReceiveOutcome::OutgoingMatched
+        );
+    }
+
+    // Caption echo with non-empty attachments is rejected.
+    assert_eq!(
+        gateway
+            .ingest_rcs_projected_record(
+                target.conversation_id,
+                ownership.ownership_generation,
+                RcsProjectedRecord {
+                    google_message_id: "gm-cap-bad".into(),
+                    google_conversation_id: "conversation-local".into(),
+                    direction: Direction::Outgoing,
+                    body: "two of them".into(),
+                    sent_at_ms: Some(1_110),
+                    tmp_id: Some(caption_tmp_id.clone()),
+                    alternate_message_ids: vec![],
+                    rcs_reported: true,
+                    e2ee_reported: Some(true),
+                    attachments: vec![echo_attachment("bad.png", "bad-ref")],
+                },
+            )
+            .unwrap(),
+        RcsReceiveOutcome::Rejected(RcsReceiveCode::IdentityConflict)
+    );
+
+    // Caption echo matches with tmp_id, and replay without tmp_id returns Duplicate (never UnmatchedOutgoing).
+    assert_eq!(
+        gateway
+            .ingest_rcs_projected_record(
+                target.conversation_id,
+                ownership.ownership_generation,
+                RcsProjectedRecord {
+                    google_message_id: "gm-cap-0".into(),
+                    google_conversation_id: "conversation-local".into(),
+                    direction: Direction::Outgoing,
+                    body: "two of them".into(),
+                    sent_at_ms: Some(1_120),
+                    tmp_id: Some(caption_tmp_id.clone()),
+                    alternate_message_ids: vec![],
+                    rcs_reported: true,
+                    e2ee_reported: Some(true),
+                    attachments: vec![],
+                },
+            )
+            .unwrap(),
+        RcsReceiveOutcome::OutgoingMatched
+    );
+    assert_eq!(
+        gateway
+            .ingest_rcs_projected_record(
+                target.conversation_id,
+                ownership.ownership_generation,
+                RcsProjectedRecord {
+                    google_message_id: "gm-cap-0".into(),
+                    google_conversation_id: "conversation-local".into(),
+                    direction: Direction::Outgoing,
+                    body: "two of them".into(),
+                    sent_at_ms: Some(1_120),
+                    tmp_id: None,
+                    alternate_message_ids: vec![],
+                    rcs_reported: true,
+                    e2ee_reported: Some(true),
+                    attachments: vec![],
+                },
+            )
+            .unwrap(),
+        RcsReceiveOutcome::Duplicate
+    );
+    // Outgoing command duplicate with attachments must never attach a receive manifest.
+    assert!(gateway.pending_rcs_media_receive_tasks().unwrap().is_empty());
+
+    // Aggregate RcsMessageStatus waits for BOTH attachments AND caption.
+    for index in 0..2 {
+        assert_eq!(
+            gateway
+                .apply_rcs_projected_status(
+                    target.conversation_id,
+                    ownership.ownership_generation,
+                    RcsStatusApplication {
+                        google_message_id: format!("gm-att-{index}"),
+                        google_conversation_id: "conversation-local".into(),
+                        tmp_id: None,
+                        status: RcsProjectedStatus::Sent,
+                    },
+                )
+                .unwrap(),
+            RcsReceiveOutcome::StatusApplied
+        );
+    }
+    assert_eq!(gateway.rcs_message_status(queued.message_id).unwrap(), None);
+    assert_eq!(
+        gateway
+            .apply_rcs_projected_status(
+                target.conversation_id,
+                ownership.ownership_generation,
+                RcsStatusApplication {
+                    google_message_id: "gm-cap-0".into(),
+                    google_conversation_id: "conversation-local".into(),
+                    tmp_id: None,
+                    status: RcsProjectedStatus::Sent,
+                },
+            )
+            .unwrap(),
+        RcsReceiveOutcome::StatusApplied
+    );
+    assert_eq!(
+        gateway
+            .rcs_message_status(queued.message_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        RcsMessageStatus::Sent
+    );
+    for gm_id in ["gm-att-0", "gm-att-1"] {
+        gateway
+            .apply_rcs_projected_status(
+                target.conversation_id,
+                ownership.ownership_generation,
+                RcsStatusApplication {
+                    google_message_id: gm_id.into(),
+                    google_conversation_id: "conversation-local".into(),
+                    tmp_id: None,
+                    status: RcsProjectedStatus::Delivered,
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        gateway
+            .rcs_message_status(queued.message_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        RcsMessageStatus::Sent,
+        "aggregate Delivered waits for caption Delivered"
+    );
+    assert_eq!(
+        gateway
+            .apply_rcs_projected_status(
+                target.conversation_id,
+                ownership.ownership_generation,
+                RcsStatusApplication {
+                    google_message_id: "gm-cap-0".into(),
+                    google_conversation_id: "conversation-local".into(),
+                    tmp_id: None,
+                    status: RcsProjectedStatus::Delivered,
+                },
+            )
+            .unwrap(),
+        RcsReceiveOutcome::StatusApplied
+    );
+    assert_eq!(
+        gateway
+            .rcs_message_status(queued.message_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        RcsMessageStatus::Delivered
+    );
+
+    // No synthetic RcsMediaState with attachment_index >= attachments.len() (2) is ever emitted.
+    let synthetic_count: i64 = encrypted_connection(&gateway_config)
+        .query_row(
+            "SELECT COUNT(*) FROM rcs_media_send_status WHERE message_id=? AND attachment_index>=2",
+            [queued.message_id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(synthetic_count, 0);
+}
+
+#[test]
+fn media_caption_refused_on_heic_and_pre_attempt_cancellation() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let sender_config = config(&directory, "refuse-sender", &vault);
+    let gateway_config = config(&directory, "refuse-gateway", &vault);
+    let sender = unlocked(&sender_config, &vault);
+    let gateway = unlocked(&gateway_config, &vault);
+    gateway
+        .record_rcs_link_lifecycle(RcsCapabilityState::Linked, true, true, true, 1, 1_000)
+        .unwrap();
+    gateway.publish_send_cancellation_capability(true).unwrap();
+    let current = observation("peer-local", 1);
+
+    let target = sender
+        .capture_incoming(IncomingSms {
+            conversation_id: None,
+            sender_address: "peer-local".into(),
+            body: "hi".into(),
+            provider_message_id: Some("provider-hi".into()),
+            imported: true,
+        })
+        .unwrap();
+    let mut server = Server::default();
+    server.upload(&gateway);
+    server.sync(&sender);
+
+    // 1. HEIC attachment + caption: materialization refuses both attachment and caption.
+    let heic_path = directory.path().join("photo.heic");
+    fs::write(&heic_path, vec![2_u8; 256]).unwrap();
+    let heic_id = sender
+        .prepare_attachment(&heic_path, "image/heic", "photo.heic")
+        .unwrap()
+        .attachment_id;
+    let draft = sender
+        .create_compose_draft(Some(target.conversation_id))
+        .unwrap();
+    let draft = sender
+        .save_compose_draft(
+            draft.draft_id,
+            draft.revision,
+            ComposeDraftUpdate {
+                group_name: None,
+                text: "heic caption".into(),
+                recipients: vec!["peer-local".into()],
+                route: Some(GatewayRoute::Carrier {
+                    gateway_device_id: gateway_config.device_id,
+                    subscription_id: "android-subscription-7".into(),
+                }),
+                attachment_ids: vec![heic_id],
+            },
+        )
+        .unwrap();
+    let heic_queued = sender
+        .send_compose_draft(draft.draft_id, draft.revision)
+        .unwrap();
+
+    // 2. PNG attachment + caption: pre-attempt cancellation refuses caption.
+    let png_path = directory.path().join("photo.png");
+    fs::write(&png_path, vec![3_u8; 256]).unwrap();
+    let png_id = sender
+        .prepare_attachment(&png_path, "image/png", "photo.png")
+        .unwrap()
+        .attachment_id;
+    let draft2 = sender
+        .create_compose_draft(Some(target.conversation_id))
+        .unwrap();
+    let draft2 = sender
+        .save_compose_draft(
+            draft2.draft_id,
+            draft2.revision,
+            ComposeDraftUpdate {
+                group_name: None,
+                text: "cancelled caption".into(),
+                recipients: vec!["peer-local".into()],
+                route: Some(GatewayRoute::Carrier {
+                    gateway_device_id: gateway_config.device_id,
+                    subscription_id: "android-subscription-7".into(),
+                }),
+                attachment_ids: vec![png_id],
+            },
+        )
+        .unwrap();
+    let cancel_queued = sender
+        .send_compose_draft(draft2.draft_id, draft2.revision)
+        .unwrap();
+
+    let mut objects = crate::c4_media::Objects::default();
+    assert_eq!(objects.upload_all(&sender), 2);
+    server.upload(&sender);
+    server.sync(&gateway);
+    for (position, download) in gateway.pending_downloads().unwrap().iter().enumerate() {
+        let path = directory.path().join(format!("dl-{position}.bin"));
+        objects.download_to(download, &path);
+        gateway
+            .install_downloaded_attachment(download.attachment_id, &path)
+            .unwrap();
+    }
+    assert!(matches!(
+        gateway.verify_rcs_mapping(&current, 1_000).unwrap(),
+        RcsMappingOutcome::Mapped(_)
+    ));
+
+    // Materialize both commands via pending_rcs_media_commands.
+    let pending = gateway.pending_rcs_media_commands(1_000).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].command_id, cancel_queued.command_id);
+
+    // HEIC caption is already refused.
+    let heic_caption_state: String = encrypted_connection(&gateway_config)
+        .query_row(
+            "SELECT state FROM rcs_media_caption_ledger WHERE command_id=?",
+            [heic_queued.command_id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(heic_caption_state, "refused");
+    assert!(
+        !gateway
+            .has_pending_rcs_media_caption(heic_queued.command_id)
+            .unwrap()
+    );
+
+    // Pre-attempt cancel the PNG command -> confirmed cancellation refuses its caption too.
+    sender
+        .request_send_cancellation(cancel_queued.message_id)
+        .unwrap();
+    server.upload(&sender);
+    server.sync(&gateway);
+    assert!(gateway.process_pending_send_cancellations().unwrap());
+    let cancel_caption_state: String = encrypted_connection(&gateway_config)
+        .query_row(
+            "SELECT state FROM rcs_media_caption_ledger WHERE command_id=?",
+            [cancel_queued.command_id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(cancel_caption_state, "refused");
+    assert!(
+        !gateway
+            .has_pending_rcs_media_caption(cancel_queued.command_id)
+            .unwrap()
+    );
+}
+
+fn setup_media_caption_command(
+    directory: &tempfile::TempDir,
+    vault: &Vault,
+    prefix: &str,
+    attachment_count: usize,
+    caption: &str,
+) -> (
+    ClientConfig,
+    ClientConfig,
+    Client,
+    Client,
+    Server,
+    ConversationId,
+    QueuedSend,
+    RcsMappingObservation,
+    u64,
+) {
+    let sender_config = config(directory, &format!("{prefix}-sender"), vault);
+    let gateway_config = config(directory, &format!("{prefix}-gateway"), vault);
+    let sender = unlocked(&sender_config, vault);
+    let gateway = unlocked(&gateway_config, vault);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    gateway
+        .record_rcs_link_lifecycle(RcsCapabilityState::Linked, true, true, true, 1, 1_000)
+        .unwrap();
+    gateway
+        .publish_rcs_capability(
+            &RcsLinkStatusEvent {
+                gateway_device_id: gateway_config.device_id,
+                state: RcsCapabilityState::Linked,
+                availability: true,
+                health: true,
+                phone_responsive: true,
+                observed_at_ms: now_ms,
+                capability_revision: 2,
+                feature_bits: 1,
+                linked_since_ms: Some(now_ms),
+            },
+            &[],
+            now_ms,
+        )
+        .unwrap();
+    let current = observation("peer-local", 1);
+
+    let target = sender
+        .capture_incoming(IncomingSms {
+            conversation_id: None,
+            sender_address: "peer-local".into(),
+            body: "seed".into(),
+            provider_message_id: Some(format!("provider-{prefix}")),
+            imported: true,
+        })
+        .unwrap();
+    let mut attachment_ids = Vec::with_capacity(attachment_count);
+    for idx in 0..attachment_count {
+        let name = format!("{prefix}-img-{idx}.png");
+        let path = directory.path().join(&name);
+        fs::write(&path, vec![(idx + 1) as u8; 256]).unwrap();
+        let id = sender
+            .prepare_attachment(&path, "image/png", &name)
+            .unwrap()
+            .attachment_id;
+        attachment_ids.push(id);
+    }
+    let draft = sender
+        .create_compose_draft(Some(target.conversation_id))
+        .unwrap();
+    let draft = sender
+        .save_compose_draft(
+            draft.draft_id,
+            draft.revision,
+            ComposeDraftUpdate {
+                group_name: None,
+                text: caption.into(),
+                recipients: vec!["peer-local".into()],
+                route: Some(GatewayRoute::Carrier {
+                    gateway_device_id: gateway_config.device_id,
+                    subscription_id: "android-subscription-7".into(),
+                }),
+                attachment_ids,
+            },
+        )
+        .unwrap();
+    let queued = sender
+        .send_compose_draft(draft.draft_id, draft.revision)
+        .unwrap();
+
+    let mut objects = crate::c4_media::Objects::default();
+    assert_eq!(objects.upload_all(&sender), attachment_count);
+    let mut server = Server::default();
+    server.upload(&sender);
+    server.sync(&gateway);
+    for (position, download) in gateway.pending_downloads().unwrap().iter().enumerate() {
+        let path = directory.path().join(format!("{prefix}-dl-{position}.bin"));
+        objects.download_to(download, &path);
+        gateway
+            .install_downloaded_attachment(download.attachment_id, &path)
+            .unwrap();
+    }
+    assert!(matches!(
+        gateway.verify_rcs_mapping(&current, 1_000).unwrap(),
+        RcsMappingOutcome::Mapped(_)
+    ));
+    let ownership = gateway
+        .begin_rcs_link_ownership(target.conversation_id, 0)
+        .unwrap();
+    let send_obs = observation("peer-local", 2);
+    assert!(matches!(
+        gateway
+            .verify_rcs_send_mapping(&send_obs, queued.command_id, 1_000)
+            .unwrap(),
+        RcsMappingOutcome::Mapped(_)
+    ));
+    assert_eq!(gateway.pending_rcs_media_commands(1_000).unwrap().len(), 1);
+    (
+        sender_config,
+        gateway_config,
+        sender,
+        gateway,
+        server,
+        target.conversation_id,
+        queued,
+        send_obs,
+        ownership.ownership_generation,
+    )
+}
+
+fn accept_media_slot(
+    gateway: &Client,
+    command_id: CommandId,
+    index: u32,
+    send_obs: &RcsMappingObservation,
+    now_ms: i64,
+) -> String {
+    gateway
+        .mark_rcs_media_uploading(command_id, index)
+        .unwrap();
+    let reference = serde_json::json!({
+        "media_id": format!("media-{index}"),
+        "key": format!("{}=", "A".repeat(43)),
+        "mime": "image/png",
+        "size": 256,
+        "name": format!("img-{index}.png"),
+    })
+    .to_string();
+    gateway
+        .mark_rcs_media_reference_ready(command_id, index, &reference, now_ms)
+        .unwrap();
+    let prep = gateway
+        .prepare_native_rcs_media_send(command_id, index, now_ms)
+        .unwrap();
+    let proj = gateway
+        .begin_native_rcs_send(prep, send_obs, now_ms)
+        .unwrap();
+    gateway.record_rcs_media_commit(command_id, index).unwrap();
+    gateway
+        .record_rcs_media_outcome(command_id, index, "ok")
+        .unwrap();
+    proj.tmp_id
+}
+
+#[test]
+fn refused_caption_failed_status_survives_late_attachment_delivered_and_read() {
+    for refusal_code in ["rejected", "members_changed"] {
+        let directory = tempfile::TempDir::new().unwrap();
+        let vault = Vault::new();
+        let (
+            _sender_config,
+            _gateway_config,
+            _sender,
+            gateway,
+            _server,
+            conversation_id,
+            queued,
+            send_obs,
+            generation,
+        ) = setup_media_caption_command(
+            &directory,
+            &vault,
+            &format!("b1-{refusal_code}"),
+            1,
+            "caption to refuse",
+        );
+
+        let att_tmp_id = accept_media_slot(&gateway, queued.command_id, 0, &send_obs, 1_000);
+        assert!(gateway.has_pending_rcs_media_caption(queued.command_id).unwrap());
+
+        // Ingest attachment 0 echo.
+        assert_eq!(
+            gateway
+                .ingest_rcs_projected_record(
+                    conversation_id,
+                    generation,
+                    RcsProjectedRecord {
+                        google_message_id: "gm-att-0".into(),
+                        google_conversation_id: "conversation-local".into(),
+                        direction: Direction::Outgoing,
+                        body: String::new(),
+                        sent_at_ms: Some(1_010),
+                        tmp_id: Some(att_tmp_id),
+                        alternate_message_ids: vec![],
+                        rcs_reported: true,
+                        e2ee_reported: Some(true),
+                        attachments: vec![RcsIncomingAttachment {
+                            original_index: 0,
+                            media_type: "image/png".into(),
+                            display_name: "img-0.png".into(),
+                            plaintext_bytes: 256,
+                            too_large: false,
+                            media_ref: "ref-0".into(),
+                        }],
+                    },
+                )
+                .unwrap(),
+            RcsReceiveOutcome::OutgoingMatched
+        );
+
+        // Refuse caption after attachment 0 was accepted -> emits RcsMessageStatus::Failed.
+        let cap_prep = gateway
+            .prepare_native_rcs_media_caption_send(queued.command_id, 1_020)
+            .unwrap();
+        gateway
+            .begin_native_rcs_send(cap_prep, &send_obs, 1_020)
+            .unwrap();
+        gateway
+            .record_rcs_media_caption_outcome(queued.command_id, refusal_code, 1_030)
+            .unwrap();
+        assert_eq!(
+            gateway
+                .rcs_message_status(queued.message_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            RcsMessageStatus::Failed,
+            "refusal {refusal_code} must emit Failed"
+        );
+
+        // Late attachment Delivered and Read echoes must NEVER overwrite Failed.
+        for status in [
+            RcsProjectedStatus::Sent,
+            RcsProjectedStatus::Delivered,
+            RcsProjectedStatus::Read,
+        ] {
+            gateway
+                .apply_rcs_projected_status(
+                    conversation_id,
+                    generation,
+                    RcsStatusApplication {
+                        google_message_id: "gm-att-0".into(),
+                        google_conversation_id: "conversation-local".into(),
+                        tmp_id: None,
+                        status,
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                gateway
+                    .rcs_message_status(queued.message_id)
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                RcsMessageStatus::Failed,
+                "attachment {status:?} must not overwrite Failed when caption is Refused ({refusal_code})"
+            );
+        }
+    }
+}
+
+#[test]
+fn accepted_attachment_failed_echo_transitions_ledger_and_refuses_pending_caption() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let (
+        _sender_config,
+        gateway_config,
+        _sender,
+        gateway,
+        _server,
+        conversation_id,
+        queued,
+        send_obs,
+        generation,
+    ) = setup_media_caption_command(&directory, &vault, "b2-failed-echo", 1, "orphan guard");
+
+    let att_tmp_id = accept_media_slot(&gateway, queued.command_id, 0, &send_obs, 1_000);
+    assert!(gateway.has_pending_rcs_media_caption(queued.command_id).unwrap());
+
+    assert_eq!(
+        gateway
+            .ingest_rcs_projected_record(
+                conversation_id,
+                generation,
+                RcsProjectedRecord {
+                    google_message_id: "gm-att-0".into(),
+                    google_conversation_id: "conversation-local".into(),
+                    direction: Direction::Outgoing,
+                    body: String::new(),
+                    sent_at_ms: Some(1_010),
+                    tmp_id: Some(att_tmp_id),
+                    alternate_message_ids: vec![],
+                    rcs_reported: true,
+                    e2ee_reported: Some(true),
+                    attachments: vec![RcsIncomingAttachment {
+                        original_index: 0,
+                        media_type: "image/png".into(),
+                        display_name: "img-0.png".into(),
+                        plaintext_bytes: 256,
+                        too_large: false,
+                        media_ref: "ref-0".into(),
+                    }],
+                },
+            )
+            .unwrap(),
+        RcsReceiveOutcome::OutgoingMatched
+    );
+
+    assert_eq!(
+        gateway
+            .apply_rcs_projected_status(
+                conversation_id,
+                generation,
+                RcsStatusApplication {
+                    google_message_id: "gm-att-0".into(),
+                    google_conversation_id: "conversation-local".into(),
+                    tmp_id: None,
+                    status: RcsProjectedStatus::Failed,
+                },
+            )
+            .unwrap(),
+        RcsReceiveOutcome::StatusApplied
+    );
+
+    assert!(
+        !gateway
+            .has_pending_rcs_media_caption(queued.command_id)
+            .unwrap()
+    );
+    let conn = encrypted_connection(&gateway_config);
+    let ledger_state: String = conn
+        .query_row(
+            "SELECT state FROM rcs_media_send_ledger WHERE command_id=? AND attachment_index=0",
+            [queued.command_id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(ledger_state, "outcome_unknown");
+    let send_status: String = conn
+        .query_row(
+            "SELECT state FROM rcs_media_send_status WHERE message_id=? AND attachment_index=0",
+            [queued.message_id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(send_status, "send_failed");
+    let caption_state: String = conn
+        .query_row(
+            "SELECT state FROM rcs_media_caption_ledger WHERE command_id=?",
+            [queued.command_id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(caption_state, "refused");
+}
+
+#[test]
+fn retiring_media_command_with_accepted_attachment_refuses_pending_caption_and_emits_failed() {
+    // 1. Epoch cutover (`activate_epoch`) while attachment 0 is accepted and caption is pending.
+    {
+        let directory = tempfile::TempDir::new().unwrap();
+        let vault = Vault::new();
+        let (
+            _sender_config,
+            gateway_config,
+            sender,
+            gateway,
+            mut server,
+            _conversation_id,
+            queued,
+            send_obs,
+            _generation,
+        ) = setup_media_caption_command(&directory, &vault, "b3-epoch", 1, "epoch caption");
+
+        accept_media_slot(&gateway, queued.command_id, 0, &send_obs, 1_000);
+        assert!(gateway.has_pending_rcs_media_caption(queued.command_id).unwrap());
+
+        let epoch_two = Vault::epoch(vault.id, 2);
+        gateway
+            .unlock(&epoch_two.profile, &epoch_two.header, PASSPHRASE)
+            .unwrap();
+        gateway.activate_epoch(2).unwrap();
+
+        assert!(
+            !gateway
+                .has_pending_rcs_media_caption(queued.command_id)
+                .unwrap()
+        );
+        let caption_state: String = encrypted_connection(&gateway_config)
+            .query_row(
+                "SELECT state FROM rcs_media_caption_ledger WHERE command_id=?",
+                [queued.command_id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(caption_state, "refused");
+        let status = gateway
+            .rcs_message_status(queued.message_id)
+            .unwrap()
+            .expect("activate_epoch must emit RcsMessageStatus::Failed");
+        assert_eq!(status.status, RcsMessageStatus::Failed);
+        assert!(status.rcs_reported);
+
+        sender
+            .unlock(&epoch_two.profile, &epoch_two.header, PASSPHRASE)
+            .unwrap();
+        sender.activate_epoch(2).unwrap();
+        server.upload(&gateway);
+        server.sync(&sender);
+        assert_eq!(
+            sender
+                .rcs_message_status(queued.message_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            RcsMessageStatus::Failed
+        );
+    }
+
+    // 2. Producer revocation (`retire_unattempted_commands_from_producers`) while attachment 0
+    //    is accepted and caption is pending.
+    {
+        let directory = tempfile::TempDir::new().unwrap();
+        let vault = Vault::new();
+        let (
+            sender_config,
+            gateway_config,
+            sender,
+            gateway,
+            mut server,
+            _conversation_id,
+            queued,
+            send_obs,
+            _generation,
+        ) = setup_media_caption_command(&directory, &vault, "b3-revoke", 1, "revoked caption");
+
+        accept_media_slot(&gateway, queued.command_id, 0, &send_obs, 1_000);
+        assert!(gateway.has_pending_rcs_media_caption(queued.command_id).unwrap());
+
+        let retired = gateway
+            .retire_unattempted_commands_from_producers(&[sender_config.device_id])
+            .unwrap();
+        assert_eq!(retired, 1);
+        assert!(
+            !gateway
+                .has_pending_rcs_media_caption(queued.command_id)
+                .unwrap()
+        );
+        let caption_state: String = encrypted_connection(&gateway_config)
+            .query_row(
+                "SELECT state FROM rcs_media_caption_ledger WHERE command_id=?",
+                [queued.command_id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(caption_state, "refused");
+        let status = gateway
+            .rcs_message_status(queued.message_id)
+            .unwrap()
+            .expect("producer revocation must emit RcsMessageStatus::Failed");
+        assert_eq!(status.status, RcsMessageStatus::Failed);
+        assert!(status.rcs_reported);
+
+        server.upload(&gateway);
+        server.sync(&sender);
+        assert_eq!(
+            sender
+                .rcs_message_status(queued.message_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            RcsMessageStatus::Failed
+        );
+    }
+}
+
+#[test]
+fn multi_attachment_members_changed_after_accepted_attachment_refuses_caption_and_emits_failed() {
+    // 1. `record_rcs_media_outcome` path: Attachment 0 accepted, Attachment 1 hits members_changed.
+    {
+        let directory = tempfile::TempDir::new().unwrap();
+        let vault = Vault::new();
+        let (
+            _sender_config,
+            gateway_config,
+            sender,
+            gateway,
+            mut server,
+            _conversation_id,
+            queued,
+            send_obs,
+            _generation,
+        ) = setup_media_caption_command(&directory, &vault, "i2-outcome", 2, "multi caption");
+
+        accept_media_slot(&gateway, queued.command_id, 0, &send_obs, 1_000);
+        gateway
+            .mark_rcs_media_uploading(queued.command_id, 1)
+            .unwrap();
+        gateway
+            .record_rcs_media_outcome(queued.command_id, 1, "members_changed")
+            .unwrap();
+
+        let caption_state: String = encrypted_connection(&gateway_config)
+            .query_row(
+                "SELECT state FROM rcs_media_caption_ledger WHERE command_id=?",
+                [queued.command_id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(caption_state, "refused");
+        assert!(
+            !gateway
+                .has_pending_rcs_media_caption(queued.command_id)
+                .unwrap()
+        );
+        let status = gateway
+            .rcs_message_status(queued.message_id)
+            .unwrap()
+            .expect("members_changed after accepted attachment must emit RcsMessageStatus::Failed");
+        assert_eq!(status.status, RcsMessageStatus::Failed);
+        assert!(status.rcs_reported);
+
+        server.upload(&gateway);
+        server.sync(&sender);
+        assert_eq!(
+            sender
+                .rcs_message_status(queued.message_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            RcsMessageStatus::Failed
+        );
+    }
+
+    // 2. `admit_native_rcs_media_send` GroupObservationCheck::MembersChanged path:
+    //    Attachment 0 accepted, Attachment 1 prepared then roster changes before begin_native_rcs_send.
+    {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use sha2::{Digest, Sha256};
+
+        let directory = tempfile::TempDir::new().unwrap();
+        let vault = Vault::new();
+        let sender_config = config(&directory, "i2-group-sender", &vault);
+        let gateway_config = config(&directory, "i2-group-gateway", &vault);
+        let sender = unlocked(&sender_config, &vault);
+        let gateway = unlocked(&gateway_config, &vault);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let self_num = "+14155550100";
+        let alex = "+14155552671";
+        let sam = "+14155552672";
+        let lee = "+14155552673";
+        let google_group_id = "g-media-i2";
+
+        let group_digest = |members: &[&str]| -> String {
+            let mut sorted = members.to_vec();
+            sorted.sort_unstable();
+            STANDARD.encode(Sha256::digest(sorted.join("\n").as_bytes()))
+        };
+        let group_participant = |number: &str, is_self: bool| {
+            serde_json::json!({
+                "participant_id": format!("p-{number}"),
+                "identifier_type": 1,
+                "raw_number": number,
+                "formatted_number": number,
+                "participant_id_present": true,
+                "number_present": true,
+                "visible": true,
+                "self": is_self,
+                "canonical_address": number,
+                "canonical_address_present": true,
+                "display_name": "",
+            })
+        };
+        let group_snapshot = |members: &[&str], rev: u64| -> String {
+            let mut participants = vec![group_participant(self_num, true)];
+            participants.extend(members.iter().map(|m| group_participant(m, false)));
+            serde_json::json!({
+                "code": "conversation_candidate_snapshot",
+                "snapshot_token": format!("1:2:{rev}"),
+                "generation": 1,
+                "stream_epoch": 2,
+                "revision": rev,
+                "run_incarnation": "run",
+                "pairing_evidence_id": "pairing",
+                "complete": true,
+                "conversations": [{
+                    "google_conversation_id": google_group_id,
+                    "conversation_type": 2,
+                    "conversation_status": 1,
+                    "classification": "eligible",
+                    "group": true,
+                    "visible_non_self_count": members.len(),
+                    "last_message_ms": now,
+                    "participants": participants,
+                    "name": "Group I2",
+                    "is_group_chat": true,
+                    "read_only": false,
+                    "invisible_participant_count": 0,
+                    "member_digest": group_digest(members),
+                }],
+            })
+            .to_string()
+        };
+        let group_obs = |members: &[&str], rev: u64| -> RcsMappingObservation {
+            let mut obs = observation(alex, rev);
+            obs.google_conversation_id = google_group_id.into();
+            obs.selected_sim_own_identity = self_num.into();
+            obs.carrier_binding.own_number_raw = self_num.into();
+            obs.carrier_binding.route_observed_at_ms = now;
+            obs.outgoing.own_identity_raw = self_num.into();
+            obs.native_evidence.settings_observed_at_ms = now;
+            obs.native_evidence.settings_validated_at_ms = now;
+            obs.native_evidence.conversation_observed_at_ms = now;
+            obs.native_evidence.current_settings_sims[0].own_identity_raw = self_num.into();
+            obs.observed_at_ms = now;
+            obs.participants = std::iter::once(RcsParticipantObservation {
+                identity: self_num.into(),
+                google_participant_id: "p-self".into(),
+                identifier_type: 1,
+                is_visible: true,
+                is_me: true,
+            })
+            .chain(members.iter().map(|m| RcsParticipantObservation {
+                identity: (*m).into(),
+                google_participant_id: format!("p-{m}"),
+                identifier_type: 1,
+                is_visible: true,
+                is_me: false,
+            }))
+            .collect();
+            obs
+        };
+
+        let book = serde_json::json!({
+            "schema_version": 1,
+            "book": {
+                "id": "group-region-i2",
+                "owner_device_id": gateway_config.device_id.to_string(),
+                "generation": "1",
+                "state": "active",
+                "region": "US"
+            },
+            "contacts": []
+        });
+        gateway.capture_contact_book(&book.to_string()).unwrap();
+        gateway
+            .record_rcs_link_lifecycle(RcsCapabilityState::Linked, true, true, true, 1, now)
+            .unwrap();
+        gateway
+            .verify_rcs_mapping(&group_obs(&[alex, sam], 1), now)
+            .unwrap();
+
+        let mut attachment_ids = Vec::new();
+        for idx in 0..2 {
+            let path = directory.path().join(format!("grp-{idx}.png"));
+            fs::write(&path, vec![(idx + 3) as u8; 256]).unwrap();
+            attachment_ids.push(
+                sender
+                    .prepare_attachment(&path, "image/png", &format!("grp-{idx}.png"))
+                    .unwrap()
+                    .attachment_id,
+            );
+        }
+        let draft = sender
+            .save_new_compose_draft(ComposeDraftUpdate {
+                group_name: None,
+                text: "group media caption".into(),
+                recipients: vec![alex.into(), sam.into()],
+                attachment_ids,
+                route: Some(GatewayRoute::Carrier {
+                    gateway_device_id: gateway_config.device_id,
+                    subscription_id: "android-subscription-7".into(),
+                }),
+            })
+            .unwrap();
+        let queued = sender
+            .send_compose_draft_for_group(
+                draft.draft_id,
+                draft.revision,
+                GroupDraftSend {
+                    group_name: Some("Group I2".into()),
+                    expected_member_revision: None,
+                    group_create_confirm_duplicate: false,
+                },
+            )
+            .unwrap();
+
+        let mut objects = crate::c4_media::Objects::default();
+        assert_eq!(objects.upload_all(&sender), 2);
+        let mut server = Server::default();
+        server.upload(&sender);
+        server.sync(&gateway);
+        for (pos, download) in gateway.pending_downloads().unwrap().iter().enumerate() {
+            let path = directory.path().join(format!("grp-dl-{pos}.bin"));
+            objects.download_to(download, &path);
+            gateway
+                .install_downloaded_attachment(download.attachment_id, &path)
+                .unwrap();
+        }
+        let ingest = gateway
+            .ingest_group_candidates(&group_snapshot(&[alex, sam], 1), now)
+            .unwrap();
+        assert_eq!(ingest.linked, 1);
+
+        // Materialize and accept attachment 0.
+        assert_eq!(gateway.pending_rcs_media_commands(now).unwrap().len(), 1);
+        let obs_initial = group_obs(&[alex, sam], 1);
+        accept_media_slot(&gateway, queued.command_id, 0, &obs_initial, now);
+
+        // Prepare attachment 1, then observe a changed group roster on begin_native_rcs_send.
+        gateway
+            .mark_rcs_media_uploading(queued.command_id, 1)
+            .unwrap();
+        let ref1 = serde_json::json!({
+            "media_id": "media-grp-1",
+            "key": STANDARD.encode([8_u8; 32]),
+            "mime": "image/png",
+            "size": 256,
+            "name": "grp-1.png",
+        })
+        .to_string();
+        gateway
+            .mark_rcs_media_reference_ready(queued.command_id, 1, &ref1, now)
+            .unwrap();
+        let prep1 = gateway
+            .prepare_native_rcs_media_send(queued.command_id, 1, now)
+            .unwrap();
+        let obs_changed = group_obs(&[alex, sam, lee], 1);
+        let begin_result = gateway.begin_native_rcs_send(prep1, &obs_changed, now);
+        assert!(
+            matches!(begin_result, Err(Error::GroupMembersChanged)),
+            "expected GroupMembersChanged, got {begin_result:?}"
+        );
+
+        let caption_state: String = encrypted_connection(&gateway_config)
+            .query_row(
+                "SELECT state FROM rcs_media_caption_ledger WHERE command_id=?",
+                [queued.command_id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(caption_state, "refused");
+        let status = gateway
+            .rcs_message_status(queued.message_id)
+            .unwrap()
+            .expect("GroupObservationCheck::MembersChanged after accepted slot must emit Failed");
+        assert_eq!(status.status, RcsMessageStatus::Failed);
+        assert!(status.rcs_reported);
+    }
+}
+
+#[test]
+fn duplicate_incoming_record_with_attachments_against_outgoing_command_creates_no_receive_rows() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let vault = Vault::new();
+    let (
+        _sender_config,
+        gateway_config,
+        _sender,
+        gateway,
+        _server,
+        conversation_id,
+        queued,
+        send_obs,
+        generation,
+    ) = setup_media_caption_command(&directory, &vault, "m2-dup-out", 1, "outgoing msg");
+
+    let att_tmp_id = accept_media_slot(&gateway, queued.command_id, 0, &send_obs, 1_000);
+    assert_eq!(
+        gateway
+            .ingest_rcs_projected_record(
+                conversation_id,
+                generation,
+                RcsProjectedRecord {
+                    google_message_id: "gm-out-0".into(),
+                    google_conversation_id: "conversation-local".into(),
+                    direction: Direction::Outgoing,
+                    body: String::new(),
+                    sent_at_ms: Some(1_010),
+                    tmp_id: Some(att_tmp_id),
+                    alternate_message_ids: vec![],
+                    rcs_reported: true,
+                    e2ee_reported: Some(true),
+                    attachments: vec![RcsIncomingAttachment {
+                        original_index: 0,
+                        media_type: "image/png".into(),
+                        display_name: "img-0.png".into(),
+                        plaintext_bytes: 256,
+                        too_large: false,
+                        media_ref: "ref-out-0".into(),
+                    }],
+                },
+            )
+            .unwrap(),
+        RcsReceiveOutcome::OutgoingMatched
+    );
+
+    // Duplicate Incoming record carrying non-empty attachments targeting the outgoing command's
+    // google_message_id must NOT create any rcs_media_receive rows or receive tasks.
+    assert_eq!(
+        gateway
+            .ingest_rcs_projected_record(
+                conversation_id,
+                generation,
+                RcsProjectedRecord {
+                    google_message_id: "gm-out-0".into(),
+                    google_conversation_id: "conversation-local".into(),
+                    direction: Direction::Incoming,
+                    body: String::new(),
+                    sent_at_ms: Some(1_010),
+                    tmp_id: None,
+                    alternate_message_ids: vec![],
+                    rcs_reported: true,
+                    e2ee_reported: Some(true),
+                    attachments: vec![RcsIncomingAttachment {
+                        original_index: 0,
+                        media_type: "image/jpeg".into(),
+                        display_name: "spoofed.jpg".into(),
+                        plaintext_bytes: 1_024,
+                        too_large: false,
+                        media_ref: r#"{"media_id":"spoofed-receive"}"#.into(),
+                    }],
+                },
+            )
+            .unwrap(),
+        RcsReceiveOutcome::Duplicate
+    );
+    assert!(gateway.pending_rcs_media_receive_tasks().unwrap().is_empty());
+    let receive_rows: i64 = encrypted_connection(&gateway_config)
+        .query_row(
+            "SELECT COUNT(*) FROM rcs_media_receive WHERE message_id=?",
+            [queued.message_id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(receive_rows, 0);
+}
