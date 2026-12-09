@@ -2035,6 +2035,7 @@ export async function sendBrowserDraft(options: {
   const input = object(args.input);
   draftReplyTo(input);
   const prepared = object(await session.mutate("_worker_draft_prepare_send", { input }));
+  if (prepared.accepted === false) return prepared;
   const draftId = requiredId(prepared);
   const expectedRevision = requiredString(prepared.expectedRevision);
   const revisionChanged = expectedRevision !== requiredString(input.expectedRevision);

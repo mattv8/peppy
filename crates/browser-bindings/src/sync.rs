@@ -545,10 +545,12 @@ impl BrowserCore {
                 let gateways = self
                     .gateways_known
                     .then(|| self.context.gateways.as_deref().unwrap_or(&[]));
-                serde_json::to_value(
-                    compose::prepare_draft_send(client, &input, gateways)
-                        .map_err(compose_failure)?,
-                )
+                let prepared = compose::prepare_draft_send_reviewed(client, &input, gateways)
+                    .map_err(compose_failure)?;
+                match prepared {
+                    compose::PreparedDraftSend::Ready(input) => serde_json::to_value(input),
+                    compose::PreparedDraftSend::Refused(view) => serde_json::to_value(view),
+                }
                 .map_err(|_| core(peppy_client_core::Error::Database))
             }
             "_worker_draft_abort_send_intent" => {

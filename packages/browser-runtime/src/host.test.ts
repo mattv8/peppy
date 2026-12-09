@@ -2459,6 +2459,26 @@ describe("browser host RPC", () => {
     expect(blockedSession.calls).not.toContainEqual(expect.objectContaining({ command: "_worker_draft_prepare_send" }));
   });
 
+  it("returns a preparation refusal without starting an intent or transport", async () => {
+    const refusal = { accepted: false, status: "failed-before-submit", reason: "members_changed", revision: "3", group: { members: ["+14155552671", "+14155552672"], memberRevision: "4" } };
+    const mutate = vi.fn(async () => refusal);
+    const json = vi.fn();
+    const discard = vi.fn();
+    const synchronizeDraft = vi.fn();
+    const input = { id: "00000000-0000-4000-8000-000000000001", expectedRevision: "3" };
+    await expect(sendBrowserDraft({
+      session: { signal: new AbortController().signal, mutate },
+      transport: { json, discard },
+      synchronizeDraft,
+      args: { input },
+    })).resolves.toEqual(refusal);
+    expect(mutate).toHaveBeenCalledTimes(1);
+    expect(mutate).toHaveBeenCalledWith("_worker_draft_prepare_send", { input });
+    expect(json).not.toHaveBeenCalled();
+    expect(discard).not.toHaveBeenCalled();
+    expect(synchronizeDraft).not.toHaveBeenCalled();
+  });
+
   it("passes an optional string reply target to the send gate and refuses other types", async () => {
     const draftId = "00000000-0000-4000-8000-000000000001";
     const calls: Array<{ command: string; args: Record<string, unknown> }> = [];

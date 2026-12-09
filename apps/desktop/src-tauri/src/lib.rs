@@ -3133,12 +3133,12 @@ async fn send_draft_for_window_traced(
         session.request_work();
         return Err(terminated_draft_send_error(reason));
     }
-    let input = blocking({
+    let prepared = blocking({
         let session = session.clone();
         move || {
             session.check_draft_media_distribution(&input, true)?;
             let (gateways, known) = session.gateways();
-            compose::prepare_draft_send(
+            compose::prepare_draft_send_reviewed(
                 &session.client,
                 &input,
                 known.then_some(gateways.as_slice()),
@@ -3147,6 +3147,10 @@ async fn send_draft_for_window_traced(
         }
     })
     .await?;
+    let input = match prepared {
+        compose::PreparedDraftSend::Ready(input) => input,
+        compose::PreparedDraftSend::Refused(view) => return Ok(view),
+    };
     if draft_contains_attachments(&session, &input).await? {
         attachment_retention::ensure_negotiated(&session)?;
     }
