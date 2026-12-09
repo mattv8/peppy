@@ -120,6 +120,208 @@ async fn end_compose_intent_rejects_foreign_moved_draft_without_rescoping() {
 }
 
 #[tokio::test]
+async fn scoped_composer_cannot_learn_foreign_destination_of_its_own_old_draft() {
+    use peppy_desktop_api::compose::EndComposeIntentInput;
+    let fixture = fixture_at("http://127.0.0.1:9");
+    let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+    unlock(&session, &fixture);
+    let target = incoming(&session, "+15555550100", "history");
+    let old = session.client.recipientless_compose_draft().unwrap();
+    let source = old.conversation_id.to_string();
+    let moved = session
+        .save_draft(&input(
+            &old.draft_id.to_string(),
+            &source,
+            "foreign",
+            &["+15555550100"],
+            "0",
+        ))
+        .unwrap();
+    assert_eq!(moved.conversation_id, target);
+    let state = state(&fixture);
+    let request = || EndComposeIntentInput {
+        id: old.draft_id.to_string(),
+        conversation_id: source.clone(),
+        expected_revision: "0".into(),
+        return_to_conversation_id: None,
+    };
+
+    let scoped =
+        crate::end_compose_intent_for_window(&state, &label(&source), session.clone(), request())
+            .await
+            .unwrap_err();
+    assert_eq!(scoped.code, "invalid-draft");
+    assert_eq!(scoped.conversation_id, None);
+    assert_eq!(scoped.draft_id, None);
+    assert_eq!(scoped.current_revision, None);
+    assert!(state.composer_scopes.lock().unwrap().is_empty());
+
+    let main =
+        crate::end_compose_intent_for_window(&state, crate::tray::MAIN, session.clone(), request())
+            .await
+            .unwrap_err();
+    assert_eq!(main.code, "draft-moved");
+    assert_eq!(main.conversation_id, Some(target.clone()));
+    assert_eq!(main.draft_id, Some(moved.id.clone()));
+    assert!(main.current_revision.is_some());
+    assert!(state.composer_scopes.lock().unwrap().is_empty());
+    assert_eq!(
+        session
+            .client
+            .compose_draft(moved.id.parse().unwrap())
+            .unwrap()
+            .unwrap()
+            .text,
+        "foreign"
+    );
+}
+
+#[tokio::test]
+async fn returned_source_composer_loses_scope_before_its_window_closes() {
+    use peppy_desktop_api::compose::{BeginComposeIntentInput, EndComposeIntentInput};
+    let fixture = fixture_at("http://127.0.0.1:9");
+    let session = Arc::new(open(&fixture, &fixture.binding, &[]));
+    unlock(&session, &fixture);
+    let origin = incoming(&session, "+15555550100", "history");
+    let started = session
+        .begin_compose_intent(&BeginComposeIntentInput {
+            conversation_id: origin.clone(),
+            recipient_ids: vec!["+15555550100".into()],
+        })
+        .unwrap();
+    let moved = session
+        .save_draft(&input(
+            &started.id,
+            &origin,
+            "return me",
+            &["+15555550100", "+15555550101"],
+            &started.revision,
+        ))
+        .unwrap();
+    let fork = moved.conversation_id.clone();
+    let source_label = label(&fork);
+    let state = state(&fixture);
+    let returned = crate::end_compose_intent_for_window(
+        &state,
+        crate::tray::MAIN,
+        session.clone(),
+        EndComposeIntentInput {
+            id: moved.id.clone(),
+            conversation_id: fork.clone(),
+            expected_revision: moved.revision.clone(),
+            return_to_conversation_id: Some(origin.clone()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(returned.conversation_id, origin);
+
+    // The source window is still open: no close has been acknowledged.
+    let refused = match load_state_for_window(
+        &state,
+        &source_label,
+        session.clone(),
+        Some(fork.clone()),
+        None,
+        None,
+        Default::default(),
+    )
+    .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("returned source window must not load the origin"),
+    };
+    assert_eq!(refused.code, "window-context");
+    assert!(state
+        .composer_scopes
+        .lock()
+        .unwrap()
+        .get(&source_label)
+        .is_none());
+    for conversation in [&fork, &origin] {
+        assert!(
+            crate::effective_composer_conversation(
+                &state,
+                &source_label,
+                &session,
+                Some(conversation),
+            )
+            .is_err()
+        );
+    }
+    let scoped_end = crate::end_compose_intent_for_window(
+        &state,
+        &source_label,
+        session.clone(),
+        EndComposeIntentInput {
+            id: returned.id.clone(),
+            conversation_id: fork.clone(),
+            expected_revision: returned.revision.clone(),
+            return_to_conversation_id: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(scoped_end.code, "window-context");
+    let scoped_save = save_draft_for_window(
+        &state,
+        &source_label,
+        session.clone(),
+        input(
+            &returned.id,
+            &origin,
+            "scoped write",
+            &["+15555550100"],
+            &returned.revision,
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(scoped_save.code, "window-context");
+    assert_eq!(
+        session
+            .client
+            .compose_draft(returned.id.parse().unwrap())
+            .unwrap()
+            .unwrap()
+            .text,
+        "return me"
+    );
+
+    // Main keeps following the persisted redirect, and the origin's own composer is unaffected.
+    let (main, _) = load_state_for_window(
+        &state,
+        crate::tray::MAIN,
+        session.clone(),
+        Some(fork.clone()),
+        None,
+        None,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        main.active_conversation_id.as_deref(),
+        Some(origin.as_str())
+    );
+    let (origin_composer, _) = load_state_for_window(
+        &state,
+        &label(&origin),
+        session.clone(),
+        Some(origin.clone()),
+        None,
+        None,
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        origin_composer.active_conversation_id.as_deref(),
+        Some(origin.as_str())
+    );
+}
+
+#[tokio::test]
 async fn end_compose_intent_main_return_targets_destination_and_closes_source() {
     use peppy_desktop_api::compose::{BeginComposeIntentInput, EndComposeIntentInput};
     let fixture = fixture_at("http://127.0.0.1:9");
