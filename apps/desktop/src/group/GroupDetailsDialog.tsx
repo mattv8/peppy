@@ -115,6 +115,7 @@ export function GroupDetailsDialog({ group, contactName, toneSeed, onOpenContact
   const mounted = useRef(false);
   const dismissingRef = useRef(new Set<string>());
   const [dismissingMembers, setDismissingMembers] = useState<ReadonlySet<string>>(new Set());
+  const [dismissingIds, setDismissingIds] = useState<ReadonlySet<string>>(new Set());
   const [recipients, setRecipients] = useState<string[]>([]);
   const [addError, setAddError] = useState<{ text: string; member?: string } | null>(null);
   const [pendingCall, setPendingCall] = useState(false);
@@ -143,9 +144,9 @@ export function GroupDetailsDialog({ group, contactName, toneSeed, onOpenContact
   // The snapshot wins: a failed call or a refusal for a member stops showing once a change for them is in flight.
   useEffect(() => {
     const inFlightFor = (member: string) => memberChanges.some(change => change.member === member && change.state === "sending");
-    if (refusal && !dismissingMembers.has(refusal.member) && inFlightFor(refusal.member)) setRefusal(null);
+    if (refusal && inFlightFor(refusal.member)) setRefusal(null);
     if (addError?.member && inFlightFor(addError.member)) setAddError(null);
-  }, [refusal, addError, memberChanges, dismissingMembers]);
+  }, [refusal, addError, memberChanges]);
 
   /** Where focus goes for a target: a dismissed row without its remove button falls to its contact button, an add with no field to Close. */
   const focusTarget = (target: FocusTarget) => {
@@ -236,18 +237,18 @@ export function GroupDetailsDialog({ group, contactName, toneSeed, onOpenContact
   };
 
   /** Dismiss: the refused person's own chip goes; focus moves to the control the row leaves behind. */
-  const dismiss = (target: MemberChangeRef) => {
+  const dismiss = (target: MemberChangeRef, control: HTMLButtonElement) => {
     if (dismissingRef.current.has(target.member)) return;
     const focus: FocusTarget = target.action === "add" ? { kind: "add" } : { kind: "remove", member: target.member };
     // Everything the row stands for goes: a local refusal shown for the member, and every server result the member has.
     // The row shows one of them, so none may stay hidden behind it.
     const refusedHere = refusal?.member === target.member;
     const results = memberChanges.filter(change => change.member === target.member && (change.state === "not_done" || change.state === "unknown"));
+    if (refusedHere && refusal.action === "add") setRecipients(current => current[0] === target.member ? [] : current);
     const finish = () => {
       if (refusedHere) {
         setRefusal(current => current === refusal ? null : current);
-        if (refusal.action === "add") setRecipients(current => current[0] === target.member ? [] : current);
-        pendingFocus.current = focus;
+        if (document.activeElement === control || (!control.isConnected && document.activeElement === document.body)) pendingFocus.current = focus;
       } else focusTarget(focus);
     };
     if (!refusedHere || results.length === 0) {
@@ -257,10 +258,17 @@ export function GroupDetailsDialog({ group, contactName, toneSeed, onOpenContact
     }
     dismissingRef.current.add(target.member);
     setDismissingMembers(new Set(dismissingRef.current));
+    const ids = results.map(change => change.requestId);
+    setDismissingIds(current => new Set([...current, ...ids]));
     void Promise.allSettled(results.map(change => changes!.onDismiss(change.requestId))).then(() => {
       if (!mounted.current) return;
       dismissingRef.current.delete(target.member);
       setDismissingMembers(new Set(dismissingRef.current));
+      setDismissingIds(current => {
+        const next = new Set(current);
+        ids.forEach(id => next.delete(id));
+        return next;
+      });
       finish();
     });
   };
@@ -273,7 +281,7 @@ export function GroupDetailsDialog({ group, contactName, toneSeed, onOpenContact
   const openRef = (member: string) => registerIn(openButtons.current, member);
 
   const rows: MemberRow[] = changes
-    ? memberRows({ members, memberChanges: memberChanges.filter(change => !dismissingMembers.has(change.member)), settling: changes.settling ? changes.settlingMember : undefined, refusal })
+    ? memberRows({ members, memberChanges: memberChanges.filter(change => !dismissingIds.has(change.requestId)), settling: changes.settling ? changes.settlingMember : undefined, refusal })
     : members.map(member => ({ member, pending: false }));
 
   const rowControls: RowControls | undefined = changes ? {
