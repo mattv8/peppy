@@ -33,14 +33,14 @@ export function ChangeBadge({ id, action, state }: { id: string; action: MemberC
 }
 
 /** Dismisses a `not_done` or `unknown` change: a text link whose name is its visible text; the change is its description. */
-export function ChangeDismiss({ target, describedBy, dismissing, onDismiss }: { target: MemberChangeRef; describedBy?: string; dismissing?: boolean; onDismiss(target: MemberChangeRef): void }) {
-  return <button type="button" className="link-button" data-member-change-dismiss={target.requestId} aria-describedby={describedBy} aria-disabled={dismissing || undefined} onClick={() => { if (!dismissing) onDismiss(target); }}>
+export function ChangeDismiss({ target, describedBy, dismissing, onDismiss }: { target: MemberChangeRef; describedBy?: string; dismissing?: boolean; onDismiss(target: MemberChangeRef, control: HTMLButtonElement): void }) {
+  return <button type="button" className="link-button" data-member-change-dismiss={target.requestId} aria-describedby={describedBy} aria-disabled={dismissing || undefined} onClick={(event) => { if (!dismissing) onDismiss(target, event.currentTarget); }}>
     {peppyCopy.help_dismiss}
   </button>;
 }
 
 /** A change for an address that is not on the roster yet: a pending add, shown where the member will sit. */
-export function PendingRow({ row, displayName, toneSeed, dismissing, onDismiss }: { row: MemberRow; displayName: string; toneSeed: string; dismissing?: boolean; onDismiss(target: MemberChangeRef): void }) {
+export function PendingRow({ row, displayName, toneSeed, dismissing, onDismiss }: { row: MemberRow; displayName: string; toneSeed: string; dismissing?: boolean; onDismiss(target: MemberChangeRef, control: HTMLButtonElement): void }) {
   const change = row.change;
   if (!change) return null;
   const detail = changeDetailText(change, displayName);
@@ -76,7 +76,7 @@ export type RowControls = {
   onRemove(member: string): void;
   onCancel(member: string): void;
   onConfirm(member: string): void;
-  onDismiss(target: MemberChangeRef): void;
+  onDismiss(target: MemberChangeRef, control: HTMLButtonElement): void;
   dismissingMembers: ReadonlySet<string>;
 };
 

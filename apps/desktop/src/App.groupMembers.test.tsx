@@ -935,9 +935,63 @@ describe("correction round: begin, queue, projection and rows", () => {
     await act(async () => held.get("r-old")!());
     expect(dismiss).toHaveAttribute("aria-disabled", "true");
     expect(document.querySelector('[data-member-change-dismiss="r-unknown"]')).toBeNull();
+    const refreshHold = holdNextLoad(GROUP);
     await act(async () => held.get("r-unknown")!());
+    await waitFor(() => expect(refreshHold.release).toBeDefined());
+    expect(document.querySelector('[data-member-change-dismiss="local-refusal"]')).toBe(dismiss);
+    expect(document.querySelector('[data-member-change-dismiss="r-unknown"]')).toBeNull();
+    await act(async () => refreshHold.release!());
     await waitFor(() => expect(document.getElementById(`group-member-pending-${NEW}`)).toBeNull());
     expect(addInput()).toHaveFocus();
+  });
+
+  it("shows a new sending retry while old results are dismissing", async () => {
+    seedGroup({ memberChanges: [{ requestId: "r-old", action: "add", member: NEW, state: "unknown" }] });
+    render(<App />);
+    await openDetails();
+    vi.mocked(bridge.request_group_member_change).mockResolvedValueOnce({ accepted: false, reason: "rejected" });
+    commitAddress(NEW);
+    fireEvent.keyDown(addForm(), { key: "Enter" });
+    await waitFor(() => expect(document.querySelector('[data-member-change-dismiss="local-refusal"]')).toBeInTheDocument());
+    const held: { release?: () => void } = {};
+    vi.mocked(bridge.dismiss_group_member_change).mockImplementationOnce(id => new Promise(resolve => {
+      held.release = () => { host.dismissGroupMemberChange(id); resolve(); };
+    }));
+    fireEvent.click(document.querySelector('[data-member-change-dismiss="local-refusal"]')!);
+    await waitFor(() => expect(held.release).toBeDefined());
+    expect(addInput()).toBeInTheDocument();
+    commitAddress(NEW);
+    fireEvent.keyDown(addForm(), { key: "Enter" });
+    await waitFor(() => expect(document.getElementById(`group-member-pending-${NEW}`)).toHaveAttribute("data-member-change-state", "sending"));
+    await act(async () => held.release!());
+    await waitFor(() => expect(bridge.dismiss_group_member_change).toHaveBeenCalledTimes(1));
+    expect(document.getElementById(`group-member-pending-${NEW}`)).toHaveAttribute("data-member-change-state", "sending");
+  });
+
+  it("does not steal focus or clear a new chip after a delayed dismissal", async () => {
+    seedGroup({ memberChanges: [{ requestId: "r-old", action: "add", member: NEW, state: "unknown" }] });
+    render(<App />);
+    await openDetails();
+    vi.mocked(bridge.request_group_member_change).mockResolvedValueOnce({ accepted: false, reason: "rejected" });
+    commitAddress(NEW);
+    fireEvent.keyDown(addForm(), { key: "Enter" });
+    await waitFor(() => expect(document.querySelector('[data-member-change-dismiss="local-refusal"]')).toBeInTheDocument());
+    const held: { release?: () => void } = {};
+    vi.mocked(bridge.dismiss_group_member_change).mockImplementationOnce(id => new Promise(resolve => {
+      held.release = () => { host.dismissGroupMemberChange(id); resolve(); };
+    }));
+    const dismiss = document.querySelector<HTMLButtonElement>('[data-member-change-dismiss="local-refusal"]')!;
+    act(() => dismiss.focus());
+    fireEvent.click(dismiss);
+    await waitFor(() => expect(held.release).toBeDefined());
+    expect(addInput()).toBeInTheDocument();
+    commitAddress(NEW);
+    const close = document.getElementById("group-details-close")!;
+    act(() => close.focus());
+    await act(async () => held.release!());
+    await waitFor(() => expect(document.querySelector('[data-member-change-dismiss="local-refusal"]')).toBeNull());
+    expect(close).toHaveFocus();
+    expect(document.getElementById("group-member-add-chip")).toHaveTextContent("202");
   });
 
   it("does not move focus after a pending dismissal's dialog closes", async () => {
@@ -959,12 +1013,14 @@ describe("correction round: begin, queue, projection and rows", () => {
     fireEvent.click(dismiss);
     await waitFor(() => expect(held.release).toBeDefined());
     fireEvent.click(document.getElementById("group-details-close")!);
-    const river = screen.getByRole("button", { name: /^River/ });
-    fireEvent.click(river);
-    act(() => river.focus());
+    const opener = document.getElementById("header-group-details");
+    expect(opener).toHaveFocus();
+    const deletes = vi.spyOn(Set.prototype, "delete");
     await act(async () => held.release!());
-    await waitFor(() => expect(screen.getByText("Hello from River")).toBeInTheDocument());
-    expect(river).toHaveFocus();
+    await waitFor(() => expect(host.dismissedMemberChanges).toContain("r-old"));
+    expect(opener).toHaveFocus();
+    expect(deletes.mock.calls.some(([value]) => value === NEW)).toBe(false);
+    deletes.mockRestore();
   });
 });
 
