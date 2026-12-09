@@ -18,6 +18,7 @@ internal class RcsMediaSendCoordinator(
      * once; it cannot loop, because the fresh listing filters the commands a phone rule holds.
      */
     private val rediscover: () -> Unit = {},
+    private val sendCaption: (RcsNativeCommand, () -> Unit) -> RcsNativeSendOutcome = { _, _ -> RcsNativeSendOutcome.REFUSED },
 ) {
     fun submit(attachment: RcsMediaAttachment): Boolean {
         return queue.submit(attachment.identity, rediscover) { lease ->
@@ -63,6 +64,23 @@ internal class RcsMediaSendCoordinator(
         }
     }
 
+    fun submitCaption(command: RcsNativeCommand): Boolean {
+        return queue.submit("${command.commandId}/caption", rediscover) { lease ->
+            if (!lease.isCurrent()) return@submit
+            val outcome = try {
+                sendCaption(command) { lease.afterRelease(statusChanged) }
+            } catch (_: Throwable) {
+                RcsNativeSendOutcome.OUTCOME_UNKNOWN
+            }
+            when (outcome) {
+                RcsNativeSendOutcome.SUBMITTED -> lease.afterRelease(statusChanged)
+                RcsNativeSendOutcome.OUTCOME_UNKNOWN -> publishCaption(lease, command.commandId, "outcome_unknown")
+                RcsNativeSendOutcome.MEMBERS_CHANGED -> publishCaption(lease, command.commandId, "members_changed")
+                RcsNativeSendOutcome.REFUSED, RcsNativeSendOutcome.HELD, RcsNativeSendOutcome.CARRIER_ONLY -> Unit
+            }
+        }
+    }
+
     private fun runNative(lease: RcsMediaTransferQueue.Lease, attachment: RcsMediaAttachment) {
         val outcome = try { send(RcsNativeCommand(attachment.commandId, attachment.conversationId, attachment.recipient), attachment.attachmentIndex) { lease.afterRelease(statusChanged) } }
         catch (_: Throwable) { RcsNativeSendOutcome.OUTCOME_UNKNOWN }
@@ -84,6 +102,17 @@ internal class RcsMediaSendCoordinator(
         if (published) lease.afterRelease(statusChanged)
     }
 
+    private fun publishCaption(lease: RcsMediaTransferQueue.Lease, commandId: String, outcome: String) {
+        val published = try {
+            lease.publish { core.recordCaptionOutcome(commandId, outcome, nowMs()) }
+        } catch (_: MobileBindingsException.RuleHeld) {
+            return
+        } catch (_: MobileBindingsException.InvalidRequest) {
+            return
+        }
+        if (published) lease.afterRelease(statusChanged)
+    }
+
     private fun uploadOutcome(upload: RcsMediaUploadResult): String = when (upload.code) {
         "invalid_request", "not_found" -> "rejected"
         "failed", "busy", "unknown", "rejected", "not_allowed_mime", "too_large" -> upload.code
@@ -100,6 +129,7 @@ internal interface RcsMediaSendCore {
     fun markUploading(attachment: RcsMediaAttachment)
     fun markReferenceReady(attachment: RcsMediaAttachment, mediaRef: String, uploadedAtMs: Long)
     fun recordOutcome(attachment: RcsMediaAttachment, outcome: String, atMs: Long)
+    fun recordCaptionOutcome(commandId: String, outcome: String, atMs: Long) = Unit
 }
 internal interface RcsMediaSendGo {
     fun upload(path: File, attachment: RcsMediaAttachment): RcsMediaUploadResult

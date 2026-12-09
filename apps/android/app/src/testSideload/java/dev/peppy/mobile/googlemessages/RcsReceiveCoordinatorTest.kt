@@ -1241,6 +1241,178 @@ class RcsReceiveCoordinatorTest {
         assertEquals(3, google.requests.size)
     }
 
+    @Test fun `live duplicate record with late attachments still wakes media receive`() {
+        val core = FakeCore(listOf(conv("core-a", "google-a")))
+        var mediaWakes = 0
+        val coordinator = coordinator(core, requestMediaReceive = { mediaWakes++ })
+        val first = JSONObject()
+            .put("code", "ok")
+            .put("record", JSONObject()
+                .put("google_message_id", "msg-91043")
+                .put("google_conversation_id", "google-a")
+                .put("direction", "incoming")
+                .put("body", "caption")
+                .put("sent_at_ms", BASE + 1_000))
+            .toString()
+        val duplicateWithMedia = JSONObject()
+            .put("code", "ok")
+            .put("record", JSONObject()
+                .put("google_message_id", "msg-91043")
+                .put("google_conversation_id", "google-a")
+                .put("direction", "incoming")
+                .put("body", "caption")
+                .put("sent_at_ms", BASE + 1_000)
+                .put("attachments", JSONArray().put(JSONObject()
+                    .put("index", 0)
+                    .put("mime", "image/jpeg")
+                    .put("name", "attachment.jpg")
+                    .put("size", 249_864)
+                    .put("media_ref", """{"media_id":"full-1"}""")
+                    .put("too_large", false))))
+            .toString()
+
+        coordinator.receive(first)
+        assertEquals(0, mediaWakes)
+        coordinator.receive(duplicateWithMedia)
+        assertEquals(1, mediaWakes)
+        assertEquals(2, core.ingestedRecords.size)
+    }
+
+    @Test fun `rejected live and historical records with attachments do not wake media receive`() {
+        val attachment = JSONObject()
+            .put("index", 0)
+            .put("mime", "image/jpeg")
+            .put("name", "attachment.jpg")
+            .put("size", 249_864)
+            .put("media_ref", """{"media_id":"full-1"}""")
+            .put("too_large", false)
+        val liveRejected = JSONObject()
+            .put("code", "ok")
+            .put("record", JSONObject()
+                .put("google_message_id", "msg-live-rejected")
+                .put("google_conversation_id", "google-a")
+                .put("direction", "incoming")
+                .put("body", "")
+                .put("sent_at_ms", BASE + 1_000)
+                .put("attachments", JSONArray().put(attachment)))
+            .toString()
+        val historicalRejected = JSONObject()
+            .put("google_message_id", "msg-hist-rejected")
+            .put("google_conversation_id", "google-a")
+            .put("direction", "incoming")
+            .put("body", "")
+            .put("sent_at_ms", BASE + 2_000)
+            .put("attachments", JSONArray().put(attachment))
+        val core = FakeCore(listOf(conv("core-a", "google-a"))).apply {
+            refusals["msg-live-rejected"] = "conversation_unproven"
+            refusals["msg-hist-rejected"] = "provider_floor"
+        }
+        val google = FakeGoogle(emptyMap()).apply {
+            fetchHook = { _, _ ->
+                JSONObject()
+                    .put("code", "ok")
+                    .put("records", JSONArray().put(historicalRejected))
+                    .put("signals", JSONArray())
+                    .put("has_more", false)
+                    .put("newest_ms", BASE + 2_000)
+                    .toString()
+            }
+        }
+        var mediaWakes = 0
+        val coordinator = coordinator(core, requestMediaReceive = { mediaWakes++ })
+
+        coordinator.receive(liveRejected)
+        assertEquals(0, mediaWakes)
+
+        assertEquals(RcsRecoveryResult.COMPLETE, coordinator.resumeConversation(google, "google-a"))
+        assertEquals(0, mediaWakes)
+        assertEquals(2, core.ingestedRecords.size)
+    }
+
+    @Test fun `text-only historical page does not wake media receive and multi-attachment page coalesces to one wake`() {
+        val textGoogle = FakeGoogle(mapOf("google-a" to listOf(Msg("t1", BASE + 1_000), Msg("t2", BASE + 2_000))))
+        val textCore = FakeCore(listOf(conv("core-a", "google-a")))
+        var textWakes = 0
+        assertEquals(
+            RcsRecoveryResult.COMPLETE,
+            coordinator(textCore, requestMediaReceive = { textWakes++ }).resumeConversation(textGoogle, "google-a"),
+        )
+        assertEquals(0, textWakes)
+        assertEquals(2, textCore.ingestedRecords.size)
+
+        fun mediaRecord(id: String, sentAtMs: Long, mediaId: String) = JSONObject()
+            .put("google_message_id", id)
+            .put("google_conversation_id", "google-a")
+            .put("direction", "incoming")
+            .put("body", "")
+            .put("sent_at_ms", sentAtMs)
+            .put("attachments", JSONArray().put(JSONObject()
+                .put("index", 0)
+                .put("mime", "image/jpeg")
+                .put("name", "$id.jpg")
+                .put("size", 12_345)
+                .put("media_ref", """{"media_id":"$mediaId"}""")
+                .put("too_large", false)))
+
+        val mediaGoogle = FakeGoogle(emptyMap()).apply {
+            fetchHook = { _, _ ->
+                JSONObject()
+                    .put("code", "ok")
+                    .put("records", JSONArray()
+                        .put(mediaRecord("m1", BASE + 1_000, "ref-1"))
+                        .put(mediaRecord("m2", BASE + 2_000, "ref-2")))
+                    .put("signals", JSONArray())
+                    .put("has_more", false)
+                    .put("newest_ms", BASE + 2_000)
+                    .toString()
+            }
+        }
+        val mediaCore = FakeCore(listOf(conv("core-a", "google-a")))
+        var mediaWakes = 0
+        assertEquals(
+            RcsRecoveryResult.COMPLETE,
+            coordinator(mediaCore, requestMediaReceive = { mediaWakes++ }).resumeConversation(mediaGoogle, "google-a"),
+        )
+        assertEquals(1, mediaWakes)
+        assertEquals(2, mediaCore.ingestedRecords.size)
+    }
+
+    @Test fun `historical duplicate record with late attachments still wakes media receive`() {
+        val duplicateRecord = JSONObject()
+            .put("google_message_id", "msg-91043")
+            .put("google_conversation_id", "google-a")
+            .put("direction", "incoming")
+            .put("body", "")
+            .put("sent_at_ms", BASE + 1_000)
+            .put("attachments", JSONArray().put(JSONObject()
+                .put("index", 0)
+                .put("mime", "image/jpeg")
+                .put("name", "attachment.jpg")
+                .put("size", 249_864)
+                .put("media_ref", """{"media_id":"full-1"}""")
+                .put("too_large", false)))
+        val core = FakeCore(listOf(conv("core-a", "google-a"))).apply {
+            messages += "msg-91043"
+        }
+        val google = FakeGoogle(emptyMap()).apply {
+            fetchHook = { _, _ ->
+                JSONObject()
+                    .put("code", "ok")
+                    .put("records", JSONArray().put(duplicateRecord))
+                    .put("signals", JSONArray())
+                    .put("has_more", false)
+                    .put("newest_ms", BASE + 1_000)
+                    .toString()
+            }
+        }
+        var mediaWakes = 0
+        val coordinator = coordinator(core, requestMediaReceive = { mediaWakes++ })
+
+        coordinator.resume(google)
+        assertEquals(1, mediaWakes)
+        assertEquals(1, core.ingestedRecords.size)
+    }
+
     private fun protocolSwitch(googleId: String) = JSONObject().put("code", "protocol_switch").put("google_conversation_id", googleId).toString()
 
     private fun coordinator(
@@ -1252,6 +1424,7 @@ class RcsReceiveCoordinatorTest {
         elapsedMs: () -> Long = SystemClock::elapsedRealtime,
         requestUpload: () -> Unit = {},
         requestReactionUpload: () -> Unit = {},
+        requestMediaReceive: () -> Unit = {},
     ) = RcsReceiveCoordinator(
         ApplicationProvider.getApplicationContext(),
         core,
@@ -1262,6 +1435,7 @@ class RcsReceiveCoordinatorTest {
         elapsedMs,
         requestUpload,
         requestReactionUpload,
+        requestMediaReceive,
     )
 
     private fun assertRecoveryAbort(code: Long, recoveryAbort: Boolean = true, action: () -> RcsRecoveryResult): RcsRecoveryResult {

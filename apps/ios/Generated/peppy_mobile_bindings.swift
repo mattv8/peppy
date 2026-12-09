@@ -22667,6 +22667,15 @@ public func gatewayGroupCreateState(client: NativeClient, conversationId: String
     )
 })
 }
+public func gatewayHasPendingRcsMediaCaption(client: NativeClient, commandId: String)throws  -> Bool  {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_func_gateway_has_pending_rcs_media_caption(
+        FfiConverterTypeNativeClient_lower(client),
+        FfiConverterString.lower(commandId),uniffiCallStatus
+    )
+})
+}
 /**
  * Applies one complete Google group candidate snapshot and reports counts only.
  */
@@ -22773,6 +22782,16 @@ public func gatewayPendingRcsMediaCommands(client: NativeClient, nowMs: Int64)th
     )
 })
 }
+public func gatewayPrepareNativeRcsMediaCaptionSend(client: NativeClient, commandId: String, nowMs: Int64)throws  -> NativeRcsSendPreparation  {
+    return try  FfiConverterTypeNativeRcsSendPreparation_lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_func_gateway_prepare_native_rcs_media_caption_send(
+        FfiConverterTypeNativeClient_lower(client),
+        FfiConverterString.lower(commandId),
+        FfiConverterInt64.lower(nowMs),uniffiCallStatus
+    )
+})
+}
 /**
  * Captures core-owned stored mapping facts for a trusted native observation.
  */
@@ -22831,6 +22850,24 @@ public func gatewayRecordRcsExplicitUnlinkCompleted(client: NativeClient, observ
         FfiConverterTypeNativeClient_lower(client),
         FfiConverterInt64.lower(observedAtMs),
         FfiConverterInt64.lower(nowMs),uniffiCallStatus
+    )
+}
+}
+public func gatewayRecordRcsMediaCaptionCommit(client: NativeClient, commandId: String)throws   {try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_func_gateway_record_rcs_media_caption_commit(
+        FfiConverterTypeNativeClient_lower(client),
+        FfiConverterString.lower(commandId),uniffiCallStatus
+    )
+}
+}
+public func gatewayRecordRcsMediaCaptionOutcome(client: NativeClient, commandId: String, code: String, atMs: Int64)throws   {try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
+        uniffiCallStatus in
+    uniffi_peppy_mobile_bindings_fn_func_gateway_record_rcs_media_caption_outcome(
+        FfiConverterTypeNativeClient_lower(client),
+        FfiConverterString.lower(commandId),
+        FfiConverterString.lower(code),
+        FfiConverterInt64.lower(atMs),uniffiCallStatus
     )
 }
 }
@@ -23169,6 +23206,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_peppy_mobile_bindings_checksum_func_gateway_group_create_state() != 41725) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_peppy_mobile_bindings_checksum_func_gateway_has_pending_rcs_media_caption() != 10172) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_peppy_mobile_bindings_checksum_func_gateway_ingest_group_candidates() != 15943) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -23199,6 +23239,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_peppy_mobile_bindings_checksum_func_gateway_pending_rcs_media_commands() != 17567) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_peppy_mobile_bindings_checksum_func_gateway_prepare_native_rcs_media_caption_send() != 53128) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_peppy_mobile_bindings_checksum_func_gateway_prepare_native_rcs_send() != 18512) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -23212,6 +23255,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_peppy_mobile_bindings_checksum_func_gateway_record_rcs_explicit_unlink_completed() != 44008) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_peppy_mobile_bindings_checksum_func_gateway_record_rcs_media_caption_commit() != 19943) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_peppy_mobile_bindings_checksum_func_gateway_record_rcs_media_caption_outcome() != 56647) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_peppy_mobile_bindings_checksum_func_gateway_record_rcs_media_commit() != 63478) {

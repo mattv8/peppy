@@ -827,6 +827,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_group_create_state(
     ): Int
+    external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_has_pending_rcs_media_caption(
+    ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_ingest_group_candidates(
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_issue_rcs_media_permit(
@@ -847,6 +849,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_pending_rcs_media_commands(
     ): Int
+    external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_prepare_native_rcs_media_caption_send(
+    ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_prepare_native_rcs_send(
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_proved_group_member_digest(
@@ -856,6 +860,10 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_publish_rcs_eligibility(
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_record_rcs_explicit_unlink_completed(
+    ): Int
+    external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_record_rcs_media_caption_commit(
+    ): Int
+    external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_record_rcs_media_caption_outcome(
     ): Int
     external fun uniffi_peppy_mobile_bindings_checksum_func_gateway_record_rcs_media_commit(
     ): Int
@@ -2328,6 +2336,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_func_gateway_group_create_state(`client`: Long,`conversationId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_has_pending_rcs_media_caption(`client`: Long,`commandId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Byte
     external fun uniffi_peppy_mobile_bindings_fn_func_gateway_ingest_group_candidates(`client`: Long,`snapshotJson`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_func_gateway_issue_rcs_media_permit(`client`: Long,`commandId`: RustBuffer.ByValue,`attachmentIndex`: Int,`nowMs`: Long,uniffi_out_err: Pointer, 
@@ -2348,6 +2358,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_peppy_mobile_bindings_fn_func_gateway_pending_rcs_media_commands(`client`: Long,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_prepare_native_rcs_media_caption_send(`client`: Long,`commandId`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
+    ): Long
     external fun uniffi_peppy_mobile_bindings_fn_func_gateway_prepare_native_rcs_send(`client`: Long,`commandId`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_peppy_mobile_bindings_fn_func_gateway_proved_group_member_digest(`client`: Long,`conversationId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -2357,6 +2369,10 @@ internal object UniffiLib {
     external fun uniffi_peppy_mobile_bindings_fn_func_gateway_publish_rcs_eligibility(`client`: Long,`publications`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): Int
     external fun uniffi_peppy_mobile_bindings_fn_func_gateway_record_rcs_explicit_unlink_completed(`client`: Long,`observedAtMs`: Long,`nowMs`: Long,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_record_rcs_media_caption_commit(`client`: Long,`commandId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_peppy_mobile_bindings_fn_func_gateway_record_rcs_media_caption_outcome(`client`: Long,`commandId`: RustBuffer.ByValue,`code`: RustBuffer.ByValue,`atMs`: Long,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_peppy_mobile_bindings_fn_func_gateway_record_rcs_media_commit(`client`: Long,`commandId`: RustBuffer.ByValue,`attachmentIndex`: Int,uniffi_out_err: Pointer, 
     ): Unit
@@ -2650,6 +2666,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_group_create_state() and 0xFFFF) != 41725) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_has_pending_rcs_media_caption() and 0xFFFF) != 10172) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_ingest_group_candidates() and 0xFFFF) != 15943) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -2680,6 +2699,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_pending_rcs_media_commands() and 0xFFFF) != 17567) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_prepare_native_rcs_media_caption_send() and 0xFFFF) != 53128) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_prepare_native_rcs_send() and 0xFFFF) != 18512) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -2693,6 +2715,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_record_rcs_explicit_unlink_completed() and 0xFFFF) != 44008) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_record_rcs_media_caption_commit() and 0xFFFF) != 19943) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_record_rcs_media_caption_outcome() and 0xFFFF) != 56647) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_peppy_mobile_bindings_checksum_func_gateway_record_rcs_media_commit() and 0xFFFF) != 63478) {
@@ -25628,6 +25656,19 @@ public object FfiConverterSequenceTypeNativeRcsBootstrapResolution: FfiConverter
     }
     
 
+    @Throws(MobileBindingsException::class) fun `gatewayHasPendingRcsMediaCaption`(`client`: NativeClient, `commandId`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    uniffiRustCallWithError(MobileBindingsException) { _status ->
+    UniffiLib.uniffi_peppy_mobile_bindings_fn_func_gateway_has_pending_rcs_media_caption(
+    
+        
+        FfiConverterTypeNativeClient.lower(`client`),
+        FfiConverterString.lower(`commandId`),_status)
+}
+    )
+    }
+    
+
         /**
          * Applies one complete Google group candidate snapshot and reports counts only.
          */
@@ -25774,6 +25815,20 @@ public object FfiConverterSequenceTypeNativeRcsBootstrapResolution: FfiConverter
     }
     
 
+    @Throws(MobileBindingsException::class) fun `gatewayPrepareNativeRcsMediaCaptionSend`(`client`: NativeClient, `commandId`: kotlin.String, `nowMs`: kotlin.Long): NativeRcsSendPreparation {
+            return FfiConverterTypeNativeRcsSendPreparation.lift(
+    uniffiRustCallWithError(MobileBindingsException) { _status ->
+    UniffiLib.uniffi_peppy_mobile_bindings_fn_func_gateway_prepare_native_rcs_media_caption_send(
+    
+        
+        FfiConverterTypeNativeClient.lower(`client`),
+        FfiConverterString.lower(`commandId`),
+        FfiConverterLong.lower(`nowMs`),_status)
+}
+    )
+    }
+    
+
         /**
          * Captures core-owned stored mapping facts for a trusted native observation.
          */
@@ -25851,6 +25906,32 @@ public object FfiConverterSequenceTypeNativeRcsBootstrapResolution: FfiConverter
         FfiConverterTypeNativeClient.lower(`client`),
         FfiConverterLong.lower(`observedAtMs`),
         FfiConverterLong.lower(`nowMs`),_status)
+}
+    
+    
+
+    @Throws(MobileBindingsException::class) fun `gatewayRecordRcsMediaCaptionCommit`(`client`: NativeClient, `commandId`: kotlin.String)
+        = 
+    uniffiRustCallWithError(MobileBindingsException) { _status ->
+    UniffiLib.uniffi_peppy_mobile_bindings_fn_func_gateway_record_rcs_media_caption_commit(
+    
+        
+        FfiConverterTypeNativeClient.lower(`client`),
+        FfiConverterString.lower(`commandId`),_status)
+}
+    
+    
+
+    @Throws(MobileBindingsException::class) fun `gatewayRecordRcsMediaCaptionOutcome`(`client`: NativeClient, `commandId`: kotlin.String, `code`: kotlin.String, `atMs`: kotlin.Long)
+        = 
+    uniffiRustCallWithError(MobileBindingsException) { _status ->
+    UniffiLib.uniffi_peppy_mobile_bindings_fn_func_gateway_record_rcs_media_caption_outcome(
+    
+        
+        FfiConverterTypeNativeClient.lower(`client`),
+        FfiConverterString.lower(`commandId`),
+        FfiConverterString.lower(`code`),
+        FfiConverterLong.lower(`atMs`),_status)
 }
     
     

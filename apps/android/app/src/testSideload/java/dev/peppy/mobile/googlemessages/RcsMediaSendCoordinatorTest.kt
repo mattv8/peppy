@@ -1,7 +1,6 @@
 package dev.peppy.mobile.googlemessages
 
 import java.io.File
-import java.nio.file.Files
 import java.util.ArrayDeque
 import java.util.concurrent.Executor
 import android.content.Context
@@ -198,6 +197,196 @@ class RcsMediaSendCoordinatorTest {
 
         assertEquals(1, statusChanges)
         assertEquals(0, rediscoveries)
+    }
+
+    @Test fun `caption serializes after attachment completion on the same media queue and triggers status change`() {
+        val executor = QueueExecutor()
+        val queue = RcsMediaTransferQueue(executor)
+        val events = mutableListOf<String>()
+        val attachment = RcsMediaAttachment("command", "conversation", "recipient", 0u, "attachment", "image/jpeg", "a.jpg", 1u, false)
+        val command = RcsNativeCommand("command", "conversation", "recipient")
+        var captionQueued = false
+        lateinit var coordinator: RcsMediaSendCoordinator
+        coordinator = RcsMediaSendCoordinator(
+            RcsMediaPrivateFiles(ApplicationProvider.getApplicationContext<Context>()),
+            queue,
+            UnusedMediaCore,
+            UnusedMediaGo,
+            send = { _, index, _ ->
+                events += "media:$index:${queue.current()}"
+                RcsNativeSendOutcome.SUBMITTED
+            },
+            nowMs = { 10L },
+            statusChanged = {
+                events += "status"
+                if (!captionQueued) {
+                    captionQueued = true
+                    assertTrue(coordinator.submitCaption(command))
+                }
+            },
+            sendCaption = { captionCmd, _ ->
+                events += "caption:${captionCmd.commandId}:${queue.current()}"
+                RcsNativeSendOutcome.SUBMITTED
+            },
+        )
+
+        assertTrue(coordinator.submit(attachment))
+        executor.runAll()
+
+        assertEquals(
+            listOf("media:0:command/0", "status", "caption:command:command/caption", "status"),
+            events,
+        )
+    }
+
+    @Test fun `caption members_changed and outcome_unknown publish durable caption outcome and wake`() {
+        for ((nativeOutcome, expectedCode) in listOf(
+            RcsNativeSendOutcome.MEMBERS_CHANGED to "members_changed",
+            RcsNativeSendOutcome.OUTCOME_UNKNOWN to "outcome_unknown",
+        )) {
+            val executor = QueueExecutor()
+            val captionOutcomes = mutableListOf<Triple<String, String, Long>>()
+            var statusChanges = 0
+            val coordinator = RcsMediaSendCoordinator(
+                RcsMediaPrivateFiles(ApplicationProvider.getApplicationContext<Context>()),
+                RcsMediaTransferQueue(executor),
+                object : RcsMediaSendCore by UnusedMediaCore {
+                    override fun recordCaptionOutcome(commandId: String, outcome: String, atMs: Long) {
+                        captionOutcomes += Triple(commandId, outcome, atMs)
+                    }
+                },
+                UnusedMediaGo,
+                { _, _, _ -> error("unused") },
+                { 42L },
+                statusChanged = { statusChanges++ },
+                sendCaption = { _, _ -> nativeOutcome },
+            )
+
+            assertTrue(coordinator.submitCaption(RcsNativeCommand("cmd", "conv", "peer")))
+            executor.runAll()
+
+            assertEquals(listOf(Triple("cmd", expectedCode, 42L)), captionOutcomes)
+            assertEquals(1, statusChanges)
+        }
+    }
+
+    @Test fun `caption held refused carrier_only and pending invalid_request wait without spinning`() {
+        for (nativeOutcome in listOf(
+            RcsNativeSendOutcome.HELD,
+            RcsNativeSendOutcome.REFUSED,
+            RcsNativeSendOutcome.CARRIER_ONLY,
+        )) {
+            val executor = QueueExecutor()
+            val captionOutcomes = mutableListOf<String>()
+            var statusChanges = 0
+            val coordinator = RcsMediaSendCoordinator(
+                RcsMediaPrivateFiles(ApplicationProvider.getApplicationContext<Context>()),
+                RcsMediaTransferQueue(executor),
+                object : RcsMediaSendCore by UnusedMediaCore {
+                    override fun recordCaptionOutcome(commandId: String, outcome: String, atMs: Long) {
+                        captionOutcomes += outcome
+                    }
+                },
+                UnusedMediaGo,
+                { _, _, _ -> error("unused") },
+                { 1L },
+                statusChanged = { statusChanges++ },
+                sendCaption = { _, _ -> nativeOutcome },
+            )
+
+            coordinator.submitCaption(RcsNativeCommand("cmd", "conv", "peer"))
+            executor.runAll()
+
+            assertTrue(captionOutcomes.isEmpty())
+            assertEquals(0, statusChanges)
+        }
+
+        // Pre-admission exception -> InvalidRequest from recordCaptionOutcome("outcome_unknown") does not spin.
+        val executor = QueueExecutor()
+        var statusChanges = 0
+        val coordinator = RcsMediaSendCoordinator(
+            RcsMediaPrivateFiles(ApplicationProvider.getApplicationContext<Context>()),
+            RcsMediaTransferQueue(executor),
+            object : RcsMediaSendCore by UnusedMediaCore {
+                override fun recordCaptionOutcome(commandId: String, outcome: String, atMs: Long) {
+                    throw MobileBindingsException.InvalidRequest()
+                }
+            },
+            UnusedMediaGo,
+            { _, _, _ -> error("unused") },
+            { 1L },
+            statusChanged = { statusChanges++ },
+            sendCaption = { _, _ -> throw IllegalStateException("before admission") },
+        )
+
+        coordinator.submitCaption(RcsNativeCommand("cmd", "conv", "peer"))
+        executor.runAll()
+        assertEquals(0, statusChanges)
+    }
+
+    @Test fun `duplicate active caption submission deduplicates and restarts discovery once`() {
+        val executor = QueueExecutor()
+        val command = RcsNativeCommand("cmd", "conv", "peer")
+        var duplicateAccepted = true
+        var statusChanges = 0
+        var rediscoveries = 0
+        lateinit var coordinator: RcsMediaSendCoordinator
+        coordinator = RcsMediaSendCoordinator(
+            RcsMediaPrivateFiles(ApplicationProvider.getApplicationContext<Context>()),
+            RcsMediaTransferQueue(executor),
+            UnusedMediaCore,
+            UnusedMediaGo,
+            { _, _, _ -> error("unused") },
+            { 1L },
+            statusChanged = { statusChanges++ },
+            rediscover = { rediscoveries++ },
+            sendCaption = { _, _ ->
+                duplicateAccepted = coordinator.submitCaption(command)
+                RcsNativeSendOutcome.SUBMITTED
+            },
+        )
+
+        assertTrue(coordinator.submitCaption(command))
+        executor.runAll()
+
+        assertFalse(duplicateAccepted)
+        assertEquals(1, rediscoveries)
+        assertEquals(1, statusChanges)
+    }
+
+    @Test fun `caption refusal callback invokes statusChanged once after lease release`() {
+        val executor = QueueExecutor()
+        val queue = RcsMediaTransferQueue(executor)
+        val command = RcsNativeCommand("cmd", "conv", "peer")
+        val events = mutableListOf<String>()
+        var statusChanges = 0
+        var reenterAccepted = false
+        val coordinator = RcsMediaSendCoordinator(
+            RcsMediaPrivateFiles(ApplicationProvider.getApplicationContext<Context>()),
+            queue,
+            UnusedMediaCore,
+            UnusedMediaGo,
+            { _, _, _ -> error("unused") },
+            { 1L },
+            statusChanged = {
+                statusChanges++
+                events += "status:${queue.current()}"
+                reenterAccepted = queue.submit("${command.commandId}/caption") {}
+            },
+            sendCaption = { _, onRefusalRecorded ->
+                events += "send:${queue.current()}"
+                onRefusalRecorded()
+                assertEquals(0, statusChanges)
+                RcsNativeSendOutcome.REFUSED
+            },
+        )
+
+        assertTrue(coordinator.submitCaption(command))
+        executor.runAll()
+
+        assertEquals(listOf("send:cmd/caption", "status:null"), events)
+        assertEquals(1, statusChanges)
+        assertTrue(reenterAccepted)
     }
 
     private object UnusedMediaCore : RcsMediaSendCore {

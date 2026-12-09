@@ -417,6 +417,66 @@ pub fn gateway_record_rcs_media_outcome(
 }
 
 #[uniffi::export]
+pub fn gateway_has_pending_rcs_media_caption(
+    client: Arc<NativeClient>,
+    command_id: String,
+) -> Result<bool, MobileBindingsError> {
+    with_client(&client.client, |core| {
+        let command_id = command_id
+            .parse()
+            .map_err(|_| peppy_client_core::Error::InvalidRequest("invalid command id"))?;
+        core.has_pending_rcs_media_caption(command_id)
+    })
+}
+
+#[uniffi::export]
+pub fn gateway_prepare_native_rcs_media_caption_send(
+    client: Arc<NativeClient>,
+    command_id: String,
+    now_ms: i64,
+) -> Result<Arc<NativeRcsSendPreparation>, MobileBindingsError> {
+    let preparation = with_client(&client.client, |core| {
+        let command_id = command_id
+            .parse()
+            .map_err(|_| peppy_client_core::Error::InvalidRequest("invalid command id"))?;
+        core.prepare_native_rcs_media_caption_send(command_id, now_ms)
+    })?;
+    bounded_facts_json(&preparation)?;
+    Ok(Arc::new(NativeRcsSendPreparation {
+        owner: client,
+        preparation: Mutex::new(Some(preparation)),
+    }))
+}
+
+#[uniffi::export]
+pub fn gateway_record_rcs_media_caption_commit(
+    client: Arc<NativeClient>,
+    command_id: String,
+) -> Result<(), MobileBindingsError> {
+    with_client(&client.client, |core| {
+        let command_id = command_id
+            .parse()
+            .map_err(|_| peppy_client_core::Error::InvalidRequest("invalid command id"))?;
+        core.record_rcs_media_caption_commit(command_id)
+    })
+}
+
+#[uniffi::export]
+pub fn gateway_record_rcs_media_caption_outcome(
+    client: Arc<NativeClient>,
+    command_id: String,
+    code: String,
+    at_ms: i64,
+) -> Result<(), MobileBindingsError> {
+    with_client(&client.client, |core| {
+        let command_id = command_id
+            .parse()
+            .map_err(|_| peppy_client_core::Error::InvalidRequest("invalid command id"))?;
+        core.record_rcs_media_caption_outcome(command_id, &code, at_ms)
+    })
+}
+
+#[uniffi::export]
 impl NativeRcsSendPreparation {
     pub fn facts_json(&self) -> Result<String, MobileBindingsError> {
         with_client(&self.owner.client, |_| {

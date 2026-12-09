@@ -240,6 +240,15 @@ internal interface RcsMediaReceiveIo {
     fun nowMs(): Long = System.nanoTime() / 1_000_000
 }
 
+internal const val MAX_RCS_MEDIA_DOWNLOAD_BYTES = 32L * 1024L * 1024L
+
+internal fun buildRcsMediaDownloadRequest(task: NativePendingRcsMediaReceive, destination: File): String =
+    JSONObject()
+        .put("media_ref", task.mediaRef)
+        .put("dest_path", destination.absolutePath)
+        .put("max_bytes", MAX_RCS_MEDIA_DOWNLOAD_BYTES)
+        .toString()
+
 private class AndroidRcsMediaReceiveIo(
     private val context: Context,
     private val linkLease: LinkHandleLease,
@@ -251,8 +260,7 @@ private class AndroidRcsMediaReceiveIo(
     override fun capacity(scope: GatewayAccountHost.AttachmentStorageScope) = GatewayAccountHost.loadAttachmentStorage(context, scope)
     override fun http(scope: GatewayAccountHost.AttachmentStorageScope) = NativeGateway.currentAccountHttp(context, scope.identity)
     override fun download(task: NativePendingRcsMediaReceive, destination: File) = LinkRuntime.withCapturedLinkOperation(linkLease) { handle ->
-        handle.downloadRcsMedia(JSONObject().put("media_ref", task.mediaRef).put("dest_path", destination.absolutePath)
-            .put("max_bytes", task.plaintextBytes.toLong()).toString())
+        handle.downloadRcsMedia(buildRcsMediaDownloadRequest(task, destination))
     }
     override fun wake() = GatewayWork.enqueueAfterCapture(context, GatewayEnqueueCause.RCS_MEDIA)
 }

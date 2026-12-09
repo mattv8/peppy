@@ -366,7 +366,7 @@ fn one_command_sends_two_media_indexes_with_distinct_permits_and_only_one_captio
     }
 
     assert_ne!(tmp_ids[0], tmp_ids[1]);
-    assert_eq!(bodies, ["caption first", ""]);
+    assert_eq!(bodies, ["", ""]);
     assert!(
         gateway_next_rcs_media_attachment(
             fixture.gateway.clone(),
@@ -377,7 +377,54 @@ fn one_command_sends_two_media_indexes_with_distinct_permits_and_only_one_captio
         .is_none()
     );
     assert!(
-        !gateway_pending_rcs_media_commands(fixture.gateway.clone(), 1_001)
+        gateway_has_pending_rcs_media_caption(fixture.gateway.clone(), fixture.command_id.clone())
+            .unwrap()
+    );
+    assert!(
+        gateway_pending_rcs_media_commands(fixture.gateway.clone(), 1_001)
+            .unwrap()
+            .iter()
+            .any(|candidate| candidate.command_id == fixture.command_id)
+    );
+    let caption_preparation = gateway_prepare_native_rcs_media_caption_send(
+        fixture.gateway.clone(),
+        fixture.command_id.clone(),
+        1_001,
+    )
+    .unwrap();
+    let caption_committed = caption_preparation
+        .begin(serde_json::to_string(&fixture.observation).unwrap(), 1_001)
+        .unwrap();
+    let caption_commit: serde_json::Value =
+        serde_json::from_str(&caption_committed.commit_json()).unwrap();
+    let caption_tmp_id = caption_committed.tmp_id();
+    assert_eq!(caption_commit["message_body"], "caption first");
+    assert!(caption_commit["media"].is_null());
+    assert!(caption_commit["reply_to_google_message_id"].is_null());
+    assert_ne!(caption_tmp_id, tmp_ids[0]);
+    assert_ne!(caption_tmp_id, tmp_ids[1]);
+    gateway_record_rcs_media_caption_commit(fixture.gateway.clone(), fixture.command_id.clone())
+        .unwrap();
+    assert!(matches!(
+        gateway_record_rcs_media_caption_commit(
+            fixture.gateway.clone(),
+            fixture.command_id.clone()
+        ),
+        Err(MobileBindingsError::InvalidRequest)
+    ));
+    gateway_record_rcs_media_caption_outcome(
+        fixture.gateway.clone(),
+        fixture.command_id.clone(),
+        "ok".into(),
+        1_002,
+    )
+    .unwrap();
+    assert!(
+        !gateway_has_pending_rcs_media_caption(fixture.gateway.clone(), fixture.command_id.clone())
+            .unwrap()
+    );
+    assert!(
+        !gateway_pending_rcs_media_commands(fixture.gateway.clone(), 1_002)
             .unwrap()
             .iter()
             .any(|candidate| candidate.command_id == fixture.command_id)
@@ -392,6 +439,10 @@ fn one_command_sends_two_media_indexes_with_distinct_permits_and_only_one_captio
                 peppy_client_core::RcsMediaSyncState::OutcomeUnknown
             );
         }
+        assert_eq!(
+            core.rcs_message_status(parent)?.unwrap().status,
+            peppy_client_core::RcsMessageStatus::Failed
+        );
         Ok(())
     })
     .unwrap();
@@ -406,11 +457,11 @@ fn one_command_sends_two_media_indexes_with_distinct_permits_and_only_one_captio
         let before = core.messages(conversation)?.len();
         for (index, tmp_id) in tmp_ids.iter().enumerate() {
             if index == 0 {
-                let caption = serde_json::json!({
-                    "google_message_id": "caption-only-echo",
+                let text_only_media_tmp = serde_json::json!({
+                    "google_message_id": "text-only-media-echo",
                     "google_conversation_id": "conversation-local",
                     "direction": "outgoing",
-                    "body": bodies[index],
+                    "body": "caption first",
                     "sent_at_ms": now + 1_000,
                     "status": "sent",
                     "tmp_id": tmp_id,
@@ -423,7 +474,7 @@ fn one_command_sends_two_media_indexes_with_distinct_permits_and_only_one_captio
                     .gateway_ingest_go_rcs_record_json(
                         fixture.conversation_id.clone(),
                         owner.ownership_generation,
-                        caption.to_string(),
+                        text_only_media_tmp.to_string(),
                     )
                     .unwrap();
                 assert_eq!(outcome.status_outcome.as_deref(), Some("status_unchanged"));
@@ -435,7 +486,7 @@ fn one_command_sends_two_media_indexes_with_distinct_permits_and_only_one_captio
                     "google_message_id": "media-echo-0",
                     "google_conversation_id": "conversation-local",
                     "direction": "outgoing",
-                    "body": bodies[index],
+                    "body": "",
                     "sent_at_ms": now + 1_000,
                     "status": "",
                     "tmp_id": tmp_id,
@@ -478,7 +529,7 @@ fn one_command_sends_two_media_indexes_with_distinct_permits_and_only_one_captio
                 google_message_id: format!("media-echo-{index}"),
                 google_conversation_id: "conversation-local".into(),
                 direction: peppy_client_core::Direction::Outgoing,
-                body: bodies[index].clone(),
+                body: String::new(),
                 sent_at_ms: Some(now + 1_000),
                 tmp_id: Some(tmp_id.clone()),
                 rcs_reported: true,
@@ -558,12 +609,38 @@ fn one_command_sends_two_media_indexes_with_distinct_permits_and_only_one_captio
                     core.rcs_media_outgoing_status(parent, 1)?.unwrap().state,
                     peppy_client_core::RcsMediaSyncState::OutcomeUnknown
                 );
-                assert!(
-                    core.rcs_message_status(parent)?.is_none(),
-                    "one delivered slot must not mark the album delivered"
-                );
             }
+            assert_ne!(
+                core.rcs_message_status(parent)?.map(|s| s.status),
+                Some(peppy_client_core::RcsMessageStatus::Delivered),
+                "delivered media slots must not mark the message delivered before the split caption"
+            );
         }
+        let caption_echo = serde_json::json!({
+            "google_message_id": "caption-echo-0",
+            "google_conversation_id": "conversation-local",
+            "direction": "outgoing",
+            "body": "caption first",
+            "sent_at_ms": now + 1_001,
+            "status": "delivered",
+            "tmp_id": caption_tmp_id,
+            "rcs_reported": true,
+            "e2ee_reported": null,
+            "attachments": []
+        });
+        let caption_outcome = fixture
+            .gateway
+            .gateway_ingest_go_rcs_record_json(
+                fixture.conversation_id.clone(),
+                owner.ownership_generation,
+                caption_echo.to_string(),
+            )
+            .unwrap();
+        assert_eq!(caption_outcome.record_outcome, "outgoing_matched");
+        assert_eq!(
+            caption_outcome.status_outcome.as_deref(),
+            Some("status_applied")
+        );
         assert_eq!(
             core.rcs_message_status(parent)?.unwrap().status,
             peppy_client_core::RcsMessageStatus::Delivered
@@ -869,7 +946,7 @@ fn uploaded_media_reference(attachment: &NativeRcsMediaAttachment) -> String {
     .to_string()
 }
 
-fn run_live_media_ticket(fixture: Fixture, go_test: &str, expected_body: &str) {
+fn run_live_media_ticket(fixture: Fixture, go_test: &str, expected_caption: &str) {
     let message_id = with_client(&fixture.gateway.client, |core| {
         Ok(core
             .pending_commands()?
@@ -951,7 +1028,7 @@ fn run_live_media_ticket(fixture: Fixture, go_test: &str, expected_body: &str) {
         .begin(begin.observation.clone(), begin.now_ms)
         .unwrap();
     assert!(matches!(
-        duplicate_preparation.begin(begin.observation, begin.now_ms),
+        duplicate_preparation.begin(begin.observation.clone(), begin.now_ms),
         Err(MobileBindingsError::InvalidRequest)
     ));
     assert!(matches!(
@@ -964,7 +1041,7 @@ fn run_live_media_ticket(fixture: Fixture, go_test: &str, expected_body: &str) {
         ))
     ));
     let commit: serde_json::Value = serde_json::from_str(&committed.commit_json()).unwrap();
-    assert_eq!(commit["message_body"], expected_body);
+    assert_eq!(commit["message_body"], "");
     assert_eq!(commit["media"]["key"].as_array().unwrap().len(), 32);
     gateway_record_rcs_media_commit(
         fixture.gateway.clone(),
@@ -1026,6 +1103,46 @@ fn run_live_media_ticket(fixture: Fixture, go_test: &str, expected_body: &str) {
         ),
         Err(MobileBindingsError::InvalidRequest)
     ));
+    let caption_pending =
+        gateway_has_pending_rcs_media_caption(fixture.gateway.clone(), fixture.command_id.clone())
+            .unwrap();
+    assert_eq!(caption_pending, !expected_caption.is_empty());
+    if !expected_caption.is_empty() {
+        let caption_prep = gateway_prepare_native_rcs_media_caption_send(
+            fixture.gateway.clone(),
+            fixture.command_id.clone(),
+            begin.now_ms,
+        )
+        .unwrap();
+        let caption_committed = caption_prep
+            .begin(begin.observation.clone(), begin.now_ms)
+            .unwrap();
+        let caption_commit: serde_json::Value =
+            serde_json::from_str(&caption_committed.commit_json()).unwrap();
+        assert_eq!(caption_commit["message_body"], expected_caption);
+        assert!(caption_commit["media"].is_null());
+        assert!(caption_commit["reply_to_google_message_id"].is_null());
+        assert_ne!(caption_committed.tmp_id(), committed.tmp_id());
+        gateway_record_rcs_media_caption_commit(
+            fixture.gateway.clone(),
+            fixture.command_id.clone(),
+        )
+        .unwrap();
+        gateway_record_rcs_media_caption_outcome(
+            fixture.gateway.clone(),
+            fixture.command_id.clone(),
+            "ok".into(),
+            begin.now_ms,
+        )
+        .unwrap();
+        assert!(
+            !gateway_has_pending_rcs_media_caption(
+                fixture.gateway.clone(),
+                fixture.command_id.clone(),
+            )
+            .unwrap()
+        );
+    }
     let output = child.wait_with_output().unwrap();
     assert!(
         output.status.success(),
@@ -1121,11 +1238,11 @@ fn run_live_group_ticket_with_media(
         .begin(begin.observation.clone(), begin.now_ms)
         .unwrap();
     assert!(matches!(
-        duplicate_preparation.begin(begin.observation, begin.now_ms),
+        duplicate_preparation.begin(begin.observation.clone(), begin.now_ms),
         Err(MobileBindingsError::InvalidRequest)
     ));
     let commit: serde_json::Value = serde_json::from_str(&committed.commit_json()).unwrap();
-    assert_eq!(commit["message_body"], "hello group");
+    assert_eq!(commit["message_body"], "");
     assert_eq!(commit["target"]["class"], "Group");
     assert_eq!(commit["media"]["key"].as_array().unwrap().len(), 32);
     gateway_record_rcs_media_commit(
@@ -1179,12 +1296,156 @@ fn run_live_group_ticket_with_media(
             .unwrap()
             .is_none()
         );
+        assert!(
+            !gateway_has_pending_rcs_media_caption(
+                fixture.gateway.clone(),
+                fixture.command_id.clone(),
+            )
+            .unwrap()
+        );
+    } else if expected_summary == "accepted" {
+        assert!(
+            gateway_has_pending_rcs_media_caption(
+                fixture.gateway.clone(),
+                fixture.command_id.clone(),
+            )
+            .unwrap()
+        );
+        let caption_prep = gateway_prepare_native_rcs_media_caption_send(
+            fixture.gateway.clone(),
+            fixture.command_id.clone(),
+            begin.now_ms,
+        )
+        .unwrap();
+        let caption_committed = caption_prep
+            .begin(begin.observation.clone(), begin.now_ms)
+            .unwrap();
+        let caption_commit: serde_json::Value =
+            serde_json::from_str(&caption_committed.commit_json()).unwrap();
+        assert_eq!(caption_commit["message_body"], "hello group");
+        assert_eq!(caption_commit["target"]["class"], "Group");
+        assert!(caption_commit["media"].is_null());
+        assert!(caption_commit["reply_to_google_message_id"].is_null());
+        assert_ne!(caption_committed.tmp_id(), committed.tmp_id());
+        gateway_record_rcs_media_caption_commit(
+            fixture.gateway.clone(),
+            fixture.command_id.clone(),
+        )
+        .unwrap();
+        gateway_record_rcs_media_caption_outcome(
+            fixture.gateway.clone(),
+            fixture.command_id.clone(),
+            "ok".into(),
+            begin.now_ms,
+        )
+        .unwrap();
+        assert!(
+            !gateway_has_pending_rcs_media_caption(
+                fixture.gateway.clone(),
+                fixture.command_id.clone(),
+            )
+            .unwrap()
+        );
     }
     let output = child.wait_with_output().unwrap();
     assert!(
         output.status.success(),
         "Go group media contract test failed: {:?}",
         output
+    );
+}
+
+#[test]
+fn group_media_members_changed_refuses_remaining_indexes_and_caption() {
+    let fixture = super::group_fixture::group_media_fixture_with_count(&GROUP_MEMBERS, 2);
+    let mut observation = super::group_fixture::group_observation(&GROUP_MEMBERS, 1_000);
+    observation.selected_sim_id = "android-subscription-1".into();
+    observation.carrier_binding.carrier_route_id = "android-subscription-1".into();
+    observation.carrier_binding.android_subscription_id = 1;
+    observation.outgoing.sim_payload.sim_number = 1;
+    observation.native_evidence.current_settings_sims[0]
+        .sim_payload
+        .sim_number = 1;
+    assert!(fixture.advance_route(&observation, 1_000));
+    assert_eq!(
+        fixture
+            .ingest(
+                &super::group_fixture::group_snapshot(
+                    super::group_fixture::GROUP_GOOGLE_ID,
+                    &GROUP_MEMBERS,
+                    1_000
+                ),
+                1_000
+            )
+            .linked,
+        1
+    );
+    assert_eq!(
+        fixture.verify(&observation, 1_000),
+        NativeRcsGroupVerification::Proven
+    );
+    let candidates = gateway_pending_rcs_media_commands(fixture.gateway.clone(), 1_000).unwrap();
+    assert!(
+        candidates
+            .iter()
+            .any(|candidate| candidate.command_id == fixture.command_id)
+    );
+    let attachment = gateway_next_rcs_media_attachment(
+        fixture.gateway.clone(),
+        fixture.command_id.clone(),
+        1_000,
+    )
+    .unwrap()
+    .unwrap();
+    gateway_mark_rcs_media_uploading(
+        fixture.gateway.clone(),
+        fixture.command_id.clone(),
+        attachment.attachment_index,
+    )
+    .unwrap();
+    gateway_mark_rcs_media_reference_ready(
+        fixture.gateway.clone(),
+        fixture.command_id.clone(),
+        attachment.attachment_index,
+        uploaded_media_reference(&attachment),
+        1_000,
+    )
+    .unwrap();
+    gateway_issue_rcs_media_permit(
+        fixture.gateway.clone(),
+        fixture.command_id.clone(),
+        attachment.attachment_index,
+        1_000,
+    )
+    .unwrap()
+    .begin(serde_json::to_string(&observation).unwrap(), 1_000)
+    .unwrap();
+    gateway_record_rcs_media_outcome(
+        fixture.gateway.clone(),
+        fixture.command_id.clone(),
+        attachment.attachment_index,
+        "members_changed".into(),
+        1_001,
+    )
+    .unwrap();
+    assert!(
+        gateway_next_rcs_media_attachment(
+            fixture.gateway.clone(),
+            fixture.command_id.clone(),
+            1_001,
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        !gateway_has_pending_rcs_media_caption(fixture.gateway.clone(), fixture.command_id.clone())
+            .unwrap()
+    );
+    assert!(
+        !gateway_pending_rcs_media_commands(fixture.gateway.clone(), 1_001)
+            .unwrap()
+            .iter()
+            .any(|candidate| candidate.command_id == fixture.command_id)
     );
 }
 
