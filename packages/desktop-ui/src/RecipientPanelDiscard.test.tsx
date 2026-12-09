@@ -1,5 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RecipientPanel } from "./index";
 
@@ -23,6 +24,26 @@ const moveFocusAway = () => {
   elsewhere.focus();
   elsewhere.remove();
 };
+
+describe("rail discard, then a paste", () => {
+  function Harness({ signal }: { signal: number }) {
+    const [ids, setIds] = useState<string[]>([]);
+    return <RecipientPanel recipients={ids.map((id) => ({ id, label: id }))} onCommit={setIds} discardSignal={signal} position={{ x: 10, y: 10 }} onPositionChange={() => undefined} />;
+  }
+
+  it("commits both numbers of a delimited paste after a discard, when the field keeps focus", () => {
+    const view = render(<Harness signal={0} />);
+    input().focus();
+    fireEvent.change(input(), { target: { value: NUMBER } });
+    // A refused close: the field is discarded and keeps focus.
+    view.rerender(<Harness signal={1} />);
+    expect(input()).toHaveValue("");
+    fireEvent.paste(input(), { clipboardData: { getData: () => `${NUMBER}, ${ANOTHER}` } });
+    // The blur's commit is a state update: it is flushed inside act, as the user's focus move is.
+    act(() => moveFocusAway());
+    expect(document.querySelectorAll("[data-recipient-id]")).toHaveLength(2);
+  });
+});
 
 describe("rail discard of the uncommitted number", () => {
   it("empties the field when the discard signal changes, and a focus move after that does not commit the number", () => {
