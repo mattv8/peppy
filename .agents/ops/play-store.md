@@ -76,7 +76,7 @@ Do not show real third-party contacts or numbers. Blur or use test numbers.
 
 ## Play release upload
 
-`.github/workflows/play-publish.yml` uploads the GitHub release AAB (`peppy-<version>-android.aab`) of a published stable `android-v<semver>` release to Google Play. It runs only on `workflow_dispatch`, with inputs `release_tag` and `track` (`internal`, the default, or `alpha`). `internal` sends the release as completed; `alpha` sends it as a draft, so roll it out in Play Console.
+`.github/workflows/play-publish.yml` uploads the GitHub release AAB (`peppy-<version>-android.aab`) of a published stable `android-v<semver>` release to Google Play. For manual uploads, use `workflow_dispatch` with `release_tag` and `track` (`internal`, the default, or `alpha`). `.github/workflows/release.yml` sends each stable Android release to `alpha` (closed testing) as `completed`. Google reviews the release, and Play publishes it to closed testers after approval.
 
 Owner checklist:
 
@@ -87,7 +87,7 @@ Owner checklist:
 3. Create the release-only service account in Google Cloud. In Play Console, under Users and permissions, invite its email with **Release manager** on the Peppy app only. Do not grant account-level or financial permissions. Do not reuse the billing service account (`PEPPY_HOSTED_PLAY_SERVICE_ACCOUNT_JSON`). Rotate the key if it ever appears in a log, a chat, or a file.
 4. Dispatch the workflow only from `production`. The first job fails for any other ref.
 5. Before upload, the workflow checks that the release is published and not a prerelease. It then checks that `SHA256SUMS` is signed by the stable checksum key committed at `infra/release/keys/stable-checksums.asc`. The workflow pins that key's fingerprint, `22973A816783D4DEF91C64BBBDEFEAB01080A42D`, which matches [release keys](release-keys.md). Verify the committed fingerprint against the protected-environment key through an independent channel, as [release updates](release-updates.md) requires. The workflow also checks the AAB digest against the signed manifest and runs `gh attestation verify` for `refs/heads/production`.
-6. The first upload to a new Play app is manual. The Developer API cannot create the app record or complete the declarations. Before the first upload, complete the store listing, Data safety, content rating, and the SMS and other permission declarations. Then upload the first AAB in Play Console as a draft, and only use the workflow after that.
+6. The first upload to a new Play app is manual. The Developer API cannot create the app record or complete the declarations. Before the first upload, complete the store listing, Data safety, content rating, and the SMS and other permission declarations. Then upload the first AAB in Play Console as a draft, and only use the workflow after that. The first upload to a new Play track is also manual.
 
 ## Platform environment variables
 

@@ -415,7 +415,7 @@ jobs:
     uses: ./.github/workflows/play-publish.yml
     with:
       release_tag: android-v${{ needs.prepare.outputs.android_version }}
-      track: internal
+      track: alpha
     # Environment secrets still have to be passed by name across workflow_call.
     secrets:
       PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
