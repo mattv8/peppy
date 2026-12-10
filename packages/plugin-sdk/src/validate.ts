@@ -8,6 +8,7 @@ const MIB = 1024 * KIB;
 export const LIMITS = {
   packedBytes: 20 * MIB,
   fileCount: 500,
+  entriesScanned: 2000,
   unpackedBytes: 40 * MIB,
   fileBytes: 4 * MIB,
   iconBytes: 256 * KIB,
@@ -183,7 +184,7 @@ function checkOptionalBoolean(report: Report, value: unknown, path: string): voi
 }
 
 function checkOptionalInteger(report: Report, value: unknown, path: string, min: number, max: number): void {
-  if (value !== undefined && (!Number.isInteger(value) || (value as number) < min || (value as number) > max)) {
+  if (value !== undefined && (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max)) {
     report.add(path, `must be an integer from ${min} to ${max}`);
   }
 }
@@ -199,7 +200,7 @@ function checkArray(report: Report, value: unknown, path: string, min: number, m
   return value;
 }
 
-function hasImageExtension(path: string): boolean {
+export function hasImageExtension(path: string): boolean {
   return hasExactImageExtension(path.toLowerCase());
 }
 
@@ -397,10 +398,10 @@ function validateContributions(report: Report, value: unknown, path: string): vo
       }
       checkKeys(report, entry, category === "conversationTabs" ? ["id", "title", "networks"] : ["id", "title", "icon"], entryPath);
       if (checkString(report, entry.id, `${entryPath}.id`, { min: 1, max: 32, pattern: CONTRIBUTION_ID, patternMessage: "must match ^[a-z][a-z0-9-]{0,31}$" })) {
-        if (ids.has(entry.id as string)) {
+        if (ids.has(entry.id)) {
           report.add(`${entryPath}.id`, "must be unique within its category");
         }
-        ids.add(entry.id as string);
+        ids.add(entry.id);
       }
       checkString(report, entry.title, `${entryPath}.title`, { min: 1, max: titleMax });
       if (category === "conversationTabs" && entry.networks !== undefined) {
@@ -481,7 +482,7 @@ function checkNodeId(report: Report, value: unknown, path: string, state: TreeSt
   if (!checkString(report, value, path, { min: 1, max: 64, pattern: NODE_ID, patternMessage: "must match ^[A-Za-z0-9_-]{1,64}$" })) {
     return;
   }
-  const id = value as string;
+  const id = value;
   const owner = state.nodeIds.get(id);
   if (owner !== undefined) {
     report.add(path, `duplicates the id at ${owner}`);
@@ -521,7 +522,7 @@ function checkListItem(report: Report, value: unknown, path: string, state: Tree
     checkBadge(report, value.badge, `${path}.badge`);
   }
   if (value.actionId !== undefined && checkString(report, value.actionId, `${path}.actionId`, { min: 1, max: 64, pattern: NODE_ID })) {
-    state.actions.push({ id: value.actionId as string, list: listPath, path: `${path}.actionId` });
+    state.actions.push({ id: value.actionId, list: listPath, path: `${path}.actionId` });
   }
 }
 
@@ -536,10 +537,10 @@ function checkTable(report: Report, node: Record<string, unknown>, path: string)
     }
     checkKeys(report, column, ["id", "label", "align"], columnPath);
     if (checkString(report, column.id, `${columnPath}.id`, { min: 1, max: 32 })) {
-      if (columnIds.has(column.id as string)) {
+      if (columnIds.has(column.id)) {
         report.add(`${columnPath}.id`, "must be unique");
       }
-      columnIds.add(column.id as string);
+      columnIds.add(column.id);
     }
     checkString(report, column.label, `${columnPath}.label`, { min: 1, max: LIMITS.label });
     checkOptionalEnum(report, column.align, COLUMN_ALIGNS, `${columnPath}.align`);
@@ -555,10 +556,10 @@ function checkTable(report: Report, node: Record<string, unknown>, path: string)
     }
     checkKeys(report, row, ["id", "cells"], rowPath);
     if (checkString(report, row.id, `${rowPath}.id`, { min: 1, max: 64 })) {
-      if (rowIds.has(row.id as string)) {
+      if (rowIds.has(row.id)) {
         report.add(`${rowPath}.id`, "must be unique");
       }
-      rowIds.add(row.id as string);
+      rowIds.add(row.id);
     }
     if (!isRecord(row.cells)) {
       report.add(`${rowPath}.cells`, "must be an object");
@@ -571,6 +572,61 @@ function checkTable(report: Report, node: Record<string, unknown>, path: string)
       checkString(report, cell, `${rowPath}.cells.${key}`, { max: LIMITS.text });
     }
   });
+}
+
+function checkKeyValueItems(report: Report, node: Record<string, unknown>, path: string): void {
+  const items = checkArray(report, node.items, `${path}.items`, 0, 100);
+  items?.forEach((item, index) => {
+    const itemPath = `${path}.items[${index}]`;
+    if (!isRecord(item)) {
+      report.add(itemPath, "must be an object");
+      return;
+    }
+    checkKeys(report, item, ["label", "value"], itemPath);
+    checkString(report, item.label, `${itemPath}.label`, { min: 1, max: LIMITS.label });
+    checkString(report, item.value, `${itemPath}.value`, { max: LIMITS.text });
+  });
+}
+
+function checkSelectNode(report: Report, node: Record<string, unknown>, path: string, state: TreeState): void {
+  checkKeys(report, node, ["type", "id", "label", "options", "value"], path);
+  checkNodeId(report, node.id, `${path}.id`, state);
+  checkString(report, node.label, `${path}.label`, { min: 1, max: LIMITS.label });
+  const options = checkArray(report, node.options, `${path}.options`, 1, 100);
+  const values = new Set<string>();
+  options?.forEach((option, index) => {
+    const optionPath = `${path}.options[${index}]`;
+    if (!isRecord(option)) {
+      report.add(optionPath, "must be an object");
+      return;
+    }
+    checkKeys(report, option, ["value", "label"], optionPath);
+    if (checkString(report, option.value, `${optionPath}.value`, { max: 120 })) {
+      if (values.has(option.value)) {
+        report.add(`${optionPath}.value`, "must be unique within the select");
+      }
+      values.add(option.value);
+    }
+    checkString(report, option.label, `${optionPath}.label`, { min: 1, max: LIMITS.label });
+  });
+  if (node.value !== undefined && checkString(report, node.value, `${path}.value`, { max: 120 }) && !values.has(node.value)) {
+    report.add(`${path}.value`, "must equal one of the option values");
+  }
+}
+
+function checkImageNode(report: Report, node: Record<string, unknown>, path: string): void {
+  checkKeys(report, node, ["type", "src", "alt", "width", "height"], path);
+  if (checkString(report, node.src, `${path}.src`, { min: 1, max: 256 })) {
+    const reason = checkRelativePath(node.src);
+    if (reason) {
+      report.add(`${path}.src`, reason);
+    } else if (!hasImageExtension(node.src)) {
+      report.add(`${path}.src`, "must be a .png, .jpg, .jpeg or .webp file in the package");
+    }
+  }
+  checkString(report, node.alt, `${path}.alt`, { max: 280 });
+  checkOptionalInteger(report, node.width, `${path}.width`, 1, 640);
+  checkOptionalInteger(report, node.height, `${path}.height`, 1, 640);
 }
 
 function checkNode(report: Report, node: unknown, path: string, depth: number, state: TreeState, inForm: boolean): void {
@@ -587,6 +643,10 @@ function checkNode(report: Report, node: unknown, path: string, depth: number, s
     return;
   }
 
+  checkNodeContent(report, node, path, depth, state, inForm);
+}
+
+function checkNodeContent(report: Report, node: Record<string, unknown>, path: string, depth: number, state: TreeState, inForm: boolean): void {
   switch (node.type) {
     case "stack":
       checkKeys(report, node, ["type", "gap", "children"], path);
@@ -626,17 +686,7 @@ function checkNode(report: Report, node: unknown, path: string, depth: number, s
       return;
     case "keyValue": {
       checkKeys(report, node, ["type", "items"], path);
-      const items = checkArray(report, node.items, `${path}.items`, 0, 100);
-      items?.forEach((item, index) => {
-        const itemPath = `${path}.items[${index}]`;
-        if (!isRecord(item)) {
-          report.add(itemPath, "must be an object");
-          return;
-        }
-        checkKeys(report, item, ["label", "value"], itemPath);
-        checkString(report, item.label, `${itemPath}.label`, { min: 1, max: LIMITS.label });
-        checkString(report, item.value, `${itemPath}.value`, { max: LIMITS.text });
-      });
+      checkKeyValueItems(report, node, path);
       return;
     }
     case "badge":
@@ -644,6 +694,13 @@ function checkNode(report: Report, node: unknown, path: string, depth: number, s
       checkString(report, node.text, `${path}.text`, { min: 1, max: 40 });
       checkOptionalEnum(report, node.tone, TONES, `${path}.tone`);
       return;
+    default:
+      checkInteractiveNode(report, node, path, depth, state, inForm);
+  }
+}
+
+function checkInteractiveNode(report: Report, node: Record<string, unknown>, path: string, depth: number, state: TreeState, inForm: boolean): void {
+  switch (node.type) {
     case "button":
       checkKeys(report, node, ["type", "id", "label", "variant", "disabled"], path);
       checkNodeId(report, node.id, `${path}.id`, state);
@@ -653,7 +710,7 @@ function checkNode(report: Report, node: unknown, path: string, depth: number, s
       return;
     case "link":
       checkKeys(report, node, ["type", "url", "label"], path);
-      if (checkString(report, node.url, `${path}.url`, { min: 1, max: 2048 }) && !isHttpsUrl(node.url as string)) {
+      if (checkString(report, node.url, `${path}.url`, { min: 1, max: 2048 }) && !isHttpsUrl(node.url)) {
         report.add(`${path}.url`, "must be an https URL");
       }
       checkString(report, node.label, `${path}.label`, { min: 1, max: LIMITS.label });
@@ -668,29 +725,7 @@ function checkNode(report: Report, node: unknown, path: string, depth: number, s
       checkOptionalInteger(report, node.maxLength, `${path}.maxLength`, 1, 10000);
       return;
     case "select": {
-      checkKeys(report, node, ["type", "id", "label", "options", "value"], path);
-      checkNodeId(report, node.id, `${path}.id`, state);
-      checkString(report, node.label, `${path}.label`, { min: 1, max: LIMITS.label });
-      const options = checkArray(report, node.options, `${path}.options`, 1, 100);
-      const values = new Set<string>();
-      options?.forEach((option, index) => {
-        const optionPath = `${path}.options[${index}]`;
-        if (!isRecord(option)) {
-          report.add(optionPath, "must be an object");
-          return;
-        }
-        checkKeys(report, option, ["value", "label"], optionPath);
-        if (checkString(report, option.value, `${optionPath}.value`, { max: 120 })) {
-          if (values.has(option.value as string)) {
-            report.add(`${optionPath}.value`, "must be unique within the select");
-          }
-          values.add(option.value as string);
-        }
-        checkString(report, option.label, `${optionPath}.label`, { min: 1, max: LIMITS.label });
-      });
-      if (node.value !== undefined && checkString(report, node.value, `${path}.value`, { max: 120 }) && !values.has(node.value as string)) {
-        report.add(`${path}.value`, "must equal one of the option values");
-      }
+      checkSelectNode(report, node, path, state);
       return;
     }
     case "switch":
@@ -702,6 +737,13 @@ function checkNode(report: Report, node: unknown, path: string, depth: number, s
       }
       checkOptionalString(report, node.description, `${path}.description`, { max: 280 });
       return;
+    default:
+      checkContainerOrDisplayNode(report, node, path, depth, state, inForm);
+  }
+}
+
+function checkContainerOrDisplayNode(report: Report, node: Record<string, unknown>, path: string, depth: number, state: TreeState, inForm: boolean): void {
+  switch (node.type) {
     case "form":
       checkKeys(report, node, ["type", "id", "submitLabel", "children"], path);
       if (inForm) {
@@ -720,18 +762,7 @@ function checkNode(report: Report, node: unknown, path: string, depth: number, s
       checkOptionalString(report, node.text, `${path}.text`, { max: LIMITS.text, lineBreaks: true });
       return;
     case "image":
-      checkKeys(report, node, ["type", "src", "alt", "width", "height"], path);
-      if (checkString(report, node.src, `${path}.src`, { min: 1, max: 256 })) {
-        const reason = checkRelativePath(node.src as string);
-        if (reason) {
-          report.add(`${path}.src`, reason);
-        } else if (!hasImageExtension(node.src as string)) {
-          report.add(`${path}.src`, "must be a .png, .jpg, .jpeg or .webp file in the package");
-        }
-      }
-      checkString(report, node.alt, `${path}.alt`, { max: 280 });
-      checkOptionalInteger(report, node.width, `${path}.width`, 1, 640);
-      checkOptionalInteger(report, node.height, `${path}.height`, 1, 640);
+      checkImageNode(report, node, path);
       return;
     default:
       report.add(`${path}.type`, "is not a known node type");
@@ -770,7 +801,7 @@ export function validateActionResult(value: unknown): string[] {
       if (!isOneOf(ATTACH_MEDIA_TYPES, value.mediaType)) report.add("result.mediaType", "must be a supported media type");
       const maxEncoded = Math.ceil(LIMITS.mediaBytes / 3) * 4;
       if (checkString(report, value.bytesBase64, "result.bytesBase64", { max: maxEncoded, pattern: BASE64, patternMessage: "must be base64" })) {
-        if (Buffer.from(value.bytesBase64 as string, "base64").length > LIMITS.mediaBytes) {
+        if (Buffer.from(value.bytesBase64, "base64").length > LIMITS.mediaBytes) {
           report.add("result.bytesBase64", "decodes to more than 1 MiB");
         }
       }

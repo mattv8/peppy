@@ -408,13 +408,13 @@ impl Worker {
             manifest,
             source,
         };
+        if source.len() > INIT_SOURCE_BYTES {
+            return Err(refused("plugin source exceeds 1 MiB"));
+        }
         let text = serde_json::to_string(&input).map_err(|_| RuntimeFailure::Error {
             code: PluginErrorCode::InvalidRequest,
             message: "plugin input cannot be serialized".to_owned(),
         })?;
-        if source.len() > INIT_SOURCE_BYTES {
-            return Err(refused("plugin source exceeds 1 MiB"));
-        }
         if text.len() > INIT_INPUT_BYTES {
             return Err(refused("plugin input exceeds 1.25 MiB"));
         }

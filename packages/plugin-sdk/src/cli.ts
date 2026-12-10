@@ -53,27 +53,12 @@ function runCheck(args: readonly string[], streams: CliStreams): number {
 }
 
 function runPack(args: readonly string[], streams: CliStreams): number {
-  const positional: string[] = [];
-  let out: string | undefined;
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index];
-    if (arg === "--out") {
-      out = args[index + 1];
-      index += 1;
-    } else if (arg.startsWith("--")) {
-      streams.err(USAGE);
-      return 2;
-    } else {
-      positional.push(arg);
-    }
-  }
-  if (positional.length !== 1 || out === undefined) {
+  const parsed = parsePackArgs(args);
+  if (parsed === undefined) {
     streams.err(USAGE);
     return 2;
   }
-
-  const root = resolve(positional[0]);
-  const target = resolve(out);
+  const { root, target } = parsed;
   if (isInside(root, target)) {
     streams.err("error: write the ZIP outside the plugin folder\n");
     return 2;
@@ -87,6 +72,34 @@ function runPack(args: readonly string[], streams: CliStreams): number {
     }
     return 1;
   }
+  const status = writeAtomicZip(root, target, result.zip, streams);
+  if (status !== 0) return status;
+  streams.out(`wrote ${target} (${result.zip.length} bytes, ${result.files.length} files)\n`);
+  return 0;
+}
+
+function parsePackArgs(args: readonly string[]): { root: string; target: string } | undefined {
+  const positional: string[] = [];
+  let out: string | undefined;
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === "--out") {
+      out = args[index + 1];
+      index += 1;
+    } else if (arg.startsWith("--")) {
+      return undefined;
+    } else {
+      positional.push(arg);
+    }
+  }
+  if (positional.length !== 1 || out === undefined) {
+    return undefined;
+  }
+
+  return { root: resolve(positional[0]), target: resolve(out) };
+}
+
+function writeAtomicZip(root: string, target: string, zip: Buffer, streams: CliStreams): number {
   let temporary: string | undefined;
   try {
     mkdirSync(dirname(target), { recursive: true });
@@ -105,7 +118,7 @@ function runPack(args: readonly string[], streams: CliStreams): number {
     }
     temporary = mkdtempSync(join(parent, ".peppy-pack-"));
     const draft = join(temporary, "package.zip");
-    writeFileSync(draft, result.zip, { mode: mode ?? 0o666 });
+    writeFileSync(draft, zip, { mode: mode ?? 0o666 });
     if (mode !== undefined) chmodSync(draft, mode);
     renameSync(draft, destination);
   } catch (error) {
@@ -120,7 +133,6 @@ function runPack(args: readonly string[], streams: CliStreams): number {
       }
     }
   }
-  streams.out(`wrote ${target} (${result.zip.length} bytes, ${result.files.length} files)\n`);
   return 0;
 }
 

@@ -2,7 +2,7 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, read
 import { join } from "node:path";
 import { createHarness } from "./harness.js";
 import { createZip } from "./zip.js";
-import { LIMITS, checkRelativePath, imageMime, validateManifest } from "./validate.js";
+import { LIMITS, checkRelativePath, hasImageExtension, imageMime, validateManifest } from "./validate.js";
 import type { PluginManifest } from "../types/peppy.js";
 
 export interface PackageFile {
@@ -23,7 +23,6 @@ export interface PackageCheck {
 
 /** Names left out of packages. Everything else in the folder is packed. */
 const SKIPPED_NAMES = new Set([".git", "node_modules", ".DS_Store"]);
-const ASSET_EXTENSIONS = [".png", ".jpg", ".jpeg", ".webp"];
 
 /** Collision key: Unicode NFC and lower case, as the desktop store compares names. */
 function foldName(path: string): string {
@@ -33,6 +32,46 @@ function foldName(path: string): string {
 /** Reads the file's first bytes and checks the image magic numbers. */
 function isImage(file: PackageFile): boolean {
   return imageMime(file.bytes) !== undefined;
+}
+
+function readRegularFile(
+  path: string,
+  absolutePath: string,
+  stats: ReturnType<typeof lstatSync>,
+  unpacked: number,
+  record: (result: PackageFile | string) => void,
+): void {
+  const fd = openSync(absolutePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  try {
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || opened.dev !== stats.dev || opened.ino !== stats.ino) {
+      record(`${path}: file changed while opening`);
+      return;
+    }
+    if (opened.nlink !== 1) {
+      record(`${path}: hard links are not allowed`);
+      return;
+    }
+    if (opened.size > LIMITS.fileBytes || unpacked + opened.size > LIMITS.unpackedBytes) {
+      record(`${path}: package size limit exceeded`);
+      return;
+    }
+    const buffer = Buffer.alloc(opened.size + 1);
+    let length = 0;
+    while (length < buffer.length) {
+      const count = readSync(fd, buffer, length, buffer.length - length, null);
+      if (count === 0) break;
+      length += count;
+    }
+    const after = fstatSync(fd);
+    if (length !== opened.size || after.size !== opened.size || after.mtimeMs !== opened.mtimeMs || after.ctimeMs !== opened.ctimeMs || after.nlink !== 1) {
+      record(`${path}: file changed while reading`);
+      return;
+    }
+    record({ path, absolutePath, size: length, bytes: buffer.subarray(0, length) });
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /** Lists the regular files under `root`, rejecting links and special files. */
@@ -58,7 +97,7 @@ export function collectFiles(root: string): { files: PackageFile[]; issues: stri
         let entry: { name: string } | null;
         while ((entry = dir.readSync()) !== null) {
           const name = entry.name;
-          if (++scanned > 2000) {
+          if (++scanned > LIMITS.entriesScanned) {
             issues.push("package: exceeds the 2000 entry scan limit");
             return { files, issues };
           }
@@ -75,38 +114,14 @@ export function collectFiles(root: string): { files: PackageFile[]; issues: stri
               issues.push("package: file count exceeds the limit");
               return { files, issues };
             }
-            const fd = openSync(absolutePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
-            try {
-              const opened = fstatSync(fd);
-              if (!opened.isFile() || opened.dev !== stats.dev || opened.ino !== stats.ino) {
-                issues.push(`${path}: file changed while opening`);
-                continue;
+            readRegularFile(path, absolutePath, stats, unpacked, (file) => {
+              if (typeof file === "string") {
+                issues.push(file);
+              } else {
+                unpacked += file.size;
+                files.push(file);
               }
-              if (opened.nlink !== 1) {
-                issues.push(`${path}: hard links are not allowed`);
-                continue;
-              }
-              if (opened.size > LIMITS.fileBytes || unpacked + opened.size > LIMITS.unpackedBytes) {
-                issues.push(`${path}: package size limit exceeded`);
-                continue;
-              }
-              const buffer = Buffer.alloc(opened.size + 1);
-              let length = 0;
-              while (length < buffer.length) {
-                const count = readSync(fd, buffer, length, buffer.length - length, null);
-                if (count === 0) break;
-                length += count;
-              }
-              const after = fstatSync(fd);
-              if (length !== opened.size || after.size !== opened.size || after.mtimeMs !== opened.mtimeMs || after.ctimeMs !== opened.ctimeMs || after.nlink !== 1) {
-                issues.push(`${path}: file changed while reading`);
-                continue;
-              }
-              unpacked += length;
-              files.push({ path, absolutePath, size: length, bytes: buffer.subarray(0, length) });
-            } finally {
-              closeSync(fd);
-            }
+            });
           } else {
             issues.push(`${path}: only regular files are allowed`);
           }
@@ -130,7 +145,18 @@ export function collectFiles(root: string): { files: PackageFile[]; issues: stri
 export function checkPackage(root: string): PackageCheck {
   const { files, issues } = collectFiles(root);
   const byPath = new Map(files.map((file) => [file.path, file]));
+  checkFileNames(files, issues);
 
+  const manifestFile = byPath.get("peppy-plugin.json");
+  if (!manifestFile) {
+    issues.push("peppy-plugin.json: missing from the package root");
+    return { issues, files };
+  }
+
+  return checkPackageManifest(files, issues, byPath, manifestFile);
+}
+
+function checkFileNames(files: PackageFile[], issues: string[]): void {
   for (const file of files) {
     const reason = checkRelativePath(file.path);
     if (reason) {
@@ -156,12 +182,9 @@ export function checkPackage(root: string): PackageCheck {
     }
   }
 
-  const manifestFile = byPath.get("peppy-plugin.json");
-  if (!manifestFile) {
-    issues.push("peppy-plugin.json: missing from the package root");
-    return { issues, files };
-  }
+}
 
+function checkPackageManifest(files: PackageFile[], issues: string[], byPath: Map<string, PackageFile>, manifestFile: PackageFile): PackageCheck {
   let parsed: unknown;
   try {
     parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(manifestFile.bytes));
@@ -190,7 +213,7 @@ export function checkPackage(root: string): PackageCheck {
     if (!file.path.startsWith("assets/")) {
       continue;
     }
-    if (!ASSET_EXTENSIONS.some((extension) => file.path.toLowerCase().endsWith(extension))) {
+    if (!hasImageExtension(file.path)) {
       issues.push(`${file.path}: assets must be .png, .jpg, .jpeg or .webp`);
     } else if (!isImage(file)) {
       issues.push(`${file.path}: asset is not a PNG, JPEG or WebP image`);

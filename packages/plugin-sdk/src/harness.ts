@@ -195,19 +195,6 @@ export function createHarness(options: HarnessOptions): PluginHarness {
     return value;
   }
 
-  /** The §8 byte caps on what a plugin sends to the host. */
-  function assertWithinLimits(method: string, args: Json): void {
-    if (jsonBytes(args) > LIMITS.hostRequestBytes) {
-      throw new HostCallError("limit_exceeded", "host call request is larger than 512 KiB");
-    }
-    if (method === "storage.set" && isJsonRecord(args) && jsonBytes(args.value) > LIMITS.storageValueBytes) {
-      throw new HostCallError("limit_exceeded", "storage value is larger than 64 KiB");
-    }
-    if (method === "fetch.request" && isJsonRecord(args) && textBytes(args.body) > LIMITS.fetchBodyBytes) {
-      throw new HostCallError("limit_exceeded", "fetch body is larger than 256 KiB");
-    }
-  }
-
   function assertGranted(method: string, args: Json): void {
     const deny = (permission: string): never => {
       throw new HostCallError("permission_denied", `permission ${permission} is not granted`);
@@ -246,40 +233,7 @@ export function createHarness(options: HarnessOptions): PluginHarness {
       }
       return;
     }
-    // fetch.request
-    if (!isJsonRecord(args) ||
-        Object.keys(args).some((key) => !["url", "method", "headers", "body"].includes(key)) ||
-        (args.method != null && (typeof args.method !== "string" || !["GET", "POST", "PUT", "PATCH", "DELETE"].includes(args.method))) ||
-        (args.body != null && typeof args.body !== "string")) {
-      throw new HostCallError("invalid_args", "fetch request is invalid");
-    }
-    const url = isJsonRecord(args) && typeof args.url === "string" ? args.url : "";
-    let parsed: URL;
-    try {
-      parsed = new URL(url);
-    } catch {
-      throw new HostCallError("invalid_args", "fetch url is not a valid URL");
-    }
-    if (Buffer.byteLength(url, "utf8") > 2048 || parsed.protocol !== "https:" || parsed.username || parsed.password ||
-        /^\d+\.\d+\.\d+\.\d+$/.test(parsed.hostname) || parsed.hostname.startsWith("[")) {
-      throw new HostCallError("invalid_args", "fetch url is not allowed");
-    }
-    if (!allowedOrigins.has(parsed.origin)) {
-      throw new HostCallError("permission_denied", `origin ${parsed.origin} is not declared in origins`);
-    }
-    if (isJsonRecord(args) && args.headers !== undefined && args.headers !== null) {
-      if (!isJsonRecord(args.headers)) throw new HostCallError("invalid_args", "fetch headers must be an object");
-      const entries = Object.entries(args.headers);
-      if (entries.length > 20) throw new HostCallError("limit_exceeded", "too many fetch headers");
-      for (const [name, value] of entries) {
-        if (!/^[!#$%&'*+.^_`|~0-9a-z-]+$/.test(name) ||
-            /^(host|cookie|content-length|connection|transfer-encoding|upgrade|te)$/.test(name) || name.startsWith("trailer") ||
-            name.startsWith("proxy-") || name.startsWith("sec-") || typeof value !== "string" ||
-            /[\x00-\x08\x0a-\x1f\x7f]/.test(value)) {
-          throw new HostCallError("invalid_args", "fetch header is not allowed");
-        }
-      }
-    }
+    validateFetchRequest(args, allowedOrigins);
   }
 
   function dispatchHost(text: string): HostResponse {
@@ -359,7 +313,7 @@ export function createHarness(options: HarnessOptions): PluginHarness {
     contextOptions: ContextOptions,
     event?: UiEvent,
   ): unknown {
-    assertDeclared(surface);
+    assertDeclared(surface, declared);
     const renderContext: RenderContext = {
       surface,
       conversationId: contextOptions.conversationId,
@@ -388,24 +342,6 @@ export function createHarness(options: HarnessOptions): PluginHarness {
       throw new PluginHarnessError("invalid_output", issues.join("; "));
     }
     return response.value;
-  }
-
-  function assertDeclared(surface: SurfaceRef): void {
-    const ok =
-      (surface.kind === "view" && declared.views.includes(surface.id)) ||
-      (surface.kind === "conversationTab" && declared.conversationTabs.includes(surface.id)) ||
-      (surface.kind === "messageAction" && declared.messageActions.includes(surface.id)) ||
-      (surface.kind === "composerAction" && declared.composerActions.includes(surface.id)) ||
-      (surface.kind === "settings" && surface.id === "settings" && declared.settings);
-    if (!ok) {
-      throw new PluginHarnessError("not_found", `${surface.kind} ${surface.id} is not in the manifest`);
-    }
-  }
-
-  function assertNotMessageAction(surface: SurfaceRef, method: string): void {
-    if (surface.kind === "messageAction") {
-      throw new PluginHarnessError("invalid_request", `${method} is not available on a message action; use run`);
-    }
   }
 
   /** Keeps the popover state in step with a result: a `render` result opens the popover, any other closes it. */
@@ -442,6 +378,73 @@ export function createHarness(options: HarnessOptions): PluginHarness {
       return settlePopover(surface, options, invoke("run", surface, options) as ActionResult);
     },
   };
+}
+
+/** The §8 byte caps on what a plugin sends to the host. */
+function assertWithinLimits(method: string, args: Json): void {
+  if (jsonBytes(args) > LIMITS.hostRequestBytes) {
+    throw new HostCallError("limit_exceeded", "host call request is larger than 512 KiB");
+  }
+  if (method === "storage.set" && isJsonRecord(args) && jsonBytes(args.value) > LIMITS.storageValueBytes) {
+    throw new HostCallError("limit_exceeded", "storage value is larger than 64 KiB");
+  }
+  if (method === "fetch.request" && isJsonRecord(args) && textBytes(args.body) > LIMITS.fetchBodyBytes) {
+    throw new HostCallError("limit_exceeded", "fetch body is larger than 256 KiB");
+  }
+}
+
+function validateFetchRequest(args: Json, allowedOrigins: ReadonlySet<string>): void {
+  if (!isJsonRecord(args) ||
+      Object.keys(args).some((key) => !["url", "method", "headers", "body"].includes(key)) ||
+      (args.method != null && (typeof args.method !== "string" || !["GET", "POST", "PUT", "PATCH", "DELETE"].includes(args.method))) ||
+      (args.body != null && typeof args.body !== "string")) {
+    throw new HostCallError("invalid_args", "fetch request is invalid");
+  }
+  const url = typeof args.url === "string" ? args.url : "";
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new HostCallError("invalid_args", "fetch url is not a valid URL");
+  }
+  if (Buffer.byteLength(url, "utf8") > 2048 || parsed.protocol !== "https:" || parsed.username || parsed.password ||
+      /^\d+\.\d+\.\d+\.\d+$/.test(parsed.hostname) || parsed.hostname.startsWith("[")) {
+    throw new HostCallError("invalid_args", "fetch url is not allowed");
+  }
+  if (!allowedOrigins.has(parsed.origin)) {
+    throw new HostCallError("permission_denied", `origin ${parsed.origin} is not declared in origins`);
+  }
+  if (args.headers !== undefined && args.headers !== null) {
+    if (!isJsonRecord(args.headers)) throw new HostCallError("invalid_args", "fetch headers must be an object");
+    const entries = Object.entries(args.headers);
+    if (entries.length > 20) throw new HostCallError("limit_exceeded", "too many fetch headers");
+    for (const [name, value] of entries) {
+      if (!/^[!#$%&'*+.^_`|~0-9a-z-]+$/.test(name) ||
+          /^(host|cookie|content-length|connection|transfer-encoding|upgrade|te)$/.test(name) || name.startsWith("trailer") ||
+          name.startsWith("proxy-") || name.startsWith("sec-") || typeof value !== "string" ||
+          /[\x00-\x08\x0a-\x1f\x7f]/.test(value)) {
+        throw new HostCallError("invalid_args", "fetch header is not allowed");
+      }
+    }
+  }
+}
+
+function assertDeclared(surface: SurfaceRef, declared: RegisteredIds): void {
+  const ok =
+    (surface.kind === "view" && declared.views.includes(surface.id)) ||
+    (surface.kind === "conversationTab" && declared.conversationTabs.includes(surface.id)) ||
+    (surface.kind === "messageAction" && declared.messageActions.includes(surface.id)) ||
+    (surface.kind === "composerAction" && declared.composerActions.includes(surface.id)) ||
+    (surface.kind === "settings" && surface.id === "settings" && declared.settings);
+  if (!ok) {
+    throw new PluginHarnessError("not_found", `${surface.kind} ${surface.id} is not in the manifest`);
+  }
+}
+
+function assertNotMessageAction(surface: SurfaceRef, method: string): void {
+  if (surface.kind === "messageAction") {
+    throw new PluginHarnessError("invalid_request", `${method} is not available on a message action; use run`);
+  }
 }
 
 /**

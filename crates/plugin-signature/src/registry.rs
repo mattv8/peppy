@@ -55,7 +55,8 @@ pub struct SignedReleaseStatus {
     pub signature: String,
 }
 
-fn lower_hex(value: &str, len: usize) -> bool {
+/// Whether `value` is exactly `len` lowercase hexadecimal characters.
+pub fn is_lower_hex(value: &str, len: usize) -> bool {
     value.len() == len
         && value
             .bytes()
@@ -63,19 +64,7 @@ fn lower_hex(value: &str, len: usize) -> bool {
 }
 
 fn valid_id(id: &str) -> bool {
-    (3..=100).contains(&id.len())
-        && !id.starts_with("pro.peppy.")
-        && id.split('.').count() >= 2
-        && id.split('.').all(|label| {
-            let bytes = label.as_bytes();
-            !bytes.is_empty()
-                && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
-                && (bytes[bytes.len() - 1].is_ascii_lowercase()
-                    || bytes[bytes.len() - 1].is_ascii_digit())
-                && bytes
-                    .iter()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
-        })
+    peppy_plugin_identity::valid_plugin_id(id) && !id.starts_with("pro.peppy.")
 }
 
 fn valid_version(version: &str) -> bool {
@@ -100,12 +89,12 @@ impl ReleaseApproval {
     pub fn digest(&self) -> Result<[u8; 32], RegistryProofError> {
         if !valid_id(&self.plugin_id)
             || !valid_version(&self.version)
-            || !lower_hex(&self.archive_sha256, 64)
+            || !is_lower_hex(&self.archive_sha256, 64)
             || self.archive_size == 0
             || self.archive_size > MAX_ARCHIVE_SIZE
             || self.source_repo_id == 0
             || self.serial == 0
-            || !(lower_hex(&self.source_commit, 40) || lower_hex(&self.source_commit, 64))
+            || !(is_lower_hex(&self.source_commit, 40) || is_lower_hex(&self.source_commit, 64))
         {
             return Err(RegistryProofError::Invalid);
         }
@@ -133,7 +122,7 @@ impl SignedReleaseApproval {
 impl ReleaseStatus {
     pub fn digest(&self) -> Result<[u8; 32], RegistryProofError> {
         if self.serial == 0
-            || !lower_hex(&self.archive_sha256, 64)
+            || !is_lower_hex(&self.archive_sha256, 64)
             || self.generation == 0
             || self.issued_at == 0
             || self.expires_at <= self.issued_at
