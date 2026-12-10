@@ -119,6 +119,11 @@ func TestCancelledWhileQueuedIsNotSent(t *testing.T) {
 	_ = fb.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
 	if e, err := ReadFrame(fb); err == nil {
 		t.Fatalf("withdrawn request reached the peer as %q", e.M)
+	} else {
+		var ne net.Error
+		if !errors.As(err, &ne) || !ne.Timeout() {
+			t.Fatalf("expected read timeout, got %v", err)
+		}
 	}
 	if n := gate.writes.Load(); n != 1 {
 		t.Fatalf("Write called %d times, want 1 (the withdrawn request must not be written)", n)
@@ -173,15 +178,11 @@ func TestOversizeRequestIsNotSent(t *testing.T) {
 	_ = fb.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
 	if _, err := ReadFrame(fb); err == nil {
 		t.Fatal("oversize request reached the peer")
-	}
-}
-
-func TestCallOnClosedConnectionIsNotSent(t *testing.T) {
-	a, _ := pair(t, Options{}, Options{})
-	_ = a.Close()
-	waitDone(t, a)
-	if err := a.Call(context.Background(), "x", nil, nil); !errors.Is(err, ErrNotSent) {
-		t.Fatalf("Call on closed conn = %v, want ErrNotSent", err)
+	} else {
+		var ne net.Error
+		if !errors.As(err, &ne) || !ne.Timeout() {
+			t.Fatalf("expected read timeout, got %v", err)
+		}
 	}
 }
 

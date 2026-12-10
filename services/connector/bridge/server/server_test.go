@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -33,25 +34,27 @@ var storeKeyB64 = base64.StdEncoding.EncodeToString(make([]byte, 32))
 // fakeHost implements store.HostDB in memory. It can be shared by several server instances to
 // model a restart.
 type fakeHost struct {
-	mu       sync.Mutex
-	full     bool
-	nextSeq  uint64
-	events   []store.StoredEvent
-	seen     map[string]bool
-	inflight map[string]bool
-	results  map[string]protocol.SendResult
-	purged   []string
-	closed   bool
+	mu           sync.Mutex
+	full         bool
+	nextSeq      uint64
+	events       []store.StoredEvent
+	seen         map[string]bool
+	inflight     map[string]bool
+	results      map[string]protocol.SendResult
+	sendAccounts map[string]string
+	purged       []string
+	closed       bool
 	// purgedClosed records a purge that ran after Close.
 	purgedClosed bool
 }
 
 func newFakeHost() *fakeHost {
 	return &fakeHost{
-		nextSeq:  1,
-		seen:     map[string]bool{},
-		inflight: map[string]bool{},
-		results:  map[string]protocol.SendResult{},
+		nextSeq:      1,
+		seen:         map[string]bool{},
+		inflight:     map[string]bool{},
+		results:      map[string]protocol.SendResult{},
+		sendAccounts: map[string]string{},
 	}
 }
 
@@ -69,6 +72,7 @@ func (h *fakeHost) AppendEvent(_ context.Context, ev protocol.Event) (uint64, er
 	}
 	seq := h.nextSeq
 	h.nextSeq++
+	ev.Seq = protocol.DecimalU64(seq)
 	h.events = append(h.events, store.StoredEvent{Seq: seq, Body: ev})
 	return seq, nil
 }
@@ -113,7 +117,7 @@ func (h *fakeHost) pendingSeqs() []uint64 {
 	return seqs
 }
 
-func (h *fakeHost) BeginSend(_ context.Context, requestID, _, _ string) (bool, error) {
+func (h *fakeHost) BeginSend(_ context.Context, requestID, network, accountID string) (bool, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.seen[requestID] {
@@ -121,6 +125,7 @@ func (h *fakeHost) BeginSend(_ context.Context, requestID, _, _ string) (bool, e
 	}
 	h.seen[requestID] = true
 	h.inflight[requestID] = true
+	h.sendAccounts[requestID] = network + "\x00" + accountID
 	return true, nil
 }
 
@@ -140,6 +145,20 @@ func (h *fakeHost) PurgeAccount(_ context.Context, network, accountID string) er
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.purged = append(h.purged, network+"/"+accountID)
+	kept := h.events[:0]
+	for _, event := range h.events {
+		if event.Body.Network != network || event.Body.AccountID != accountID {
+			kept = append(kept, event)
+		}
+	}
+	h.events = kept
+	for id, account := range h.sendAccounts {
+		if account == network+"\x00"+accountID {
+			delete(h.inflight, id)
+			delete(h.results, id)
+			delete(h.sendAccounts, id)
+		}
+	}
 	if h.closed {
 		h.purgedClosed = true
 	}
@@ -238,6 +257,7 @@ type fakeModule struct {
 	onMedia   func(ctx context.Context, req network.MediaRequest, sink network.MediaSink) error
 	sendCalls int
 	pauses    int
+	resumes   int
 	logouts   []string
 }
 
@@ -333,8 +353,13 @@ func (m *fakeModule) Pause(context.Context) error {
 	return nil
 }
 
-func (m *fakeModule) Resume(context.Context) error { return nil }
-func (m *fakeModule) Stop(context.Context) error   { return nil }
+func (m *fakeModule) Resume(context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.resumes++
+	return nil
+}
+func (m *fakeModule) Stop(context.Context) error { return nil }
 
 func (m *fakeModule) sendCallCount() int {
 	m.mu.Lock()
@@ -346,6 +371,12 @@ func (m *fakeModule) pauseCount() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.pauses
+}
+
+func (m *fakeModule) resumeCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.resumes
 }
 
 func (m *fakeModule) logoutCount() int {
@@ -541,11 +572,16 @@ func (w *wire) hello(token string, acked *protocol.DecimalU64) protocol.HelloOk 
 // expectClosed checks that the server closed the connection without sending anything.
 func expectClosed(t *testing.T, conn net.Conn) {
 	t.Helper()
-	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatalf("set read deadline: %v", err)
+	}
 	// A reset is also a close; what matters is that no bytes arrived.
-	data, _ := io.ReadAll(conn)
+	data, err := io.ReadAll(conn)
 	if len(data) != 0 {
 		t.Fatalf("server sent %d bytes to a refused peer", len(data))
+	}
+	if err != nil && !errors.Is(err, syscall.ECONNRESET) {
+		t.Fatalf("read waiting for connection close: %v", err)
 	}
 }
 
@@ -1032,6 +1068,8 @@ func TestPauseAndResumeReachNetwork(t *testing.T) {
 
 	conn.send(protocol.Frame{ID: newID(), Body: protocol.Pause{}})
 	waitFor(t, "pause", func() bool { return rig.module.pauseCount() == 1 })
+	conn.send(protocol.Frame{ID: newID(), Body: protocol.Resume{}})
+	waitFor(t, "resume", func() bool { return rig.module.resumeCount() == 1 })
 }
 
 func stepType(step protocol.LoginStep) string {

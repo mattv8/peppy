@@ -526,15 +526,17 @@ int main(int argc, char **argv) {
 	if !result.Writable || result.SQL != "" || result.Seccomp != "" {
 		t.Errorf("writable=%v SQL=%s seccomp=%s stderr=%s", result.Writable, result.SQL, result.Seccomp, stderr)
 	}
-	if strings.Contains(stderr, "filesystem fence unavailable:") {
-		if os.Getenv("PEPPY_EXPECT_LANDLOCK") == "1" {
-			t.Fatalf("fence unavailable: %s", stderr)
+	t.Run("filesystem fence", func(t *testing.T) {
+		if strings.Contains(stderr, "filesystem fence unavailable:") {
+			if os.Getenv("PEPPY_EXPECT_LANDLOCK") == "1" {
+				t.Fatalf("fence unavailable: %s", stderr)
+			}
+			t.Skipf("fence unavailable: %s", stderr)
 		}
-		t.Skipf("fence unavailable: %s", stderr)
-	}
-	if !result.Denied {
-		t.Errorf("fence allowed restricted reads")
-	}
+		if !result.Denied {
+			t.Errorf("fence allowed restricted reads")
+		}
+	})
 	t.Run("group termination", func(t *testing.T) {
 		p, err := Prepare(s)
 		if err != nil {
@@ -601,7 +603,7 @@ int main(int argc, char **argv) {
 	})
 }
 
-func TestProbeAndFenceAttributes(t *testing.T) {
+func TestProbeFence(t *testing.T) {
 	status := ProbeFence()
 	if !status.Applied {
 		if os.Getenv("PEPPY_EXPECT_LANDLOCK") == "1" {
@@ -609,6 +611,9 @@ func TestProbeAndFenceAttributes(t *testing.T) {
 		}
 		t.Skipf("Landlock unavailable: %s", status.Reason)
 	}
+}
+
+func TestFenceAttributes(t *testing.T) {
 	attr, size := fenceAttr(6)
 	if size != 24 || attr.Scoped != unix.LANDLOCK_SCOPE_SIGNAL|unix.LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET {
 		t.Fatalf("ABI 6 ruleset: %+v size %d", attr, size)

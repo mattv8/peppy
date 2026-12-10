@@ -79,15 +79,14 @@ func TestValidateProgram(t *testing.T) {
 	cases := []struct {
 		name, platform string
 		data           []byte
-		good           bool
 	}{
-		{"script", "linux/amd64", []byte("#!/bin/sh\n"), false},
-		{"machine", "linux/amd64", wrongMachine, false},
-		{"class", "linux/amd64", class32, false},
-		{"endian", "linux/amd64", bigEndian, false},
-		{"relocatable", "linux/amd64", rel, false},
-		{"musl", "linux/amd64", minimalELF(62, "/lib/ld-musl-x86_64.so.1"), false},
-		{"two interpreters", "linux/amd64", two, false},
+		{"script", "linux/amd64", []byte("#!/bin/sh\n")},
+		{"machine", "linux/amd64", wrongMachine},
+		{"class", "linux/amd64", class32},
+		{"endian", "linux/amd64", bigEndian},
+		{"relocatable", "linux/amd64", rel},
+		{"musl", "linux/amd64", minimalELF(62, "/lib/ld-musl-x86_64.so.1")},
+		{"two interpreters", "linux/amd64", two},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -96,7 +95,7 @@ func TestValidateProgram(t *testing.T) {
 				t.Fatal(err)
 			}
 			err := validateProgram(path, tc.platform)
-			if tc.good && err != nil || !tc.good && !errors.Is(err, ErrBad) {
+			if !errors.Is(err, ErrBad) {
 				t.Fatalf("validateProgram: %v", err)
 			}
 		})

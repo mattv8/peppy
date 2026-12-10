@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,6 +14,17 @@ import (
 	"github.com/mattv8/peppy/services/connector/bridge/protocol"
 	"github.com/mattv8/peppy/services/connector/bridge/store"
 )
+
+type promotionWaitContext struct {
+	context.Context
+	waiting chan struct{}
+	once    sync.Once
+}
+
+func (c *promotionWaitContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
+}
 
 func TestFreshPromotionWaitsForConfirmationRelease(t *testing.T) {
 	keyring := store.NewKeyring(make([]byte, 32))
@@ -53,7 +65,25 @@ func TestFreshPromotionWaitsForConfirmationRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 	result := make(chan error, 1)
-	go func() { result <- wrapped.PromotePending(context.Background(), testNetwork, fresh, key.id) }()
+	waitCtx := &promotionWaitContext{Context: context.Background(), waiting: make(chan struct{})}
+	var workers sync.WaitGroup
+	var finishOnce sync.Once
+	defer func() {
+		finishOnce.Do(func() { s.accountWork.finishLogout(key, true) })
+		workers.Wait()
+	}()
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		result <- wrapped.PromotePending(waitCtx, testNetwork, fresh, key.id)
+	}()
+	select {
+	case <-waitCtx.waiting:
+	case err := <-result:
+		t.Fatalf("promotion returned before waiting: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("promotion did not reach confirmation wait")
+	}
 	select {
 	case err := <-result:
 		t.Fatalf("promotion returned before confirmation release: %v", err)
@@ -64,7 +94,7 @@ func TestFreshPromotionWaitsForConfirmationRelease(t *testing.T) {
 		t.Fatal("promotion held pending mutex while waiting for confirmation")
 	}
 	open.pendingMu.Unlock()
-	s.accountWork.finishLogout(key, true)
+	finishOnce.Do(func() { s.accountWork.finishLogout(key, true) })
 	select {
 	case err := <-result:
 		if err != nil {
@@ -99,11 +129,45 @@ func TestWaitingPromotionRefusesRetiredLogin(t *testing.T) {
 	<-open.started
 	wrapped := loginAccountStore{AccountStore: accounts, session: s}
 	result := make(chan error, 1)
-	go func() { result <- wrapped.PromotePending(context.Background(), testNetwork, string(id), key.id) }()
-	if err := s.LoginStep(context.Background(), string(id), network.Cancelled{}); err != nil {
-		t.Fatal(err)
+	waitCtx := &promotionWaitContext{Context: context.Background(), waiting: make(chan struct{})}
+	var workers sync.WaitGroup
+	var finishOnce sync.Once
+	defer func() {
+		finishOnce.Do(func() { s.accountWork.finishLogout(key, true) })
+		workers.Wait()
+	}()
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		result <- wrapped.PromotePending(waitCtx, testNetwork, string(id), key.id)
+	}()
+	select {
+	case <-waitCtx.waiting:
+	case err := <-result:
+		t.Fatalf("promotion returned before waiting: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("promotion did not reach confirmation wait")
 	}
-	s.accountWork.finishLogout(key, true)
+	select {
+	case err := <-result:
+		t.Fatalf("promotion returned before confirmation release: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	stepDone := make(chan error, 1)
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		stepDone <- s.LoginStep(context.Background(), string(id), network.Cancelled{})
+	}()
+	select {
+	case err := <-stepDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("LoginStep blocked while promotion waited for confirmation release")
+	}
+	finishOnce.Do(func() { s.accountWork.finishLogout(key, true) })
 	select {
 	case err := <-result:
 		if !errors.Is(err, errUnknownLogin) {

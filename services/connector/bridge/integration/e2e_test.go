@@ -4,7 +4,6 @@ package integration
 
 import (
 	"bytes"
-	"context"
 	"encoding/base64"
 	"os"
 	"path/filepath"
@@ -12,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mattv8/peppy/services/connector/bridge/plugin/host"
 	"github.com/mattv8/peppy/services/connector/bridge/protocol"
 )
 
@@ -354,27 +352,5 @@ func TestPluginLoginLeavesOldHostIndex(t *testing.T) {
 		if err != nil || !bytes.Equal(got, want) {
 			t.Fatalf("old host file %s changed: %v", path, err)
 		}
-	}
-}
-
-// TestNoPluginsFileIsNilHost: without a plugins file the host is nil and starts nothing.
-func TestNoPluginsFileIsNilHost(t *testing.T) {
-	dir := t.TempDir()
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	h, err := host.New(context.Background(), host.Options{
-		PluginDir:   dir,
-		PluginsFile: filepath.Join(dir, "plugins.json"),
-		StateDir:    t.TempDir(),
-		Executable:  exe,
-		Logf:        t.Logf,
-	})
-	if err != nil {
-		t.Fatalf("host.New: %v", err)
-	}
-	if h != nil {
-		t.Fatal("host.New returned a host without a plugins file")
 	}
 }

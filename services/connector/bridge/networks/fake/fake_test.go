@@ -352,7 +352,9 @@ func TestSendEchoesWithDerivedRemoteID(t *testing.T) {
 	if err := result.Validate(); err != nil {
 		t.Fatalf("result invalid: %v", err)
 	}
+	sink.mu.Lock()
 	last := sink.events[len(sink.events)-1]
+	sink.mu.Unlock()
 	var payload network.MessagePayload
 	if err := json.Unmarshal(last.Payload, &payload); err != nil {
 		t.Fatalf("payload: %v", err)
@@ -420,7 +422,9 @@ func TestInjectEmitsInboundMessage(t *testing.T) {
 	if err := n.Inject(context.Background(), account, msg); err != nil {
 		t.Fatalf("Inject: %v", err)
 	}
+	sink.mu.Lock()
 	last := sink.events[len(sink.events)-1]
+	sink.mu.Unlock()
 	var payload network.MessagePayload
 	if err := json.Unmarshal(last.Payload, &payload); err != nil {
 		t.Fatalf("payload: %v", err)

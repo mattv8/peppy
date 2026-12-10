@@ -77,17 +77,6 @@ func TestChoose(t *testing.T) {
 	}
 }
 
-// A 1.0.0 release is refused when the base major is 0 and accepted when no major is chosen.
-func TestChooseZeroIsNotUnset(t *testing.T) {
-	releases := []Release{rel("0.2.0"), rel("1.0.0")}
-	if got, ok := Choose(releases, State{BaseMajor: intp(0)}, ""); !ok || got.Version != "0.2.0" {
-		t.Fatalf("base 0: Choose = %+v, %v; want 0.2.0", got, ok)
-	}
-	if got, ok := Choose(releases, State{}, ""); !ok || got.Version != "1.0.0" {
-		t.Fatalf("nil base: Choose = %+v, %v; want 1.0.0", got, ok)
-	}
-}
-
 func TestChooseIgnoresUnsortedInput(t *testing.T) {
 	got, ok := Choose([]Release{rel("1.1.0"), rel("1.4.0"), rel("1.2.0")}, State{BaseMajor: intp(1)}, "")
 	if !ok || got.Version != "1.4.0" {

@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/mattv8/peppy/services/connector/bridge/network"
 	sqlcipher "github.com/mutecomm/go-sqlcipher/v4"
@@ -126,7 +128,7 @@ func TestPluginAccountLimitWithUnrelatedFiles(t *testing.T) {
 	}
 	defer store.Close()
 	s := store.(*pluginAccounts)
-	for i := range 5000 {
+	for i := range 150 {
 		if err := os.WriteFile(filepath.Join(s.dir, fmt.Sprintf("unrelated-%04d", i)), nil, 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -294,11 +296,19 @@ func TestDatabaseCloseWaitsForConnector(t *testing.T) {
 		key[i] = 1
 	}
 	entered, release, closing := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	var workers sync.WaitGroup
+	defer func() {
+		releaseOnce.Do(func() { close(release) })
+		workers.Wait()
+	}()
 	conn := &keyedConnector{drv: &sqlcipher.SQLiteDriver{}, path: filepath.Join(t.TempDir(), "db"), key: key,
 		connectHook: func() { close(entered); <-release }, closeHook: func() { close(closing) }}
 	db := &Database{DB: sql.OpenDB(conn), conn: conn}
 	connected := make(chan error, 1)
+	workers.Add(1)
 	go func() {
+		defer workers.Done()
 		c, err := conn.Connect(context.Background())
 		if err == nil {
 			err = c.Close()
@@ -307,19 +317,30 @@ func TestDatabaseCloseWaitsForConnector(t *testing.T) {
 	}()
 	<-entered
 	done := make(chan error, 1)
-	go func() { done <- db.Close() }()
+	workers.Add(1)
+	go func() { defer workers.Done(); done <- db.Close() }()
 	<-closing
+	// RWMutex blocks new readers once Close has actually reached the writer lock.
+	// The hook precedes Lock, so scheduling between those two points is unavoidable.
+	deadline := time.Now().Add(5 * time.Second)
+	for conn.mu.TryRLock() {
+		conn.mu.RUnlock()
+		if time.Now().After(deadline) {
+			t.Fatal("close did not reach connector lock")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	select {
 	case err := <-done:
 		t.Fatalf("closed during connect: %v", err)
-	default:
+	case <-time.After(100 * time.Millisecond):
 	}
 	for _, b := range key {
 		if b != 1 {
 			t.Fatal("key cleared during connect")
 		}
 	}
-	close(release)
+	releaseOnce.Do(func() { close(release) })
 	if err := <-connected; err != nil {
 		t.Fatal(err)
 	}

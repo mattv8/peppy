@@ -25,6 +25,12 @@ import (
 	"time"
 )
 
+func TestPlatform(t *testing.T) {
+	if got, want := Platform(), "linux/"+runtime.GOARCH; got != want {
+		t.Fatalf("Platform() = %q, want %q", got, want)
+	}
+}
+
 const (
 	progRel     = "bin/linux-amd64/peppy-network-whatsapp"
 	armProgRel  = "bin/linux-arm64/peppy-network-whatsapp"
@@ -593,23 +599,26 @@ func TestBind(t *testing.T) {
 	}
 }
 
-func TestPlatform(t *testing.T) {
-	if got := Platform(); got != "linux/"+runtime.GOARCH {
-		t.Fatalf("Platform() = %q", got)
-	}
-}
-
 // makeRemovable restores owner write on extracted directories so TempDir cleanup can remove them
 // when the test does not run as root.
 func makeRemovable(t *testing.T, dir string) {
 	t.Helper()
 	t.Cleanup(func() {
-		_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-			if err == nil && d.IsDir() {
-				_ = os.Chmod(path, 0o700)
+		err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+			if errors.Is(err, fs.ErrNotExist) && path == dir {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				return os.Chmod(path, 0o700)
 			}
 			return nil
 		})
+		if err != nil {
+			t.Errorf("restore directory permissions: %v", err)
+		}
 	})
 }
 
@@ -644,12 +653,9 @@ func TestExtractWritesModesAndVerifiesProgram(t *testing.T) {
 		filepath.Join(dir, "bin/linux-amd64"):    0o500,
 		wantProgram:                              0o500,
 		filepath.Join(dir, "LICENSE"):            0o400,
-		filepath.Join(dir, "peppy-network.json"): 0,
+		filepath.Join(dir, "peppy-network.json"): 0o400,
 	}
 	for path, want := range wantModes {
-		if want == 0 {
-			continue
-		}
 		info, err := os.Stat(path)
 		if err != nil {
 			t.Fatal(err)
