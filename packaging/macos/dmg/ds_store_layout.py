@@ -103,15 +103,38 @@ def assert_layout(volume: Path, device: str | None = None) -> None:
         and b"/Users/" not in alias
         and b"/private/" not in alias
     )
-    if not isinstance(icvp, dict) or any((
-        icvp.get("backgroundType") != 2, icvp.get("arrangeBy") != "none", icvp.get("iconSize") != ICON_SIZE,
-        any(icvp.get(f"backgroundColor{channel}") != 1.0 for channel in ("Red", "Green", "Blue")),
-        icvp.get("textSize") != TEXT_SIZE, icvp.get("gridOffsetX") != 0.0, icvp.get("gridOffsetY") != 0.0,
-        icvp.get("scrollPositionX") != 0.0, icvp.get("scrollPositionY") != 0.0, icvp.get("gridSpacing") != GRID_SPACING,
-        icvp.get("labelOnBottom") is not True, icvp.get("showIconPreview") is not False,
-        icvp.get("showItemInfo") is not False, not alias_valid, layout["app"] != APP_POSITION,
-        layout["applications"] != APPLICATIONS_POSITION, layout["bwsp"].get("WindowBounds") != WINDOW_BOUNDS,
-        any(layout["bwsp"].get(field) is not False for field in HIDDEN_WINDOW_FIELDS),
-        layout["bwsp"].get("SidebarWidth") != 0, layout["vSrn"] != (b"long", 1),
-    )):
+    if not isinstance(icvp, dict) or _finder_layout_mismatch(icvp, layout, alias_valid):
         raise ValueError("DMG .DS_Store does not contain the required Finder layout")
+
+
+def _finder_layout_mismatch(icvp: dict, layout: dict[str, object], alias_valid: bool) -> bool:
+    bwsp = layout["bwsp"]
+    background_mismatch = any((
+        icvp.get("backgroundType") != 2,
+        any(icvp.get(f"backgroundColor{channel}") != 1.0 for channel in ("Red", "Green", "Blue")),
+        not alias_valid,
+    ))
+    view_mismatch = any((
+        icvp.get("arrangeBy") != "none",
+        icvp.get("iconSize") != ICON_SIZE,
+        icvp.get("textSize") != TEXT_SIZE,
+        icvp.get("gridOffsetX") != 0.0,
+        icvp.get("gridOffsetY") != 0.0,
+        icvp.get("scrollPositionX") != 0.0,
+        icvp.get("scrollPositionY") != 0.0,
+        icvp.get("gridSpacing") != GRID_SPACING,
+        icvp.get("labelOnBottom") is not True,
+        icvp.get("showIconPreview") is not False,
+        icvp.get("showItemInfo") is not False,
+    ))
+    window_mismatch = any((
+        bwsp.get("WindowBounds") != WINDOW_BOUNDS,
+        any(bwsp.get(field) is not False for field in HIDDEN_WINDOW_FIELDS),
+        bwsp.get("SidebarWidth") != 0,
+    ))
+    placement_mismatch = any((
+        layout["app"] != APP_POSITION,
+        layout["applications"] != APPLICATIONS_POSITION,
+        layout["vSrn"] != (b"long", 1),
+    ))
+    return background_mismatch or view_mismatch or window_mismatch or placement_mismatch

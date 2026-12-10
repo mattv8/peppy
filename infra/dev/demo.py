@@ -73,8 +73,9 @@ def synthetic_simulator_passphrase() -> str:
     return " ".join(f"{label}-{secrets.token_urlsafe(12)}" for label in labels)
 
 
-def write_environment(run: Path) -> Path:
-    values = synthetic_values()
+def write_environment(run: Path, values: Optional[dict[str, str]] = None) -> Path:
+    if values is None:
+        values = synthetic_values()
     return private_file(run / "demo.env", "".join(f"{key}={value}\n" for key, value in values.items()))
 
 
@@ -139,7 +140,19 @@ def credential_metadata(path: Path, configured_origin: str):
     metadata["nonempty_device_id"] = isinstance(state.get("deviceId"), str) and bool(state["deviceId"])
     metadata["nonempty_token"] = isinstance(state.get("deviceToken"), str) and bool(state["deviceToken"])
     metadata["canonical_origin"] = expected_origin(state.get("origin"), configured_origin)
-    valid = metadata["type"] == "regular" and metadata["mode"] == "0600" and metadata["uid"] == os.getuid() and metadata["gid"] == os.getgid() and metadata["bytes"] > 0 and metadata["json_valid"] and metadata["version_valid"] and metadata["nonempty_vault_id"] and metadata["nonempty_device_id"] and metadata["nonempty_token"] and metadata["canonical_origin"]
+    valid = (
+        metadata["type"] == "regular"
+        and metadata["mode"] == "0600"
+        and metadata["uid"] == os.getuid()
+        and metadata["gid"] == os.getgid()
+        and metadata["bytes"] > 0
+        and metadata["json_valid"]
+        and metadata["version_valid"]
+        and metadata["nonempty_vault_id"]
+        and metadata["nonempty_device_id"]
+        and metadata["nonempty_token"]
+        and metadata["canonical_origin"]
+    )
     return metadata, valid
 
 
@@ -251,6 +264,32 @@ def prepare_demo_tls(dotenv: Path, tls_directory: Path) -> None:
     subprocess.run([sys.executable, str(ROOT / "infra/dev/dev_tls.py"), "prepare", str(dotenv)], env=environment, check=True)
 
 
+def _drive_simulator(simulator: subprocess.Popen, output: ProcessOutput, run: Path, public_api_url: str, credential: dict, context: ssl.SSLContext) -> int:
+    """Drive the simulator through media, sync, and quit; return the replayed event count before the new message."""
+    if not output.wait_for("gateway running", "stdout", RUNTIME_TIMEOUT):
+        raise RuntimeError("simulator did not start")
+    if not output.wait_for("phase=media", "stderr", RUNTIME_TIMEOUT):
+        raise RuntimeError("simulator did not reach media phase")
+    baseline_events = len(replay_events(credential, public_api_url, context))
+    sync_checkpoint = output.checkpoint("stderr")
+    simulator.stdin.write(b'{"type":"incoming","senderAddress":"+15555550123","body":"synthetic runnable demo message","providerMessageId":"demo-incoming-1"}\n')
+    simulator.stdin.flush()
+    if not output.wait_for("phase=sync", "stderr", RUNTIME_TIMEOUT, after=sync_checkpoint):
+        raise RuntimeError("simulator did not sync")
+    media_checkpoint = output.checkpoint("stderr")
+    if not output.wait_for("phase=media", "stderr", RUNTIME_TIMEOUT, after=media_checkpoint):
+        raise RuntimeError("simulator did not return to media phase")
+    final_sync_checkpoint = output.checkpoint("stderr")
+    if not output.wait_for("phase=sync", "stderr", RUNTIME_TIMEOUT, after=final_sync_checkpoint):
+        raise RuntimeError("simulator did not complete post-media sync")
+    simulator.stdin.write(b'{"type":"quit"}\n')
+    simulator.stdin.flush()
+    exit_code = output.wait_for_exit(RUNTIME_TIMEOUT)
+    if exit_code != 0:
+        raise RuntimeError(f"simulator exited {exit_code}; inspect private log {run / 'simulator.log'}")
+    return baseline_events
+
+
 def run_inside_container() -> None:
     if os.environ.get("PEPPY_ISOLATED_DEMO") != "1":
         raise SystemExit("demo requires isolated dev-demo context")
@@ -262,12 +301,7 @@ def run_inside_container() -> None:
     desktop.mkdir(mode=0o700, exist_ok=True)
     env = os.environ.copy()
     context = tls_context(Path(env["PEPPY_DEV_TLS_CERT"]))
-    server_env = {
-        key: value
-        for key, value in env.items()
-        if key not in {"PEPPY_SIMULATOR_PASSPHRASE", "PEPPY_SETUP_TOKEN"}
-    }
-    server_env["PEPPY_SETUP_TOKEN"] = env["PEPPY_SETUP_TOKEN"]
+    server_env = {key: value for key, value in env.items() if key != "PEPPY_SIMULATOR_PASSPHRASE"}
     admission_env = server_env | {
         "PEPPY_DEMO_SETUP_TOKEN": env["PEPPY_SETUP_TOKEN"],
         "PEPPY_SIMULATOR_PASSPHRASE": env["PEPPY_SIMULATOR_PASSPHRASE"],
@@ -284,7 +318,7 @@ def run_inside_container() -> None:
         checked(["cargo", "build", "--locked", "--quiet", "-p", "peppy-server", "-p", "peppy-gateway-simulator"], env=env, timeout=cold_build_timeout)
         checked([server_binary, "migrate"], env=server_env)
         server_log = os.fdopen(os.open(run / "server.log", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb")
-        server = controller.add(subprocess.Popen([server_binary], env=server_env, stdout=server_log, stderr=subprocess.STDOUT))
+        controller.add(subprocess.Popen([server_binary], env=server_env, stdout=server_log, stderr=subprocess.STDOUT))
         wait_for_ready(env["PUBLIC_API_URL"], context)
         checked([simulator_binary, "claim-owner", str(run / "owner")], env=admission_env)
         checked([simulator_binary, "admit-gateway", str(gateway)], env=admission_env)
@@ -297,27 +331,7 @@ def run_inside_container() -> None:
         simulator = controller.add(subprocess.Popen([simulator_binary, "run", str(gateway)], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE))
         output = ProcessOutput(simulator, run / "simulator.log")
         try:
-            if not output.wait_for("gateway running", "stdout", RUNTIME_TIMEOUT):
-                raise RuntimeError("simulator did not start")
-            if not output.wait_for("phase=media", "stderr", RUNTIME_TIMEOUT):
-                raise RuntimeError("simulator did not reach media phase")
-            baseline_events = len(replay_events(credential, env["PUBLIC_API_URL"], context))
-            sync_checkpoint = output.checkpoint("stderr")
-            simulator.stdin.write(b'{"type":"incoming","senderAddress":"+15555550123","body":"synthetic runnable demo message","providerMessageId":"demo-incoming-1"}\n')
-            simulator.stdin.flush()
-            if not output.wait_for("phase=sync", "stderr", RUNTIME_TIMEOUT, after=sync_checkpoint):
-                raise RuntimeError("simulator did not sync")
-            media_checkpoint = output.checkpoint("stderr")
-            if not output.wait_for("phase=media", "stderr", RUNTIME_TIMEOUT, after=media_checkpoint):
-                raise RuntimeError("simulator did not return to media phase")
-            final_sync_checkpoint = output.checkpoint("stderr")
-            if not output.wait_for("phase=sync", "stderr", RUNTIME_TIMEOUT, after=final_sync_checkpoint):
-                raise RuntimeError("simulator did not complete post-media sync")
-            simulator.stdin.write(b'{"type":"quit"}\n')
-            simulator.stdin.flush()
-            exit_code = output.wait_for_exit(RUNTIME_TIMEOUT)
-            if exit_code != 0:
-                raise RuntimeError(f"simulator exited {exit_code}; inspect private log {run / 'simulator.log'}")
+            baseline_events = _drive_simulator(simulator, output, run, env["PUBLIC_API_URL"], credential, context)
         finally:
             output.close()
         if len(replay_events(credential, env["PUBLIC_API_URL"], context)) <= baseline_events:
@@ -339,7 +353,7 @@ def run_host_demo() -> None:
     os.umask(0o077)
     run = make_run_directory(ROOT / ".opencode" / "dev" / "artifacts")
     values = synthetic_values()
-    env_file = private_file(run / "demo.env", "".join(f"{key}={value}\n" for key, value in values.items()))
+    env_file = write_environment(run, values)
     tls_dotenv = private_file(run / "demo-tls.env", "DEBUG=true\n")
     project = "peppy-demo-" + uuid.uuid4().hex[:12]
     compose = ["docker", "compose", "--project-name", project, "--env-file", str(env_file), "-f", "docker-compose.yml", "-f", "infra/compose/compose.dev.yml", "-f", "infra/compose/compose.demo-tls.yml"]

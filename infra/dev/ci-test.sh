@@ -121,6 +121,7 @@ check_generated_bindings() {
     cargo run --locked -p peppy-mobile-bindings --features cli --bin uniffi-bindgen -- generate --no-format --library "$TARGET_DIR/debug/libpeppy_mobile_bindings.dylib" --language swift --out-dir "$swift_dir"
     diff -ru apps/android/app/src/main/java/uniffi "$kotlin_dir/uniffi"
     diff -ru --exclude=module.modulemap apps/ios/Generated "$swift_dir"
+    rm -rf "$bindings_scratch"
     cargo test -p peppy-mobile-bindings --locked
     (cd apps/ios && DYLD_LIBRARY_PATH="$TARGET_DIR/debug${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" swift test -Xlinker -L -Xlinker "$TARGET_DIR/debug" --no-parallel)
     (cd apps/ios && DYLD_LIBRARY_PATH="$TARGET_DIR/debug${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" swift run -Xlinker -L -Xlinker "$TARGET_DIR/debug" PeppyMobileSmoke)
@@ -145,6 +146,7 @@ main() {
     suite "Development tooling"
     single_file_compose_guard
     node packages/mobile-design/scripts/generate.mjs --check
+    node packages/desktop-ui/scripts/avatar-palette.mjs --check
     node --test packages/mobile-design/test/*.test.mjs
     python3 tests/dev/run_parallel.py
     bash -n infra/dev/dev.sh infra/dev/dev-smoke.sh infra/dev/copy-web-assets.sh infra/dev/container-run.sh infra/dev/android.sh infra/dev/android-container-run.sh infra/dev/ci-test.sh infra/dev/desktop.sh infra/compose/verify-android-native.sh
@@ -170,6 +172,8 @@ main() {
     cargo run --locked -p peppy-desktop-api --bin generate-notification-activation-contracts -- --check
     cargo run --locked -p peppy-desktop-api --bin generate-message-contracts -- --check
     cargo run --locked -p peppy-desktop-api --bin generate-gateway-contracts -- --check
+    cargo run --locked -p peppy-hosted-api --bin generate-connector-contracts -- --check
+    cargo run --locked -p peppy-tauri-command-manifest -- --check
     cargo run --locked -p peppy-hosted-api --bin generate-mcp-contracts -- --check
     cargo run --locked -p peppy-hosted-api --bin export-web-schema -- --check
     cargo deny check licenses bans sources

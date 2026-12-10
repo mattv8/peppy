@@ -230,12 +230,13 @@ def leaf_is_current(directory: Path) -> bool:
 
 def write_leaf(directory: Path) -> None:
     key, request, certificate = directory / "server-key.pem", directory / "server.csr", directory / "server.pem"
-    temporary = Path(tempfile.mkdtemp(dir=directory))
-    staged_key, staged_request, staged_certificate = temporary / key.name, temporary / request.name, temporary / certificate.name
-    config = temporary / "server-openssl.cnf"
-    ca_details = subprocess.run(["openssl", "x509", "-in", str(directory / "ca.pem"), "-noout", "-text"], text=True, capture_output=True, check=True).stdout
-    authority_key_identifier = "keyid:always" if "Subject Key Identifier" in ca_details else "issuer"
-    config.write_text(f"""[req]
+    with tempfile.TemporaryDirectory(dir=directory) as temporary_name:
+        temporary = Path(temporary_name)
+        staged_key, staged_request, staged_certificate = temporary / key.name, temporary / request.name, temporary / certificate.name
+        config = temporary / "server-openssl.cnf"
+        ca_details = subprocess.run(["openssl", "x509", "-in", str(directory / "ca.pem"), "-noout", "-text"], text=True, capture_output=True, check=True).stdout
+        authority_key_identifier = "keyid:always" if "Subject Key Identifier" in ca_details else "issuer"
+        config.write_text(f"""[req]
 distinguished_name = subject
 prompt = no
 req_extensions = request_extensions
@@ -256,17 +257,12 @@ IP.1 = 127.0.0.1
 IP.2 = ::1
 IP.3 = 10.0.2.2
 """)
-    try:
         run_openssl(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", str(staged_key)], "could not generate local TLS key")
         run_openssl(["req", "-new", "-key", str(staged_key), "-config", str(config), "-out", str(staged_request)], "could not generate local TLS request")
         serial = temporary / "ca.srl"
         run_openssl(["x509", "-req", "-in", str(staged_request), "-CA", str(directory / "ca.pem"), "-CAkey", str(directory / "ca-key.pem"), "-CAcreateserial", "-CAserial", str(serial), "-days", "365", "-sha256", "-extfile", str(config), "-extensions", "extensions", "-out", str(staged_certificate)], "could not sign local TLS certificate")
         publish(staged_key, key, 0o600)
         publish(staged_certificate, certificate, 0o644)
-    finally:
-        for path in temporary.iterdir():
-            path.unlink(missing_ok=True)
-        temporary.rmdir()
 
 
 def secure_artifacts(directory: Path) -> None:

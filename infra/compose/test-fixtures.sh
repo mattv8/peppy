@@ -15,12 +15,12 @@ fixture=$(mktemp -d "${TMPDIR:-/tmp}/recovery-hardening.XXXXXX") || exit 1
 suffix=$(openssl rand -hex 4)
 source_project="recoveryhardening${suffix}"
 compose=(docker compose --project-name "$source_project" --project-directory "$fixture" --env-file "$fixture/.env" -f "$fixture/docker-compose.yml")
-created_projects="$source_project"
+created_projects=("$source_project")
 real_docker=$(command -v docker)
 postgres_image=postgres:18.1@sha256:1090bc3a8ccfb0b55f78a494d76f8d603434f7e4553543d6e807bc7bd6bbd17f
 
 cleanup() {
-  for project in $created_projects; do
+  for project in "${created_projects[@]}"; do
     cleanup_compose=(docker compose --project-name "$project" --project-directory "$fixture" --env-file "$fixture/.env" -f "$fixture/docker-compose.yml")
     if test -f "$fixture/docker-compose.mcp.yml"; then
       cleanup_compose+=(-f "$fixture/docker-compose.mcp.yml")
@@ -220,7 +220,7 @@ fi
 truncated="$fixture/truncated archive"
 cp -R "$archive" "$truncated"
 remove_last_line "$truncated/manifest.sha256"
-target="recoverytruncated${suffix}"; created_projects="$created_projects $target"
+target="recoverytruncated${suffix}"; created_projects+=("$target")
 truncated_digest=$(sha256_file "$truncated/manifest.sha256" | awk '{print $1}')
 run_capture "$fixture/truncated.out" env PEPPY_RESTORE_MANIFEST_SHA256="$truncated_digest" bash -c 'cd "$1" && "$2" "$3" "$4"' _ "$fixture" "$repo/infra/compose/restore.sh" "$truncated" "$target"
 if test "$command_status" != 0 && grep -q 'must list each required artifact exactly once' "$fixture/truncated.out" && test -z "$(docker volume ls --format '{{.Name}}' | grep "^${target}_" || true)"; then
@@ -234,7 +234,7 @@ duplicated="$fixture/duplicated checksum archive"
 cp -R "$archive" "$duplicated"
 remove_last_line "$duplicated/manifest.sha256"
 head -1 "$duplicated/manifest.sha256" >> "$duplicated/manifest.sha256"
-duplicate_target="recoveryduplicate${suffix}"; created_projects="$created_projects $duplicate_target"
+duplicate_target="recoveryduplicate${suffix}"; created_projects+=("$duplicate_target")
 duplicate_digest=$(sha256_file "$duplicated/manifest.sha256" | awk '{print $1}')
 run_capture "$fixture/duplicate.out" env PEPPY_RESTORE_MANIFEST_SHA256="$duplicate_digest" bash -c 'cd "$1" && "$2" "$3" "$4"' _ "$fixture" "$repo/infra/compose/restore.sh" "$duplicated" "$duplicate_target"
 if test "$command_status" != 0 && grep -q 'must list each required artifact exactly once' "$fixture/duplicate.out" && test -z "$(docker volume ls --format '{{.Name}}' | grep "^${duplicate_target}_" || true)"; then
@@ -246,7 +246,7 @@ fi
 # The restore wrapper must also pass an adversarial archive path as one literal argument.
 restore_weird="restore archive '\";\$(touch restore-injected); echo \""
 cp -R "$archive" "$fixture/$restore_weird"
-restore_quoted="recoveryquoted${suffix}"; created_projects="$created_projects $restore_quoted"
+restore_quoted="recoveryquoted${suffix}"; created_projects+=("$restore_quoted")
 run_capture "$fixture/just-restore.out" env PEPPY_RESTORE_MANIFEST_SHA256="$manifest_digest" just --justfile "$repo/justfile" --working-directory "$fixture" restore "$restore_weird" "$restore_quoted"
 if test "$command_status" = 0 && test ! -e "$fixture/restore-injected" && test "$(docker inspect --format '{{.State.Status}}' "${restore_quoted}-postgres-1")" = running && test "$(docker exec "${restore_quoted}-postgres-1" psql -U recovery -d recovery -tAc 'select value from recovery_sentinel')" = backup-sentinel && test "$(docker run --rm -v "${restore_quoted}_seaweed-volume-data:/data" postgres:18.1@sha256:1090bc3a8ccfb0b55f78a494d76f8d603434f7e4553543d6e807bc7bd6bbd17f cat /data/backup-sentinel)" = volume-sentinel && test "$(docker run --rm -v "${restore_quoted}_seaweed-filer-data:/data" postgres:18.1@sha256:1090bc3a8ccfb0b55f78a494d76f8d603434f7e4553543d6e807bc7bd6bbd17f cat /data/backup-sentinel)" = filer-sentinel; then
   pass "just restore passes shell metacharacters literally and restores database and volume sentinels"
@@ -316,7 +316,7 @@ p=Path(sys.argv[1]); s=p.read_text()
 s=s.replace("    healthcheck:\n      test: [CMD-SHELL, 'pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB']", "    command: [sh, -c, 'exit 1']\n    healthcheck:\n      test: [CMD-SHELL, 'exit 1']")
 p.write_text(s)
 PY
-startfail="recoverystartfail${suffix}"; created_projects="$created_projects $startfail"
+startfail="recoverystartfail${suffix}"; created_projects+=("$startfail")
 run_capture "$fixture/startfail.out" env PEPPY_RESTORE_MANIFEST_SHA256="$manifest_digest" bash -c 'cd "$1" && "$2" "$3" "$4"' _ "$fixture" "$repo/infra/compose/restore.sh" "$archive" "$startfail"
 if test "$command_status" = 74 && grep -q 'restore aborted' "$fixture/startfail.out" && ! grep -q 'pg_restore:' "$fixture/startfail.out"; then
   pass "restore aborts before pg_restore when PostgreSQL startup fails"
@@ -447,7 +447,7 @@ PY
     fail "MCP backup did not create a private state archive"
   fi
   "${mcp_compose[@]}" down -v --remove-orphans >/dev/null
-  mcp_target="recoverymcp${suffix}"; created_projects="$created_projects $mcp_target"
+  mcp_target="recoverymcp${suffix}"; created_projects+=("$mcp_target")
   run_capture "$fixture/mcp-without-overlay.out" env PEPPY_RESTORE_MANIFEST_SHA256="$mcp_manifest_digest" bash -c 'cd "$1" && "$2" "$3" "$4"' _ "$fixture" "$repo/infra/compose/restore.sh" "$mcp_archive" "$mcp_target"
   if test "$command_status" != 0 && test -z "$(docker volume ls --format '{{.Name}}' | grep "^${mcp_target}_" || true)"; then
     pass "MCP restore rejects a missing overlay before volume creation"

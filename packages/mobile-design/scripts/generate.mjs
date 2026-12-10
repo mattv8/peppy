@@ -246,7 +246,7 @@ async function outputs() {
   const theme = { dark: selected(extractTheme(css, ":root,")), light: selected(extractTheme(css, ".theme-light {")) };
   const icon = squareIcon(mark, "#FFFFFF", mark.fill);
   return new Map([
-    [paths.appIcon, icon], [paths.windowsAppIcon, transparentIcon(mark)], [paths.darkAppIcon, squareIcon(mark, "#1A1A1A", theme.dark.brand.replace("FF", "#"))], [paths.tintedAppIcon, squareIcon(mark, "#FFFFFF", "#000000")],
+    [paths.appIcon, icon], [paths.windowsAppIcon, transparentIcon(mark)], [paths.darkAppIcon, squareIcon(mark, "#1A1A1A", theme.dark.brand.replace(/^FF/i, "#"))], [paths.tintedAppIcon, squareIcon(mark, "#FFFFFF", "#000000")],
     [paths.androidTokens, kotlin(theme)], [paths.androidStrings, androidCopy()], [paths.androidLogo, androidVector(mark)],
     [paths.androidForeground, launcherForeground(mark)], [paths.androidBackground, `<?xml version="1.0" encoding="utf-8"?>\n<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle"><solid android:color="#FFFFFFFF"/></shape>\n`],
     [paths.androidMonochrome, launcherForeground(mark, "#FF000000")], [paths.androidIcon, adaptive()], [paths.androidRoundIcon, adaptive()],

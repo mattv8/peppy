@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Audit vendored crates against their pinned upstream registry locks."""
 
+from __future__ import annotations
+
 import re
 import subprocess
 import sys
 import tomllib
 from pathlib import Path
+from typing import Any
 
 
 CRATES_IO_REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
@@ -16,7 +19,7 @@ def get_repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
-def load_toml(path: Path):
+def load_toml(path: Path) -> dict[str, Any] | None:
     try:
         with path.open("rb") as file:
             return tomllib.load(file)
@@ -29,7 +32,7 @@ def load_toml(path: Path):
     return None
 
 
-def get_manifest_package_info(manifest_path: Path):
+def get_manifest_package_info(manifest_path: Path) -> tuple[str, str] | None:
     manifest = load_toml(manifest_path)
     if manifest is None:
         return None

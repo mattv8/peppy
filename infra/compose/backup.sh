@@ -2,6 +2,7 @@
 # Create a consistent Compose backup without deleting data or creating volumes.
 set -euo pipefail
 umask 077
+recovery_metadata=(python3 "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/recovery_metadata.py")
 
 usage() { echo "usage: $0 DESTINATION_DIRECTORY" >&2; exit 64; }
 test "$#" = 1 || usage
@@ -16,54 +17,16 @@ state_file=$(mktemp)
 trap 'rm -f "$config" "$layout_file" "$state_file"' EXIT
 "${compose[@]}" config --format json > "$config"
 
-python3 - "$config" > "$layout_file" <<'PY'
-import json, sys
-c = json.load(open(sys.argv[1]))
-want = {"postgres": {"/var/lib/postgresql"}, "seaweedfs": {"/data", "/root/.seaweedfs"}}
-rows = []
-for service, targets in want.items():
-    mounts = {v.get("target"): v for v in c["services"][service].get("volumes", []) if v.get("type") == "volume"}
-    if set(mounts) & targets != targets: raise SystemExit(f"missing expected named-volume mount for {service}")
-    for target in sorted(targets):
-        source = mounts[target]["source"]
-        rows.append((service, target, c["volumes"][source]["name"]))
-if "mcp" in c["services"]:
-    mounts = {v.get("target"): v for v in c["services"]["mcp"].get("volumes", []) if v.get("type") == "volume"}
-    targets = {"/var/lib/peppy-mcp", "/run/peppy-mcp"}
-    if set(mounts) & targets != targets:
-        raise SystemExit("missing expected named-volume mount for mcp")
-    for target in sorted(targets):
-        source = mounts[target]["source"]
-        rows.append(("mcp", target, c["volumes"][source]["name"]))
-physical_names = [name for _, _, name in rows]
-if len(set(physical_names)) != len(physical_names):
-    raise SystemExit("Compose storage mounts must resolve to distinct volume names")
-for row in rows: print("\t".join(row))
-PY
-layout=()
-while IFS= read -r entry; do layout[${#layout[@]}]="$entry"; done < "$layout_file"
+"${recovery_metadata[@]}" backup-config "$config" > "$layout_file"
+{
+  IFS= read -r project
+  IFS= read -r postgres_image
+  IFS= read -r seaweed_image
+  IFS= read -r mcp_image
+  layout=()
+  while IFS= read -r entry; do layout[${#layout[@]}]="$entry"; done
+} < "$layout_file"
 case "${#layout[@]}" in 3) mcp_enabled=0 ;; 5) mcp_enabled=1 ;; *) echo "unexpected Compose storage layout" >&2; exit 65 ;; esac
-project=$(python3 - "$config" <<'PY'
-import json, sys
-print(json.load(open(sys.argv[1]))["name"])
-PY
-)
-postgres_image=$(python3 - "$config" <<'PY'
-import json, sys
-print(json.load(open(sys.argv[1]))["services"]["postgres"].get("image", ""))
-PY
-)
-seaweed_image=$(python3 - "$config" <<'PY'
-import json, sys
-print(json.load(open(sys.argv[1]))["services"]["seaweedfs"].get("image", ""))
-PY
-)
-mcp_image=$(python3 - "$config" "$mcp_enabled" <<'PY'
-import json, sys
-c = json.load(open(sys.argv[1]))
-print(c["services"]["mcp"].get("image", "") if sys.argv[2] == "1" else "")
-PY
-)
 
 # Refuse before stopping anything when the source project/volumes are absent.
 for entry in "${layout[@]}"; do
@@ -75,32 +38,7 @@ grep -qx postgres <<< "$running" || { echo "source PostgreSQL must be running" >
 
 # Inspect all containers so clean stopped states are visible and unstable states fail closed.
 "${compose[@]}" ps --all --format json > "$state_file"
-python3 - "$state_file" "$mcp_enabled" <<'PYSTATE'
-import json, sys
-with open(sys.argv[1]) as source:
-    text = source.read()
-mcp_enabled = sys.argv[2] == "1"
-try:
-    parsed = json.loads(text)
-    services = parsed if isinstance(parsed, list) else [parsed]
-except json.JSONDecodeError:
-    services = [json.loads(line) for line in text.splitlines() if line.strip()]
-if not services or not all(isinstance(service, dict) for service in services):
-    raise SystemExit("could not parse compose state")
-state_map = {s["Service"]: s["State"] for s in services if "Service" in s}
-allowed = {
-    "postgres": {"running"},
-    "api": {"running", "created", "exited"},
-    "seaweedfs": {"running", "created", "exited"},
-}
-if mcp_enabled:
-    allowed["mcp"] = {"running", "created", "exited"}
-    allowed["mcp-state-init"] = {"exited"}
-for service, valid_states in allowed.items():
-    state = state_map.get(service, "")
-    if state and state not in valid_states:
-        raise SystemExit(f"{service} is in invalid state for backup: {state}")
-PYSTATE
+"${recovery_metadata[@]}" backup-state "$state_file" "$mcp_enabled"
 
 # Refuse drift between Compose's resolved named volumes and the actual source
 # containers before stopping services or creating recovery output.
@@ -112,22 +50,7 @@ for entry in "${layout[@]}"; do
     echo "could not inspect source mounts for $service" >&2
     exit 67
   fi
-  if ! python3 - "$service" "$target" "$volume" "$mounts" <<'PYMOUNT'
-import json, sys
-service, target, expected_volume, mounts = sys.argv[1:]
-try:
-    actual = json.loads(mounts)
-except json.JSONDecodeError:
-    raise SystemExit(f"could not parse source mounts for {service}")
-for mount in actual:
-    if mount.get("Destination") == target:
-        if mount.get("Type") == "volume" and mount.get("Name") == expected_volume:
-            raise SystemExit(0)
-        break
-raise SystemExit(
-    f"{service} configured named-volume mount does not match source container at {target}"
-)
-PYMOUNT
+  if ! "${recovery_metadata[@]}" source-mount "$service" "$target" "$volume" "$mounts"
   then
     exit 67
   fi
@@ -159,11 +82,7 @@ if ! postgres_id=$(verify_image postgres "$postgres_image"); then exit 67; fi
 verify_image seaweedfs "$seaweed_image" >/dev/null
 api_container=$("${compose[@]}" ps --all -q api)
 if test -n "$api_container"; then
-  api_image=$(python3 - "$config" <<'PYIMG'
-import json, sys
-print(json.load(open(sys.argv[1]))["services"]["api"].get("image", ""))
-PYIMG
-  )
+  api_image=$("${recovery_metadata[@]}" service-image "$config" api)
   verify_image api "$api_image" >/dev/null || exit 67
 fi
 if test "$mcp_enabled" = 1; then
@@ -228,25 +147,9 @@ fi
 postgres_container=$("${compose[@]}" ps --all -q postgres)
 seaweed_container=$("${compose[@]}" ps --all -q seaweedfs)
 if test "$mcp_enabled" = 1; then mcp_container=$("${compose[@]}" ps --all -q mcp); else mcp_container=; fi
-python3 - "$backup_dir/manifest.json" "$project" "$stamp" "$postgres_image" "$seaweed_image" "$mcp_image" "$postgres_container" "$seaweed_container" "$mcp_container" --layout-- "${manifest_layout[@]}" --artifacts-- "${artifacts[@]}" <<'PY'
-import json, subprocess, sys
-out, project, stamp, pg, seaweed, mcp, pgc, swc, mcpc, *rest = sys.argv[1:]
-layout_marker = rest.index("--layout--")
-artifacts_marker = rest.index("--artifacts--")
-layout = rest[layout_marker + 1:artifacts_marker]
-artifacts = rest[artifacts_marker + 1:]
-def image_id(container):
-    return subprocess.check_output(["docker", "inspect", "--format", "{{.Image}}", container], text=True).strip()
-mounts = [dict(zip(("service", "target", "volume"), item.split("\t"))) for item in layout]
-configured = {"postgres": pg, "seaweedfs": seaweed}
-running_ids = {"postgres": image_id(pgc), "seaweedfs": image_id(swc)}
-if mcp:
-    configured["mcp"] = mcp
-    running_ids["mcp"] = image_id(mcpc)
-json.dump({"format_version": 2, "created_at_utc": stamp, "source_project": project,
-            "images": {"configured": configured, "running_ids": running_ids},
-            "mounts": mounts, "artifacts": artifacts}, open(out, "w"), sort_keys=True)
-PY
+"${recovery_metadata[@]}" backup-manifest "$backup_dir/manifest.json" "$project" "$stamp" \
+  "$postgres_image" "$seaweed_image" "$mcp_image" "$postgres_container" "$seaweed_container" "$mcp_container" \
+  --layout "${manifest_layout[@]}" --artifacts "${artifacts[@]}"
 ( cd "$backup_dir" && shasum -a 256 manifest.json "${artifacts[@]}" > manifest.sha256 )
 chmod 600 "$backup_dir"/*
 manifest_digest=$(shasum -a 256 "$backup_dir/manifest.sha256" | awk '{print $1}')

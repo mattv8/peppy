@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { inflateSync } from "node:zlib";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { inflateImageData, pngChunks, unfilterScanlines } from "./png-utils.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const outputDir = resolve(root, "apps/android/fastlane/metadata/android/en-US/images");
@@ -70,22 +70,6 @@ function featureGraphicMarkup(geometry, background) {
 `;
 }
 
-function pngChunks(png) {
-  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
-  if (!png.subarray(0, 8).equals(signature)) throw new Error("Expected a PNG");
-  const chunks = [];
-  for (let offset = 8; offset < png.length;) {
-    if (offset + 12 > png.length) throw new Error("Truncated PNG chunk");
-    const length = png.readUInt32BE(offset);
-    const type = png.subarray(offset + 4, offset + 8).toString("ascii");
-    const end = offset + 12 + length;
-    if (end > png.length) throw new Error("Truncated PNG data");
-    chunks.push({ type, data: png.subarray(offset + 8, offset + 8 + length) });
-    offset = end;
-  }
-  return chunks;
-}
-
 function assertPng(png, expectedWidth, expectedHeight, requiredColorType) {
   const chunks = pngChunks(png);
   const header = chunks.find(({ type }) => type === "IHDR")?.data;
@@ -98,31 +82,8 @@ function assertPng(png, expectedWidth, expectedHeight, requiredColorType) {
   if (bitDepth !== 8 || ![2, 6].includes(colorType) || header[12] !== 0) throw new Error("Expected a non-interlaced 8-bit RGB or RGBA PNG");
   if (requiredColorType !== undefined && colorType !== requiredColorType) throw new Error("Expected a 24-bit RGB PNG without an alpha channel");
   if (colorType === 2) return;
-  const bytesPerPixel = 4;
-  const rowLength = width * bytesPerPixel;
-  const pixels = inflateSync(Buffer.concat(chunks.filter(({ type }) => type === "IDAT").map(({ data }) => data)));
-  let previous = Buffer.alloc(rowLength);
-  let offset = 0;
-  for (let row = 0; row < height; row += 1) {
-    const filter = pixels[offset++];
-    const current = Buffer.from(pixels.subarray(offset, offset + rowLength));
-    offset += rowLength;
-    for (let column = 0; column < rowLength; column += 1) {
-      const left = column >= bytesPerPixel ? current[column - bytesPerPixel] : 0;
-      const up = previous[column];
-      const upLeft = column >= bytesPerPixel ? previous[column - bytesPerPixel] : 0;
-      if (filter === 1) current[column] = (current[column] + left) & 0xff;
-      else if (filter === 2) current[column] = (current[column] + up) & 0xff;
-      else if (filter === 3) current[column] = (current[column] + Math.floor((left + up) / 2)) & 0xff;
-      else if (filter === 4) {
-        const prediction = left + up - upLeft;
-        const distances = [Math.abs(prediction - left), Math.abs(prediction - up), Math.abs(prediction - upLeft)];
-        current[column] = (current[column] + [left, up, upLeft][distances.indexOf(Math.min(...distances))]) & 0xff;
-      } else if (filter !== 0) throw new Error(`Unsupported PNG filter ${filter}`);
-    }
-    for (let column = 3; column < rowLength; column += bytesPerPixel) if (current[column] !== 255) throw new Error("Play icon must be fully opaque");
-    previous = current;
-  }
+  const pixels = unfilterScanlines(inflateImageData(chunks), width, height);
+  for (let alphaOffset = 3; alphaOffset < pixels.length; alphaOffset += 4) if (pixels[alphaOffset] !== 255) throw new Error("Play icon must be fully opaque");
 }
 
 async function renderAssets(destination) {

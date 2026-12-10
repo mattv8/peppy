@@ -44,7 +44,7 @@ build_rust() {
       ;;
     *) echo "unsupported iOS SDK: $sdk" >&2; exit 1 ;;
   esac
-  compiler_wrapper=$(mktemp "${TMPDIR:-/tmp}/peppy-ios-clang.XXXXXX")
+  compiler_wrapper=$(mktemp "$generated_tmp/peppy-ios-clang.XXXXXX")
   cat > "$compiler_wrapper" <<'EOF'
 #!/bin/sh
 exec "$PEPPY_IOS_CLANG" "$@" -target "$PEPPY_IOS_TARGET" -isysroot "$PEPPY_IOS_SDKROOT" "$PEPPY_IOS_DEPLOYMENT_FLAG"
