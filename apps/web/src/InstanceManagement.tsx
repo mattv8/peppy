@@ -5,7 +5,7 @@ import { FamilyVaults, type FamilyVaultsBridge } from "./FamilyVaults";
 import { peppyCopy } from "../../desktop/src/generated/peppyCopy";
 
 type ManagementBridge = FamilyVaultsBridge & {
-  enrollment_discover(origin?: string): Promise<EnrollmentView>;
+  enrollment_discover(): Promise<EnrollmentView>;
   enrollment_sign_in(input?: { username?: string }): Promise<EnrollmentView>;
   enrollment_management(): Promise<InstanceManagementData>;
   enrollment_revoke_device(deviceId: string): Promise<InstanceManagementData>;
@@ -63,7 +63,7 @@ export function InstanceManagement({ bridge, accountUrl }: { bridge: ManagementB
     let active = true;
     void (async () => {
       try {
-        const enrollment = await bridge.enrollment_discover(location.origin);
+        const enrollment = await bridge.enrollment_discover();
         if (!active) return;
         if (enrollment.mode === "hosted") setScreen("hosted");
         else await loadManagement();
@@ -239,8 +239,8 @@ export function InstanceManagement({ bridge, accountUrl }: { bridge: ManagementB
           focusFallback={devicesHeading}
           actions={
             <>
-              <button className="secondary-button" type="button" onClick={() => setPendingRevoke(undefined)}>Cancel</button>
-              <button className="primary-button" type="button" onClick={() => void revoke()}>Revoke device</button>
+              <button id="instance-management-revoke-cancel" className="secondary-button" type="button" onClick={() => setPendingRevoke(undefined)}>Cancel</button>
+              <button id="instance-management-revoke-confirm" className="primary-button" type="button" onClick={() => void revoke()}>Revoke device</button>
             </>
           }
         >

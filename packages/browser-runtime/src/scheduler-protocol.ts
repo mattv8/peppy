@@ -1,6 +1,7 @@
 import { isSnapshotTooLarge } from "./core.js";
 import { isSessionPoisoning } from "./failure-classification.js";
 import { TransportError } from "./transport.js";
+import { isRecord } from "./validation.js";
 
 const MAX_BACKFILL_ROUNDS = 8;
 const MAX_SEAL_ROUNDS = 8;
@@ -256,7 +257,7 @@ function throwIfFatal(error: unknown, signal: AbortSignal): void {
   if (error instanceof TransportError && (error.kind === "cancelled" || error.kind === "revoked")) throw error;
 }
 
-function object(value: unknown): Record<string, unknown> { if (typeof value !== "object" || value === null || Array.isArray(value)) throw new TransportError("invalid"); return value as Record<string, unknown>; }
+function object(value: unknown): Record<string, unknown> { if (!isRecord(value)) throw new TransportError("invalid"); return value as Record<string, unknown>; }
 function array(value: unknown): unknown[] { if (!Array.isArray(value)) return []; return value; }
 function requiredString(value: unknown): string { if (typeof value !== "string" || value.length === 0) throw new TransportError("invalid"); return value; }
 function optionalDecimal(value: unknown): string | undefined { return typeof value === "string" && /^(0|[1-9][0-9]*)$/.test(value) ? value : undefined; }

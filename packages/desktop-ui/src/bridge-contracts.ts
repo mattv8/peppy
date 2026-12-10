@@ -196,26 +196,27 @@ export type HostedBillingSummary = { provider: BillingProvider; manageableIn: Bi
 /** Account-wide billing state. `storageRenewsWithoutPlan` is true only when Apple storage still renews after the plan lapsed. */
 export type BillingSummaryView = HostedBillingSummary & { planActive: boolean; storagePacks: number; storageRenewsWithoutPlan: boolean; deletionPending: boolean };
 /** `providers` lists server-advertised sign-in providers; a missing field means none are known. */
-export type HostedAccountView = { available: boolean; signedIn: boolean; accountLabel: string | null; classification: "new" | "pending" | "incomplete" | "provisioning" | "existing" | "lapsed" | null; entitlement: string | null; access: "read_write" | "read_only" | null; hasVault: boolean; resumable: boolean; providers?: HostedSignInProvider[] };
+export type HostedAccountView = { available: boolean; signedIn: boolean; accountLabel: string | null; classification: "new" | "pending" | "incomplete" | "provisioning" | "existing" | "lapsed" | null; entitlement: string | null; access: "read_write" | "read_only" | null; hasVault: boolean; resumable: boolean; deletionPending?: boolean; providers?: HostedSignInProvider[] };
 export type StartupStatus = { state: "on" | "off" | "approval_needed" | "unavailable"; background: boolean };
 export type PurchaseOptions = { appStore: boolean; website: boolean };
-export type StoreProduct = { id: string; kind: "plan" | "storage"; displayName: string; displayPrice: string; period: "month" | "year"; storageBytes?: number };
+export type StoreProduct = { id: string; kind: "plan" | "storage"; displayName: string; displayPrice: string; period: "month" | "year" | null; storageBytes?: number };
 /** Sanitized enrollment state. Root/private keys and device credentials remain host-side; the rendered QR payload may intentionally contain an enrollment invitation secret. */
 export type EnrollmentView = {
   mode: "community" | "hosted";
   stage: "server" | "setup" | "signin" | "locked" | "ready" | "waiting_phone" | "verify_phone" | "phone_approved" | "phone_connected" | "expired" | "error" | "invite_request" | "invite_waiting" | "invite_approved" | "invite_denied" | "invite_expired";
-  origin?: string;
-  owner?: boolean;
-  hasGateway?: boolean;
-  qrPayload?: string;
-  verificationCode?: string;
-  expiresInSeconds?: number;
-  errorCode?: string;
+  origin?: string | null;
+  owner?: boolean | null;
+  hasGateway?: boolean | null;
+  qrPayload?: string | null;
+  verificationCode?: string | null;
+  expiresInSeconds?: number | null;
+  errorCode?: string | null;
   setupCodeRequired?: boolean;
   ownerResumePending?: boolean;
   vaultOwnerRequired?: boolean;
   /** Host-authoritative: this local identity has no saved binding and may request owner approval. */
   canConnectComputer?: boolean;
+  newIdentity?: boolean;
   displayName?: string;
   username?: string;
 };

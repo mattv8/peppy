@@ -1,4 +1,5 @@
 import { BrowserCoreError, CoreRejectedError } from "./core.js";
+import { isRecord } from "./validation.js";
 
 const DATABASE_FILE = "client.db";
 const CIPHER_PREFIX = "client.db.media/cipher/";
@@ -144,7 +145,7 @@ function validateInput(input: CheckpointInput): void {
 }
 
 function validateStoredManifest(value: unknown): ValidatedStoredManifest {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+  if (!isRecord(value)) {
     throw new CheckpointError("invalid-checkpoint");
   }
   const manifest = value as Partial<StoredManifest>;

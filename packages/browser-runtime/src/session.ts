@@ -2,6 +2,7 @@ import { type CheckpointInput, CheckpointError, IndexedDbCheckpointStore, Serial
 import { BrowserCoreError, CoreRejectedError, type CoreResult } from "./core.js";
 import { captureFilesystemCheckpoint, hasHydratedCipher, hydrateCipher, restoreFilesystemCheckpoint, type EmscriptenFilesystem } from "./filesystem.js";
 import { type BrowserUnlockResult, type RememberOutcome } from "./remembered-unlock.js";
+import { isRecord, utf8ByteLength, CANONICAL_LOWERCASE_UUID_PATTERN } from "./validation.js";
 
 const ROOT = "/peppy";
 const MAX_PLAINTEXT_MEDIA_BYTES = 32 * 1024 * 1024;
@@ -12,23 +13,22 @@ const MAX_PREVIEW_URL_BYTES = 2 * 1024 * 1024;
 const PREVIEW_CACHE_LIMIT = 256;
 const CIPHER_FILE = /^client\.db\.media\/cipher\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.ppss$/;
 const REMEMBERED_UNLOCK_BOOT_TIMEOUT_MS = 3_000;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const PLUGIN_ID = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/;
 const OFFICIAL_PLUGIN_ID = "pro.peppy.whatsapp";
 type ArchiveSigning = { signature: string; signer: string; publisherKey: string | null };
 
 function hasExactOwnFields(value: unknown, fields: readonly string[]): boolean {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  if (!isRecord(value)) return false;
   const keys = Reflect.ownKeys(value);
   return keys.length === fields.length && fields.every(field => Object.prototype.hasOwnProperty.call(value, field));
 }
 
 function archiveSigning(pluginId: string, value: unknown): ArchiveSigning | undefined {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  if (!isRecord(value)) return undefined;
   const { signature, signer, publisherKey } = value as Record<string, unknown>;
-  if (typeof signature !== "string" || signature.length === 0 || signature.length > 128 || new TextEncoder().encode(signature).byteLength > 128 ||
+  if (typeof signature !== "string" || signature.length === 0 || signature.length > 128 || utf8ByteLength(signature) > 128 ||
     typeof signer !== "string" || !/^[0-9a-f]{64}$/.test(signer) ||
-    (pluginId === OFFICIAL_PLUGIN_ID ? publisherKey !== null : typeof publisherKey !== "string" || publisherKey.length === 0 || publisherKey.length > 4096 || new TextEncoder().encode(publisherKey).byteLength > 4096)) return undefined;
+    (pluginId === OFFICIAL_PLUGIN_ID ? publisherKey !== null : typeof publisherKey !== "string" || publisherKey.length === 0 || publisherKey.length > 4096 || utf8ByteLength(publisherKey) > 4096)) return undefined;
   return { signature, signer, publisherKey: publisherKey as string | null };
 }
 
@@ -62,11 +62,11 @@ export interface BrowserSessionOptions {
 }
 
 function isReadyAttachment(value: CoreResult): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value) && (value as Record<string, unknown>).state === "ready";
+  return isRecord(value) && (value as Record<string, unknown>).state === "ready";
 }
 
 function isLocallyPreviewableAttachment(value: CoreResult): value is Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  if (!isRecord(value)) return false;
   const state = (value as Record<string, unknown>).state;
   return state === "uploading" || state === "ready";
 }
@@ -78,7 +78,7 @@ function attachmentBytes(value: Record<string, unknown>): number {
 }
 
 function exportedAttachment(value: CoreResult, outputId: string, path: string, filesystem: EmscriptenFilesystem, maxBytes: number): Record<string, unknown> & { bytes: Uint8Array } {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new BrowserCoreError("core-error");
+  if (!isRecord(value)) throw new BrowserCoreError("core-error");
   const output = value as Record<string, unknown>;
   const length = output.length;
   if (output.file !== `worker-output/${outputId}` || typeof length !== "number" || !Number.isSafeInteger(length) || length < 0 || length > maxBytes || typeof output.displayName !== "string" || typeof output.type !== "string") throw new BrowserCoreError("core-error");
@@ -333,11 +333,11 @@ export class BrowserSession {
             outputOwned = true;
             this.options.filesystem.writeFile(inputPath, bytes);
             const value = await this.options.core.invoke({ command: "_worker_store_plugin_archive", args: { slot, pluginId, sha256, signing } });
-            if (typeof value !== "object" || value === null || Array.isArray(value)) throw new CheckpointError("invalid-checkpoint");
+            if (!isRecord(value)) throw new CheckpointError("invalid-checkpoint");
             const { installId, objectId, ciphertextBytes, retainedIds } = value as Record<string, unknown>;
-            if (typeof installId !== "string" || !UUID.test(installId) || typeof objectId !== "string" || !UUID.test(objectId) ||
+            if (typeof installId !== "string" || !CANONICAL_LOWERCASE_UUID_PATTERN.test(installId) || typeof objectId !== "string" || !CANONICAL_LOWERCASE_UUID_PATTERN.test(objectId) ||
               typeof ciphertextBytes !== "number" || !Number.isSafeInteger(ciphertextBytes) || ciphertextBytes <= 0 || ciphertextBytes > MAX_PLUGIN_ARCHIVE_CIPHERTEXT_BYTES ||
-              !Array.isArray(retainedIds) || retainedIds.some(id => typeof id !== "string" || !UUID.test(id)) ||
+              !Array.isArray(retainedIds) || retainedIds.some(id => typeof id !== "string" || !CANONICAL_LOWERCASE_UUID_PATTERN.test(id)) ||
               new Set(retainedIds).size !== retainedIds.length || retainedIds.includes(objectId) || retainedIds.length >= 8) throw new CheckpointError("invalid-checkpoint");
             const before = this.options.filesystem.lstat(outputPath);
             if (this.options.filesystem.isLink(before.mode) || !this.options.filesystem.isFile(before.mode) || before.size !== ciphertextBytes) throw new CheckpointError("invalid-checkpoint");
@@ -376,7 +376,7 @@ export class BrowserSession {
   public async openPluginArchive(input: { installId: string; objectId: string }): Promise<{ bytes: Uint8Array; sha256: string; pluginId: string; signing: ArchiveSigning }> {
     this.requireReady();
     const { installId, objectId } = input;
-    if (typeof installId !== "string" || !UUID.test(installId) || typeof objectId !== "string" || !UUID.test(objectId)) throw new BrowserSessionError("cancelled");
+    if (typeof installId !== "string" || !CANONICAL_LOWERCASE_UUID_PATTERN.test(installId) || typeof objectId !== "string" || !CANONICAL_LOWERCASE_UUID_PATTERN.test(objectId)) throw new BrowserSessionError("cancelled");
     let plaintext: Uint8Array | undefined;
     try {
       const result = await this.runtime.read(async () => {
@@ -540,7 +540,7 @@ export class BrowserSession {
         attachmentBytes(info);
         await hydrateCipher(id, this.generationValue, this.options.checkpoint, this.options.filesystem);
         const value = await this.options.core.invoke({ command: "preview_attachment", args: { id } });
-        return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>).previewUrl : undefined;
+        return isRecord(value) ? (value as Record<string, unknown>).previewUrl : undefined;
       });
     } catch {
       return undefined;
@@ -611,7 +611,7 @@ export class BrowserSession {
       return await this.accessMedia(id, MAX_PLAINTEXT_MEDIA_BYTES, false, async () => {
         this.requireReady();
         const value = await this.options.core.invoke({ command: "public_image", args: { id, outputId } });
-        if (typeof value !== "object" || value === null || Array.isArray(value)) throw new BrowserCoreError("core-error");
+        if (!isRecord(value)) throw new BrowserCoreError("core-error");
         const output = value as Record<string, unknown>;
         const byteSize = output.byteSize;
         const name = output.name;
@@ -642,7 +642,7 @@ export class BrowserSession {
   }
 
   private async withPreview(value: CoreResult): Promise<CoreResult> {
-    if (typeof value !== "object" || value === null || Array.isArray(value)) return value;
+    if (!isRecord(value)) return value;
     const attachment = value as Record<string, unknown>;
     if (typeof attachment.id !== "string") return value;
     const previewUrl = await this.previewAttachment(attachment.id);
@@ -810,7 +810,7 @@ export class BrowserSession {
 
   private async loadTransportToken(): Promise<void> {
     const result = await this.options.core.invoke({ command: "_worker_transport_token", args: {} });
-    if (typeof result !== "object" || result === null || Array.isArray(result)) {
+    if (!isRecord(result)) {
       throw new BrowserCoreError("core-error");
     }
     const deviceToken = (result as Record<string, unknown>).deviceToken;
@@ -868,7 +868,7 @@ function cleanupArchiveSlot(fs: EmscriptenFilesystem, directory: string, name: s
 }
 
 function draftAttachmentIds(value: CoreResult): string[] {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new BrowserCoreError("core-error");
+  if (!isRecord(value)) throw new BrowserCoreError("core-error");
   const ids = (value as Record<string, unknown>).attachmentIds;
   if (!Array.isArray(ids) || ids.some(id => typeof id !== "string")) throw new BrowserCoreError("core-error");
   return ids;
@@ -884,7 +884,7 @@ function draftMediaMutation(command: string): boolean {
 }
 
 function publicIdentity(value: CoreResult): BrowserPublicIdentity {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new BrowserCoreError("core-error");
+  if (!isRecord(value)) throw new BrowserCoreError("core-error");
   const role = (value as Record<string, unknown>).role;
   if (role !== "owner" && role !== "device" && role !== "gateway") throw new BrowserCoreError("core-error");
   return { role };

@@ -1,5 +1,6 @@
 import { isSessionPoisoning } from "./failure-classification.js";
 import { isAttachmentRemovedByStoragePolicy, TransportError } from "./transport.js";
+import { isRecord } from "./validation.js";
 
 const MAX_MEDIA_PER_ROUND = 4;
 
@@ -187,7 +188,7 @@ function draftUploads(value: unknown): Array<AttachmentItem & { draftId: string 
 }
 
 function optionalAttachmentId(value: unknown): string | undefined {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  if (!isRecord(value)) return undefined;
   const id = (value as { id?: unknown }).id;
   return typeof id === "string" && id.length > 0 ? id : undefined;
 }
@@ -214,7 +215,7 @@ export function throwIfFatalTransferError(error: unknown, signal: AbortSignal): 
 }
 
 function object(value: unknown): Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new TransportError("invalid");
+  if (!isRecord(value)) throw new TransportError("invalid");
   return value as Record<string, unknown>;
 }
 

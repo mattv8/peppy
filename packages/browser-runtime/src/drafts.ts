@@ -1,3 +1,4 @@
+import { isRecord } from "./validation.js";
 import { TransportError } from "./transport.js";
 
 export type DraftChangesResponse = { changes: DraftChangeWire[]; next_after: string; more: boolean };
@@ -90,7 +91,7 @@ function draftRevision(value: unknown): { revision_id: string; branch_id: string
 }
 
 function object(value: unknown): Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new TransportError("invalid");
+  if (!isRecord(value)) throw new TransportError("invalid");
   return value as Record<string, unknown>;
 }
 function id(value: unknown): string {

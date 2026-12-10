@@ -5,6 +5,7 @@ import { CoreRejectedError, isSnapshotTooLarge } from "./core.js";
 import { isPerItemFailure } from "./failure-classification.js";
 import type { AttachmentRetentionDriver } from "./attachment-retention.js";
 import { DraftTransport, type DraftChangesResponse, type DraftPushWire } from "./drafts.js";
+import { isRecord, utf8ByteLength } from "./validation.js";
 
 const PAGE_LIMIT = 100;
 const OUTBOX_LIMIT = 32;
@@ -845,7 +846,7 @@ function isResync(error: unknown): boolean {
 }
 
 function object(value: unknown): Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new TransportError("invalid");
+  if (!isRecord(value)) throw new TransportError("invalid");
   return value as Record<string, unknown>;
 }
 function stringField(value: unknown, key: string): string { return requiredString(object(value)[key]); }
@@ -938,9 +939,6 @@ function replayBatches(events: readonly unknown[]): ReplayEvent[][] {
   if (batch.length > 0) batches.push(batch);
   return batches;
 }
-function utf8ByteLength(text: string): number {
-  return new TextEncoder().encode(text).byteLength;
-}
 function array(value: unknown): unknown[] { if (!Array.isArray(value)) throw new TransportError("invalid"); return value; }
 function requiredString(value: unknown): string { if (typeof value !== "string" || value.length === 0) throw new TransportError("invalid"); return value; }
 function optionalString(value: unknown): string | undefined { return typeof value === "string" && value.length > 0 ? value : undefined; }
@@ -977,7 +975,7 @@ function nonNegativeCount(value: unknown): number {
   return value;
 }
 function isTerminalHistoryStatus(value: unknown): boolean {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  if (!isRecord(value)) return false;
   return ["partial", "completed", "blocked", "failed", "cancelled"].includes((value as Record<string, unknown>).state as string);
 }
 function decimal(value: unknown): bigint { const text = requiredString(value); if (!/^(?:0|[1-9][0-9]*)$/.test(text)) throw new TransportError("invalid"); return BigInt(text); }
