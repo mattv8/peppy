@@ -154,7 +154,7 @@ class DiagnosticsRollupSummaryTest {
     @Test fun countsRecordedWhileAClearIsBuildingItsSessionRecordNeverReachTheNextExport() {
         val gate = Gate()
         val log = log(gate)
-        withRecording(log) {
+        withRecording(log, recordingThread = null) {
             log.setEnabled(true)
             settleOwner(log)
             gate.arm()
@@ -177,7 +177,7 @@ class DiagnosticsRollupSummaryTest {
     @Test fun countsRecordedAfterTheNewWindowStartsButBeforeClearCompletesNeverReachTheNextExport() {
         val gate = Gate()
         val log = log(gate)
-        withRecording(log) {
+        withRecording(log, recordingThread = null) {
             log.setEnabled(true)
             settleOwner(log)
             gate.armPublish()
@@ -282,7 +282,7 @@ class DiagnosticsRollupSummaryTest {
             log.setEnabled(true)
             SyncDiagnostics.record(SyncTraceEvent.GATEWAY_ENQUEUE, SyncTraceField.REASON to 4L)
         }
-        SyncDiagnostics.withTestConfiguration(false, { now.get() }, { 0L }, log::record, recordingThread = null) {
+        SyncDiagnostics.withTestConfiguration(false, { now.get() }, { 0L }, log::record) {
             log.setEnabled(false)
         }
         now.addAndGet(OFF_MS)
@@ -352,7 +352,7 @@ class DiagnosticsRollupSummaryTest {
 
     @Test fun concurrentProducersKeepTotalsAndWindowsExactAcrossTheBoundary() {
         val log = log()
-        withRecording(log) {
+        withRecording(log, recordingThread = null) {
             log.setEnabled(true)
             settleOwner(log)
             val start = CountDownLatch(1)
@@ -376,13 +376,17 @@ class DiagnosticsRollupSummaryTest {
         assertEquals((PRODUCERS * RECORDS_PER_PRODUCER).toLong(), countRows(lines, KIND_ENQUEUE).getValue(PRODUCER_REASON))
     }
 
-    private fun withRecording(log: DiagnosticsLog, block: () -> Unit) {
+    private fun withRecording(
+        log: DiagnosticsLog,
+        recordingThread: Thread? = Thread.currentThread(),
+        block: () -> Unit,
+    ) {
         SyncDiagnostics.withTestConfiguration(
             enabled = true,
             clock = { now.get() },
             cpuMs = { 0L },
             sink = log::record,
-            recordingThread = null,
+            recordingThread = recordingThread,
             rollup = true,
             rollupSource = FixedSource,
             block = block,
