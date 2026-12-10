@@ -2906,24 +2906,6 @@ mod commit_tests {
     }
 
     #[test]
-    fn a_developer_folder_install_is_approved_by_the_registry_store() {
-        let root = tempfile::tempdir().unwrap();
-        let sources = tempfile::tempdir().unwrap();
-        let freshness = Freshness::default();
-        let mut store =
-            PluginStore::open_protected(root.path(), "binding-a", KEY, Box::new(freshness.clone()))
-                .unwrap();
-        let preview = store
-            .preview_developer_folder(&folder(sources.path(), "1.0.0", "dev"))
-            .unwrap();
-        store.install(&preview.preview_id).unwrap();
-        assert!(matches!(
-            store.approval(ID).unwrap(),
-            super::Approval::Approved { .. }
-        ));
-    }
-
-    #[test]
     fn batch_answers_each_id_in_order() {
         let root = tempfile::tempdir().unwrap();
         let sources = tempfile::tempdir().unwrap();

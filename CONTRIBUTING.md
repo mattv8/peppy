@@ -262,10 +262,10 @@ rustup target add wasm32-wasip1
 just plugin-guest-fetch
 ```
 
-Tests. `crates/plugin-runtime/tests/load_external.rs` loads `packages/plugin-sdk/examples/hello` and renders each surface. Its external-package test is ignored by default. It loads a ZIP built by the companion repository `https://github.com/mattv8/peppy-plugins`, and runs only when `PEPPY_PLUGIN_ZIP` names it:
+Tests. `crates/plugin-runtime/tests/hello_example.rs` loads `packages/plugin-sdk/examples/hello` and renders each surface:
 
 ```sh
-PEPPY_PLUGIN_ZIP=/path/to/whatsapp.zip cargo test -p peppy-plugin-runtime --test load_external --locked -- --include-ignored
+cargo test -p peppy-plugin-runtime --test hello_example --locked
 ```
 
 Contract generation. `just contracts-check` runs `generate-plugin-contracts --check`, which fails when the Rust contracts and the generated TypeScript differ.

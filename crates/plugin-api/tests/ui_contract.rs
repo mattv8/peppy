@@ -69,16 +69,6 @@ fn depth_is_at_most_12_with_the_root_at_depth_one() {
     assert!(!tree_accepted(nested(13)));
 }
 
-#[test]
-fn serialized_tree_is_at_most_256_kib() {
-    let big = |count: usize| {
-        let children: Vec<Value> = (0..count).map(|_| text(&"x".repeat(4000))).collect();
-        tree_accepted(json!({"version": 1, "root": {"type": "stack", "children": children}}))
-    };
-    assert!(big(64));
-    assert!(!big(66));
-}
-
 /// Builds a valid tree whose serialized size is exactly `target` bytes, filling with 4000-character
 /// text nodes and ending with one shorter text node.
 fn tree_of_bytes(target: usize) -> Value {

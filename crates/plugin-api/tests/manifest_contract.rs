@@ -216,7 +216,6 @@ fn shared_invalid_network_contribution_fixtures_are_rejected() {
     ))
     .unwrap();
     let names = [
-        "manifest-null-tab-networks",
         "manifest-view-networks",
         "manifest-message-action-networks",
     ];

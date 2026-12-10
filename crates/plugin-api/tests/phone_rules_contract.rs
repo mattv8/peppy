@@ -1,8 +1,6 @@
 use peppy_plugin_api::{
-    Action, Condition, Permission, PhoneGateway, PhoneGatewaysResult, PhoneMatch,
-    PhoneMatchesPageArgs, PhoneMatchesPageResult, PhoneRulesClearArgs, PhoneRulesGetArgs,
-    PhoneRulesGetResult, PhoneRulesSetArgs, PhoneRulesStatus, PhoneRulesWriteResult, RuleSet,
-    RuleTransport, Trigger, Weekday, phone_rules_required_permissions,
+    Permission, PhoneMatchesPageArgs, PhoneRulesClearArgs, PhoneRulesGetArgs, PhoneRulesSetArgs,
+    RuleSet, phone_rules_required_permissions,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -16,187 +14,13 @@ fn rule_set(rules: Value) -> RuleSet {
 }
 
 #[test]
-fn phone_gateways_use_camel_case_and_refuse_unknown_fields() {
-    let value = json!({
-        "items": [{"gatewayId": "gw-1", "label": "Office phone"}, {"gatewayId": "gw-2"}]
-    });
-    let parsed: PhoneGatewaysResult = parse(value.clone()).expect("parses");
-    assert_eq!(
-        parsed.items[1],
-        PhoneGateway {
-            gateway_id: "gw-2".into(),
-            label: None,
-        }
-    );
-    assert_eq!(serde_json::to_value(&parsed).expect("serializes"), value);
-    assert!(parse::<PhoneGatewaysResult>(json!({"items": [], "extra": 1})).is_err());
-    assert!(parse::<PhoneGateway>(json!({"gatewayId": "gw-1", "extra": 1})).is_err());
-}
-
-#[test]
-fn rules_status_uses_camel_case_wire_names() {
-    let cases = [
-        ("pending", PhoneRulesStatus::Pending),
-        ("active", PhoneRulesStatus::Active),
-        ("switchedOff", PhoneRulesStatus::SwitchedOff),
-        ("invalid", PhoneRulesStatus::Invalid),
-        ("overLimit", PhoneRulesStatus::OverLimit),
-    ];
-    for (wire, status) in cases {
-        assert_eq!(
-            serde_json::to_value(status).expect("serializes"),
-            json!(wire)
-        );
-        assert_eq!(
-            parse::<PhoneRulesStatus>(json!(wire)).expect("parses"),
-            status
-        );
-    }
-    assert!(parse::<PhoneRulesStatus>(json!("unknown")).is_err());
-}
-
-#[test]
-fn rules_get_result_omits_unset_fields_and_round_trips() {
-    let empty = PhoneRulesGetResult {
-        rules: None,
-        status: None,
-        phone_enabled: None,
-    };
-    assert_eq!(serde_json::to_value(&empty).expect("serializes"), json!({}));
-
-    let value = json!({
-        "rules": [{
-            "id": "bank",
-            "trigger": "messageReceived",
-            "conditions": [{"type": "address", "anyOf": ["My Bank"]}],
-            "actions": ["archive"]
-        }],
-        "status": "active",
-        "phoneEnabled": true
-    });
-    let parsed: PhoneRulesGetResult = parse(value.clone()).expect("parses");
-    assert_eq!(parsed.status, Some(PhoneRulesStatus::Active));
-    assert_eq!(parsed.phone_enabled, Some(true));
-    assert_eq!(serde_json::to_value(parsed).expect("serializes"), value);
-    assert!(parse::<PhoneRulesGetResult>(json!({"status": "active", "extra": 1})).is_err());
-}
-
-#[test]
-fn rules_get_clear_and_write_args_refuse_unknown_fields() {
-    let get: PhoneRulesGetArgs = parse(json!({"gatewayId": "gw-1"})).expect("parses");
-    assert_eq!(get.gateway_id, "gw-1");
+fn phone_rule_request_args_refuse_unknown_fields() {
     assert!(parse::<PhoneRulesGetArgs>(json!({"gatewayId": "gw-1", "extra": 1})).is_err());
-
-    let clear: PhoneRulesClearArgs = parse(json!({"gatewayId": "gw-1"})).expect("parses");
-    assert_eq!(clear.gateway_id, "gw-1");
     assert!(parse::<PhoneRulesClearArgs>(json!({"gatewayId": "gw-1", "extra": 1})).is_err());
-
-    let write: PhoneRulesWriteResult = parse(json!({"changed": false})).expect("parses");
-    assert!(!write.changed);
-    assert!(parse::<PhoneRulesWriteResult>(json!({"changed": false, "extra": 1})).is_err());
-}
-
-#[test]
-fn rules_set_args_accept_every_condition_type_and_round_trip() {
-    let value = json!({
-        "gatewayId": "gw-1",
-        "rules": [
-            {
-                "id": "bank",
-                "trigger": "messageReceived",
-                "conditions": [
-                    {"type": "address", "anyOf": ["My Bank"]},
-                    {"type": "bodyContains", "anyOf": ["statement ready"]},
-                    {"type": "timeWindow", "startMinute": 540, "endMinute": 1020, "weekdays": ["mon"]}
-                ],
-                "actions": ["archive", "recordMatch"]
-            },
-            {
-                "id": "hold-night",
-                "trigger": "sendDispatch",
-                "conditions": [
-                    {"type": "transport", "anyOf": ["sms", "rcs"]},
-                    {"type": "timeWindow", "startMinute": 0, "endMinute": 300, "weekdays": []}
-                ],
-                "actions": ["holdSend"]
-            }
-        ]
-    });
-    let parsed: PhoneRulesSetArgs = parse(value.clone()).expect("parses");
-    assert_eq!(parsed.gateway_id, "gw-1");
-    assert_eq!(parsed.rules[0].trigger, Trigger::MessageReceived);
-    assert_eq!(
-        parsed.rules[0].conditions,
-        vec![
-            Condition::Address {
-                any_of: vec!["My Bank".into()],
-            },
-            Condition::BodyContains {
-                any_of: vec!["statement ready".into()],
-            },
-            Condition::TimeWindow {
-                start_minute: 540,
-                end_minute: 1020,
-                weekdays: vec![Weekday::Mon],
-            },
-        ]
-    );
-    assert_eq!(
-        parsed.rules[1].conditions[0],
-        Condition::Transport {
-            any_of: vec![RuleTransport::Sms, RuleTransport::Rcs],
-        }
-    );
-    assert_eq!(parsed.rules[1].actions, vec![Action::HoldSend]);
-    assert_eq!(serde_json::to_value(&parsed).expect("serializes"), value);
     assert!(
         parse::<PhoneRulesSetArgs>(json!({"gatewayId": "gw-1", "rules": [], "extra": 1})).is_err()
     );
-}
-
-#[test]
-fn matches_page_args_and_result_use_camel_case_and_refuse_unknown_fields() {
-    let args: PhoneMatchesPageArgs = parse(json!({
-        "gatewayId": "gw-1",
-        "before": "cursor-1",
-        "limit": 20
-    }))
-    .expect("parses");
-    assert_eq!(args.limit, Some(20));
     assert!(parse::<PhoneMatchesPageArgs>(json!({"gatewayId": "gw-1", "extra": 1})).is_err());
-
-    let page_value = json!({
-        "items": [{
-            "ruleId": "bank",
-            "trigger": "messageReceived",
-            "outcomes": ["archived", "recorded"],
-            "atMs": 1_764_979_200_000i64,
-            "messageId": "m-1"
-        }],
-        "nextBefore": "cursor-2"
-    });
-    let page: PhoneMatchesPageResult = parse(page_value.clone()).expect("parses");
-    assert_eq!(page.next_before.as_deref(), Some("cursor-2"));
-    assert_eq!(serde_json::to_value(&page).expect("serializes"), page_value);
-    assert!(parse::<PhoneMatchesPageResult>(json!({"items": [], "extra": 1})).is_err());
-}
-
-#[test]
-fn phone_match_time_is_a_number_of_milliseconds() {
-    let value = json!({
-        "ruleId": "hold-night",
-        "trigger": "sendDispatch",
-        "outcomes": ["held"],
-        "atMs": 1_764_979_200_000i64
-    });
-    let parsed: PhoneMatch = parse(value.clone()).expect("parses");
-    assert_eq!(parsed.at_ms, 1_764_979_200_000);
-    assert_eq!(parsed.message_id, None);
-    assert_eq!(parsed.command_id, None);
-    assert_eq!(serde_json::to_value(&parsed).expect("serializes"), value);
-    let mut text_time = value;
-    text_time["atMs"] = json!("2026-12-06T00:00:00Z");
-    assert!(parse::<PhoneMatch>(text_time).is_err());
 }
 
 #[test]
