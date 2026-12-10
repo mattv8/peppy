@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MessageText } from "./MessageText";
 
@@ -159,9 +159,11 @@ describe("MessageText", () => {
     fireEvent.click(screen.getByRole("link"));
     rerender(<MessageText text="https://new.example.com" onOpenExternal={onOpenExternal} />);
     rerender(<MessageText text="https://old.example.com" onOpenExternal={onOpenExternal} />);
-    pendingOpen.reject(new Error("old failure"));
-
-    await waitFor(() => expect(onOpenExternal).toHaveBeenCalledOnce());
+    await act(async () => {
+      pendingOpen.reject(new Error("old failure"));
+      await pendingOpen.promise.catch(() => undefined);
+    });
+    expect(onOpenExternal).toHaveBeenCalledOnce();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 

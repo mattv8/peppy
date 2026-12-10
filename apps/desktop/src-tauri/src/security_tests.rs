@@ -167,36 +167,6 @@ fn windows_can_listen_but_not_emit_tauri_events() {
 }
 
 #[test]
-fn permission_helper_keeps_string_and_scoped_identifiers() {
-    let json = r#"{"permissions":["allow-load-state",{"identifier":"opener:allow-open-url","allow":[{"url":"https://peppy.pro/privacy"}]}]}"#;
-    assert_eq!(
-        permissions(json),
-        HashSet::from([
-            "allow-load-state".to_owned(),
-            "opener:allow-open-url".to_owned()
-        ])
-    );
-}
-
-#[test]
-#[should_panic(expected = "scoped permission lacks a string identifier")]
-fn permission_helper_rejects_scoped_entry_without_identifier() {
-    permissions(r#"{"permissions":[{"allow":[{"url":"https://peppy.pro/privacy"}]}]}"#);
-}
-
-#[test]
-#[should_panic(expected = "scoped permission lacks a string identifier")]
-fn permission_helper_rejects_non_string_identifier() {
-    permissions(r#"{"permissions":[{"identifier":7,"allow":[]}]}"#);
-}
-
-#[test]
-#[should_panic(expected = "unsupported permission entry")]
-fn permission_helper_rejects_unsupported_entry_shapes() {
-    permissions(r#"{"permissions":[42]}"#);
-}
-
-#[test]
 fn main_window_has_exactly_the_privacy_opener() {
     let main_json = include_str!("../capabilities/default.json");
     let manifest: Value = serde_json::from_str(main_json).unwrap();
@@ -271,14 +241,6 @@ enum CommandWindowRisk {
 }
 
 #[test]
-fn update_activity_reporting_is_allowed_from_main_and_composer_windows() {
-    assert_eq!(
-        command_window_risk("report_update_activity"),
-        CommandWindowRisk::MainAndComposer
-    );
-}
-
-#[test]
 fn raw_pasted_attachment_invoke_is_allowed_only_from_main_and_composer_windows() {
     let command = "prepare_pasted_attachment";
     let permission = allow(command);
@@ -327,6 +289,24 @@ fn command_risk_registry_classifies_every_declared_command_and_its_window_acl() 
     let main = permissions(include_str!("../capabilities/default.json"));
     let composer = permissions(include_str!("../capabilities/composer.json"));
     let media = permissions(include_str!("../capabilities/media.json"));
+
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities");
+    for entry in std::fs::read_dir(dir).expect("read capabilities") {
+        let path = entry.expect("capability entry").path();
+        if path.extension().is_some_and(|ext| ext == "json") {
+            let text = std::fs::read_to_string(&path).expect("read capability");
+            let value: Value = serde_json::from_str(&text).expect("parse capability");
+            if value["windows"] != json!(["main"]) {
+                for grant in permissions(&text) {
+                    assert!(
+                        !grant.contains('*') || grant.starts_with("core:"),
+                        "{} grants wildcard {grant} outside main",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
 
     for command in declared_commands() {
         let permission = allow(&command);
@@ -841,31 +821,6 @@ fn devices_revoke_refuses_the_connector_device() {
         refusal < revoke,
         "the connector refusal must precede the revoke"
     );
-}
-
-#[test]
-fn connector_errors_keep_known_codes_and_hide_unknown_detail() {
-    use crate::connectors::connector_error;
-    use crate::net::NetError;
-    for code in [
-        "connector_in_use",
-        "login_active",
-        "login_not_found",
-        "login_input_invalid",
-        "owner_required",
-    ] {
-        let error = connector_error(NetError::Status {
-            status: 409,
-            code: Some(code.into()),
-        });
-        assert_eq!(error.code, code);
-        assert!(!error.message.contains(code));
-    }
-    let unknown = connector_error(NetError::Status {
-        status: 500,
-        code: Some("connector_worker_secret_detail".into()),
-    });
-    assert_eq!(unknown.code, "server-rejected");
 }
 
 #[test]

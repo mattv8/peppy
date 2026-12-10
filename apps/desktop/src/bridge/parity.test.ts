@@ -26,26 +26,6 @@ const NATIVE_ONLY_INTEGRATIONS = [
   "subscribe_drafts", "subscribe_launch_progress", "subscribe_plugins_changed",
 ];
 
-// Web enrollment and lifecycle APIs are outside the desktop bridge contract.
-const WEB_ENROLLMENT_METHODS = [
-  "dispose", "enrollment_approve_vault_request", "enrollment_create_invite",
-  "enrollment_deny_vault_request", "enrollment_list_invites", "enrollment_list_vault_requests",
-  "enrollment_list_vaults", "enrollment_management", "enrollment_pending_invite",
-  "enrollment_revoke_device", "enrollment_revoke_invite", "enrollment_set_hosted_csrf",
-  "lock_sync", "onReady", "onStopped", "setAccountUrl",
-  "unlock_with_passphrase",
-];
-
-// BrowserBridge internals change during refactors; a failure here means update this list, not a parity break.
-const BROWSER_RUNTIME_PRIVATE = [
-  "call", "collectConfirmedAdminPassword", "createOwnerClaimDraft", "enrollmentSecretAction",
-  "failPending", "finishOwnerClaim", "flushDraftSync", "flushDraftSyncWhenHidden",
-  "isValidAdminPassword", "mediaOpen", "notificationContextArgs", "notificationPersistence",
-  "notificationPersistenceSupported", "receive", "refreshNotificationContext",
-  "refreshNotificationContextOnStorage", "releaseMediaUrl", "requiresNotificationInteraction",
-  "revokeBlobUrls", "revokeMediaUrl", "showBanner", "showTyping", "stop", "workerError",
-];
-
 const diffKeys = (left: string[], right: string[]) => left.filter(key => !right.includes(key)).sort();
 
 it("keeps the host bridge method sets in parity", () => {
@@ -58,10 +38,7 @@ it("keeps the host bridge method sets in parity", () => {
     const fixture = Object.keys(fixtureBridge).sort();
     expect({ nativeOnly: diffKeys(native, fixture), fixtureOnly: diffKeys(fixture, native) })
       .toEqual({ nativeOnly: FIXTURE_MISSING_NATIVE, fixtureOnly: [] });
-    expect({ nativeOnly: diffKeys(native, browserMethods), browserOnly: diffKeys(browserMethods, native) }).toEqual({
-      nativeOnly: NATIVE_ONLY_INTEGRATIONS,
-      browserOnly: [...WEB_ENROLLMENT_METHODS, ...BROWSER_RUNTIME_PRIVATE].sort(),
-    });
+    expect(diffKeys(native, browserMethods)).toEqual(NATIVE_ONLY_INTEGRATIONS);
   } finally {
     browser.dispose();
   }

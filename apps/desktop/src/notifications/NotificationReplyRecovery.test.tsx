@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { peppyCopy } from "../generated/peppyCopy";
 import { NotificationReplyRecovery } from "./NotificationReplyRecovery";
@@ -73,8 +73,8 @@ it("ignores a deferred result after its session context changes", async () => {
   native.load.mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve; })).mockResolvedValue({ sessionGeneration: "generation-2", items: [] });
   const { rerender } = render(<NotificationReplyRecovery bridge={native} conversationId="conversation-1" sessionKey="old" unlocked draftText="" onAppend={vi.fn()} />);
   rerender(<NotificationReplyRecovery bridge={native} conversationId="conversation-1" sessionKey="new" unlocked draftText="" onAppend={vi.fn()} />);
-  resolveOld({ sessionGeneration: "generation-1", items: [recovery] });
-  await waitFor(() => expect(screen.queryByRole("button", { name: /Unsent notification replies/ })).not.toBeInTheDocument());
+  await act(async () => { resolveOld({ sessionGeneration: "generation-1", items: [recovery] }); });
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Unsent replies (1)" })).not.toBeInTheDocument());
 });
 
 it("claims once when rapid clicks race a deferred claim", async () => {

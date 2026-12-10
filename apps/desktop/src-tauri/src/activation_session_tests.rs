@@ -161,8 +161,8 @@ async fn claim_unlock_survives_stale_session_race_reopen_and_live_rounds() {
 
     // A normal close/reopen must recover the valid native cache.
     state.close_session().await;
+    assert!(crate::sync::drain(&session, Duration::from_secs(8)).await);
     drop(session);
-    tokio::time::sleep(Duration::from_millis(100)).await;
     let reopened = state.session().await.unwrap().unwrap();
     // The UI's first load_state releases the startup-deferred live loop.
     reopened.mark_first_snapshot_served();
@@ -275,7 +275,7 @@ async fn unlock_with_emits_a_state_event_after_the_keys_are_installed() {
     let session = state.session().await.unwrap().unwrap();
     // Stop the background sync tasks so only the unlock itself can notify.
     session.cancel.cancel();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(crate::sync::drain(&session, Duration::from_secs(8)).await);
     let before = notifications.load(Ordering::SeqCst);
 
     crate::unlock_with(

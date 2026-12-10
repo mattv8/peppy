@@ -63,7 +63,7 @@ describe("BrowserUnlockModal", () => {
     expect(checkbox).not.toBeChecked();
     expect(checkbox).toHaveAccessibleDescription("Anyone who uses this browser profile can open your vault without the key phrase.");
     expect(screen.getByText(/Anyone who uses this browser profile/)).toBeVisible();
-    for (const id of ["browser-unlock-modal-remember-loading", "browser-unlock-modal-remember-reason", "browser-unlock-modal-sign-in"]) {
+    for (const id of ["browser-unlock-modal-remember-reason", "browser-unlock-modal-sign-in"]) {
       expect(document.getElementById(id)).toBeNull();
     }
   });

@@ -31,6 +31,7 @@ struct FakePort {
     writes: Mutex<Vec<(String, String, String, RuleSet)>>,
     withdrawals: Mutex<Vec<(String, String)>>,
     seen_before: Mutex<Vec<Option<MatchCursor>>>,
+    seen_limits: Mutex<Vec<u32>>,
 }
 
 impl FakePort {
@@ -127,6 +128,7 @@ impl PhoneRulesPort for FakePort {
     ) -> Result<Vec<MatchRow>, HostError> {
         self.touch();
         self.seen_before.lock().unwrap().push(before.copied());
+        self.seen_limits.lock().unwrap().push(limit);
         Ok(self
             .matches
             .iter()
@@ -590,6 +592,7 @@ fn matches_page_limits_default_to_fifty_and_must_be_one_to_one_hundred() {
         json!({ "gatewayId": GATEWAY, "limit": 100 })
     )
     .is_ok());
+    assert_eq!(*s.port.seen_limits.lock().unwrap(), vec![50, 100]);
 }
 
 #[test]

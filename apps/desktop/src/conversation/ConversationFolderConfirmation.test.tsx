@@ -23,7 +23,7 @@ describe("ConversationFolderConfirmation", () => {
     row.remove();
   });
 
-  it("flips above the trigger, cancels on outside, scroll, focus-out and Escape, and restores eligible trigger focus", () => {
+  it("flips above the trigger, cancels on outside, scroll, focus-out and Escape, and restores eligible trigger focus", async () => {
     const trigger = document.createElement("button");
     document.body.append(trigger);
     vi.spyOn(trigger, "getBoundingClientRect").mockReturnValue({ bottom: 790, height: 20, left: 10, right: 40, top: 770, width: 30, x: 10, y: 770, toJSON: () => ({}) });
@@ -37,6 +37,7 @@ describe("ConversationFolderConfirmation", () => {
     fireEvent.focusOut(dialog, { relatedTarget: screen.getByRole("button", { name: "Elsewhere" }) });
     fireEvent.keyDown(document, { key: "Escape" });
     expect(onCancel).toHaveBeenCalledTimes(4);
+    await waitFor(() => expect(trigger).toHaveFocus());
     trigger.remove();
   });
 

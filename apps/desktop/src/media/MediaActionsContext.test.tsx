@@ -29,8 +29,9 @@ describe("MediaActionsProvider", () => {
     fireEvent.click(screen.getByText("download"));
     fireEvent.click(screen.getByText("download"));
     expect(props.requestDownload).toHaveBeenCalledTimes(1);
-    resolve();
-    await waitFor(() => expect(props.requestDownload).toHaveBeenCalledTimes(1));
+    await act(async () => { resolve(); });
+    fireEvent.click(screen.getByText("download"));
+    expect(props.requestDownload).toHaveBeenCalledTimes(2);
   });
 
   it("keeps cancelled publication silent", async () => {

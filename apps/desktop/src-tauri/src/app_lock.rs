@@ -130,14 +130,35 @@ mod tests {
     #[test]
     fn verifier_rejects_wrong_password_and_corruption() {
         let store = MemoryStore::default();
+        assert_eq!(status(&store).unwrap(), Status::Disabled);
         enable(&store, "correct horse").unwrap();
+        assert_eq!(status(&store).unwrap(), Status::Enabled);
         assert!(!verify(&store, Zeroizing::new("wrong".into()), &Attempts::default()).unwrap());
-        store.set(ACCOUNT, b"bad").unwrap();
         assert!(verify(
             &store,
             Zeroizing::new("correct horse".into()),
             &Attempts::default()
         )
-        .is_err());
+        .unwrap());
+        store.set(ACCOUNT, b"bad").unwrap();
+        assert_eq!(
+            verify(
+                &store,
+                Zeroizing::new("correct horse".into()),
+                &Attempts::default()
+            )
+            .unwrap_err()
+            .code,
+            "app-lock-corrupt"
+        );
+        assert_eq!(status(&store).unwrap_err().code, "app-lock-corrupt");
+        disable(&store).unwrap();
+        assert_eq!(status(&store).unwrap(), Status::Disabled);
+        assert!(!verify(
+            &store,
+            Zeroizing::new("correct horse".into()),
+            &Attempts::default()
+        )
+        .unwrap());
     }
 }

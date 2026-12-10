@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { App } from "../App";
 
@@ -23,9 +23,9 @@ describe("enrollment settings", () => {
   it("does not expose QR or credential-file actions in settings", async () => {
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
-    await screen.findByRole("region", { name: "Settings" });
-    expect(document.getElementById("settings-pair-phone")).not.toBeInTheDocument();
-    expect(document.getElementById("settings-credential-import")).not.toBeInTheDocument();
-    expect(document.getElementById("settings-credential-export")).not.toBeInTheDocument();
+    const settings = await screen.findByRole("region", { name: "Settings" });
+    expect(within(settings).queryByRole("img", { name: /qr/i })).not.toBeInTheDocument();
+    expect(within(settings).queryByRole("button", { name: /qr|export.*credential|credential.*export/i })).not.toBeInTheDocument();
+    expect(within(settings).queryByRole("link", { name: /qr|export.*credential|credential.*export/i })).not.toBeInTheDocument();
   });
 });

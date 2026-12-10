@@ -955,12 +955,7 @@ mod tests {
     }
 
     #[test]
-    fn store_products_are_blocked_for_google_play_billing() {
-        assert!(!catalog_allows_apple_actions(&google_play_catalog()));
-    }
-
-    #[test]
-    fn store_restore_is_blocked_for_google_play_billing() {
+    fn apple_actions_and_purchase_are_blocked_for_google_play_billing() {
         assert!(!catalog_allows_apple_actions(&google_play_catalog()));
     }
 

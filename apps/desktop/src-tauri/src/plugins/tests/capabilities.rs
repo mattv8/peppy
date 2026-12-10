@@ -1,5 +1,5 @@
 //! Capability grants (spec §6 "Capability"): plugin commands are granted to the main window only.
-//! The composer and media capabilities, and any wildcard grant, must never reach them.
+//! The composer and media capabilities must never reach them.
 
 use std::{fs, path::PathBuf};
 
@@ -43,25 +43,6 @@ fn plugin_commands_are_granted_only_to_the_main_window_in_every_capability_file(
     }
 }
 
-/// The check itself is tested on known-bad input, so a scanner that finds nothing cannot pass.
-#[test]
-fn the_check_flags_a_plugin_or_wildcard_grant_outside_main() {
-    let composer = parse(
-        "composer.json",
-        r#"{"windows":["composer-*"],"permissions":["allow-plugin-render"]}"#,
-    );
-    let media = parse(
-        "media.json",
-        r#"{"windows":["media-*"],"permissions":["core:default","allow-*"]}"#,
-    );
-    let found = violations(&[composer, media]);
-    assert_eq!(
-        found.len(),
-        2,
-        "expected one violation per grant: {found:#?}"
-    );
-}
-
 /// One capability file: its name, the window labels it applies to and its grant identifiers.
 struct Capability {
     name: String,
@@ -98,16 +79,14 @@ fn parse(name: &str, text: &str) -> Capability {
     }
 }
 
-/// Plugin grants, and wildcard grants (any `*` outside `core:`), that apply to a window other
-/// than the main window only.
+/// Plugin grants that apply to a window other than the main window only.
 fn violations(files: &[Capability]) -> Vec<String> {
     let mut found = Vec::new();
     for file in files {
         let main_only = file.windows == ["main"];
         for grant in &file.grants {
             let plugin = grant.starts_with("allow-plugin") || grant == "allow-plugins-list";
-            let wildcard = grant.contains('*') && !grant.starts_with("core:");
-            if (plugin || wildcard) && !main_only {
+            if plugin && !main_only {
                 found.push(format!(
                     "{}: {grant} is granted to {:?}",
                     file.name, file.windows
