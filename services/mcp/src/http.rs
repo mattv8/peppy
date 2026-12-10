@@ -730,17 +730,22 @@ mod tests {
         entered: tokio::sync::Notify,
         release: tokio::sync::Notify,
         roster: Value,
+        vault: Value,
         capabilities: Value,
     }
 
     async fn serve_route_gateway(
         listener: tokio::net::TcpListener,
         roster: Value,
+        vault: Value,
         capabilities: Value,
     ) -> Arc<RouteGate> {
         use std::sync::atomic::Ordering;
         async fn devices(State(gate): State<Arc<RouteGate>>) -> Json<Value> {
             Json(gate.roster.clone())
+        }
+        async fn vault_route(State(gate): State<Arc<RouteGate>>) -> Json<Value> {
+            Json(gate.vault.clone())
         }
         async fn capability_route(State(gate): State<Arc<RouteGate>>) -> Json<Value> {
             if gate.armed.load(Ordering::SeqCst) {
@@ -754,10 +759,12 @@ mod tests {
             entered: tokio::sync::Notify::new(),
             release: tokio::sync::Notify::new(),
             roster,
+            vault,
             capabilities,
         });
         let router = Router::new()
             .route("/v1/devices", get(devices))
+            .route("/v1/vault", get(vault_route))
             .route("/v1/capabilities", get(capability_route))
             .with_state(gate.clone());
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -801,7 +808,14 @@ mod tests {
         let capabilities = json!({"capabilities":[{"device_id":gateway_device,"simulator":false,
             "capabilities":{"sims":[{"subscription_id":"sim-1","sms":"available",
             "mms":"available","mms_content_version":2}]}}]});
-        let gate = serve_route_gateway(gateway, roster, capabilities).await;
+        let profile = runtime.client().active_key_profile().unwrap();
+        let vault = json!({
+            "vault_id": runtime.vault_id().0,
+            "device_id": runtime.device_id().0,
+            "key_epoch": profile.key_epoch,
+            "profile_fingerprint": profile.fingerprint().unwrap(),
+        });
+        let gate = serve_route_gateway(gateway, roster, vault, capabilities).await;
         let vault_id = runtime.vault_id().0;
         worker.runtimes.insert(runtime).await.unwrap();
         let runtime = worker.runtimes.get(vault_id).await.unwrap();
@@ -837,18 +851,20 @@ mod tests {
                 peppy_hosted_api::mcp::McpScope::MessagesSend,
                 peppy_hosted_api::mcp::McpScope::MediaSend,
             ],
-            request: json!({"params":{"name":name,"arguments":arguments}}),
+            request: json!({"method":"tools/call","params":{"name":name,"arguments":arguments}}),
         }
     }
 
-    /// Runs one tool call the way the HTTP `tools/call` path does: the work guard
-    /// is held for the whole call.
-    async fn call_under_work_guard(
-        runtime: Arc<crate::runtime::Runtime>,
+    async fn call_through_http_handler(
+        worker: WorkerHttp,
+        token: String,
         request: McpWorkerCallRequest,
-    ) -> Result<Value, ToolError> {
-        let _work = runtime.work_guard().await;
-        crate::tools::call_tool(&runtime, &request).await
+    ) -> Result<Value, StatusCode> {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        call(State(worker), headers, Json(request))
+            .await
+            .map(|Json(value)| value)
     }
 
     async fn post_revoke_grant(
@@ -888,8 +904,9 @@ mod tests {
         let arguments =
             json!({"recipients":["15551234567"],"text":"held","idempotency_key":"held"});
         stack.gate.armed.store(true, Ordering::SeqCst);
-        let call = tokio::spawn(call_under_work_guard(
-            stack.runtime.clone(),
+        let call = tokio::spawn(call_through_http_handler(
+            stack.worker.clone(),
+            stack.token.clone(),
             send_request(&stack.runtime, grant.grant_id, "send_message", arguments),
         ));
         tokio::time::timeout(Duration::from_secs(5), stack.gate.entered.notified())
@@ -916,7 +933,7 @@ mod tests {
         stack.gate.armed.store(false, Ordering::SeqCst);
         stack.gate.release.notify_one();
         let refused = call.await.unwrap();
-        assert!(matches!(refused, Err(ToolError::Revoked)), "{refused:?}");
+        assert_eq!(refused, Err(StatusCode::FORBIDDEN));
         assert_eq!(revoke.await.unwrap(), StatusCode::NO_CONTENT);
         assert_eq!(stack.runtime.client().pending_outbox_count().unwrap(), 1);
     }
@@ -932,8 +949,9 @@ mod tests {
         };
         let before =
             |key: &str| json!({"recipients":["15551234567"],"text":"before","idempotency_key":key});
-        let queued = call_under_work_guard(
-            stack.runtime.clone(),
+        let queued = call_through_http_handler(
+            stack.worker.clone(),
+            stack.token.clone(),
             send_request(
                 &stack.runtime,
                 grant.grant_id,
@@ -951,8 +969,9 @@ mod tests {
             StatusCode::NO_CONTENT
         );
 
-        let replay = call_under_work_guard(
-            stack.runtime.clone(),
+        let replay = call_through_http_handler(
+            stack.worker.clone(),
+            stack.token.clone(),
             send_request(
                 &stack.runtime,
                 grant.grant_id,
@@ -964,8 +983,9 @@ mod tests {
         .unwrap();
         assert_eq!(queued_message_id(&replay), message_id);
 
-        let fresh = call_under_work_guard(
-            stack.runtime.clone(),
+        let fresh = call_through_http_handler(
+            stack.worker.clone(),
+            stack.token.clone(),
             send_request(
                 &stack.runtime,
                 grant.grant_id,
@@ -974,7 +994,7 @@ mod tests {
             ),
         )
         .await;
-        assert!(matches!(fresh, Err(ToolError::Revoked)), "{fresh:?}");
+        assert_eq!(fresh, Err(StatusCode::FORBIDDEN));
         assert_eq!(stack.runtime.client().pending_outbox_count().unwrap(), 2);
     }
 

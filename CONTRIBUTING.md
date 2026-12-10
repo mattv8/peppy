@@ -304,7 +304,7 @@ source infra/compose/test-env.sh && peppy_test_infra_up
 PEPPY_CONNECTOR_BRIDGE_BIN="$TMPDIR/connector-bridge" cargo test -p peppy-connector --test e2e_fake_network --locked
 ```
 
-Without `PEPPY_CONNECTOR_BRIDGE_BIN` the test skips with a message.
+Without `PEPPY_CONNECTOR_BRIDGE_BIN` the test fails immediately with a message.
 
 The `peppy_fakecontrol` tag is test-only. It enables a control hook that injects fake inbound messages, and only when `PEPPY_CONNECTOR_FAKE_CONTROL` is set. The default build ignores it. Never add the tag to a release build or a published image.
 

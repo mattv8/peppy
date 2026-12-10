@@ -838,7 +838,7 @@ mod tests {
     use super::{
         RevokedFence, RevokedGrant, RuntimeIdentity, RuntimeRegistry, StateLock,
         await_webhook_work, is_stop_requested, outcome_category, persist_identities,
-        short_vault_id, vault_state_dir,
+        vault_state_dir,
     };
     use crate::{
         config::WorkerConfig,
@@ -847,12 +847,6 @@ mod tests {
     use axum::{Router, extract::State, http::StatusCode, routing::get};
     use tokio::sync::{Notify, watch};
     use uuid::Uuid;
-
-    #[test]
-    fn vault_ids_are_shortened_for_logs() {
-        let vault_id = Uuid::parse_str("0123abcd-4567-89ef-0123-456789abcdef").unwrap();
-        assert_eq!(short_vault_id(vault_id), "0123abcd");
-    }
 
     #[test]
     fn background_outcomes_map_to_log_categories() {
@@ -1184,10 +1178,12 @@ mod tests {
 
         wait_entered(&gate).await;
         runtime.request_sync();
-        // The pass holds synchronous core work, so cooperative revocation must
-        // join it rather than returning while that work is still live.
+        // Revoke must stop the in-flight pass before the gateway is released.
+        tokio::time::timeout(Duration::from_secs(2), registry.revoke(vault_id, device_id))
+            .await
+            .expect("revoke did not cancel the gated pass")
+            .unwrap();
         gate.release.notify_one();
-        registry.revoke(vault_id, device_id).await.unwrap();
 
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(gate.hits.load(Ordering::SeqCst), 1, "successor pass ran");

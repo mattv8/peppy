@@ -503,23 +503,11 @@ fn run_recovery_script(cwd: &Path, script: &Path, arguments: &[&str], phase: &st
     checked(output, phase)
 }
 
-fn sha256_hex(root: &Path, name: &str, bytes: &[u8]) -> String {
-    let path = root.join(name);
-    fs::write(&path, bytes).unwrap();
-    let output = checked(
-        Command::new("shasum")
-            .args(["-a", "256"])
-            .arg(&path)
-            .output()
-            .unwrap(),
-        "ciphertext-sha256",
-    );
-    String::from_utf8(output.stdout)
-        .unwrap()
-        .split_whitespace()
-        .next()
-        .unwrap()
-        .to_owned()
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -631,10 +619,7 @@ async fn encrypted_mms_survives_volume_restore_without_historical_carrier_effect
     .await
     .unwrap();
     assert_eq!(source_ciphertext.len() as i64, source_cipher_bytes);
-    assert_eq!(
-        sha256_hex(root.path(), "source-ciphertext.bin", &source_ciphertext),
-        source_cipher_hash
-    );
+    assert_eq!(sha256_hex(&source_ciphertext), source_cipher_hash);
     eprintln!(
         "phase=ER01 envelope_bytes={} ciphertext_bytes={} ciphertext_sha256={}",
         source_envelope.len(),
@@ -763,10 +748,7 @@ async fn encrypted_mms_survives_volume_restore_without_historical_carrier_effect
     .await
     .unwrap();
     assert_eq!(target_ciphertext.as_ref(), source_ciphertext.as_ref());
-    assert_eq!(
-        sha256_hex(root.path(), "target-ciphertext.bin", &target_ciphertext),
-        source_cipher_hash
-    );
+    assert_eq!(sha256_hex(&target_ciphertext), source_cipher_hash);
     eprintln!(
         "phase=ER03 envelope_bytes={} ciphertext_bytes={} ciphertext_sha256={} restored_bytes_match=true",
         target_envelope.len(),

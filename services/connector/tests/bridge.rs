@@ -709,10 +709,18 @@ async fn login_relay_runs_end_to_end() {
     };
     write_frame(&mut stream, &unsolicited(Body::LoginStep(qr))).await;
     write_frame(&mut stream, &unsolicited(Body::LoginStep(done))).await;
-    let steps = bridge
+    let mut steps = bridge
         .login_steps(login, 0, Duration::from_secs(5))
         .await
         .unwrap();
+    if steps.len() == 1 {
+        steps.extend(
+            bridge
+                .login_steps(login, steps[0].step_seq, Duration::from_secs(5))
+                .await
+                .unwrap(),
+        );
+    }
     assert_eq!(
         steps.iter().map(|step| step.step_seq).collect::<Vec<_>>(),
         vec![1, 2]

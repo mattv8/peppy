@@ -28,7 +28,7 @@ use peppy_hosted_api::{
 };
 use peppy_hosted_client::newenrollment::{ClientKind, EnrollmentClient};
 use peppy_worker_custody::Custody;
-use tokio::sync::Mutex;
+use tokio::sync::Barrier;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -273,33 +273,38 @@ async fn a_binding_left_before_the_vault_was_sealed_is_cleared_at_open() {
     assert!(reopened.is_fenced(vault_id, device_id).await);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_completions_bind_exactly_one_vault() {
     let root = tempfile::tempdir().unwrap();
     let config = config(&root);
     let registry = Arc::new(ConnectorRegistry::open(config.clone(), bridge(&config)).unwrap());
-    let manager = Arc::new(Mutex::new(EnrollmentManager::new(config.clone())));
-    let (first, second) = {
-        let mut guard = manager.lock().await;
-        (
-            approve(&mut guard, Uuid::new_v4()),
-            approve(&mut guard, Uuid::new_v4()),
-        )
-    };
+    let mut first_manager = EnrollmentManager::new(config.clone());
+    let mut second_manager = EnrollmentManager::new(config.clone());
+    let first = approve(&mut first_manager, Uuid::new_v4());
+    let second = approve(&mut second_manager, Uuid::new_v4());
     let (first_vault, second_vault) = (first.vault_id, second.vault_id);
+    let barrier = Arc::new(Barrier::new(2));
 
-    let run = |request: ConnectorWorkerCompleteRequest| {
+    let run = |mut manager: EnrollmentManager, request: ConnectorWorkerCompleteRequest| {
         let registry = registry.clone();
-        let manager = manager.clone();
+        let barrier = barrier.clone();
         async move {
-            let mut guard = manager.lock().await;
-            registry.complete(&mut guard, request).await
+            barrier.wait().await;
+            registry.complete(&mut manager, request).await
         }
     };
-    let (a, b) = tokio::join!(run(first), run(second));
+    let (a, b) = tokio::join!(
+        tokio::spawn(run(first_manager, first)),
+        tokio::spawn(run(second_manager, second))
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
 
     let outcomes = [a.is_ok(), b.is_ok()];
     assert_eq!(outcomes.iter().filter(|ok| **ok).count(), 1);
+    assert!(matches!(
+        if a.is_err() { a } else { b },
+        Err(EnrollmentError::Runtime(RuntimeError::InUse))
+    ));
     let bound = registry.bound().await.unwrap().vault_id().0;
     let loser = if bound == first_vault {
         second_vault

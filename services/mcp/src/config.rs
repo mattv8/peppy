@@ -144,12 +144,22 @@ mod tests {
 
     #[test]
     fn worker_configuration_does_not_read_webhook_environment() {
-        let config = WorkerConfig::from_getter(|name| match name {
-            "PUBLIC_API_URL" => Some("https://api.example.test".into()),
-            "PEPPY_MCP_API_URL" => Some("http://api:8080".into()),
-            _ => None,
+        let requested = std::cell::RefCell::new(Vec::new());
+        let config = WorkerConfig::from_getter(|name| {
+            requested.borrow_mut().push(name.to_owned());
+            match name {
+                "PUBLIC_API_URL" => Some("https://api.example.test".into()),
+                "PEPPY_MCP_API_URL" => Some("http://api:8080".into()),
+                _ => None,
+            }
         })
         .unwrap();
         assert_eq!(config.public_api_url, "https://api.example.test");
+        assert!(
+            requested
+                .borrow()
+                .iter()
+                .all(|name| !name.contains("WEBHOOK"))
+        );
     }
 }
