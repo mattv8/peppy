@@ -643,7 +643,7 @@ pub(crate) fn with_synced_authority(
     if rcs_group::group_mapping(conn, conversation_id)?.is_none()
         && local_create == GroupCreateState::None
     {
-        let (state, create) = stored(conn, conversation_id)?
+        let (state, create) = stored_meta_row(conn, conversation_id)?
             .and_then(|current| current.link)
             .map_or((GroupLinkSync::Unlinked, GroupCreateSync::None), |link| {
                 (link.state, link.create)
@@ -662,7 +662,7 @@ pub(crate) fn member_revision(
     conn: &Connection,
     conversation_id: ConversationId,
 ) -> Result<Option<u64>, Error> {
-    Ok(stored(conn, conversation_id)?.map(|metadata| metadata.member_revision))
+    Ok(stored_meta_row(conn, conversation_id)?.map(|metadata| metadata.member_revision))
 }
 
 /// The link authority synced for a conversation, read as stored: a local create row does not hide
@@ -703,7 +703,8 @@ pub(crate) fn link_owner(
     conn: &Connection,
     conversation_id: ConversationId,
 ) -> Result<Option<Option<DeviceId>>, Error> {
-    let Some(link) = stored(conn, conversation_id)?.and_then(|metadata| metadata.link) else {
+    let Some(link) = stored_meta_row(conn, conversation_id)?.and_then(|metadata| metadata.link)
+    else {
         return Ok(None);
     };
     if link.state != GroupLinkSync::Live {
@@ -713,6 +714,22 @@ pub(crate) fn link_owner(
 }
 
 fn stored(conn: &Connection, conversation_id: ConversationId) -> Result<Option<Stored>, Error> {
+    let Some(mut metadata) = stored_meta_row(conn, conversation_id)? else {
+        return Ok(None);
+    };
+    let mut statement = conn.prepare(
+        "SELECT canonical_address FROM conversation_group_members WHERE conversation_id=? ORDER BY canonical_address",
+    )?;
+    metadata.members = statement
+        .query_map([conversation_id.to_string()], |row| row.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(metadata))
+}
+
+fn stored_meta_row(
+    conn: &Connection,
+    conversation_id: ConversationId,
+) -> Result<Option<Stored>, Error> {
     let row = conn
         .query_row(
             "SELECT name,name_logical_revision,name_writer_device_id,members_logical_revision,members_writer_device_id,member_revision,link_logical_revision,link_writer_device_id,link_state,link_create_state FROM conversation_group_meta WHERE conversation_id=?",
@@ -759,17 +776,11 @@ fn stored(conn: &Connection, conversation_id: ConversationId) -> Result<Option<S
         }
         _ => None,
     };
-    let mut statement = conn.prepare(
-        "SELECT canonical_address FROM conversation_group_members WHERE conversation_id=? ORDER BY canonical_address",
-    )?;
-    let members = statement
-        .query_map([conversation_id.to_string()], |row| row.get(0))?
-        .collect::<Result<Vec<_>, _>>()?;
     Ok(Some(Stored {
         name,
         name_revision,
         name_writer,
-        members,
+        members: Vec::new(),
         members_revision,
         members_writer,
         member_revision,
@@ -798,10 +809,7 @@ fn valid(metadata: &ConversationGroupMetadata, producer: DeviceId) -> bool {
             .members
             .windows(2)
             .all(|members| members[0] < members[1])
-        && metadata
-            .members
-            .iter()
-            .all(|member| canonical_member(member))
+        && metadata.members.iter().all(|member| canonical_e164(member))
         && metadata
             .name
             .as_ref()
@@ -815,7 +823,7 @@ fn canonical_device(value: &str) -> bool {
         .is_ok_and(|device| device.to_string() == value)
 }
 
-fn canonical_member(member: &str) -> bool {
+pub(crate) fn canonical_e164(member: &str) -> bool {
     let Some(digits) = member.strip_prefix('+') else {
         return false;
     };

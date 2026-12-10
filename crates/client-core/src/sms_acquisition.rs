@@ -1543,19 +1543,11 @@ fn recovery_capacity_reached(conn: &Connection, limits: &Limits) -> Result<bool,
         [],
         |r| r.get(0),
     )?;
-    let pages = pragma_integer(conn, "PRAGMA page_count")?;
-    let page_size = pragma_integer(conn, "PRAGMA page_size")?;
+    let pages = crate::mms_backfill::pragma_integer(conn, "PRAGMA page_count")?;
+    let page_size = crate::mms_backfill::pragma_integer(conn, "PRAGMA page_size")?;
     let records = u64::try_from(records).map_err(|_| Error::Database)?;
     let bytes = u64::try_from(pages.saturating_mul(page_size)).map_err(|_| Error::Database)?;
     Ok(records >= limits.recovery_records || bytes >= limits.recovery_bytes)
-}
-/// SQLCipher reports some pragmas (such as `page_size`, as `cipher_page_size`) as text.
-fn pragma_integer(conn: &Connection, pragma: &str) -> Result<i64, Error> {
-    match conn.query_row(pragma, [], |r| r.get::<_, rusqlite::types::Value>(0))? {
-        rusqlite::types::Value::Integer(value) => Ok(value),
-        rusqlite::types::Value::Text(value) => value.parse().map_err(|_| Error::Database),
-        _ => Err(Error::Database),
-    }
 }
 /// Pauses imported history for every provider scope of this source generation: history plans
 /// read the provider scope while acquisitions carry SIM routes.

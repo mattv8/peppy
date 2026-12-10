@@ -165,10 +165,7 @@ impl Client {
         let epoch = ctx.active_epoch.ok_or(Error::KeysUnavailable)?;
         let region = conversation_match::identity_region(&tx)?;
         let member = conversation_match::canonical_address(member, Some(&region));
-        let digits = member.strip_prefix('+').unwrap_or("");
-        if !(7..=15).contains(&digits.len())
-            || !digits.bytes().all(|b| b.is_ascii_digit())
-            || digits.starts_with('0')
+        if !valid_member_address(&member)
             || rcs_group::own_addresses(&tx)?.contains(&member)
             || crate::rcs_mapping::confirmed_own_identity(&tx)?.as_deref() == Some(member.as_str())
         {
@@ -279,6 +276,13 @@ fn refused(reason: GroupMemberChangeRefusal) -> GroupMemberChangeSubmit {
         request_id: None,
         refusal: Some(reason),
     }
+}
+
+fn valid_member_address(member: &str) -> bool {
+    let digits = member.strip_prefix('+').unwrap_or("");
+    (7..=15).contains(&digits.len())
+        && digits.bytes().all(|digit| digit.is_ascii_digit())
+        && !digits.starts_with('0')
 }
 
 struct GatewayRequest {
@@ -545,11 +549,8 @@ impl Client {
             Some(GroupMemberChangeRefusal::MembersChanged)
         } else {
             let roster = rcs_group::roster(&tx, request.conversation)?;
-            let digits = request.member.strip_prefix('+').unwrap_or("");
             let region = conversation_match::identity_region(&tx)?;
-            if !(7..=15).contains(&digits.len())
-                || digits.starts_with('0')
-                || !digits.bytes().all(|digit| digit.is_ascii_digit())
+            if !valid_member_address(&request.member)
                 || conversation_match::canonical_address(&request.member, Some(&region))
                     != request.member
                 || rcs_group::own_addresses(&tx)?.contains(&request.member)

@@ -142,7 +142,7 @@ pub(crate) fn ensure_keys(ctx: &Ctx<'_>) -> Result<(), Error> {
 }
 
 /// The effective folder of a conversation, read the way the conversation list reads it.
-fn current_folder(
+pub(crate) fn current_folder(
     conn: &Connection,
     conversation_id: ConversationId,
 ) -> Result<ConversationFolder, Error> {
@@ -177,9 +177,6 @@ fn write_folder(
     };
     let archived_through_ms =
         (folder == ConversationFolder::Archived).then_some(archived_through_ms);
-    let clock = get_meta(tx, CLOCK)?
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(0);
     let existing: Option<i64> = tx.query_row(
         &format!(
             "SELECT MAX(logical_revision) FROM conversation_folders WHERE conversation_id IN ({})",
@@ -188,16 +185,7 @@ fn write_folder(
         [conversation_id.to_string()],
         |row| row.get(0),
     )?;
-    let base_revision = clock.max(
-        existing
-            .and_then(|value| u64::try_from(value).ok())
-            .unwrap_or(0),
-    );
-    if base_revision >= i64::MAX as u64 - 1 {
-        return Err(Error::InvalidRequest("conversation folder revision"));
-    }
-    let revision = base_revision + 1;
-    set_meta(tx, CLOCK, &revision.to_string())?;
+    let revision = reserve_lww_revision(tx, CLOCK, existing, "conversation folder revision")?;
     let (_, sequence) = enqueue(
         tx,
         ctx,

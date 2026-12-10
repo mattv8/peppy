@@ -1,7 +1,7 @@
 use crate::{
     Client, ComposeDraft, ComposeDraftUpdate, ConversationId, DraftId, Error,
     conversation_for_compose_recipients, is_draft_only, json, load_compose_draft, params,
-    require_address, require_body, require_subscription, to_i64,
+    require_address, to_i64,
 };
 use rusqlite::TransactionBehavior;
 
@@ -19,13 +19,7 @@ impl Client {
             .iter()
             .try_for_each(|address| require_address(address))?;
         let mut store = self.lock()?;
-        let draft_key = store.active_epoch.and_then(|epoch| {
-            store
-                .keys
-                .get(&epoch)
-                .and_then(|keys| keys.draft.clone())
-                .map(|key| (epoch, key))
-        });
+        let draft_key = store.active_draft_key().ok();
         let vault_id = store.config.vault_id;
         let tx = store
             .conn
@@ -67,13 +61,7 @@ impl Client {
         return_to: Option<ConversationId>,
     ) -> Result<ComposeDraft, Error> {
         let mut store = self.lock()?;
-        let draft_key = store.active_epoch.and_then(|epoch| {
-            store
-                .keys
-                .get(&epoch)
-                .and_then(|keys| keys.draft.clone())
-                .map(|key| (epoch, key))
-        });
+        let draft_key = store.active_draft_key().ok();
         let vault_id = store.config.vault_id;
         let tx = store
             .conn
@@ -128,29 +116,10 @@ impl Client {
         &self,
         update: ComposeDraftUpdate,
     ) -> Result<ComposeDraft, Error> {
-        require_body(&update.text, true)?;
-        if update.recipients.len() > crate::MAX_DRAFT_RECIPIENTS {
-            return Err(Error::InvalidRequest("draft allows at most 20 recipients"));
-        }
-        if update.attachment_ids.len() > crate::MAX_DRAFT_ATTACHMENTS {
-            return Err(Error::InvalidRequest("draft allows at most 10 attachments"));
-        }
-        update
-            .recipients
-            .iter()
-            .try_for_each(|address| require_address(address))?;
-        if let Some(route) = &update.route {
-            require_subscription(route)?;
-        }
+        crate::validate_compose_draft_update(&update)?;
 
         let mut store = self.lock()?;
-        let draft_key = store.active_epoch.and_then(|epoch| {
-            store
-                .keys
-                .get(&epoch)
-                .and_then(|keys| keys.draft.clone())
-                .map(|key| (epoch, key))
-        });
+        let draft_key = store.active_draft_key().ok();
         let vault_id = store.config.vault_id;
         let tx = store
             .conn

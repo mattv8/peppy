@@ -974,6 +974,42 @@ impl Client {
         self.apply_draft_changes_inner(changes, Some(next_after))
     }
 
+    fn open_draft_change_records(
+        &self,
+        changes: &[RemoteDraftChange],
+    ) -> Result<Vec<Option<DraftRecordV1>>, Error> {
+        let store = self.lock()?;
+        changes
+            .iter()
+            .map(|change| match change {
+                RemoteDraftChange::Head {
+                    draft_id,
+                    revision_id,
+                    sealed_record,
+                    ..
+                } => {
+                    let terminal: bool = store.conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM draft_sync_terminals WHERE draft_id=?)",
+                        [draft_id.to_string()],
+                        |row| row.get(0),
+                    )?;
+                    if terminal {
+                        return Ok(None);
+                    }
+                    match open_record(&store, *draft_id, *revision_id, sealed_record) {
+                        Ok(record) => Ok(Some(record)),
+                        // A malformed or unauthentic record can never become valid on retry.
+                        // Preserve only opaque identities and let unrelated records progress.
+                        Err(Error::Crypto) => Ok(None),
+                        // Historical keys may arrive after this page; do not advance the cursor.
+                        Err(error) => Err(error),
+                    }
+                }
+                _ => Ok(None),
+            })
+            .collect()
+    }
+
     fn apply_draft_changes_inner(
         &self,
         changes: Vec<RemoteDraftChange>,
@@ -983,38 +1019,7 @@ impl Client {
         if next_after.is_some_and(|cursor| !canonical_cursor(cursor)) {
             return Err(Error::InvalidCursor);
         }
-        let records = {
-            let store = self.lock()?;
-            changes
-                .iter()
-                .map(|change| match change {
-                    RemoteDraftChange::Head {
-                        draft_id,
-                        revision_id,
-                        sealed_record,
-                        ..
-                    } => {
-                        let terminal: bool = store.conn.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM draft_sync_terminals WHERE draft_id=?)",
-                            [draft_id.to_string()],
-                            |row| row.get(0),
-                        )?;
-                        if terminal {
-                            return Ok(None);
-                        }
-                        match open_record(&store, *draft_id, *revision_id, sealed_record) {
-                            Ok(record) => Ok(Some(record)),
-                            // A malformed or unauthentic record can never become valid on retry.
-                            // Preserve only opaque identities and let unrelated records progress.
-                            Err(Error::Crypto) => Ok(None),
-                            // Historical keys may arrive after this page; do not advance the cursor.
-                            Err(error) => Err(error),
-                        }
-                    }
-                    _ => Ok(None),
-                })
-                .collect::<Result<Vec<Option<DraftRecordV1>>, Error>>()?
-        };
+        let records = self.open_draft_change_records(&changes)?;
         for draft_id in changes.iter().filter_map(|change| match change {
             RemoteDraftChange::Terminal {
                 draft_id,
@@ -1026,13 +1031,7 @@ impl Client {
             self.resurrect_expired_draft(draft_id)?;
         }
         let mut store = self.lock()?;
-        let merge_key = store.active_epoch.and_then(|epoch| {
-            store
-                .keys
-                .get(&epoch)
-                .and_then(|keys| keys.draft.clone())
-                .map(|key| (epoch, key))
-        });
+        let merge_key = store.active_draft_key().ok();
         let vault_id = store.config.vault_id;
         let tx = store
             .conn
@@ -3202,16 +3201,7 @@ impl Client {
             let result = (|| {
                 let mut store = self.lock()?;
                 let vault_id = store.config.vault_id;
-                let (epoch, key) = store
-                    .active_epoch
-                    .and_then(|epoch| {
-                        store
-                            .keys
-                            .get(&epoch)
-                            .and_then(|keys| keys.draft.clone())
-                            .map(|key| (epoch, key))
-                    })
-                    .ok_or(Error::KeysUnavailable)?;
+                let (epoch, key) = store.active_draft_key()?;
                 let tx = store
                     .conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)?;

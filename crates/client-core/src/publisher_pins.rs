@@ -266,7 +266,7 @@ pub(crate) fn decode(bytes: &[u8], decision_id: &str) -> Result<Decision, Blocke
         .filter(|id| {
             !object.duplicate_plugin
                 && peppy_plugin_identity::valid_plugin_id(id)
-                && id != "pro.peppy.whatsapp"
+                && !crate::is_bundled_first_party_plugin(id)
         })
         .map_or(Blocker::Vault, Blocker::Plugin);
     if object.duplicate {
@@ -294,7 +294,7 @@ fn decode_fields(
         || version != 1
         || !fields.is_empty()
         || !peppy_plugin_identity::valid_plugin_id(&plugin_id)
-        || plugin_id == "pro.peppy.whatsapp"
+        || crate::is_bundled_first_party_plugin(&plugin_id)
     {
         return Err(());
     }

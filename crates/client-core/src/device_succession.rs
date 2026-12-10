@@ -12,18 +12,11 @@ pub(crate) fn initialize(conn: &Connection) -> Result<(), Error> {
          CREATE TABLE IF NOT EXISTS pending_device_successions(predecessor TEXT NOT NULL, successor TEXT NOT NULL, platform TEXT NOT NULL, hint_tag TEXT NOT NULL, key_epoch INTEGER NOT NULL, producer TEXT NOT NULL, PRIMARY KEY(predecessor, successor, platform, hint_tag, key_epoch, producer));
          CREATE TABLE IF NOT EXISTS inherited_contact_books(book_id TEXT PRIMARY KEY, predecessor TEXT NOT NULL, takeover_complete INTEGER NOT NULL DEFAULT 0);",
     )?;
-    let has_takeover_complete = conn
-        .prepare("PRAGMA table_info(inherited_contact_books)")?
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<Result<Vec<_>, _>>()?
-        .iter()
-        .any(|name| name == "takeover_complete");
-    if !has_takeover_complete {
-        conn.execute(
-            "ALTER TABLE inherited_contact_books ADD COLUMN takeover_complete INTEGER NOT NULL DEFAULT 0",
-            [],
-        )?;
-    }
+    crate::add_column_if_missing(
+        conn,
+        "inherited_contact_books",
+        "takeover_complete INTEGER NOT NULL DEFAULT 0",
+    )?;
     // Set once the predecessor's contact identities were reconciled with the successor's
     // (`contact_takeover`). A takeover completed by an earlier build has it unset.
     crate::add_column_if_missing(

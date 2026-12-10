@@ -206,18 +206,7 @@ fn add_column_if_missing(
     column: &str,
     declaration: &str,
 ) -> Result<(), Error> {
-    let exists: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)",
-        params![table, column],
-        |row| row.get(0),
-    )?;
-    if !exists {
-        conn.execute(
-            &format!("ALTER TABLE {table} ADD COLUMN {column} {declaration}"),
-            [],
-        )?;
-    }
-    Ok(())
+    crate::add_column_if_missing(conn, table, &format!("{column} {declaration}"))
 }
 
 /// Removes terminal requests and orphan results older than the 24-hour retention window. Runs on

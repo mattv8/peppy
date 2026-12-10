@@ -104,9 +104,6 @@ pub(crate) fn set_pinned_in(
     if !exists {
         return Err(Error::InvalidRequest("conversation pin"));
     }
-    let clock = get_meta(tx, CLOCK)?
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(0);
     let existing: Option<i64> = tx.query_row(
         &format!(
             "SELECT MAX(logical_revision) FROM conversation_pins WHERE conversation_id IN ({})",
@@ -115,16 +112,7 @@ pub(crate) fn set_pinned_in(
         [conversation_id.to_string()],
         |row| row.get(0),
     )?;
-    let base_revision = clock.max(
-        existing
-            .and_then(|value| u64::try_from(value).ok())
-            .unwrap_or(0),
-    );
-    if base_revision >= i64::MAX as u64 - 1 {
-        return Err(Error::InvalidRequest("conversation pin revision"));
-    }
-    let revision = base_revision + 1;
-    set_meta(tx, CLOCK, &revision.to_string())?;
+    let revision = reserve_lww_revision(tx, CLOCK, existing, "conversation pin revision")?;
     let (_, sequence) = enqueue(
         tx,
         ctx,
@@ -160,18 +148,9 @@ impl Client {
     ) -> Result<(bool, ConversationFolder), Error> {
         let guard = self.lock()?;
         let conn = &guard.conn;
-        let id = conversation_id.to_string();
         let pinned = pinned_in(conn, conversation_id)?;
-        let latest = "COALESCE((SELECT MAX(sort_at_ms) FROM messages WHERE effective_conversation_id=?1),(SELECT MAX(sent_at_ms) FROM network_messages WHERE conversation_id=?1))";
-        let sql = format!(
-            "SELECT {} FROM (SELECT 1) LEFT JOIN conversation_folders f ON f.conversation_id=({})",
-            conversation_folders::effective_folder_sql(latest),
-            conversation_folders::winner_sql("?1")
-        );
-        let folder: String = conn
-            .prepare_cached(&sql)?
-            .query_row([&id], |row| row.get(0))?;
-        Ok((pinned, ConversationFolder::from_db(&folder)?))
+        let folder = conversation_folders::current_folder(conn, conversation_id)?;
+        Ok((pinned, folder))
     }
 
     /// `conversation_pin_state` for many ids in one query. The result has one entry per input id,
@@ -223,12 +202,7 @@ impl Client {
         let mut guard = self.lock()?;
         ensure_recovery_complete(&guard)?;
         let (conn, ctx) = guard.parts();
-        if ctx
-            .active_epoch
-            .is_none_or(|epoch| !ctx.keys.contains_key(&epoch))
-        {
-            return Err(Error::KeysUnavailable);
-        }
+        conversation_folders::ensure_keys(&ctx)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         set_pinned_in(&tx, &ctx, conversation_id, pinned)?;
         Ok(tx.commit()?)

@@ -2603,6 +2603,20 @@ fn apply_authorized_state(
     Ok(None)
 }
 
+struct StagedStateRow {
+    producer: String,
+    attachment_index: u32,
+    metadata: Option<String>,
+    nonterminal_sequence: Option<u64>,
+    nonterminal_state: Option<String>,
+    nonterminal_reason: Option<String>,
+    stored_sequence: Option<u64>,
+    stored_attachment: Option<String>,
+    terminal_sequence: Option<u64>,
+    terminal_state: Option<String>,
+    terminal_reason: Option<String>,
+}
+
 pub(crate) fn reconcile_staged_states(
     conn: &Connection,
     message_id: MessageId,
@@ -2612,41 +2626,51 @@ pub(crate) fn reconcile_staged_states(
     )?;
     let rows = query
         .query_map([message_id.to_string()], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, u32>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<u64>>(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, Option<u64>>(6)?,
-                row.get::<_, Option<String>>(7)?,
-                row.get::<_, Option<u64>>(8)?,
-                row.get::<_, Option<String>>(9)?,
-                row.get::<_, Option<String>>(10)?,
-            ))
+            Ok(StagedStateRow {
+                producer: row.get(0)?,
+                attachment_index: row.get(1)?,
+                metadata: row.get(2)?,
+                nonterminal_sequence: row.get(3)?,
+                nonterminal_state: row.get(4)?,
+                nonterminal_reason: row.get(5)?,
+                stored_sequence: row.get(6)?,
+                stored_attachment: row.get(7)?,
+                terminal_sequence: row.get(8)?,
+                terminal_state: row.get(9)?,
+                terminal_reason: row.get(10)?,
+            })
         })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(query);
     for row in rows {
-        let producer: DeviceId = row.0.parse().map_err(|_| Error::Database)?;
+        let producer: DeviceId = row.producer.parse().map_err(|_| Error::Database)?;
         conn.execute_batch("SAVEPOINT rcs_media_candidate")?;
         let metadata: Option<RcsMediaSlotMetadata> = row
-            .2
+            .metadata
             .as_deref()
             .map(|value| decode(value.as_bytes()))
             .transpose()?;
         let mut rejected = false;
         let mut unavailable = false;
         let candidates = [
-            (row.3, row.4.as_deref(), row.5.as_deref(), None),
             (
-                row.6,
+                row.nonterminal_sequence,
+                row.nonterminal_state.as_deref(),
+                row.nonterminal_reason.as_deref(),
+                None,
+            ),
+            (
+                row.stored_sequence,
                 Some(RcsMediaSyncState::Stored.code()),
                 None,
-                row.7.as_deref(),
+                row.stored_attachment.as_deref(),
             ),
-            (row.8, row.9.as_deref(), row.10.as_deref(), None),
+            (
+                row.terminal_sequence,
+                row.terminal_state.as_deref(),
+                row.terminal_reason.as_deref(),
+                None,
+            ),
         ];
         for (sequence, state, reason, attachment) in candidates {
             let (Some(sequence), Some(state)) = (sequence, state) else {
@@ -2675,7 +2699,7 @@ pub(crate) fn reconcile_staged_states(
                 producer,
                 sequence,
                 message_id,
-                row.1,
+                row.attachment_index,
                 state,
                 reason,
                 StateContent {
@@ -2695,7 +2719,7 @@ pub(crate) fn reconcile_staged_states(
             conn.execute_batch("RELEASE rcs_media_candidate")?;
         }
         if !unavailable {
-            delete_staged_state(conn, producer, message_id, row.1)?;
+            delete_staged_state(conn, producer, message_id, row.attachment_index)?;
         }
     }
     Ok(())
