@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.mau.fi/mautrix-gmessages/pkg/libgm"
@@ -794,29 +795,44 @@ func TestDownloadRcsMediaFullSizeUpgradeViaLiveEvent(t *testing.T) {
 		{"empty action id fallback", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			link := &Link{
-				runCtx:     context.Background(),
-				generation: 7,
-				changes:    make(chan any, 16),
-			}
-			rpcCalled := make(chan struct{})
-			link.getFullSizeImage = func(ctx context.Context, messageID, actionMessageID string) (*gmproto.GetFullSizeImageResponse, error) {
-				if messageID != "msg-1" || actionMessageID != actionID {
-					t.Errorf("unexpected GetFullSizeImage args: %q, %q", messageID, actionMessageID)
+			synctest.Test(t, func(t *testing.T) {
+				link := &Link{
+					runCtx:     context.Background(),
+					generation: 7,
+					changes:    make(chan any, 16),
 				}
-				close(rpcCalled)
+				rpcCalled := make(chan struct{})
+				eventDone := make(chan struct{})
+				stopEvent := make(chan struct{})
+				link.getFullSizeImage = func(ctx context.Context, messageID, actionMessageID string) (*gmproto.GetFullSizeImageResponse, error) {
+					if messageID != "msg-1" || actionMessageID != actionID {
+						t.Errorf("unexpected GetFullSizeImage args: %q, %q", messageID, actionMessageID)
+					}
+					close(rpcCalled)
+					return &gmproto.GetFullSizeImageResponse{}, nil
+				}
 				go func() {
-					// Verify rpcMu is NOT held while DownloadRcsMedia waits for the event.
-					deadline := time.Now().Add(time.Second)
+					defer close(eventDone)
+					select {
+					case <-rpcCalled:
+					case <-stopEvent:
+						return
+					}
+					// Wait for the RPC to release its lock without blocking synctest's bubble
+					// if a regression holds rpcMu while waiting for the full-size event.
+					deadline := time.Now().Add(rcsFullSizeImageWaitTimeout / 2)
 					for !link.rpcMu.TryLock() {
-						if time.Now().After(deadline) {
-							t.Errorf("rpcMu remained locked while waiting for full-size image event")
+						if !time.Now().Before(deadline) {
+							t.Errorf("GetFullSizeImage held rpcMu while waiting for full-size event")
 							return
 						}
-						time.Sleep(time.Millisecond)
+						select {
+						case <-stopEvent:
+							return
+						case <-time.After(10 * time.Millisecond):
+						}
 					}
 					link.rpcMu.Unlock()
-
 					info := &gmproto.MessageInfo{
 						Data: &gmproto.MessageInfo_MediaContent{MediaContent: &gmproto.MediaContent{
 							MediaID:       "full-id",
@@ -834,42 +850,39 @@ func TestDownloadRcsMediaFullSizeUpgradeViaLiveEvent(t *testing.T) {
 						MessageInfo: []*gmproto.MessageInfo{info},
 					}})
 				}()
-				return &gmproto.GetFullSizeImageResponse{}, nil
-			}
-			var gotID string
-			var gotKey []byte
-			link.downloadMedia = func(_ context.Context, mediaID string, key []byte) (io.ReadCloser, error) {
-				gotID = mediaID
-				gotKey = append([]byte(nil), key...)
-				return io.NopCloser(bytes.NewReader([]byte("fullsize-img"))), nil
-			}
+				var gotID string
+				var gotKey []byte
+				link.downloadMedia = func(_ context.Context, mediaID string, key []byte) (io.ReadCloser, error) {
+					gotID = mediaID
+					gotKey = append([]byte(nil), key...)
+					return io.NopCloser(bytes.NewReader([]byte("fullsize-img"))), nil
+				}
 
-			dest := filepath.Join(t.TempDir(), "out.jpg")
-			mediaRef, _ := json.Marshal(rcsMediaReference{
-				MediaID:         "thumb-id",
-				Key:             thumbKey,
-				MIME:            "image/jpeg",
-				Size:            249864,
-				Name:            "attachment.jpeg",
-				ThumbnailOnly:   true,
-				MessageID:       "msg-1",
-				ActionMessageID: actionID,
+				dest := filepath.Join(t.TempDir(), "out.jpg")
+				mediaRef, _ := json.Marshal(rcsMediaReference{
+					MediaID:         "thumb-id",
+					Key:             thumbKey,
+					MIME:            "image/jpeg",
+					Size:            249864,
+					Name:            "attachment.jpeg",
+					ThumbnailOnly:   true,
+					MessageID:       "msg-1",
+					ActionMessageID: actionID,
+				})
+				req, _ := json.Marshal(rcsMediaDownloadRequest{MediaRef: string(mediaRef), DestPath: dest, MaxBytes: rcsMediaMaxBytes})
+				result := link.DownloadRcsMedia(string(req))
+				close(stopEvent)
+				<-eventDone
+				if result != `{"code":"ok","size":12}` {
+					t.Fatalf("result=%s", result)
+				}
+				if gotID != "full-id" || !bytes.Equal(gotKey, fullKey) {
+					t.Fatalf("downloaded (%q, %x), want (full-id, %x)", gotID, gotKey, fullKey)
+				}
+				if data, err := os.ReadFile(dest); err != nil || string(data) != "fullsize-img" {
+					t.Fatalf("file=%q err=%v", data, err)
+				}
 			})
-			req, _ := json.Marshal(rcsMediaDownloadRequest{MediaRef: string(mediaRef), DestPath: dest, MaxBytes: rcsMediaMaxBytes})
-			if result := link.DownloadRcsMedia(string(req)); result != `{"code":"ok","size":12}` {
-				t.Fatalf("result=%s", result)
-			}
-			select {
-			case <-rpcCalled:
-			case <-time.After(time.Second):
-				t.Fatal("full-size RPC not called")
-			}
-			if gotID != "full-id" || !bytes.Equal(gotKey, fullKey) {
-				t.Fatalf("downloaded (%q, %x), want (full-id, %x)", gotID, gotKey, fullKey)
-			}
-			if data, err := os.ReadFile(dest); err != nil || string(data) != "fullsize-img" {
-				t.Fatalf("file=%q err=%v", data, err)
-			}
 		})
 	}
 }
@@ -878,45 +891,49 @@ func TestDownloadRcsMediaThumbnailFallbacks(t *testing.T) {
 	thumbKey := bytes.Repeat([]byte{6}, 32)
 
 	t.Run("wait timeout falls back to thumbnail", func(t *testing.T) {
-		prev := rcsFullSizeImageWaitTimeout
-		rcsFullSizeImageWaitTimeout = 20 * time.Millisecond
-		t.Cleanup(func() { rcsFullSizeImageWaitTimeout = prev })
+		synctest.Test(t, func(t *testing.T) {
+			prev := rcsFullSizeImageWaitTimeout
+			rcsFullSizeImageWaitTimeout = 20 * time.Millisecond
+			t.Cleanup(func() { rcsFullSizeImageWaitTimeout = prev })
 
-		link := &Link{runCtx: context.Background()}
-		var rpcCount atomic.Int32
-		link.getFullSizeImage = func(_ context.Context, _, _ string) (*gmproto.GetFullSizeImageResponse, error) {
-			rpcCount.Add(1)
-			return &gmproto.GetFullSizeImageResponse{}, nil
-		}
-		var downloadedID string
-		link.downloadMedia = func(_ context.Context, mediaID string, _ []byte) (io.ReadCloser, error) {
-			downloadedID = mediaID
-			return io.NopCloser(bytes.NewReader([]byte("thumb-bytes"))), nil
-		}
+			link := &Link{runCtx: context.Background()}
+			var rpcCount atomic.Int32
+			link.getFullSizeImage = func(_ context.Context, _, _ string) (*gmproto.GetFullSizeImageResponse, error) {
+				rpcCount.Add(1)
+				return &gmproto.GetFullSizeImageResponse{}, nil
+			}
+			var downloadedID string
+			link.downloadMedia = func(_ context.Context, mediaID string, _ []byte) (io.ReadCloser, error) {
+				downloadedID = mediaID
+				return io.NopCloser(bytes.NewReader([]byte("thumb-bytes"))), nil
+			}
 
-		dest := filepath.Join(t.TempDir(), "thumb.jpg")
-		mediaRef, _ := json.Marshal(rcsMediaReference{
-			MediaID:         "thumb-id",
-			Key:             thumbKey,
-			MIME:            "image/jpeg",
-			Size:            249864,
-			Name:            "attachment.jpeg",
-			ThumbnailOnly:   true,
-			MessageID:       "msg-timeout",
-			ActionMessageID: "act-timeout",
+			dest := filepath.Join(t.TempDir(), "thumb.jpg")
+			mediaRef, _ := json.Marshal(rcsMediaReference{
+				MediaID:         "thumb-id",
+				Key:             thumbKey,
+				MIME:            "image/jpeg",
+				Size:            249864,
+				Name:            "attachment.jpeg",
+				ThumbnailOnly:   true,
+				MessageID:       "msg-timeout",
+				ActionMessageID: "act-timeout",
+			})
+			req, _ := json.Marshal(rcsMediaDownloadRequest{MediaRef: string(mediaRef), DestPath: dest, MaxBytes: rcsMediaMaxBytes})
+			if result := link.DownloadRcsMedia(string(req)); result != `{"code":"ok","size":11}` {
+				t.Fatalf("result=%s", result)
+			}
+			if rpcCount.Load() != 1 || downloadedID != "thumb-id" {
+				t.Fatalf("rpcCount=%d downloadedID=%q", rpcCount.Load(), downloadedID)
+			}
 		})
-		req, _ := json.Marshal(rcsMediaDownloadRequest{MediaRef: string(mediaRef), DestPath: dest, MaxBytes: rcsMediaMaxBytes})
-		if result := link.DownloadRcsMedia(string(req)); result != `{"code":"ok","size":11}` {
-			t.Fatalf("result=%s", result)
-		}
-		if rpcCount.Load() != 1 || downloadedID != "thumb-id" {
-			t.Fatalf("rpcCount=%d downloadedID=%q", rpcCount.Load(), downloadedID)
-		}
 	})
 
 	t.Run("rpc error falls back to thumbnail", func(t *testing.T) {
 		link := &Link{runCtx: context.Background()}
-		link.getFullSizeImage = func(_ context.Context, _, _ string) (*gmproto.GetFullSizeImageResponse, error) {
+		var rpcCalls [][2]string
+		link.getFullSizeImage = func(_ context.Context, messageID, actionID string) (*gmproto.GetFullSizeImageResponse, error) {
+			rpcCalls = append(rpcCalls, [2]string{messageID, actionID})
 			return nil, errors.New("rpc_failed")
 		}
 		var downloadedID string
@@ -942,6 +959,9 @@ func TestDownloadRcsMediaThumbnailFallbacks(t *testing.T) {
 		}
 		if downloadedID != "thumb-id" {
 			t.Fatalf("downloadedID=%q", downloadedID)
+		}
+		if len(rpcCalls) != 1 || rpcCalls[0] != [2]string{"msg-err", "act-err"} {
+			t.Fatalf("full-size RPC calls=%v", rpcCalls)
 		}
 	})
 }
@@ -986,6 +1006,7 @@ func TestDownloadRcsMediaSizeBounds(t *testing.T) {
 		if result := link.DownloadRcsMedia(string(req)); result != `{"code":"too_large"}` {
 			t.Fatalf("result=%s", result)
 		}
+		assertNoMediaDownloadFiles(t, dest)
 	})
 
 	t.Run("rejects empty download with failed", func(t *testing.T) {
@@ -999,5 +1020,20 @@ func TestDownloadRcsMediaSizeBounds(t *testing.T) {
 		if result := link.DownloadRcsMedia(string(req)); result != `{"code":"failed"}` {
 			t.Fatalf("result=%s", result)
 		}
+		assertNoMediaDownloadFiles(t, dest)
 	})
+}
+
+func assertNoMediaDownloadFiles(t *testing.T, dest string) {
+	t.Helper()
+	if _, err := os.Stat(dest); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("destination exists or stat failed: %v", err)
+	}
+	entries, err := os.ReadDir(filepath.Dir(dest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("unexpected files after failed transfer: %v", entries)
+	}
 }

@@ -239,14 +239,13 @@ class RcsNativeCoreAdapterTest {
 
     @Test fun `media caption port routes prepare commit ack refusal and outcome_unknown cleanly`() {
         val ordinary = FakePort()
-        val preparation = FakePreparation(facts = "caption-facts", committed = FakeCommitted(commandId = "cmd-1"))
         val captionEvents = mutableListOf<String>()
         var clockMs = 500L
         val port = GeneratedNativeRcsMediaCaptionPort(
             ordinary = ordinary,
             prepareCaption = { commandId, atMs ->
                 captionEvents += "prepare:$commandId:$atMs"
-                preparation
+                FakePreparation(facts = "caption-facts", committed = FakeCommitted(commandId = commandId))
             },
             recordCommit = { commandId -> captionEvents += "commit:$commandId" },
             recordOutcome = { commandId, code, atMs -> captionEvents += "outcome:$commandId:$code:$atMs" },
@@ -263,16 +262,22 @@ class RcsNativeCoreAdapterTest {
         assertTrue(lease.beforeEffect())
         assertTrue(lease.recordTransportAcknowledged(committed.handle.tmpId, committed.handle.googleConversationId))
         assertTrue(lease.recordSubmitted(committed.handle.tmpId, committed.handle.googleConversationId))
-        assertTrue(lease.recordOutcomeUnknown())
-        assertTrue(lease.recordPreEffectRefusal(membersChanged = false))
+        val unknownLease = NativeRcsCoreLease(port, RcsNativeClock { ++now }, { released++ })
+        unknownLease.prepare("cmd-unknown", 0).begin("obs", 0) as RcsNativeBeginResult.Committed
+        assertTrue(unknownLease.recordOutcomeUnknown())
+        val refusedLease = NativeRcsCoreLease(port, RcsNativeClock { ++now }, { released++ })
+        refusedLease.prepare("cmd-refused", 0).begin("obs", 0) as RcsNativeBeginResult.Committed
+        assertTrue(refusedLease.recordPreEffectRefusal(membersChanged = false))
 
         assertEquals(
             listOf(
                 "prepare:cmd-1:102",
                 "commit:cmd-1",
                 "outcome:cmd-1:ok:501",
-                "outcome:cmd-1:outcome_unknown:502",
-                "outcome:cmd-1:rejected:503",
+                "prepare:cmd-unknown:105",
+                "outcome:cmd-unknown:outcome_unknown:502",
+                "prepare:cmd-refused:107",
+                "outcome:cmd-refused:rejected:503",
             ),
             captionEvents,
         )
