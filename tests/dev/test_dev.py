@@ -24,7 +24,7 @@ class DevScriptTests(unittest.TestCase):
     def run_script(self, *args, env=None):
         return subprocess.run(
             ["bash", "infra/dev/dev.sh", *args], cwd=ROOT, text=True,
-            capture_output=True, env=env,
+            capture_output=True, env=env, stdin=subprocess.DEVNULL, timeout=HANG_GUARD_TIMEOUT,
         )
 
     @staticmethod

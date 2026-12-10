@@ -7,19 +7,45 @@ installer="$script_dir/install-apt-packages.sh"
 temp_dir=$(mktemp -d)
 trap 'rm -rf "$temp_dir"' EXIT
 
-# The real GNU timeout must be reachable: the bounded phases depend on it killing a hung apt-get.
-if ! command -v timeout >/dev/null 2>&1; then
-  echo "test-install-apt-packages.sh requires GNU timeout on PATH" >&2
-  exit 1
-fi
-if ! timeout --version 2>/dev/null | grep -Fq 'GNU coreutils'; then
-  echo "test-install-apt-packages.sh requires GNU coreutils timeout on PATH" >&2
-  exit 1
-fi
 real_path=$PATH
+REAL_TIMEOUT=$(command -v timeout || command -v gtimeout || :)
+export REAL_TIMEOUT
 
 fake_bin="$temp_dir/bin"
 mkdir "$fake_bin"
+cat > "$fake_bin/timeout" <<'SH'
+#!/usr/bin/env bash
+run_with_timeout() {
+if [[ -n "$REAL_TIMEOUT" ]]; then exec "$REAL_TIMEOUT" "$@"; fi
+exec python3 - "$@" <<'PY'
+import os, signal, subprocess, sys
+args = sys.argv[1:]
+while args and args[0].startswith('--'):
+    args.pop(0)
+seconds = float(args.pop(0).rstrip('s'))
+process = subprocess.Popen(args, start_new_session=True)
+def terminate(signum, _frame):
+    try:
+        os.killpg(process.pid, signum)
+    except ProcessLookupError:
+        pass
+signal.signal(signal.SIGTERM, terminate)
+try:
+    status = process.wait(timeout=seconds)
+except subprocess.TimeoutExpired:
+    terminate(signal.SIGTERM, None)
+    try:
+        process.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        terminate(signal.SIGKILL, None)
+        process.wait()
+    sys.exit(124)
+sys.exit(status if status >= 0 else 128 - status)
+PY
+}
+run_with_timeout "$@"
+SH
+chmod +x "$fake_bin/timeout"
 # Measurement calls (du) are not apt calls, so they are kept out of the sudo log.
 cat > "$fake_bin/sudo" <<'SH'
 #!/usr/bin/env bash

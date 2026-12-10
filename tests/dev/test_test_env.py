@@ -6,7 +6,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tests.dev.stub_commands import REPOSITORY_ROOT, write_stub
+try:
+    from tests.dev.stub_commands import REPOSITORY_ROOT, write_stub
+except ModuleNotFoundError:
+    from stub_commands import REPOSITORY_ROOT, write_stub
 
 
 class TestEnvironmentTests(unittest.TestCase):
@@ -159,3 +162,7 @@ case "$*" in *--aws-sigv4*) echo 200 ;; *) echo 403 ;; esac
         result = self.run_script('echo "$DATABASE_URL|$TEST_DATABASE_URL|$S3_INTERNAL_ENDPOINT"', GITHUB_RUN_ID="1")
         db = "postgres://peppy_test:peppy-test-password@127.0.0.1:5432/peppy_test"
         self.assertEqual(result.stdout.strip(), f"{db}|{db}|http://127.0.0.1:8333")
+
+
+if __name__ == "__main__":
+    unittest.main()

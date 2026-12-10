@@ -53,7 +53,7 @@ printf '%s\n' "$$" >> "$TEST_ROOT/pids"
 printf '%s\n' "${ANDROID_AVD_HOME:-unset}" > "$TEST_ROOT/emulator-avd-home"
 echo 'emulator log sentinel'
 [ "${EMU_MODE:-run}" = run ] || exit 1
-if [ "${RESIST_TERM:-0}" = 1 ]; then trap '' TERM; while :; do :; done; fi
+if [ "${RESIST_TERM:-0}" = 1 ]; then trap '' TERM; exec sleep 60; fi
 trap 'echo killed >> "$TEST_ROOT/killed"; kill "$sleeper" 2>/dev/null || :; exit 0' TERM
 sleep 30 & sleeper=$!
 wait "$sleeper" || :
@@ -69,7 +69,7 @@ if [ "$attempt" = 1 ] && {
 }; then
   printf '%s\n' "$$" >> "$TEST_ROOT/hung-adb"
   trap '' TERM
-  while :; do :; done
+  exec sleep 60
 fi
 if [ "$3" = wait-for-device ]; then exit 0; fi
 if [ "$4" = pm ]; then
@@ -90,8 +90,9 @@ fi
 if [ "$4" = pidof ]; then
   count=$(grep -c 'shell pidof system_server' "$TEST_ROOT/calls")
   if [ "${LATE_PID:-0}" = 1 ] && [ "$count" = 2 ]; then
-    trap 'echo 100; exit 0' TERM
-    while :; do :; done
+    trap 'kill "$sleeper" 2>/dev/null || :; echo 100; exit 0' TERM
+    sleep 60 & sleeper=$!
+    wait "$sleeper"
   fi
   value=$(sed -n "${count}p" "$TEST_ROOT/system-pids")
   [ -n "$value" ] || value=$(tail -n 1 "$TEST_ROOT/system-pids")

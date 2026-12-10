@@ -146,8 +146,7 @@ class CiTestRunnerTests(unittest.TestCase):
             "docker compose --project-name",
             "docker compose --project-name peppy-ci-fixture -f - down --volumes --remove-orphans",
         ]
-        if os.uname().sysname == "Darwin":
-            expected_commands.append("cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings")
+        expected_commands.append("cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings")
         for command in expected_commands:
             self.assertIn(command, commands)
         self.assertEqual(

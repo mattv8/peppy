@@ -2,6 +2,7 @@
 # frozen_string_literal: true
 
 require 'json'
+require 'fileutils'
 require 'minitest/autorun'
 require 'open3'
 require 'tmpdir'
@@ -9,50 +10,44 @@ require 'yaml'
 
 class MergeSerializerTest < Minitest::Test
   WORKFLOW = File.expand_path('../workflows/merge-serializer.yml', __dir__)
-  FAKE_GH = <<~'RUBY'
-    #!/usr/bin/env ruby
-    require 'json'
-    fixture = JSON.parse(File.read(ENV.fetch('FIXTURE')))
-    args = ARGV
-    File.open(ENV.fetch('CALLS'), 'a') { |f| f.puts JSON.generate(args) }
-    endpoint = args.find { |arg| arg.start_with?('/') }.to_s
-    route = endpoint.split('?').first.to_s
-    state_path = ENV.fetch('STATE')
-    state = File.exist?(state_path) ? JSON.parse(File.read(state_path)) : {}
-    next_value = lambda do |key, values|
-      index = state.fetch(key, 0)
-      state[key] = index + 1
-      File.write(state_path, JSON.generate(state))
-      values.empty? ? {} : values[[index, values.length - 1].min]
-    end
-    if args[0, 2] == %w[api graphql]
-      key = 'graphql'
-      number = args.find { |arg| arg.start_with?('id=NODE') }.to_s.delete_prefix('id=NODE').to_i
-      value = fixture.fetch('mutation', { 'data' => { 'updatePullRequestBranch' => { 'pullRequest' => { 'number' => number } } } })
-    elsif route.end_with?('/pulls')
-      key, value = 'list', fixture.fetch('pages', [[]])
-    elsif route.include?('/pulls/')
-      key = 'detail'
-      number = route.split('/').last
-      value = next_value.call(number, fixture.fetch('details', {}).fetch(number, []))
-    elsif route.include?('/branches/')
-      key, value = 'branch', fixture.fetch('branch', { 'commit' => { 'sha' => 'base' } })
-    elsif route.include?('/compare/')
-      key = 'compare'
-      sha = route.split('...').last
-      value = fixture.fetch('compare', {}).fetch(sha, { 'behind_by' => 1 })
-      value = next_value.call("compare:#{sha}", value) if value.is_a?(Array)
-    elsif route.include?('/check-runs')
-      key = 'checks'
-      sha = route.split('/commits/').last.split('/').first
-      value = fixture.fetch('checks', {}).fetch(sha, [{ 'check_runs' => [] }])
+  FAKE_GH = <<~'SH'
+    #!/bin/sh
+    printf '%s\0' "$@" >> "$CALLS"
+    printf '\0' >> "$CALLS"
+    endpoint= number=0
+    for arg do
+      case "$arg" in
+        /*) endpoint=${arg%%\?*} ;;
+        id=NODE*) number=${arg#id=NODE} ;;
+      esac
+    done
+    if [ "$1" = api ] && [ "$2" = graphql ]; then
+      key=graphql
+      file="$FIXTURE/mutation"
+      fallback="{\"data\":{\"updatePullRequestBranch\":{\"pullRequest\":{\"number\":$number}}}}"
     else
-      warn "unexpected gh call: #{args.inspect}"
-      exit 2
-    end
-    exit 1 if fixture.fetch('fail', []).include?(key)
-    puts JSON.generate(value)
-  RUBY
+      case "$endpoint" in
+        */pulls) key=list; file="$FIXTURE/list"; fallback='[[]]' ;;
+        */pulls/*) key=detail; file="$FIXTURE/detail/${endpoint##*/}"; fallback='{}' ;;
+        */branches/*) key=branch; file="$FIXTURE/branch"; fallback='{"commit":{"sha":"base"}}' ;;
+        */compare/*) key=compare; file="$FIXTURE/compare/${endpoint##*...}"; fallback='{"behind_by":1}' ;;
+        */check-runs) key=checks; sha=${endpoint%/check-runs}; file="$FIXTURE/checks/${sha##*/}"; fallback='[{"check_runs":[]}]' ;;
+        *) echo "unexpected gh call: $*" >&2; exit 2 ;;
+      esac
+    fi
+    [ ! -f "$FIXTURE/fail-$key" ] || exit 1
+    if [ -d "$file" ]; then
+      index=0
+      [ ! -f "$file/state" ] || read -r index < "$file/state"
+      if [ -f "$file/$index" ]; then
+        printf '%s\n' "$((index + 1))" > "$file/state"
+      else
+        index=$((index - 1))
+      fi
+      file="$file/$index"
+    fi
+    if [ -f "$file" ]; then IFS= read -r value < "$file" || :; printf '%s\n' "$value"; else printf '%s\n' "$fallback"; fi
+  SH
 
   def workflow
     YAML.load_file(WORKFLOW)
@@ -79,13 +74,28 @@ class MergeSerializerTest < Minitest::Test
       File.write("#{dir}/gh", FAKE_GH)
       File.write("#{dir}/sleep", "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$SLEEPS\"\n")
       %w[gh sleep].each { |name| File.chmod(0o755, "#{dir}/#{name}") }
-      File.write("#{dir}/fixture", JSON.generate(data))
-      env = { 'PATH' => "#{dir}:#{ENV.fetch('PATH')}", 'FIXTURE' => "#{dir}/fixture",
-              'CALLS' => "#{dir}/calls", 'STATE' => "#{dir}/state", 'SLEEPS' => "#{dir}/sleeps",
+      fixture_dir = "#{dir}/fixture"
+      FileUtils.mkdir_p(fixture_dir)
+      write_value = ->(path, value) { FileUtils.mkdir_p(File.dirname(path)); File.write(path, JSON.generate(value)) }
+      write_sequence = lambda do |path, values|
+        FileUtils.mkdir_p(path)
+        values.each_with_index { |value, index| write_value.call("#{path}/#{index}", value) }
+      end
+      write_value.call("#{fixture_dir}/list", data.fetch('pages', [[]]))
+      %w[branch mutation].each { |key| write_value.call("#{fixture_dir}/#{key}", data[key]) if data.key?(key) }
+      data.fetch('fail', []).each { |key| FileUtils.touch("#{fixture_dir}/fail-#{key}") }
+      data.fetch('details', {}).each { |key, values| write_sequence.call("#{fixture_dir}/detail/#{key}", values) }
+      data.fetch('compare', {}).each do |key, value|
+        path = "#{fixture_dir}/compare/#{key}"
+        value.is_a?(Array) ? write_sequence.call(path, value) : write_value.call(path, value)
+      end
+      data.fetch('checks', {}).each { |key, value| write_value.call("#{fixture_dir}/checks/#{key}", value) }
+      env = { 'PATH' => "#{dir}:#{ENV.fetch('PATH')}", 'FIXTURE' => fixture_dir,
+              'CALLS' => "#{dir}/calls", 'SLEEPS' => "#{dir}/sleeps",
               'REPO' => 'org/repo', 'BASE_BRANCH' => 'production', 'REQUIRED_CHECKS' => required,
               'GH_TOKEN' => token ? 'fake-token' : nil }
       out, err, status = Open3.capture3(env, 'bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', script)
-      calls = File.exist?("#{dir}/calls") ? File.readlines("#{dir}/calls").map { |line| JSON.parse(line) } : []
+      calls = File.exist?("#{dir}/calls") ? File.binread("#{dir}/calls").split("\0\0").map { |call| call.split("\0") } : []
       sleeps = File.exist?("#{dir}/sleeps") ? File.readlines("#{dir}/sleeps", chomp: true) : []
       [out, err, status, calls, sleeps]
     end

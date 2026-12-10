@@ -1,4 +1,13 @@
 $ErrorActionPreference = 'Stop'
+if (-not $IsWindows) {
+  Write-Output 'windows-desktop.Tests.ps1: skipped (Windows required)'
+  return
+}
+$savedFunctions = @{}
+foreach ($name in @('Start-Process', 'Get-Command', 'Resolve-Path')) {
+  $savedFunctions[$name] = (Get-Command -Name $name -CommandType Function -ErrorAction SilentlyContinue).ScriptBlock
+}
+try {
 $failures = [System.Collections.Generic.List[string]]::new()
 
 function Assert-True {
@@ -14,7 +23,6 @@ $desktopSource = Get-Content -LiteralPath $desktopScript -Raw
 Assert-True ($desktopSource -notmatch 'NotificationQuickReply') 'Windows desktop helper must not expose a retired quick-reply parameter'
 Assert-True ($desktopSource -notmatch 'notification-quick-reply') 'Windows standard builds must not select a retired quick-reply Cargo feature'
 Assert-True ($desktopSource -match "\$cargoArguments = @\('--locked'\)") 'Windows standard builds must retain locked Cargo arguments'
-
 $openTarget = Join-Path ([System.IO.Path]::GetTempPath()) ("peppy-open-" + [guid]::NewGuid())
 $openApp = Join-Path $openTarget 'release\peppy-desktop.exe'
 New-Item -ItemType Directory -Path (Split-Path $openApp) -Force | Out-Null
@@ -60,8 +68,8 @@ try {
   $rejectedUnc = $_.Exception.Message -match 'UNC or WSL'
 }
 Assert-True $rejectedUnc 'Get-NativeCommand must reject a WSL UNC executable path'
-Remove-Item function:global:Get-Command
-Remove-Item function:global:Resolve-Path
+Remove-Item Function:\Get-Command
+Remove-Item Function:\Resolve-Path
 
 $temporary = Join-Path ([System.IO.Path]::GetTempPath()) ("peppy-perl-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $temporary | Out-Null
@@ -124,3 +132,11 @@ if ($failures.Count -gt 0) {
 }
 
 Write-Output 'windows-desktop.Tests.ps1: passed'
+} finally {
+  foreach ($name in $savedFunctions.Keys) {
+    Remove-Item "Function:\$name" -ErrorAction SilentlyContinue
+    if ($savedFunctions[$name]) {
+      Set-Item "Function:\global:$name" -Value $savedFunctions[$name]
+    }
+  }
+}

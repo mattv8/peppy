@@ -58,7 +58,7 @@ run_readiness() {
 
   : > "$output"
   : > "$summary"
-  env GITHUB_OUTPUT="$output" GITHUB_STEP_SUMMARY="$summary" "$@" "$READINESS" >"$stdout" 2>&1
+  env -i PATH="$PATH" GITHUB_OUTPUT="$output" GITHUB_STEP_SUMMARY="$summary" "$@" "$READINESS" >"$stdout" 2>&1
 }
 
 run_readiness complete GITHUB_EVENT_NAME=push "${required_env[@]}" "${strict_macos_env[@]}" "${strict_windows_env[@]}"

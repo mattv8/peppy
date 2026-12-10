@@ -1,5 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
+
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$@"
+  else
+    shasum -a 256 "$@"
+  fi
+}
 script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 setup=(bash "$script_dir/setup-peppy-updates.sh")
 build=(bash "$script_dir/build-repository.sh")
@@ -225,7 +233,7 @@ make_fixture() {
   rm -f "$root/staged"/*
   printf deb > "$root/staged/peppy-1.2.3-linux-x86_64.deb"
   printf rpm > "$root/staged/peppy-1.2.3-linux-x86_64.rpm"
-  sha256sum "$root/staged/peppy-1.2.3-linux-x86_64.deb" "$root/staged/peppy-1.2.3-linux-x86_64.rpm" | sed "s#$root/staged/##" > "$root/staged/SHA256SUMS"
+  sha256_file "$root/staged/peppy-1.2.3-linux-x86_64.deb" "$root/staged/peppy-1.2.3-linux-x86_64.rpm" | sed "s#$root/staged/##" > "$root/staged/SHA256SUMS"
   printf signature > "$root/staged/SHA256SUMS.sig"; printf key > "$root/keyring"; printf rpm-key > "$root/rpm-key"
 }
 cat > "$root/bin/gpgv" <<'EOF'
@@ -260,6 +268,12 @@ cat > "$root/bin/gpg" <<'EOF'
 while [ "$#" -gt 0 ]; do [ "$1" != --output ] || { touch "$2"; exit 0; }; shift; done
 exit 1
 EOF
+if ! command -v sha256sum >/dev/null 2>&1; then
+  cat > "$root/bin/sha256sum" <<'EOF'
+#!/usr/bin/env bash
+exec shasum -a 256 "$@"
+EOF
+fi
 chmod +x "$root/bin"/*
 run_build() { PATH="$root/bin:$PATH" PEPPY_RELEASE_VERIFY_KEYRING="$root/keyring" PEPPY_RPM_VERIFY_KEYRING="$root/rpm-key" PEPPY_REPOSITORY_SIGNING_KEY=fixture "$@"; }
 make_fixture

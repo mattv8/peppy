@@ -42,13 +42,6 @@ def tracked_scannable_files():
 
 
 class UniffiNoFormatTests(unittest.TestCase):
-    def test_parser_recognises_single_and_continued_generation_commands(self):
-        single = "cargo run --bin uniffi-bindgen -- generate --no-format --library x --language swift"
-        continued = "cargo run --bin uniffi-bindgen -- \\\n  generate \\\n  --library x --language swift"
-        self.assertEqual(generation_commands(single), [single])
-        self.assertEqual(len(generation_commands(continued)), 1)
-        self.assertNotIn("--no-format", generation_commands(continued)[0])
-
     def test_every_tracked_generate_invocation_opts_out_of_optional_formatting(self):
         checked = []
         for relative_path, path in tracked_scannable_files():

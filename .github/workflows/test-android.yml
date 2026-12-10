@@ -275,7 +275,7 @@ jobs:
           PEPPY_NATIVE_RCS_KOTLIN_FIXTURE_DIR: ${{ runner.temp }}/rcs-kotlin-carrier-bindings
         run: |
           ./prepare-libgm.sh
-          bash ../../../.github/scripts/run-selected-tests.sh exact TestNativePrepareAcceptsKotlinCarrierBindings -- go test -race ./gmlink -run '^TestNativePrepareAcceptsKotlinCarrierBindings$' -count=1
+          bash ../../../.github/scripts/run-selected-tests.sh exact TestNativePrepareAcceptsKotlinCarrierBindings -- go test -race -tags rcs_kotlin_contract ./gmlink -run '^TestNativePrepareAcceptsKotlinCarrierBindings$' -count=1
       - name: Preserve Android sideload unit test failure reports
         if: ${{ failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

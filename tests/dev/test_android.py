@@ -73,6 +73,7 @@ class AndroidHelperTests(unittest.TestCase):
         return subprocess.run(
             ["bash", str(script), *args],
             cwd=script.parents[2], env=self.helper_environment(env), text=True, capture_output=True,
+            stdin=subprocess.DEVNULL, timeout=60,
         )
 
     def test_rejects_unknown_command(self):

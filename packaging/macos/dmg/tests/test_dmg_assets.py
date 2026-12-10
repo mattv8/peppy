@@ -3,11 +3,12 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 
 
-DMG_DIRECTORY = Path(__file__).parents[1]
+DMG_DIRECTORY = Path(__file__).resolve().parents[1]
 ARTWORK = DMG_DIRECTORY / "background.svg"
 BACKGROUND = DMG_DIRECTORY / "background.tiff"
 GENERATOR = DMG_DIRECTORY / "generate_assets.py"
@@ -15,6 +16,7 @@ TAURI_CONFIG = DMG_DIRECTORY.parents[2] / "apps/desktop/src-tauri/tauri.macos.co
 
 
 class DmgAssetTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS image tools")
     def test_generator_creates_retina_finder_background(self) -> None:
         result = subprocess.run(
             ["python3", str(GENERATOR), "--check"],

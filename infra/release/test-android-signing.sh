@@ -8,7 +8,11 @@ caller_sdk_root=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
 caller_path=$PATH
 [ -n "$caller_java_home" ] || { printf 'JAVA_HOME is required for real Android signing tests\n' >&2; exit 1; }
 [ -n "$caller_sdk_root" ] || { printf 'ANDROID_HOME or ANDROID_SDK_ROOT is required for real Android signing tests\n' >&2; exit 1; }
-for tool in "$caller_java_home/bin/jar" "$caller_java_home/bin/jarsigner" "$caller_java_home/bin/keytool" "$caller_sdk_root/build-tools/35.0.0/aapt2" "$caller_sdk_root/build-tools/35.0.0/apksigner" "$caller_sdk_root/build-tools/35.0.0/zipalign"; do
+caller_tools=$(find "$caller_sdk_root/build-tools" -name aapt2 -type f 2>/dev/null | sort -V | tail -n 1 || :)
+[ -n "$caller_tools" ] || { printf 'Android build tools with aapt2 are required\n' >&2; exit 1; }
+caller_tools=${caller_tools%/aapt2}
+caller_tools=$(CDPATH='' cd -- "$caller_tools" && pwd)
+for tool in "$caller_java_home/bin/jar" "$caller_java_home/bin/jarsigner" "$caller_java_home/bin/keytool" "$caller_tools/aapt2" "$caller_tools/apksigner" "$caller_tools/zipalign"; do
   [ -x "$tool" ] || { printf 'required real Android signing tool missing: %s\n' "$tool" >&2; exit 1; }
 done
 [ -f "$caller_sdk_root/platforms/android-35/android.jar" ] || { printf 'required Android platform missing: %s\n' "$caller_sdk_root/platforms/android-35/android.jar" >&2; exit 1; }
@@ -255,14 +259,16 @@ make_aligned_archive "$root/mixed.aab" mixed
 expect_failure_reason 'AAB must have exactly one signer' "$script_dir/verify-android-artifacts.sh" "$root/out/peppy-android.apk" "$root/mixed.aab"
 real_root="$root/real-jdk"
 mkdir -p "$real_root/payload"
+mkdir -p "$real_root/android-sdk/build-tools"
+ln -s "$caller_tools" "$real_root/android-sdk/build-tools/35.0.0"
 printf release > "$real_root/payload/file"
-export PATH="$caller_java_home/bin:$caller_path" ANDROID_HOME="$caller_sdk_root"
+export PATH="$caller_java_home/bin:$caller_path" ANDROID_HOME="$real_root/android-sdk"
 cat > "$real_root/AndroidManifest.xml" <<'XML'
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.peppy.signingtest">
   <uses-sdk android:minSdkVersion="23" />
 </manifest>
 XML
-"$caller_sdk_root/build-tools/35.0.0/aapt2" link -I "$caller_sdk_root/platforms/android-35/android.jar" --manifest "$real_root/AndroidManifest.xml" -o "$real_root/unsigned.apk"
+"$caller_tools/aapt2" link -I "$caller_sdk_root/platforms/android-35/android.jar" --manifest "$real_root/AndroidManifest.xml" -o "$real_root/unsigned.apk"
 mkdir -p "$real_root/payload/lib/arm64-v8a"
 "$script_dir/create-elf-fixture.py" "$real_root/payload/lib/arm64-v8a/libfixture.so"
 python3 - "$real_root/unsigned.apk" "$real_root/payload/lib/arm64-v8a/libfixture.so" <<'PY'

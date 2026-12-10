@@ -12,6 +12,7 @@ RUNNER = ROOT / 'infra/dev/container-run.sh'
 RUNNER_TIMEOUT = 30
 
 
+@unittest.skipUnless(shutil.which('flock'), 'requires real util-linux flock')
 class ContainerServeTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -23,10 +24,6 @@ class ContainerServeTests(unittest.TestCase):
         (self.source / 'payload').write_text('one')
         self.tools = self.root / 'tools'
         self.tools.mkdir()
-        if not shutil.which('flock'):
-            flock = self.tools / 'flock'
-            flock.write_text('#!/bin/sh\nexit 0\n')
-            flock.chmod(0o755)
         self.events = self.root / 'events'
         cargo = self.tools / 'cargo'
         cargo.write_text(r'''#!/usr/bin/env bash

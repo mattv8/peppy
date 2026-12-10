@@ -771,6 +771,10 @@ jobs:
         with:
           just-version: '1.58.0'
       - run: just connector-bridge-test
+        env:
+          PEPPY_EXPECT_LANDLOCK: "1"
+      - run: go test -race -tags peppy_fakecontrol -count=1 ./cmd/peppy-connector-bridge
+        working-directory: services/connector/bridge
 
   android:
     needs: changes
