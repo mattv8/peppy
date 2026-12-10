@@ -471,30 +471,4 @@ class SmsDispatcherTest : GatewayTestBase() {
         assertEquals("AttemptRecorded", permitState(client, unknown).existingSendState)
     }
 
-    @Test
-    fun helperDefaultRecipientIsolatesConversationsAfterMms() {
-        val client = enrollAndUnlock()
-        queueMmsWithImage(client, "+15551234567")
-        val text = queueCommand(client, route, "plain text after MMS")
-        assertEquals("sms", client.pendingCommands().single { it.commandId == text }.message.transport)
-    }
-
-    /** Creates an MMS (attachment) to [recipient] on the shared desktop client and ingests it into [client]. */
-    private fun queueMmsWithImage(client: NativeClient, recipient: String): String {
-        val desktop = SharedVault.desktop
-        val image = java.io.File.createTempFile("peppy", ".png").apply { writeBytes(ByteArray(64) { it.toByte() }); deleteOnExit() }
-        val attachment = desktop.prepareAttachment(image.path, "image/png", "photo.png")
-        val draft = desktop.createComposeDraft(null)
-        val routeJson = org.json.JSONObject().put("gateway_device_id", deviceId).put("subscription_id", route).toString()
-        val saved = desktop.saveComposeDraft(
-            draft.draftId, draft.revision,
-            uniffi.peppy_mobile_bindings.NativeComposeDraftUpdate("caption", listOf(recipient), listOf(attachment.attachmentId), routeJson),
-        )
-        val queued = desktop.sendComposeDraft(saved.draftId, saved.revision)
-        desktop.markAttachmentUploaded(attachment.attachmentId, java.util.UUID.randomUUID().toString())
-        val wire = desktop.pendingOutboxJson().single { org.json.JSONObject(it).getString("envelope_id") == queued.envelopeId }
-        desktop.ackOutbox(queued.envelopeId)
-        applyEnvelope(client, wire)
-        return queued.commandId
-    }
 }

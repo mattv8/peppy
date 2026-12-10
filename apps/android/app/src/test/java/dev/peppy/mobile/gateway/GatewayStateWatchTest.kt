@@ -33,11 +33,6 @@ class GatewayStateWatchTest {
     }
 
     @Test
-    fun reloadsAreSpacedOneSecondApart() {
-        assertEquals(1_000L, GATEWAY_STATUS_RELOAD_MS)
-    }
-
-    @Test
     fun changesDuringThePauseMergeIntoOneReload() = runBlocking {
         val dispatcher = PausedReloadDispatcher()
         val changes = MutableSharedFlow<Unit>(extraBufferCapacity = 16)

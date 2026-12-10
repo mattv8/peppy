@@ -514,7 +514,7 @@ class RcsReceiveCoordinatorTest {
         }
 
         val clearFailure = FakeCore(listOf(conv("core-a", "google-a"))).apply { clearRejection = "stale" }
-        val badPage = FakeGoogle(emptyMap()).apply { fetchHook = { _, _ -> """{\"code\":\"failed\"}""" } }
+        val badPage = FakeGoogle(emptyMap()).apply { fetchHook = { _, _ -> """{"code":"failed"}""" } }
         assertRecoveryAbort(264L) { coordinator(clearFailure).resumeConversation(badPage, "google-a") }
     }
 

@@ -1,6 +1,7 @@
 package dev.peppy.mobile.diagnostics
 
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -345,9 +346,11 @@ class GoogleMessagesLinkDiagnosticsTest {
     }
 
     @Test fun disabledRecordingDoesNotReadClockOrCallSink() {
-        SyncDiagnostics.withTestConfiguration(false, { error("clock unused") }, { error("CPU unused") }, { error("sink unused") }) {
+        val calls = AtomicLong()
+        SyncDiagnostics.withTestConfiguration(false, { calls.incrementAndGet() }, { calls.incrementAndGet() }, { calls.incrementAndGet() }) {
             recordGoogleMessagesLinkEvent("link", "pair_ok", 1L)
         }
+        assertEquals(0L, calls.get())
     }
 
     @Test fun enabledLogcatMirrorContainsOnlyTheFixedNumericReason() {
@@ -361,9 +364,11 @@ class GoogleMessagesLinkDiagnosticsTest {
 
     @Test fun disabledDiagnosticsNeverMirrorToLogcat() {
         ShadowLog.clear()
-        SyncDiagnostics.withTestConfiguration(false, { error("clock unused") }, { 0L }, {}) {
+        val calls = AtomicLong()
+        SyncDiagnostics.withTestConfiguration(false, { calls.incrementAndGet() }, { 0L }, {}) {
             recordGoogleMessagesLinkEvent("direct_send", "prepare_failed", 1L)
         }
+        assertEquals(0L, calls.get())
         assertTrue(ShadowLog.getLogsForTag("PeppyRcsDiagnostics").isEmpty())
     }
 
@@ -419,9 +424,11 @@ class GoogleMessagesLinkDiagnosticsTest {
 
     @Test fun disabledCountDoesNotReadClockSinkOrLogcat() {
         ShadowLog.clear()
-        SyncDiagnostics.withTestConfiguration(false, { error("clock unused") }, { error("CPU unused") }, { error("sink unused") }) {
+        val calls = AtomicLong()
+        SyncDiagnostics.withTestConfiguration(false, { calls.incrementAndGet() }, { calls.incrementAndGet() }, { calls.incrementAndGet() }) {
             recordGoogleMessagesLinkCount("sweep_refusal", "rpc_busy", 1L)
         }
+        assertEquals(0L, calls.get())
         assertTrue(ShadowLog.getLogsForTag("PeppyRcsDiagnostics").isEmpty())
     }
 }

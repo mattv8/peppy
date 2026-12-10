@@ -22,6 +22,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assume.assumeFalse
 import org.junit.Assume.assumeTrue
+import org.junit.After
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -37,12 +38,25 @@ import org.junit.runner.RunWith
 @OptIn(androidx.compose.ui.test.ExperimentalTestApi::class)
 class ContactPermissionFlowTest {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
+    private var originalPreferences: Map<String, Boolean?>? = null
 
     @Before
     fun requireUnconsentedContactsState() {
         val context = compose.activity
+        val preferences = context.getSharedPreferences("peppy-contact-sync", android.content.Context.MODE_PRIVATE)
+        originalPreferences = listOf("enabled", "retire-pending", "read-permission-requested", "start-after-read-grant")
+            .associateWith { if (preferences.contains(it)) preferences.getBoolean(it, false) else null }
+        check(context.getSharedPreferences("peppy-contact-sync", android.content.Context.MODE_PRIVATE).edit()
+            .remove("enabled").remove("retire-pending").remove("read-permission-requested").commit())
         assumeTrue("Precondition: contact sync intent must be UNSET", ContactSyncPreferences(context).intent == ContactSyncIntent.UNSET)
         assumeFalse("Precondition: READ_CONTACTS already granted", ContactSyncHost.access(context).read)
+    }
+
+    @After fun restorePreferences() {
+        val original = originalPreferences ?: return
+        val editor = compose.activity.getSharedPreferences("peppy-contact-sync", android.content.Context.MODE_PRIVATE).edit()
+        original.forEach { (key, value) -> if (value == null) editor.remove(key) else editor.putBoolean(key, value) }
+        check(editor.commit())
     }
 
     @Test

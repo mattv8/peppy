@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -133,13 +134,19 @@ func TestInvalidUploadSessionAndRevokePathsRefused(t *testing.T) {
 
 func TestMediaUploadStartsAndFinalizesThroughGuard(t *testing.T) {
 	var requests atomic.Int32
+	handlerErrors := make(chan error, 8)
 	response, err := proto.Marshal(&gmproto.UploadMediaResponse{Media: &gmproto.UploadedMedia{MediaID: "media", MediaNumber: 1}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	server := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if request.URL.Path != "/upload" {
-			t.Fatalf("path=%q", request.URL.Path)
+			select {
+			case handlerErrors <- fmt.Errorf("path=%q", request.URL.Path):
+			default:
+			}
+			http.Error(writer, "unexpected path", http.StatusBadRequest)
+			return
 		}
 		switch requests.Add(1) {
 		case 1:
@@ -148,7 +155,11 @@ func TestMediaUploadStartsAndFinalizesThroughGuard(t *testing.T) {
 		case 2:
 			_, _ = writer.Write(response)
 		default:
-			t.Fatalf("unexpected request %d", requests.Load())
+			select {
+			case handlerErrors <- fmt.Errorf("unexpected request %d", requests.Load()):
+			default:
+			}
+			http.Error(writer, "unexpected request", http.StatusBadRequest)
 		}
 	}))
 	defer server.Close()
@@ -156,6 +167,11 @@ func TestMediaUploadStartsAndFinalizesThroughGuard(t *testing.T) {
 	client.AuthData.TachyonAuthToken = []byte("synthetic")
 	client.AuthData.Browser = &gmproto.Device{}
 	media, err := client.UploadMedia(context.Background(), []byte("media"), "source.jpg", "image/jpeg")
+	select {
+	case handlerErr := <-handlerErrors:
+		t.Fatal(handlerErr)
+	default:
+	}
 	if err != nil || media.GetMediaID() != "media" || requests.Load() != 2 {
 		t.Fatalf("media=%#v err=%v requests=%d", media, err, requests.Load())
 	}
@@ -163,6 +179,7 @@ func TestMediaUploadStartsAndFinalizesThroughGuard(t *testing.T) {
 
 func TestMediaUploadFinalizesAtReturnedUploadSession(t *testing.T) {
 	var requests atomic.Int32
+	handlerErrors := make(chan error, 8)
 	response, err := proto.Marshal(&gmproto.UploadMediaResponse{Media: &gmproto.UploadedMedia{MediaID: "media", MediaNumber: 1}})
 	if err != nil {
 		t.Fatal(err)
@@ -174,11 +191,20 @@ func TestMediaUploadFinalizesAtReturnedUploadSession(t *testing.T) {
 			writer.Header().Set("x-goog-upload-url", "https://instantmessaging-pa.googleapis.com/upload?upload_id=Synthetic_upload-1&upload_protocol=resumable")
 		case 2:
 			if request.URL.Path != "/upload" || request.URL.Query().Get("upload_id") != "Synthetic_upload-1" {
-				t.Fatalf("finalize url=%q", request.URL.String())
+				select {
+				case handlerErrors <- fmt.Errorf("finalize url=%q", request.URL.String()):
+				default:
+				}
+				http.Error(writer, "unexpected URL", http.StatusBadRequest)
+				return
 			}
 			_, _ = writer.Write(response)
 		default:
-			t.Fatalf("unexpected request %d", requests.Load())
+			select {
+			case handlerErrors <- fmt.Errorf("unexpected request %d", requests.Load()):
+			default:
+			}
+			http.Error(writer, "unexpected request", http.StatusBadRequest)
 		}
 	}))
 	defer server.Close()
@@ -186,6 +212,11 @@ func TestMediaUploadFinalizesAtReturnedUploadSession(t *testing.T) {
 	client.AuthData.TachyonAuthToken = []byte("synthetic")
 	client.AuthData.Browser = &gmproto.Device{}
 	media, err := client.UploadMedia(context.Background(), []byte("media"), "source.jpg", "image/jpeg")
+	select {
+	case handlerErr := <-handlerErrors:
+		t.Fatal(handlerErr)
+	default:
+	}
 	if err != nil || media.GetMediaID() != "media" || requests.Load() != 2 {
 		t.Fatalf("media=%#v err=%v requests=%d", media, err, requests.Load())
 	}
@@ -212,9 +243,15 @@ func TestMediaUploadRefusesReturnedNonMediaURL(t *testing.T) {
 	} {
 		t.Run(uploadURL, func(t *testing.T) {
 			var requests atomic.Int32
+			handlerErrors := make(chan error, 8)
 			server := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 				if request.URL.Path != "/upload" {
-					t.Fatalf("path=%q", request.URL.Path)
+					select {
+					case handlerErrors <- fmt.Errorf("path=%q", request.URL.Path):
+					default:
+					}
+					http.Error(writer, "unexpected path", http.StatusBadRequest)
+					return
 				}
 				requests.Add(1)
 				writer.Header().Set("x-goog-upload-chunk-granularity", "1")
@@ -224,7 +261,13 @@ func TestMediaUploadRefusesReturnedNonMediaURL(t *testing.T) {
 			client := safetyClient(t, server, nil, nil)
 			client.AuthData.TachyonAuthToken = []byte("synthetic")
 			client.AuthData.Browser = &gmproto.Device{}
-			if _, err := client.UploadMedia(context.Background(), []byte("media"), "source.jpg", "image/jpeg"); err == nil || requests.Load() != 1 {
+			_, err := client.UploadMedia(context.Background(), []byte("media"), "source.jpg", "image/jpeg")
+			select {
+			case handlerErr := <-handlerErrors:
+				t.Fatal(handlerErr)
+			default:
+			}
+			if err == nil || requests.Load() != 1 {
 				t.Fatalf("err=%v requests=%d", err, requests.Load())
 			}
 		})

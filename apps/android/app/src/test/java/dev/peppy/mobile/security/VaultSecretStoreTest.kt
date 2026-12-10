@@ -44,6 +44,9 @@ class VaultSecretStoreTest {
         val value = (store.read("vault", "device") as StoredSecret.Present).value
         assertEquals("secret", String(value))
         value.fill('\u0000')
+        val reread = (store.read("vault", "device") as StoredSecret.Present).value
+        assertEquals("secret", String(reread))
+        reread.fill('\u0000')
     }
 
     @Test fun `turns secure store read failures into unavailable`() {

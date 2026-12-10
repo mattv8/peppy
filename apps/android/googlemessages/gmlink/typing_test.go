@@ -493,7 +493,10 @@ func TestProductionTypingRefusesUnsafeIntents(t *testing.T) {
 			name:   "group",
 			intent: `{"conversation_id":"synthetic-conversation","state":"started","remaining_validity_ms":100,"link_generation":7}`,
 			configure: func(link *Link, conversation *gmproto.Conversation) {
-				link.conversationRecords[conversation.GetConversationID()] = typingGroup(conversation.GetConversationID())
+				group := typingGroup(conversation.GetConversationID())
+				group.DefaultOutgoingID = "self-sim"
+				link.conversationRecords[conversation.GetConversationID()] = group
+				link.ownerVerification.Capabilities = []string{verificationCapabilityTyping}
 			},
 			want: "typing_refused",
 		},
@@ -531,13 +534,15 @@ func TestProductionTypingRefusesUnsafeIntents(t *testing.T) {
 }
 
 func TestProductionTypingMintsGroups(t *testing.T) {
-	link := productionTypingLink(typingGroup("synthetic-conversation"))
+	group := typingGroup("synthetic-conversation")
+	group.DefaultOutgoingID = "self-sim"
+	link := productionTypingLink(group)
 	if !link.hasGroupsVerificationLocked() {
 		t.Fatal("groups were not minted in production")
 	}
 	calls := 0
 	link.setTyping = func(context.Context, string, *gmproto.SIMPayload) error { calls++; return nil }
-	if got := link.SetTyping(`{"conversation_id":"synthetic-conversation","state":"started","remaining_validity_ms":100,"link_generation":7}`); got != "typing_refused" || calls != 0 {
+	if got := link.SetTyping(`{"conversation_id":"synthetic-conversation","state":"started","remaining_validity_ms":100,"link_generation":7}`); got != "ok" || calls != 1 {
 		t.Fatalf("group result = %q, calls = %d", got, calls)
 	}
 }

@@ -139,7 +139,6 @@ func TestPreparedRcsTicketRejectsStreamGenerationAndTargetDrift(t *testing.T) {
 	ticket := prepareTicket(t, link, token, tmpID)
 	link.mu.Lock()
 	link.streamEpoch++
-	link.clearPreparedTicketLocked()
 	link.mu.Unlock()
 	if got := decodeSendCode(t, link.CommitPreparedRcs(ticket, commitPermit(tmpID, token))); got != "rejected" {
 		t.Fatalf("stale stream = %s", got)
@@ -150,7 +149,6 @@ func TestPreparedRcsTicketRejectsStreamGenerationAndTargetDrift(t *testing.T) {
 	ticket = prepareTicket(t, link, token, tmpID)
 	link.mu.Lock()
 	link.generation++
-	link.clearPreparedTicketLocked()
 	link.mu.Unlock()
 	if got := decodeSendCode(t, link.CommitPreparedRcs(ticket, commitPermit(tmpID, token))); got != "rejected" {
 		t.Fatalf("stale generation = %s", got)
@@ -359,19 +357,21 @@ func TestPreparedRcsExpiresWhileWaitingForRPCSlot(t *testing.T) {
 	link.ticketNow = func() time.Time { return now }
 	link.mu.Unlock()
 	ticket := prepareTicket(t, link, token, tmpID)
-	link.rpcMu.Lock()
 	result := make(chan string, 1)
-	go func() { result <- decodeSendCode(t, link.CommitPreparedRcs(ticket, commitPermit(tmpID, token))) }()
-	awaitSafety(t, "commit waiting for RPC slot", func() bool {
-		link.mu.Lock()
-		defer link.mu.Unlock()
-		return link.sendAdmissionInFlight
-	})
-	if got := decodeSendCode(t, link.PrepareRcs(`{"tmp_id":"11111111-1111-4111-8111-111111111111","google_conversation_id":"synthetic-conversation","snapshot_token":"`+token+`","content":"synthetic-content"}`)); got != "busy" {
-		t.Fatalf("prepare while admission in flight = %s", got)
-	}
-	now = now.Add(preparedRcsTicketTTL)
-	link.rpcMu.Unlock()
+	func() {
+		link.rpcMu.Lock()
+		defer link.rpcMu.Unlock()
+		go func() { result <- decodeSendCode(t, link.CommitPreparedRcs(ticket, commitPermit(tmpID, token))) }()
+		awaitSafety(t, "commit waiting for RPC slot", func() bool {
+			link.mu.Lock()
+			defer link.mu.Unlock()
+			return link.sendAdmissionInFlight
+		})
+		if got := decodeSendCode(t, link.PrepareRcs(`{"tmp_id":"11111111-1111-4111-8111-111111111111","google_conversation_id":"synthetic-conversation","snapshot_token":"`+token+`","content":"synthetic-content"}`)); got != "busy" {
+			t.Fatalf("prepare while admission in flight = %s", got)
+		}
+		now = now.Add(preparedRcsTicketTTL)
+	}()
 	select {
 	case got := <-result:
 		if got != "rejected" {
@@ -676,7 +676,7 @@ func decodeSendCode(t *testing.T, result string) string {
 		Code string `json:"code"`
 	}
 	if err := json.Unmarshal([]byte(result), &decoded); err != nil {
-		t.Fatal(err)
+		t.Error(err)
 	}
 	return decoded.Code
 }

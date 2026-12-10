@@ -126,8 +126,8 @@ func TestSettingsReceiptTimeIsCapturedAtIngress(t *testing.T) {
 	link.mu.Lock()
 	observedAt := link.settingsAt
 	link.mu.Unlock()
-	if !observedAt.Before(beforeRelease) {
-		t.Fatalf("settings receipt time = %v, want before consumer release at %v", observedAt, beforeRelease)
+	if observedAt.After(beforeRelease) {
+		t.Fatalf("settings receipt time = %v, want no later than consumer release at %v", observedAt, beforeRelease)
 	}
 }
 

@@ -51,27 +51,29 @@ func TestTerminalIngressPersistsBeforeCloseReturns(t *testing.T) {
 	link := openTestLink(t, nil, host)
 	setSafetyState(link, stateLinked, linkedSafetyAuth())
 
-	link.persistMu.Lock()
-	link.mu.Lock()
-	owner := link.generation
-	link.mu.Unlock()
-	link.queueEventFor(owner, &events.AccountChange{})
-	awaitSafety(t, "terminal completion", func() bool {
-		link.mu.Lock()
-		defer link.mu.Unlock()
-		return link.pendingCompletion != nil
-	})
 	closed := make(chan struct{})
-	go func() {
-		link.Close()
-		close(closed)
-	}()
-	awaitSafety(t, "Close state fence", func() bool {
+	func() {
+		link.persistMu.Lock()
+		defer link.persistMu.Unlock()
 		link.mu.Lock()
-		defer link.mu.Unlock()
-		return link.closed
-	})
-	link.persistMu.Unlock()
+		owner := link.generation
+		link.mu.Unlock()
+		link.queueEventFor(owner, &events.AccountChange{})
+		awaitSafety(t, "terminal completion", func() bool {
+			link.mu.Lock()
+			defer link.mu.Unlock()
+			return link.pendingCompletion != nil
+		})
+		go func() {
+			link.Close()
+			close(closed)
+		}()
+		awaitSafety(t, "Close state fence", func() bool {
+			link.mu.Lock()
+			defer link.mu.Unlock()
+			return link.closed
+		})
+	}()
 	select {
 	case <-closed:
 	case <-time.After(5 * time.Second):
@@ -116,25 +118,27 @@ func TestConfigSignOutPersistsBeforeCloseReturns(t *testing.T) {
 			link := openTestLink(t, nil, host)
 			setSafetyState(link, stateLinked, auth)
 
-			link.persistMu.Lock()
 			runDone := make(chan error, 1)
-			go func() { runDone <- link.Run() }()
-			awaitSafety(t, "in-memory sign-out", func() bool {
-				link.mu.Lock()
-				defer link.mu.Unlock()
-				return link.state == stateSignedOut && link.auth.Browser == nil
-			})
 			closed := make(chan struct{})
-			go func() {
-				link.Close()
-				close(closed)
+			func() {
+				link.persistMu.Lock()
+				defer link.persistMu.Unlock()
+				go func() { runDone <- link.Run() }()
+				awaitSafety(t, "in-memory sign-out", func() bool {
+					link.mu.Lock()
+					defer link.mu.Unlock()
+					return link.state == stateSignedOut && link.auth.Browser == nil
+				})
+				go func() {
+					link.Close()
+					close(closed)
+				}()
+				awaitSafety(t, "Close state fence", func() bool {
+					link.mu.Lock()
+					defer link.mu.Unlock()
+					return link.closed
+				})
 			}()
-			awaitSafety(t, "Close state fence", func() bool {
-				link.mu.Lock()
-				defer link.mu.Unlock()
-				return link.closed
-			})
-			link.persistMu.Unlock()
 			if err := awaitSafetyResult(t, runDone, "Run after config sign-out"); err == nil {
 				t.Fatal("Run accepted a terminal config response")
 			}
@@ -168,25 +172,27 @@ func TestUnlinkPersistsBeforeCloseReturns(t *testing.T) {
 	link := openTestLink(t, nil, host)
 	setSafetyState(link, stateLinked, libgm.NewAuthData())
 
-	link.persistMu.Lock()
 	unlinked := make(chan error, 1)
-	go func() { unlinked <- link.Unlink() }()
-	awaitSafety(t, "in-memory unlink", func() bool {
-		link.mu.Lock()
-		defer link.mu.Unlock()
-		return link.state == stateUnlinked && link.auth.Browser == nil
-	})
 	closed := make(chan struct{})
-	go func() {
-		link.Close()
-		close(closed)
+	func() {
+		link.persistMu.Lock()
+		defer link.persistMu.Unlock()
+		go func() { unlinked <- link.Unlink() }()
+		awaitSafety(t, "in-memory unlink", func() bool {
+			link.mu.Lock()
+			defer link.mu.Unlock()
+			return link.state == stateUnlinked && link.auth.Browser == nil
+		})
+		go func() {
+			link.Close()
+			close(closed)
+		}()
+		awaitSafety(t, "Close state fence", func() bool {
+			link.mu.Lock()
+			defer link.mu.Unlock()
+			return link.closed
+		})
 	}()
-	awaitSafety(t, "Close state fence", func() bool {
-		link.mu.Lock()
-		defer link.mu.Unlock()
-		return link.closed
-	})
-	link.persistMu.Unlock()
 	if err := awaitSafetyResult(t, unlinked, "Unlink after Close"); err != errLinkClosed {
 		t.Fatalf("Unlink error = %v, want %v", err, errLinkClosed)
 	}
@@ -310,6 +316,8 @@ func TestClosedTerminalPersistenceFailureReachesOwningRun(t *testing.T) {
 	fixture.configure(func(knobs *fixtureKnobs) { knobs.configEmail = fixtureSourceID })
 	host := newTerminalPersistFailureHost()
 	link := openTestLink(t, nil, host)
+	releasePersist := sync.OnceFunc(func() { close(host.releasePersist) })
+	defer releasePersist()
 	setSafetyState(link, stateLinked, auth)
 	runDone := startSafetyRun(t, link)
 
@@ -343,7 +351,7 @@ func TestClosedTerminalPersistenceFailureReachesOwningRun(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("owning Run did not wait for terminal completion")
 	}
-	close(host.releasePersist)
+	releasePersist()
 	if err := awaitSafetyResult(t, runDone, "Run after closed terminal persistence failure"); err != errPersistFailed {
 		t.Fatalf("Run result = %v, want %v", err, errPersistFailed)
 	}

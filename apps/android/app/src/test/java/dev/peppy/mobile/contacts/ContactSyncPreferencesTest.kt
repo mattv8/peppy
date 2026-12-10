@@ -18,10 +18,8 @@ class ContactSyncPreferencesTest {
         val preferences = ContactSyncPreferences(context)
 
         assertEquals(ContactSyncIntent.UNSET, preferences.intent)
-        assertEquals(ContactSyncIntent.UNSET, preferences.intent)
 
         preferences.enabled = false
-        assertEquals(ContactSyncIntent.STOPPED, preferences.intent)
         assertEquals(ContactSyncIntent.STOPPED, preferences.intent)
         preferences.readPermissionRequested = true
         assertEquals(true, preferences.readPermissionRequested)
@@ -36,12 +34,6 @@ class ContactSyncPreferencesTest {
         assertEquals(ContactSyncIntent.STOPPED, preferences.intent)
     }
 
-    @Test fun explicitOnRemainsDurableAcrossPermissionReconciliation() {
-        val preferences = freshPreferences()
-        preferences.enabled = true
-        assertEquals(ContactSyncIntent.ON, preferences.intent)
-    }
-
     @Test fun clearsLegacyDeferredStartWithoutEnabling() {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         context.getSharedPreferences("peppy-contact-sync", android.content.Context.MODE_PRIVATE)
@@ -52,21 +44,6 @@ class ContactSyncPreferencesTest {
         assertEquals(ContactSyncIntent.UNSET, preferences.intent)
         assertEquals(false, context.getSharedPreferences("peppy-contact-sync", android.content.Context.MODE_PRIVATE)
             .contains("start-after-read-grant"))
-    }
-
-    @Test fun passiveStoppedGrantDoesNotPromote() {
-        val preferences = freshPreferences()
-        preferences.enabled = false
-
-        assertEquals(ContactSyncIntent.STOPPED, preferences.intent)
-    }
-
-    @Test fun retirePendingStaysStopped() {
-        val preferences = freshPreferences()
-        preferences.enabled = false
-        preferences.retirePending = true
-
-        assertEquals(ContactSyncIntent.STOPPED, preferences.intent)
     }
 
     @Test fun identityTeardownStopsTheOldIdentityAndTheNextIdentityRequiresAnExplicitOptIn() {

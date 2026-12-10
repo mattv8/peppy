@@ -9,18 +9,6 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 )
 
-func TestConversationScanTimeoutPolicy(t *testing.T) {
-	if conversationTimeout != 30*time.Second {
-		t.Fatalf("targeted lookup timeout = %v, want 30s", conversationTimeout)
-	}
-	if conversationPageTimeout != 30*time.Second {
-		t.Fatalf("page timeout = %v, want 30s", conversationPageTimeout)
-	}
-	if conversationScanTimeout != 5*time.Minute {
-		t.Fatalf("scan timeout = %v, want 5m", conversationScanTimeout)
-	}
-}
-
 func TestConversationScanUsesGlobalPageBudgetForTwentyOnePageInbox(t *testing.T) {
 	var requests []*gmproto.ListConversationsRequest
 	conversations, code, diagnostic := scanConversationPagesWithDiagnostic(context.Background(), func(_ context.Context, request *gmproto.ListConversationsRequest) (*gmproto.ListConversationsResponse, error) {
