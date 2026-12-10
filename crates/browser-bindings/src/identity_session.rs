@@ -101,10 +101,6 @@ struct Rotate {
     passphrase: SecretString,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Empty {}
-
 impl BrowserCore {
     pub(super) fn identity_command(
         &mut self,
@@ -207,6 +203,7 @@ impl BrowserCore {
         identity: &mut peppy_hosted_client::newenrollment::NativeEnrollmentIdentity,
         passphrase: Option<String>,
     ) -> Result<Value, Failure> {
+        let passphrase = passphrase.map(Zeroizing::new);
         let origin = self.trusted_origin.as_deref().ok_or_else(invalid)?;
         if self.client.is_some()
             || self.identity_session.is_some()
@@ -513,9 +510,7 @@ impl BrowserCore {
 }
 
 fn empty(raw: &RawValue) -> Result<(), Failure> {
-    serde_json::from_str::<Empty>(raw.get())
-        .map(|_| ())
-        .map_err(|_| invalid())
+    crate::parse::deserialize_empty_raw(raw)
 }
 
 fn open_client(

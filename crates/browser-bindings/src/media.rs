@@ -1,4 +1,5 @@
 use super::*;
+use crate::parse::json_result;
 use peppy_desktop_api::images::{
     MAX_IMAGE_SOURCE_BYTES, SharedImageError, is_previewable, preview_data_url, public_name,
     reencode_public,
@@ -148,21 +149,21 @@ impl BrowserCore {
     fn pending_downloads(&self) -> Result<Value, Failure> {
         let client = self.client()?;
         let drafts = client.compose_drafts().map_err(core)?;
+        let mut draft_by_attachment = HashMap::new();
+        for draft in &drafts {
+            for id in &draft.attachment_ids {
+                draft_by_attachment.entry(id).or_insert(&draft.draft_id);
+            }
+        }
         let downloads = client
             .pending_downloads()
             .map_err(core)?
             .into_iter()
             .map(|item| {
                 let attachment_id = item.attachment_id.to_string();
-                let draft_id = drafts
-                    .iter()
-                    .find(|draft| {
-                        draft
-                            .attachment_ids
-                            .iter()
-                            .any(|id| id.to_string() == attachment_id)
-                    })
-                    .map(|draft| draft.draft_id.to_string());
+                let draft_id = draft_by_attachment
+                    .get(&item.attachment_id)
+                    .map(|draft_id| draft_id.to_string());
                 let remote_object_id = item
                     .remote_object_id
                     .ok_or_else(|| core(CoreError::InvalidMedia))?;
@@ -574,10 +575,6 @@ fn image_failure(error: SharedImageError) -> Failure {
             "The image is too large for a public copy even after downscaling.",
         ),
     }
-}
-
-fn json_result(value: String) -> Result<Value, Failure> {
-    serde_json::from_str(&value).map_err(|_| core(CoreError::Database))
 }
 
 fn local_file_failure() -> Failure {

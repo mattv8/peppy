@@ -32,11 +32,19 @@ pub const TESTFLIGHT_JOIN_PREFIX: &str = "https://testflight.apple.com/join/";
 pub const MAX_TESTFLIGHT_CODE_BYTES: usize = 32;
 pub const MAX_PENDING_REQUESTS: u32 = 500;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BetaClaimRequest {
     #[serde(deserialize_with = "link_code")]
     pub code: String,
+}
+
+impl std::fmt::Debug for BetaClaimRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BetaClaimRequest")
+            .field("code", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -374,13 +382,24 @@ pub struct BetaDecisionRequest {
     pub email: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BetaMutationResponse {
     pub program: BetaProgramState,
     pub seats: Vec<BetaSeatEntry>,
     pub requests: Vec<BetaRequestEntry>,
     pub link_code: Option<String>,
+}
+
+impl std::fmt::Debug for BetaMutationResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BetaMutationResponse")
+            .field("program", &self.program)
+            .field("seats", &self.seats)
+            .field("requests", &self.requests)
+            .field("link_code", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

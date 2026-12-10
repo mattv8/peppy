@@ -167,6 +167,7 @@ impl NativeEnrollmentClient {
         vault_key_phrase: String,
         native_client: Arc<NativeClient>,
     ) -> Result<String, MobileBindingsError> {
+        let vault_key_phrase = zeroize::Zeroizing::new(vault_key_phrase);
         let prompt = self
             .owner_computer
             .lock()

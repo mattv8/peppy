@@ -23,6 +23,7 @@ use peppy_client_core::{
     NetworkConversationSource,
 };
 use serde::Serialize;
+use std::collections::{HashMap, hash_map::Entry};
 
 /// Longest conversation preview and reply excerpt, in characters.
 const PREVIEW_CHARS: usize = 160;
@@ -347,7 +348,7 @@ pub fn network_conversations(client: &Client) -> Result<Vec<ConversationView>, E
     if rows.is_empty() {
         return Ok(Vec::new());
     }
-    let accounts: std::collections::HashMap<(String, String), NetworkAccountView> = client
+    let accounts: HashMap<(String, String), NetworkAccountView> = client
         .network_accounts()?
         .into_iter()
         .map(|account| {
@@ -397,18 +398,26 @@ pub fn network_message_page(
     message_views(client, &rows)
 }
 
-/// Message views with each reply's target summary attached.
+/// Message views with each reply's target summary attached. A target that several replies
+/// quote is read once per page.
 fn message_views(client: &Client, rows: &[NetworkMessageView]) -> Result<Vec<MessageView>, Error> {
-    rows.iter()
-        .map(|row| {
-            let mut view = network_message_view(row);
-            if let Some(remote_id) = &row.reply_to_remote_id {
-                let target = client.network_reply_target(row.conversation_id, remote_id)?;
-                view.reply_to = Some(network_reply_view(&target));
-            }
-            Ok(view)
-        })
-        .collect()
+    let mut targets: HashMap<(ConversationId, &str), NetworkReplyTarget> = HashMap::new();
+    let mut views = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut view = network_message_view(row);
+        if let Some(remote_id) = row.reply_to_remote_id.as_deref() {
+            let target = match targets.entry((row.conversation_id, remote_id)) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let target = client.network_reply_target(row.conversation_id, remote_id)?;
+                    entry.insert(target)
+                }
+            };
+            view.reply_to = Some(network_reply_view(target));
+        }
+        views.push(view);
+    }
+    Ok(views)
 }
 
 /// A message window of a network conversation. Carrier conversations come back empty; the

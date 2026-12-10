@@ -9,10 +9,27 @@ use super::{
     NativeAttachmentUseState, NativePendingAttachmentRetentionOperation,
 };
 use peppy_hosted_api::attachments::{
-    ATTACHMENT_RETENTION_PROTOCOL_HEADER, ATTACHMENT_RETENTION_PROTOCOL_VERSION, AttachmentUseKind,
+    ATTACHMENT_RETENTION_PROTOCOL_HEADER, ATTACHMENT_RETENTION_PROTOCOL_VERSION,
+    AttachmentStorageStatusResponse, AttachmentUseKind, AttachmentUseState,
     RegisterAttachmentUseRequest, ReleaseAttachmentUseRequest, RetentionCapabilityRequest,
+    StorageCleanupState, StorageCleanupUnavailableReason,
 };
 use peppy_hosted_client::attachment_retention as codec;
+use peppy_hosted_client::attachment_retention::{
+    AttachmentRetentionErrorClassification, DeviceRetentionAvailability,
+};
+
+/// Generates a private, total mapping between two enums whose variant names match.
+macro_rules! map_variants {
+    ($name:ident($value:ident: $from:ident) -> $to:ident { $($variant:ident),+ $(,)? }) => {
+        fn $name($value: $from) -> $to {
+            match $value {
+                $($from::$variant => $to::$variant,)+
+            }
+        }
+    };
+}
+pub(crate) use map_variants;
 
 #[uniffi::export]
 pub fn attachment_retention_response_max_bytes() -> u64 {
@@ -153,14 +170,7 @@ pub fn parse_attachment_retention_response(
         attachment_id: response.attachment_id.to_string(),
         device_id: response.device_id.to_string(),
         kind: native_attachment_use_kind(response.kind),
-        state: match response.state {
-            peppy_hosted_api::attachments::AttachmentUseState::Registered => {
-                NativeAttachmentUseState::Registered
-            }
-            peppy_hosted_api::attachments::AttachmentUseState::Released => {
-                NativeAttachmentUseState::Released
-            }
-        },
+        state: native_attachment_use_state(response.state),
     })
 }
 
@@ -178,14 +188,10 @@ pub fn classify_attachment_retention_error(
     status: u16,
     response_json: String,
 ) -> NativeAttachmentRetentionErrorClassification {
-    match codec::classify_attachment_retention_error(status, &response_json) {
-        codec::AttachmentRetentionErrorClassification::RemovedByStoragePolicy => {
-            NativeAttachmentRetentionErrorClassification::RemovedByStoragePolicy
-        }
-        codec::AttachmentRetentionErrorClassification::Other => {
-            NativeAttachmentRetentionErrorClassification::Other
-        }
-    }
+    native_attachment_retention_error_classification(codec::classify_attachment_retention_error(
+        status,
+        &response_json,
+    ))
 }
 
 #[uniffi::export]
@@ -193,38 +199,45 @@ pub fn classify_device_retention_availability(
     status: u16,
     response_json: String,
 ) -> NativeDeviceRetentionAvailability {
-    match codec::classify_device_retention_availability(status, &response_json) {
-        codec::DeviceRetentionAvailability::Unsupported => {
-            NativeDeviceRetentionAvailability::Unsupported
-        }
-        codec::DeviceRetentionAvailability::TemporarilyUnavailable => {
-            NativeDeviceRetentionAvailability::TemporarilyUnavailable
-        }
-        codec::DeviceRetentionAvailability::Other => NativeDeviceRetentionAvailability::Other,
-    }
+    native_device_retention_availability(codec::classify_device_retention_availability(
+        status,
+        &response_json,
+    ))
 }
 
 fn parse_uuid(value: &str) -> Result<uuid::Uuid, MobileBindingsError> {
     uuid::Uuid::parse_str(value).map_err(|_| MobileBindingsError::InvalidRequest)
 }
 
-fn attachment_use_kind(value: NativeAttachmentUseKind) -> AttachmentUseKind {
-    match value {
-        NativeAttachmentUseKind::MessageHistory => AttachmentUseKind::MessageHistory,
-        NativeAttachmentUseKind::PendingSend => AttachmentUseKind::PendingSend,
-        NativeAttachmentUseKind::ContactPhoto => AttachmentUseKind::ContactPhoto,
-        NativeAttachmentUseKind::RestoreCritical => AttachmentUseKind::RestoreCritical,
-    }
-}
+map_variants!(attachment_use_kind(value: NativeAttachmentUseKind) -> AttachmentUseKind {
+    MessageHistory,
+    PendingSend,
+    ContactPhoto,
+    RestoreCritical,
+});
 
-fn native_attachment_use_kind(value: AttachmentUseKind) -> NativeAttachmentUseKind {
-    match value {
-        AttachmentUseKind::MessageHistory => NativeAttachmentUseKind::MessageHistory,
-        AttachmentUseKind::PendingSend => NativeAttachmentUseKind::PendingSend,
-        AttachmentUseKind::ContactPhoto => NativeAttachmentUseKind::ContactPhoto,
-        AttachmentUseKind::RestoreCritical => NativeAttachmentUseKind::RestoreCritical,
-    }
-}
+map_variants!(native_attachment_use_kind(value: AttachmentUseKind) -> NativeAttachmentUseKind {
+    MessageHistory,
+    PendingSend,
+    ContactPhoto,
+    RestoreCritical,
+});
+
+map_variants!(native_attachment_use_state(value: AttachmentUseState) -> NativeAttachmentUseState {
+    Registered,
+    Released,
+});
+
+map_variants!(native_attachment_retention_error_classification(value: AttachmentRetentionErrorClassification) -> NativeAttachmentRetentionErrorClassification {
+    RemovedByStoragePolicy,
+    Other,
+});
+
+map_variants!(native_device_retention_availability(value: DeviceRetentionAvailability) -> NativeDeviceRetentionAvailability {
+    Unsupported,
+    TemporarilyUnavailable,
+    Other,
+});
 
 pub(crate) fn request_view(
     value: codec::AttachmentRetentionRequest,
@@ -243,9 +256,7 @@ pub(crate) fn request_view(
     }
 }
 
-fn status_view(
-    value: peppy_hosted_api::attachments::AttachmentStorageStatusResponse,
-) -> NativeAttachmentStorageStatus {
+fn status_view(value: AttachmentStorageStatusResponse) -> NativeAttachmentStorageStatus {
     NativeAttachmentStorageStatus {
         used_bytes: value.used_bytes,
         limit_bytes: value.limit_bytes,
@@ -260,38 +271,22 @@ fn status_view(
     }
 }
 
-fn native_cleanup_state(
-    value: peppy_hosted_api::attachments::StorageCleanupState,
-) -> NativeStorageCleanupState {
-    match value {
-        peppy_hosted_api::attachments::StorageCleanupState::Disabled => {
-            NativeStorageCleanupState::Disabled
-        }
-        peppy_hosted_api::attachments::StorageCleanupState::Blocked => {
-            NativeStorageCleanupState::Blocked
-        }
-        peppy_hosted_api::attachments::StorageCleanupState::Pending => {
-            NativeStorageCleanupState::Pending
-        }
-        peppy_hosted_api::attachments::StorageCleanupState::Available => {
-            NativeStorageCleanupState::Available
-        }
-    }
-}
+map_variants!(native_cleanup_state(value: StorageCleanupState) -> NativeStorageCleanupState {
+    Disabled,
+    Blocked,
+    Pending,
+    Available,
+});
 
-fn native_cleanup_unavailable_reason(
-    value: peppy_hosted_api::attachments::StorageCleanupUnavailableReason,
-) -> NativeStorageCleanupUnavailableReason {
-    match value {
-        peppy_hosted_api::attachments::StorageCleanupUnavailableReason::DeviceNotReady => NativeStorageCleanupUnavailableReason::DeviceNotReady,
-        peppy_hosted_api::attachments::StorageCleanupUnavailableReason::ReadOnly => NativeStorageCleanupUnavailableReason::ReadOnly,
-        peppy_hosted_api::attachments::StorageCleanupUnavailableReason::EntitlementUnavailable => NativeStorageCleanupUnavailableReason::EntitlementUnavailable,
-        peppy_hosted_api::attachments::StorageCleanupUnavailableReason::ProviderReconciliationPending => NativeStorageCleanupUnavailableReason::ProviderReconciliationPending,
-        peppy_hosted_api::attachments::StorageCleanupUnavailableReason::BillingMutationPending => NativeStorageCleanupUnavailableReason::BillingMutationPending,
-        peppy_hosted_api::attachments::StorageCleanupUnavailableReason::CleanupDisabled => NativeStorageCleanupUnavailableReason::CleanupDisabled,
-        peppy_hosted_api::attachments::StorageCleanupUnavailableReason::Unknown => NativeStorageCleanupUnavailableReason::Unknown,
-    }
-}
+map_variants!(native_cleanup_unavailable_reason(value: StorageCleanupUnavailableReason) -> NativeStorageCleanupUnavailableReason {
+    DeviceNotReady,
+    ReadOnly,
+    EntitlementUnavailable,
+    ProviderReconciliationPending,
+    BillingMutationPending,
+    CleanupDisabled,
+    Unknown,
+});
 
 fn codec_error(_: codec::AttachmentRetentionCodecError) -> MobileBindingsError {
     MobileBindingsError::InvalidRequest

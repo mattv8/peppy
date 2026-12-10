@@ -7,15 +7,13 @@ use peppy_hosted_api::connectors::{
 use std::{env, fs, path::Path};
 use ts_rs::TS;
 
+mod contract_export;
+
 fn exported_declaration<T: TS>() -> String {
     // Preserve the optional map keys emitted by ts-rs 10.
     #[allow(deprecated)]
     let config = ts_rs::Config::new().with_v11_hashmap();
-    let declaration = T::decl(&config);
-    let declaration = declaration
-        .strip_prefix("type ")
-        .expect("ts-rs connector declaration must begin with `type `");
-    format!("export type {declaration}")
+    contract_export::export_declaration(&T::decl(&config))
 }
 
 fn contracts() -> String {

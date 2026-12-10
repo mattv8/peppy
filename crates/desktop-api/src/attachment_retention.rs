@@ -184,28 +184,8 @@ pub fn attachment_use_response_dto(
         use_id: value.use_id.to_string(),
         attachment_id: value.attachment_id.to_string(),
         device_id: value.device_id.to_string(),
-        kind: match value.kind {
-            peppy_hosted_api::attachments::AttachmentUseKind::MessageHistory => {
-                AttachmentUseKindDto::MessageHistory
-            }
-            peppy_hosted_api::attachments::AttachmentUseKind::PendingSend => {
-                AttachmentUseKindDto::PendingSend
-            }
-            peppy_hosted_api::attachments::AttachmentUseKind::ContactPhoto => {
-                AttachmentUseKindDto::ContactPhoto
-            }
-            peppy_hosted_api::attachments::AttachmentUseKind::RestoreCritical => {
-                AttachmentUseKindDto::RestoreCritical
-            }
-        },
-        state: match value.state {
-            peppy_hosted_api::attachments::AttachmentUseState::Registered => {
-                AttachmentUseStateDto::Registered
-            }
-            peppy_hosted_api::attachments::AttachmentUseState::Released => {
-                AttachmentUseStateDto::Released
-            }
-        },
+        kind: value.kind.into(),
+        state: value.state.into(),
     }
 }
 
@@ -215,10 +195,7 @@ pub fn attachment_use_response(value: AttachmentUseResponseDto) -> Option<Attach
         attachment_id: value.attachment_id.parse::<AttachmentId>().ok()?,
         device_id: DeviceId(uuid::Uuid::parse_str(&value.device_id).ok()?),
         kind: value.kind.into(),
-        state: match value.state {
-            AttachmentUseStateDto::Registered => AttachmentUseState::Registered,
-            AttachmentUseStateDto::Released => AttachmentUseState::Released,
-        },
+        state: value.state.into(),
     })
 }
 
@@ -226,10 +203,7 @@ pub fn pending_attachment_use_operation_dto(
     value: PendingAttachmentUseOperation,
 ) -> PendingAttachmentUseOperationDto {
     PendingAttachmentUseOperationDto {
-        operation: match value.operation {
-            AttachmentUseOperationKind::Register => AttachmentUseOperationKindDto::Register,
-            AttachmentUseOperationKind::Release => AttachmentUseOperationKindDto::Release,
-        },
+        operation: value.operation.into(),
         use_id: value.use_id.to_string(),
         attachment_id: value.attachment_id.to_string(),
         device_id: value.device_id.to_string(),
@@ -255,10 +229,7 @@ pub fn attachment_upload_retention_dto(
     value: AttachmentUploadRetention,
 ) -> AttachmentUploadRetentionDto {
     AttachmentUploadRetentionDto {
-        retention_class: match value.retention_class {
-            AttachmentRetentionClass::Protected => AttachmentRetentionClassDto::Protected,
-            AttachmentRetentionClass::MessageMedia => AttachmentRetentionClassDto::MessageMedia,
-        },
+        retention_class: value.retention_class.into(),
         reference_tracking: value.reference_tracking,
     }
 }
@@ -281,12 +252,7 @@ pub fn attachment_retention_state_dto(
     value: AttachmentRetentionState,
 ) -> AttachmentRetentionStateDto {
     AttachmentRetentionStateDto {
-        remote: match value.remote {
-            RemoteAttachmentState::Available => RemoteAttachmentStateDto::Available,
-            RemoteAttachmentState::RemovedByStoragePolicy => {
-                RemoteAttachmentStateDto::RemovedByStoragePolicy
-            }
-        },
+        remote: value.remote.into(),
         local_available: value.local_available,
     }
 }
@@ -361,43 +327,95 @@ pub fn attachment_storage_status_dto(
         pack_bytes: value.pack_bytes,
         protected_bytes: value.protected_bytes,
         removed_bytes: value.removed_bytes,
-        cleanup_state: storage_cleanup_state_dto(value.cleanup_state),
-        cleanup_unavailable_reason: value
-            .cleanup_unavailable_reason
-            .map(storage_cleanup_unavailable_reason_dto),
+        cleanup_state: value.cleanup_state.into(),
+        cleanup_unavailable_reason: value.cleanup_unavailable_reason.map(Into::into),
     }
 }
 
-fn storage_cleanup_state_dto(value: StorageCleanupState) -> StorageCleanupStateDto {
-    match value {
-        StorageCleanupState::Disabled => StorageCleanupStateDto::Disabled,
-        StorageCleanupState::Blocked => StorageCleanupStateDto::Blocked,
-        StorageCleanupState::Pending => StorageCleanupStateDto::Pending,
-        StorageCleanupState::Available => StorageCleanupStateDto::Available,
+/// Every mapping from a domain enum to its wire DTO. Each is an exhaustive match, so a new
+/// variant on either side is a compile error here rather than a silent wire-level gap.
+impl From<peppy_hosted_api::attachments::AttachmentUseKind> for AttachmentUseKindDto {
+    fn from(value: peppy_hosted_api::attachments::AttachmentUseKind) -> Self {
+        use peppy_hosted_api::attachments::AttachmentUseKind as Kind;
+        match value {
+            Kind::MessageHistory => Self::MessageHistory,
+            Kind::PendingSend => Self::PendingSend,
+            Kind::ContactPhoto => Self::ContactPhoto,
+            Kind::RestoreCritical => Self::RestoreCritical,
+        }
     }
 }
 
-fn storage_cleanup_unavailable_reason_dto(
-    value: StorageCleanupUnavailableReason,
-) -> StorageCleanupUnavailableReasonDto {
-    match value {
-        StorageCleanupUnavailableReason::DeviceNotReady => {
-            StorageCleanupUnavailableReasonDto::DeviceNotReady
+impl From<peppy_hosted_api::attachments::AttachmentUseState> for AttachmentUseStateDto {
+    fn from(value: peppy_hosted_api::attachments::AttachmentUseState) -> Self {
+        use peppy_hosted_api::attachments::AttachmentUseState as State;
+        match value {
+            State::Registered => Self::Registered,
+            State::Released => Self::Released,
         }
-        StorageCleanupUnavailableReason::ReadOnly => StorageCleanupUnavailableReasonDto::ReadOnly,
-        StorageCleanupUnavailableReason::EntitlementUnavailable => {
-            StorageCleanupUnavailableReasonDto::EntitlementUnavailable
+    }
+}
+
+impl From<AttachmentUseStateDto> for AttachmentUseState {
+    fn from(value: AttachmentUseStateDto) -> Self {
+        match value {
+            AttachmentUseStateDto::Registered => Self::Registered,
+            AttachmentUseStateDto::Released => Self::Released,
         }
-        StorageCleanupUnavailableReason::ProviderReconciliationPending => {
-            StorageCleanupUnavailableReasonDto::ProviderReconciliationPending
+    }
+}
+
+impl From<AttachmentUseOperationKind> for AttachmentUseOperationKindDto {
+    fn from(value: AttachmentUseOperationKind) -> Self {
+        match value {
+            AttachmentUseOperationKind::Register => Self::Register,
+            AttachmentUseOperationKind::Release => Self::Release,
         }
-        StorageCleanupUnavailableReason::BillingMutationPending => {
-            StorageCleanupUnavailableReasonDto::BillingMutationPending
+    }
+}
+
+impl From<AttachmentRetentionClass> for AttachmentRetentionClassDto {
+    fn from(value: AttachmentRetentionClass) -> Self {
+        match value {
+            AttachmentRetentionClass::Protected => Self::Protected,
+            AttachmentRetentionClass::MessageMedia => Self::MessageMedia,
         }
-        StorageCleanupUnavailableReason::CleanupDisabled => {
-            StorageCleanupUnavailableReasonDto::CleanupDisabled
+    }
+}
+
+impl From<RemoteAttachmentState> for RemoteAttachmentStateDto {
+    fn from(value: RemoteAttachmentState) -> Self {
+        match value {
+            RemoteAttachmentState::Available => Self::Available,
+            RemoteAttachmentState::RemovedByStoragePolicy => Self::RemovedByStoragePolicy,
         }
-        StorageCleanupUnavailableReason::Unknown => StorageCleanupUnavailableReasonDto::Unknown,
+    }
+}
+
+impl From<StorageCleanupState> for StorageCleanupStateDto {
+    fn from(value: StorageCleanupState) -> Self {
+        match value {
+            StorageCleanupState::Disabled => Self::Disabled,
+            StorageCleanupState::Blocked => Self::Blocked,
+            StorageCleanupState::Pending => Self::Pending,
+            StorageCleanupState::Available => Self::Available,
+        }
+    }
+}
+
+impl From<StorageCleanupUnavailableReason> for StorageCleanupUnavailableReasonDto {
+    fn from(value: StorageCleanupUnavailableReason) -> Self {
+        match value {
+            StorageCleanupUnavailableReason::DeviceNotReady => Self::DeviceNotReady,
+            StorageCleanupUnavailableReason::ReadOnly => Self::ReadOnly,
+            StorageCleanupUnavailableReason::EntitlementUnavailable => Self::EntitlementUnavailable,
+            StorageCleanupUnavailableReason::ProviderReconciliationPending => {
+                Self::ProviderReconciliationPending
+            }
+            StorageCleanupUnavailableReason::BillingMutationPending => Self::BillingMutationPending,
+            StorageCleanupUnavailableReason::CleanupDisabled => Self::CleanupDisabled,
+            StorageCleanupUnavailableReason::Unknown => Self::Unknown,
+        }
     }
 }
 
