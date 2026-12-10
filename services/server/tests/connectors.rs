@@ -371,7 +371,7 @@ async fn build_test_router(pool: PgPool, worker: Option<&FakeWorker>) -> Router 
         database_url: String::new(),
         release_identity: "connector-test".into(),
         s3: None,
-        public_api_url: None,
+        public_api_url: Some("https://peppy.example".parse().unwrap()),
         vault_attachment_quota_bytes: 1,
         trusted_proxy_cidrs: vec![],
         replay_retention: Duration::from_secs(1),
