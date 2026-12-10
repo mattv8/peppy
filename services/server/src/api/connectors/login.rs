@@ -6,7 +6,7 @@
 use std::{
     collections::HashMap,
     net::IpAddr,
-    sync::{Mutex, MutexGuard, OnceLock},
+    sync::{Arc, Mutex, MutexGuard},
     time::Instant,
 };
 
@@ -132,11 +132,10 @@ async fn enabled_device(state: &ApiState, principal: &Principal) -> ApiResult<Uu
 
 /// Limits starts and inputs separately, per device and per resolved address.
 pub(super) fn admit_login_attempt(
-    limiter: &'static OnceLock<Mutex<LiveRateLimiter>>,
+    limiter: &Mutex<LiveRateLimiter>,
     device: Uuid,
     peer: Option<IpAddr>,
 ) -> ApiResult<()> {
-    let limiter = limiter.get_or_init(|| Mutex::new(LiveRateLimiter::with_limit(LOGIN_RATE_LIMIT)));
     if lock(limiter).allow(DeviceId(device), peer) {
         Ok(())
     } else {
@@ -147,19 +146,30 @@ pub(super) fn admit_login_attempt(
     }
 }
 
-static START_LIMITER: OnceLock<Mutex<LiveRateLimiter>> = OnceLock::new();
-static INPUT_LIMITER: OnceLock<Mutex<LiveRateLimiter>> = OnceLock::new();
+#[derive(Clone)]
+pub(in crate::api) struct ConnectorLoginState {
+    start_limiter: Arc<Mutex<LiveRateLimiter>>,
+    input_limiter: Arc<Mutex<LiveRateLimiter>>,
+    steps_polls: Arc<Mutex<HashMap<Uuid, usize>>>,
+}
+
+impl ConnectorLoginState {
+    pub(in crate::api) fn new() -> Self {
+        Self {
+            start_limiter: Arc::new(Mutex::new(LiveRateLimiter::with_limit(LOGIN_RATE_LIMIT))),
+            input_limiter: Arc::new(Mutex::new(LiveRateLimiter::with_limit(LOGIN_RATE_LIMIT))),
+            steps_polls: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+}
 
 /// Counts open `steps` long polls per vault. The slot is released on drop.
-struct PollSlot(Uuid);
-
-static STEPS_POLLS: OnceLock<Mutex<HashMap<Uuid, usize>>> = OnceLock::new();
+struct PollSlot(Arc<Mutex<HashMap<Uuid, usize>>>, Uuid);
 
 impl PollSlot {
-    fn acquire(vault: Uuid) -> ApiResult<Self> {
-        let polls = STEPS_POLLS.get_or_init(|| Mutex::new(HashMap::new()));
-        let mut polls = lock(polls);
-        let open = polls.entry(vault).or_insert(0);
+    fn acquire(polls: &Arc<Mutex<HashMap<Uuid, usize>>>, vault: Uuid) -> ApiResult<Self> {
+        let mut counts = lock(polls);
+        let open = counts.entry(vault).or_insert(0);
         if *open >= STEPS_POLLS_PER_VAULT {
             return Err(ApiError(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -167,18 +177,17 @@ impl PollSlot {
             ));
         }
         *open += 1;
-        Ok(Self(vault))
+        Ok(Self(Arc::clone(polls), vault))
     }
 }
 
 impl Drop for PollSlot {
     fn drop(&mut self) {
-        let polls = STEPS_POLLS.get_or_init(|| Mutex::new(HashMap::new()));
-        let mut polls = lock(polls);
-        if let Some(open) = polls.get_mut(&self.0) {
+        let mut polls = lock(&self.0);
+        if let Some(open) = polls.get_mut(&self.1) {
             *open = open.saturating_sub(1);
             if *open == 0 {
-                polls.remove(&self.0);
+                polls.remove(&self.1);
             }
         }
     }
@@ -197,7 +206,7 @@ async fn start(
     Json(body): Json<LoginStartRequest>,
 ) -> ApiResult<Json<LoginStartResponse>> {
     let context = connector_context(&state, &headers, Operation::Publish).await?;
-    admit_login_attempt(&START_LIMITER, context.device, peer)?;
+    admit_login_attempt(&state.connector_login.start_limiter, context.device, peer)?;
     let response: ConnectorWorkerLoginStartResponse = context
         .worker
         .post(
@@ -224,7 +233,7 @@ async fn input(
     Json(body): Json<LoginInputRequest>,
 ) -> ApiResult<StatusCode> {
     let context = connector_context(&state, &headers, Operation::Publish).await?;
-    admit_login_attempt(&INPUT_LIMITER, context.device, peer)?;
+    admit_login_attempt(&state.connector_login.input_limiter, context.device, peer)?;
     context
         .worker
         .post_no_content(
@@ -276,7 +285,7 @@ async fn steps(
     Query(query): Query<StepsQuery>,
 ) -> ApiResult<Json<LoginSteps>> {
     let context = connector_context(&state, &headers, Operation::Read).await?;
-    let _slot = PollSlot::acquire(context.vault)?;
+    let _slot = PollSlot::acquire(&state.connector_login.steps_polls, context.vault)?;
     let response: ConnectorWorkerLoginStepsResponse = context
         .worker
         .post(
@@ -293,4 +302,24 @@ async fn steps(
     Ok(Json(LoginSteps {
         steps: response.steps,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_slots_are_isolated_and_released_on_drop() {
+        let first = ConnectorLoginState::new();
+        let second = ConnectorLoginState::new();
+        let vault = Uuid::new_v4();
+        let slot = PollSlot::acquire(&first.steps_polls, vault).unwrap();
+        let other = PollSlot::acquire(&first.steps_polls, vault).unwrap();
+        assert!(PollSlot::acquire(&first.steps_polls, vault).is_err());
+        assert!(PollSlot::acquire(&second.steps_polls, vault).is_ok());
+        drop(slot);
+        assert!(PollSlot::acquire(&first.steps_polls, vault).is_ok());
+        drop(other);
+        assert!(lock(&first.steps_polls).is_empty());
+    }
 }

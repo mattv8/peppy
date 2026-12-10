@@ -3,8 +3,9 @@
 
 mod accounts;
 mod device;
-mod login;
+pub(super) mod login;
 mod worker;
+pub(in crate::api) mod worker_enrollment;
 
 pub(super) use device::spawn_cleanup_maintenance;
 pub(crate) use worker::ConnectorWorkerClient;

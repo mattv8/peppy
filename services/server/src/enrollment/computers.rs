@@ -640,7 +640,9 @@ async fn revalidate_owner(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     owner: &Owner,
 ) -> Result<(), Error> {
-    let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM device_credentials c JOIN devices d ON d.vault_id=c.vault_id AND d.device_id=c.device_id WHERE c.token_digest=$1 AND c.vault_id=$2 AND c.device_id=$3 AND c.revoked_at IS NULL AND d.revoked_at IS NULL AND d.role='owner')").bind(&owner.token_digest).bind(owner.vault_id).bind(owner.device_id).fetch_one(&mut **tx).await.map_err(database)?;
+    let valid = super::common::owner_is_valid(tx, owner)
+        .await
+        .map_err(database)?;
     valid.then_some(()).ok_or(unauthorized("owner_required"))
 }
 
@@ -865,17 +867,7 @@ fn claim_digest(value: &str) -> Result<[u8; 32], Error> {
     Ok(Sha256::digest(token).into())
 }
 fn hex_digest(value: &str) -> Result<[u8; 32], Error> {
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-    {
-        return Err(bad("invalid_credential_digest"));
-    }
-    hex::decode(value)
-        .ok()
-        .and_then(|v| v.try_into().ok())
-        .ok_or(bad("invalid_credential_digest"))
+    super::common::hex_digest(value).ok_or(bad("invalid_credential_digest"))
 }
 fn decode<const N: usize>(value: &str, code: &'static str) -> Result<[u8; N], Error> {
     URL_SAFE_NO_PAD

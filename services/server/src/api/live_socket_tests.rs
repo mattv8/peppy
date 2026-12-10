@@ -2657,10 +2657,12 @@ async fn commit_forwarded_after_scaled_lease_expiry_is_inert_and_rejected() {
             &principal,
             identity,
             false,
-            OperationDeadline::after(Duration::from_secs(1)),
-            None,
-            &mut readiness,
-            &mut shutdown,
+            TicketRevalidationSignals {
+                deadline: OperationDeadline::after(Duration::from_secs(1)),
+                cancellation: None,
+                readiness: &mut readiness,
+                shutdown: &mut shutdown,
+            },
         )
         .await,
         LiveRevalidation::Unauthorized
