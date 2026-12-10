@@ -27,7 +27,7 @@ export function ChangeBadge({ id, action, state }: { id: string; action: MemberC
   const text = state === "settling" ? peppyCopy.group_member_change_settling : memberChangeBadge(action, state);
   const spinning = state === "sending" || state === "settling";
   return <span id={id} className="group-member-change-badge" data-member-change-state={state}>
-    <Icon size={12} aria-hidden className={spinning ? "group-member-change-spinner" : undefined} />
+    <Icon size={12} aria-hidden className={spinning ? "group-member-change-spinner" : undefined} data-motion={spinning ? "live" : undefined} />
     <span>{text}</span>
   </span>;
 }

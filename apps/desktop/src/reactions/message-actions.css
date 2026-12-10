@@ -75,5 +75,5 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .message-action-spinner { animation: none; border-top-color: var(--peppy-border-strong); }
+  .message-action-spinner { animation-duration: var(--peppy-motion-live-spin, 1600ms); }
 }

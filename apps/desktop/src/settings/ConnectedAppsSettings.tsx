@@ -265,7 +265,7 @@ function ConnectedAppsSession({ configuredOrigin, hosted = false, locked, server
         </button>
         <span className="settings-heading-end" />
         <button id="connected-apps-refresh" ref={refreshButton} type="button" className="info-button" aria-label="Refresh connected apps" aria-disabled={refreshing || undefined} onClick={() => { if (!refreshing) { setPollsExhausted(false); void loadStatus(owner).catch(reportRefreshError); } }}>
-          <RefreshCw size={14} aria-hidden className={refreshing ? "connected-apps-spinning" : undefined} />
+          <RefreshCw size={14} aria-hidden className={refreshing ? "connected-apps-spinning" : undefined} data-motion={refreshing ? "live" : undefined} />
         </button>
       </div>
       <p id="connected-apps-intro">{intro}</p>

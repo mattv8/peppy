@@ -51,7 +51,7 @@ function firstEnabledOption(options: GatewayPickerOption[]) {
 function statusIcon(availability: GatewayAvailability | undefined): ReactNode {
   if (availability === "connected") return <Check aria-hidden size={12} />;
   if (availability === "delayed") return <Clock aria-hidden size={12} />;
-  if (availability === "setting_up") return <Loader2 className="busy-indicator-icon" aria-hidden size={12} />;
+  if (availability === "setting_up") return <Loader2 className="busy-indicator-icon" data-motion="live" aria-hidden size={12} />;
   if (availability === "unknown" || availability === "capabilities_unknown") return <Radio aria-hidden size={12} />;
   if (availability && availability !== "offline") return <TriangleAlert aria-hidden size={12} />;
   return null;

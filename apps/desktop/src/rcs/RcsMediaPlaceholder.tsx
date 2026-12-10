@@ -39,7 +39,7 @@ export function RcsRetryControls({ messageId, attachment, attachmentIndex }: Rcs
       aria-label={requested ? undefined : peppyCopy.rcs_media_retry_label.replace("{name}", attachment.name)}
       onClick={retry}
     >
-      {requested ? <Loader2 size={14} aria-hidden="true" className="tile-action-spinner" /> : <RotateCw size={14} aria-hidden="true" />}
+      {requested ? <Loader2 size={14} aria-hidden="true" className="tile-action-spinner" data-motion="live" /> : <RotateCw size={14} aria-hidden="true" />}
       {requested ? peppyCopy.rcs_media_retry_requested : requestState === "retry-again" ? peppyCopy.rcs_media_retry_again : peppyCopy.rcs_media_retry}
     </button>}
     {requested && <span className="sr-only" role="status">{peppyCopy.rcs_media_retry_requested}</span>}
@@ -66,7 +66,7 @@ export function RcsMediaFileRow({ messageId, attachment, attachmentIndex, size }
   const visual = attachment.mediaType.startsWith("image/") || attachment.mediaType.startsWith("video/");
   const Icon = state === "downloading" ? Loader2 : visual ? ImageOff : FileText;
   return <div id={`rcs-media-placeholder-${attachment.id}`} className="file-card rcs-media-placeholder" data-attachment-id={attachment.id} data-rcs-media-state={state} data-rcs-media-direction="incoming" aria-busy={state === "downloading" || undefined}>
-    <Icon size={16} aria-hidden="true" className={state === "downloading" ? "tile-loading-icon" : undefined} />
+    <Icon size={16} aria-hidden="true" className={state === "downloading" ? "tile-loading-icon" : undefined} data-motion={state === "downloading" ? "live" : undefined} />
     <span><bdi>{attachment.name}</bdi></span>
     {size && <small>{size}</small>}
     <p id={`rcs-media-status-${attachment.id}`} data-rcs-media-status>

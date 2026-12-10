@@ -664,6 +664,12 @@ mark { background: var(--peppy-warning-surface); color: var(--peppy-text-primary
   border-radius: 50%;
   animation: busy-indicator-spin 900ms linear infinite;
 }
+@media (prefers-reduced-motion: reduce) {
+  .history-load-indicator::before { animation-duration: var(--peppy-motion-live-spin, 1600ms); }
+}
+@media (forced-colors: active) {
+  .history-load-indicator::before { border-color: CanvasText; border-top-color: Canvas; }
+}
 .history-load-error {
   display: flex;
   flex-wrap: wrap;
@@ -969,8 +975,17 @@ button.message-reply-context:focus-visible { outline: 2px solid var(--peppy-focu
 .typing-dots i:nth-child(2) { animation-delay: 160ms; }
 .typing-dots i:nth-child(3) { animation-delay: 320ms; }
 @keyframes typing-dot { 0%, 100% { opacity: .35; } 50% { opacity: 1; } }
+@keyframes typing-dot-reduced { 0%, 100% { opacity: .45; } 50% { opacity: .9; } }
 #typing-indicator-label { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-@media (prefers-reduced-motion: reduce) { .typing-dots i { animation: none; opacity: .7; } }
+@media (prefers-reduced-motion: reduce) {
+  .typing-dots i { animation: typing-dot-reduced 2400ms ease-in-out infinite backwards; opacity: .7; }
+  .typing-dots i:nth-child(2) { animation-delay: 320ms; }
+  .typing-dots i:nth-child(3) { animation-delay: 640ms; }
+}
+@media (prefers-reduced-motion: reduce) and (forced-colors: active),
+       (prefers-reduced-motion: reduce) and (prefers-contrast: more) {
+  .typing-dots i { animation: none; opacity: 1; }
+}
 @media (forced-colors: active) { .typing-dots i { background: CanvasText; } }
 .header-copy-details small {
   color: var(--peppy-text-secondary);
@@ -1802,7 +1817,7 @@ button.message-reply-context:focus-visible { outline: 2px solid var(--peppy-focu
 .group-member-change-badge[data-member-change-state="unknown"] { border: 1px dotted var(--peppy-warning); }
 .group-member-change-spinner { animation: group-member-spin 1s linear infinite; }
 @keyframes group-member-spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .group-member-change-spinner { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .group-member-change-spinner { animation-duration: var(--peppy-motion-live-spin, 1600ms); } }
 .group-member-remove { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; box-sizing: border-box; width: 28px; height: 28px; padding: 0; border: 0; border-radius: var(--peppy-control-radius); background: transparent; color: var(--peppy-text-secondary); }
 .group-member-remove:hover { background: var(--peppy-surface-hover); }
 .group-member-remove:focus-visible { outline: 2px solid var(--peppy-focus); outline-offset: 1px; }

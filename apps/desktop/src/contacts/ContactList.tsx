@@ -260,7 +260,7 @@ export function ContactList({
         ))}
         {loadingMore && (
           <li id="contacts-list-more" data-more-state="loading">
-            <Loader2 className="busy-indicator-icon" size={14} aria-hidden />
+            <Loader2 className="busy-indicator-icon" data-motion="live" size={14} aria-hidden />
             <span>Loading more contacts…</span>
           </li>
         )}

@@ -25,7 +25,7 @@ export const TypingRow = memo(function TypingRow({ scope, label, typers, showSen
 
 function TypingBubble({ label, tinted, toneSeed, toneOverrides }: { label: string; tinted: boolean; toneSeed?: string; toneOverrides: ToneOverrides }) {
   return <article id="typing-indicator-bubble" className="message-bubble other" data-peppy-tone={tinted || undefined} data-typing-bubble style={toneSeed ? toneStyle(toneSeed, toneOverrides) : undefined} title={label}>
-    <span id="typing-indicator-dots" className="typing-dots"><i /><i /><i /></span>
+    <span id="typing-indicator-dots" className="typing-dots" data-motion="live"><i /><i /><i /></span>
   </article>;
 }
 

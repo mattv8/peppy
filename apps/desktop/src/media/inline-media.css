@@ -41,7 +41,9 @@ audio[data-media-kind="audio"] { width: min(100%, 420px); }
 
 @media (prefers-reduced-motion: reduce) {
   [data-media-kind="video"] > .media-play-trigger { transition: none; }
-  [data-media-kind="video"] > .media-play-trigger[aria-busy="true"]::before, [data-media-kind="video"] > .media-play-trigger[aria-busy="true"]::after { animation: none; }
+  /* Required: the busy video trigger carries data-motion="live" for its ::after spinner, so keep the ::before shimmer off explicitly. */
+  [data-media-kind="video"] > .media-play-trigger[aria-busy="true"]::before { animation: none; }
+  [data-media-kind="video"] > .media-play-trigger[aria-busy="true"]::after { animation-duration: var(--peppy-motion-live-spin, 1600ms); }
   [data-media-kind="video"] > .media-play-trigger:active::before { scale: 1; }
 }
 
@@ -49,6 +51,7 @@ audio[data-media-kind="audio"] { width: min(100%, 420px); }
   [data-inline-media][data-media-kind="video"]:not([data-attachment-storage-removed]) { background: Canvas; color: CanvasText; outline-color: CanvasText; }
   [data-media-kind="video"] > .media-play-trigger::before { background: ButtonFace; border: 1px solid ButtonText; box-shadow: none; }
   [data-media-kind="video"] > .media-play-trigger::after { border-left-color: ButtonText; }
+  [data-media-kind="video"] > .media-play-trigger[aria-busy="true"]::after { border-color: ButtonText; border-right-color: ButtonFace; }
   [data-media-kind="video"] > .media-play-trigger:focus-visible, video[data-inline-media][data-media-kind="video"]:focus-visible { outline-color: Highlight; }
   [data-inline-media][data-media-kind="video"] > [data-media-duration], [data-inline-media][data-media-kind="video"] > [role="alert"], [data-inline-media][data-media-kind="video"] > [data-attachment-storage-local-copy] { background: Canvas; color: CanvasText; border: 1px solid CanvasText; }
   [data-inline-media][data-media-kind="audio"] { background: Canvas; color: CanvasText; border-color: CanvasText; }

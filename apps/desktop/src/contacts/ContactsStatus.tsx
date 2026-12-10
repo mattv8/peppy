@@ -31,7 +31,7 @@ const SYNC_ICONS = {
 export function SyncStatusStrip({ state, text }: { state: ContactsRepairState; text: string }) {
   const Icon = SYNC_ICONS[state];
   return <p id="contacts-sync-status" role="status" data-sync-state={state}>
-    <Icon className={state === "rebuilding" ? "contacts-sync-icon" : undefined} size={14} aria-hidden />
+    <Icon className={state === "rebuilding" ? "contacts-sync-icon" : undefined} data-motion={state === "rebuilding" ? "live" : undefined} size={14} aria-hidden />
     <span>{text}</span>
   </p>;
 }
