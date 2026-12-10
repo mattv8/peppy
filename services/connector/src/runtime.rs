@@ -1118,16 +1118,17 @@ impl InboundSink for VaultRuntime {
         if !lock(&self.gate).open {
             return Disposition::Hold;
         }
-        if let Ok(inbound::Decoded::Message { media, .. }) = inbound::decode_event(event) {
+        let decoded = inbound::decode_event(event);
+        if let Ok(inbound::Decoded::Message { media, .. }) = &decoded {
             let Ok(seq) = i64::try_from(event.seq) else {
                 return Disposition::Hold;
             };
-            if let Err(error) = stamp_media_event(&lock(&self.state), seq, &media, now_ms()) {
+            if let Err(error) = stamp_media_event(&lock(&self.state), seq, media, now_ms()) {
                 tracing::error!(error = %error, "connector media stamp failed; event held");
                 return Disposition::Hold;
             }
         }
-        match inbound::apply_event(&self.client, event) {
+        match decoded.and_then(|decoded| inbound::apply_decoded(&self.client, decoded)) {
             Ok(outcome) => self.acknowledge(event.seq, &outcome.media),
             // Not poison: the connector's own registration has not reached its journal yet, so the
             // produce path refuses. Acknowledging would drop the event for good; hold it instead.

@@ -131,7 +131,12 @@ pub fn decode_event(event: &Event) -> Result<Decoded, InboundError> {
 
 /// Decodes one event and applies it through the produce APIs.
 pub fn apply_event(client: &Client, event: &Event) -> Result<InboundOutcome, InboundError> {
-    match decode_event(event)? {
+    apply_decoded(client, decode_event(event)?)
+}
+
+/// Stores an already decoded event. Pair with `decode_event` to decode each event once.
+pub fn apply_decoded(client: &Client, decoded: Decoded) -> Result<InboundOutcome, InboundError> {
+    match decoded {
         Decoded::Message { message, media } => {
             let stored = client.capture_network_message(message);
             Ok(InboundOutcome {

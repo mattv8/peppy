@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/mattv8/peppy/services/connector/bridge/network"
+	pluginwire "github.com/mattv8/peppy/services/connector/bridge/plugin/wire"
 	"github.com/mattv8/peppy/services/connector/bridge/protocol"
 )
 
@@ -189,7 +190,7 @@ func (s *session) startLogin(replyTo protocol.WireUUID, body protocol.LoginStart
 		s.replyError(replyTo, "unknown_network")
 		return
 	}
-	if !hasLoginFlow(descriptorOf(module), body.Flow) {
+	if !hasLoginFlow(pluginwire.DescriptorToWire(module.Descriptor()), body.Flow) {
 		s.replyError(replyTo, "unknown_flow")
 		return
 	}
@@ -306,57 +307,19 @@ func (s *session) loginStep(ctx context.Context, loginID string, step network.Lo
 	}
 	s.stepMu.Lock()
 	defer s.stepMu.Unlock()
-	open, ok := s.logins[loginID]
-	if networkID != "" && (!ok || open.network != networkID) {
-		return errForeignLogin
-	}
-	if !ok {
-		return errUnknownLogin
+	open, err := s.lookupLoginStep(loginID, networkID)
+	if err != nil {
+		return err
 	}
 	var terminalErr error
 	if complete, ok := wire.(protocol.Complete); ok {
-		key := accountKey{network: open.network, id: complete.AccountID}
-		for {
-			wait := s.accountWork.loginCompletionWait(key, open.admissionRevision)
-			if wait == nil {
-				break
-			}
-			select {
-			case <-wait:
-			case <-ctx.Done():
-				terminalErr = ctx.Err()
-				wire = protocol.Failed{Type: "failed", Code: "login_stale"}
-				goto cleanup
-			case <-s.ctx.Done():
-				terminalErr = errSessionClosed
-				wire = protocol.Failed{Type: "failed", Code: "login_stale"}
-				goto cleanup
-			}
-		}
-		if !s.accountWork.admitRelink(key, open.admissionRevision) {
-			wire = protocol.Failed{Type: "failed", Code: "login_stale"}
-		} else {
-			defer s.accountWork.finish(key)
-		}
+		var release func()
+		wire, release, terminalErr = s.admitCompletion(ctx, open, complete)
+		defer release()
 	}
-cleanup:
 	if isTerminalStep(wire) {
 		defer delete(s.logins, loginID)
-		open.pendingMu.Lock()
-		open.pendingClosed = true
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout+databaseCloseBudget)
-		deadline, _ := cleanupCtx.Deadline()
-		cleanupCtx = network.WithCloseDeadline(cleanupCtx, deadline)
-		err := s.stores.Accounts.DeletePending(cleanupCtx, open.network, loginID)
-		complete, confirmed := wire.(protocol.Complete)
-		kept := ""
-		if confirmed {
-			kept = complete.AccountID
-		}
-		err = errors.Join(err, s.rollbackPromotions(cleanupCtx, loginID, open, kept))
-		cancel()
-		open.pendingMu.Unlock()
-		if err != nil {
+		if err := s.closeLoginPending(loginID, open, wire); err != nil {
 			log.Printf("bridge: login cleanup_failed")
 			s.stop()
 			return err
@@ -366,6 +329,85 @@ cleanup:
 		log.Printf("bridge: login terminal_publish_failed")
 		return terminalErr
 	}
+	return s.publishLoginStep(ctx, loginID, open, wire)
+}
+
+// lookupLoginStep returns the open login a step addresses. A non-empty networkID must be the
+// network that started the login.
+func (s *session) lookupLoginStep(loginID, networkID string) (*login, error) {
+	open, ok := s.logins[loginID]
+	if networkID != "" && (!ok || open.network != networkID) {
+		return nil, errForeignLogin
+	}
+	if !ok {
+		return nil, errUnknownLogin
+	}
+	return open, nil
+}
+
+// admitCompletion waits until the account has no competing login work, then admits the relink
+// for complete. It returns the step to publish, and release, which ends the admission. A failed
+// wait returns a login_stale failure with the error to report; a refused admission returns a
+// login_stale failure and no error.
+func (s *session) admitCompletion(ctx context.Context, open *login, complete protocol.Complete) (protocol.LoginStep, func(), error) {
+	key := accountKey{network: open.network, id: complete.AccountID}
+	if err := s.waitLoginCompletion(ctx, key, open); err != nil {
+		return loginStaleFailure(), func() {}, err
+	}
+	if !s.accountWork.admitRelink(key, open.admissionRevision) {
+		return loginStaleFailure(), func() {}, nil
+	}
+	return complete, func() { s.accountWork.finish(key) }, nil
+}
+
+// waitLoginCompletion blocks while another login holds the account's completion slot. It returns
+// the context error or errSessionClosed when the wait ends early.
+func (s *session) waitLoginCompletion(ctx context.Context, key accountKey, open *login) error {
+	for {
+		wait := s.accountWork.loginCompletionWait(key, open.admissionRevision)
+		if wait == nil {
+			return nil
+		}
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-s.ctx.Done():
+			return errSessionClosed
+		}
+	}
+}
+
+func loginStaleFailure() protocol.LoginStep {
+	return protocol.Failed{Type: "failed", Code: "login_stale"}
+}
+
+// closeLoginPending marks the login closed for pending-store access, deletes its pending record
+// and rolls back promotions that the terminal step does not keep. It must run under stepMu.
+func (s *session) closeLoginPending(loginID string, open *login, wire protocol.LoginStep) error {
+	open.pendingMu.Lock()
+	open.pendingClosed = true
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), cleanupTimeout+databaseCloseBudget)
+	deadline, _ := cleanupCtx.Deadline()
+	cleanupCtx = network.WithCloseDeadline(cleanupCtx, deadline)
+	err := s.stores.Accounts.DeletePending(cleanupCtx, open.network, loginID)
+	err = errors.Join(err, s.rollbackPromotions(cleanupCtx, loginID, open, keptAccount(wire)))
+	cancel()
+	open.pendingMu.Unlock()
+	return err
+}
+
+// keptAccount returns the account a completed login keeps, or "" for any other step.
+func keptAccount(wire protocol.LoginStep) string {
+	if complete, ok := wire.(protocol.Complete); ok {
+		return complete.AccountID
+	}
+	return ""
+}
+
+// publishLoginStep sends the step as the login's next frame and advances its step sequence. It
+// must run under stepMu.
+func (s *session) publishLoginStep(ctx context.Context, loginID string, open *login, wire protocol.LoginStep) error {
 	frame := protocol.Frame{
 		ID: newWireID(),
 		Body: protocol.LoginStepFrame{

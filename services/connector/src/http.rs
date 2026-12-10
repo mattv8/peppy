@@ -213,12 +213,7 @@ fn authorized(headers: &HeaderMap, token: &ControlToken) -> Result<(), Refusal> 
 }
 
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .fold(0_u8, |difference, (a, b)| difference | (a ^ b))
-            == 0
+    libsodium_rs::utils::memcmp(left, right)
 }
 
 fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, Refusal> {
@@ -231,17 +226,14 @@ fn error_response(status: StatusCode, code: &'static str) -> Response {
 
 fn service_error_response(error: ServiceError) -> Response {
     match error {
-        ServiceError::Login(LoginError::Busy) => {
-            error_response(StatusCode::CONFLICT, "login_active")
-        }
-        ServiceError::Login(LoginError::NotFound) => {
-            error_response(StatusCode::NOT_FOUND, "login_not_found")
-        }
-        ServiceError::Login(LoginError::Finished) => {
-            error_response(StatusCode::CONFLICT, "login_finished")
-        }
-        ServiceError::Login(LoginError::Sequence) => {
-            error_response(StatusCode::CONFLICT, "login_step_order")
+        ServiceError::Login(error) => {
+            let status = match error {
+                LoginError::Busy | LoginError::Finished | LoginError::Sequence => {
+                    StatusCode::CONFLICT
+                }
+                LoginError::NotFound => StatusCode::NOT_FOUND,
+            };
+            error_response(status, error.code())
         }
         ServiceError::Rejected { status, code } => error_response(status, code),
         ServiceError::Unavailable => error_response(StatusCode::SERVICE_UNAVAILABLE, "unavailable"),

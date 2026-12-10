@@ -12,38 +12,6 @@ var errUnknownStep = errors.New("network produced an unknown login step")
 // The network package's DTOs are the host's contract with networks. These helpers map them to
 // the §5.2.1 bodies that cross the socket. Each produced body is validated when it is encoded.
 
-func descriptorOf(module Network) protocol.NetworkDescriptor {
-	descriptor := module.Descriptor()
-	flows := make([]protocol.LoginFlow, 0, len(descriptor.LoginFlows))
-	for _, flow := range descriptor.LoginFlows {
-		flows = append(flows, protocol.LoginFlow{ID: flow.ID, Label: flow.Label, Kind: string(flow.Kind)})
-	}
-	return protocol.NetworkDescriptor{
-		ID:            descriptor.ID,
-		Name:          descriptor.Name,
-		LoginFlows:    flows,
-		SendSupported: descriptor.SendSupported,
-	}
-}
-
-func eventOf(ev network.Event) protocol.Event {
-	return protocol.Event{
-		Network:   ev.Network,
-		AccountID: ev.AccountID,
-		Kind:      string(ev.Kind),
-		Payload:   ev.Payload,
-	}
-}
-
-func accountStateOf(state network.AccountState) protocol.AccountState {
-	return protocol.AccountState{
-		Network:     state.Network,
-		AccountID:   state.AccountID,
-		State:       string(state.State),
-		DisplayName: optionalString(state.DisplayName),
-	}
-}
-
 func loginStepOf(step network.LoginStep) (protocol.LoginStep, error) {
 	switch value := step.(type) {
 	case network.DisplayQR:

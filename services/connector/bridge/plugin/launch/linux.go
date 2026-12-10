@@ -91,84 +91,104 @@ func ApplyFence(runDir, accountsDir, tmpDir string) (FenceStatus, error) {
 		return status, nil
 	}
 	abi := status.ABI
+	dirs, err := openFenceDirs(runDir, accountsDir, tmpDir)
+	if err != nil {
+		return FenceStatus{}, err
+	}
+	defer closeFenceDirs(dirs)
+	attr, size := fenceAttr(abi)
+	ruleset, _, errno := unix.Syscall(unix.SYS_LANDLOCK_CREATE_RULESET, uintptr(unsafe.Pointer(&attr)), size, 0)
+	if errno != 0 {
+		return FenceStatus{}, fmt.Errorf("create landlock ruleset: %w", errno)
+	}
+	defer unix.Close(int(ruleset))
+	for _, group := range fenceGroups(runDir, accountsDir, tmpDir, abi) {
+		for _, path := range group.paths {
+			if err := addFenceRule(ruleset, dirs, path, group.rights); err != nil {
+				return FenceStatus{}, err
+			}
+		}
+	}
+	_, _, errno = unix.Syscall(unix.SYS_LANDLOCK_RESTRICT_SELF, ruleset, 0, 0)
+	if errno != 0 {
+		return FenceStatus{}, fmt.Errorf("restrict landlock: %w", errno)
+	}
+	return FenceStatus{Applied: true, ABI: int(abi)}, nil
+}
+
+// openFenceDirs opens and validates the directories that the fence trusts by their requested path.
+// On failure it closes the directories it already opened.
+func openFenceDirs(runDir, accountsDir, tmpDir string) (map[string]int, error) {
 	dirs := make(map[string]int)
 	for _, path := range []string{runDir, accountsDir, tmpDir} {
 		fd, err := openFenceDir(path)
 		if err != nil {
-			for _, opened := range dirs {
-				unix.Close(opened)
-			}
-			return FenceStatus{}, err
+			closeFenceDirs(dirs)
+			return nil, err
 		}
 		if old, exists := dirs[path]; exists {
 			unix.Close(old)
 		}
 		dirs[path] = fd
 	}
-	defer func() {
-		for _, fd := range dirs {
-			unix.Close(fd)
-		}
-	}()
-	attr, size := fenceAttr(abi)
-	fd, _, errno := unix.Syscall(unix.SYS_LANDLOCK_CREATE_RULESET, uintptr(unsafe.Pointer(&attr)), size, 0)
-	if errno != 0 {
-		return FenceStatus{}, fmt.Errorf("create landlock ruleset: %w", errno)
+	return dirs, nil
+}
+
+func closeFenceDirs(dirs map[string]int) {
+	for _, fd := range dirs {
+		unix.Close(fd)
 	}
-	defer unix.Close(int(fd))
+}
+
+// fenceGroup grants one set of access rights to a list of paths.
+type fenceGroup struct {
+	paths  []string
+	rights uint64
+}
+
+// fenceGroups lists the paths the plugin may reach, and the rights each group receives for the
+// given Landlock ABI.
+func fenceGroups(runDir, accountsDir, tmpDir string, abi int) []fenceGroup {
 	read := uint64(unix.LANDLOCK_ACCESS_FS_READ_FILE | unix.LANDLOCK_ACCESS_FS_READ_DIR)
 	write := read | unix.LANDLOCK_ACCESS_FS_WRITE_FILE | unix.LANDLOCK_ACCESS_FS_REMOVE_FILE | unix.LANDLOCK_ACCESS_FS_MAKE_REG
 	if abi >= 3 {
 		write |= unix.LANDLOCK_ACCESS_FS_TRUNCATE
 	}
-	groups := []struct {
-		paths  []string
-		rights uint64
-	}{
+	return []fenceGroup{
 		{[]string{runDir, "/lib", "/lib64", "/usr/lib"}, read | unix.LANDLOCK_ACCESS_FS_EXECUTE},
 		{[]string{"/usr", "/etc/ld.so.cache", "/etc/ssl", "/etc/ca-certificates", "/usr/share/ca-certificates", "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf", "/etc/localtime", "/usr/share/zoneinfo", "/proc/self", "/sys/kernel/mm/transparent_hugepage", "/sys/fs/cgroup", "/dev/urandom"}, read},
 		{[]string{accountsDir, tmpDir}, write}, {[]string{"/dev/null"}, unix.LANDLOCK_ACCESS_FS_READ_FILE | unix.LANDLOCK_ACCESS_FS_WRITE_FILE},
 	}
-	for _, group := range groups {
-		for _, path := range group.paths {
-			pathFD, trusted := dirs[path]
-			var err error
-			if !trusted {
-				pathFD, err = unix.Open(path, unix.O_PATH|unix.O_CLOEXEC, 0)
-				if errors.Is(err, unix.ENOENT) {
-					continue
-				}
-				if err != nil {
-					return FenceStatus{}, fmt.Errorf("open fence path %s: %w", path, err)
-				}
-			}
-			var stat unix.Stat_t
-			err = unix.Fstat(pathFD, &stat)
-			if err != nil {
-				if !trusted {
-					unix.Close(pathFD)
-				}
-				return FenceStatus{}, fmt.Errorf("stat fence path %s: %w", path, err)
-			}
-			rights := group.rights
-			if stat.Mode&unix.S_IFMT != unix.S_IFDIR {
-				rights &= unix.LANDLOCK_ACCESS_FS_EXECUTE | unix.LANDLOCK_ACCESS_FS_READ_FILE | unix.LANDLOCK_ACCESS_FS_WRITE_FILE | unix.LANDLOCK_ACCESS_FS_TRUNCATE | unix.LANDLOCK_ACCESS_FS_IOCTL_DEV
-			}
-			rule := unix.LandlockPathBeneathAttr{Allowed_access: rights, Parent_fd: int32(pathFD)}
-			_, _, e := unix.Syscall6(unix.SYS_LANDLOCK_ADD_RULE, fd, unix.LANDLOCK_RULE_PATH_BENEATH, uintptr(unsafe.Pointer(&rule)), 0, 0, 0)
-			if !trusted {
-				unix.Close(pathFD)
-			}
-			if e != 0 {
-				return FenceStatus{}, fmt.Errorf("add fence path %s: %w", path, e)
-			}
+}
+
+// addFenceRule grants rights on path to the ruleset. A missing path is skipped. Rights that do not
+// apply to a non-directory are dropped before the rule is added.
+func addFenceRule(ruleset uintptr, dirs map[string]int, path string, rights uint64) error {
+	pathFD, trusted := dirs[path]
+	if !trusted {
+		var err error
+		pathFD, err = unix.Open(path, unix.O_PATH|unix.O_CLOEXEC, 0)
+		if errors.Is(err, unix.ENOENT) {
+			return nil
 		}
+		if err != nil {
+			return fmt.Errorf("open fence path %s: %w", path, err)
+		}
+		defer unix.Close(pathFD)
 	}
-	_, _, errno = unix.Syscall(unix.SYS_LANDLOCK_RESTRICT_SELF, fd, 0, 0)
+	var stat unix.Stat_t
+	if err := unix.Fstat(pathFD, &stat); err != nil {
+		return fmt.Errorf("stat fence path %s: %w", path, err)
+	}
+	if stat.Mode&unix.S_IFMT != unix.S_IFDIR {
+		rights &= unix.LANDLOCK_ACCESS_FS_EXECUTE | unix.LANDLOCK_ACCESS_FS_READ_FILE | unix.LANDLOCK_ACCESS_FS_WRITE_FILE | unix.LANDLOCK_ACCESS_FS_TRUNCATE | unix.LANDLOCK_ACCESS_FS_IOCTL_DEV
+	}
+	rule := unix.LandlockPathBeneathAttr{Allowed_access: rights, Parent_fd: int32(pathFD)}
+	_, _, errno := unix.Syscall6(unix.SYS_LANDLOCK_ADD_RULE, ruleset, unix.LANDLOCK_RULE_PATH_BENEATH, uintptr(unsafe.Pointer(&rule)), 0, 0, 0)
 	if errno != 0 {
-		return FenceStatus{}, fmt.Errorf("restrict landlock: %w", errno)
+		return fmt.Errorf("add fence path %s: %w", path, errno)
 	}
-	return FenceStatus{Applied: true, ABI: int(abi)}, nil
+	return nil
 }
 
 type requiredFlag struct {
@@ -259,24 +279,50 @@ func Main(args []string) (result error) {
 		fmt.Fprintf(os.Stderr, "set oom_score_adj: %v\n", err)
 	}
 	hardenErr := HardenSelf()
-	defer func() {
-		if result != nil {
-			record := []byte("SETUP:" + result.Error())
-			if errors.Is(result, ErrProgramFormat) {
-				record = []byte("FORMAT:invalid executable format")
-			}
-			if len(record) > 512 {
-				record = record[:512]
-			}
-			_, _ = unix.Write(4, record)
-		}
-	}()
+	defer reportSetupFailure(&result)
 	if hardenErr != nil {
 		return fmt.Errorf("harden launcher: %w", hardenErr)
 	}
 	if _, err := unix.FcntlInt(4, unix.F_SETFD, unix.FD_CLOEXEC); err != nil {
 		return fmt.Errorf("set status pipe close-on-exec: %w", err)
 	}
+	spec, err := parseLaunchArgs(args)
+	if err != nil {
+		return err
+	}
+	if err := validateLaunch(spec); err != nil {
+		return fmt.Errorf("validate flags: %w", err)
+	}
+	runtime.LockOSThread()
+	snapshot, err := openVerifiedProgram(spec)
+	if err != nil {
+		return err
+	}
+	defer snapshot.Close()
+	if err := applySandbox(spec); err != nil {
+		return err
+	}
+	return execSealed(snapshot, spec)
+}
+
+// reportSetupFailure writes the setup failure to the status pipe so the host can report it. The
+// record is capped at 512 bytes.
+func reportSetupFailure(result *error) {
+	if *result == nil {
+		return
+	}
+	record := []byte("SETUP:" + (*result).Error())
+	if errors.Is(*result, ErrProgramFormat) {
+		record = []byte("FORMAT:invalid executable format")
+	}
+	if len(record) > 512 {
+		record = record[:512]
+	}
+	_, _ = unix.Write(4, record)
+}
+
+// parseLaunchArgs reads the required launcher flags and rejects extra arguments and duplicates.
+func parseLaunchArgs(args []string) (Spec, error) {
 	flags := flag.NewFlagSet("plugin-launch", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	var program, hash, runDir, accounts, tmp requiredFlag
@@ -286,47 +332,53 @@ func Main(args []string) (result error) {
 	flags.Var(&accounts, "accounts-dir", "")
 	flags.Var(&tmp, "tmp-dir", "")
 	if err := flags.Parse(args); err != nil {
-		return fmt.Errorf("parse flags: %w", err)
+		return Spec{}, fmt.Errorf("parse flags: %w", err)
 	}
 	if flags.NArg() != 0 {
-		return fmt.Errorf("unexpected arguments")
+		return Spec{}, fmt.Errorf("unexpected arguments")
 	}
 	if !program.set || !hash.set || !runDir.set || !accounts.set || !tmp.set {
-		return fmt.Errorf("missing required flags")
+		return Spec{}, fmt.Errorf("missing required flags")
 	}
-	if err := validateLaunch(Spec{Program: program.value, SHA256: hash.value, RunDir: runDir.value, AccountsDir: accounts.value, TmpDir: tmp.value}); err != nil {
-		return fmt.Errorf("validate flags: %w", err)
-	}
-	runtime.LockOSThread()
-	fd, err := unix.Open(program.value, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	return Spec{Program: program.value, SHA256: hash.value, RunDir: runDir.value, AccountsDir: accounts.value, TmpDir: tmp.value}, nil
+}
+
+// openVerifiedProgram opens the program without following links, requires a regular file inside
+// the run directory, and returns its sealed memfd snapshot. The original file is closed.
+func openVerifiedProgram(spec Spec) (*os.File, error) {
+	fd, err := unix.Open(spec.Program, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if err != nil {
-		return fmt.Errorf("open program: %w", err)
+		return nil, fmt.Errorf("open program: %w", err)
 	}
-	file := os.NewFile(uintptr(fd), program.value)
+	file := os.NewFile(uintptr(fd), spec.Program)
 	defer file.Close()
 	var stat unix.Stat_t
 	if err := unix.Fstat(fd, &stat); err != nil {
-		return fmt.Errorf("stat program: %w", err)
+		return nil, fmt.Errorf("stat program: %w", err)
 	}
 	if stat.Mode&unix.S_IFMT != unix.S_IFREG {
-		return fmt.Errorf("program is not a regular file")
+		return nil, fmt.Errorf("program is not a regular file")
 	}
 	resolved, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", fd))
 	if err != nil {
-		return fmt.Errorf("resolve program: %w", err)
+		return nil, fmt.Errorf("resolve program: %w", err)
 	}
-	if !inside(filepath.Clean(runDir.value), resolved) {
-		return fmt.Errorf("resolved program outside run directory")
+	if !inside(filepath.Clean(spec.RunDir), resolved) {
+		return nil, fmt.Errorf("resolved program outside run directory")
 	}
-	snapshot, err := sealedProgram(file, hash.value)
+	snapshot, err := sealedProgram(file, spec.SHA256)
 	if err != nil {
-		return fmt.Errorf("prepare program: %w", err)
+		return nil, fmt.Errorf("prepare program: %w", err)
 	}
-	defer snapshot.Close()
 	if err := file.Close(); err != nil {
-		return fmt.Errorf("close original program: %w", err)
+		snapshot.Close()
+		return nil, fmt.Errorf("close original program: %w", err)
 	}
-	fd = int(snapshot.Fd())
+	return snapshot, nil
+}
+
+// applySandbox sets the resource limits, no-new-privileges, the filesystem fence, and seccomp.
+func applySandbox(spec Spec) error {
 	for _, limit := range []struct {
 		resource int
 		value    uint64
@@ -338,7 +390,7 @@ func Main(args []string) (result error) {
 	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
 		return fmt.Errorf("set no new privileges: %w", err)
 	}
-	status, err := ApplyFence(runDir.value, accounts.value, tmp.value)
+	status, err := ApplyFence(spec.RunDir, spec.AccountsDir, spec.TmpDir)
 	if err != nil {
 		return fmt.Errorf("filesystem fence unavailable: %w; plugins need Linux Landlock", err)
 	}
@@ -348,8 +400,13 @@ func Main(args []string) (result error) {
 	if err := installSeccomp(); err != nil {
 		return fmt.Errorf("install plugin seccomp filter: %w", err)
 	}
-	argv := []string{program.value}
-	env := []string{"PATH=/usr/bin:/bin", "HOME=" + tmp.value, "TMPDIR=" + tmp.value, "PEPPY_PLUGIN_API=1"}
+	return nil
+}
+
+// execSealed replaces the process with the sealed program, writing the exec marker first.
+func execSealed(snapshot *os.File, spec Spec) error {
+	argv := []string{spec.Program}
+	env := []string{"PATH=/usr/bin:/bin", "HOME=" + spec.TmpDir, "TMPDIR=" + spec.TmpDir, "PEPPY_PLUGIN_API=1"}
 	path, err := unix.BytePtrFromString("")
 	if err != nil {
 		return fmt.Errorf("exec path: %w", err)
@@ -367,7 +424,7 @@ func Main(args []string) (result error) {
 	} else if n != len(execMarker) {
 		return fmt.Errorf("write exec marker: short write")
 	}
-	_, _, errno := unix.Syscall6(unix.SYS_EXECVEAT, uintptr(fd), uintptr(unsafe.Pointer(path)), uintptr(unsafe.Pointer(&argp[0])), uintptr(unsafe.Pointer(&envp[0])), unix.AT_EMPTY_PATH, 0)
+	_, _, errno := unix.Syscall6(unix.SYS_EXECVEAT, snapshot.Fd(), uintptr(unsafe.Pointer(path)), uintptr(unsafe.Pointer(&argp[0])), uintptr(unsafe.Pointer(&envp[0])), unix.AT_EMPTY_PATH, 0)
 	if errno == unix.ENOEXEC || errno == unix.ELIBBAD {
 		return fmt.Errorf("%w: execveat: %w", ErrProgramFormat, errno)
 	}

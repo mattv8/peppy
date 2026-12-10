@@ -2,6 +2,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use thiserror::Error;
+use zeroize::Zeroizing;
 
 const SECRET_PREFIX: &str = "whsec_";
 
@@ -14,9 +15,9 @@ pub enum SigningError {
 /// Generates a Standard Webhooks signing secret.
 pub fn generate_secret() -> String {
     let _ = libsodium_rs::ensure_init();
-    let mut bytes = [0_u8; 32];
-    libsodium_rs::random::fill_bytes(&mut bytes);
-    format!("{SECRET_PREFIX}{}", STANDARD.encode(bytes))
+    let mut bytes = Zeroizing::new([0_u8; 32]);
+    libsodium_rs::random::fill_bytes(bytes.as_mut_slice());
+    format!("{SECRET_PREFIX}{}", STANDARD.encode(*bytes))
 }
 
 /// Signs an exact webhook body without exposing the secret in diagnostics.
@@ -39,14 +40,16 @@ pub fn sign(
     ))
 }
 
-fn decode_secret(secret: &str) -> Result<Vec<u8>, SigningError> {
+fn decode_secret(secret: &str) -> Result<Zeroizing<Vec<u8>>, SigningError> {
     let encoded = secret
         .strip_prefix(SECRET_PREFIX)
         .filter(|value| !value.is_empty())
         .ok_or(SigningError::InvalidSecret)?;
-    let decoded = STANDARD
-        .decode(encoded)
-        .map_err(|_| SigningError::InvalidSecret)?;
+    let decoded = Zeroizing::new(
+        STANDARD
+            .decode(encoded)
+            .map_err(|_| SigningError::InvalidSecret)?,
+    );
     if decoded.is_empty() {
         return Err(SigningError::InvalidSecret);
     }

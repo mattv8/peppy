@@ -215,7 +215,6 @@ func (s *pluginAccounts) DeletePending(ctx context.Context, networkID, loginID s
 	if closed {
 		return network.ErrSessionClosed
 	}
-	delete(s.owners, s.dbPath(pendingKind, networkID, loginID))
 	return s.accountStore.DeletePending(ctx, networkID, loginID)
 }
 

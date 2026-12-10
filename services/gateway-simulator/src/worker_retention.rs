@@ -14,9 +14,8 @@ use peppy_hosted_api::attachments::{
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 
-use crate::HttpTransport;
+use crate::{HttpTransport, read_bounded_body};
 
-const MAX_CONTROL_RESPONSE_BYTES: usize = 8 * 1024 * 1024 + 64 * 1024;
 const MAX_RETENTION_PREPARATION_PASSES: usize = 8;
 
 /// Why retention negotiation stopped. `Transport` covers network, status and decoding failures
@@ -216,21 +215,8 @@ async fn read_bounded_json<T: DeserializeOwned>(
     if !response.status().is_success() {
         return Err(RetentionError::Transport);
     }
-    let mut bytes = Vec::new();
-    let mut response = response;
-    while let Some(chunk) = response
-        .chunk()
+    let bytes = read_bounded_body(response)
         .await
-        .map_err(|_| RetentionError::Transport)?
-    {
-        let next = bytes
-            .len()
-            .checked_add(chunk.len())
-            .ok_or(RetentionError::Transport)?;
-        if next > MAX_CONTROL_RESPONSE_BYTES {
-            return Err(RetentionError::Transport);
-        }
-        bytes.extend_from_slice(&chunk);
-    }
+        .map_err(|_| RetentionError::Transport)?;
     serde_json::from_slice(&bytes).map_err(|_| RetentionError::Transport)
 }

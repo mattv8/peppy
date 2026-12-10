@@ -40,8 +40,6 @@ static IMAGE_DECODE_SLOTS: LazyLock<Arc<tokio::sync::Semaphore>> =
 pub enum ToolError {
     #[error("invalid tools/call request")]
     InvalidRequest,
-    #[error("scope is not granted")]
-    Forbidden,
     #[error("runtime identity does not match request")]
     IdentityMismatch,
     /// The host revoked this grant. Answered like a revoked device: forbidden.
@@ -309,23 +307,10 @@ async fn send_image(
         .filter(|value| !value.is_empty() && value.len() <= 256)
         .ok_or(("invalid_arguments", "idempotency_key is required."))?;
     let request_hash = canonical_request_hash("send_image", args)?;
-    if let Some(queued) = runtime
-        .client()
-        .lookup_mcp_command(request.grant_id, "send_image", key, &request_hash)
-        .map_err(|error| {
-            if error == peppy_client_core::Error::Conflict {
-                (
-                    "idempotency_conflict",
-                    "The idempotency key was reused with different input.",
-                )
-            } else {
-                core_error(error)
-            }
-        })?
+    if let Some(replay) =
+        lookup_idempotent_command(runtime, request, "send_image", key, &request_hash)?
     {
-        return Ok(
-            json!({"message_id":queued.message_id,"command_id":queued.command_id,"conversation_id":queued.conversation_id,"attachment_ids":queued.attachment_ids,"status":"queued"}),
-        );
+        return Ok(replay);
     }
     ensure_grant_writable(runtime, request).await?;
     let recipients = recipients(args)?;
@@ -490,23 +475,8 @@ async fn queue_with_conversation(
         .filter(|value| !value.is_empty() && value.len() <= 256)
         .ok_or(("invalid_arguments", "idempotency_key is required."))?;
     let request_hash = canonical_request_hash(tool, args)?;
-    if let Some(queued) = runtime
-        .client()
-        .lookup_mcp_command(request.grant_id, tool, key, &request_hash)
-        .map_err(|error| {
-            if error == peppy_client_core::Error::Conflict {
-                (
-                    "idempotency_conflict",
-                    "The idempotency key was reused with different input.",
-                )
-            } else {
-                core_error(error)
-            }
-        })?
-    {
-        return Ok(
-            json!({"message_id":queued.message_id,"command_id":queued.command_id,"conversation_id":queued.conversation_id,"attachment_ids":queued.attachment_ids,"status":"queued"}),
-        );
+    if let Some(replay) = lookup_idempotent_command(runtime, request, tool, key, &request_hash)? {
+        return Ok(replay);
     }
     validate_explicit_route(args)?;
     let expected_transport = runtime.client().mcp_send_transport(
@@ -553,6 +523,32 @@ async fn queue_with_conversation(
     Ok(
         json!({"message_id":queued.message_id,"command_id":queued.command_id,"conversation_id":queued.conversation_id,"attachment_ids":queued.attachment_ids,"status":"queued"}),
     )
+}
+/// Answers a retry with the command already queued under this key, or `None`
+/// when the key is new. Reuse with different input is a conflict.
+fn lookup_idempotent_command(
+    runtime: &Runtime,
+    request: &McpWorkerCallRequest,
+    tool: &str,
+    key: &str,
+    request_hash: &[u8],
+) -> Result<Option<Value>, (&'static str, &'static str)> {
+    let queued = runtime
+        .client()
+        .lookup_mcp_command(request.grant_id, tool, key, request_hash)
+        .map_err(|error| {
+            if error == peppy_client_core::Error::Conflict {
+                (
+                    "idempotency_conflict",
+                    "The idempotency key was reused with different input.",
+                )
+            } else {
+                core_error(error)
+            }
+        })?;
+    Ok(queued.map(|queued| {
+        json!({"message_id":queued.message_id,"command_id":queued.command_id,"conversation_id":queued.conversation_id,"attachment_ids":queued.attachment_ids,"status":"queued"})
+    }))
 }
 async fn select_route(runtime: &Runtime, args: &Value, mms: bool) -> Result<GatewayRoute, Value> {
     let views = runtime.gateway_views().await.map_err(|_| {
@@ -1126,7 +1122,9 @@ mod tests {
             directory.path().to_owned(),
             "http://127.0.0.1:1".into(),
         );
-        let grants = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let grants = Arc::new(tokio::sync::Mutex::new(
+            crate::registry::OrderedSet::default(),
+        ));
         runtime.attach_grant_fence(grants.clone());
         let grant_id = Uuid::new_v4();
         let request = |name, arguments| McpWorkerCallRequest {
@@ -1157,7 +1155,7 @@ mod tests {
                 request_hash,
             })
             .unwrap();
-        grants.lock().await.push(crate::registry::RevokedGrant {
+        grants.lock().await.insert(crate::registry::RevokedGrant {
             vault_id: runtime.vault_id().0,
             device_id: runtime.device_id().0,
             grant_id,

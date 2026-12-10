@@ -1,6 +1,6 @@
 use url::Url;
 
-const MAX_NAME_BYTES: usize = 80;
+const MAX_NAME_CHARS: usize = 80;
 
 /// Derives a compact display name from an endpoint URL.
 pub fn derive_name(url: &Url) -> String {
@@ -9,7 +9,7 @@ pub fn derive_name(url: &Url) -> String {
     if name.is_empty() {
         return "Webhook".to_owned();
     }
-    name.chars().take(MAX_NAME_BYTES).collect()
+    name.chars().take(MAX_NAME_CHARS).collect()
 }
 
 #[cfg(test)]

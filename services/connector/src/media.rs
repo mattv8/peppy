@@ -13,7 +13,7 @@
 //! Every await is followed by a cancel check, so a stop never starts another step. Logs carry counts
 //! and codes only: never media refs, names or bytes.
 
-use std::future::Future;
+use std::{collections::HashMap, future::Future};
 
 use peppy_client_core::{
     AttachmentId, DiscardOutcome, Error as CoreError,
@@ -331,64 +331,23 @@ async fn upload_rows(runtime: &VaultRuntime, cancel: &CancellationToken, live: &
         tracing::warn!("listing pending uploads failed");
         return;
     };
-    let rows: Vec<_> = rows
-        .into_iter()
-        .filter(|row| {
-            let pending = match row.pending(runtime) {
-                Ok(pending) => pending,
-                Err(error) => {
-                    admit(runtime, row, Err(error));
-                    return false;
-                }
-            };
-            if !pending {
-                let available = match (row.message(), row.slot(), row.owed()) {
-                    (Some(message), Some(slot), Some(owed)) => (|| -> Result<bool, CoreError> {
-                        Ok(row.authorized(runtime)?
-                            && runtime
-                                .client
-                                .network_attachment_slot_state(message, slot)?
-                                == Some(NetworkAttachmentState::Available)
-                            && runtime
-                                .client
-                                .network_media_link(message, slot)?
-                                .is_some_and(|(id, uploaded)| id == owed && uploaded))
-                    })(),
-                    _ => Ok(false),
-                };
-                if admit(runtime, row, available) {
-                    publish_if_descriptor_present(runtime, row);
-                }
-                return false;
-            }
-            let (Some(message), Some(slot), Some(owed)) = (row.message(), row.slot(), row.owed())
-            else {
-                defer_inert(runtime, row);
-                return false;
-            };
-            let linked = runtime
-                .client
-                .network_media_link(message, slot)
-                .map(|link| link.is_some_and(|(id, _)| id == owed));
-            admit(runtime, row, linked)
-        })
-        .collect();
+    let mut pending: HashMap<AttachmentId, peppy_client_core::CipherObject> =
+        HashMap::with_capacity(objects.len());
+    for object in objects {
+        pending.entry(object.attachment_id).or_insert(object);
+    }
+    let rows = filter_uploadable_rows(runtime, rows);
     if rows.is_empty() {
         return;
     }
     for row in &rows {
-        if row
-            .owed()
-            .is_some_and(|id| !objects.iter().any(|object| object.attachment_id == id))
-        {
+        if row.owed().is_some_and(|id| !pending.contains_key(&id)) {
             publish_if_descriptor_present(runtime, row);
         }
     }
     if !rows.iter().any(|row| {
         admit(runtime, row, row.pending(runtime))
-            && row
-                .owed()
-                .is_some_and(|id| objects.iter().any(|object| object.attachment_id == id))
+            && row.owed().is_some_and(|id| pending.contains_key(&id))
     }) {
         return;
     }
@@ -409,75 +368,132 @@ async fn upload_rows(runtime: &VaultRuntime, cancel: &CancellationToken, live: &
         return;
     };
     for row in &rows {
-        if !live() {
+        if !live() || !upload_one_row(runtime, cancel, live, retention, row, &pending).await {
             return;
-        }
-        if !admit(runtime, row, row.pending(runtime)) {
-            continue;
-        }
-        let Some(attachment_id) = row.owed() else {
-            continue;
-        };
-        let Some(object) = objects
-            .iter()
-            .find(|item| item.attachment_id == attachment_id)
-        else {
-            // Not pending any more. Only a descriptor the core confirms counts as uploaded.
-            continue;
-        };
-        let (Some(message), Some(slot)) = (row.message(), row.slot()) else {
-            continue;
-        };
-        if !admit(
-            runtime,
-            row,
-            runtime
-                .client
-                .network_media_link(message, slot)
-                .map(|link| link.is_some_and(|(id, _)| id == attachment_id)),
-        ) {
-            continue;
-        }
-        let uploaded = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return,
-            result = upload_step(runtime, retention, object) => result,
-        };
-        // None is a simulated crash after the server finalized the object: stop here.
-        let Some(uploaded) = uploaded else {
-            return;
-        };
-        // A stop or loss of authority with the upload result publishes nothing. The object stays
-        // resumable: the next pass finds it not pending and publishes it.
-        if !live() || !admit(runtime, row, row.authorized(runtime)) {
-            return;
-        }
-        match uploaded {
-            Ok(()) => {
-                let published = publish_available(runtime, row);
-                if published.is_ok() && crash_now(runtime, CrashPoint::AfterCapture) {
-                    return;
-                }
-                settle(runtime, row, Publish::Available, published);
-            }
-            Err(MediaUploadFailure::Quota) => {
-                tracing::warn!("media upload refused by the vault quota or storage policy");
-                finish(runtime, row, Terminal::QuotaFull);
-            }
-            Err(MediaUploadFailure::Failed) => {
-                tracing::warn!("media upload refused by the server");
-                finish(runtime, row, Terminal::Failed);
-            }
-            Err(MediaUploadFailure::FreshPairingRequired) => {
-                tracing::warn!("media upload needs fresh pairing; pass stopped");
-                return;
-            }
-            Err(MediaUploadFailure::Retry | MediaUploadFailure::Local) => {
-                tracing::warn!("media upload deferred; the attachment is kept");
-                retry_or_fail(runtime, row);
-            }
         }
     }
+}
+
+/// Keeps the rows that still need an upload. Rows settled while checking are dropped.
+fn filter_uploadable_rows(runtime: &VaultRuntime, rows: Vec<Row>) -> Vec<Row> {
+    rows.into_iter()
+        .filter(|row| admits_upload(runtime, row))
+        .collect()
+}
+
+/// Whether a due row is still owed an upload. Settles the row when it is already linked or
+/// inert, so a `false` return means the row must not be uploaded in this pass.
+fn admits_upload(runtime: &VaultRuntime, row: &Row) -> bool {
+    let pending = match row.pending(runtime) {
+        Ok(pending) => pending,
+        Err(error) => {
+            admit(runtime, row, Err(error));
+            return false;
+        }
+    };
+    if !pending {
+        let available = match (row.message(), row.slot(), row.owed()) {
+            (Some(message), Some(slot), Some(owed)) => (|| -> Result<bool, CoreError> {
+                Ok(row.authorized(runtime)?
+                    && runtime
+                        .client
+                        .network_attachment_slot_state(message, slot)?
+                        == Some(NetworkAttachmentState::Available)
+                    && runtime
+                        .client
+                        .network_media_link(message, slot)?
+                        .is_some_and(|(id, uploaded)| id == owed && uploaded))
+            })(),
+            _ => Ok(false),
+        };
+        if admit(runtime, row, available) {
+            publish_if_descriptor_present(runtime, row);
+        }
+        return false;
+    }
+    let (Some(message), Some(slot), Some(owed)) = (row.message(), row.slot(), row.owed()) else {
+        defer_inert(runtime, row);
+        return false;
+    };
+    let linked = runtime
+        .client
+        .network_media_link(message, slot)
+        .map(|link| link.is_some_and(|(id, _)| id == owed));
+    admit(runtime, row, linked)
+}
+
+/// Uploads one due row and publishes or settles it. Returns `false` when the pass must stop.
+async fn upload_one_row(
+    runtime: &VaultRuntime,
+    cancel: &CancellationToken,
+    live: &impl Fn() -> bool,
+    retention: bool,
+    row: &Row,
+    pending: &HashMap<AttachmentId, peppy_client_core::CipherObject>,
+) -> bool {
+    if !admit(runtime, row, row.pending(runtime)) {
+        return true;
+    }
+    let Some(attachment_id) = row.owed() else {
+        return true;
+    };
+    let Some(object) = pending.get(&attachment_id) else {
+        // Not pending any more. Only a descriptor the core confirms counts as uploaded.
+        return true;
+    };
+    let (Some(message), Some(slot)) = (row.message(), row.slot()) else {
+        return true;
+    };
+    if !admit(
+        runtime,
+        row,
+        runtime
+            .client
+            .network_media_link(message, slot)
+            .map(|link| link.is_some_and(|(id, _)| id == attachment_id)),
+    ) {
+        return true;
+    }
+    let uploaded = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return false,
+        result = upload_step(runtime, retention, object) => result,
+    };
+    // None is a simulated crash after the server finalized the object: stop here.
+    let Some(uploaded) = uploaded else {
+        return false;
+    };
+    // A stop or loss of authority with the upload result publishes nothing. The object stays
+    // resumable: the next pass finds it not pending and publishes it.
+    if !live() || !admit(runtime, row, row.authorized(runtime)) {
+        return false;
+    }
+    match uploaded {
+        Ok(()) => {
+            let published = publish_available(runtime, row);
+            if published.is_ok() && crash_now(runtime, CrashPoint::AfterCapture) {
+                return false;
+            }
+            settle(runtime, row, Publish::Available, published);
+        }
+        Err(MediaUploadFailure::Quota) => {
+            tracing::warn!("media upload refused by the vault quota or storage policy");
+            finish(runtime, row, Terminal::QuotaFull);
+        }
+        Err(MediaUploadFailure::Failed) => {
+            tracing::warn!("media upload refused by the server");
+            finish(runtime, row, Terminal::Failed);
+        }
+        Err(MediaUploadFailure::FreshPairingRequired) => {
+            tracing::warn!("media upload needs fresh pairing; pass stopped");
+            return false;
+        }
+        Err(MediaUploadFailure::Retry | MediaUploadFailure::Local) => {
+            tracing::warn!("media upload deferred; the attachment is kept");
+            retry_or_fail(runtime, row);
+        }
+    }
+    true
 }
 
 /// An upload that is no longer pending is published only when the core confirms its descriptor. A

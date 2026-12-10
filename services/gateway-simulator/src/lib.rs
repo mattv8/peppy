@@ -16,7 +16,7 @@ use thiserror::Error;
 
 mod transport;
 pub mod worker_retention;
-pub use transport::{HttpTransport, http_client, private_http_transport};
+pub use transport::{HttpTransport, http_client, private_http_transport, public_http_transport};
 
 #[derive(Debug, Error)]
 pub enum SimulatorError {
@@ -116,7 +116,8 @@ pub fn read_or_create_route(state_dir: &Path) -> Result<SimulatorRoute, Simulato
     Ok(route)
 }
 
-fn create_private(path: &Path) -> Result<std::fs::File, SimulatorError> {
+/// Creates a new owner-only file and refuses to replace an existing path.
+pub fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -124,12 +125,12 @@ fn create_private(path: &Path) -> Result<std::fs::File, SimulatorError> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options.open(path).map_err(|_| SimulatorError::Io)
+    options.open(path)
 }
 
 pub fn write_state_file<T: Serialize>(path: &Path, value: &T) -> Result<(), SimulatorError> {
     let bytes = serde_json::to_vec_pretty(value).map_err(|_| SimulatorError::Response)?;
-    let mut file = create_private(path)?;
+    let mut file = create_private_file(path).map_err(|_| SimulatorError::Io)?;
     file.write_all(&bytes).map_err(|_| SimulatorError::Io)?;
     file.sync_all().map_err(|_| SimulatorError::Io)
 }
@@ -139,20 +140,10 @@ pub fn write_state_file<T: Serialize>(path: &Path, value: &T) -> Result<(), Simu
 /// fragments are never accepted as part of an origin.
 pub fn canonical_origin(value: &str) -> Result<String, SimulatorError> {
     let parsed = url::Url::parse(value).map_err(|_| SimulatorError::Response)?;
-    if !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.path() != "/"
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
+    if !transport::has_bare_origin_shape(&parsed) {
         return Err(SimulatorError::Response);
     }
-    let loopback = match parsed.host() {
-        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
-        Some(url::Host::Ipv4(address)) => address.is_loopback(),
-        Some(url::Host::Ipv6(address)) => address.is_loopback(),
-        None => false,
-    };
+    let loopback = transport::is_loopback_host(&parsed);
     if parsed.scheme() != "https" && !(parsed.scheme() == "http" && loopback) {
         return Err(SimulatorError::Response);
     }
@@ -176,11 +167,7 @@ pub fn read_state(path: &Path) -> Result<SimulatorState, SimulatorError> {
 
 pub fn write_state(path: &Path, state: &SimulatorState) -> Result<(), SimulatorError> {
     canonical_origin(&state.origin)?;
-    let bytes = serde_json::to_vec_pretty(state).map_err(|_| SimulatorError::Response)?;
-    let mut file = create_private(path)?;
-    file.write_all(&bytes).map_err(|_| SimulatorError::Io)?;
-    file.sync_all().map_err(|_| SimulatorError::Io)?;
-    Ok(())
+    write_state_file(path, state)
 }
 
 fn decode_bounded_json(bytes: &[u8]) -> Result<serde_json::Value, SimulatorError> {
@@ -201,9 +188,10 @@ pub async fn read_bounded_json(
     read_bounded_json_body(response).await
 }
 
-async fn read_bounded_json_body(
+/// Collects a response body, failing as soon as it exceeds the bounded JSON payload budget.
+pub(crate) async fn read_bounded_body(
     response: reqwest::Response,
-) -> Result<serde_json::Value, SimulatorError> {
+) -> Result<Vec<u8>, SimulatorError> {
     let mut stream = response.bytes_stream();
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
@@ -217,7 +205,13 @@ async fn read_bounded_json_body(
         }
         bytes.extend_from_slice(&chunk);
     }
-    decode_bounded_json(&bytes)
+    Ok(bytes)
+}
+
+async fn read_bounded_json_body(
+    response: reqwest::Response,
+) -> Result<serde_json::Value, SimulatorError> {
+    decode_bounded_json(&read_bounded_body(response).await?)
 }
 
 fn is_producer_identity_conflict(status: reqwest::StatusCode, body: &serde_json::Value) -> bool {
@@ -261,7 +255,7 @@ pub async fn sync_http_report(
     api_origin: &str,
     token: &str,
 ) -> Result<SyncReport, SimulatorError> {
-    let transport = transport::transport_for_validated_origin(canonical_origin(api_origin)?)?;
+    let transport = public_http_transport(api_origin)?;
     sync_http_with_transport_report(client, &transport, token).await
 }
 
@@ -333,8 +327,7 @@ pub async fn declare_compaction_capability(
     api_origin: &str,
     token: &str,
 ) -> Result<bool, SimulatorError> {
-    let api_origin = canonical_origin(api_origin)?;
-    let transport = transport::transport_for_validated_origin(api_origin)?;
+    let transport = public_http_transport(api_origin)?;
     declare_compaction_capability_with_transport(&transport, token).await
 }
 
@@ -367,10 +360,37 @@ pub async fn publish_capabilities(
     token: &str,
     subscription_id: &str,
 ) -> Result<(), SimulatorError> {
-    let api_origin = canonical_origin(api_origin)?;
-    http_client(&api_origin)?.post(format!("{api_origin}/v1/capabilities")).bearer_auth(token)
-        .json(&serde_json::json!({"simulator":true,"capabilities":{"sims":[{"subscription_id":subscription_id,"label":"Simulated SIM","sms":"available","mms":"available","mms_content_version":3}]}}))
-        .send().await.map_err(|_| SimulatorError::Http)?.error_for_status().map_err(|_| SimulatorError::Http)?;
+    let transport = public_http_transport(api_origin)?;
+    publish_capabilities_with_transport(&transport, token, subscription_id).await
+}
+
+/// Publishes the simulator's SIM capabilities through a host-configured transport.
+pub async fn publish_capabilities_with_transport(
+    transport: &HttpTransport,
+    token: &str,
+    subscription_id: &str,
+) -> Result<(), SimulatorError> {
+    transport
+        .client()
+        .post(format!("{}/v1/capabilities", transport.origin()))
+        .bearer_auth(token)
+        .json(&serde_json::json!({
+            "simulator": true,
+            "capabilities": {
+                "sims": [{
+                    "subscription_id": subscription_id,
+                    "label": "Simulated SIM",
+                    "sms": "available",
+                    "mms": "available",
+                    "mms_content_version": 3
+                }]
+            }
+        }))
+        .send()
+        .await
+        .map_err(|_| SimulatorError::Http)?
+        .error_for_status()
+        .map_err(|_| SimulatorError::Http)?;
     Ok(())
 }
 
@@ -382,7 +402,7 @@ pub async fn resync_snapshot(
     api_origin: &str,
     token: &str,
 ) -> Result<usize, SimulatorError> {
-    let transport = transport::transport_for_validated_origin(canonical_origin(api_origin)?)?;
+    let transport = public_http_transport(api_origin)?;
     resync_snapshot_with_transport(client, &transport, token).await
 }
 
@@ -403,7 +423,7 @@ pub async fn bootstrap_snapshot(
     token: &str,
     own_device_id: DeviceId,
 ) -> Result<usize, SimulatorError> {
-    let transport = transport::transport_for_validated_origin(canonical_origin(api_origin)?)?;
+    let transport = public_http_transport(api_origin)?;
     import_snapshot(client, &transport, token, Some(own_device_id)).await
 }
 
@@ -537,7 +557,7 @@ pub async fn upload_pending(
     api_origin: &str,
     token: &str,
 ) -> Result<usize, SimulatorError> {
-    let transport = transport::transport_for_validated_origin(canonical_origin(api_origin)?)?;
+    let transport = public_http_transport(api_origin)?;
     upload_pending_with_transport(client, &transport, token).await
 }
 
@@ -645,7 +665,7 @@ pub async fn drain_media(
     token: &str,
     state_dir: &Path,
 ) -> Result<(), SimulatorError> {
-    let transport = transport::transport_for_validated_origin(canonical_origin(api_origin)?)?;
+    let transport = public_http_transport(api_origin)?;
     drain_media_with_transport(client, &transport, token, state_dir).await
 }
 
@@ -941,22 +961,26 @@ async fn checked(response: reqwest::Response) -> Result<reqwest::Response, Uploa
     if status.is_success() {
         return Ok(response);
     }
-    let code = if status.is_client_error() {
-        read_bounded_json_body(response)
-            .await
-            .ok()
-            .and_then(|body| {
-                body.get("code")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            })
-    } else {
-        None
-    };
     Err(UploadAttempt::Refused {
         status: status.as_u16(),
-        code,
+        code: client_error_code(response).await,
     })
+}
+
+/// The JSON `code` of a client-error response. Other statuses, and client errors whose body is
+/// unreadable or carries no string code, yield `None`.
+async fn client_error_code(response: reqwest::Response) -> Option<String> {
+    if !response.status().is_client_error() {
+        return None;
+    }
+    read_bounded_json_body(response)
+        .await
+        .ok()
+        .and_then(|body| {
+            body.get("code")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
 }
 
 async fn checked_json(response: reqwest::Response) -> Result<serde_json::Value, UploadAttempt> {
@@ -1095,20 +1119,10 @@ async fn upload_response(
     if response.status().is_success() {
         return Ok(response);
     }
-    if response.status().is_client_error() {
-        return match read_bounded_json_body(response).await {
-            Ok(body)
-                if body
-                    .get("code")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some() =>
-            {
-                Err(SimulatorError::Rejected(endpoint))
-            }
-            _ => Err(SimulatorError::Http),
-        };
+    match client_error_code(response).await {
+        Some(_) => Err(SimulatorError::Rejected(endpoint)),
+        None => Err(SimulatorError::Http),
     }
-    Err(SimulatorError::Http)
 }
 
 async fn remove_stale_download_parts(download_dir: &Path) -> Result<(), SimulatorError> {

@@ -3,6 +3,8 @@ package protocol
 import (
 	"encoding/base64"
 	"unicode/utf8"
+
+	"github.com/mattv8/peppy/services/connector/bridge/internal/validate"
 )
 
 // exactBase64 checks standard padded base64 that decodes to exactly size bytes.
@@ -55,28 +57,16 @@ func checkOptionalText(value *string, min, max int) error {
 
 // checkSnakeID requires 1 to max bytes of [a-z0-9_].
 func checkSnakeID(value string, max int) error {
-	if len(value) < 1 || len(value) > max {
+	if !validate.SnakeID(value, max) {
 		return invalid("identifier")
-	}
-	for i := 0; i < len(value); i++ {
-		c := value[i]
-		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_') {
-			return invalid("identifier")
-		}
 	}
 	return nil
 }
 
 // validateNetworkID requires 1 to 32 bytes of [a-z0-9-].
 func validateNetworkID(value string) error {
-	if len(value) < 1 || len(value) > 32 {
+	if !validate.NetworkID(value) {
 		return invalid("network id")
-	}
-	for i := 0; i < len(value); i++ {
-		c := value[i]
-		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
-			return invalid("network id")
-		}
 	}
 	return nil
 }
@@ -94,10 +84,5 @@ func validateNetworkIDs(networks []string) error {
 }
 
 func oneOf(value string, allowed ...string) bool {
-	for _, candidate := range allowed {
-		if value == candidate {
-			return true
-		}
-	}
-	return false
+	return validate.OneOf(value, allowed...)
 }

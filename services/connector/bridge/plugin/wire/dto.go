@@ -6,9 +6,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"unicode/utf8"
 
-	"github.com/google/uuid"
+	"github.com/mattv8/peppy/services/connector/bridge/internal/validate"
 	"github.com/mattv8/peppy/services/connector/bridge/network"
 	"github.com/mattv8/peppy/services/connector/bridge/protocol"
 )
@@ -25,10 +24,8 @@ const (
 )
 
 var (
-	dtoNetworkIDPattern = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
-	dtoSnakeIDPattern   = regexp.MustCompile(`^[a-z0-9_]{1,32}$`)
-	dtoPluginIDPattern  = regexp.MustCompile(`^[a-z0-9.-]{1,128}$`)
-	dtoVersionPattern   = regexp.MustCompile(`^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$`)
+	dtoPluginIDPattern = regexp.MustCompile(`^[a-z0-9.-]{1,128}$`)
+	dtoVersionPattern  = regexp.MustCompile(`^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$`)
 )
 
 // InitRequest is the init body: the host's handshake with a plugin process.
@@ -51,7 +48,7 @@ func (r InitRequest) Validate() error {
 	if !dtoVersionPattern.MatchString(r.Version) {
 		return dtoInvalid("plugin version")
 	}
-	if !dtoNetworkIDPattern.MatchString(r.Network) {
+	if !validate.NetworkID(r.Network) {
 		return dtoInvalid("network id")
 	}
 	return checkDTOAbsPath("accounts dir", r.AccountsDir)
@@ -83,7 +80,7 @@ func (r LoginStartRequest) Validate() error {
 	if err := checkDTOUUID("login id", r.LoginID); err != nil {
 		return err
 	}
-	if !dtoSnakeIDPattern.MatchString(r.Flow) {
+	if !validate.SnakeID(r.Flow, 32) {
 		return dtoInvalid("login flow")
 	}
 	return nil
@@ -104,7 +101,7 @@ func (r LoginInputRequest) Validate() error {
 		return dtoInvalid("login fields")
 	}
 	for key, value := range r.Fields {
-		if !dtoSnakeIDPattern.MatchString(key) {
+		if !validate.SnakeID(key, 32) {
 			return dtoInvalid("field id")
 		}
 		if err := checkDTOText("field value", value, 0, protocol.LoginFieldValueMaxChars); err != nil {
@@ -171,7 +168,7 @@ type StoreCloseRequest struct {
 
 // Validate checks the kind, the network and the id that the kind implies.
 func (r StoreCloseRequest) Validate() error {
-	if !dtoNetworkIDPattern.MatchString(r.Network) {
+	if !validate.NetworkID(r.Network) {
 		return dtoInvalid("network id")
 	}
 	switch r.Kind {
@@ -207,7 +204,7 @@ type LeaseAccountRequest struct {
 
 // Validate checks the network and the account id.
 func (r LeaseAccountRequest) Validate() error {
-	if !dtoNetworkIDPattern.MatchString(r.Network) {
+	if !validate.NetworkID(r.Network) {
 		return dtoInvalid("network id")
 	}
 	return checkDTOText("account id", r.AccountID, 1, 128)
@@ -221,7 +218,7 @@ type LeasePendingRequest struct {
 
 // Validate checks the network and the login id.
 func (r LeasePendingRequest) Validate() error {
-	if !dtoNetworkIDPattern.MatchString(r.Network) {
+	if !validate.NetworkID(r.Network) {
 		return dtoInvalid("network id")
 	}
 	return checkDTOUUID("login id", r.LoginID)
@@ -253,7 +250,7 @@ type PromotePendingRequest struct {
 
 // Validate checks the network, the login id and the account id.
 func (r PromotePendingRequest) Validate() error {
-	if !dtoNetworkIDPattern.MatchString(r.Network) {
+	if !validate.NetworkID(r.Network) {
 		return dtoInvalid("network id")
 	}
 	if err := checkDTOUUID("login id", r.LoginID); err != nil {
@@ -270,7 +267,7 @@ type DeleteAccountRequest struct {
 
 // Validate checks the network and the account id.
 func (r DeleteAccountRequest) Validate() error {
-	if !dtoNetworkIDPattern.MatchString(r.Network) {
+	if !validate.NetworkID(r.Network) {
 		return dtoInvalid("network id")
 	}
 	return checkDTOText("account id", r.AccountID, 1, 128)
@@ -284,7 +281,7 @@ type DeletePendingRequest struct {
 
 // Validate checks the network and the login id.
 func (r DeletePendingRequest) Validate() error {
-	if !dtoNetworkIDPattern.MatchString(r.Network) {
+	if !validate.NetworkID(r.Network) {
 		return dtoInvalid("network id")
 	}
 	return checkDTOUUID("login id", r.LoginID)
@@ -297,8 +294,7 @@ func dtoInvalid(field string) error {
 
 // checkDTOText requires valid UTF-8 without NUL whose length in characters lies in min..max.
 func checkDTOText(field, value string, min, max int) error {
-	chars := utf8.RuneCountInString(value)
-	if !utf8.ValidString(value) || chars < min || chars > max || strings.IndexByte(value, 0) >= 0 {
+	if !validate.Text(value, min, max) {
 		return dtoInvalid(field)
 	}
 	return nil
@@ -306,8 +302,7 @@ func checkDTOText(field, value string, min, max int) error {
 
 // checkDTOUUID requires the canonical lowercase hyphenated form.
 func checkDTOUUID(field, value string) error {
-	id, err := uuid.Parse(value)
-	if err != nil || id.String() != value {
+	if !validate.UUID(value) {
 		return dtoInvalid(field)
 	}
 	return nil
