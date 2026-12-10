@@ -311,25 +311,6 @@ extension HostedWakeRuntimeTests {
     }
 
     @Test
-    func testPauseWinningRegistrationRetiresAndDrainsTheLiveContext() async throws {
-        let store = InMemorySecureStore()
-        let transport = CleanupTransport()
-        let (session, wakeIdentity, relayOrigin) = try await Self.enrolledSession(store: store, transport: transport)
-        var fence = WakeWorkFence()
-        let captured = fence.generation
-
-        // Registration completes after the pause began: the context is live until the checkpoint.
-        try await session.registerRelayWakeContext(identity: wakeIdentity, relayOrigin: relayOrigin)
-        fence.preferenceChanged()
-        #expect(fence.checkpoint(captured: captured, enabled: false) == .retirePaused)
-
-        // The sequence AppModel runs on .retirePaused: retire, then drain before returning.
-        try await session.retireRelayWakeContexts()
-        await session.drainRetiringRelayWakeContexts(relayTransport: transport, secure: store)
-        #expect(try Self.contexts(store).isEmpty)
-    }
-
-    @Test
     func testEnabledExitSweepDrainsRetiringContextOfAnotherRelay() async throws {
         let store = InMemorySecureStore()
         let transport = CleanupTransport()

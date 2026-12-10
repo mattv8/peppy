@@ -716,7 +716,13 @@ actor RereadDriftProvider: ContactsProvider {
             default: path.hasSuffix("/references")
             }
         }.count
-        #expect(first.media.failed + first.media.removedByStoragePolicy >= 1)
+        #expect(attempts >= 1, "the first pass must reach the selected endpoint")
+        // NOTE(PD-08): upload-stage removals currently increment failed instead of removedByStoragePolicy.
+        if stage == "references" {
+            #expect(first.media.removedByStoragePolicy >= 1)
+        } else {
+            #expect(first.media.failed >= 1)
+        }
 
         _ = try await owner.contactsPass(
             reason: .backgroundProcessing, provider: provider, preferences: preferences, isCancelled: { false }
@@ -742,7 +748,11 @@ actor RereadDriftProvider: ContactsProvider {
         let preferences = InMemoryContactsPreferences(ContactsPreferences(enabled: true))
         let body: Data = switch bodyKind {
         case "invalid-utf8": Data([0xff])
-        case "oversized": Data(repeating: 0x20, count: Int(attachmentRetentionResponseMaxBytes()) + 1)
+        case "oversized":
+            {
+                let json = Data(#"{"code":"attachment_removed_by_storage_policy"}"#.utf8)
+                return json + Data(repeating: 0x20, count: Int(attachmentRetentionResponseMaxBytes()) + 1 - json.count)
+            }()
         default: Data("<html>gone</html>".utf8)
         }
         server.mutate { fake in

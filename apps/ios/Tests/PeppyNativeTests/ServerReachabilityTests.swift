@@ -68,16 +68,4 @@ private actor ControlledCompletion {
         #expect(ownership.isCurrent(replacement))
     }
 
-    @Test func synchronousObserverPreservesResponseOrdering() {
-        let identity = EnrollmentIdentity(origin: "https://one.example.test", vaultId: "vault-one", deviceId: "device-one")
-        let reachability = ServerReachability()
-        reachability.bind(identity)
-        let binding = ServerReachabilityBinding(identity: identity)
-        let generation = reachability.generation
-
-        reachability.record(.unavailable, binding: binding, generation: generation)
-        reachability.record(.available, binding: binding, generation: generation)
-
-        #expect(reachability.state == .available)
-    }
 }

@@ -224,8 +224,9 @@ func sampleContacts(_ count: Int) -> [PlatformContact] {
     }
 
     @Test func contactsPreferencesPreserveUnsetAndExplicitStops() {
-        let defaults = UserDefaults(suiteName: "ContactsIntegrationTests.preferences")!
-        defaults.removePersistentDomain(forName: "ContactsIntegrationTests.preferences")
+        let suite = "ContactsIntegrationTests.preferences.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
         let preferences = UserDefaultsContactsPreferences(defaults: defaults)
 
         #expect(preferences.load().intent == .unset)
@@ -243,8 +244,9 @@ func sampleContacts(_ count: Int) -> [PlatformContact] {
         let client: NativeClient
         let provider: WritableFakeProvider
         let preferences: InMemoryContactsPreferences
+        let scratch = ScopedTemporaryDirectory()
         var coordinator: NativeContactsCoordinator {
-            NativeContactsCoordinator(client: client, deviceId: deviceId, provider: provider, preferences: preferences)
+            NativeContactsCoordinator(client: client, deviceId: deviceId, provider: provider, preferences: preferences, scratch: scratch.url)
         }
         func run(_ reason: ContactsPassReason = .foreground, cancelled: @escaping @Sendable () -> Bool = { false }) async throws -> ContactsSyncReport {
             try await coordinator.run(reason: reason, isCancelled: cancelled)
@@ -279,6 +281,8 @@ func sampleContacts(_ count: Int) -> [PlatformContact] {
     }
 
     @Test func contactBookSelectionWaitsThenMintsAndReusesOwnedBook() async throws {
+        let scratch = ScopedTemporaryDirectory()
+        defer { withExtendedLifetime(scratch) {} }
         let server = try FakeServer(passphrase: passphrase)
         let deviceId = UUID().uuidString.lowercased()
         let client = try openUnlockedClient(server, passphrase: passphrase, deviceId: deviceId)
@@ -293,7 +297,7 @@ func sampleContacts(_ count: Int) -> [PlatformContact] {
         await provider.configure { $0.book = sampleContacts(1) }
         let coordinator = NativeContactsCoordinator(
             client: client, deviceId: deviceId, provider: provider,
-            preferences: InMemoryContactsPreferences(ContactsPreferences(enabled: true))
+            preferences: InMemoryContactsPreferences(ContactsPreferences(enabled: true)), scratch: scratch.url
         )
         let report = try await coordinator.run(reason: .foreground, isCancelled: { false })
         let bookId = try #require(report.bookId)
@@ -301,6 +305,8 @@ func sampleContacts(_ count: Int) -> [PlatformContact] {
     }
 
     @Test func inheritedSelectionRetiresTheSupersededMintAfterTheTakeoverScan() async throws {
+        let scratch = ScopedTemporaryDirectory()
+        defer { withExtendedLifetime(scratch) {} }
         let server = try FakeServer(passphrase: passphrase)
         let hint = Data(repeating: 3, count: 32)
         let predecessorId = UUID().uuidString.lowercased()
@@ -314,7 +320,7 @@ func sampleContacts(_ count: Int) -> [PlatformContact] {
         await predecessorProvider.configure { $0.book = sampleContacts(12) }
         let predecessorCoordinator = NativeContactsCoordinator(
             client: predecessor, deviceId: predecessorId, provider: predecessorProvider,
-            preferences: InMemoryContactsPreferences(ContactsPreferences(enabled: true))
+            preferences: InMemoryContactsPreferences(ContactsPreferences(enabled: true)), scratch: scratch.url
         )
         let inheritedBookId = try #require(try await predecessorCoordinator.run(reason: .foreground, isCancelled: { false }).bookId)
         _ = try await ForegroundSync(client: predecessor, server: serverClient(server), vaultId: server.vaultId).run()
@@ -329,7 +335,7 @@ func sampleContacts(_ count: Int) -> [PlatformContact] {
         await successorProvider.configure { $0.book = sampleContacts(12) }
         let successorCoordinator = NativeContactsCoordinator(
             client: successor, deviceId: successorId, provider: successorProvider,
-            preferences: InMemoryContactsPreferences(ContactsPreferences(enabled: true))
+            preferences: InMemoryContactsPreferences(ContactsPreferences(enabled: true)), scratch: scratch.url
         )
         let supersededBookId = try #require(try await successorCoordinator.run(reason: .foreground, isCancelled: { false }).bookId)
 
@@ -924,7 +930,7 @@ func sampleContacts(_ count: Int) -> [PlatformContact] {
             "patches": [["op": "replace", "path": "nickname", "value": "x"]],
         ])
         let limited = WritableFakeProvider.OutOfGrant()
-        let coordinator = NativeContactsCoordinator(client: owner.client, deviceId: owner.deviceId, provider: limited, preferences: owner.preferences)
+        let coordinator = NativeContactsCoordinator(client: owner.client, deviceId: owner.deviceId, provider: limited, preferences: owner.preferences, scratch: owner.scratch.url)
         let denied = await coordinator.apply(request: update, requestId: update["request_id"] as! String, book: [:], bookId: bookId, access: .limited)
         guard case .failed("out_of_grant") = denied else { Issue.record("out-of-grant must fail explicitly"); return }
     }

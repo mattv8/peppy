@@ -49,6 +49,35 @@ private struct CancellationProbe: Sendable {
         )
     }
 
+    @Test func serverErrorFixturesAreInterpretedByClient() async throws {
+        let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../../packages/contracts/fixtures/server")
+        let resync = try Data(contentsOf: fixtures.appendingPathComponent("events.409.json"))
+        let denied = try Data(contentsOf: fixtures.appendingPathComponent("owner-required.403.json"))
+
+        let resyncTransport = RecordingTransport { request in
+            HTTPResponse(status: 409, url: request.url, body: resync)
+        }
+        var meter = RequestMeter(limit: 1)
+        do {
+            _ = try await client(resyncTransport).get("/v1/events", limit: ServerClient.maxSmallBytes, meter: &meter)
+            Issue.record("Expected resync error")
+        } catch let error as ClientError {
+            #expect(error == .resyncRequired(reason: "cursor_expired"))
+        }
+
+        let deniedTransport = RecordingTransport { request in
+            HTTPResponse(status: 403, url: request.url, body: denied)
+        }
+        meter = RequestMeter(limit: 1)
+        do {
+            _ = try await client(deniedTransport).post("/v1/events", json: Data("{}".utf8), preserveCodedForbidden: true, meter: &meter)
+            Issue.record("Expected coded forbidden error")
+        } catch let error as ClientError {
+            #expect(error == .server(status: 403, code: "owner_required"))
+        }
+    }
+
     @Test func getPreservesQueryAuthorizationAndResponseLimit() async throws {
         let transport = RecordingTransport { request in
             HTTPResponse(status: 200, url: request.url, body: Data("{\"high_water_cursor\":\"0\"}".utf8))

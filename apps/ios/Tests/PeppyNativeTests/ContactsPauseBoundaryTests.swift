@@ -95,14 +95,15 @@ private actor PausedProvider: ContactsProvider {
 
     private func coordinator(
         _ provider: any ContactsProvider,
-        preferences: InMemoryContactsPreferences
+        preferences: InMemoryContactsPreferences,
+        scratch: URL
     ) throws -> (NativeContactsCoordinator, NativeClient) {
         let server = try FakeServer(passphrase: passphrase)
         let deviceId = UUID().uuidString.lowercased()
         let client = try openUnlockedClient(server, passphrase: passphrase, deviceId: deviceId)
         try client.registerDeviceHint(platform: "ios", hint: Data(repeating: 8, count: 32))
         try client.observeServerHighWater(highWaterCursor: "0")
-        return (NativeContactsCoordinator(client: client, deviceId: deviceId, provider: provider, preferences: preferences), client)
+        return (NativeContactsCoordinator(client: client, deviceId: deviceId, provider: provider, preferences: preferences, scratch: scratch), client)
     }
 
     private func bookView(_ client: NativeClient, bookId: String) throws -> String {
@@ -113,12 +114,13 @@ private actor PausedProvider: ContactsProvider {
 
     private func pauseDuring(
         _ boundary: PausedProvider.Boundary,
+        scratch: URL,
         configure: @escaping @Sendable (WritableFakeProvider) async -> Void = { _ in }
     ) async throws -> (ContactsSyncReport, String, String, WritableFakeProvider, InMemoryContactsPreferences, NativeContactsCoordinator) {
         let base = WritableFakeProvider()
         await base.configure { $0.book = sampleContacts(1); $0.historyEnabled = true }
         let preferences = InMemoryContactsPreferences(ContactsPreferences(enabled: true))
-        let initial = try coordinator(base, preferences: preferences)
+        let initial = try coordinator(base, preferences: preferences, scratch: scratch)
         let first = try await initial.0.run(reason: .foreground, isCancelled: { false })
         let bookId = try #require(first.bookId)
         let before = try bookView(initial.1, bookId: bookId)
@@ -126,7 +128,7 @@ private actor PausedProvider: ContactsProvider {
 
         let gate = PauseGate()
         let paused = PausedProvider(base: base, boundary: boundary, gate: gate)
-        let subject = NativeContactsCoordinator(client: initial.1, deviceId: initial.0.deviceId, provider: paused, preferences: preferences)
+        let subject = NativeContactsCoordinator(client: initial.1, deviceId: initial.0.deviceId, provider: paused, preferences: preferences, scratch: scratch)
         async let pass = subject.run(reason: .foreground, isCancelled: { !preferences.load().enabled })
         await gate.waitUntilEntered()
         preferences.save(ContactsPreferences(intent: .stopped))
@@ -137,7 +139,9 @@ private actor PausedProvider: ContactsProvider {
 
     @Test(arguments: [PausedProvider.Boundary.access, .containers, .changes])
     private func pausingAfterReadKeepsPublishedBookAndCheckpoint(boundary: PausedProvider.Boundary) async throws {
-        let (report, before, after, _, preferences, _) = try await pauseDuring(boundary) { base in
+        let scratch = ScopedTemporaryDirectory()
+        defer { withExtendedLifetime(scratch) {} }
+        let (report, before, after, _, preferences, _) = try await pauseDuring(boundary, scratch: scratch.url) { base in
             if boundary == .changes { await base.rename("os-c0", given: "Changed while paused") }
         }
         #expect(report.outcome == .partial)
@@ -147,8 +151,10 @@ private actor PausedProvider: ContactsProvider {
     }
 
     @Test func pausingDuringPhotoReadDoesNotPrepareOrCaptureThePhoto() async throws {
+        let scratch = ScopedTemporaryDirectory()
+        defer { withExtendedLifetime(scratch) {} }
         let image = try #require(syntheticImage())
-        let (report, before, after, base, preferences, resumed) = try await pauseDuring(.photo) { base in
+        let (report, before, after, base, preferences, resumed) = try await pauseDuring(.photo, scratch: scratch.url) { base in
             await base.setPhoto("os-c0", image)
         }
         #expect(report.photosCaptured == 0 && report.photosRemoved == 0)
@@ -163,15 +169,17 @@ private actor PausedProvider: ContactsProvider {
     }
 
     @Test func pauseAfterAnIssuedSaveReconcilesItsReturnedEvidenceWithoutRetrying() async throws {
+        let scratch = ScopedTemporaryDirectory()
+        defer { withExtendedLifetime(scratch) {} }
         let base = WritableFakeProvider()
         await base.configure { $0.book = sampleContacts(1) }
         let preferences = InMemoryContactsPreferences(ContactsPreferences(enabled: true))
-        let ready = try coordinator(base, preferences: preferences)
+        let ready = try coordinator(base, preferences: preferences, scratch: scratch.url)
         let first = try await ready.0.run(reason: .foreground, isCancelled: { false })
         let bookId = try #require(first.bookId)
         let gate = PauseGate()
         let paused = PausedProvider(base: base, boundary: .save, gate: gate)
-        let subject = NativeContactsCoordinator(client: ready.1, deviceId: ready.0.deviceId, provider: paused, preferences: preferences)
+        let subject = NativeContactsCoordinator(client: ready.1, deviceId: ready.0.deviceId, provider: paused, preferences: preferences, scratch: scratch.url)
         let request: [String: Any] = ["kind": "create", "name": ["given": "Saved"], "display_name": "Saved"]
 
         async let outcome = subject.apply(request: request, requestId: UUID().uuidString, book: [:], bookId: bookId, access: .full)
@@ -185,11 +193,13 @@ private actor PausedProvider: ContactsProvider {
     }
 
     @Test func pausedActiveSweepRetainsTheInterruptedPhotoForOneLaterCapture() async throws {
+        let scratch = ScopedTemporaryDirectory()
+        defer { withExtendedLifetime(scratch) {} }
         let image = try #require(syntheticImage())
         let base = WritableFakeProvider()
         await base.configure { $0.book = sampleContacts(1); $0.historyEnabled = true }
         let preferences = InMemoryContactsPreferences(ContactsPreferences(enabled: true))
-        let initial = try coordinator(base, preferences: preferences)
+        let initial = try coordinator(base, preferences: preferences, scratch: scratch.url)
         let first = try await initial.0.run(reason: .foreground, isCancelled: { false })
         let bookId = try #require(first.bookId)
         var checkpoint = try initial.0.readCheckpoint(bookId)
@@ -201,7 +211,7 @@ private actor PausedProvider: ContactsProvider {
 
         let gate = PauseGate()
         let paused = PausedProvider(base: base, boundary: .photo, gate: gate)
-        let subject = NativeContactsCoordinator(client: initial.1, deviceId: initial.0.deviceId, provider: paused, preferences: preferences)
+        let subject = NativeContactsCoordinator(client: initial.1, deviceId: initial.0.deviceId, provider: paused, preferences: preferences, scratch: scratch.url)
         async let pass = subject.run(reason: .foreground, isCancelled: { !preferences.load().enabled })
         await gate.waitUntilEntered()
         preferences.save(ContactsPreferences(intent: .stopped))
@@ -218,10 +228,12 @@ private actor PausedProvider: ContactsProvider {
     }
 
     @Test func enabledControlCapturesAndUpdatesNormally() async throws {
+        let scratch = ScopedTemporaryDirectory()
+        defer { withExtendedLifetime(scratch) {} }
         let base = WritableFakeProvider()
         await base.configure { $0.book = sampleContacts(1); $0.historyEnabled = true }
         let preferences = InMemoryContactsPreferences(ContactsPreferences(enabled: true))
-        let subject = try coordinator(base, preferences: preferences)
+        let subject = try coordinator(base, preferences: preferences, scratch: scratch.url)
         let first = try await subject.0.run(reason: .foreground, isCancelled: { false })
         await base.rename("os-c0", given: "Enabled update")
         let second = try await subject.0.run(reason: .foreground, isCancelled: { false })

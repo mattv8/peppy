@@ -203,7 +203,7 @@ struct EnrollmentInstallIntegrationTests {
         try phone.approve()
         let installed = try await session.confirmPhoneEnrollment(sharedSecret: nil)
         #expect(installed.keysUnlocked)
-        #expect(try #require(installed.identity).account("device-token").isEmpty == false)
+        #expect(store.value(try #require(installed.identity).account("device-token")) != nil)
 
         await session.close()
         let reopened = NativeSession(secureStore: store, transport: transport, databaseDirectory: directory, allowLoopbackHTTP: false)
