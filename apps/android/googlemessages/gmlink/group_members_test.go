@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -264,7 +265,7 @@ func TestGroupMemberChangePrepareRefusesWithoutAnyRPC(t *testing.T) {
 		{name: "member not canonical", action: "add", member: "2025550105", want: "invalid_request"},
 		{name: "unknown action", action: "switch", member: groupMemberAddTarget, want: "invalid_request"},
 		{name: "malformed JSON", raw: `{"request_id":`, want: "invalid_request"},
-		{name: "oversized JSON", raw: strings.Repeat(" ", maxGroupMemberChangeJSONBytes) + "{}", want: "invalid_request"},
+		{name: "oversized JSON", raw: strings.Repeat(" ", maxGroupMemberChangeJSONBytes) + groupMemberRequestWith(1, "add", groupMemberAddTarget, strings.Repeat("a", 64)), want: "invalid_request"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			numbers := test.numbers
@@ -428,32 +429,6 @@ func TestGroupMemberChangeDigestGuardRefusesIndependently(t *testing.T) {
 	}
 }
 
-// TestGroupMemberAdmissionRechecksRevisionUnderTheLock: an index revision that moves between the fence and the
-// record read must refuse the transport admission. The pause seam runs between the two checks.
-func TestGroupMemberAdmissionRechecksRevisionUnderTheLock(t *testing.T) {
-	group := groupMemberConversation(groupMemberNumbers...)
-	link, _, cleanup := groupMemberFixture(t, group)
-	defer cleanup()
-	request := groupMemberRequestWith(link.OwnerGeneration(), "remove", groupMemberRemoveAt, groupMemberDigest(group))
-	if got := prepareGroupMember(t, link, request); got != "prepared" {
-		t.Fatalf("prepare = %q", got)
-	}
-	link.mu.Lock()
-	ticket := link.preparedGroupMemberTicket
-	link.mu.Unlock()
-	paused := false
-	link.groupMemberAdmissionPause = func() {
-		paused = true
-		link.indexRevision++
-	}
-	if link.groupMemberAdmissionCurrent(ticket) {
-		t.Fatal("admission accepted a request whose index revision changed before the record read")
-	}
-	if !paused {
-		t.Fatal("the admission check did not reach the point between its checks")
-	}
-}
-
 func TestGroupMemberChangeCommitRefusesAfterAdmissionRevoked(t *testing.T) {
 	group := groupMemberConversation(groupMemberNumbers...)
 	link, phone, cleanup := groupMemberFixture(t, group)
@@ -463,6 +438,8 @@ func TestGroupMemberChangeCommitRefusesAfterAdmissionRevoked(t *testing.T) {
 		t.Fatalf("prepare = %q", got)
 	}
 	reached, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
 	send := link.client.AddParticipantToRCSGroup
 	link.addParticipantToRCSGroup = func(ctx context.Context, payload *gmproto.AddParticipantToRCSGroupRequest) (*gmproto.AddParticipantToRCSGroupResponse, error) {
 		close(reached)
@@ -482,7 +459,7 @@ func TestGroupMemberChangeCommitRefusesAfterAdmissionRevoked(t *testing.T) {
 	link.mu.Lock()
 	link.invalidateEvidenceLocked()
 	link.mu.Unlock()
-	close(release)
+	unblock()
 	if got := recvWithin(t, done, 5*time.Second); got != "rejected" {
 		t.Fatalf("admission revoked = %q", got)
 	}

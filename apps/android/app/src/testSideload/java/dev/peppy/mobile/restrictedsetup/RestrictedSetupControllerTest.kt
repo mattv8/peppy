@@ -17,9 +17,16 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
+import org.junit.After
 import org.junit.Test
 
 class RestrictedSetupControllerTest {
+    private val controllers = mutableListOf<RestrictedSetupController>()
+
+    @After fun closeControllers() {
+        controllers.forEach { it.close() }
+    }
+
     @Test fun `discovery finds a pairing port and notification reply completes setup`() = runBlocking {
         val discovery = FakeDiscovery()
         val transport = FakeTransport()
@@ -623,7 +630,7 @@ class RestrictedSetupControllerTest {
         readbackDelayMillis: Long = 0,
     ) = RestrictedSetupController(
         scope, factory, RestrictedSetupAccessReadback { transport.events += "readback"; if (readbackDelayMillis > 0) delay(readbackDelayMillis); readback }, LocalAddressSupplier { addresses }, discovery, notifier, wireless, deadlines,
-    )
+    ).also { controllers += it }
 
     /** LAN address (not loopback), so NO_WIFI does not interfere with network-hint tests. */
     private fun networkController(

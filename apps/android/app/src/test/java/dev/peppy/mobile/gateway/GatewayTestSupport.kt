@@ -98,11 +98,15 @@ abstract class GatewayTestBase {
     val keys = TestKeyHolder()
     val scheduled = mutableListOf<String>()
     private var cursor = 0
+    private lateinit var originalSchedule: (Context, dev.peppy.mobile.GatewayEnqueueCause) -> Unit
+    private lateinit var originalSecretBox: SecretBox
 
     @Before
     fun resetOwner() {
         context = ApplicationProvider.getApplicationContext()
         NativeGateway.closeForTest()
+        originalSecretBox = NativeGateway.secretBox
+        originalSchedule = GatewayScheduler.schedule
         NativeGateway.secretBox = keys.box
         GatewayScheduler.schedule = { _, _ -> scheduled += "sync" }
         vaultId = SharedVault.vaultId
@@ -112,7 +116,12 @@ abstract class GatewayTestBase {
 
     @After
     fun closeOwner() {
-        NativeGateway.closeForTest()
+        try {
+            NativeGateway.closeForTest()
+        } finally {
+            GatewayScheduler.schedule = originalSchedule
+            NativeGateway.secretBox = originalSecretBox
+        }
     }
 
     fun vaultMaterial() = VaultMaterial(material.profileJson, material.headerJson)

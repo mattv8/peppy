@@ -184,8 +184,13 @@ class PhoneReadEffectsTest {
 
     @Test fun currentNotificationsAreReadBeforeFreshThread() {
         Fixture().use { fixture ->
-            fixture.provider.onThreadRead = { assertEquals(2, fixture.notifications.activeCalls) }
+            var callbackFired = false
+            fixture.provider.onThreadRead = {
+                callbackFired = true
+                assertEquals(2, fixture.notifications.activeCalls)
+            }
             fixture.runner().run()
+            assertTrue(callbackFired)
         }
     }
 

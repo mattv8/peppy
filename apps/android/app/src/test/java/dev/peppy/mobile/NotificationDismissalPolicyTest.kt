@@ -329,7 +329,7 @@ class NotificationDismissalPolicyTest : GatewayTestBase() {
             assertFalse("no hint, no phone-read wake", removalSchedulesPhoneReads(defaultSms, hint = false))
             assertTrue("hinted default-SMS removal with no core row", removalSchedulesPhoneReads(defaultSms, hint = true))
             assertFalse("another package is not the default SMS app", removalSchedulesPhoneReads("example.chat", hint = true))
-            assertFalse("an enqueued removal runs its own pass", removalSchedulesPhoneReads("example.chat", hint = true, capturedFirst = true))
+            assertFalse("an enqueued removal runs its own pass", removalSchedulesPhoneReads(defaultSms, hint = true, capturedFirst = true))
         } finally {
             setPhoneReadPendingHint(false)
             ShadowTelephony.ShadowSms.setDefaultSmsPackage(null)

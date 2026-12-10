@@ -1026,7 +1026,7 @@ class LinkRuntimeTest : GatewayTestBase() {
         override fun unlink() = Unit
         override fun stop() = Unit
         override fun close() { closed = true }
-        override fun status(): String = """{\"state\":\"unlinked\"}"""
+        override fun status(): String = """{"state":"unlinked"}"""
         override fun ownerGeneration(): Long = ownerGeneration
         open override fun setTyping(request: LinkTypingRequest): String {
             typingRequests += request

@@ -42,9 +42,11 @@ class GatewayDiagnosticsTest {
         assertEquals("3", fields[SyncTraceField.COUNT.code.toString()])
         assertEquals("2", fields[SyncTraceField.PROCESSED.code.toString()])
         assertEquals("1", fields[SyncTraceField.PENDING.code.toString()])
-        SyncDiagnostics.withTestConfiguration(false, { error("clock") }, { error("cpu") }, traces::add) {
+        val calls = AtomicLong()
+        SyncDiagnostics.withTestConfiguration(false, { calls.incrementAndGet() }, { calls.incrementAndGet() }, traces::add) {
             BackgroundDiagnostics.mmsCleanup(3, 2, 1)
         }
+        assertEquals(0L, calls.get())
         assertEquals(1, traces.size)
     }
 
@@ -175,17 +177,19 @@ class GatewayDiagnosticsTest {
         assertEquals(0L, failure.getValue(SyncTraceField.SUCCESS.code.toString()))
     }
 
-    @Test fun disabledDiagnosticsDoNotReadThrowingSuppliersDuringRealHttpSuccess() {
+    @Test fun disabledDiagnosticsDoNotInvokeSuppliersDuringRealHttpSuccess() {
+        val calls = AtomicLong()
         LoopbackHttpServer { LoopbackHttpServer.Response(200, "[]") }.use { server ->
             SyncDiagnostics.withTestConfiguration(
                 false,
-                { error("clock read") },
-                { error("CPU read") },
-                { error("sink called") },
+                { calls.incrementAndGet() },
+                { calls.incrementAndGet() },
+                { calls.incrementAndGet() },
             ) {
                 assertEquals(200, GatewayHttp(server.origin, "token").get("/v1/events").code)
             }
         }
+        assertEquals(0L, calls.get())
     }
 
     @Test fun backgroundProgressUsesOnlyNumericCountersWhenEnabled() {
@@ -204,9 +208,11 @@ class GatewayDiagnosticsTest {
     }
 
     @Test fun disabledBackgroundProgressDoesNotReadDiagnosticsSuppliers() {
-        SyncDiagnostics.withTestConfiguration(false, { error("clock read") }, { error("CPU read") }, { error("sink called") }) {
+        val calls = AtomicLong()
+        SyncDiagnostics.withTestConfiguration(false, { calls.incrementAndGet() }, { calls.incrementAndGet() }, { calls.incrementAndGet() }) {
             BackgroundDiagnostics.gateway(received = 3, snapshotReceived = 5, progressed = 2, uploaded = 1, snapshotRemaining = 4, readiness = null)
         }
+        assertEquals(0L, calls.get())
     }
 
     @Test fun gatewayReadinessFixtureRecordsCoreReadyAndBackfillState() {
@@ -246,9 +252,11 @@ class GatewayDiagnosticsTest {
     }
 
     @Test fun disabledGatewayReadinessDoesNotParseFixture() {
-        SyncDiagnostics.withTestConfiguration(false, { error("clock read") }, { error("CPU read") }, { error("sink called") }) {
+        val calls = AtomicLong()
+        SyncDiagnostics.withTestConfiguration(false, { calls.incrementAndGet() }, { calls.incrementAndGet() }, { calls.incrementAndGet() }) {
             assertEquals(null, BackgroundDiagnostics.gatewayReadiness("not-json"))
         }
+        assertEquals(0L, calls.get())
     }
 
     @Test fun contactSocketAndNotificationSummariesUseNumericFields() {
@@ -283,11 +291,13 @@ class GatewayDiagnosticsTest {
     }
 
     @Test fun disabledContactSocketAndNotificationSummariesDoNoDiagnosticsWork() {
-        SyncDiagnostics.withTestConfiguration(false, { error("clock read") }, { error("CPU read") }, { error("sink called") }) {
+        val calls = AtomicLong()
+        SyncDiagnostics.withTestConfiguration(false, { calls.incrementAndGet() }, { calls.incrementAndGet() }, { calls.incrementAndGet() }) {
             BackgroundDiagnostics.contact(false, ContactPassReport(ContactPassReport.Outcome.PARTIAL, more = true))
             BackgroundDiagnostics.socket(RemoteMessagingStatus.RECONNECTING, reconnects = 4)
             BackgroundDiagnostics.notification(active = 6, reconciled = 2, dismissed = 1)
         }
+        assertEquals(0L, calls.get())
     }
 
     @Test fun synchronousKeepEnqueueRetainsTheFirstDiagnosticParent() {

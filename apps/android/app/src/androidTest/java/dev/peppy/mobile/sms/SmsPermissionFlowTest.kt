@@ -28,6 +28,7 @@ import org.junit.Assert.*
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeFalse
+import org.junit.After
 import org.junit.Rule
 import org.junit.Test
 
@@ -35,6 +36,17 @@ import org.junit.Test
 @OptIn(ExperimentalTestApi::class)
 class SmsPermissionFlowTest {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
+
+    private var originalMmsChoice: Boolean? = null
+    private var mmsPreferencesSaved = false
+
+    @After fun restoreMmsPreferences() {
+        if (!mmsPreferencesSaved) return
+        val editor = compose.activity.getSharedPreferences("peppy-mms-capture", android.content.Context.MODE_PRIVATE).edit()
+        val original = originalMmsChoice
+        if (original == null) editor.remove("enabled") else editor.putBoolean("enabled", original)
+        check(editor.commit())
+    }
 
     @Test fun inactiveDefaultPolicyOpensEnableConsentRatherThanOffConfirmation() {
         val context = compose.activity
@@ -61,6 +73,10 @@ class SmsPermissionFlowTest {
     @Test fun decliningMmsConsentDoesNotChangeTheSmsPolicyOrRequestAccess() {
         val context = compose.activity
         assumeFalse(smsReadGranted(context))
+        val preferences = context.getSharedPreferences("peppy-mms-capture", android.content.Context.MODE_PRIVATE)
+        originalMmsChoice = if (preferences.contains("enabled")) preferences.getBoolean("enabled", false) else null
+        mmsPreferencesSaved = true
+        check(preferences.edit().remove("enabled").commit())
         val originalSmsPolicy = GatewayPolicyHost(context).smsCaptureEnabled
         val originalMmsChoice = MmsPreferences(context).enabled
         compose.setContent {

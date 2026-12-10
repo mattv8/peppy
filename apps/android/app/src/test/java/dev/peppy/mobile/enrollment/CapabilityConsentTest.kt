@@ -7,6 +7,14 @@ import org.junit.Test
 
 
 class CapabilityConsentTest {
+    @Test fun grantedAccessResultIsConsumedOnlyOnce() {
+        val awaiting = ConsentGatedToggle().requestEnable().agree(false)
+        assertEquals(ConsentEffect.REQUEST_ACCESS, awaiting.effect)
+        val applied = awaiting.state.accessResult(true)
+        assertEquals(ConsentEffect.APPLY, applied.effect)
+        assertEquals(ConsentEffect.NONE, applied.state.accessResult(true).effect)
+    }
+
     @Test fun requestEnableOpensDisclosureOnlyFromIdle() {
         assertEquals(ConsentPhase.DISCLOSURE, ConsentGatedToggle().requestEnable().phase)
         assertEquals(ConsentPhase.DISCLOSURE, ConsentGatedToggle(ConsentPhase.DISCLOSURE).requestEnable().phase)

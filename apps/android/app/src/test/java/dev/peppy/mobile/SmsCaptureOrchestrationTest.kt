@@ -12,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
+import java.util.concurrent.atomic.AtomicLong
 import org.junit.Assert.*
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -230,10 +231,12 @@ class SmsCaptureOrchestrationTest {
         val disabledCalls = mutableListOf<String>()
         val enabledCalls = mutableListOf<String>()
         val events = mutableListOf<String>()
+        val diagnosticsCalls = AtomicLong()
 
-        val disabled = SyncDiagnostics.withTestConfiguration(false, { error("clock") }, { error("cpu") }, { error("sink") }) {
+        val disabled = SyncDiagnostics.withTestConfiguration(false, { diagnosticsCalls.incrementAndGet() }, { diagnosticsCalls.incrementAndGet() }, { diagnosticsCalls.incrementAndGet() }) {
             SmsCapture.run(SmsCapturePlan("shared-generation", false, 0), FakeCore(disabledCalls), FakeProvider(listOf(record(1))))
         }
+        assertEquals(0L, diagnosticsCalls.get())
         val enabled = SyncDiagnostics.withTestConfiguration(true, { 10L }, { 1L }, events::add) {
             SmsCapture.run(SmsCapturePlan("shared-generation", false, 0), FakeCore(enabledCalls), FakeProvider(listOf(record(1))))
         }

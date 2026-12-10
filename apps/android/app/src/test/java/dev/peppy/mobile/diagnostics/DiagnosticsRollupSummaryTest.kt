@@ -5,15 +5,18 @@ import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
 import java.io.File
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -29,10 +32,12 @@ class DiagnosticsRollupSummaryTest {
     private val shareDirectory = File(context.cacheDir, "diagnostics-share")
     private val summaryCurrent = File(retainedDirectory, "summary-current.log")
     private val now = AtomicLong(START_MS)
+    private val workerFailure = AtomicReference<Throwable?>(null)
 
     @After fun cleanUp() {
         retainedDirectory.deleteRecursively()
         shareDirectory.deleteRecursively()
+        assertNull(workerFailure.get())
     }
 
     @Test fun rollupRecordsLandInTheSummaryFilesWithTheAllowedFieldSets() {
@@ -138,7 +143,7 @@ class DiagnosticsRollupSummaryTest {
             assertTrue(log.submitOwnerTask { done.countDown() })
             log.setEnabled(true)
             release.countDown()
-            done.await()
+            assertTrue(done.await(5, TimeUnit.SECONDS))
             // FIFO: this task runs after every queued one, each of which ended by servicing the pending lifecycle.
             settleOwner(log)
         }
@@ -235,7 +240,7 @@ class DiagnosticsRollupSummaryTest {
             // Admitted to the queue, then its drain hand-off is rejected and the record is removed.
             SyncDiagnostics.record(SyncTraceEvent.GATEWAY_ENQUEUE, SyncTraceField.REASON to PRODUCER_REASON)
             release.countDown()
-            done.await()
+            assertTrue(done.await(5, TimeUnit.SECONDS))
             settleOwner(log)
             exportNow(log)
             SyncDiagnostics.record(SyncTraceEvent.GATEWAY_ENQUEUE, SyncTraceField.REASON to PRODUCER_REASON)
@@ -353,7 +358,7 @@ class DiagnosticsRollupSummaryTest {
             val start = CountDownLatch(1)
             val producers = List(PRODUCERS) { producer ->
                 Thread {
-                    start.await()
+                    assertTrue(start.await(5, TimeUnit.SECONDS))
                     repeat(RECORDS_PER_PRODUCER) { index ->
                         SyncDiagnostics.record(SyncTraceEvent.GATEWAY_ENQUEUE, SyncTraceField.REASON to PRODUCER_REASON)
                         if (producer == 0 && index == HALFWAY) now.addAndGet(WINDOW_MS)
@@ -392,7 +397,7 @@ class DiagnosticsRollupSummaryTest {
     private fun settleOwner(log: DiagnosticsLog) {
         val done = CountDownLatch(1)
         assertTrue(log.submitOwnerTask { done.countDown() })
-        done.await()
+        assertTrue(done.await(5, TimeUnit.SECONDS))
     }
 
     /** Parks the owner thread until the returned latch is released, so queued work can be arranged deterministically. */
@@ -401,9 +406,9 @@ class DiagnosticsRollupSummaryTest {
         val release = CountDownLatch(1)
         assertTrue(log.submitOwnerTask {
             started.countDown()
-            release.await()
+            if (!release.await(5, TimeUnit.SECONDS)) workerFailure.compareAndSet(null, AssertionError("owner release timed out"))
         })
-        started.await()
+        assertTrue(started.await(5, TimeUnit.SECONDS))
         return release
     }
 
@@ -420,7 +425,7 @@ class DiagnosticsRollupSummaryTest {
      * Parks the owner at known points. [arm] blocks the next session-value read and [awaitEntered] returns once it is
      * blocked; [failReads] makes the next reads throw. [armPublish] blocks the next owner-side state publish the same way.
      */
-    private class Gate {
+    private inner class Gate {
         private val armed = AtomicBoolean(false)
         private val failingReads = AtomicInteger(0)
         private val entered = CountDownLatch(1)
@@ -431,17 +436,17 @@ class DiagnosticsRollupSummaryTest {
 
         fun arm() = armed.set(true)
         fun failReads(count: Int) = failingReads.set(count)
-        fun awaitEntered() = entered.await()
+        fun awaitEntered() = assertTrue(entered.await(5, TimeUnit.SECONDS))
         fun release() = released.countDown()
         fun armPublish() = publishArmed.set(true)
-        fun awaitPublishEntered() = publishEntered.await()
+        fun awaitPublishEntered() = assertTrue(publishEntered.await(5, TimeUnit.SECONDS))
         fun releasePublish() = publishReleased.countDown()
 
         fun read(): Long {
             if (failingReads.getAndUpdate { if (it > 0) it - 1 else 0 } > 0) error("session value unavailable")
             if (armed.compareAndSet(true, false)) {
                 entered.countDown()
-                released.await()
+                if (!released.await(5, TimeUnit.SECONDS)) workerFailure.compareAndSet(null, AssertionError("gate release timed out"))
             }
             return SESSION_VALUE
         }
@@ -449,7 +454,7 @@ class DiagnosticsRollupSummaryTest {
         fun onPublish() {
             if (publishArmed.compareAndSet(true, false)) {
                 publishEntered.countDown()
-                publishReleased.await()
+                if (!publishReleased.await(5, TimeUnit.SECONDS)) workerFailure.compareAndSet(null, AssertionError("publish release timed out"))
             }
         }
     }

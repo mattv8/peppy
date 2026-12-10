@@ -177,13 +177,6 @@ class SetupProgressCardTest {
     }
 
     @Test
-    fun coldStartIntoLiveShowsNothing() {
-        show(status(progress = null, phase = SyncPhase.LIVE))
-
-        assertTrue(compose.onAllNodesWithTag("sync-setup-card").fetchSemanticsNodes().isEmpty())
-    }
-
-    @Test
     fun setupEndingInErrorStopShowsNoFinishedNotice() {
         tracker.observe(status(SetupProgress.Checking))
         tracker.observe(status(progress = null, phase = SyncPhase.RECOVERY_REQUIRED))

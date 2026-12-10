@@ -423,13 +423,22 @@ class LiveTypingHostTest {
     }
 
     @Test
-    fun `recognisable bearer is absent from host diagnostics and source logging`() {
+    fun `recognisable bearer is absent from authentication failure diagnostics`() {
         val token = "recognisable-bearer-token"
-        val request = LiveTypingHost.requestFor(LiveTypingCredentials("https://example.test", token, local))
-        assertEquals("Bearer $token", request.header("Authorization"))
-        val source = java.io.File("src/gmlink/java/dev/peppy/mobile/googlemessages/live/LiveTypingHost.kt").readText()
-        assertFalse(source.contains("Log."))
-        assertFalse(source.contains("recordGoogleMessagesLinkEvent(\"live\", \"auth_refused\", token"))
+        val factory = Factory()
+        val listener = Listener()
+        val executor = QueueExecutor()
+        val host = LiveTypingHost.forTest(factory::create, Scheduler(), executor = executor)
+        val records = mutableListOf<String>()
+        SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, records::add) {
+            host.start(LiveTypingCredentials("https://example.test", token, local), listener)
+            executor.runAll()
+            factory.listeners.single().onFailure(factory.sockets.single(), RuntimeException(token), response(401))
+            executor.runAll()
+        }
+        assertEquals(listOf(LiveTypingDisabledReason.AUTHENTICATION_FAILED), listener.disabled)
+        assertTrue(records.isNotEmpty())
+        assertTrue(records.none { it.contains(token) })
     }
 
     private fun response(code: Int) = okhttp3.Response.Builder()

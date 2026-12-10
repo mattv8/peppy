@@ -323,16 +323,18 @@ class SmsCaptureSchedulingTest {
 
     @Test fun disabledDiagnosticsDoNotTouchInputsClockOrSinkAndDoNotChangeWorkerResult() {
         var runs = 0
+        val diagnosticsCalls = java.util.concurrent.atomic.AtomicLong()
         SmsCaptureWork.runner = SmsCaptureRunner { runs++; SmsCaptureSummary() }
         val disabled = SyncDiagnostics.withTestConfiguration(
             false,
-            { error("clock should not be read") },
-            { error("cpu should not be read") },
-            { error("sink should not be called") },
+            { diagnosticsCalls.incrementAndGet() },
+            { diagnosticsCalls.incrementAndGet() },
+            { diagnosticsCalls.incrementAndGet() },
             recordingThread = null,
         ) {
             TestListenableWorkerBuilder<SmsCaptureWorker>(context).build().startWork().get()
         }
+        assertEquals(0L, diagnosticsCalls.get())
         val events = CopyOnWriteArrayList<String>()
         val enabled = SyncDiagnostics.withTestConfiguration(true, { 100L }, { 1L }, events::add, recordingThread = null) {
             TestListenableWorkerBuilder<SmsCaptureWorker>(context).build().startWork().get()

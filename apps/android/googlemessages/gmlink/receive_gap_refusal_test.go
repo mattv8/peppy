@@ -14,10 +14,6 @@ import (
 // TestFetchRcsGapRefusalAndRPCEnteredPerBranch pins the refusal word and rpc_entered for every non-ok gap page
 // branch, and rpc_entered on an ok page. The code strings are unchanged.
 func TestFetchRcsGapRefusalAndRPCEnteredPerBranch(t *testing.T) {
-	previous := rcsGapPageTimeout
-	rcsGapPageTimeout = 5 * time.Millisecond
-	t.Cleanup(func() { rcsGapPageTimeout = previous })
-
 	okPage := func(context.Context, string, int64, *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
 		return &gmproto.ListMessagesResponse{
 			Messages: []*gmproto.Message{textMessage(gmproto.MessageStatusType_INCOMING_COMPLETE).Message},
@@ -60,6 +56,9 @@ func TestFetchRcsGapRefusalAndRPCEnteredPerBranch(t *testing.T) {
 	})
 
 	t.Run("rpc lock held past the page deadline", func(t *testing.T) {
+		previous := rcsGapPageTimeout
+		rcsGapPageTimeout = 5 * time.Millisecond
+		t.Cleanup(func() { rcsGapPageTimeout = previous })
 		link := fetchGapTestLink(okPage)
 		link.rpcMu.Lock()
 		defer link.rpcMu.Unlock()
@@ -114,6 +113,9 @@ func TestFetchRcsGapRefusalAndRPCEnteredPerBranch(t *testing.T) {
 	})
 
 	t.Run("rpc deadline", func(t *testing.T) {
+		previous := rcsGapPageTimeout
+		rcsGapPageTimeout = 5 * time.Millisecond
+		t.Cleanup(func() { rcsGapPageTimeout = previous })
 		link := fetchThen(nothing, func(ctx context.Context, _ string, _ int64, _ *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
 			<-ctx.Done()
 			return nil, ctx.Err()

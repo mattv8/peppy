@@ -38,11 +38,12 @@ class SyncDiagnosticsTest : GatewayTestBase() {
 
     @Test fun defaultScopedSinkSkipsBackgroundMeasurementsAndTimingSuppliers() {
         val events = CopyOnWriteArrayList<String>()
+        val calls = java.util.concurrent.atomic.AtomicLong()
         var workerFailed: Throwable? = null
         SyncDiagnostics.withTestConfiguration(
             enabled = true,
-            clock = { error("clock should not be read off-thread") },
-            cpuMs = { error("cpu should not be read off-thread") },
+            clock = { calls.incrementAndGet() },
+            cpuMs = { calls.incrementAndGet() },
             sink = events::add,
         ) {
             Thread {
@@ -53,14 +54,15 @@ class SyncDiagnosticsTest : GatewayTestBase() {
                     assertEquals("measured", SyncDiagnostics.measure(SyncTraceEvent.HTTP_REQUEST) { "measured" })
                     assertEquals("phase", SyncDiagnostics.measurePhase(1L) { "phase" })
                     assertEquals("stage", SyncDiagnostics.measureStage(SyncTraceEvent.CAPTURE_PROGRESS, SyncDiagnosticStage.SMS_LIVE) { "stage" })
-                    assertEquals("fields", SyncDiagnostics.measureWithFields(SyncTraceEvent.MMS_CAPTURE_PASS, { error("fields should not be read off-thread") }) { "fields" })
-                    assertEquals("provider", SyncDiagnostics.measureProvider({ _, _ -> error("callback should not run off-thread") }) { "provider" })
+                    assertEquals("fields", SyncDiagnostics.measureWithFields(SyncTraceEvent.MMS_CAPTURE_PASS, { calls.incrementAndGet(); emptyArray() }) { "fields" })
+                    assertEquals("provider", SyncDiagnostics.measureProvider({ _, _ -> calls.incrementAndGet() }) { "provider" })
                 } catch (error: Throwable) {
                     workerFailed = error
                 }
             }.apply { start(); join() }
         }
         assertNull(workerFailed)
+        assertEquals(0L, calls.get())
         assertTrue(events.isEmpty())
     }
 
@@ -192,12 +194,14 @@ class SyncDiagnosticsTest : GatewayTestBase() {
         assertEquals(0L, traceFields(events[2]).getValue(SyncTraceField.SUCCESS.code.toString()))
     }
 
-    @Test fun disabledMeasurementMethodsDoNotReadThrowingSuppliers() {
-        SyncDiagnostics.withTestConfiguration(false, { error("clock") }, { error("CPU") }, { error("sink") }) {
+    @Test fun disabledMeasurementMethodsDoNotInvokeSuppliers() {
+        val calls = java.util.concurrent.atomic.AtomicLong()
+        SyncDiagnostics.withTestConfiguration(false, { calls.incrementAndGet() }, { calls.incrementAndGet() }, { calls.incrementAndGet() }) {
             assertEquals("result", SyncDiagnostics.measure(SyncTraceEvent.HTTP_REQUEST) { "result" })
             assertEquals("phase", SyncDiagnostics.measurePhase(1L) { "phase" })
             assertEquals("native", SyncDiagnostics.measureNativeOpen(cold = true) { "native" })
         }
+        assertEquals(0L, calls.get())
     }
 
     @Test fun measureStageUsesInjectedClockCpuAndRecordsTheStage() {

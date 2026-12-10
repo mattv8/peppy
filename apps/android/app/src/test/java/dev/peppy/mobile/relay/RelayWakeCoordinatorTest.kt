@@ -128,9 +128,14 @@ class RelayWakeCoordinatorTest {
         val fake = FakeTransport().also { it.registerCode = 429 }
         val fixture = fixture(fake)
         assertEquals(RelayWakeReconcile.RETRY, fixture.reconcile())
+        val candidate = fixture.store.pending!!.candidate.routeId
         fake.registerCode = 201
         assertEquals(RelayWakeReconcile.PENDING, fixture.reconcile())
         assertEquals(2, fake.registers)
+        assertEquals(candidate, fixture.store.pending!!.candidate.routeId)
+        assertTrue(fixture.coordinator.saveChallenge(CHALLENGE))
+        assertEquals(RelayWakeReconcile.REGISTERED, fixture.reconcile())
+        assertEquals(candidate, JSONObject(fake.confirms.last()).getString("route_id"))
     }
 
     @Test fun expiredRegisteredChallengeStartsFreshRegistration() {

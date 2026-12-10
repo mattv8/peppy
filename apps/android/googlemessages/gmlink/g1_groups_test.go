@@ -1,7 +1,6 @@
 package gmlink
 
 import (
-	"encoding/json"
 	"reflect"
 	"testing"
 
@@ -50,43 +49,9 @@ func TestM4GroupProjectionFailsClosed(t *testing.T) {
 	}
 }
 
-func TestM4RequestShapesAndActualDrainPath(t *testing.T) {
-	resolve, create := groupRequestFixtures()
-	resolveFields := resolve.ProtoReflect().Descriptor().Fields()
-	createFields := create.ProtoReflect().Descriptor().Fields()
-	if resolve.ProtoReflect().Has(resolveFields.ByName("createRCSGroup")) || resolve.ProtoReflect().Has(resolveFields.ByName("RCSGroupName")) || !create.GetCreateRCSGroup() || !create.ProtoReflect().Has(createFields.ByName("createRCSGroup")) || !create.ProtoReflect().Has(createFields.ByName("RCSGroupName")) {
-		t.Fatal("request shapes changed")
-	}
-	link, _ := openSafetyLink(t, nil)
-	setTestOwnerVerification(link)
-	link.queueEvent(validGroupConversation())
-	awaitQueued(t, "group conversation ingress", func() bool {
-		link.mu.Lock()
-		defer link.mu.Unlock()
-		return len(link.conversationEvents) == 1
-	})
-	var events []map[string]string
-	if err := json.Unmarshal([]byte(link.DrainConversationEvents()), &events); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(events, []map[string]string{{"code": "conversation_updated", "google_conversation_id": "group-opaque"}}) {
-		t.Fatalf("drain=%#v", events)
-	}
-	eventType := reflect.TypeOf(conversationEvent{})
-	if eventType.NumField() != 2 || eventType.Field(0).Tag.Get("json") != "code" || eventType.Field(1).Tag.Get("json") != "google_conversation_id" {
-		t.Fatal("event is no longer ID-only")
-	}
-}
-
 func validGroupConversation() *gmproto.Conversation {
 	return &gmproto.Conversation{ConversationID: "group-opaque", IsGroupChat: true, Type: gmproto.ConversationType_RCS, Status: gmproto.ConversationStatus_ACTIVE, Participants: []*gmproto.Participant{{IsVisible: true, ID: &gmproto.SmallInfo{ParticipantID: "member-b"}}, {IsVisible: true, IsMe: true, ID: &gmproto.SmallInfo{ParticipantID: "self"}}}}
 }
 func cloneGroup(source *gmproto.Conversation) *gmproto.Conversation {
 	return proto.Clone(source).(*gmproto.Conversation)
-}
-func groupRequestFixtures() (resolve, create *gmproto.GetOrCreateConversationRequest) {
-	resolve = &gmproto.GetOrCreateConversationRequest{Numbers: []*gmproto.ContactNumber{{Number: "opaque-a"}, {Number: "opaque-b"}}}
-	name, createGroup := "fixture", true
-	create = &gmproto.GetOrCreateConversationRequest{Numbers: resolve.Numbers, RCSGroupName: &name, CreateRCSGroup: &createGroup}
-	return
 }

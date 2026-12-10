@@ -1,6 +1,7 @@
 package dev.peppy.mobile.diagnostics
 
 import androidx.test.core.app.ApplicationProvider
+import org.junit.After
 import org.junit.Assert.*
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -15,9 +16,14 @@ import org.robolectric.annotation.Config
 class DiagnosticsControllerTest {
     private val context = ApplicationProvider.getApplicationContext<android.content.Context>()
 
+    @After fun resetController() {
+        DiagnosticsController.setEnabled(false)
+        context.getSharedPreferences("diagnostics", android.content.Context.MODE_PRIVATE).edit().clear().commit()
+    }
+
     @Test fun preferenceDefaultsOffAndPersistsRuntimeToggle() {
+        context.getSharedPreferences("diagnostics", android.content.Context.MODE_PRIVATE).edit().clear().commit()
         val preferences = DiagnosticsPreferences(context)
-        preferences.setEnabled(false)
         assertFalse(preferences.enabled())
 
         preferences.setEnabled(true)
@@ -28,12 +34,10 @@ class DiagnosticsControllerTest {
     @Test fun controllerExposesDefaultOffAndToggleState() {
         DiagnosticsPreferences(context).setEnabled(false)
         DiagnosticsController.initialize(context)
-        DiagnosticsController.setEnabled(false)
         assertFalse(DiagnosticsController.state.value.enabled)
 
         DiagnosticsController.setEnabled(true)
 
         assertTrue(DiagnosticsController.state.value.enabled)
-        DiagnosticsController.setEnabled(false)
     }
 }

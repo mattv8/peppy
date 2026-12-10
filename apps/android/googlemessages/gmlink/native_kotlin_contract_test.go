@@ -1,3 +1,5 @@
+//go:build rcs_kotlin_contract
+
 package gmlink
 
 import (
@@ -10,7 +12,7 @@ import (
 func TestNativePrepareAcceptsKotlinCarrierBindings(t *testing.T) {
 	directory := os.Getenv("PEPPY_NATIVE_RCS_KOTLIN_FIXTURE_DIR")
 	if directory == "" {
-		t.Skip("Kotlin request fixtures were not exported")
+		t.Fatal("Kotlin request fixtures were not exported")
 	}
 	for _, source := range []string{"SubscriptionManagerPhoneNumber", "TelephonyLine1Number"} {
 		t.Run(source, func(t *testing.T) {
