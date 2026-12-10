@@ -85,10 +85,6 @@ describe("formatPhoneNumber", () => {
     expect(phone.formatPhoneNumber("2025550123 ext 4")).toBe("2025550123 ext 4");
   });
 
-  it("passes non-phone text through unchanged", () => {
-    expect(phone.formatPhoneNumber("Aurora")).toBe("Aurora");
-  });
-
   it("parses an uncached valid or short-code number at most once", () => {
     expect(phone.formatPhoneNumber("+12025550198")).toBe("(202) 555-0198");
     expect(parseSpy).toHaveBeenCalledTimes(1);

@@ -56,6 +56,32 @@ vi.mock("/core/peppy-browser-core.js", () => ({
 
 function cipherPathFor(attachmentId: string): string { return `client.db.media/cipher/${attachmentId}.ppss`; }
 
+const nextTurn = (): Promise<void> => new Promise(resolve => {
+  const channel = new MessageChannel();
+  channel.port1.onmessage = () => { channel.port1.close(); channel.port2.close(); resolve(); };
+  channel.port2.postMessage(null);
+});
+
+async function flushAsync(predicate: () => boolean): Promise<void> {
+  for (let step = 0; step < 200; step += 1) {
+    if (predicate()) return;
+    await nextTurn();
+  }
+  throw new Error("condition was not met");
+}
+
+function observeScheduledPolls(network: NonNullable<ReturnType<typeof browserHostDependencies>["network"]>) {
+  let settled = 0;
+  const timers = vi.spyOn(globalThis, "setTimeout");
+  const unsubscribe = network.subscribePollSettled!(() => { settled += 1; });
+  return {
+    wait: (count: number) => flushAsync(() => settled >= count && timers.mock.calls.filter(
+      ([callback]) => typeof callback === "function" && callback.name === "schedulePoll",
+    ).length >= count),
+    stop: () => { unsubscribe(); timers.mockRestore(); },
+  };
+}
+
 class TrustedCore {
   public envelope = "envelope-1";
   public tokenCalls = 0;
@@ -1548,22 +1574,9 @@ describe("BrowserSession", () => {
     let highWaterCursor = "42";
     let lastSeenAgeSeconds = 5;
     let eventsCalls = 0;
-    let contextCalls = 0;
     let bannerCandidates: Array<{ id: string; kind: "message"; title: string; body: string; createdAt: number }> = [];
     const shownBanners: string[] = [];
     const observedHeads: string[] = [];
-    const nextTurn = (): Promise<void> => new Promise(resolve => {
-      const channel = new MessageChannel();
-      channel.port1.onmessage = () => { channel.port1.close(); channel.port2.close(); resolve(); };
-      channel.port2.postMessage(null);
-    });
-    const flushAsync = async (predicate: () => boolean) => {
-      for (let step = 0; step < 200; step += 1) {
-        if (predicate()) return;
-        await nextTurn();
-      }
-      throw new Error("condition was not met");
-    };
 
     class IdlePollCore extends TrustedCore {
       public override async invoke(request: { command: string; args: Record<string, unknown> }): Promise<CoreResult> {
@@ -1593,7 +1606,6 @@ describe("BrowserSession", () => {
           return {};
         }
         if (command === "_worker_apply_server_context") {
-          contextCalls += 1;
           return {
             connection: args.connection,
             deviceRole: "owner",
@@ -1647,6 +1659,7 @@ describe("BrowserSession", () => {
     }));
 
     const deps = browserHostDependencies(locks(), () => undefined);
+    const polls = observeScheduledPolls(deps.network!);
     deps.notification = { available: true, permission: "granted", show: notification => { shownBanners.push(notification.tag); } };
     let networkChanges = 0;
     let unsubscribe: (() => void) | undefined;
@@ -1656,8 +1669,8 @@ describe("BrowserSession", () => {
       await host.attach(attached);
       unsubscribe = deps.network?.subscribeChanges?.(() => { networkChanges += 1; });
       attached.emit({ id: 1, command: "unlock", args: { passphrase: "correct-passphrase" } });
-      await flushAsync(() => contextCalls === 1 && attached.messages.some(message => typeof message === "object" && message !== null && "id" in message && message.id === 1));
-      await nextTurn();
+      await flushAsync(() => attached.messages.some(message => typeof message === "object" && message !== null && "id" in message && message.id === 1));
+      await polls.wait(1);
 
       expect(eventsCalls).toBe(1);
       expect(observedHeads).toEqual(["42"]);
@@ -1671,8 +1684,7 @@ describe("BrowserSession", () => {
       // Poll #2 (5s later): same high_water_cursor "42", offline last_seen_age_seconds ticks to 10.
       lastSeenAgeSeconds = 10;
       await vi.advanceTimersByTimeAsync(5_000);
-      await flushAsync(() => contextCalls === 2);
-      await nextTurn();
+      await polls.wait(2);
 
       expect(eventsCalls).toBe(2);
       expect(observedHeads).toEqual(["42"]);
@@ -1684,8 +1696,7 @@ describe("BrowserSession", () => {
       highWaterCursor = "43";
       lastSeenAgeSeconds = 15;
       await vi.advanceTimersByTimeAsync(5_000);
-      await flushAsync(() => contextCalls === 3);
-      await nextTurn();
+      await polls.wait(3);
 
       expect(eventsCalls).toBe(3);
       expect(observedHeads).toEqual(["42", "43"]);
@@ -1704,38 +1715,29 @@ describe("BrowserSession", () => {
       const changesBeforeRetry = changedCount();
       const networkChangesBeforeRetry = networkChanges;
       await vi.advanceTimersByTimeAsync(5_000);
-      await flushAsync(() => contextCalls === 4 && bannerCandidates.length === 0);
-      await nextTurn();
+      await polls.wait(4);
+      await flushAsync(() => bannerCandidates.length === 0);
       expect(shownBanners).toHaveLength(21);
       expect(networkChanges).toBe(networkChangesBeforeRetry);
       expect(changedCount()).toBe(changesBeforeRetry);
     } finally {
       unsubscribe?.();
-      await host.stop();
-      commitSpy.mockRestore();
-      productionHostFixture.core = undefined;
-      productionHostFixture.filesystem = undefined;
-      vi.unstubAllGlobals();
-      vi.useRealTimers();
+      try {
+        await host.stop();
+      } finally {
+        polls.stop();
+        commitSpy.mockRestore();
+        productionHostFixture.core = undefined;
+        productionHostFixture.filesystem = undefined;
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+      }
     }
   });
 
   it("retries _worker_observe_replay_head and broadcasts changed when an earlier idle poll head mutation rejected", async () => {
     let failObserveHead = true;
-    let contextCalls = 0;
     const observedHeads: string[] = [];
-    const nextTurn = (): Promise<void> => new Promise(resolve => {
-      const channel = new MessageChannel();
-      channel.port1.onmessage = () => { channel.port1.close(); channel.port2.close(); resolve(); };
-      channel.port2.postMessage(null);
-    });
-    const flushAsync = async (predicate: () => boolean) => {
-      for (let step = 0; step < 200; step += 1) {
-        if (predicate()) return;
-        await nextTurn();
-      }
-      throw new Error("condition was not met");
-    };
 
     class RejectOnceIdleCore extends TrustedCore {
       public override async invoke(request: { command: string; args: Record<string, unknown> }): Promise<CoreResult> {
@@ -1769,7 +1771,6 @@ describe("BrowserSession", () => {
           return {};
         }
         if (command === "_worker_apply_server_context") {
-          contextCalls += 1;
           return { connection: args.connection, deviceRole: "owner", gateways: [] };
         }
         if (command === "search_local") return { indexState: "ready", hits: [] };
@@ -1806,6 +1807,7 @@ describe("BrowserSession", () => {
     }));
 
     const deps = browserHostDependencies(locks(), () => undefined);
+    const polls = observeScheduledPolls(deps.network!);
     let networkChanges = 0;
     let unsubscribe: (() => void) | undefined;
     const host = new BrowserWorkerHost(deps);
@@ -1814,8 +1816,8 @@ describe("BrowserSession", () => {
       await host.attach(attached);
       unsubscribe = deps.network?.subscribeChanges?.(() => { networkChanges += 1; });
       attached.emit({ id: 1, command: "unlock", args: { passphrase: "correct-passphrase" } });
-      await flushAsync(() => contextCalls === 1 && attached.messages.some(message => typeof message === "object" && message !== null && "id" in message && message.id === 1));
-      await nextTurn();
+      await flushAsync(() => attached.messages.some(message => typeof message === "object" && message !== null && "id" in message && message.id === 1));
+      await polls.wait(1);
 
       expect(observedHeads).toEqual(["42"]);
       expect(networkChanges).toBe(1);
@@ -1824,8 +1826,7 @@ describe("BrowserSession", () => {
 
       // Poll #1 rejected ("error"), so backoff is 10_000ms; Poll #2 retries "42", succeeds, and broadcasts changed.
       await vi.advanceTimersByTimeAsync(10_000);
-      await flushAsync(() => contextCalls === 2);
-      await nextTurn();
+      await polls.wait(2);
 
       expect(observedHeads).toEqual(["42", "42"]);
       expect(networkChanges).toBe(2);
@@ -1833,19 +1834,22 @@ describe("BrowserSession", () => {
 
       // Poll #3 (5s later, same "42"): now settled, 0 mutations and 0 changed broadcasts.
       await vi.advanceTimersByTimeAsync(5_000);
-      await flushAsync(() => contextCalls === 3);
-      await nextTurn();
+      await polls.wait(3);
 
       expect(observedHeads).toEqual(["42", "42"]);
       expect(networkChanges).toBe(2);
       expect(changedCount()).toBe(changesAfterFailedPoll + 1);
     } finally {
       unsubscribe?.();
-      await host.stop();
-      productionHostFixture.core = undefined;
-      productionHostFixture.filesystem = undefined;
-      vi.unstubAllGlobals();
-      vi.useRealTimers();
+      try {
+        await host.stop();
+      } finally {
+        polls.stop();
+        productionHostFixture.core = undefined;
+        productionHostFixture.filesystem = undefined;
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+      }
     }
   });
 });

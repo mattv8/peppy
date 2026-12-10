@@ -31,7 +31,7 @@ describe("StartupScreen", () => {
     expect(container.querySelector("#startup-screen")).toHaveFocus();
   });
 
-  it("renders singular Loading conversation… for composer loading and ready phases and announces slow state without tick repeats", () => {
+  it("renders singular Loading conversation… for composer loading and ready phases and announces slow state without tick repeats", async () => {
     vi.useFakeTimers();
     const { container, rerender } = render(
       <StartupScreen
@@ -50,9 +50,18 @@ describe("StartupScreen", () => {
     );
 
     const announcerNode = document.getElementById("startup-announcer")!;
-    const slowText = announcerNode.textContent;
-    act(() => vi.advanceTimersByTime(1000));
-    expect(document.getElementById("startup-announcer")?.textContent).toBe(slowText);
+    const mutations: MutationRecord[] = [];
+    const observer = new MutationObserver((records) => mutations.push(...records));
+    observer.observe(announcerNode, { childList: true, subtree: true, characterData: true });
+    observer.observe(announcerNode.parentNode!, { childList: true });
+    try {
+      act(() => vi.advanceTimersByTime(1000));
+      await Promise.resolve();
+      mutations.push(...observer.takeRecords());
+      expect(mutations).toHaveLength(0);
+    } finally {
+      observer.disconnect();
+    }
 
     rerender(<StartupScreen variant="composer" progress={{ phase: "ready", elapsedMs: 500, steps: [] }} />);
     expect(document.getElementById("startup-title")).toHaveTextContent("Loading conversation…");

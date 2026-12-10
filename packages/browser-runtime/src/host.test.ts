@@ -114,7 +114,7 @@ function familyHost(enrollment: BrowserEnrollment): BrowserWorkerHost {
 }
 
 describe("browser host RPC", () => {
-  afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+  afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
 
   it("omits the worker-only expiry from a direct contact snapshot", async () => {
     const session = new FakeSession();
@@ -230,9 +230,11 @@ describe("browser host RPC", () => {
     expect(attached.messages.filter(message => (message as { event?: string }).event === "changed")).toHaveLength(1);
     attached.emit({ id: 2, command: "load_state", args: {} });
     await vi.waitFor(() => expect(response(attached, 2)).toBeDefined());
+    const contactTimer = (host as unknown as { contactExpiryTimer?: ReturnType<typeof setTimeout> }).contactExpiryTimer;
+    expect(contactTimer).toBeDefined();
     const clearTimer = vi.spyOn(globalThis, "clearTimeout");
     await host.stop();
-    expect(clearTimer).toHaveBeenCalled();
+    expect(clearTimer).toHaveBeenCalledWith(contactTimer);
     await vi.advanceTimersByTimeAsync(2_000);
     expect(attached.messages.filter(message => (message as { event?: string }).event === "changed")).toHaveLength(1);
   });

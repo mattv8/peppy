@@ -263,6 +263,8 @@ describe("RCS conversation route", () => {
       ? { ...row, rcsEncryption: undefined, messages: row.messages.map((message) => ({ ...message, transport: "rcs" as const })) }
       : row);
     const other = snapshot.conversations.find((row) => row.id !== activeId)!;
+    const activeMessage = snapshot.conversations.find((row) => row.id === activeId)!.messages[0];
+    other.messages = [{ ...activeMessage, id: "switched-timeline-message", body: "Switched conversation timeline" }];
     let release!: () => void;
     const saved = new Promise<void>((resolve) => { release = resolve; });
     const save = vi.spyOn(bridge, "save_draft").mockImplementation(async (input) => {
@@ -277,10 +279,12 @@ describe("RCS conversation route", () => {
     await waitFor(() => expect(save).toHaveBeenCalled());
     snapshot.rcsStatus!.eligibilities[0].eligibility = "unknown";
     fireEvent.click(document.querySelector<HTMLElement>(`[data-conversation-id="${other.id}"]`)!);
-    await waitFor(() => expect(document.querySelector(`[data-conversation-id="${other.id}"]`)).toHaveAttribute("aria-current", "location"));
+    await screen.findByText("Switched conversation timeline");
     await act(async () => release());
-    await waitFor(() => expect(document.querySelector(`[data-conversation-id="${other.id}"]`)).toHaveAttribute("aria-current", "location"));
+    expect(screen.getByText("Switched conversation timeline")).toBeInTheDocument();
     fireEvent.click(document.querySelector<HTMLElement>(`[data-conversation-id="${activeId}"]`)!);
+    await waitFor(() => expect(document.getElementById("unavailable-hint")).toHaveTextContent(peppyCopy.rcs_composer_status_unproven));
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("RCS pending");
     expect(send).not.toHaveBeenCalled();
   });
 });
