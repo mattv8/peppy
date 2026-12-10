@@ -545,9 +545,12 @@ class GatewaySync(
                 return true
             }
             http.setAttachmentProducerReady(false)
-            val retention = AttachmentRetentionDriver(client, http, sessionCurrent)
+            val retention = AttachmentRetentionDriver(client, http) { sessionCurrent() && effectPermitted() }
             when (retention.run()) {
-                AttachmentRetentionDriver.Outcome.STALE -> return false
+                AttachmentRetentionDriver.Outcome.STALE -> {
+                    ensureEffectsPermitted()
+                    return false
+                }
                 AttachmentRetentionDriver.Outcome.DEFERRED -> {
                     retentionAllowsProducers = false
                     if (retention.accountPaused) accountPaused = true

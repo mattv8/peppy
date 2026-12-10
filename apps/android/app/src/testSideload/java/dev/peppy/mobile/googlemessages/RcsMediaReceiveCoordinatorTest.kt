@@ -104,6 +104,21 @@ class RcsMediaReceiveCoordinatorTest {
         assertEquals("wake", h.events.last())
     }
 
+    @Test fun `too large download marks placeholder without import`() = Harness().use { h ->
+        h.downloadCode = "too_large"
+        h.run()
+        assertEquals(listOf("too_large"), h.states)
+        assertFalse(h.events.contains("import"))
+        assertFalse(h.destination!!.exists())
+    }
+
+    @Test fun `held download uses current task rather than queued reference`() = Harness().use { h ->
+        h.coordinator.submit(h.task)
+        h.currentTask = h.task.copy(mediaRef = "full-ref")
+        h.executor.runAll()
+        assertEquals(listOf("full-ref"), h.downloadedRefs)
+    }
+
     @Test fun `retirement during download cannot import publish or upload`() = Harness().use { h ->
         h.retireDuringDownload = true
         h.run()
@@ -266,6 +281,9 @@ class RcsMediaReceiveCoordinatorTest {
         var submitDuringDownload = false
         var rediscoveries = 0
         var destination: File? = null
+        val task = NativePendingRcsMediaReceive("message", 2u, "private-ref", "image/jpeg", "a.jpg", 5u, "downloading")
+        var currentTask = task
+        val downloadedRefs = mutableListOf<String>()
         var retentionPending = false
         val server = LoopbackHttpServer { request ->
             requests += request
@@ -306,6 +324,7 @@ class RcsMediaReceiveCoordinatorTest {
                 "markAttachmentUploaded" -> { events += "uploaded"; attachmentState = NativeAttachmentState.UPLOADED; Unit }
                 "gatewayFinalizeRcsMediaDownload" -> { check(attachmentState == NativeAttachmentState.UPLOADED); events += "finalize"; retentionPending = true; Unit }
                 "gatewayMarkRcsMediaDownloadState" -> { states += args!![2] as String; markWrites }
+                "gatewayPendingRcsMediaReceiveTasks" -> listOf(currentTask)
                 "attachmentRetentionProtocolEnabled" -> true
                 "prepareAttachmentRetentionOperations" -> if (retentionPending) listOf(NativePendingAttachmentRetentionOperation(NativeAttachmentUseOperationKind.REGISTER, "22222222-2222-2222-2222-222222222222", id, "33333333-3333-3333-3333-333333333333", NativeAttachmentUseKind.MESSAGE_HISTORY)) else emptyList()
                 "applyAttachmentRetentionResponse" -> { retentionPending = false; Unit }
@@ -331,7 +350,7 @@ class RcsMediaReceiveCoordinatorTest {
         override fun capacity(scope: GatewayAccountHost.AttachmentStorageScope): AttachmentStorageLoad { capacityReads++; return storage }
         override fun http(scope: GatewayAccountHost.AttachmentStorageScope) = if (isCurrent(scope)) GatewayHttp(server.origin, "token").also { it.initializeRetentionProtocol(true) } else null
         override fun download(task: NativePendingRcsMediaReceive, destination: File): String {
-            assertEquals("private-ref", task.mediaRef)
+            downloadedRefs += task.mediaRef
             events += "download"; downloads++; this.destination = destination; destination.writeText("plain")
             if (submitDuringDownload) coordinator.submit(task)
             if (throwDuringDownload) throw java.io.IOException("download interrupted")

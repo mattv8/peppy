@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -28,6 +29,7 @@ var (
 )
 
 type fullSizeMediaKey struct {
+	conversationID  string
 	messageID       string
 	actionMessageID string
 }
@@ -35,6 +37,8 @@ type fullSizeMediaKey struct {
 type fullSizeMediaRef struct {
 	mediaID string
 	key     []byte
+	mime    string
+	name    string
 }
 
 type rcsMediaResult struct {
@@ -118,15 +122,26 @@ func (link *Link) DownloadRcsMedia(requestJSON string) string {
 		return mediaJSON(rcsMediaResult{Code: "rejected"})
 	}
 	mediaID, mediaKey := media.MediaID, media.Key
+	upgraded := false
 	if media.ThumbnailOnly && media.MessageID != "" && media.ActionMessageID != "" {
-		if full, ok := link.requestFullSizeMedia(ctx, media.MessageID, media.ActionMessageID); ok {
+		if full, ok := link.requestFullSizeMedia(ctx, media.ConversationID, media.MessageID, media.ActionMessageID); ok && full.mime == media.MIME && full.name == media.Name {
 			mediaID, mediaKey = full.mediaID, full.key
+			upgraded = true
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return mediaJSON(rcsMediaResult{Code: mediaErrorCode(ctx, err)})
 	}
 	reader, err := download(ctx, mediaID, mediaKey)
+	if upgraded && err != nil && ctx.Err() == nil {
+		code := mediaDownloadErrorCode(ctx, err)
+		if code == "not_found" || code == "expired" {
+			if reader != nil {
+				reader.Close()
+			}
+			reader, err = download(ctx, media.MediaID, media.Key)
+		}
+	}
 	if err != nil || reader == nil {
 		return mediaJSON(rcsMediaResult{Code: mediaDownloadErrorCode(ctx, err)})
 	}
@@ -211,8 +226,8 @@ func (link *Link) mediaFullSizeRuntimeLocked() func(context.Context, string, str
 	return client.GetFullSizeImage
 }
 
-func (link *Link) registerFullSizeWaiter(messageID, actionMessageID string) (chan fullSizeMediaRef, func()) {
-	key := fullSizeMediaKey{messageID: messageID, actionMessageID: actionMessageID}
+func (link *Link) registerFullSizeWaiter(conversationID, messageID, actionMessageID string) (chan fullSizeMediaRef, func()) {
+	key := fullSizeMediaKey{conversationID: conversationID, messageID: messageID, actionMessageID: actionMessageID}
 	ch := make(chan fullSizeMediaRef, 1)
 	link.fullSizeMu.Lock()
 	if link.fullSizeWaiters == nil {
@@ -242,40 +257,44 @@ func (link *Link) notifyFullSizeWaiters(message *gmproto.Message) {
 	if message == nil || message.GetMessageID() == "" {
 		return
 	}
-	messageID := message.GetMessageID()
-	for _, info := range message.GetMessageInfo() {
-		if info == nil {
+	link.fullSizeMu.Lock()
+	defer link.fullSizeMu.Unlock()
+	for key, waiters := range link.fullSizeWaiters {
+		if key.messageID != message.GetMessageID() || (key.conversationID != "" && key.conversationID != message.GetConversationID()) {
 			continue
 		}
-		media := info.GetMediaContent()
-		if media == nil || media.GetMediaID() == "" || len(media.GetDecryptionKey()) != 32 {
+		var match, sole *gmproto.MessageInfo
+		count := 0
+		for _, info := range message.GetMessageInfo() {
+			media := info.GetMediaContent()
+			if media == nil {
+				continue
+			}
+			count++
+			sole = info
+			if media.GetMediaID() != "" && len(media.GetDecryptionKey()) == 32 && info.GetActionMessageID() != "" && info.GetActionMessageID() == key.actionMessageID {
+				match = info
+			}
+		}
+		if match == nil && count == 1 && sole.GetActionMessageID() == "" && sole.GetMediaContent().GetMediaID() != "" && len(sole.GetMediaContent().GetDecryptionKey()) == 32 {
+			match = sole
+		}
+		if match == nil {
 			continue
 		}
-		actionID := info.GetActionMessageID()
-		ref := fullSizeMediaRef{
-			mediaID: media.GetMediaID(),
-			key:     append([]byte(nil), media.GetDecryptionKey()...),
-		}
-		link.fullSizeMu.Lock()
-		for key, waiters := range link.fullSizeWaiters {
-			if key.messageID != messageID {
-				continue
-			}
-			if actionID != "" && key.actionMessageID != "" && key.actionMessageID != actionID {
-				continue
-			}
-			for _, ch := range waiters {
-				select {
-				case ch <- ref:
-				default:
-				}
+		media := match.GetMediaContent()
+		mime := resolvedRcsMediaMIME(media)
+		ref := fullSizeMediaRef{mediaID: media.GetMediaID(), key: append([]byte(nil), media.GetDecryptionKey()...), mime: mime, name: resolvedRcsMediaName(media, mime)}
+		for _, ch := range waiters {
+			select {
+			case ch <- ref:
+			default:
 			}
 		}
-		link.fullSizeMu.Unlock()
 	}
 }
 
-func (link *Link) requestFullSizeMedia(ctx context.Context, messageID, actionMessageID string) (fullSizeMediaRef, bool) {
+func (link *Link) requestFullSizeMedia(ctx context.Context, conversationID, messageID, actionMessageID string) (fullSizeMediaRef, bool) {
 	link.mu.Lock()
 	available := link.mediaFullSizeRuntimeLocked() != nil
 	link.mu.Unlock()
@@ -283,7 +302,7 @@ func (link *Link) requestFullSizeMedia(ctx context.Context, messageID, actionMes
 		return fullSizeMediaRef{}, false
 	}
 
-	waitCh, unregister := link.registerFullSizeWaiter(messageID, actionMessageID)
+	waitCh, unregister := link.registerFullSizeWaiter(conversationID, messageID, actionMessageID)
 	defer unregister()
 
 	rpcCtx, rpcCancel := context.WithTimeout(ctx, rcsFullSizeImageRPCTimeout)
@@ -407,12 +426,49 @@ func rcsMediaFormat(mime string) gmproto.MediaFormats {
 	return mediaType.Type
 }
 
+var rcsFormatDefaults = func() map[gmproto.MediaFormats]libgm.MediaType {
+	defaults := make(map[gmproto.MediaFormats]libgm.MediaType)
+	keys := make([]string, 0, len(libgm.MimeToMediaType))
+	for key := range libgm.MimeToMediaType {
+		if strings.Contains(key, "/") {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		mediaType := libgm.MimeToMediaType[key]
+		mediaType.Format = key
+		if _, exists := defaults[mediaType.Type]; !exists {
+			defaults[mediaType.Type] = mediaType
+		}
+	}
+	for key, mediaType := range libgm.MimeToMediaType {
+		if !strings.Contains(key, "/") {
+			if _, exists := defaults[mediaType.Type]; !exists {
+				defaults[mediaType.Type] = mediaType
+			}
+		}
+	}
+	for format, mediaType := range libgm.FormatToMediaType {
+		if _, exists := defaults[format]; exists {
+			continue
+		}
+		if mediaType.Format == "" {
+			if fallback, ok := defaults[mediaType.Type]; ok {
+				mediaType.Format = fallback.Format
+			}
+		}
+		defaults[format] = mediaType
+	}
+	return defaults
+}()
+
 func resolvedRcsMediaMIME(media *gmproto.MediaContent) string {
 	if mime := media.GetMimeType(); mime != "" {
 		return mime
 	}
 	if format := media.GetFormat(); format != 0 {
-		if mediaType, ok := libgm.FormatToMediaType[format]; ok && mediaType.Format != "" {
+		if mediaType, ok := rcsFormatDefaults[format]; ok && mediaType.Format != "" {
 			return mediaType.Format
 		}
 	}
@@ -434,7 +490,7 @@ func rcsMediaExtension(format gmproto.MediaFormats, mime string) string {
 		return mediaType.Extension
 	}
 	if format != 0 {
-		if mediaType, ok := libgm.FormatToMediaType[format]; ok && mediaType.Extension != "" {
+		if mediaType, ok := rcsFormatDefaults[format]; ok && mediaType.Extension != "" {
 			return mediaType.Extension
 		}
 	}

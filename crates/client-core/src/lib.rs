@@ -2723,11 +2723,13 @@ impl Client {
                 .prepare("SELECT command_id FROM rcs_media_caption_ledger WHERE state IN ('permit_issued','committed')")?
                 .query_map([], |row| row.get::<_, String>(0))?
                 .collect::<Result<Vec<_>, _>>()?;
+            rcs_media::backfill_legacy_captions(&tx)?;
             rcs_media::recover_interrupted(&tx)?;
             tx.execute(
                 "INSERT OR IGNORE INTO rcs_media_retry_demand(message_id,attachment_index,source_gateway_id) SELECT l.message_id,l.attachment_index,l.source_gateway_id FROM rcs_media_receive_local l JOIN rcs_media_receive r USING(message_id,attachment_index) WHERE l.prepared_attachment_id IS NULL AND l.admission_token IS NOT NULL AND l.source_gateway_id=? AND r.state IN ('failed','quota_full')",
                 [ctx.device_id.to_string()],
             )?;
+            rcs_media::recover_receive_successors(&tx, &ctx)?;
             tx.execute("UPDATE rcs_media_receive_local SET admission_bytes=0,admission_token=NULL WHERE prepared_attachment_id IS NULL", [])?;
             for (command, index, state) in interrupted {
                 let state = if matches!(state.as_str(), "permit_issued" | "committed") {
@@ -2743,7 +2745,6 @@ impl Client {
                     "DELETE FROM metadata WHERE k=?",
                     [rcs_media::caption_confirmation_key(command_id)],
                 )?;
-                emit_rcs_caption_failed(&tx, &ctx, command_id, true)?;
             }
             tx.commit()?;
         }
@@ -5694,7 +5695,6 @@ fn retire_rcs_media_commands(
                         "DELETE FROM metadata WHERE k=?",
                         [rcs_media::caption_confirmation_key(command_id)],
                     )?;
-                    emit_rcs_caption_failed(conn, ctx, command_id, true)?;
                 }
                 _ => {}
             }
@@ -7028,7 +7028,21 @@ impl Client {
         let mut store = self.lock()?;
         let (conn, ctx) = store.parts();
         let tx = conn.transaction()?;
+        // Only Go's commit-time roster refusal proves a changed group. A repeated report must not
+        // pause a group that a later refresh has proven again.
+        let roster_refused_at_commit = code == "members_changed"
+            && rcs_media::caption_row(&tx, command_id)?
+                .is_some_and(|row| row.state == rcs_media::CaptionState::Committed);
         let report = rcs_media::record_caption_outcome(&tx, command_id, code, at_ms)?;
+        if roster_refused_at_commit {
+            let payload: String = tx.query_row(
+                "SELECT payload FROM command_ledger WHERE command_id=?",
+                [command_id.to_string()],
+                |row| row.get(0),
+            )?;
+            let message: MessagePayload = decode(payload.as_bytes())?;
+            rcs_group::pause_group(&tx, &ctx, message.record.conversation_id, at_ms)?;
+        }
         if let Some(permit_at_ms) = report.set_confirmation_at_ms {
             set_meta(
                 &tx,
@@ -7355,29 +7369,19 @@ impl Client {
                         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                     )
                     .optional()?;
-                if let Some((state, Some(permit), Some(message))) = row
+                if let Some((state, Some(permit), Some(_))) = row
                     && state == "accepted"
                 {
                     if permit > cutoff {
                         set_meta(&tx, &key, &permit.to_string())?;
                         continue;
                     }
-                    if get_meta(&tx, &rcs_media::caption_verified_receipt_key(command))?.is_none()
-                        && let Ok(message) = parse::<MessageId>(&message)
-                    {
+                    if get_meta(&tx, &rcs_media::caption_verified_receipt_key(command))?.is_none() {
                         let updated = tx.execute(
                             "UPDATE rcs_media_caption_ledger SET state='outcome_unknown' WHERE command_id=? AND state='accepted' AND permit_at_ms<=?",
                             params![command.to_string(), cutoff],
                         )?;
                         if updated != 0 {
-                            emit_rcs_message_status(
-                                &tx,
-                                &ctx,
-                                message,
-                                RcsMessageStatus::Failed,
-                                true,
-                                false,
-                            )?;
                             changed += 1;
                         }
                     }
@@ -7552,16 +7556,6 @@ impl Client {
         admission_token: &str,
         source: &Path,
     ) -> Result<AttachmentInfo, Error> {
-        let details = {
-            let store = self.lock()?;
-            rcs_media::receive_import_details(
-                &store.conn,
-                message_id,
-                attachment_index,
-                admission_token,
-            )?
-            .ok_or(Error::InvalidRequest("RCS receive admission is not held"))?
-        };
         let actual = std::fs::metadata(source)
             .map_err(|_| Error::InvalidRequest("RCS receive plaintext"))?;
         if !actual.is_file()
@@ -7570,7 +7564,21 @@ impl Client {
         {
             return Err(Error::InvalidRequest("RCS receive plaintext size"));
         }
-        let attachment = self.prepare_attachment(source, &details.0, &details.1)?;
+        let details = {
+            let mut store = self.lock()?;
+            let tx = store.conn.transaction()?;
+            let details = rcs_media::resize_receive_admission(
+                &tx,
+                message_id,
+                attachment_index,
+                admission_token,
+                actual.len(),
+            )?;
+            tx.commit()?;
+            details.ok_or(Error::InvalidRequest("RCS receive local budget"))?
+        };
+        let attachment =
+            self.prepare_attachment(source, &details.media_type, &details.display_name)?;
         let mut store = self.lock()?;
         let tx = store.conn.transaction()?;
         if !rcs_media::bind_prepared_receive_attachment(
@@ -18206,8 +18214,7 @@ fn admit_native_rcs_media_send(
                 permit
             };
             let mut projection = permit.native_commit_projection();
-            projection.message_body =
-                rcs_media::planned_content(&tx, request.command_id, attachment_index)?;
+            projection.message_body = String::new();
             projection.media = Some(media);
             rcs_media::bind_echo_target(
                 &tx,
@@ -18294,7 +18301,7 @@ fn admit_native_rcs_media_send(
                 tmp_id,
                 &current,
                 request.observation,
-                rcs_media::planned_content(&tx, request.command_id, attachment_index)?,
+                String::new(),
             )?;
             projection.reply_to_google_message_id = reply_to_google_message_id;
             projection.media = Some(media);

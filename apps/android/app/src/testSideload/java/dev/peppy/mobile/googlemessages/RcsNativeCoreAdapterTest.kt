@@ -400,9 +400,9 @@ class RcsNativeCoreAdapterGatewaySmokeTest : GatewayTestBase() {
         )
         assertTrue(runCatching { gatewayPrepareNativeRcsSend(nativeLease.client, "foreign-command", 1L) }.isFailure)
         assertFalse(gatewayHasPendingRcsMediaCaption(nativeLease.client, "00000000-0000-4000-8000-000000000099"))
-        assertTrue(runCatching { gatewayPrepareNativeRcsMediaCaptionSend(nativeLease.client, "00000000-0000-4000-8000-000000000099", 1L) }.isFailure)
-        assertTrue(runCatching { gatewayRecordRcsMediaCaptionCommit(nativeLease.client, "00000000-0000-4000-8000-000000000099") }.isFailure)
-        assertTrue(runCatching { gatewayRecordRcsMediaCaptionOutcome(nativeLease.client, "00000000-0000-4000-8000-000000000099", "ok", 1L) }.isFailure)
+        org.junit.Assert.assertThrows(MobileBindingsException.NotFound::class.java) { gatewayPrepareNativeRcsMediaCaptionSend(nativeLease.client, "00000000-0000-4000-8000-000000000099", 1L) }
+        org.junit.Assert.assertThrows(MobileBindingsException.InvalidRequest::class.java) { gatewayRecordRcsMediaCaptionCommit(nativeLease.client, "00000000-0000-4000-8000-000000000099") }
+        org.junit.Assert.assertThrows(MobileBindingsException.InvalidRequest::class.java) { gatewayRecordRcsMediaCaptionOutcome(nativeLease.client, "00000000-0000-4000-8000-000000000099", "ok", 1L) }
         assertTrue(runCatching { RcsNativeCoreAdapter(context, RcsNativeClock { 1L }, mediaAttachmentIndex = 0u, mediaCaption = true) }.isFailure)
         // Through the real library: no digest for a conversation that is not a Live group, and an
         // unparseable route observation is refused rather than advancing the context.

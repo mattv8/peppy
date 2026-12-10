@@ -849,7 +849,13 @@ impl Client {
                 if get_meta(&tx, &provider_key)?.as_deref() != Some(tmp_id)
                     || get_meta(&tx, &media_proof_slot_key(command, index))?.as_deref()
                         != Some(provider.as_str())
-                    || !is_unmatched_media_capture(&tx, &ctx, conversation_id, &record, existing)?
+                    || !is_unmatched_outgoing_capture(
+                        &tx,
+                        &ctx,
+                        conversation_id,
+                        &record,
+                        existing,
+                    )?
                 {
                     return Ok(RcsReceiveOutcome::Rejected(
                         RcsReceiveCode::IdentityConflict,
@@ -959,6 +965,15 @@ impl Client {
             }
             if existing_slot.is_none() {
                 set_meta(&tx, &slot_key, &provider)?;
+            }
+            if let Some(existing) = linked_message(&tx, &record)?.filter(|id| *id != message_id) {
+                if !is_unmatched_outgoing_capture(&tx, &ctx, conversation_id, &record, existing)? {
+                    return Ok(RcsReceiveOutcome::Rejected(
+                        RcsReceiveCode::IdentityConflict,
+                    ));
+                }
+                tx.commit()?;
+                return Ok(RcsReceiveOutcome::Duplicate);
             }
             let identity = record_identity(
                 &tx,
@@ -1857,8 +1872,7 @@ impl Client {
         }
         // The link owning the chat does not prove it delivered this message. The row is left
         // alone only once the link has stored, in this conversation, the text its Google message
-        // id names. A row with a picture is always captured: the two copies can hold different
-        // media.
+        // id names, or its separately verified caption. A row with a picture is always captured.
         if !row.text_only {
             tx.commit()?;
             return Ok(provider_route(RcsProviderRouteReason::Media));
@@ -1877,7 +1891,7 @@ impl Client {
             source: MirrorSource::Link,
         };
         let delivered_text = match crate::rcs_mirror::message(&tx, delivered)? {
-            Some(message_id) => crate::rcs_mirror::is_text_only(&tx, message_id)?,
+            Some(message_id) => text_mirror_delivered(&tx, message_id, &mirror_id)?,
             None => false,
         };
         if !delivered_text {
@@ -2315,7 +2329,7 @@ fn media_receive_route_closed(
     one_to_one_receive_closed(conn, conversation, Some(google_conversation))
 }
 
-fn is_unmatched_media_capture(
+fn is_unmatched_outgoing_capture(
     conn: &Connection,
     ctx: &Ctx<'_>,
     conversation: ConversationId,
@@ -2390,6 +2404,42 @@ fn caption_proof_provider_key(
 
 fn caption_proof_slot_key(command: CommandId) -> String {
     format!("rcs-media-caption-proof-slot:{command}")
+}
+
+pub(crate) fn text_mirror_delivered(
+    conn: &Connection,
+    message_id: MessageId,
+    mirror_id: &str,
+) -> Result<bool, Error> {
+    if crate::rcs_mirror::is_text_only(conn, message_id)? {
+        return Ok(true);
+    }
+    let mut statement = conn.prepare(
+        "SELECT c.command_id FROM commands c JOIN rcs_media_caption_ledger l ON l.command_id=c.command_id WHERE c.message_id=?",
+    )?;
+    let commands = statement.query_map([message_id.to_string()], |row| row.get::<_, String>(0))?;
+    for command in commands {
+        let command: CommandId = command?.parse().map_err(|_| Error::Database)?;
+        let Some(caption) = rcs_media::caption_row(conn, command)? else {
+            continue;
+        };
+        let Some(google_conversation) = caption.google_conversation_id.as_deref() else {
+            continue;
+        };
+        let provider = json(&(google_conversation, mirror_id))?;
+        if get_meta(
+            conn,
+            &caption_proof_provider_key(google_conversation, mirror_id)?,
+        )?
+        .as_deref()
+            == Some(caption.tmp_id.as_str())
+            && get_meta(conn, &caption_proof_slot_key(command))?.as_deref()
+                == Some(provider.as_str())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn media_manifest_proves_echo(attachments: &[RcsIncomingAttachment]) -> bool {

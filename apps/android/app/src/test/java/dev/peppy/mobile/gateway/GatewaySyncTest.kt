@@ -60,6 +60,7 @@ import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 
 
@@ -2895,23 +2896,29 @@ class GatewaySyncTest : GatewayTestBase() {
         assertFalse(contactPhotosCalled)
     }
 
+    private fun registeredRetentionUse(request: LoopbackHttpServer.Request): LoopbackHttpServer.Response {
+        val body = JSONObject(request.body)
+        return LoopbackHttpServer.Response(
+            200,
+            JSONObject()
+                .put("use_id", body.getString("use_id"))
+                .put("attachment_id", body.getString("attachment_id"))
+                .put("device_id", body.getString("device_id"))
+                .put("kind", body.getString("kind"))
+                .put("state", "registered")
+                .toString(),
+        )
+    }
+
     @Test
     fun postReceiveRetentionStaleSessionAbortsPassImmediately() {
         retentionCapabilityResponse = LoopbackHttpServer.Response(204)
-        var current = true
+        val current = AtomicBoolean(true)
+        val useReceived = AtomicBoolean(false)
         retentionUseResponder = { request ->
-            current = false
-            val body = JSONObject(request.body)
-            LoopbackHttpServer.Response(
-                200,
-                JSONObject()
-                    .put("use_id", body.getString("use_id"))
-                    .put("attachment_id", body.getString("attachment_id"))
-                    .put("device_id", body.getString("device_id"))
-                    .put("kind", body.getString("kind"))
-                    .put("state", "registered")
-                    .toString(),
-            )
+            useReceived.set(true)
+            current.set(false)
+            registeredRetentionUse(request)
         }
         val client = live()
         val command = desktopMediaCommandEnvelope(SimRoutes.routeId(3), "stale session media send")
@@ -2925,13 +2932,14 @@ class GatewaySyncTest : GatewayTestBase() {
         val result = sync(
             client,
             http = http,
-            sessionCurrent = { current },
+            sessionCurrent = current::get,
             contacts = { contactsCalled = true; false },
             media = { mediaCalled = true; MmsTransferResult(false, 0, 0, emptyList()) },
             contactPhotos = { contactPhotosCalled = true; false },
             dispatch = { dispatchCalled = true; DispatchSummary(0, 0, 0, false) },
         ).run()
 
+        assertTrue("retention use reached the loopback", useReceived.get())
         assertNull(result.failure)
         assertFalse(result.more)
         assertFalse(result.producersReady)
@@ -2940,6 +2948,51 @@ class GatewaySyncTest : GatewayTestBase() {
         assertFalse(mediaCalled)
         assertFalse(contactPhotosCalled)
         assertFalse(dispatchCalled)
+    }
+
+    @Test
+    fun cancellationWhileRetentionUseIsInFlightDropsResponseAndReconcilesLater() {
+        retentionCapabilityResponse = LoopbackHttpServer.Response(204)
+        val useInFlight = CountDownLatch(1)
+        val releaseUse = CountDownLatch(1)
+        val useRequests = AtomicInteger(0)
+        retentionUseResponder = { request ->
+            useRequests.incrementAndGet()
+            useInFlight.countDown()
+            assertTrue("test must release the retention use", releaseUse.await(5, TimeUnit.SECONDS))
+            registeredRetentionUse(request)
+        }
+        val client = live()
+        val command = desktopMediaCommandEnvelope(SimRoutes.routeId(3), "cancelled retention use")
+        events = JSONArray().put(record(1, command.wire))
+        val permitted = AtomicBoolean(true)
+        var cancellation: Throwable? = null
+        val complete = CountDownLatch(1)
+        Thread {
+            try {
+                sync(client, effectPermitted = permitted::get).run()
+            } catch (error: Throwable) {
+                cancellation = error
+            } finally {
+                complete.countDown()
+            }
+        }.start()
+
+        assertTrue("retention use reached the loopback", useInFlight.await(5, TimeUnit.SECONDS))
+        permitted.set(false)
+        releaseUse.countDown()
+
+        assertTrue("cancelled pass completed", complete.await(5, TimeUnit.SECONDS))
+        assertTrue(cancellation is CancellationException)
+        assertEquals("no second retention mutation after cancellation", 1, useRequests.get())
+        assertTrue("cancelled response was not applied", client.attachmentRetentionPreparationPending())
+
+        retentionUseResponder = null
+        assertNull(sync(client).run().failure)
+        val registerTarget = "POST /v1/attachments/${command.attachmentId}/retention-uses"
+        val useIds = requests.filter { it.first == registerTarget }.map { JSONObject(it.second).getString("use_id") }
+        assertEquals("a later valid pass reconciles the same use", 2, useIds.size)
+        assertEquals(useIds[0], useIds[1])
     }
 
     @Test

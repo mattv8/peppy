@@ -1,5 +1,6 @@
 package dev.peppy.mobile.googlemessages
 
+import dev.peppy.mobile.diagnostics.recordGoogleMessagesLinkEvent
 import java.io.File
 import org.json.JSONObject
 import uniffi.peppy_mobile_bindings.MobileBindingsException
@@ -18,7 +19,7 @@ internal class RcsMediaSendCoordinator(
      * once; it cannot loop, because the fresh listing filters the commands a phone rule holds.
      */
     private val rediscover: () -> Unit = {},
-    private val sendCaption: (RcsNativeCommand, () -> Unit) -> RcsNativeSendOutcome = { _, _ -> RcsNativeSendOutcome.REFUSED },
+    private val sendCaption: (RcsNativeCommand, () -> Unit) -> RcsNativeSendOutcome,
 ) {
     fun submit(attachment: RcsMediaAttachment): Boolean {
         return queue.submit(attachment.identity, rediscover) { lease ->
@@ -67,26 +68,41 @@ internal class RcsMediaSendCoordinator(
     fun submitCaption(command: RcsNativeCommand): Boolean {
         return queue.submit("${command.commandId}/caption", rediscover) { lease ->
             if (!lease.isCurrent()) return@submit
+            var refusalSettled = false
             val outcome = try {
-                sendCaption(command) { lease.afterRelease(statusChanged) }
-            } catch (_: Throwable) {
+                sendCaption(command) {
+                    refusalSettled = true
+                    lease.afterRelease(statusChanged)
+                }
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                RcsNativeSendOutcome.OUTCOME_UNKNOWN
+            } catch (_: Exception) {
                 RcsNativeSendOutcome.OUTCOME_UNKNOWN
             }
             when (outcome) {
                 RcsNativeSendOutcome.SUBMITTED -> lease.afterRelease(statusChanged)
                 RcsNativeSendOutcome.OUTCOME_UNKNOWN -> publishCaption(lease, command.commandId, "outcome_unknown")
-                RcsNativeSendOutcome.MEMBERS_CHANGED -> publishCaption(lease, command.commandId, "members_changed")
+                RcsNativeSendOutcome.MEMBERS_CHANGED -> if (!refusalSettled) publishCaption(lease, command.commandId, "members_changed")
                 RcsNativeSendOutcome.REFUSED, RcsNativeSendOutcome.HELD, RcsNativeSendOutcome.CARRIER_ONLY -> Unit
             }
         }
     }
 
     private fun runNative(lease: RcsMediaTransferQueue.Lease, attachment: RcsMediaAttachment) {
-        val outcome = try { send(RcsNativeCommand(attachment.commandId, attachment.conversationId, attachment.recipient), attachment.attachmentIndex) { lease.afterRelease(statusChanged) } }
-        catch (_: Throwable) { RcsNativeSendOutcome.OUTCOME_UNKNOWN }
+        var refusalSettled = false
+        val outcome = try {
+            send(RcsNativeCommand(attachment.commandId, attachment.conversationId, attachment.recipient), attachment.attachmentIndex) {
+                refusalSettled = true
+                lease.afterRelease(statusChanged)
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            RcsNativeSendOutcome.OUTCOME_UNKNOWN
+        } catch (_: Exception) { RcsNativeSendOutcome.OUTCOME_UNKNOWN }
         when (outcome) {
             RcsNativeSendOutcome.OUTCOME_UNKNOWN -> publish(lease, attachment, "outcome_unknown")
-            RcsNativeSendOutcome.MEMBERS_CHANGED -> publish(lease, attachment, "members_changed")
+            RcsNativeSendOutcome.MEMBERS_CHANGED -> if (!refusalSettled) publish(lease, attachment, "members_changed")
             RcsNativeSendOutcome.REFUSED, RcsNativeSendOutcome.HELD -> Unit
             else -> lease.afterRelease(statusChanged)
         }
@@ -107,7 +123,8 @@ internal class RcsMediaSendCoordinator(
             lease.publish { core.recordCaptionOutcome(commandId, outcome, nowMs()) }
         } catch (_: MobileBindingsException.RuleHeld) {
             return
-        } catch (_: MobileBindingsException.InvalidRequest) {
+        } catch (_: MobileBindingsException) {
+            recordGoogleMessagesLinkEvent("link", "persist_failed", 0)
             return
         }
         if (published) lease.afterRelease(statusChanged)
@@ -129,7 +146,7 @@ internal interface RcsMediaSendCore {
     fun markUploading(attachment: RcsMediaAttachment)
     fun markReferenceReady(attachment: RcsMediaAttachment, mediaRef: String, uploadedAtMs: Long)
     fun recordOutcome(attachment: RcsMediaAttachment, outcome: String, atMs: Long)
-    fun recordCaptionOutcome(commandId: String, outcome: String, atMs: Long) = Unit
+    fun recordCaptionOutcome(commandId: String, outcome: String, atMs: Long)
 }
 internal interface RcsMediaSendGo {
     fun upload(path: File, attachment: RcsMediaAttachment): RcsMediaUploadResult

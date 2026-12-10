@@ -1372,8 +1372,10 @@ public protocol NativeClientProtocol: AnyObject, Sendable {
     func gatewayFinalizeRcsMediaDownload(messageId: String, attachmentIndex: UInt32) throws 
     
     /**
-     * Encrypts a trusted private download after a held admission. The source must have exactly
-     * the manifest's declared length; the token cannot be reused for another attachment.
+     * Encrypts a trusted private download after a held admission. The source must hold 1 byte
+     * through 32 MiB. If its actual size does not fit the local receive budget once it replaces
+     * the held estimate, nothing is prepared and a retry is recorded; the attempt stays held
+     * until the host marks it. The token cannot be reused for another attachment.
      */
     func gatewayImportRcsMediaDownload(messageId: String, attachmentIndex: UInt32, admissionToken: String, plaintextPath: String) throws  -> NativeAttachmentInfo
     
@@ -4152,8 +4154,10 @@ open func gatewayFinalizeRcsMediaDownload(messageId: String, attachmentIndex: UI
 }
     
     /**
-     * Encrypts a trusted private download after a held admission. The source must have exactly
-     * the manifest's declared length; the token cannot be reused for another attachment.
+     * Encrypts a trusted private download after a held admission. The source must hold 1 byte
+     * through 32 MiB. If its actual size does not fit the local receive budget once it replaces
+     * the held estimate, nothing is prepared and a retry is recorded; the attempt stays held
+     * until the host marks it. The token cannot be reused for another attachment.
      */
 open func gatewayImportRcsMediaDownload(messageId: String, attachmentIndex: UInt32, admissionToken: String, plaintextPath: String)throws  -> NativeAttachmentInfo  {
     return try  FfiConverterTypeNativeAttachmentInfo_lift(try rustCallWithError(FfiConverterTypeMobileBindingsError_lift) {
@@ -24019,7 +24023,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_finalize_rcs_media_download() != 23803) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_import_rcs_media_download() != 49193) {
+    if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_import_rcs_media_download() != 48256) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_peppy_mobile_bindings_checksum_method_nativeclient_gateway_ingest_go_rcs_record_json() != 14275) {

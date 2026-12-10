@@ -375,6 +375,46 @@ mod tests {
     }
 
     #[test]
+    fn receive_mark_accepts_too_large_and_rejects_unknown_states() {
+        let path = std::env::temp_dir().join(format!("peppy-rcs-mark-{}.db", uuid::Uuid::new_v4()));
+        let device = DeviceId::new();
+        let core = Client::open(
+            ClientConfig {
+                database_path: path.clone(),
+                vault_id: VaultId::new(),
+                device_id: device,
+            },
+            DatabaseKey::new(&[9; 32]).unwrap(),
+        )
+        .unwrap();
+        let id = peppy_client_core::MessageId::new();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(&format!("PRAGMA key = \"{SQLCIPHER_KEY}\";"))
+            .unwrap();
+        db.execute(
+            "INSERT INTO rcs_media_receive(message_id,attachment_index,state) VALUES(?,0,'stored')",
+            [id.to_string()],
+        )
+        .unwrap();
+        db.execute("INSERT INTO rcs_media_receive_local(message_id,attachment_index,source_gateway_id,media_ref,media_type,display_name,plaintext_bytes) VALUES(?,0,?,X'00','image/jpeg','a.jpg',1)", rusqlite::params![id.to_string(), device.to_string()]).unwrap();
+        drop(db);
+        let native = NativeClient {
+            client: std::sync::Mutex::new(Some(core)),
+        };
+        assert!(
+            !native
+                .gateway_mark_rcs_media_download_state(id.to_string(), 0, "too_large".into())
+                .unwrap()
+        );
+        assert!(matches!(
+            native.gateway_mark_rcs_media_download_state(id.to_string(), 0, "unknown".into()),
+            Err(MobileBindingsError::InvalidRequest)
+        ));
+        drop(native);
+        remove_database(&path);
+    }
+
+    #[test]
     fn message_view_resolves_merged_conversation_id() {
         let (client, path) = client();
         let message = message(Transport::Sms);
@@ -920,8 +960,10 @@ impl NativeClient {
         .map(receive_admission_view)
     }
 
-    /// Encrypts a trusted private download after a held admission. The source must have exactly
-    /// the manifest's declared length; the token cannot be reused for another attachment.
+    /// Encrypts a trusted private download after a held admission. The source must hold 1 byte
+    /// through 32 MiB. If its actual size does not fit the local receive budget once it replaces
+    /// the held estimate, nothing is prepared and a retry is recorded; the attempt stays held
+    /// until the host marks it. The token cannot be reused for another attachment.
     pub fn gateway_import_rcs_media_download(
         &self,
         message_id: String,
@@ -972,6 +1014,7 @@ impl NativeClient {
         let state = match state.as_str() {
             "downloading" => peppy_client_core::RcsMediaSyncState::Downloading,
             "failed" => peppy_client_core::RcsMediaSyncState::Failed,
+            "too_large" => peppy_client_core::RcsMediaSyncState::TooLarge,
             "quota_full" => peppy_client_core::RcsMediaSyncState::QuotaFull,
             "expired" => peppy_client_core::RcsMediaSyncState::Expired,
             _ => return Err(MobileBindingsError::InvalidRequest),

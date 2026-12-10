@@ -88,7 +88,8 @@ fn incoming_attachments(
                 .position(|attachment| attachment.id == attachment_id.to_string())
                 .map(|position| attachments.remove(position))
         });
-        let mut attachment = stored.unwrap_or(AttachmentView {
+        // Receive metadata describes a placeholder only; a stored attachment keeps its descriptor.
+        let mut attachment = stored.unwrap_or_else(|| AttachmentView {
             id: receive.placeholder_id.clone(),
             name: receive.display_name.clone(),
             media_type: receive.media_type.clone(),
@@ -107,9 +108,6 @@ fn incoming_attachments(
             rcs_state: None,
             rcs_send_status: None,
         });
-        attachment.name = receive.display_name;
-        attachment.media_type = receive.media_type;
-        attachment.byte_size = receive.plaintext_bytes;
         attachment.index = Some(receive.attachment_index);
         attachment.rcs_state = Some(attachment_rcs_state(receive.state)?);
         projected.push(attachment);
@@ -160,12 +158,14 @@ fn outgoing_rcs_send_status(state: RcsMediaSyncState) -> Result<RcsSendStatus, E
 struct OutgoingMediaOutcome {
     send_failed: bool,
     outcome_unknown: bool,
+    any_unsent: bool,
 }
 
 impl OutgoingMediaOutcome {
     fn record(&mut self, status: RcsSendStatus) {
         self.send_failed |= status == RcsSendStatus::SendFailed;
         self.outcome_unknown |= status == RcsSendStatus::OutcomeUnknown;
+        self.any_unsent |= status != RcsSendStatus::Sent;
     }
 
     /// Unknown wins over failure, and both win over any receipt.
@@ -177,6 +177,35 @@ impl OutgoingMediaOutcome {
         } else {
             None
         }
+    }
+
+    fn all_slots_sent(&self) -> bool {
+        !self.any_unsent
+    }
+}
+
+/// The receipt an MMS-shaped media message may show. A failed receipt always applies. Success
+/// receipts apply only once every outgoing slot is sent, and a sending receipt never does.
+fn mms_shaped_receipt(status: RcsMessageStatus, all_slots_sent: bool) -> Option<RcsMessageStatus> {
+    match status {
+        RcsMessageStatus::Failed => Some(status),
+        RcsMessageStatus::Sending => None,
+        RcsMessageStatus::Sent | RcsMessageStatus::Delivered | RcsMessageStatus::Read => {
+            all_slots_sent.then_some(status)
+        }
+    }
+}
+
+fn apply_rcs_receipt(view: &mut MessageView, status: RcsMessageStatus) {
+    view.status = Some(match status {
+        RcsMessageStatus::Sending => MessageStatus::Submitted,
+        RcsMessageStatus::Sent => MessageStatus::Sent,
+        RcsMessageStatus::Delivered => MessageStatus::DeliveryConfirmed,
+        RcsMessageStatus::Read => MessageStatus::Read,
+        RcsMessageStatus::Failed => MessageStatus::FailedConfirmed,
+    });
+    if status == RcsMessageStatus::Read {
+        view.status_at = None;
     }
 }
 
@@ -293,22 +322,21 @@ fn conversation_message_view(
         view.status = Some(status);
     }
     if !is_rcs && (has_outgoing_rcs_media || !has_rcs_evidence) {
+        // Reached only with outgoing RCS slots: the MMS-shaped send keeps its own slot progress.
+        if definitive.is_none()
+            && let Some(status) = rcs_status
+            && let Some(receipt) =
+                mms_shaped_receipt(status.status, outgoing_outcome.all_slots_sent())
+        {
+            apply_rcs_receipt(&mut view, receipt);
+        }
         return Ok(view);
     }
     view.rcs_reported = rcs_reported.unwrap_or(false);
     if definitive.is_none()
         && let Some(status) = rcs_status
     {
-        view.status = Some(match status.status {
-            RcsMessageStatus::Sending => MessageStatus::Submitted,
-            RcsMessageStatus::Sent => MessageStatus::Sent,
-            RcsMessageStatus::Delivered => MessageStatus::DeliveryConfirmed,
-            RcsMessageStatus::Read => MessageStatus::Read,
-            RcsMessageStatus::Failed => MessageStatus::FailedConfirmed,
-        });
-        if status.status == RcsMessageStatus::Read {
-            view.status_at = None;
-        }
+        apply_rcs_receipt(&mut view, status.status);
     }
     Ok(view)
 }
@@ -585,6 +613,8 @@ mod tests {
         assert!(!view.rcs_reported);
     }
 
+    const SENT_RANK: i64 = 2;
+    const FAILED_RANK: i64 = 3;
     const DELIVERED_RANK: i64 = 4;
     const READ_RANK: i64 = 5;
     const PASSPHRASE: &str = "correct horse battery staple";
@@ -770,6 +800,41 @@ mod tests {
     }
 
     #[test]
+    fn stored_incoming_attachment_keeps_its_own_descriptor() {
+        let media = outgoing_media(1);
+        let stored_id = media.message.payload.record.attachments[0].attachment_id;
+        let info = media.client.attachment_info(stored_id).unwrap();
+        let stored = crate::attachment_view(&info, None, None);
+        let db = rusqlite::Connection::open(&media.database_path).unwrap();
+        db.execute_batch(&format!("PRAGMA key = \"{SQLCIPHER_KEY}\";"))
+            .unwrap();
+        let id = media.message.payload.record.message_id.to_string();
+        db.execute(
+            "INSERT INTO rcs_media_receive(message_id,attachment_index,state,media_type,display_name,plaintext_bytes,attachment_id) VALUES(?,1,'stored','image/png','receive.png',30,?)",
+            rusqlite::params![id, stored_id.to_string()],
+        )
+        .unwrap();
+        let mut message = media.message.clone();
+        message.payload.direction = Direction::Incoming;
+        message.payload.transport = Transport::Rcs;
+        let view = message_view(
+            &media.client,
+            &message,
+            vec![stored.clone()],
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(view.attachments.len(), 1);
+        let attachment = &view.attachments[0];
+        assert_eq!(attachment.id, stored.id);
+        assert_eq!(attachment.name, stored.name);
+        assert_eq!(attachment.media_type, stored.media_type);
+        assert_eq!(attachment.byte_size, stored.byte_size);
+        assert_eq!(attachment.index, Some(1));
+        assert_eq!(attachment.rcs_state, Some(RcsAttachmentState::Stored));
+    }
+
+    #[test]
     fn explicit_rcs_failed_slot_stays_failed_after_a_read_receipt() {
         let media = outgoing_media(2);
         media.seed(&[(0, "send_failed"), (1, "sent")], Some(READ_RANK));
@@ -808,6 +873,51 @@ mod tests {
         let view = media.project(Transport::Mms);
         assert_eq!(view.transport, Some(MessageTransport::Rcs));
         assert_eq!(view.status, Some(MessageStatus::Unknown));
+    }
+
+    #[test]
+    fn mms_shaped_unknown_slot_wins_over_a_failed_receipt() {
+        let media = outgoing_media(2);
+        media.seed(&[(0, "outcome_unknown"), (1, "sent")], Some(FAILED_RANK));
+        let view = media.project(Transport::Mms);
+        assert_eq!(view.status, Some(MessageStatus::Unknown));
+    }
+
+    #[test]
+    fn mms_shaped_failed_receipt_shows_failed_when_every_slot_is_sent() {
+        let media = outgoing_media(2);
+        media.seed(&[(0, "sent"), (1, "sent")], Some(FAILED_RANK));
+        let view = media.project(Transport::Mms);
+        assert_eq!(view.transport, Some(MessageTransport::Rcs));
+        assert_eq!(view.status, Some(MessageStatus::FailedConfirmed));
+    }
+
+    #[test]
+    fn mms_shaped_failed_receipt_shows_failed_while_a_slot_is_sending() {
+        let media = outgoing_media(2);
+        media.seed(&[(0, "sent"), (1, "sending")], Some(FAILED_RANK));
+        let view = media.project(Transport::Mms);
+        assert_eq!(view.status, Some(MessageStatus::FailedConfirmed));
+    }
+
+    #[test]
+    fn mms_shaped_success_receipts_apply_when_every_slot_is_sent() {
+        for (rank, expected) in [
+            (SENT_RANK, MessageStatus::Sent),
+            (DELIVERED_RANK, MessageStatus::DeliveryConfirmed),
+            (READ_RANK, MessageStatus::Read),
+        ] {
+            let media = outgoing_media(2);
+            media.seed(&[(0, "sent"), (1, "sent")], Some(rank));
+            let view = media.project(Transport::Mms);
+            assert_eq!(view.transport, Some(MessageTransport::Rcs));
+            assert_eq!(view.status, Some(expected), "receipt rank {rank}");
+            if expected == MessageStatus::Read {
+                assert_eq!(view.status_at, None);
+            } else {
+                assert_eq!(view.status_at, media.base().status_at);
+            }
+        }
     }
 
     #[test]

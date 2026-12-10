@@ -135,7 +135,7 @@ func projectRcsMessage(wrapped *libgm.WrappedMessage, conversation *gmproto.Conv
 	if !ok {
 		return rcsProjection{Code: "status_unproven"}
 	}
-	body, attachments, ok := projectRcsParts(message.GetMessageID(), message.GetMessageInfo())
+	body, attachments, ok := projectRcsParts(message.GetMessageID(), message.GetMessageInfo(), message.GetConversationID())
 	if !ok {
 		return rcsProjection{Code: "unsupported_message"}
 	}
@@ -322,8 +322,9 @@ func projectRcsPage(page *gmproto.ListMessagesResponse, conversation *gmproto.Co
 	return result
 }
 
-func projectRcsParts(messageID string, infos []*gmproto.MessageInfo) (string, []rcsMediaAttachment, bool) {
+func projectRcsParts(messageID string, infos []*gmproto.MessageInfo, conversationID string) (string, []rcsMediaAttachment, bool) {
 	var body string
+	incomplete := false
 	attachments := make([]rcsMediaAttachment, 0)
 	for _, info := range infos {
 		if info == nil {
@@ -361,11 +362,12 @@ func projectRcsParts(messageID string, infos []*gmproto.MessageInfo) (string, []
 		switch {
 		case media.GetMediaID() != "" && len(media.GetDecryptionKey()) == 32:
 			ref = rcsMediaReference{
-				MediaID: media.GetMediaID(),
-				Key:     media.GetDecryptionKey(),
-				MIME:    mime,
-				Size:    size,
-				Name:    name,
+				MediaID:         media.GetMediaID(),
+				Key:             media.GetDecryptionKey(),
+				MIME:            mime,
+				Size:            size,
+				Name:            name,
+				ActionMessageID: info.GetActionMessageID(),
 			}
 		case media.GetThumbnailMediaID() != "" && len(media.GetThumbnailDecryptionKey()) == 32:
 			ref = rcsMediaReference{
@@ -377,9 +379,10 @@ func projectRcsParts(messageID string, infos []*gmproto.MessageInfo) (string, []
 				ThumbnailOnly:   true,
 				MessageID:       messageID,
 				ActionMessageID: info.GetActionMessageID(),
+				ConversationID:  conversationID,
 			}
 		default:
-			// Skeleton media event without downloadable media or thumbnail; keep any caption text.
+			incomplete = true
 			continue
 		}
 		if !validNativeMedia(&ref) {
@@ -397,7 +400,7 @@ func projectRcsParts(messageID string, infos []*gmproto.MessageInfo) (string, []
 			MediaRef: string(encoded),
 		})
 	}
-	if len(attachments) == 0 {
+	if incomplete || len(attachments) == 0 {
 		return body, nil, body != ""
 	}
 	return body, attachments, true

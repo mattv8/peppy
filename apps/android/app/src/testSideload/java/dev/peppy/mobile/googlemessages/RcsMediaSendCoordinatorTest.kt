@@ -12,6 +12,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import dev.peppy.mobile.diagnostics.SyncDiagnostics
 import uniffi.peppy_mobile_bindings.MobileBindingsException
 
 @RunWith(RobolectricTestRunner::class)
@@ -85,10 +86,12 @@ class RcsMediaSendCoordinatorTest {
                     writes += outcome
                     throw MobileBindingsException.RuleHeld()
                 }
+                override fun recordCaptionOutcome(commandId: String, outcome: String, atMs: Long) = error("unused")
             },
             UnusedMediaGo, { _, _, _ -> error("unused") }, { 1L },
             statusChanged = { statusChanges++ },
             rediscover = { rediscoveries++ },
+            sendCaption = { _, _ -> error("unused") },
         )
 
         coordinator.submit(RcsMediaAttachment("command", "conversation", "recipient", 0u, "attachment", "image/jpeg", "a.jpg", 1u))
@@ -129,10 +132,12 @@ class RcsMediaSendCoordinatorTest {
                 override fun markUploading(attachment: RcsMediaAttachment) = error("unused")
                 override fun markReferenceReady(attachment: RcsMediaAttachment, mediaRef: String, uploadedAtMs: Long) = error("unused")
                 override fun recordOutcome(attachment: RcsMediaAttachment, outcome: String, atMs: Long) = Unit
+                override fun recordCaptionOutcome(commandId: String, outcome: String, atMs: Long) = error("unused")
             },
             object : RcsMediaSendGo { override fun upload(path: File, attachment: RcsMediaAttachment) = error("unused") },
             { _, _, _ -> RcsNativeSendOutcome.MEMBERS_CHANGED }, { 1L },
             { continuationAccepted = queue.submit(attachment.identity) { continuations++ } },
+            sendCaption = { _, _ -> error("unused") },
         )
 
         coordinator.submit(attachment)
@@ -168,6 +173,7 @@ class RcsMediaSendCoordinatorTest {
             { 1L },
             statusChanged = { statusChanges++ },
             rediscover = { rediscoveries++ },
+            sendCaption = { _, _ -> error("unused") },
         )
 
         coordinator.submit(attachment)
@@ -190,6 +196,7 @@ class RcsMediaSendCoordinatorTest {
             { _, _, _ -> RcsNativeSendOutcome.SUBMITTED }, { 1L },
             statusChanged = { statusChanges++ },
             rediscover = { rediscoveries++ },
+            sendCaption = { _, _ -> error("unused") },
         )
 
         coordinator.submit(attachment)
@@ -304,11 +311,13 @@ class RcsMediaSendCoordinatorTest {
         // Pre-admission exception -> InvalidRequest from recordCaptionOutcome("outcome_unknown") does not spin.
         val executor = QueueExecutor()
         var statusChanges = 0
+        val writes = mutableListOf<Triple<String, String, Long>>()
         val coordinator = RcsMediaSendCoordinator(
             RcsMediaPrivateFiles(ApplicationProvider.getApplicationContext<Context>()),
             RcsMediaTransferQueue(executor),
             object : RcsMediaSendCore by UnusedMediaCore {
                 override fun recordCaptionOutcome(commandId: String, outcome: String, atMs: Long) {
+                    writes += Triple(commandId, outcome, atMs)
                     throw MobileBindingsException.InvalidRequest()
                 }
             },
@@ -321,7 +330,96 @@ class RcsMediaSendCoordinatorTest {
 
         coordinator.submitCaption(RcsNativeCommand("cmd", "conv", "peer"))
         executor.runAll()
+        assertEquals(listOf(Triple("cmd", "outcome_unknown", 1L)), writes)
         assertEquals(0, statusChanges)
+    }
+
+    @Test fun `caption persistence failure is contained without a wake`() {
+        val executor = QueueExecutor()
+        var sends = 0
+        var wakes = 0
+        val writes = mutableListOf<Triple<String, String, Long>>()
+        val records = mutableListOf<String>()
+        val coordinator = RcsMediaSendCoordinator(
+            RcsMediaPrivateFiles(ApplicationProvider.getApplicationContext<Context>()),
+            RcsMediaTransferQueue(executor),
+            object : RcsMediaSendCore by UnusedMediaCore {
+                override fun recordCaptionOutcome(commandId: String, outcome: String, atMs: Long) {
+                    writes += Triple(commandId, outcome, atMs)
+                    throw MobileBindingsException.Database()
+                }
+            },
+            UnusedMediaGo, { _, _, _ -> error("unused") }, { 42L },
+            statusChanged = { wakes++ },
+            sendCaption = { _, _ -> sends++; RcsNativeSendOutcome.OUTCOME_UNKNOWN },
+        )
+        SyncDiagnostics.withTestConfiguration(true, { 10L }, { 0L }, records::add) {
+            coordinator.submitCaption(RcsNativeCommand("cmd", "conv", "peer"))
+            executor.runAll()
+        }
+        assertEquals(listOf(Triple("cmd", "outcome_unknown", 42L)), writes)
+        assertEquals(1, sends)
+        assertEquals(0, wakes)
+        assertEquals(listOf(16L), records.map { it.substringAfterLast("29=").toLong() })
+    }
+
+    @Test fun `settled members changed callback does not write or wake twice`() {
+        for (caption in listOf(false, true)) {
+            val executor = QueueExecutor()
+            var wakes = 0
+            val writes = mutableListOf<String>()
+            val coordinator = RcsMediaSendCoordinator(
+                RcsMediaPrivateFiles(ApplicationProvider.getApplicationContext<Context>()),
+                RcsMediaTransferQueue(executor),
+                object : RcsMediaSendCore by UnusedMediaCore {
+                    override fun recordOutcome(attachment: RcsMediaAttachment, outcome: String, atMs: Long) { writes += outcome }
+                    override fun recordCaptionOutcome(commandId: String, outcome: String, atMs: Long) { writes += outcome }
+                },
+                UnusedMediaGo,
+                { _, _, callback -> callback(); RcsNativeSendOutcome.MEMBERS_CHANGED }, { 1L },
+                statusChanged = { wakes++ },
+                sendCaption = { _, callback -> callback(); RcsNativeSendOutcome.MEMBERS_CHANGED },
+            )
+            if (caption) coordinator.submitCaption(RcsNativeCommand("cmd", "conv", "peer"))
+            else coordinator.submit(RcsMediaAttachment("cmd", "conv", "peer", 0u, "id", "image/jpeg", "a.jpg", 1u, false))
+            executor.runAll()
+            assertTrue(writes.isEmpty())
+            assertEquals(1, wakes)
+        }
+    }
+
+    @Test fun `caption interruption preserves interrupt and records uncertainty`() {
+        val executor = QueueExecutor()
+        val writes = mutableListOf<String>()
+        val coordinator = RcsMediaSendCoordinator(
+            RcsMediaPrivateFiles(ApplicationProvider.getApplicationContext<Context>()),
+            RcsMediaTransferQueue(executor),
+            object : RcsMediaSendCore by UnusedMediaCore {
+                override fun recordCaptionOutcome(commandId: String, outcome: String, atMs: Long) { writes += outcome }
+            },
+            UnusedMediaGo, { _, _, _ -> error("unused") }, { 1L },
+            sendCaption = { _, _ -> throw InterruptedException() },
+        )
+        try {
+            coordinator.submitCaption(RcsNativeCommand("cmd", "conv", "peer"))
+            executor.runAll()
+            assertTrue(Thread.currentThread().isInterrupted)
+            assertEquals(listOf("outcome_unknown"), writes)
+        } finally {
+            Thread.interrupted()
+        }
+    }
+
+    @Test fun `caption JVM error escapes instead of being treated as uncertainty`() {
+        val executor = QueueExecutor()
+        val coordinator = RcsMediaSendCoordinator(
+            RcsMediaPrivateFiles(ApplicationProvider.getApplicationContext<Context>()),
+            RcsMediaTransferQueue(executor), UnusedMediaCore, UnusedMediaGo,
+            { _, _, _ -> error("unused") }, { 1L },
+            sendCaption = { _, _ -> throw AssertionError("fatal") },
+        )
+        coordinator.submitCaption(RcsNativeCommand("cmd", "conv", "peer"))
+        org.junit.Assert.assertThrows(AssertionError::class.java) { executor.runAll() }
     }
 
     @Test fun `duplicate active caption submission deduplicates and restarts discovery once`() {
@@ -394,6 +492,7 @@ class RcsMediaSendCoordinatorTest {
         override fun markUploading(attachment: RcsMediaAttachment) = error("unused")
         override fun markReferenceReady(attachment: RcsMediaAttachment, mediaRef: String, uploadedAtMs: Long) = error("unused")
         override fun recordOutcome(attachment: RcsMediaAttachment, outcome: String, atMs: Long) = Unit
+        override fun recordCaptionOutcome(commandId: String, outcome: String, atMs: Long) = error("unused")
     }
 
     private object UnusedMediaGo : RcsMediaSendGo {
@@ -418,9 +517,10 @@ class RcsMediaSendCoordinatorTest {
             }
             override fun markReferenceReady(attachment: RcsMediaAttachment, mediaRef: String, uploadedAtMs: Long) { events += "ready" }
             override fun recordOutcome(attachment: RcsMediaAttachment, outcome: String, atMs: Long) { events += "outcome"; outcomes += outcome }
+            override fun recordCaptionOutcome(commandId: String, outcome: String, atMs: Long) = error("unused")
         }, object : RcsMediaSendGo {
             override fun upload(path: File, attachment: RcsMediaAttachment): RcsMediaUploadResult { events += "upload"; return RcsMediaUploadResult(uploadCode, if (uploadCode == "ok") "ref" else null) }
-        }, { _, _, _ -> events += "native_send"; nativeOutcome }, { 1L }, { statusChanges++ })
+        }, { _, _, _ -> events += "native_send"; nativeOutcome }, { 1L }, { statusChanges++ }, sendCaption = { _, _ -> error("unused") })
         var statusChanges = 0
     }
     private class QueueExecutor : Executor { private val tasks = ArrayDeque<Runnable>(); override fun execute(command: Runnable) { tasks += command }; fun runAll() { while (tasks.isNotEmpty()) tasks.removeFirst().run() } }

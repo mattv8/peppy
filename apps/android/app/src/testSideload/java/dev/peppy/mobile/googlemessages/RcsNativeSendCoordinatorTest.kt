@@ -531,12 +531,14 @@ class RcsNativeSendCoordinatorTest {
                 override fun markUploading(attachment: RcsMediaAttachment) = error("reference already uploaded")
                 override fun markReferenceReady(attachment: RcsMediaAttachment, mediaRef: String, uploadedAtMs: Long) = error("reference already uploaded")
                 override fun recordOutcome(attachment: RcsMediaAttachment, outcome: String, atMs: Long) { outcomes += outcome }
+                override fun recordCaptionOutcome(commandId: String, outcome: String, atMs: Long) = error("unused")
             }
             val media = RcsMediaSendCoordinator(
                 RcsMediaPrivateFiles(androidx.test.core.app.ApplicationProvider.getApplicationContext()),
                 RcsMediaTransferQueue(java.util.concurrent.Executor(Runnable::run)), core,
                 object : RcsMediaSendGo { override fun upload(path: java.io.File, attachment: RcsMediaAttachment): RcsMediaUploadResult = error("reference already uploaded") },
                 { command, _, _ -> harness.coordinator.execute(command) }, { 100L },
+                sendCaption = { _, _ -> error("unused") },
             )
             media.submit(RcsMediaAttachment(COMMAND.commandId, COMMAND.conversationId, COMMAND.recipient, 0u, "attachment", "image/jpeg", "photo.jpg", 1u, uploadRequired = false))
             assertEquals(listOf("members_changed"), outcomes)

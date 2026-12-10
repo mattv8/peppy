@@ -56,7 +56,12 @@ internal class RcsMediaReceiveCoordinator(
                 NativeRcsMediaDownloadAdmission.TooLarge -> mark(lease, task, scope, "too_large")
                 NativeRcsMediaDownloadAdmission.QuotaFull -> mark(lease, task, scope, "quota_full")
                 NativeRcsMediaDownloadAdmission.CapacityUnavailable -> Unit
-                is NativeRcsMediaDownloadAdmission.Held -> downloadAndImport(lease, task, admission.token, scope)
+                is NativeRcsMediaDownloadAdmission.Held -> {
+                    val heldTask = client.gatewayPendingRcsMediaReceiveTasks()
+                        .firstOrNull { it.messageId == task.messageId && it.attachmentIndex == task.attachmentIndex }
+                        ?: return@submit
+                    downloadAndImport(lease, heldTask, admission.token, scope)
+                }
                 is NativeRcsMediaDownloadAdmission.ExistingPrepared -> uploadPrepared(lease, task, admission.attachmentId, scope)
             }
         } catch (_: Exception) {
@@ -89,7 +94,11 @@ internal class RcsMediaReceiveCoordinator(
             val code = runCatching { JSONObject(response).optString("code", "failed") }.getOrDefault("failed")
             if (code != "ok") {
                 if (code in setOf("auth", "unauthorized", "signed_out")) denyScope(scope)
-                else mark(lease, task, scope, if (code in setOf("not_found", "expired")) "expired" else "failed")
+                else mark(lease, task, scope, when (code) {
+                    "not_found", "expired" -> "expired"
+                    "too_large" -> "too_large"
+                    else -> "failed"
+                })
                 return
             }
             if (!valid(lease, scope)) return

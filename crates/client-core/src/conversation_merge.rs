@@ -833,6 +833,7 @@ mod tests {
             "group_member_change_requests",
             "rcs_mapping_proofs",
             "rcs_send_ledger",
+            "rcs_media_caption_ledger",
             "rcs_link_eligibility_projection",
             "rcs_lane_ownership",
             "rcs_message_identities",
