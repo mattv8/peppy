@@ -13,6 +13,7 @@ import dev.peppy.mobile.MmsCallbackStore
 import dev.peppy.mobile.mms.pdu.MmsFilePart
 import dev.peppy.mobile.mms.pdu.MmsPduComposer
 import dev.peppy.mobile.mms.pdu.MmsPduException
+import dev.peppy.mobile.mms.pdu.MmsPduFailure
 import dev.peppy.mobile.mms.pdu.MmsPduRequest
 import dev.peppy.mobile.mms.pdu.MmsPduValidationException
 import dev.peppy.mobile.mms.pdu.MmsRecipient
@@ -68,6 +69,18 @@ class MmsDispatcher internal constructor(
         var proofBlockedCommandIds: MutableSet<String>? = null
         val blockedThreads = mutableSetOf<String>()
         fun waitForEarlier(thread: String?, reason: Int) { wait(reason); thread?.let(blockedThreads::add) }
+        fun tallyProofBlocked(commandId: String) {
+            carrierOnlyProofBlocked++
+            (proofBlockedCommandIds ?: mutableSetOf<String>().also { proofBlockedCommandIds = it }).add(commandId)
+            proofBlockedSink?.add(commandId)
+        }
+        /** Records a truthful refusal (0 from [refuse]) or returns the wait reason that keeps the command pending. */
+        fun refuseAndTally(commandId: String, subscriptionId: String, route: SimRoute): Int? {
+            val outcome = refuse(commandId, subscriptionId, route, reasons != null)
+            if (outcome == 0) { refused++; permits++; return null }
+            if (outcome == CarrierWaitReason.PROOF_BLOCKED) tallyProofBlocked(commandId)
+            return outcome
+        }
         try { for (pending in client.pendingCommands()) {
             if (!mayIssueEffect()) break
             if (pending.message.transport != "mms") continue
@@ -79,15 +92,7 @@ class MmsDispatcher internal constructor(
             val cap = limits(route.subscriptionId)
             if (!cap.enabled || pending.message.recipients.size !in 1..cap.maximumRecipients ||
                 (pending.message.body.isEmpty() && pending.message.attachmentIds.isEmpty())) {
-                val outcome = refuse(pending.commandId, pending.subscriptionId, route, reasons != null)
-                if (outcome == 0) { refused++; permits++ } else {
-                    if (outcome == CarrierWaitReason.PROOF_BLOCKED) {
-                        carrierOnlyProofBlocked++
-                        (proofBlockedCommandIds ?: mutableSetOf<String>().also { proofBlockedCommandIds = it }).add(pending.commandId)
-                        proofBlockedSink?.add(pending.commandId)
-                    }
-                    wait(outcome)
-                }
+                refuseAndTally(pending.commandId, pending.subscriptionId, route)?.let { wait(it) }
                 continue
             }
             val directory = File(context.filesDir, "mms-pdu")
@@ -120,18 +125,10 @@ class MmsDispatcher internal constructor(
             }
             catch (error: MmsPduValidationException) {
                 callbacks.deletePrepared(pending.commandId)
-                if (error.message == "output directory does not exist" || error.message == "part is not a regular file") {
+                if (error.failure == MmsPduFailure.OUTPUT_DIRECTORY_MISSING || error.failure == MmsPduFailure.PART_NOT_REGULAR_FILE) {
                     waitForEarlier(thread, CarrierWaitReason.PDU_UNAVAILABLE)
                 } else {
-                    val outcome = refuse(pending.commandId, pending.subscriptionId, route, reasons != null)
-                    if (outcome == 0) { refused++; permits++ } else {
-                        if (outcome == CarrierWaitReason.PROOF_BLOCKED) {
-                            carrierOnlyProofBlocked++
-                            (proofBlockedCommandIds ?: mutableSetOf<String>().also { proofBlockedCommandIds = it }).add(pending.commandId)
-                            proofBlockedSink?.add(pending.commandId)
-                        }
-                        waitForEarlier(thread, outcome)
-                    }
+                    refuseAndTally(pending.commandId, pending.subscriptionId, route)?.let { waitForEarlier(thread, it) }
                 }
                 continue
             } catch (_: MmsPduException) { null } catch (_: MobileBindingsException) { null }
@@ -155,11 +152,7 @@ class MmsDispatcher internal constructor(
             val command = permit.command
             if (permit.state != NativePermitState.PERMIT || command?.commandId != pending.commandId) {
                 // A text waiting on the link's carrier-only proof is reported so the link is asked for it.
-                if (isCarrierOnlyProofBlocked(permit.state)) {
-                    carrierOnlyProofBlocked++
-                    (proofBlockedCommandIds ?: mutableSetOf<String>().also { proofBlockedCommandIds = it }).add(pending.commandId)
-                    proofBlockedSink?.add(pending.commandId)
-                }
+                if (isCarrierOnlyProofBlocked(permit.state)) tallyProofBlocked(pending.commandId)
                 callbacks.deletePrepared(pending.commandId); waitForEarlier(thread, if (reasons != null) CarrierWaitReason.permit(permit.state) else 0); continue
             }
             permits++
@@ -204,7 +197,7 @@ class MmsDispatcher internal constructor(
             try {
                 write(parts, output)
             } catch (error: MmsPduValidationException) {
-                if (error.message != "encoded PDU exceeds maximum size") throw error
+                if (error.failure != MmsPduFailure.PDU_TOO_LARGE) throw error
                 val fitter = MmsImageFitter(File(context.noBackupFilesDir, "mms-fit"), beforePreparation = beforePreparation, encoder = fitEncoder)
                 val fingerprint = MmsImageFitter.fingerprint(parts, cap, "${message.recipients}|${message.subject}|$body")
                 when (val fitted = fitter.fit(commandId, fingerprint, cap.maximumPduBytes, parts) { candidate ->

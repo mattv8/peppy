@@ -50,14 +50,18 @@ internal object NotificationAppMetadata {
 
     internal fun encodeIcon(drawable: android.graphics.drawable.Drawable): String? = try {
         val bitmap = Bitmap.createBitmap(ICON_EDGE_PX, ICON_EDGE_PX, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bitmap)
-        drawable.bounds = android.graphics.Rect(0, 0, ICON_EDGE_PX, ICON_EDGE_PX)
-        drawable.draw(canvas)
-        val bytes = ByteArrayOutputStream().use { stream ->
-            if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)) return null
-            stream.toByteArray()
+        try {
+            val canvas = Canvas(bitmap)
+            drawable.bounds = android.graphics.Rect(0, 0, ICON_EDGE_PX, ICON_EDGE_PX)
+            drawable.draw(canvas)
+            val bytes = ByteArrayOutputStream().use { stream ->
+                if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)) return null
+                stream.toByteArray()
+            }
+            bytes.takeIf { it.size <= MAX_ICON_BYTES }?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
+        } finally {
+            bitmap.recycle()
         }
-        bytes.takeIf { it.size <= MAX_ICON_BYTES }?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
     } catch (_: Exception) {
         null
     }

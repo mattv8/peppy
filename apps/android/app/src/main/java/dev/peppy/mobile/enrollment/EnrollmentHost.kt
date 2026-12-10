@@ -194,7 +194,7 @@ internal class EnrollmentHost(
         val challenge = challengeResponse.body ?: return ImportResult.NETWORK_ERROR
         if (!challengeResponse.isSuccess) {
             recordError(challenge)
-            return if (challengeResponse.status in TRANSIENT_STATUSES) ImportResult.NETWORK_ERROR else ImportResult.SERVER_REJECTED
+            return failureResult(challengeResponse.status)
         }
         val enrollmentId = JSONObject(challenge).getString("enrollment_id")
         val completeBody = client.completeManualChallengeRequest(challenge, secret)
@@ -203,7 +203,7 @@ internal class EnrollmentHost(
         val complete = completeResponse.body ?: return ImportResult.NETWORK_ERROR
         if (!completeResponse.isSuccess) {
             recordError(complete)
-            return if (completeResponse.status in TRANSIENT_STATUSES) ImportResult.NETWORK_ERROR else ImportResult.SERVER_REJECTED
+            return failureResult(completeResponse.status)
         }
         val result = installPhrase(client.finishManualAdmission(complete, secret), secret)
         if (result == ImportResult.IMPORTED || result == ImportResult.UPDATED) closeActiveClient()
@@ -327,7 +327,7 @@ internal class EnrollmentHost(
         val responseBody = response.body ?: return ImportResult.NETWORK_ERROR
         if (!response.isSuccess) {
             recordError(responseBody)
-            return if (response.status in TRANSIENT_STATUSES) ImportResult.NETWORK_ERROR else ImportResult.SERVER_REJECTED
+            return failureResult(response.status)
         }
         val result = installPhrase(client.finishOwnerAdmission(responseBody, passphrase), passphrase, origin)
         if (result == ImportResult.IMPORTED || result == ImportResult.UPDATED) {
@@ -684,6 +684,10 @@ internal class EnrollmentHost(
         try { client?.close() } catch (_: Exception) { }
         return null
     }
+
+    /** Transient HTTP failures may be retried by the user; anything else is a rejection. */
+    private fun failureResult(status: Int): ImportResult =
+        if (status in TRANSIENT_STATUSES) ImportResult.NETWORK_ERROR else ImportResult.SERVER_REJECTED
 
     private fun phoneClaimFailure(status: Int): PhoneClaimFailure = when {
         status == 404 || status == 410 -> PhoneClaimFailure.EXPIRED

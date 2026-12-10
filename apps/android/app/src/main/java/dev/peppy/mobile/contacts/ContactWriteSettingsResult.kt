@@ -3,7 +3,6 @@ package dev.peppy.mobile.contacts
 import dev.peppy.mobile.enrollment.ConsentEffect
 import dev.peppy.mobile.enrollment.ConsentGatedToggle
 import dev.peppy.mobile.enrollment.ConsentPhase
-import dev.peppy.mobile.granted
 
 /** Next write-consent state after an OS settings return, plus the remote-edit mode to apply, if any. */
 internal data class ContactWriteSettingsResult(val state: ConsentGatedToggle, val modeToApply: String?)

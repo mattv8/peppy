@@ -29,12 +29,11 @@ class GatewayWorkTest {
 
         assertTrue(coalescer.request())
         assertFalse(coalescer.request())
-        coalescer.finish()
 
-        // A wake between finish and WorkManager observing success must not be lost to KEEP.
-        val finishing = GatewaySyncCoalescer().apply { begin(); finish() }
-        assertTrue(finishing.request())
-        assertFalse(finishing.request())
+        // A wake after a new pass begins must append one successor rather than be lost to KEEP.
+        val restarted = GatewaySyncCoalescer().apply { begin() }
+        assertTrue(restarted.request())
+        assertFalse(restarted.request())
     }
 
     @Test fun normalEnqueueCoalescesHintsBeforeAPassStarts() {

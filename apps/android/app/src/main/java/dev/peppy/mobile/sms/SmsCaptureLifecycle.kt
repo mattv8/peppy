@@ -90,7 +90,7 @@ internal fun readSmsHistoryState(context: Context, fallback: SmsHistoryState): S
 /** Schedules scanner work after provider changes; it never reads provider rows on the main thread. */
 internal object SmsCaptureLifecycle {
     private val lock = Any()
-    private var observer: SmsProviderObserver? = null
+    private var observer: ProviderChangeObserver? = null
 
     fun ensureObserver(context: Context) {
         val app = context.applicationContext
@@ -100,9 +100,10 @@ internal object SmsCaptureLifecycle {
         synchronized(lock) {
             if (wanted && observer == null) {
                 observer = observer(app).also { app.contentResolver.registerContentObserver(SMS_URI, true, it) }
-            } else if (!wanted && observer != null) {
-                observer!!.cancel()
-                app.contentResolver.unregisterContentObserver(observer!!)
+            } else if (!wanted) {
+                val existing = observer ?: return
+                existing.cancel()
+                app.contentResolver.unregisterContentObserver(existing)
                 observer = null
             }
         }
@@ -116,10 +117,10 @@ internal object SmsCaptureLifecycle {
         }
     }
 
-    internal fun observer(context: Context, policy: SmsCaptureDebouncePolicy = smsCaptureDebouncePolicy(), onDispatch: (() -> Unit)? = null): SmsProviderObserver {
+    internal fun observer(context: Context, policy: SmsCaptureDebouncePolicy = smsCaptureDebouncePolicy(), onDispatch: (() -> Unit)? = null): ProviderChangeObserver {
         val debounceHandler = Handler(Looper.getMainLooper())
         val debouncer = SmsCaptureDebouncer(policy)
-        return object : SmsProviderObserver(debounceHandler) {
+        return object : ProviderChangeObserver(debounceHandler) {
             private val enqueue = Runnable {
                 if (!isActive()) return@Runnable
                 debouncer.reset()
@@ -164,7 +165,7 @@ internal object SmsCaptureLifecycle {
     private val SMS_URI = Telephony.Sms.CONTENT_URI
 }
 
-internal abstract class SmsProviderObserver(handler: Handler) : ContentObserver(handler) {
+internal abstract class ProviderChangeObserver(handler: Handler) : ContentObserver(handler) {
     private var active = true
 
     fun isActive(): Boolean = active
@@ -183,7 +184,7 @@ internal abstract class SmsProviderObserver(handler: Handler) : ContentObserver(
  */
 internal object MmsCaptureLifecycle {
     private val lock = Any()
-    private var observer: MmsProviderObserver? = null
+    private var observer: ProviderChangeObserver? = null
 
     fun ensureObserver(context: Context) {
         val app = context.applicationContext
@@ -191,9 +192,10 @@ internal object MmsCaptureLifecycle {
         synchronized(lock) {
             if (wanted && observer == null) {
                 observer = observer(app).also { app.contentResolver.registerContentObserver(MMS_URI, true, it) }
-            } else if (!wanted && observer != null) {
-                observer!!.cancel()
-                app.contentResolver.unregisterContentObserver(observer!!)
+            } else if (!wanted) {
+                val existing = observer ?: return
+                existing.cancel()
+                app.contentResolver.unregisterContentObserver(existing)
                 observer = null
             }
         }
@@ -203,10 +205,10 @@ internal object MmsCaptureLifecycle {
         context: Context,
         policy: SmsCaptureDebouncePolicy = SmsCaptureDebouncePolicy(BASELINE_QUIET_MS),
         onDispatch: (() -> Unit)? = null,
-    ): MmsProviderObserver {
+    ): ProviderChangeObserver {
         val handler = Handler(Looper.getMainLooper())
         val debouncer = SmsCaptureDebouncer(policy)
-        return object : MmsProviderObserver(handler) {
+        return object : ProviderChangeObserver(handler) {
             private val enqueue = Runnable {
                 if (!isActive()) return@Runnable
                 debouncer.reset()
@@ -231,19 +233,6 @@ internal object MmsCaptureLifecycle {
     }
 
     private val MMS_URI = android.net.Uri.parse("content://mms")
-}
-
-internal abstract class MmsProviderObserver(handler: Handler) : ContentObserver(handler) {
-    private var active = true
-
-    fun isActive(): Boolean = active
-
-    fun cancel() {
-        active = false
-        cancelPending()
-    }
-
-    protected abstract fun cancelPending()
 }
 
 private const val BASELINE_QUIET_MS = 15_000L

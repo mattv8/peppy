@@ -226,18 +226,7 @@ func (link *Link) CommitPreparedRcs(ticketID, permitJSON string) string {
 }
 
 func (link *Link) lockRPC(ctx context.Context) bool {
-	ticker := time.NewTicker(time.Millisecond)
-	defer ticker.Stop()
-	for {
-		if link.rpcMu.TryLock() {
-			return true
-		}
-		select {
-		case <-ctx.Done():
-			return false
-		case <-ticker.C:
-		}
-	}
+	return link.rpcMu.LockContext(ctx)
 }
 
 func (link *Link) ticketCurrent(ticket *preparedRcsTicket) bool {
@@ -402,15 +391,7 @@ func validatedPayload(conversation *gmproto.Conversation, settings *gmproto.Sett
 	if outgoingID == "" {
 		return nil, "sim_unavailable"
 	}
-	var simPayload *gmproto.SIMPayload
-	for _, card := range settings.GetSIMCards() {
-		if card.GetSIMParticipant().GetID() == outgoingID && card.GetRCSChats().GetEnabled() {
-			if simPayload != nil || card.GetSIMData().GetSIMPayload() == nil {
-				return nil, "sim_unavailable"
-			}
-			simPayload = card.GetSIMData().GetSIMPayload()
-		}
-	}
+	simPayload := reactionSIMPayload(conversation, settings)
 	if simPayload == nil {
 		return nil, "sim_unavailable"
 	}

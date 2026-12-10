@@ -6,7 +6,6 @@ import dev.peppy.mobile.account.isAccountPolicyDenial
 import dev.peppy.mobile.gateway.GatewayHttp
 import dev.peppy.mobile.gateway.GatewayTransportException
 import dev.peppy.mobile.gateway.HttpResult
-import uniffi.peppy_mobile_bindings.NativeAttachmentRetentionErrorClassification
 import uniffi.peppy_mobile_bindings.NativeAttachmentUseOperationKind
 import uniffi.peppy_mobile_bindings.NativeClientInterface
 import uniffi.peppy_mobile_bindings.attachmentRetentionCapabilityRequest
@@ -14,7 +13,6 @@ import uniffi.peppy_mobile_bindings.attachmentRetentionPrepareLimitMax
 import uniffi.peppy_mobile_bindings.attachmentRetentionRegisterRequest
 import uniffi.peppy_mobile_bindings.attachmentRetentionReleaseRequest
 import uniffi.peppy_mobile_bindings.attachmentRetentionResponseReadLimitBytes
-import uniffi.peppy_mobile_bindings.classifyAttachmentRetentionError
 import uniffi.peppy_mobile_bindings.parseAttachmentRetentionResponse
 
 /** Transports the core-owned retention protocol before producer work. */
@@ -74,9 +72,7 @@ internal class AttachmentRetentionDriver(
                 val response = http.retentionRequest(request, attachmentRetentionResponseReadLimitBytes())
                 if (!sessionCurrent()) return Outcome.STALE
                 requireAuthentication(response)
-                if (response.code == 410 && response.body != null &&
-                    classifyAttachmentRetentionError(410u, response.body!!) == NativeAttachmentRetentionErrorClassification.REMOVED_BY_STORAGE_POLICY
-                ) {
+                if (GatewayHttp.isRemovedByStoragePolicy(response)) {
                     client.reportAttachmentRemovedByStoragePolicy(operation.attachmentId)
                     continue
                 }

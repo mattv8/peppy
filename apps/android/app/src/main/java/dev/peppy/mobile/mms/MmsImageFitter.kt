@@ -196,16 +196,7 @@ internal class MmsImageFitter(
         val matrix = orientationMatrix(orientation) ?: return bitmap
         return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
     }
-    internal fun orientationMatrix(orientation: Int): Matrix? = Matrix().apply { when (orientation) {
-            ExifInterface.ORIENTATION_ROTATE_90 -> setRotate(90f)
-            ExifInterface.ORIENTATION_ROTATE_180 -> setRotate(180f)
-            ExifInterface.ORIENTATION_ROTATE_270 -> setRotate(270f)
-            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> setScale(-1f, 1f)
-            ExifInterface.ORIENTATION_FLIP_VERTICAL -> setScale(1f, -1f)
-            ExifInterface.ORIENTATION_TRANSPOSE -> { setRotate(90f); postScale(-1f, 1f) }
-            ExifInterface.ORIENTATION_TRANSVERSE -> { setRotate(270f); postScale(-1f, 1f) }
-            else -> return null
-        } }
+    internal fun orientationMatrix(orientation: Int): Matrix? = ExifOrientation.matrix(orientation)
     private fun sampleSize(width: Int, height: Int): Int {
         var sample = 1
         while ((width / sample).toLong() * (height / sample) > MAX_DECODE_PIXELS) sample *= 2
@@ -245,6 +236,19 @@ internal class MmsImageFitter(
             buildString { append(cap.maximumPduBytes).append('|').append(messageKey); parts.forEach { append('|').append(it.attachmentId).append(':').append(it.file.length()).append(':').append(it.mediaType) } }.toByteArray(),
         ).joinToString("") { "%02x".format(it) }
     }
+}
+
+internal object ExifOrientation {
+    fun matrix(orientation: Int): Matrix? = Matrix().apply { when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> setRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> setRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> setRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> setScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> setScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> { setRotate(90f); postScale(-1f, 1f) }
+            ExifInterface.ORIENTATION_TRANSVERSE -> { setRotate(270f); postScale(-1f, 1f) }
+            else -> return null
+        } }
 }
 
 private sealed interface EncodeResult {

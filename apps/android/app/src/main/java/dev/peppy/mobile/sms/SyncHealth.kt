@@ -30,7 +30,7 @@ internal data class SyncHealth(
         historyTooLarge -> SyncSummaryState.TOO_LARGE
         syncPhase == SyncPhase.BOOTSTRAP || syncPhase == SyncPhase.BOOTSTRAP_DRAINING -> SyncSummaryState.IMPORTING
         !smsSyncOn -> SyncSummaryState.OFF
-        stopped || actionNeeded -> SyncSummaryState.ATTENTION
+        actionNeeded -> SyncSummaryState.ATTENTION
         reachability == ServerReachability.UNKNOWN -> SyncSummaryState.CHECKING
         reachability == ServerReachability.UNAVAILABLE || softRejected || history == SmsHistoryState.UNAVAILABLE -> SyncSummaryState.RETRYING
         syncPhase != SyncPhase.LIVE || history == SmsHistoryState.READING || history == SmsHistoryState.PENDING -> SyncSummaryState.PROGRESS

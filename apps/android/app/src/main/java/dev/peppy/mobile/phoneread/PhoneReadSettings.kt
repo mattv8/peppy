@@ -32,7 +32,6 @@ import dev.peppy.mobile.enrollment.ConsentEffect
 import dev.peppy.mobile.enrollment.ConsentGatedToggle
 import dev.peppy.mobile.enrollment.ConsentPhase
 import dev.peppy.mobile.gateway.GatewayPolicyHost
-import dev.peppy.mobile.granted
 import dev.peppy.mobile.ui.ConsentSheet
 import dev.peppy.mobile.ui.SettingToggleRow
 import kotlinx.coroutines.Dispatchers
@@ -80,7 +79,6 @@ internal fun phoneReadPresentation(
     loading: Boolean = false,
     saving: Boolean = false,
     failed: Boolean = false,
-    accessDenied: Boolean = false,
 ): PhoneReadPresentation = when {
     enabled == null && loading -> PhoneReadPresentation(PhoneReadPresentation.State.LOADING, false)
     enabled == null || failed -> PhoneReadPresentation(PhoneReadPresentation.State.ERROR, false, enabled == true && outboundSupported && !notificationAccess)
@@ -189,7 +187,7 @@ internal fun PhoneReadSettings(
         }
     }
 
-    val presentation = phoneReadPresentation(enabled, smsSyncEnabled == true, smsReadAccess, notificationAccess, outboundSupported, loading, saving, readbackFailed, accessDenied)
+    val presentation = phoneReadPresentation(enabled, smsSyncEnabled == true, smsReadAccess, notificationAccess, outboundSupported, loading, saving, readbackFailed)
     val subtitle = when (presentation.state) {
         PhoneReadPresentation.State.LOADING -> null
         PhoneReadPresentation.State.SAVING -> stringResource(R.string.peppy_toggle_android_phone_read_saving)

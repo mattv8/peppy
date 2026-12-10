@@ -61,8 +61,9 @@ internal class AndroidPhoneReadProvider(context: Context, private val counters: 
             }
         } } ?: return null
         if (unreadRows.any { it.dateMs == null || it.type != SMS_INBOX || it.read != false }) return null
+        val unreadDates = unreadRows.mapNotNull { it.dateMs }.toSet()
         if (unreadRows.isEmpty() || candidateTimes.isEmpty()) {
-            return PhoneReadThread(ProviderThread(threadId, unreadRows.map { it.dateMs!! }.toSet(), emptySet()), unreadRows)
+            return PhoneReadThread(ProviderThread(threadId, unreadDates, emptySet()), unreadRows)
         }
         if (candidateTimes.size > MAX_CANDIDATE_TIMES) return null
         val placeholders = candidateTimes.joinToString(",") { "?" }
@@ -77,7 +78,7 @@ internal class AndroidPhoneReadProvider(context: Context, private val counters: 
                 }
             }
         } } ?: return null
-        PhoneReadThread(ProviderThread(threadId, unreadRows.map { it.dateMs!! }.toSet(), rowDates), unreadRows)
+        PhoneReadThread(ProviderThread(threadId, unreadDates, rowDates), unreadRows)
     } catch (_: SecurityException) { null } catch (_: RuntimeException) { null }
     }
 

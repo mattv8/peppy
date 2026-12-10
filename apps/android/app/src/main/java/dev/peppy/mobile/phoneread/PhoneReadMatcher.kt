@@ -4,7 +4,6 @@ import android.app.Notification
 import android.os.Build
 import android.service.notification.StatusBarNotification
 import androidx.core.app.NotificationCompat
-import dev.peppy.mobile.approval.actions
 
 internal enum class ActionSource { VISIBLE, INVISIBLE }
 

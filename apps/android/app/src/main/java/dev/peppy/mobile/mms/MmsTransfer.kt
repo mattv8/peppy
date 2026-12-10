@@ -10,11 +10,9 @@ import java.io.File
 import java.util.UUID
 import org.json.JSONObject
 import uniffi.peppy_mobile_bindings.NativeAttachmentRetentionClass
-import uniffi.peppy_mobile_bindings.NativeAttachmentRetentionErrorClassification
 import uniffi.peppy_mobile_bindings.NativeCipherObject
 import uniffi.peppy_mobile_bindings.NativeClientInterface
 import uniffi.peppy_mobile_bindings.NativeMmsBackfillPause
-import uniffi.peppy_mobile_bindings.classifyAttachmentRetentionError
 
 data class MmsTransferFailure(val attachmentId: String, val operation: String, val reason: String)
 data class MmsTransferResult(val more: Boolean, val uploaded: Int, val downloaded: Int, val failures: List<MmsTransferFailure>)
@@ -141,11 +139,10 @@ class MmsMediaTransfer(
 
     private fun fail(failures: MutableList<MmsTransferFailure>, id: String, operation: String, reason: String): Boolean { failures += MmsTransferFailure(id, operation, reason); return false }
     private fun uuid(value: String): String = UUID.fromString(value).toString()
-    private fun sha(value: String) = value.matches(Regex("[0-9a-f]{64}"))
+    private fun sha(value: String) = value.matches(SHA256_RE)
     private fun removedByStoragePolicy(response: HttpResult, attachmentId: String): Boolean {
-        if (response.code != 410 || response.body == null) return false
         return try {
-            val removed = classifyAttachmentRetentionError(410u, response.body!!) == NativeAttachmentRetentionErrorClassification.REMOVED_BY_STORAGE_POLICY
+            val removed = GatewayHttp.isRemovedByStoragePolicy(response)
             if (removed) client.reportAttachmentRemovedByStoragePolicy(attachmentId)
             removed
         } catch (_: Exception) {
@@ -160,7 +157,10 @@ class MmsMediaTransfer(
         result.code in 300..399 || result.code in 400..499 -> "permanent"
         else -> "transient"
     }
-    companion object { const val MAX_BATCH = 50 }
+    companion object {
+        const val MAX_BATCH = 50
+        private val SHA256_RE = Regex("[0-9a-f]{64}")
+    }
 }
 
 /** Persists only the fact that uploads were refused for quota; capacity remains core-owned. */

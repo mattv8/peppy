@@ -22,15 +22,17 @@ internal object DiagnosticsController {
 
     fun initialize(context: Context) {
         if (preferences != null) return
-        preferences = DiagnosticsPreferences(context.applicationContext)
-        log = DiagnosticsLog(context.applicationContext) { bytes, dropped, error ->
+        val activePreferences = DiagnosticsPreferences(context.applicationContext)
+        preferences = activePreferences
+        val activeLog = DiagnosticsLog(context.applicationContext) { bytes, dropped, error ->
             mutableState.update { state -> state.copy(bytes = bytes, dropped = dropped, error = error ?: state.error) }
         }
-        val enabled = preferences!!.enabled()
+        log = activeLog
+        val enabled = activePreferences.enabled()
         mutableState.update { it.copy(enabled = enabled) }
         SyncDiagnostics.configureRuntime(enabled) { line -> log?.record(line) }
-        log!!.initialize()
-        if (enabled) log!!.setEnabled(true)
+        activeLog.initialize()
+        if (enabled) activeLog.setEnabled(true)
     }
 
     fun setEnabled(enabled: Boolean) {

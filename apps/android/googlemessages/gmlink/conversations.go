@@ -774,37 +774,7 @@ func (link *Link) clearConversationProbeBasisLocked() {
 }
 
 func (link *Link) conversationProbeMatches(basis *conversationProbeBasis, response *gmproto.ListConversationsResponse) bool {
-	conversations := response.GetConversations()
-	if len(conversations) == 0 {
-		return len(basis.records) == 0 && len(basis.unidentified) == 0
-	}
-	used := make([]bool, len(basis.unidentified))
-	basisUnidentified := make([]conversationCandidateRecord, len(basis.unidentified))
-	for i, conversation := range basis.unidentified {
-		basisUnidentified[i] = conversationCandidateRecordFor("", conversation)
-	}
-	for _, conversation := range conversations {
-		id := conversation.GetConversationID()
-		if id == "" {
-			projection := conversationCandidateRecordFor("", conversation)
-			matched := false
-			for i, existing := range basisUnidentified {
-				if !used[i] && reflect.DeepEqual(projection, existing) {
-					used[i], matched = true, true
-					break
-				}
-			}
-			if !matched {
-				return false
-			}
-			continue
-		}
-		projection := conversationCandidateRecordFor(id, conversation)
-		if basis.records[id] == nil || !reflect.DeepEqual(projection, conversationCandidateRecordFor(id, basis.records[id])) {
-			return false
-		}
-	}
-	return true
+	return classifyConversationProbeMiss(basis, response) == ""
 }
 
 // Probe miss sub-reasons. Each is emitted as a conversation_refresh code (381-389) before probe_missed.
@@ -820,9 +790,7 @@ const (
 	probeMissCeilingExpired           = "probe_miss_ceiling_expired"
 )
 
-// classifyConversationProbeMiss names the first row of response, in page order, that conversationProbeMatches
-// rejects. It returns "" exactly when conversationProbeMatches accepts the response. It mirrors that function's
-// row walk and reads only its arguments.
+// classifyConversationProbeMiss names the first rejected row in page order, or returns "" on a match.
 func classifyConversationProbeMiss(basis *conversationProbeBasis, response *gmproto.ListConversationsResponse) string {
 	conversations := response.GetConversations()
 	if len(conversations) == 0 {
@@ -886,8 +854,12 @@ func identifiedProbeDifference(page, basis conversationCandidateRecord) string {
 
 func (link *Link) probeConversations(basis *conversationProbeBasis, response *gmproto.ListConversationsResponse) []*gmproto.Conversation {
 	conversations := make([]*gmproto.Conversation, 0, len(basis.records))
+	indexes := make(map[string]int, len(basis.records))
 	for _, conversation := range basis.records {
 		if conversation != nil {
+			if _, exists := indexes[conversation.GetConversationID()]; !exists {
+				indexes[conversation.GetConversationID()] = len(conversations)
+			}
 			conversations = append(conversations, cloneConversation(conversation))
 		}
 	}
@@ -895,11 +867,8 @@ func (link *Link) probeConversations(basis *conversationProbeBasis, response *gm
 		if conversation.GetConversationID() == "" {
 			continue
 		}
-		for index, existing := range conversations {
-			if existing.GetConversationID() == conversation.GetConversationID() {
-				conversations[index] = cloneConversation(conversation)
-				break
-			}
+		if index, ok := indexes[conversation.GetConversationID()]; ok {
+			conversations[index] = cloneConversation(conversation)
 		}
 	}
 	for _, conversation := range basis.unidentified {
@@ -1206,21 +1175,14 @@ func (link *Link) invalidateConversationCompletenessLocked() {
 }
 
 func (link *Link) invalidateConversationIndexLocked() {
-	link.invalidateConversationCompletenessLocked()
-	link.absenceBlockedKnown, link.absenceBlocked = false, false
-	link.pendingAbsenceEvents = nil
-	link.pendingRoutingUpdate = false
-	link.conversationCandidates = make(map[string][]conversationSummary)
-	link.conversationTargets = make(map[string][]string)
-	link.conversationRecords = make(map[string]*gmproto.Conversation)
-	link.unidentifiedConversationRecords = nil
-	link.conversationEvents = []conversationEvent{{Code: "conversation_resync"}}
-	link.pendingConversationEvents = 0
-	link.signalConversationEventsDrainedLocked()
-	link.indexRevision++
+	link.resetConversationIndexLocked([]conversationEvent{{Code: "conversation_resync"}})
 }
 
 func (link *Link) clearConversationIndexLocked() {
+	link.resetConversationIndexLocked(nil)
+}
+
+func (link *Link) resetConversationIndexLocked(events []conversationEvent) {
 	link.invalidateConversationCompletenessLocked()
 	link.absenceBlockedKnown, link.absenceBlocked = false, false
 	link.pendingAbsenceEvents = nil
@@ -1229,7 +1191,7 @@ func (link *Link) clearConversationIndexLocked() {
 	link.conversationTargets = make(map[string][]string)
 	link.conversationRecords = make(map[string]*gmproto.Conversation)
 	link.unidentifiedConversationRecords = nil
-	link.conversationEvents = nil
+	link.conversationEvents = events
 	link.pendingConversationEvents = 0
 	link.signalConversationEventsDrainedLocked()
 	link.indexRevision++

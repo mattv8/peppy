@@ -110,12 +110,7 @@ internal object OwnNumberDetector {
         route = route,
         apiLevel = Build.VERSION.SDK_INT,
         access = { hasAccess(context) },
-        source = RawOwnNumberSource { subscriptionId ->
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || context == null ||
-                context.checkSelfPermission(Manifest.permission.READ_PHONE_NUMBERS) != PackageManager.PERMISSION_GRANTED
-            ) null
-            else context.getSystemService(SubscriptionManager::class.java)?.getPhoneNumber(subscriptionId)
-        },
+        source = RawOwnNumberSource { subscriptionId -> subscriptionPhoneNumber(context, subscriptionId) },
         line1 = { subscriptionId -> context?.let { line1Number(it, subscriptionId) } },
     )
 
@@ -170,15 +165,15 @@ internal object OwnNumberDetector {
 
     private fun androidSource(context: Context?): OwnNumberSource = OwnNumberSource { subscriptionId ->
         if (context == null) return@OwnNumberSource null
-        val phoneNumber = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            context.checkSelfPermission(Manifest.permission.READ_PHONE_NUMBERS) == PackageManager.PERMISSION_GRANTED
-        ) {
-            context.getSystemService(SubscriptionManager::class.java)?.getPhoneNumber(subscriptionId)
-        } else {
-            null
-        }
-        phoneNumber?.takeIf { it.isNotBlank() } ?: line1Number(context, subscriptionId)
+        subscriptionPhoneNumber(context, subscriptionId)?.takeIf { it.isNotBlank() } ?: line1Number(context, subscriptionId)
     }
+
+    /** SubscriptionManager's number, readable only on API 33+ with READ_PHONE_NUMBERS granted. */
+    private fun subscriptionPhoneNumber(context: Context?, subscriptionId: Int): String? =
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || context == null ||
+            context.checkSelfPermission(Manifest.permission.READ_PHONE_NUMBERS) != PackageManager.PERMISSION_GRANTED
+        ) null
+        else context.getSystemService(SubscriptionManager::class.java)?.getPhoneNumber(subscriptionId)
 
     @Suppress("DEPRECATION", "MissingPermission")
     private fun line1Number(context: Context, subscriptionId: Int): String? =

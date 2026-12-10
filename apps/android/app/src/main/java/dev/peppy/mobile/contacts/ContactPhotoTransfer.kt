@@ -8,9 +8,7 @@ import dev.peppy.mobile.gateway.GatewayTransportException
 import dev.peppy.mobile.gateway.HttpResult
 import java.util.UUID
 import org.json.JSONObject
-import uniffi.peppy_mobile_bindings.NativeAttachmentRetentionErrorClassification
 import uniffi.peppy_mobile_bindings.NativeClientInterface
-import uniffi.peppy_mobile_bindings.classifyAttachmentRetentionError
 
 /**
  * Contact photo server bookkeeping around the shared media queue:
@@ -135,10 +133,8 @@ class ContactPhotoTransfer(private val client: NativeClientInterface, private va
     }
 
     private fun reportRemoval(response: HttpResult, attachmentId: String): Boolean {
-        if (response.code != 410 || response.body == null) return false
         val removed = try {
-            classifyAttachmentRetentionError(410u, response.body!!) ==
-                NativeAttachmentRetentionErrorClassification.REMOVED_BY_STORAGE_POLICY
+            GatewayHttp.isRemovedByStoragePolicy(response)
         } catch (_: Exception) {
             false
         }

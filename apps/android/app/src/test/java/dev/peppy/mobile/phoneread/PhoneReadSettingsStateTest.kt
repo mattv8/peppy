@@ -73,7 +73,7 @@ class PhoneReadSettingsStateTest {
 
     @Test
     fun notificationAccessDoesNotBlockEnablement() {
-        val denied = phoneReadPresentation(enabled = false, smsSyncEnabled = true, smsReadAccess = true, notificationAccess = false, outboundSupported = true, accessDenied = true)
+        val denied = phoneReadPresentation(enabled = false, smsSyncEnabled = true, smsReadAccess = true, notificationAccess = false, outboundSupported = true)
 
         assertEquals(PhoneReadPresentation.State.OFF_READY, denied.state)
         assertTrue(denied.toggleEnabled)

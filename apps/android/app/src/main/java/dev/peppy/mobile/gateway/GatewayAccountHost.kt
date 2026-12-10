@@ -5,8 +5,6 @@ import dev.peppy.mobile.attachments.AttachmentStorageCleanup
 import dev.peppy.mobile.attachments.AttachmentStorageLoad
 import dev.peppy.mobile.attachments.AttachmentStorageSnapshot
 import dev.peppy.mobile.attachments.AttachmentStorageUnavailableReason
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.UUID
 import org.json.JSONArray
 import org.json.JSONObject
@@ -89,10 +87,9 @@ internal object GatewayAccountHost {
     }
 
     fun revoke(context: Context, target: String): Boolean {
-        val identity = NativeGateway.accountIdentity(context) ?: return false
-        val credential = NativeGateway.currentAccountCredential(context, identity) ?: return false
+        val credential = NativeGateway.accountCredential(context) ?: return false
         if (!UUID_RE.matches(target)) return false
-        val http = currentAccountHttp(context, identity) ?: return false
+        val http = GatewayHttp(credential.origin, credential.bearerToken)
         val result = try { http.postJson("/v1/devices/$target/revoke", "{}") } catch (_: Exception) { return false }
         // A credential can be replaced while the request is in flight.  Never archive the newer
         // enrollment merely because an earlier identity successfully revoked itself.
@@ -110,9 +107,8 @@ internal object GatewayAccountHost {
         val trimmed = name.trim()
         if (!isValidDeviceName(trimmed)) return RenameResult.InvalidName
         if (!UUID_RE.matches(target)) return RenameResult.Failed
-        val identity = NativeGateway.accountIdentity(context) ?: return RenameResult.Failed
-        NativeGateway.currentAccountCredential(context, identity) ?: return RenameResult.Failed
-        val http = currentAccountHttp(context, identity) ?: return RenameResult.Failed
+        val credential = NativeGateway.accountCredential(context) ?: return RenameResult.Failed
+        val http = GatewayHttp(credential.origin, credential.bearerToken)
         val result = try { http.putJson("/v1/devices/$target/name", JSONObject().put("name", trimmed).toString()) } catch (_: Exception) { return RenameResult.Failed }
         return when {
             result.ok -> RenameResult.Renamed
@@ -125,9 +121,8 @@ internal object GatewayAccountHost {
         trimmed.isNotEmpty() && trimmed.toByteArray(Charsets.UTF_8).size <= 128 && trimmed.none { it.isISOControl() }
 
     fun deleteVault(context: Context): Boolean {
-        val identity = NativeGateway.accountIdentity(context) ?: return false
-        val credential = NativeGateway.currentAccountCredential(context, identity) ?: return false
-        val http = currentAccountHttp(context, identity) ?: return false
+        val credential = NativeGateway.accountCredential(context) ?: return false
+        val http = GatewayHttp(credential.origin, credential.bearerToken)
         val result = try { http.deleteJson("/v1/vault", JSONObject().put("vault_id", credential.vaultId).toString()) } catch (_: Exception) { return false }
         val stillCurrent = NativeGateway.accountCredential(context)
         return result.ok && stillCurrent?.let { it.deviceId == credential.deviceId && it.bearerToken == credential.bearerToken } == true &&
@@ -141,14 +136,10 @@ internal object GatewayAccountHost {
     }
     /** Publishes only with the credential captured by the matching relay operation. */
     fun publishWake(origin: String, bearerToken: String, routeId: String, wakeCredential: String) {
-        val connection = URL(origin + "/v1/devices/self/wake-route").openConnection() as HttpURLConnection
-        try {
-            val body = JSONObject().put("route_id", routeId).put("wake_credential", wakeCredential).toString().toByteArray()
-            connection.instanceFollowRedirects = false; connection.requestMethod = "PUT"; connection.connectTimeout = GatewayHttp.TIMEOUT_MS; connection.readTimeout = GatewayHttp.TIMEOUT_MS
-            connection.setRequestProperty("Authorization", "Bearer $bearerToken"); connection.setRequestProperty("Content-Type", "application/json"); connection.doOutput = true
-            connection.outputStream.use { it.write(body) }
-            if (connection.responseCode !in 200..299) throw java.io.IOException("route publisher rejected")
-        } finally { connection.disconnect() }
+        val body = JSONObject().put("route_id", routeId).put("wake_credential", wakeCredential).toString()
+        if (!GatewayHttp(origin, bearerToken).putJson("/v1/devices/self/wake-route", body).ok) {
+            throw java.io.IOException("route publisher rejected")
+        }
     }
 
     private fun JSONArray.devices() = buildList {
