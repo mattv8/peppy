@@ -35,6 +35,8 @@ use crate::{
     scope,
 };
 
+use super::common::role_name;
+
 const INVITATION_TTL_SECONDS: i64 = 300;
 const MAX_HANDOFF_BYTES: usize = 16 * 1024 + 16;
 
@@ -643,7 +645,9 @@ async fn revalidate_owner(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     owner: &Owner,
 ) -> Result<(), InvitationError> {
-    let valid = sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM device_credentials c JOIN devices d ON d.vault_id=c.vault_id AND d.device_id=c.device_id WHERE c.token_digest=$1 AND c.vault_id=$2 AND c.device_id=$3 AND c.revoked_at IS NULL AND d.revoked_at IS NULL AND d.role='owner')").bind(&owner.token_digest).bind(owner.vault_id).bind(owner.device_id).fetch_one(&mut **tx).await.map_err(database)?;
+    let valid = super::common::owner_is_valid(tx, owner)
+        .await
+        .map_err(database)?;
     if valid {
         Ok(())
     } else {
@@ -790,17 +794,7 @@ fn claim_secret(headers: &HeaderMap) -> Result<[u8; 32], InvitationError> {
     )
 }
 fn credential_digest(value: &str) -> Result<[u8; 32], InvitationError> {
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-    {
-        return Err(bad("invalid_credential_digest"));
-    }
-    hex::decode(value)
-        .ok()
-        .and_then(|value| value.try_into().ok())
-        .ok_or(bad("invalid_credential_digest"))
+    super::common::hex_digest(value).ok_or(bad("invalid_credential_digest"))
 }
 fn random_secret() -> String {
     let mut value = [0; 32];
@@ -1041,13 +1035,6 @@ fn role_for(kind: Option<String>) -> EnrollmentRole {
     match kind.as_deref() {
         Some("android") | Some("ios") => EnrollmentRole::Gateway,
         _ => EnrollmentRole::Device,
-    }
-}
-fn role_name(role: EnrollmentRole) -> &'static str {
-    match role {
-        EnrollmentRole::Owner => "owner",
-        EnrollmentRole::Device => "device",
-        EnrollmentRole::Gateway => "gateway",
     }
 }
 fn crypto_role(role: EnrollmentRole) -> CryptoRole {

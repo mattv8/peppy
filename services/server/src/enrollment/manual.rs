@@ -37,6 +37,8 @@ use crate::{
     scope,
 };
 
+use super::common::role_name;
+
 const CHALLENGE_TTL_SECONDS: i64 = 120;
 const MAX_ACTIVE_CHALLENGES_PER_VAULT: i64 = 100;
 const MAX_FAILED_PROOFS: i32 = 5;
@@ -861,23 +863,10 @@ fn validate_device(device: &ProposedDevice) -> Result<[u8; 32], ManualError> {
         .map_err(|_| ManualError(StatusCode::UNPROCESSABLE_ENTITY, "invalid_signing_key"))
 }
 fn credential_digest(value: &str) -> Result<[u8; 32], ManualError> {
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-    {
-        return Err(ManualError(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "invalid_credential_digest",
-        ));
-    }
-    hex::decode(value)
-        .ok()
-        .and_then(|bytes| bytes.try_into().ok())
-        .ok_or(ManualError(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "invalid_credential_digest",
-        ))
+    super::common::hex_digest(value).ok_or(ManualError(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "invalid_credential_digest",
+    ))
 }
 
 fn parse_fingerprint(value: String) -> Result<[u8; 32], ManualError> {
@@ -906,13 +895,6 @@ fn parse_role(value: String) -> Result<EnrollmentRole, ManualError> {
         "device" => Ok(EnrollmentRole::Device),
         "gateway" => Ok(EnrollmentRole::Gateway),
         _ => Err(ManualError(StatusCode::UNAUTHORIZED, "challenge_invalid")),
-    }
-}
-fn role_name(role: EnrollmentRole) -> &'static str {
-    match role {
-        EnrollmentRole::Owner => "owner",
-        EnrollmentRole::Device => "device",
-        EnrollmentRole::Gateway => "gateway",
     }
 }
 fn material_from_row(

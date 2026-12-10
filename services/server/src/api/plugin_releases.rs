@@ -1,5 +1,5 @@
 use std::{
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -37,9 +37,22 @@ const MAX_REDIRECTS: usize = 3;
 const WARNING_INTERVAL: Duration = Duration::from_secs(60);
 const RAW_CONTENT_ACCEPT: &str = "application/vnd.github.raw+json";
 const RELEASES_ACCEPT: &str = "application/vnd.github+json";
-static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
-static ADMISSIONS: OnceLock<Mutex<admission::LocalAdmissions>> = OnceLock::new();
 static LAST_WARNING: Mutex<Option<Instant>> = Mutex::new(None);
+
+#[derive(Clone)]
+pub(in crate::api) struct PluginReleaseState {
+    slots: Arc<Semaphore>,
+    admissions: Arc<Mutex<admission::LocalAdmissions>>,
+}
+
+impl PluginReleaseState {
+    pub(in crate::api) fn new() -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(4)),
+            admissions: Arc::new(Mutex::new(admission::LocalAdmissions::new())),
+        }
+    }
+}
 
 /// Bounds and request shape for one upstream fetch.
 #[derive(Clone, Copy)]
@@ -108,7 +121,7 @@ async fn asset(
 ) -> ApiResult<Response> {
     let principal = authenticated_without_presence(&state, &headers, Operation::Read).await?;
     let url = asset_url(&request)?;
-    admit_release(connection, &principal)?;
+    admit_release(&state.plugin_releases, connection, &principal)?;
     let deny_hosts = deny_hosts(&state);
     let (policy, content_type) = match request.asset {
         Asset::Zip => (ZIP_FETCH, "application/zip"),
@@ -151,7 +164,7 @@ async fn resolve(
             "invalid_plugin_coordinates",
         ));
     }
-    admit_release(connection, &principal)?;
+    admit_release(&state.plugin_releases, connection, &principal)?;
     let deny_hosts = deny_hosts(&state);
     let releases = releases_url(&request);
     let transfer = async {
@@ -169,6 +182,7 @@ async fn resolve(
 
 /// Checks the device/vault read admission and holds a global download slot for the connection.
 fn admit_release(
+    state: &PluginReleaseState,
     connection: Option<Extension<ReleaseAssetConnection>>,
     principal: &Principal,
 ) -> ApiResult<()> {
@@ -178,9 +192,9 @@ fn admit_release(
     ))?;
     let key =
         admission::authority_source_digest(b"plugin-release", principal.vault.as_bytes(), None);
-    admit(key)?;
-    let permit = SLOTS
-        .get_or_init(|| Arc::new(Semaphore::new(4)))
+    admit(state, key)?;
+    let permit = state
+        .slots
         .clone()
         .try_acquire_owned()
         .map_err(|_| ApiError(StatusCode::TOO_MANY_REQUESTS, "plugin_release_busy"))?;
@@ -203,16 +217,13 @@ fn deny_hosts(state: &ApiState) -> Vec<String> {
         .collect()
 }
 
-fn admit(key: [u8; 32]) -> ApiResult<()> {
-    let mut admissions = ADMISSIONS
-        .get_or_init(|| Mutex::new(admission::LocalAdmissions::new()))
-        .lock()
-        .map_err(|_| {
-            ApiError(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "plugin_release_unavailable",
-            )
-        })?;
+fn admit(state: &PluginReleaseState, key: [u8; 32]) -> ApiResult<()> {
+    let mut admissions = state.admissions.lock().map_err(|_| {
+        ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "plugin_release_unavailable",
+        )
+    })?;
     if !admissions.admit(key) {
         return Err(ApiError(
             StatusCode::TOO_MANY_REQUESTS,

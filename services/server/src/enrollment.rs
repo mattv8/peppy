@@ -1,5 +1,6 @@
 //! Enrollment persistence helpers shared by community and hosted bootstrap paths.
 
+mod common;
 pub mod computers;
 pub mod invitations;
 pub mod manual;

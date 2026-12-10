@@ -22,16 +22,25 @@ use peppy_hosted_api::connectors::{
     ConnectorWorkerNetworksResponse, ConnectorWorkerPrepareRequest, ConnectorWorkerPrepareResponse,
     ConnectorWorkerRevokeRequest, ConnectorWorkerStatusRequest, ConnectorWorkerStatusResponse,
 };
-use sha2::{Digest, Sha256};
 use sqlx::Row;
 use std::time::Duration;
 use uuid::Uuid;
 
 use super::worker::{ConnectorWorkerClient, WorkerError, WorkerPath, map_worker_error};
+use super::worker_enrollment::{
+    WorkerEnrollmentTables, advisory_locked_transaction, authorize_custody,
+    confirm_owner_under_vault_lock, enable_lock, ensure_no_other_live_device, lock_vault_row,
+    locked_operation_state, request_fingerprint, require_current_owner,
+};
 use crate::api::{
-    ApiError, ApiResult, ApiState, EnrollmentAuthorizationRequest, EnrollmentOperation, Operation,
-    Principal, authenticated, database_unavailable, owner, revalidate_principal, scope,
-    unique_conflict,
+    ApiError, ApiResult, ApiState, EnrollmentOperation, Operation, Principal, authenticated,
+    database_unavailable, owner, scope, unique_conflict,
+};
+
+const ENABLE_LOCK_DOMAIN: &str = "peppy:connector-enable:";
+const ENROLLMENT_TABLES: WorkerEnrollmentTables = WorkerEnrollmentTables {
+    devices_table: "connector_devices",
+    operations_table: "connector_operations",
 };
 
 pub(crate) fn spawn_cleanup_maintenance(pool: sqlx::PgPool, worker: Option<ConnectorWorkerClient>) {
@@ -78,7 +87,7 @@ async fn cleanup_pending_once(
         let vault_id: Uuid = device.get("vault_id");
         let device_id: Uuid = device.get("device_id");
         let mut tx = scope::begin(pool, vault_id).await?;
-        connector_enable_lock(&mut tx, vault_id).await?;
+        enable_lock(&mut tx, vault_id, ENABLE_LOCK_DOMAIN).await?;
         sqlx::query("UPDATE connector_devices SET cleanup_attempts=cleanup_attempts+1,cleanup_last_attempt_at=clock_timestamp() WHERE vault_id=$1 AND device_id=$2 AND cleanup_pending=TRUE")
             .bind(vault_id)
             .bind(device_id)
@@ -94,7 +103,7 @@ async fn cleanup_pending_once(
             continue;
         }
         let mut tx = scope::begin(pool, vault_id).await?;
-        connector_enable_lock(&mut tx, vault_id).await?;
+        enable_lock(&mut tx, vault_id, ENABLE_LOCK_DOMAIN).await?;
         sqlx::query("UPDATE connector_devices SET cleanup_pending=FALSE WHERE vault_id=$1 AND device_id=$2 AND cleanup_pending=TRUE")
             .bind(vault_id)
             .bind(device_id)
@@ -119,7 +128,7 @@ async fn cleanup_job(
     let owner_device_id: Option<Uuid> = job.get("owner_device_id");
     let revoke_device: bool = job.get("revoke_device");
     let mut tx = scope::begin(pool, vault_id).await?;
-    connector_enable_lock(&mut tx, vault_id).await?;
+    enable_lock(&mut tx, vault_id, ENABLE_LOCK_DOMAIN).await?;
     sqlx::query("UPDATE connector_cleanup_jobs SET attempts=attempts+1,last_attempt_at=clock_timestamp() WHERE id=$1")
         .bind(job_id)
         .execute(&mut *tx)
@@ -141,7 +150,7 @@ async fn cleanup_job(
         return Ok(());
     }
     let mut tx = scope::begin(pool, vault_id).await?;
-    connector_enable_lock(&mut tx, vault_id).await?;
+    enable_lock(&mut tx, vault_id, ENABLE_LOCK_DOMAIN).await?;
     sqlx::query("DELETE FROM connector_cleanup_jobs WHERE id=$1")
         .bind(job_id)
         .execute(&mut *tx)
@@ -157,7 +166,7 @@ async fn cleanup_operation(
     operation_id: Uuid,
 ) -> Result<(), sqlx::Error> {
     let mut tx = scope::begin(pool, vault_id).await?;
-    connector_enable_lock(&mut tx, vault_id).await?;
+    enable_lock(&mut tx, vault_id, ENABLE_LOCK_DOMAIN).await?;
     let Some(operation) = sqlx::query(
         "SELECT owner_device_id,worker_device_id,state FROM connector_operations WHERE id=$1 AND vault_id=$2 AND ((state IN ('prepared','activated') AND expires_at <= clock_timestamp()) OR cleanup_pending) FOR UPDATE",
     )
@@ -193,7 +202,7 @@ async fn cleanup_operation(
         return Ok(());
     }
     let mut tx = scope::begin(pool, vault_id).await?;
-    connector_enable_lock(&mut tx, vault_id).await?;
+    enable_lock(&mut tx, vault_id, ENABLE_LOCK_DOMAIN).await?;
     sqlx::query("UPDATE connector_operations SET cleanup_pending=FALSE WHERE id=$1 AND vault_id=$2 AND state='revoked'")
         .bind(operation_id)
         .bind(vault_id)
@@ -296,11 +305,17 @@ async fn prepare(
         &headers,
         &principal,
         EnrollmentOperation::CreateComputerEnrollment,
+        "connector_enrollment_unauthorized",
     )
     .await?;
     let worker = connector_worker(&state)?;
-    let mut tx =
-        connector_advisory_locked_transaction(&state, &principal, "connector_prepare_lock").await?;
+    let mut tx = advisory_locked_transaction(
+        &state,
+        &principal,
+        ENABLE_LOCK_DOMAIN,
+        "connector_prepare_lock",
+    )
+    .await?;
     require_current_owner(&mut tx, &principal).await?;
     let live_device: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM connector_devices c JOIN devices d ON d.vault_id=c.vault_id AND d.device_id=c.device_id WHERE c.vault_id=$1 AND c.cleanup_pending=FALSE AND d.revoked_at IS NULL)",
@@ -340,7 +355,9 @@ async fn prepare(
     // Operation rows are written only after the worker call, and only once the vault row is locked:
     // vault deletion locks the vault row and then cascades into these rows, so no operation row may
     // be locked while this transaction still waits for the vault row.
-    if let Err(rejection) = confirm_owner_under_vault_lock(&mut tx, &principal).await {
+    if let Err(rejection) =
+        confirm_owner_under_vault_lock(&mut tx, &principal, "connector_owner_vault_lock").await
+    {
         cancel_new_claimant(&state, &principal, prepared.operation_id).await;
         return Err(rejection);
     }
@@ -382,12 +399,6 @@ async fn prepare(
     }))
 }
 
-fn request_fingerprint<T: serde::Serialize>(request: &T) -> ApiResult<Vec<u8>> {
-    let canonical = serde_json::to_vec(request)
-        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "connector_request_invalid"))?;
-    Ok(Sha256::digest(canonical).to_vec())
-}
-
 async fn activate(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -400,10 +411,11 @@ async fn activate(
         &headers,
         &principal,
         EnrollmentOperation::ApproveComputerEnrollment,
+        "connector_enrollment_unauthorized",
     )
     .await?;
     let worker = connector_worker(&state)?;
-    let fingerprint = request_fingerprint(&request.status)?;
+    let fingerprint = request_fingerprint(&request.status, "connector_request_invalid")?;
     let call = begin_operation_call(&state, request.operation_id).await?;
     let result = activate_under_call(&state, &principal, worker, request, fingerprint).await;
     end_operation_call(call).await;
@@ -419,8 +431,13 @@ async fn activate_under_call(
     request: ConnectorActivationRequest,
     fingerprint: Vec<u8>,
 ) -> ApiResult<Json<ConnectorActivationResponse>> {
-    let mut tx =
-        connector_advisory_locked_transaction(state, principal, "connector_activate_begin").await?;
+    let mut tx = advisory_locked_transaction(
+        state,
+        principal,
+        ENABLE_LOCK_DOMAIN,
+        "connector_activate_begin",
+    )
+    .await?;
     require_current_owner(&mut tx, principal).await?;
     let operation = sqlx::query("SELECT worker_device_id,state,activation_fingerprint,expires_at <= clock_timestamp() expired FROM connector_operations WHERE id=$1 AND vault_id=$2 AND owner_device_id=$3")
         .bind(request.operation_id)
@@ -498,15 +515,21 @@ async fn activate_under_call(
     };
     // Finalize in lock order: vault row, then operation row. A vanished operation means the vault
     // or operation was deleted while the worker call ran; its deletion queued the cleanup.
-    let mut tx =
-        connector_advisory_locked_transaction(state, principal, "connector_activate_finish")
-            .await?;
+    let mut tx = advisory_locked_transaction(
+        state,
+        principal,
+        ENABLE_LOCK_DOMAIN,
+        "connector_activate_finish",
+    )
+    .await?;
     lock_vault_row(&mut tx, principal.vault, "connector_activate_vault_lock").await?;
     let locked_state = locked_operation_state(
         &mut tx,
+        ENROLLMENT_TABLES,
         principal.vault,
         principal.device,
         request.operation_id,
+        "connector_operation_lock",
     )
     .await?
     .ok_or(ApiError(
@@ -535,9 +558,13 @@ async fn release_rejected_activation(
     operation_id: Uuid,
     fingerprint: &[u8],
 ) -> ApiResult<()> {
-    let mut tx =
-        connector_advisory_locked_transaction(state, principal, "connector_activate_release")
-            .await?;
+    let mut tx = advisory_locked_transaction(
+        state,
+        principal,
+        ENABLE_LOCK_DOMAIN,
+        "connector_activate_release",
+    )
+    .await?;
     sqlx::query("UPDATE connector_operations SET state='prepared',activation_fingerprint=NULL WHERE id=$1 AND vault_id=$2 AND owner_device_id=$3 AND state='activated' AND activation_fingerprint=$4")
         .bind(operation_id)
         .bind(principal.vault)
@@ -564,10 +591,11 @@ async fn complete(
         &headers,
         &principal,
         EnrollmentOperation::ConfirmComputerEnrollment,
+        "connector_enrollment_unauthorized",
     )
     .await?;
     let worker = connector_worker(&state)?;
-    let fingerprint = request_fingerprint(&request.admission)?;
+    let fingerprint = request_fingerprint(&request.admission, "connector_request_invalid")?;
     let call = begin_operation_call(&state, request.operation_id).await?;
     let result = complete_under_call(&state, &principal, worker, request, fingerprint).await;
     end_operation_call(call).await;
@@ -583,8 +611,13 @@ async fn complete_under_call(
     request: ConnectorCompletionRequest,
     fingerprint: Vec<u8>,
 ) -> ApiResult<Json<ConnectorStatus>> {
-    let mut tx =
-        connector_advisory_locked_transaction(state, principal, "connector_complete_begin").await?;
+    let mut tx = advisory_locked_transaction(
+        state,
+        principal,
+        ENABLE_LOCK_DOMAIN,
+        "connector_complete_begin",
+    )
+    .await?;
     require_current_owner(&mut tx, principal).await?;
     let operation = sqlx::query("SELECT worker_device_id,state,completion_fingerprint,expires_at <= clock_timestamp() expired FROM connector_operations WHERE id=$1 AND vault_id=$2 AND owner_device_id=$3")
         .bind(request.operation_id)
@@ -633,7 +666,15 @@ async fn complete_under_call(
             "connector_operation_invalid",
         ));
     }
-    ensure_no_other_live_connector_device(&mut tx, principal, device_id).await?;
+    ensure_no_other_live_device(
+        &mut tx,
+        ENROLLMENT_TABLES,
+        principal,
+        device_id,
+        "connector_complete_device_conflict",
+        "connector_device_conflict",
+    )
+    .await?;
     let installed: ConnectorWorkerCompleteResponse = worker
         .post(
             WorkerPath::Complete,
@@ -832,12 +873,19 @@ async fn finalize_installed_completion(
     device_id: Uuid,
 ) -> ApiResult<()> {
     lock_vault_row(tx, principal.vault, "connector_complete_vault_lock").await?;
-    let state = locked_operation_state(tx, principal.vault, principal.device, operation_id)
-        .await?
-        .ok_or(ApiError(
-            StatusCode::NOT_FOUND,
-            "connector_operation_not_found",
-        ))?;
+    let state = locked_operation_state(
+        tx,
+        ENROLLMENT_TABLES,
+        principal.vault,
+        principal.device,
+        operation_id,
+        "connector_operation_lock",
+    )
+    .await?
+    .ok_or(ApiError(
+        StatusCode::NOT_FOUND,
+        "connector_operation_not_found",
+    ))?;
     if state != "activated" {
         return Err(ApiError(
             StatusCode::CONFLICT,
@@ -845,7 +893,15 @@ async fn finalize_installed_completion(
         ));
     }
     require_current_owner(tx, principal).await?;
-    ensure_no_other_live_connector_device(tx, principal, device_id).await?;
+    ensure_no_other_live_device(
+        tx,
+        ENROLLMENT_TABLES,
+        principal,
+        device_id,
+        "connector_complete_device_conflict",
+        "connector_device_conflict",
+    )
+    .await?;
     let enrolled = sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM computer_enrollments c JOIN devices d ON d.vault_id=c.vault_id AND d.device_id=c.recipient_device_id WHERE c.vault_id=$1 AND c.owner_device_id=$2 AND c.recipient_device_id=$3 AND c.state='consumed' AND d.role='device' AND d.revoked_at IS NULL)")
         .bind(principal.vault)
         .bind(principal.device)
@@ -862,68 +918,12 @@ async fn finalize_installed_completion(
     Ok(())
 }
 
-async fn ensure_no_other_live_connector_device(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    principal: &Principal,
-    device_id: Uuid,
-) -> ApiResult<()> {
-    let live_device: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM connector_devices c JOIN devices d ON d.vault_id=c.vault_id AND d.device_id=c.device_id WHERE c.vault_id=$1 AND c.device_id<>$2 AND c.cleanup_pending=FALSE AND d.revoked_at IS NULL)",
-    )
-    .bind(principal.vault)
-    .bind(device_id)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(|error| database_unavailable(&error, "connector_complete_device_conflict"))?;
-    if live_device {
-        return Err(ApiError(StatusCode::CONFLICT, "connector_device_conflict"));
-    }
-    Ok(())
-}
-
-/// Locks one operation row. Callers must already hold the vault row lock.
-async fn locked_operation_state(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    vault_id: Uuid,
-    owner_device_id: Uuid,
-    operation_id: Uuid,
-) -> ApiResult<Option<String>> {
-    sqlx::query_scalar::<_, String>("SELECT state FROM connector_operations WHERE id=$1 AND vault_id=$2 AND owner_device_id=$3 FOR UPDATE")
-        .bind(operation_id)
-        .bind(vault_id)
-        .bind(owner_device_id)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(|error| database_unavailable(&error, "connector_operation_lock"))
-}
-
-async fn confirm_owner_under_vault_lock(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    principal: &Principal,
-) -> ApiResult<()> {
-    lock_vault_row(tx, principal.vault, "connector_owner_vault_lock").await?;
-    require_current_owner(tx, principal).await
-}
-
 /// Best-effort cancel of a claimant minted by a prepare that could not be finalized.
 async fn cancel_new_claimant(state: &ApiState, principal: &Principal, operation_id: Uuid) {
     if let Some(worker) = &state.connector_worker {
         let _ =
             cancel_worker_claimant(worker, principal.vault, principal.device, operation_id).await;
     }
-}
-
-async fn lock_vault_row(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    vault_id: Uuid,
-    operation: &'static str,
-) -> ApiResult<()> {
-    sqlx::query("SELECT 1 FROM vaults WHERE vault_id=$1 FOR UPDATE")
-        .bind(vault_id)
-        .execute(&mut **tx)
-        .await
-        .map_err(|error| database_unavailable(&error, operation))?;
-    Ok(())
 }
 
 /// Durable cleanup for a worker install that completion will not finalize. The operation is
@@ -967,28 +967,6 @@ fn connector_worker(state: &ApiState) -> ApiResult<&ConnectorWorkerClient> {
     ))
 }
 
-async fn authorize_custody(
-    state: &ApiState,
-    headers: &HeaderMap,
-    principal: &Principal,
-    operation: EnrollmentOperation,
-) -> ApiResult<()> {
-    let context = state
-        .enrollment_authorization
-        .authorize_enrollment(EnrollmentAuthorizationRequest {
-            headers: headers.clone(),
-            method: axum::http::Method::POST,
-            operation,
-            vault_id: Some(principal.vault),
-        })
-        .await
-        .map_err(|status| ApiError(status, "connector_enrollment_unauthorized"))?;
-    if context.vault_id != principal.vault {
-        return Err(ApiError(StatusCode::FORBIDDEN, "foreign_vault"));
-    }
-    Ok(())
-}
-
 /// Takes the operation's call lock without waiting, and holds it until the caller ends the call.
 /// A second activation or completion of the same operation fails fast while one is in flight.
 async fn begin_operation_call(
@@ -1020,41 +998,4 @@ async fn begin_operation_call(
 /// fails, closing the connection releases the lock as well.
 async fn end_operation_call(call: sqlx::Transaction<'_, sqlx::Postgres>) {
     let _ = call.rollback().await;
-}
-
-async fn connector_advisory_locked_transaction<'a>(
-    state: &'a ApiState,
-    principal: &Principal,
-    operation: &'static str,
-) -> Result<sqlx::Transaction<'a, sqlx::Postgres>, ApiError> {
-    let mut tx = scope::begin(&state.db, principal.vault)
-        .await
-        .map_err(|error| database_unavailable(&error, operation))?;
-    connector_enable_lock(&mut tx, principal.vault)
-        .await
-        .map_err(|error| database_unavailable(&error, operation))?;
-    Ok(tx)
-}
-
-async fn connector_enable_lock(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    vault_id: Uuid,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "SELECT pg_advisory_xact_lock(hashtextextended('peppy:connector-enable:' || $1::text, 0))",
-    )
-    .bind(vault_id)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
-}
-
-async fn require_current_owner(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    principal: &Principal,
-) -> ApiResult<()> {
-    if revalidate_principal(tx, principal).await? != "owner" {
-        return Err(ApiError(StatusCode::FORBIDDEN, "owner_required"));
-    }
-    Ok(())
 }
