@@ -441,10 +441,12 @@ mod tests {
             ],
         );
         both.actions = vec![Action::RefuseSend];
-        assert!(crate::validate::validate_rule_set(&crate::model::RuleSet {
-            rules: vec![both.clone()],
-        })
-        .is_ok());
+        assert!(
+            crate::validate::validate_rule_set(&crate::model::RuleSet {
+                rules: vec![both.clone()],
+            })
+            .is_ok()
+        );
         let sms = MessageFacts {
             trigger: Trigger::SendDispatch,
             ..incoming(&[], "code here")

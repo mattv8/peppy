@@ -581,7 +581,8 @@ mod tests {
         let id = uuid::Uuid::new_v4().to_string();
         let devices: DevicesResponse = serde_json::from_value(
             serde_json::json!({"devices":[{"device_id":id,"role":"gateway","revoked":true}]}),
-        ).unwrap();
+        )
+        .unwrap();
         let caps: CapabilitiesResponse = serde_json::from_value(serde_json::json!({"capabilities":[{"device_id":id,"simulator":false,"capabilities":{"sims":[{"subscription_id":"sim","sms":"available","mms":"available","mms_content_version":2}]}}]})).unwrap();
         assert!(gateway_views(&devices, &caps).is_empty());
         assert_eq!(extract_device_role(&devices, &id), None);

@@ -3656,7 +3656,14 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(client.compose_draft(saved.draft_id).unwrap().unwrap().revision, saved.revision);
+        assert_eq!(
+            client
+                .compose_draft(saved.draft_id)
+                .unwrap()
+                .unwrap()
+                .revision,
+            saved.revision
+        );
     }
 
     /// Moves a new draft from its own conversation into `captured`'s, which leaves its old ID

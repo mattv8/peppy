@@ -41,7 +41,10 @@ mod tests {
     #[test]
     fn generated_result_is_a_discriminated_union_with_camel_case_notice() {
         let declarations = contracts();
-        assert_eq!(declarations, include_str!("../../../../packages/generated/src/account-access.ts"));
+        assert_eq!(
+            declarations,
+            include_str!("../../../../packages/generated/src/account-access.ts")
+        );
         assert!(declarations.contains("deadline: number | null"));
         assert!(declarations.contains("manageUrl: string | null"));
         assert!(declarations.contains("snoozeKey: string"));

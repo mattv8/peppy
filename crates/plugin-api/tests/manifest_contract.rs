@@ -215,10 +215,7 @@ fn shared_invalid_network_contribution_fixtures_are_rejected() {
         "../../../packages/contracts/fixtures/plugin-invalid.json"
     ))
     .unwrap();
-    let names = [
-        "manifest-view-networks",
-        "manifest-message-action-networks",
-    ];
+    let names = ["manifest-view-networks", "manifest-message-action-networks"];
     for name in names {
         let case = fixtures["cases"]
             .as_array()

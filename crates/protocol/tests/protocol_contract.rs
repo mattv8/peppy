@@ -610,7 +610,9 @@ fn malformed_base64_is_rejected_before_large_decode() {
     value["ciphertext"] =
         serde_json::Value::String("A".repeat(peppy_protocol::MAX_BASE64_CIPHERTEXT_CHARS + 1));
     assert_eq!(
-        serde_json::from_value::<Envelope>(value).unwrap_err().to_string(),
+        serde_json::from_value::<Envelope>(value)
+            .unwrap_err()
+            .to_string(),
         "ciphertext base64 exceeds limit"
     );
     let mut value = serde_json::to_value(envelope()).unwrap();
