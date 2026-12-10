@@ -6894,16 +6894,21 @@ impl Client {
         let mut store = self.lock()?;
         let (conn, ctx) = store.parts();
         let epoch = ctx.active_epoch.ok_or(Error::KeysUnavailable)?;
-        let previous: Option<bool> = conn.query_row(
-            "SELECT supported FROM send_cancellation_capabilities WHERE device_id=? AND key_epoch=?", params![ctx.device_id.to_string(), epoch], |row| row.get(0),
-        ).optional()?;
-        if previous == Some(supported) {
+        let device_id = ctx.device_id.to_string();
+        let read_capability = |db: &Connection| -> Result<Option<bool>, Error> {
+            Ok(db
+                .query_row(
+                    "SELECT supported FROM send_cancellation_capabilities WHERE device_id=? AND key_epoch=?",
+                    params![&device_id, epoch],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        };
+        if read_capability(conn)? == Some(supported) {
             return Ok(());
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let previous: Option<bool> = tx.query_row(
-            "SELECT supported FROM send_cancellation_capabilities WHERE device_id=? AND key_epoch=?", params![ctx.device_id.to_string(), epoch], |row| row.get(0),
-        ).optional()?;
+        let previous = read_capability(&tx)?;
         if previous != Some(supported) {
             let (_, sequence) = enqueue(
                 &tx,
@@ -6918,7 +6923,7 @@ impl Client {
                  VALUES(?,?,?,?) ON CONFLICT(device_id) DO UPDATE SET \
                  supported=excluded.supported,key_epoch=excluded.key_epoch, \
                  producer_sequence=excluded.producer_sequence",
-                params![ctx.device_id.to_string(), supported, epoch, sequence as i64],
+                params![&device_id, supported, epoch, sequence as i64],
             )?;
         }
         Ok(tx.commit()?)

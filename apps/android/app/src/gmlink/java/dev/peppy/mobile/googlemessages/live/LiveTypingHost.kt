@@ -102,7 +102,11 @@ class LiveTypingHost private constructor(
             registerNetworkCallback()
             connect()
         } catch (failure: Throwable) {
-            stopLocked(LiveTypingDisabledReason.STOPPED, notify = false)
+            try {
+                stopLocked(LiveTypingDisabledReason.STOPPED, notify = false)
+            } catch (cleanupFailure: Throwable) {
+                failure.addSuppressed(cleanupFailure)
+            }
             throw failure
         }
     }
