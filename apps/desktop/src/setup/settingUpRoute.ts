@@ -1,10 +1,12 @@
 import type { GatewayAvailability, GatewayView } from "@peppy/desktop-ui/bridge-contracts";
 
-/** A route choice as the composer and head panel see it (mirrors `RouteChoice` in setup/routeProblem.ts). */
-export type PresentedRoute =
+/** A route choice as the composer, head panel and setup flows see it. */
+export type RouteChoice =
   | { kind: "route"; gateway: GatewayView; implicit: boolean }
   | { kind: "stale"; gatewayId: string; simId: string }
   | { kind: "none" };
+
+type PresentedRoute = RouteChoice;
 
 const availabilityOf = (gateway: GatewayView): GatewayAvailability => gateway.availability ?? "unknown";
 

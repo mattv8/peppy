@@ -2,12 +2,10 @@ import type { GatewayAvailability, GatewayView } from "@peppy/desktop-ui/bridge-
 import type { MmsPlan } from "../drafts/mmsPlan";
 import { formatCopy, peppyCopy } from "../generated/peppyCopy";
 import { fileSize } from "../fileSize";
-import { settingUpGatewayFor } from "./settingUpRoute";
+import { settingUpGatewayFor, type RouteChoice } from "./settingUpRoute";
+import { formatRelativeAge } from "../shared/relativeAge";
 
-export type RouteChoice =
-  | { kind: "route"; gateway: GatewayView; implicit: boolean }
-  | { kind: "stale"; gatewayId: string; simId: string }
-  | { kind: "none" };
+export type { RouteChoice };
 
 export const DEFAULT_MMS_LIMIT_BYTES = 300 * 1024;
 
@@ -45,13 +43,9 @@ export function importingRefusal(gateway: GatewayView, gateways: GatewayView[]):
     const seconds = gateway.lastSeenAgeSeconds;
     return seconds === undefined
       ? formatCopy(peppyCopy.gateway_problem_importing_delayed_unknown, gateway.name)
-      : formatCopy(peppyCopy.gateway_problem_importing_delayed, gateway.name, ageText(seconds));
+      : formatCopy(peppyCopy.gateway_problem_importing_delayed, gateway.name, formatRelativeAge(seconds));
   }
   return settingUpProblem(gateway, gateways);
-}
-
-function ageText(seconds: number): string {
-  return seconds < 60 ? "under a minute" : seconds < 3_600 ? `${Math.floor(seconds / 60)}m` : `${Math.floor(seconds / 3_600)}h`;
 }
 
 export function routeProblem(

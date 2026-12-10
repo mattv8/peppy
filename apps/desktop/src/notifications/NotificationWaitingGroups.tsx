@@ -39,7 +39,7 @@ function WaitingGroupSection({ source, group, rowProps }: { source: "blocker" | 
   const visible = showAll ? notifications : notifications.slice(0, PREVIEW_COUNT);
   const note = source === "blocker" ? BLOCKER_GROUP_NOTE(phoneName) : WAITING_GROUP_NOTE(phoneName);
   return <section id={`notifications-hidden-${phoneKey}`} className="notification-hidden-group" data-hidden-group data-hidden-source={source}>
-    <header className="notification-hidden-group-header">
+    <header id={`notifications-hidden-${phoneKey}-header`} className="notification-hidden-group-header">
       <Smartphone size={14} aria-hidden />
       <div>
         <strong>{waitingGroupHeader(phoneName)}</strong>

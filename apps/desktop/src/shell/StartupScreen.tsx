@@ -83,11 +83,11 @@ export function StartupScreen({ variant, progress, error }: StartupScreenProps) 
         <p id="startup-count">{formatUpdateCount(update.completed, update.total)}</p>
       </>}
       {(updating || isSlow) && <p id="startup-detail">{updating ? "This happens once after an update." : "This is taking longer than usual. Peppy is still working."}</p>}
-      {variant === "main" && isSlow && !updating && phase !== "ready" && Boolean(progress?.steps.length) && <ul id="startup-steps">
-        {progress!.steps.map((step, index) => <li id={`startup-step-${step.phase}`} key={index} className="startup-step-completed">
+      {variant === "main" && isSlow && !updating && phase !== "ready" && progress && progress.steps.length > 0 && <ul id="startup-steps">
+        {progress.steps.map(step => <li id={`startup-step-${step.phase}`} key={step.phase} className="startup-step-completed">
           <Check size={14} strokeWidth={1.75} aria-hidden />{labels[step.phase]}<span>{formatDuration(step.durationMs)}</span>
         </li>)}
-        {!progress!.steps.some(step => step.phase === phase) && <li id={`startup-step-${phase}`} aria-current="step" className="startup-step-current">
+        {!progress.steps.some(step => step.phase === phase) && <li id={`startup-step-${phase}`} aria-current="step" className="startup-step-current">
           <Loader2 size={14} strokeWidth={1.75} className="busy-indicator-icon" data-motion="live" aria-hidden />{labels[phase]}<span>{formatDuration(Math.max(0, elapsed - completedDuration))}</span>
         </li>}
       </ul>}

@@ -4,6 +4,7 @@ import { domId, PluginFrame, PluginTree, pluginIcon } from "@peppy/desktop-ui/pl
 import { messageActionView, type MessageActionEntry, type MessageActionGroup, type MessageActionView } from "../plugin-slots/pluginSlots";
 import type { PluginSurfaceCalls } from "../plugin-slots/PluginViewPane";
 import { surfaceLeft } from "./placement";
+import { handleMenuKeyDown } from "../shared/menuKeyboard";
 import "./message-actions.css";
 
 export type MessageActionsProps = {
@@ -136,20 +137,14 @@ export function MessageActions(props: MessageActionsProps) {
     await settle(panel.plugin, panel.actionId, panel.title, messageActionView(result));
   };
 
-  const onMenuKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === "Escape") {
+  const onMenuKeyDown = (event: KeyboardEvent<HTMLDivElement>) => handleMenuKeyDown(event, {
+    itemSelector: MENU_ITEM,
+    onEscape: () => {
       event.preventDefault();
       event.stopPropagation();
       onMenuClose();
-      return;
-    }
-    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
-    const items = Array.from(menuRef.current?.querySelectorAll<HTMLElement>(MENU_ITEM) ?? []);
-    const index = items.indexOf(document.activeElement as HTMLElement);
-    event.preventDefault();
-    const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 : index + (event.key === "ArrowDown" ? 1 : -1);
-    items[(next + items.length) % items.length]?.focus();
-  };
+    },
+  });
 
   if (panel) {
     const { plugin, view } = panel;

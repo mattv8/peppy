@@ -1,127 +1,41 @@
-import { canonicalRecipientAddress } from "@peppy/desktop-ui";
 import { bridge, type Draft, type DraftInput } from "../bridge/bridge";
 import { errorCode, errorDetail, errorText } from "../bridge/bridgeErrors";
+import {
+  acceptsIntentResponse,
+  blankContent,
+  contentOf,
+  DELETED_MESSAGE,
+  destinationOrder,
+  draftIdentityOf,
+  hasRecoverableContent,
+  isDirty,
+  isLocalDraftKey,
+  isObsoleteRead,
+  landingOf,
+  NEW_DRAFT_PREFIX,
+  recipientSetKey,
+  REVIEW_MESSAGE,
+  revisionAtLeast,
+  SEND_MESSAGE,
+  sameAttachments,
+  sameAuthoredContent,
+  sameDraftContent,
+  sameRecipients,
+  sameStructure,
+  shouldAdopt,
+  type DraftContent,
+  type DraftIdentity,
+  type DraftNoticeEvent,
+  type DraftSaveState,
+  type DraftSlot,
+  type ReviewOutcome,
+  type SaveOutcome,
+  type SubmittedMove,
+  type UndoVersion,
+} from "./draftTransitions";
 
-export type DraftContent = Pick<
-  Draft,
-  "text" | "recipientIds" | "attachmentIds" | "gatewayId" | "simId" | "groupName"
->;
-
-/** Local key for a new-recipient draft that has no native draft/conversation ID yet. */
-const NEW_DRAFT_PREFIX = "new:";
-export const isLocalDraftKey = (key: string) => key.startsWith(NEW_DRAFT_PREFIX);
-const REVIEW_MESSAGE = "Draft changed in another window. Review the retained text before sending.";
-const DELETED_MESSAGE = "This draft was deleted or moved elsewhere.";
-const SEND_MESSAGE = "A send is in progress; your edits are kept and saved afterwards.";
-type ReviewOutcome = { ok: false; error: string; reviewRequired: true; key?: string };
-
-export type DraftSlot = {
-  /** Conversation ID once known, otherwise a `new:` local key. */
-  key: string;
-  /** Native identity; empty strings ask the host to create the draft (and conversation). */
-  id: string;
-  conversationId: string;
-  /** Last revision acknowledged by the host; used as the CAS `expectedRevision`. */
-  revision: string;
-  content: DraftContent;
-  /** Local edit counter, and the newest edit the host has acknowledged. */
-  generation: number;
-  savedGeneration: number;
-  error?: { message: string; code?: string };
-  /** While a send is in flight, saves are deferred so they cannot race the atomic send/clear. */
-  held: boolean;
-  queue: Promise<unknown>;
-  /** The current persist and, at most, one coalesced follow-up persist. */
-  saving?: boolean;
-  pendingSave?: Promise<SaveOutcome>;
-  /** Last host version successfully acknowledged for safe stale-save reconciliation. */
-  acknowledgedContent: DraftContent;
-  acknowledgedAt: number;
-  /** Captions recovered into this surviving local slot, keyed by their source attachment. */
-  recoveredCaptionSources: Set<string>;
-  /**
-   * Identity of this local slot while it holds no stored draft. It survives the first save and merges that move the slot, and
-   * changes when a host draft takes the slot over (see takeOver). Stored drafts are identified by their host id instead.
-   */
-  identity: string;
-};
-
-/**
- * What a reply selection is bound to. A stored draft is named by its host id, which survives merges and slot re-creation;
- * an unstored draft is named by its slot identity, which changes when a host draft takes that slot over.
- */
-export type DraftIdentity = { slot: string; draftId: string };
-export const draftIdentityOf = (slot: DraftSlot): DraftIdentity => ({ slot: slot.identity, draftId: slot.id });
-
-/** A failed outcome from `flushAll` carries the resolved key of the draft that failed, which may be offscreen. */
-export type SaveOutcome = { ok: true } | { ok: false; error: string; code?: string; reviewRequired?: true; key?: string };
-export type DraftSaveState = "idle" | "saving" | "failed";
-export type DraftNoticeEvent = "remote-update" | "replaced" | "moved" | "save-failed" | "saved";
-
-/** What one persist attempt submitted, and the destination keys that held content when it was submitted (see contributingKeys). */
-type SubmittedMove = {
-  generation: number;
-  submitted: DraftContent;
-  acknowledged: DraftContent;
-  contributing: Set<string>;
-};
-
-type UndoVersion = {
-  content: DraftContent;
-  generation: number;
-  reviewedId: string;
-  reviewedRevision: string;
-  reviewedContent: DraftContent;
-};
-
-export const blankContent = (): DraftContent => ({
-  text: "",
-  recipientIds: [],
-  attachmentIds: [],
-});
-const contentOf = (draft: Draft): DraftContent => ({
-  text: draft.text,
-  recipientIds: draft.recipientIds,
-  attachmentIds: draft.attachmentIds,
-  gatewayId: draft.gatewayId,
-  simId: draft.simId,
-  groupName: draft.groupName,
-});
-export const isDirty = (slot: DraftSlot) => slot.generation > slot.savedGeneration;
-const sameDraftContent = (left: DraftContent, right: DraftContent) =>
-  left.text === right.text && left.groupName === right.groupName && sameStructure(left, right);
-/** Authored text, group name and attachments only; host recipient formatting is not a local edit. */
-const sameAuthoredContent = (left: DraftContent, right: DraftContent) =>
-  left.text === right.text && left.groupName === right.groupName && sameAttachments(left, right);
-const sameAttachments = (left: DraftContent, right: DraftContent) =>
-  left.attachmentIds.join("\u0000") === right.attachmentIds.join("\u0000");
-const sameStructure = (left: DraftContent, right: DraftContent) =>
-  left.gatewayId === right.gatewayId &&
-  left.simId === right.simId &&
-  sameRecipients(left, right) &&
-  sameAttachments(left, right);
-/** The canonical recipient set: order, formatting and duplicates ignored. Used for the own-move decision only. */
-const recipientSetKey = (recipientIds: string[]) =>
-  [...new Set(recipientIds.map(id => canonicalRecipientAddress(id)).filter(Boolean))].sort().join("\n");
-const revisionAtLeast = (revision: string, floor: string) => {
-  try {
-    return BigInt(revision) >= BigInt(floor);
-  } catch {
-    return false;
-  }
-};
-const sameRecipients = (left: DraftContent, right: DraftContent) =>
-  left.recipientIds.join("\u0000") === right.recipientIds.join("\u0000");
-export const shouldConfirmPostFlushDelete = (
-  requestedKey: string,
-  currentKey: string,
-  currentContent: DraftContent,
-  hadContent: boolean,
-  confirmedKey: string | null,
-) =>
-  Boolean(currentContent.text || currentContent.attachmentIds.length) &&
-  (!hadContent || currentKey !== requestedKey) &&
-  confirmedKey !== currentKey;
+export { blankContent, draftIdentityOf, isDirty, isLocalDraftKey, shouldConfirmPostFlushDelete } from "./draftTransitions";
+export type { DraftContent, DraftIdentity, DraftNoticeEvent, DraftSaveState, DraftSlot, SaveOutcome } from "./draftTransitions";
 
 export type DraftStoreEvents = {
   changed(): void;
@@ -429,16 +343,16 @@ export class DraftStore {
     const firstHydration = !this.hydrated.has(conversationId);
     this.hydrated.add(conversationId);
     const existing = this.get(conversationId);
-    if (existing && this.isObsoleteRead(existing, draft, readAt)) return;
+    if (existing && isObsoleteRead(existing, draft, readAt)) return;
     const slot = existing ?? this.ensure(conversationId);
     const buffered = this.bufferedAuthoritative.get(conversationId);
-    if (buffered && draft && buffered.id === draft.id && this.shouldAdopt(draft, buffered)) draft = buffered;
+    if (buffered && draft && buffered.id === draft.id && shouldAdopt(draft, buffered)) draft = buffered;
     if (buffered && (!draft || buffered.id !== draft.id)) void this.verifyBufferedIdentity(conversationId, draft);
     this.bufferedAuthoritative.delete(conversationId);
     if (draft && this.isRetiredInConversation(draft)) return;
     if (slot && (isDirty(slot) || slot.held)) {
       if (!firstHydration) return;
-      if (draft && this.hasRecoverableContent(draft) && !sameDraftContent(slot.content, contentOf(draft))) {
+      if (draft && hasRecoverableContent(draft) && !sameDraftContent(slot.content, contentOf(draft))) {
         this.retainCopy(slot.key, contentOf(draft));
         this.reviewRequired.add(slot.key);
         slot.error = { message: "A stored draft conflicts with local edits. Review both versions before saving.", code: "stale-draft" };
@@ -454,7 +368,7 @@ export class DraftStore {
     }
     if (draft) {
       const target = slot;
-      if (!this.shouldAdopt(target, draft)) return;
+      if (!shouldAdopt(target, draft)) return;
       const changed = !sameDraftContent(target.content, contentOf(draft));
       this.takeOver(target, draft.id);
       Object.assign(target, {
@@ -488,14 +402,14 @@ export class DraftStore {
   private applyAuthoritativeDraft(draft: Draft, readAt: number | undefined, acknowledged: boolean): void {
     if (this.tombstones.has(draft.conversationId) || this.isRetiredInConversation(draft)) return;
     const slot = this.get(draft.conversationId);
-    if (slot && this.isObsoleteRead(slot, draft, readAt)) return;
+    if (slot && isObsoleteRead(slot, draft, readAt)) return;
     if (!this.hydrated.has(draft.conversationId)) {
       const buffered = this.bufferedAuthoritative.get(draft.conversationId);
-      if (!buffered || this.shouldAdopt(buffered, draft))
+      if (!buffered || shouldAdopt(buffered, draft))
         this.bufferedAuthoritative.set(draft.conversationId, draft);
       return;
     }
-    if (!slot || isDirty(slot) || slot.held || !this.shouldAdopt(slot, draft)) return;
+    if (!slot || isDirty(slot) || slot.held || !shouldAdopt(slot, draft)) return;
     if (!acknowledged && readAt === undefined && slot.id !== draft.id && this.displacedDraftIds.get(draft.conversationId)?.has(draft.id)) {
       void this.verifyDisplacedIdentity(slot, draft.conversationId);
       return;
@@ -623,7 +537,7 @@ export class DraftStore {
         if (slot.identity !== before.identity) {
           return { ...this.reviewOutcome(slot), key: slot.key };
         }
-        if (!destination && !this.acceptsIntentResponse(slot, draft)) {
+        if (!destination && !acceptsIntentResponse(slot, draft)) {
           return { ...this.reviewOutcome(slot), key: slot.key };
         }
         // A send that owns the source, or the conversation the host moved it onto, keeps its slot until it settles.
@@ -632,7 +546,7 @@ export class DraftStore {
         // The host has moved the draft off the old conversation, so the old identity is displaced before anything lands.
         if (oldId && oldConversationId !== draft.conversationId) this.retireDraftIdentity(oldId, oldConversationId, oldRevision);
         if (reply && reply !== slot) {
-          const placement = this.landingOf(reply, draft);
+          const placement = landingOf(reply, draft);
           if (placement === "keep") return this.keepReturnedDraft(slot, reply);
           if (placement === "dirty") return this.returnIntoDirtyDestination(slot, draft);
         }
@@ -686,17 +600,6 @@ export class DraftStore {
     return undefined;
   }
 
-  /**
-   * How a returned draft lands on the slot that already holds its conversation. Identity and revision are decided first: a
-   * different draft, or the same draft at a newer revision than the reply, is "keep" (the slot's identity and base stay, and
-   * the reply waits there for review). Otherwise a dirty slot is "dirty" (its live text and its base stay), and a clean one is
-   * "install" (it takes the reply).
-   */
-  private landingOf(landing: DraftSlot, host: Draft): "install" | "dirty" | "keep" {
-    if (landing.id && (landing.id !== host.id || !revisionAtLeast(host.revision, landing.revision))) return "keep";
-    return isDirty(landing) ? "dirty" : "install";
-  }
-
   /** Attachments of the source that a dirty slot does not hold join its live list, so no write loses them (see round 4 T2). */
   private addSourceAttachments(landing: DraftSlot, source: DraftContent) {
     if (isDirty(landing)) this.unionSourceAttachments(landing, source);
@@ -747,16 +650,6 @@ export class DraftStore {
   }
 
   /**
-   * Whether an intent call's response may replace a slot that changed during the call. A host refresh can apply the
-   * draft's new revision before the response arrives, and the response carries that same revision, so for the same draft
-   * equal counts as adoptable; an older response does not. shouldAdopt stays strict for its other callers.
-   */
-  private acceptsIntentResponse(target: DraftSlot, draft: Draft): boolean {
-    if (!target.id || draft.id !== target.id) return true;
-    return revisionAtLeast(draft.revision, target.revision);
-  }
-
-  /**
    * The source was folded into its survivor while the return was pending (a confirmed redirect): the reply is reconciled on the
    * survivor with the same landing rules, and a send-owned survivor holds the reply for review without a base.
    */
@@ -769,7 +662,7 @@ export class DraftStore {
       this.retainCopy(survivor.key, { ...slot.content });
       return this.holdForReview(survivor);
     }
-    const landing = this.landingOf(survivor, host);
+    const landing = landingOf(survivor, host);
     // The source's content is frozen at the fold, so its live attachments are the ones the user attached during the call. They
     // join the survivor's list after the reply's list, and the union makes a clean survivor dirty, so its next write carries them.
     if (landing === "keep") {
@@ -1201,7 +1094,7 @@ export class DraftStore {
         if (this.ownsSend(slot)) return this.holdForReview(slot);
         this.adoptBufferedDestination(saved.conversationId);
         const destination = this.slots.get(saved.conversationId);
-        if (destination && destination !== slot && this.destinationOrder(destination, saved) === "review")
+        if (destination && destination !== slot && destinationOrder(destination, saved) === "review")
           return this.reviewMovedSource(slot, destination);
         // Only the narrow own move is quiet; every other moved reply takes the review path below, unchanged from HEAD.
         const quiet = submittedContent && acknowledgedBeforeSubmit
@@ -1392,18 +1285,6 @@ export class DraftStore {
     return this.reviewReply(destination);
   }
 
-  /**
-   * How a move's destination relates to the reply. "equivalent": the exact reply already applied there. "review": another
-   * draft holds the destination, or the same draft is strictly newer there than the reply. "replace": no draft, an older
-   * one, or the reply's own revision with other content (the host's answer for that revision, adopted with review).
-   */
-  private destinationOrder(destination: DraftSlot, saved: Draft): "equivalent" | "replace" | "review" {
-    if (!destination.id) return "replace";
-    if (destination.id !== saved.id) return "review";
-    if (destination.revision === saved.revision) return sameDraftContent(destination.acknowledgedContent, contentOf(saved)) ? "equivalent" : "replace";
-    return revisionAtLeast(destination.revision, saved.revision) ? "review" : "replace";
-  }
-
   /** A destination event buffered before its first hydration is applied before a move reply is judged against that conversation. */
   private adoptBufferedDestination(conversationId: string) {
     const buffered = this.bufferedAuthoritative.get(conversationId);
@@ -1416,7 +1297,7 @@ export class DraftStore {
     const survivorKey = this.resolve(key);
     const survivor = survivorKey === key ? undefined : this.get(survivorKey);
     if (!survivor || survivor === slot || survivor.conversationId !== saved.conversationId) return { ok: true };
-    return this.destinationOrder(survivor, saved) === "equivalent" ? { ok: true } : this.reviewReply(survivor);
+    return destinationOrder(survivor, saved) === "equivalent" ? { ok: true } : this.reviewReply(survivor);
   }
 
   /** Keys of the other slots that hold a stored draft, content or an unsaved edit: destinations a move could merge into. */
@@ -1635,7 +1516,7 @@ export class DraftStore {
     const readAt = this.mark();
     try {
       const current = await this.loadDraft(conversationId);
-      if (!slot || !key || !this.isCurrent(slot, key, session) || (snapshot && slot.id !== snapshot.id) || isDirty(slot) || slot.held || this.isObsoleteRead(slot, current, readAt)) return;
+      if (!slot || !key || !this.isCurrent(slot, key, session) || (snapshot && slot.id !== snapshot.id) || isDirty(slot) || slot.held || isObsoleteRead(slot, current, readAt)) return;
       if (!current) {
         if (snapshot) this.retireDraftIdentity(snapshot.id, conversationId, snapshot.revision);
         this.takeOver(slot, "");
@@ -1650,7 +1531,7 @@ export class DraftStore {
         this.events.changed();
         return;
       }
-      if (this.shouldAdopt(slot, current)) this.applyAuthoritativeDraft(current, readAt, true);
+      if (shouldAdopt(slot, current)) this.applyAuthoritativeDraft(current, readAt, true);
     } catch {
       // The hydrated snapshot remains authoritative until a later host event arrives.
     }
@@ -1719,19 +1600,6 @@ export class DraftStore {
     }
   }
 
-  private shouldAdopt(slot: Pick<DraftSlot, "id" | "revision">, incoming: Draft): boolean {
-    if (slot.id !== incoming.id) return true;
-    try {
-      return BigInt(incoming.revision) > BigInt(slot.revision);
-    } catch {
-      return false;
-    }
-  }
-
-  private isObsoleteRead(slot: DraftSlot, draft: Draft | undefined, readAt: number | undefined): boolean {
-    return readAt !== undefined && readAt < slot.acknowledgedAt && (!draft || draft.id !== slot.id);
-  }
-
   private nextIdentity(): string {
     return `draft-slot-${++this.identitySequence}`;
   }
@@ -1754,11 +1622,6 @@ export class DraftStore {
       conversationId: draft.conversationId,
       revision: draft.revision,
     });
-  }
-
-  private hasRecoverableContent(draft: Draft) {
-    const content = contentOf(draft);
-    return Boolean(content.text || content.attachmentIds.length || content.recipientIds.length);
   }
 
   private isUnavailable(slot: DraftSlot) {

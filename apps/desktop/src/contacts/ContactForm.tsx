@@ -119,11 +119,15 @@ export function ContactForm({
         }
   );
 
-  const initialDraftJson = useRef(JSON.stringify(draft));
+  const initialDraft = useRef(draft);
+  const { photoDataUrl: initialPhoto, ...initialFields } = initialDraft.current;
+  const initialDraftJson = useRef(JSON.stringify(initialFields));
   const latestDraft = useRef(draft);
   latestDraft.current = draft;
   useEffect(() => {
-    onDirtyChange?.(JSON.stringify(draft) !== initialDraftJson.current);
+    const { photoDataUrl, ...fields } = draft;
+    const photoChanged = photoDataUrl?.length !== initialPhoto?.length || photoDataUrl !== initialPhoto;
+    onDirtyChange?.(photoChanged || JSON.stringify(fields) !== initialDraftJson.current);
   }, [draft, onDirtyChange]);
 
   const photoChange = useContactPhotoChange({

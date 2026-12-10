@@ -38,7 +38,7 @@ export function NotificationDismissHelp({ triggerId, triggerLabel, help }: Notif
     }}>
       <Modal id={`${triggerId}-dialog`} title={body.title} opener={opener} onDismiss={close} actions={<button id={`${triggerId}-close`} className="secondary-button" type="button" onClick={close}>Close</button>}>
         <div id={`${triggerId}-body`} className="notif-dismiss-help-body">
-          {body.steps.length > 0 && <ol>{body.steps.map(step => <li key={step}>{step}</li>)}</ol>}
+          {body.steps.length > 0 && <ol id={`${triggerId}-steps`}>{body.steps.map(step => <li key={step}>{step}</li>)}</ol>}
           {body.paragraphs.map(paragraph => <p key={paragraph}>{paragraph}</p>)}
         </div>
       </Modal>

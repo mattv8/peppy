@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
-import { Check, Clock, ListFilter, ResizeHandle, RotateCw, UPDATE_CONTACTS_NOTE, UPDATE_ERROR, UPDATE_PAUSED_DESCRIPTION, UserPlus, X, contactSeed } from "@peppy/desktop-ui";
+import { ResizeHandle, UPDATE_CONTACTS_NOTE, UPDATE_PAUSED_DESCRIPTION, contactSeed } from "@peppy/desktop-ui";
 import { bridge, type ContactBookView, type ContactScanStatus, type ContactSort, type ContactSyncStatus, type ContactView, type RestorableContact } from "../bridge/bridge";
 import { errorCode, errorText } from "../bridge/bridgeErrors";
 import { ContactForm, type ContactEditDraft } from "./ContactForm";
@@ -15,6 +15,8 @@ import { ContactListHeader } from "./ContactListHeader";
 import { EndedBookStrip, RemoveBookDialog } from "./RemovedBookStrip";
 import { DeleteBookDialog } from "./DeleteBookDialog";
 import { ContactsActionNotice } from "./ContactsActionNotice";
+import { ContactsErrorBanner, ContactsHeaderActions, ContactsNoticeBanner, ContactsSortMenu, ContactsTargetError, ContactsTargetLoading, UnsavedChangesBanner } from "./ContactsSubcomponents";
+import { BOOK_COLLAPSE_BELOW, BOOK_DEFAULT_WIDTH, BOOK_MAX_WIDTH, BOOK_MIN_WIDTH, BOOK_RESIZE_HANDLE_WIDTH, BOOK_RESTORE_GUARD_MS, CONTACTS_CENTER_MIN_WIDTH, CONTACTS_LIST_MIN_WIDTH, DETAIL_DEFAULT_WIDTH, DETAIL_MAX_WIDTH, DETAIL_MIN_WIDTH, DETAIL_RESIZE_HANDLE_WIDTH, REPLACED_NOTICE_HOLD_MS, buildContactPatches, clampBookWidth, isCreateEditing, type CreateContactEditing } from "./contactPatches";
 import { ContactsStatus, SyncStatusStrip, activeContactsStatus, type ContactsStatusStrip } from "./ContactsStatus";
 import { persistSortPreference, readSortPreference } from "./contact-sort";
 import { persistNameFormat, readNameFormat, type ContactNameFormat } from "./contact-name-format";
@@ -27,61 +29,10 @@ import { DELETE_LOCKED_REASON, DELETE_OFFLINE_REASON, DELETE_SYNCING_REASON } fr
 import { defaultLookupFailure, type LookupFailure } from "./useBookLookup";
 import "./contacts.css";
 
-/** The two-sentence replaced-book notice stays up longer than the default 4 s. */
-const REPLACED_NOTICE_HOLD_MS = 8000;
-const DETAIL_DEFAULT_WIDTH = 320;
-const DETAIL_MIN_WIDTH = 280;
-const BOOK_DEFAULT_WIDTH = 220;
-const BOOK_MIN_WIDTH = 180;
-const BOOK_MAX_WIDTH = 320;
-/** A rail dragged narrower than this collapses instead of shrinking to its minimum. */
-const BOOK_COLLAPSE_BELOW = 120;
-// A double-click right after a click-restore must not collapse the rail again.
-const BOOK_RESTORE_GUARD_MS = 500;
-/** Visible width of the rail's resize handle when expanded. */
-const BOOK_RESIZE_HANDLE_WIDTH = 1;
-/** The center pane keeps at least this much room; below it the rail collapses for space (not persisted). */
-const CONTACTS_CENTER_MIN_WIDTH = 240;
-
-function clampBookWidth(width: number) {
-  return Math.min(BOOK_MAX_WIDTH, Math.max(BOOK_MIN_WIDTH, width));
-}
-const DETAIL_MAX_WIDTH = 480;
-const CONTACTS_LIST_MIN_WIDTH = 240;
-const DETAIL_RESIZE_HANDLE_WIDTH = 1;
-
 export type ContactNavigationGuard = (navigate: () => void, onCancel?: () => void) => boolean | void;
 export type ContactTarget =
   | { kind?: "contact"; bookId: string; contactId: string; requestId?: number }
   | { kind: "create"; phone: string; requestId: number };
-
-type CreateContactEditing = "create" | { createPrefill: { phone: string }; requestId: number };
-
-const scalarPatchFields = ["givenName", "familyName", "nickname", "organization", "title", "notes"] as const;
-const structuredPatchFields = ["phones", "emails", "addresses", "birthday"] as const;
-const createPatchFields = ["givenName", "familyName", "nickname", "organization", "title", "phones", "emails", "addresses", "birthday", "notes"] as const;
-
-function buildContactPatches(draft: ContactEditDraft, current?: ContactView): unknown[] {
-  if (!current) return createPatchFields.map(field => ({ field, value: draft[field] }));
-  const patches: unknown[] = [];
-  for (const field of scalarPatchFields) {
-    if ((current[field] ?? "") !== (draft[field] ?? "")) {
-      patches.push({ field, value: draft[field], expectedOld: current[field] });
-    }
-  }
-  for (const field of structuredPatchFields) {
-    const oldValue = field === "birthday" ? current[field] ?? {} : current[field];
-    const newValue = field === "birthday" ? draft[field] ?? {} : draft[field];
-    if (JSON.stringify(oldValue) !== JSON.stringify(newValue)) {
-      patches.push({ field, value: draft[field], expectedOld: current[field] });
-    }
-  }
-  return patches;
-}
-
-function isCreateEditing(editing: ContactView | null | CreateContactEditing): editing is CreateContactEditing {
-  return editing === "create" || (editing !== null && "createPrefill" in editing);
-}
 
 export function ContactsView({ books: initialBooks = [], sync, serverConnected = true, onNavigationGuard, target, onTargetConsumed, toneOverrides = {}, toneDisabled = false, writesPaused = false, pauseNoticeVisible = writesPaused, onUpdateInProgress, pendingToneSeeds = {}, toneErrors = {}, onSelectTone, bookCollapsed: bookCollapsedProp, onBookCollapsedChange, query = "", onClearQuery }: {
   books?: ContactBookView[];
@@ -824,7 +775,6 @@ export function ContactsView({ books: initialBooks = [], sync, serverConnected =
 
   // Books have loaded and there are none: no rail, no book-scoped actions, and no "select a book" wording.
   const noBooks = booksLoaded && books.length === 0;
-  const noBooksTitle = "Connect a phone to see its contacts.";
   // Title precedence: no books > paused > the rest. With no books nothing can be acted on, so the no-books reason wins.
   const pausedTitle = writesPaused && !noBooks ? UPDATE_PAUSED_DESCRIPTION : undefined;
   const pausedDescribedBy = pausedTitle ? "update-paused-description" : undefined;
@@ -899,19 +849,9 @@ export function ContactsView({ books: initialBooks = [], sync, serverConnected =
     closeSortMenu(true);
   };
   const sortMenu = sortOpen && (
-    <div ref={sortMenuRef} id="contacts-sort-menu" role="menu" aria-label="Sort contacts" style={sortMenuPosition} onKeyDown={handleSortMenuKeyDown}>
-      <div role="group" aria-label="Sort by"><div role="presentation" className="contacts-sort-heading">Sort by</div>{(["family", "given"] as const).map(key => <button id={`contacts-sort-key-${key}`} type="button" role="menuitemradio" aria-checked={sort.key === key} key={key} onClick={() => selectSort({ ...sort, key })}><span className="contacts-sort-check" aria-hidden="true">{sort.key === key && <Check size={14} aria-hidden />}</span><span className="contacts-sort-label">{key === "family" ? "Last name" : "First name"}</span></button>)}</div>
-      <div role="group" aria-label="Order"><div role="presentation" className="contacts-sort-heading">Order</div>{(["asc", "desc"] as const).map(direction => <button id={`contacts-sort-direction-${direction}`} type="button" role="menuitemradio" aria-checked={sort.direction === direction} key={direction} onClick={() => selectSort({ ...sort, direction })}><span className="contacts-sort-check" aria-hidden="true">{sort.direction === direction && <Check size={14} aria-hidden />}</span><span className="contacts-sort-label">{direction === "asc" ? "Ascending" : "Descending"}</span></button>)}</div>
-      <div role="group" aria-label="Show names as">
-        <div role="presentation" className="contacts-sort-heading">Show names as</div>
-        <button id="contacts-name-format-first-last" type="button" role="menuitemradio" aria-checked={nameFormat === "first-last"} onClick={() => selectNameFormat("first-last")}><span className="contacts-sort-check" aria-hidden="true">{nameFormat === "first-last" && <Check size={14} aria-hidden />}</span><span className="contacts-sort-label">First Last<small className="contacts-sort-example">Ada Lovelace</small></span></button>
-        <button id="contacts-name-format-last-first" type="button" role="menuitemradio" aria-checked={nameFormat === "last-first"} onClick={() => selectNameFormat("last-first")}><span className="contacts-sort-check" aria-hidden="true">{nameFormat === "last-first" && <Check size={14} aria-hidden />}</span><span className="contacts-sort-label">Last, First<small className="contacts-sort-example">Lovelace, Ada</small></span></button>
-      </div>
-    </div>
+    <ContactsSortMenu menuRef={sortMenuRef} position={sortMenuPosition} sort={sort} nameFormat={nameFormat} onKeyDown={handleSortMenuKeyDown} onSelectSort={selectSort} onSelectNameFormat={selectNameFormat} />
   );
   const sortPortalHost = contactsViewRef.current?.closest<HTMLElement>("#desktop-shell, #composer-shell") ?? document.body;
-  const selectBookTitle = "Select a contact book first.";
-  const closeDetailTitle = "Close the contact detail first.";
   const availableDetailWidth = contactsLayout.viewWidth - contactsLayout.bookWidth - CONTACTS_LIST_MIN_WIDTH - DETAIL_RESIZE_HANDLE_WIDTH;
   const detailMaxWidth = Math.min(DETAIL_MAX_WIDTH, Math.max(0, availableDetailWidth));
   const detailMinWidth = Math.min(DETAIL_MIN_WIDTH, detailMaxWidth);
@@ -963,28 +903,13 @@ export function ContactsView({ books: initialBooks = [], sync, serverConnected =
   };
   // At ≤560px the detail panel overlays the center pane, so banners that concern it must render inside the panel.
   const unsavedBanner = pendingNavigation && (
-    <p id="contacts-unsaved-changes" role="status" data-banner-state="unsaved-changes">
-      You have unsaved changes.
-      <button type="button" className="secondary-button" onClick={() => replacePendingNavigation(null)}>Keep editing</button>
-      <button type="button" className="secondary-button" onClick={discardNavigation} disabled={busy}>Discard</button>
-    </p>
+    <UnsavedChangesBanner busy={busy} onKeepEditing={() => replacePendingNavigation(null)} onDiscard={discardNavigation} />
   );
-  const noticeBanner = notice && (
-    <p id="contacts-notice" role="status" data-banner-state="notice">
-      {notice}
-      <button aria-label="Dismiss" onClick={() => setNotice("")}>
-        <X size={12} />
-      </button>
-    </p>
-  );
+  const noticeBanner = notice && <ContactsNoticeBanner notice={notice} onDismiss={() => setNotice("")} />;
   const visibleError = error || loadError;
-  const errorBanner = !editing && visibleError && <p id="contacts-error" role={visibleError === UPDATE_ERROR ? "status" : "alert"} data-banner-state={visibleError === UPDATE_ERROR ? "warning" : "error"}>{visibleError}<button aria-label="Dismiss" onClick={() => { setError(""); setLoadError(""); }}><X size={12} /></button></p>;
-  const targetStatus = targetError && <p id="contacts-target-error" role="status" data-target-state="error">{targetError}</p>;
-  const targetLoadingStatus = targetLoading && (
-    <p id="contacts-target-status" role="status" data-target-state="loading">
-      Finding requested contact… <button type="button" className="secondary-button" onClick={() => cancelTargetLookup()}>Cancel</button>
-    </p>
-  );
+  const errorBanner = !editing && visibleError && <ContactsErrorBanner message={visibleError} onDismiss={() => { setError(""); setLoadError(""); }} />;
+  const targetStatus = targetError && <ContactsTargetError message={targetError} />;
+  const targetLoadingStatus = targetLoading && <ContactsTargetLoading onCancel={() => cancelTargetLookup()} />;
 
   // Deleting a removed phone's or retired book for every device needs unlocked sync, a live connection and a settled contacts sync.
   // The strip and menu show the first reason that applies: updating, then locked, then offline, then syncing.
@@ -1019,14 +944,28 @@ export function ContactsView({ books: initialBooks = [], sync, serverConnected =
 
   const activeStatus = activeContactsStatus(statusStrips);
   const headerActions = (
-    <div id="contacts-header-actions" role="toolbar" aria-label="Contact actions">
-      <div className="contacts-sort-control">
-        <button ref={sortButtonRef} type="button" aria-label={viewLabel} title={noBooks ? noBooksTitle : "View options"} disabled={noBooks} aria-haspopup="menu" aria-expanded={sortOpen} aria-controls="contacts-sort-menu" onClick={() => setSortOpen(open => !open)} onKeyDown={event => { if (event.key === "ArrowDown") { event.preventDefault(); setSortOpen(true); } }}><ListFilter size={16} aria-hidden /></button>
-      </div>
-      <button ref={restoreTriggerRef} type="button" aria-label="Recently deleted contacts" title={noBooks ? noBooksTitle : !book ? selectBookTitle : detailOverlay || editing ? closeDetailTitle : "Recently deleted"} disabled={!book || detailOverlay || Boolean(editing)} onClick={openRecentlyDeleted}><Clock size={16} aria-hidden /></button>
-      <button id="contacts-sync-now" type="button" aria-label={syncing ? "Requesting…" : "Sync now"} title={noBooks ? noBooksTitle : pausedTitle ?? syncDisabledReason ?? "Sync now"} aria-busy={syncing} aria-describedby={pausedDescribedBy ?? (activeStatus?.kind === "unavailable" ? "contacts-sync-unavailable" : undefined)} disabled={!book || writesPaused || Boolean(syncDisabledReason) || syncing} onClick={requestSync}><RotateCw className={syncing ? "contacts-sync-icon" : undefined} data-motion={syncing ? "live" : undefined} size={16} aria-hidden /></button>
-      <button ref={newContactTriggerRef} type="button" data-action="create-contact" aria-label="New contact" title={noBooks ? noBooksTitle : pausedTitle ?? (book ? "New contact" : selectBookTitle)} aria-describedby={pausedDescribedBy} disabled={!book || writesPaused} onClick={() => handleEditStart()}><UserPlus size={16} strokeWidth={1.75} aria-hidden /></button>
-    </div>
+    <ContactsHeaderActions
+      sortButtonRef={sortButtonRef}
+      restoreTriggerRef={restoreTriggerRef}
+      newContactTriggerRef={newContactTriggerRef}
+      sortOpen={sortOpen}
+      viewLabel={viewLabel}
+      noBooks={noBooks}
+      hasBook={Boolean(book)}
+      detailOverlay={detailOverlay}
+      editorOpen={Boolean(editing)}
+      syncing={syncing}
+      writesPaused={writesPaused}
+      pausedTitle={pausedTitle}
+      pausedDescribedBy={pausedDescribedBy}
+      syncDescribedBy={pausedDescribedBy ?? (activeStatus?.kind === "unavailable" ? "contacts-sync-unavailable" : undefined)}
+      syncDisabledReason={syncDisabledReason}
+      onToggleSort={() => setSortOpen(open => !open)}
+      onOpenSort={() => setSortOpen(true)}
+      onOpenRestore={openRecentlyDeleted}
+      onSync={requestSync}
+      onCreate={() => handleEditStart()}
+    />
   );
 
   const editorToneSeed = editing && !isCreateEditing(editing)

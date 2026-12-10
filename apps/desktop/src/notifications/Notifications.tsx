@@ -164,18 +164,18 @@ export function NotificationsView({
   const [localAnnouncement, setLocalAnnouncement] = useState(NO_ANNOUNCEMENT);
   const [waitingExpanded, setWaitingExpanded] = useState(false);
   const [expandedPhones, setExpandedPhones] = useState<ReadonlySet<string>>(() => new Set());
-  onSeenRef.current = onSeen;
+  useEffect(() => { onSeenRef.current = onSeen; }, [onSeen]);
   const announce = (message: string) => {
     setLocalAnnouncement(current => ({ seq: current.seq + 1, text: message }));
     onAnnounce?.(message);
   };
-  const unfiltered = visibleNotifications(notifications, filters, locked);
-  const knownSourceIds = [...new Set(unfiltered.map(notification => notification.target.sourceDeviceId))];
-  const labels: NotificationLabels = {
+  const unfiltered = useMemo(() => visibleNotifications(notifications, filters, locked), [notifications, filters, locked]);
+  const knownSourceIds = useMemo(() => [...new Set(unfiltered.map(notification => notification.target.sourceDeviceId))], [unfiltered]);
+  const labels: NotificationLabels = useMemo(() => ({
     appName: notification => notificationAppName(notification.appName, notification.packageName),
     sourceName: notification => notificationSourceName(notification.target.sourceDeviceId, sources, knownSourceIds),
     title: notification => displayTitle(notification.title),
-  };
+  }), [sources, knownSourceIds]);
 
   // Waiting rows and blocked phones. A row is in exactly one place: the list, a blocker group, or a count group.
   const waitingRows = unfiltered
@@ -209,20 +209,29 @@ export function NotificationsView({
   const groupedKey = [...blockerGroups, ...countGroups].flatMap(group => group.notifications).map(notification => notificationKey(notification.target)).join(",");
 
   // Waiting rows leave the list too: they appear only in a group.
-  const listRows = unfiltered.filter(notification =>
-    !hiddenKeys.has(notificationKey(notification.target)) && !(notification.dismissalPending && notification.dismissible));
-  const queryMatches = searchNotifications(listRows, query, labels);
-  const matching = appFilter ? queryMatches.filter(notification => notification.packageName === appFilter) : queryMatches;
-  const shown = matching.map((notification, index) => ({ notification, index }))
-    .sort((left, right) => right.notification.postedAt - left.notification.postedAt || left.index - right.index)
-    .map(({ notification }) => notification);
+  const queryMatches = useMemo(() => {
+    const listRows = unfiltered.filter(notification =>
+      !hiddenKeys.has(notificationKey(notification.target)) && !(notification.dismissalPending && notification.dismissible));
+    return searchNotifications(listRows, query, labels);
+  }, [unfiltered, hiddenKeys, query, labels]);
+  const shown = useMemo(() => {
+    const matching = appFilter ? queryMatches.filter(notification => notification.packageName === appFilter) : queryMatches;
+    return matching.map((notification, index) => ({ notification, index }))
+      .sort((left, right) => right.notification.postedAt - left.notification.postedAt || left.index - right.index)
+      .map(({ notification }) => notification);
+  }, [queryMatches, appFilter]);
   const [arrangement, setArrangement] = useNotificationArrangement();
   const [expandedStacks, setExpandedStacks] = useState<ReadonlySet<string>>(() => new Set());
-  const stacks = stackNotifications(shown);
+  const stacks = useMemo(() => stackNotifications(shown), [shown]);
   const focusKey = focusRequest && notificationKey(focusRequest.target);
   const focusStackKey = focusKey && stacks.find(stack => stack.items.some(item => notificationKey(item.target) === focusKey))?.key;
   const fullVisibleKey = unfiltered.map(notification => notificationKey(notification.target)).join(",");
-  snapshotSeenRef.current = new Map(unfiltered.map(notification => [notificationKey(notification.target), notification.seen]));
+  useEffect(() => {
+    snapshotSeenRef.current = new Map(unfiltered.map(notification => [notificationKey(notification.target), notification.seen]));
+    const currentKeys = new Set(notifications.map(notification => notificationKey(notification.target)));
+    for (const key of newKeys.current) if (!currentKeys.has(key)) newKeys.current.delete(key);
+    for (const notification of unfiltered) if (!notification.seen) newKeys.current.add(notificationKey(notification.target));
+  }, [notifications, unfiltered]);
   const shownKey = shown.map(notification => notificationKey(notification.target)).join(",");
   const rendered = arrangement === "time"
     ? shown
@@ -234,9 +243,8 @@ export function NotificationsView({
   const showPhone = new Set(shown.map(notification => notification.target.sourceDeviceId)).size > 1;
   const blockSignature = phoneBlocks.map(block => `${block.phoneKey}:${block.reason}`).join("|");
 
-  for (const notification of unfiltered) {
-    if (!notification.seen) newKeys.current.add(notificationKey(notification.target));
-  }
+  const currentNewKeys = new Set(newKeys.current);
+  for (const notification of unfiltered) if (!notification.seen) currentNewKeys.add(notificationKey(notification.target));
 
   /** List rows only; group rows are locked and never receive focus from a dismissal. */
   const listRowElements = () => [...(feedRef.current?.querySelectorAll<HTMLElement>("article") ?? [])]
@@ -422,7 +430,7 @@ export function NotificationsView({
   };
 
   const rememberNeighborRef = useRef(rememberNeighbor);
-  rememberNeighborRef.current = rememberNeighbor;
+  useEffect(() => { rememberNeighborRef.current = rememberNeighbor; });
   // Stable per notice, so the notice's auto-dismiss timer is not restarted by unrelated renders. The action runs with
   // focus moved from its rows; the close control runs `noticeClosed` (see the effect above).
   const notice = useMemo(() => actionNotice?.action ? {
@@ -466,7 +474,7 @@ export function NotificationsView({
     if (notification.dismissalPending && !notification.dismissible) return { kind: "refused" };
     return undefined;
   };
-  const feedProps = { labels, filtersByApp, newKeys: newKeys.current, showPhone, query, writesPaused, onDismiss, onMute, onCopy: onCopyOneTimeCode, onAction: rememberNeighbor, statusFor };
+  const feedProps = { labels, filtersByApp, newKeys: currentNewKeys, showPhone, query, writesPaused, onDismiss, onMute, onCopy: onCopyOneTimeCode, onAction: rememberNeighbor, statusFor };
   const groupRowProps: WaitingGroupRowProps = { labels, filtersByApp, showPhone: false, query, writesPaused, onDismiss, onMute, onCopy: onCopyOneTimeCode, onAction: rememberNeighbor };
   const toolbarDismissAll = dismissAll && {
     ...dismissAll,

@@ -804,6 +804,30 @@ describe("NotificationsView", () => {
     expect(screen.getByRole("article")).toHaveAttribute("data-read-state", "unread");
   });
 
+  it("retains the new indicator when a seen item is muted and later unmuted", () => {
+    const view = props([notification("phone-a", "chat", { seen: false })]);
+    const { rerender } = render(<NotificationsView {...view} />);
+    expect(screen.getByRole("article")).toHaveAttribute("data-read-state", "unread");
+
+    rerender(
+      <NotificationsView
+        {...view}
+        notifications={[notification("phone-a", "chat", { seen: true })]}
+        filters={[{ sourceDeviceId: "phone-a", packageName: "chat", appName: "Chat", muted: true }]}
+      />,
+    );
+    expect(screen.queryByRole("article")).toBeNull();
+
+    rerender(
+      <NotificationsView
+        {...view}
+        notifications={[notification("phone-a", "chat", { seen: true })]}
+        filters={[]}
+      />,
+    );
+    expect(screen.getByRole("article")).toHaveAttribute("data-read-state", "unread");
+  });
+
   describe("seen tracking after rows leave the feed (L11)", () => {
     let callbacks: IntersectionObserverCallback[];
 
