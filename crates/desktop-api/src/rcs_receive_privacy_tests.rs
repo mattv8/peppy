@@ -476,3 +476,37 @@ fn read_status_does_not_reuse_delivery_timestamp() {
     assert_eq!(view.status_at, None);
     assert!(view.rcs_reported);
 }
+
+#[test]
+fn read_status_preserves_outgoing_ordering_time_without_leaking_identity() {
+    let fixture = seeded_client();
+    let mut message = find_body(
+        &fixture.client.messages(fixture.conversation_id).unwrap(),
+        DELIVERED_BODY,
+    )
+    .clone();
+    message.payload.direction = Direction::Outgoing;
+    message.payload.sent_at_ms = None;
+    message.payload.ordered_at_ms = Some(1_700_000_000_000);
+    message.status_at_ms = Some(1_700_000_001_000);
+    fixture
+        .client
+        .apply_rcs_projected_status(
+            fixture.conversation_id,
+            fixture.ownership_generation,
+            RcsStatusApplication {
+                google_message_id: GOOGLE_MESSAGE_SENTINEL.into(),
+                google_conversation_id: GOOGLE_CONVERSATION_SENTINEL.into(),
+                tmp_id: Some(TMP_ID_SENTINEL.into()),
+                status: RcsProjectedStatus::Read,
+            },
+        )
+        .unwrap();
+    let view =
+        rcs_receive::message_view(&fixture.client, &message, vec![], &HashSet::new()).unwrap();
+    assert_eq!(view.timestamp, "");
+    assert_eq!(view.status, Some(MessageStatus::Read));
+    assert_eq!(view.status_at, None);
+    assert_eq!(view.ordered_at.as_deref(), Some("1700000000000"));
+    assert_no_sentinels("outgoing read", &serde_json::to_value(view).unwrap());
+}

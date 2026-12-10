@@ -905,6 +905,18 @@ mod tests {
     }
 
     #[test]
+    fn read_outgoing_media_preserves_ordering_time_without_status_time() {
+        let media = outgoing_media(2);
+        media.seed(&[(0, "sent"), (1, "sent")], Some(READ_RANK));
+        let view = media.project(Transport::Rcs);
+        assert_eq!(view.status, Some(MessageStatus::Read));
+        assert_eq!(view.status_at, None);
+        assert_eq!(view.timestamp, "");
+        assert!(media.base().ordered_at.is_some());
+        assert_eq!(view.ordered_at, media.base().ordered_at);
+    }
+
+    #[test]
     fn explicit_rcs_failed_slot_stays_failed_after_a_read_receipt() {
         let media = outgoing_media(2);
         media.seed(&[(0, "send_failed"), (1, "sent")], Some(READ_RANK));

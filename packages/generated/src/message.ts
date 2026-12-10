@@ -86,7 +86,12 @@ senderName?: string, body: string, oneTimeCode?: string,
 /**
  * Empty only when the provider did not supply a timestamp; never synthesized from arrival.
  */
-timestamp: string, status?: MessageStatus, 
+timestamp: string, 
+/**
+ * Origin ordering time when no provider timestamp was supplied, as positive decimal epoch
+ * milliseconds. Used for chronological grouping only; never displayed as a sent or read time.
+ */
+orderedAt?: string, status?: MessageStatus, 
 /**
  * Gateway-recorded time of `status`, as positive decimal epoch milliseconds.
  */

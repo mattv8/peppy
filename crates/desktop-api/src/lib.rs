@@ -70,6 +70,7 @@ mod conversation_contract_goldens {
             body: "hello".into(),
             one_time_code: None,
             timestamp: "2".into(),
+            ordered_at: None,
             status: None,
             status_at: None,
             group_hint: None,
@@ -895,6 +896,11 @@ pub struct MessageView {
     pub one_time_code: Option<String>,
     /// Empty only when the provider did not supply a timestamp; never synthesized from arrival.
     pub timestamp: String,
+    /// Origin ordering time when no provider timestamp was supplied, as positive decimal epoch
+    /// milliseconds. Used for chronological grouping only; never displayed as a sent or read time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub ordered_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub status: Option<MessageStatus>,
@@ -1446,6 +1452,11 @@ pub fn counterpart(message: &Message) -> String {
 }
 
 pub fn message_view(message: &Message, attachments: Vec<AttachmentView>) -> MessageView {
+    let timestamp = positive_ms_to_decimal(message.payload.sent_at_ms);
+    let ordered_at = timestamp
+        .is_none()
+        .then(|| positive_ms_to_decimal(message.payload.ordered_at_ms))
+        .flatten();
     MessageView {
         network: None,
         network_placeholder: None,
@@ -1465,7 +1476,8 @@ pub fn message_view(message: &Message, attachments: Vec<AttachmentView>) -> Mess
             .then(|| peppy_client_core::one_time_code::detect(&message.payload.body))
             .flatten()
             .map(|code| code.code),
-        timestamp: positive_ms_to_decimal(message.payload.sent_at_ms).unwrap_or_default(),
+        timestamp: timestamp.unwrap_or_default(),
+        ordered_at,
         status: message.send_state.map(send_state_label),
         status_at: positive_ms_to_decimal(message.status_at_ms),
         group_hint: message.send_refusal.and_then(group_hint),
@@ -2098,6 +2110,27 @@ mod tests {
     }
 
     #[test]
+    fn ordering_time_is_only_exposed_without_a_positive_sent_time() {
+        let mut message = message_with_body(Direction::Outgoing, "hello");
+        for (sent, ordered, expected) in [
+            (None, Some(1_700_000_000_000), Some("1700000000000")),
+            (Some(0), Some(42), Some("42")),
+            (Some(-1), Some(42), Some("42")),
+            (Some(1), Some(42), None),
+            (None, None, None),
+            (None, Some(0), None),
+            (None, Some(-1), None),
+        ] {
+            message.payload.sent_at_ms = sent;
+            message.payload.ordered_at_ms = ordered;
+            let view = message_view(&message, vec![]);
+            assert_eq!(view.ordered_at.as_deref(), expected);
+            let json = serde_json::to_value(view).unwrap();
+            assert_eq!(json.get("orderedAt").and_then(|v| v.as_str()), expected);
+        }
+    }
+
+    #[test]
     fn message_status_time_serializes_as_optional_decimal_milliseconds() {
         let message = Message {
             payload: MessagePayload {
@@ -2335,6 +2368,7 @@ mod message_wire_tests {
             body: String::new(),
             one_time_code: None,
             timestamp: String::new(),
+            ordered_at: None,
             status: None,
             status_at: None,
             group_hint: None,
@@ -2831,6 +2865,18 @@ mod message_wire_tests {
                 },
                 "reactable": "native"
             })
+        );
+    }
+
+    #[test]
+    fn ordered_at_json_adds_only_ordered_at() {
+        let view = MessageView {
+            ordered_at: Some("1700000000000".into()),
+            ..message(MessageSender::Other)
+        };
+        assert_eq!(
+            wire(&view),
+            with_field(minimal_message_json(), "orderedAt", json!("1700000000000"))
         );
     }
 
