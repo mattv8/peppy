@@ -196,6 +196,57 @@ describe("composer pasted attachments", () => {
     expect(within(document.querySelector("#attachment-tray-region")!).getByText("42 B")).toBeInTheDocument();
   });
 
+  it("installs attachment metadata and conflict on a scope-only refresh", async () => {
+    const conversationId = pristine.activeConversationId!;
+    const draft: Draft = {
+      id: "scope-draft", conversationId, text: "ready draft", recipientIds: [],
+      attachmentIds: ["scope-image"], revision: "1",
+      attachments: [{ id: "scope-image", name: "scope-photo.png", mediaType: "image/png", byteSize: 42, state: "ready", draftState: "uploaded" }],
+    };
+    drafts.set(conversationId, draft);
+    await renderComposer();
+    expect(await screen.findByText("scope-photo.png")).toBeInTheDocument();
+    const incoming: Draft = {
+      ...draft, revision: "2",
+      sync: { state: "synced", expiresAt: null, conflicts: [{ branchId: "other", text: "other", recipientIds: [], attachmentIds: [] }], notice: null, sendRequiresConnection: false },
+    };
+    vi.mocked(bridge.load_state).mockResolvedValueOnce({
+      ...structuredClone(pristine), activeConversationId: conversationId,
+      sessionScopeId: "new-scope", draft: incoming,
+    });
+    await act(async () => stateListener?.());
+    expect(await screen.findByText("scope-photo.png")).toBeInTheDocument();
+    await screen.findByRole("button", { name: "Review" });
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+  });
+
+  it("releases conflict resolution when an account changes", async () => {
+    const conversationId = pristine.activeConversationId!;
+    const resolution = deferred<Draft>();
+    const conflicted: Draft = {
+      id: "old-conflict", conversationId, text: "old draft", recipientIds: [], attachmentIds: [], revision: "1",
+      sync: { state: "synced", expiresAt: null, conflicts: [{ branchId: "other", text: "other", recipientIds: [], attachmentIds: [] }], notice: null, sendRequiresConnection: false },
+    };
+    drafts.set(conversationId, conflicted);
+    vi.mocked(bridge.resolve_draft_conflict).mockReturnValueOnce(resolution.promise);
+    await renderComposer();
+    fireEvent.click(screen.getByRole("button", { name: "Review" }));
+    fireEvent.click(screen.getByRole("radio", { name: /This device/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Use selected version" }));
+    await waitFor(() => expect(bridge.resolve_draft_conflict).toHaveBeenCalledOnce());
+    const incoming: Draft = { id: "new-draft", conversationId, text: "new account draft", recipientIds: [], attachmentIds: [], revision: "1" };
+    vi.mocked(bridge.load_state).mockImplementation(async () => ({
+      ...structuredClone(pristine), activeConversationId: conversationId,
+      connection: { ...pristine.connection, origin: "https://another.example" },
+      sessionScopeId: "new-account", draft: incoming,
+    }));
+    await act(async () => stateListener?.());
+    const textarea = await screen.findByDisplayValue("new account draft");
+    expect(textarea).not.toHaveAttribute("readonly");
+    expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
+    await act(async () => resolution.resolve({ ...conflicted, sync: { ...conflicted.sync!, conflicts: [] } }));
+  });
+
   it("renders and persists the attachment preview setting", async () => {
     render(<App />);
     await screen.findByLabelText("Message");

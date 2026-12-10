@@ -5631,11 +5631,366 @@ mod conversation_loading_perf_tests {
         credentials::{load_config, save_config},
         load_state_for_window_with_options,
         notifications::NotificationPreferences,
-        AppState, LoadStateOptions,
+        AppState, LoadStateOptions, StagedComposerStore,
     };
     use peppy_client_core::{ConversationId, MessageId};
     use serde_json::json;
     use std::sync::atomic::Ordering;
+
+    fn history_fixture(
+        count: usize,
+    ) -> (crate::tests::Fixture, Session, ConversationId, Vec<String>) {
+        let fixture = fixture_at("http://127.0.0.1:9");
+        let session = open(&fixture, &fixture.binding, &[]);
+        unlock(&session, &fixture);
+        let conversation = ConversationId::new();
+        for index in 0..count {
+            session
+                .client
+                .capture_incoming(IncomingSms {
+                    conversation_id: Some(conversation),
+                    sender_address: "+14155550100".into(),
+                    body: format!("history-{index}"),
+                    provider_message_id: Some(format!("history-{index}")),
+                    imported: false,
+                })
+                .unwrap();
+        }
+        let ids = session
+            .client
+            .messages(conversation)
+            .unwrap()
+            .iter()
+            .map(|message| message.payload.record.message_id.to_string())
+            .collect();
+        (fixture, session, conversation, ids)
+    }
+
+    #[test]
+    fn main_window_history_valid_anchor_keeps_suffix() {
+        let (_fixture, session, conversation, ids) = history_fixture(55);
+        let (snapshot, _) = session
+            .snapshot_conversation_only(
+                &conversation.to_string(),
+                Some(&ids[10]),
+                crate::head(),
+                None,
+                NotificationPreferences::default(),
+                false,
+            )
+            .unwrap();
+        let messages = &snapshot.conversations[0].messages;
+        assert_eq!(messages.len(), 45);
+        assert_eq!(messages[0].id, ids[10]);
+        assert_eq!(snapshot.conversations[0].has_older_messages, Some(true));
+    }
+
+    #[test]
+    fn main_window_old_anchor_returns_newest_page() {
+        let (_fixture, session, conversation, ids) =
+            history_fixture(peppy_client_core::MAX_HISTORY_PAGE + 1);
+        let (snapshot, _) = session
+            .snapshot_conversation_only(
+                &conversation.to_string(),
+                Some(&ids[0]),
+                crate::head(),
+                None,
+                NotificationPreferences::default(),
+                false,
+            )
+            .unwrap();
+        let messages = &snapshot.conversations[0].messages;
+        assert_eq!(messages.len(), 50);
+        assert_eq!(messages[0].id, ids[ids.len() - 50]);
+        assert_eq!(snapshot.conversations[0].has_older_messages, Some(true));
+    }
+
+    #[test]
+    fn main_window_missing_anchor_returns_newest_page() {
+        let (_fixture, session, conversation, ids) = history_fixture(55);
+        let (snapshot, _) = session
+            .snapshot_conversation_only(
+                &conversation.to_string(),
+                Some(&MessageId::new().to_string()),
+                crate::head(),
+                None,
+                NotificationPreferences::default(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(snapshot.conversations[0].messages.len(), 50);
+        assert_eq!(snapshot.conversations[0].messages[0].id, ids[5]);
+        assert_eq!(snapshot.conversations[0].has_older_messages, Some(true));
+    }
+
+    #[test]
+    fn full_snapshot_old_anchor_keeps_entire_suffix() {
+        let (_fixture, session, conversation, ids) =
+            history_fixture(peppy_client_core::MAX_HISTORY_PAGE + 1);
+        let (snapshot, _) = session
+            .snapshot(
+                Some(&conversation.to_string()),
+                Some(&ids[0]),
+                crate::head(),
+                None,
+                NotificationPreferences::default(),
+            )
+            .unwrap();
+        assert_eq!(snapshot.conversations[0].messages.len(), ids.len());
+        assert_eq!(snapshot.conversations[0].messages[0].id, ids[0]);
+    }
+
+    fn prestage(
+        state: &AppState,
+        label: &str,
+        session: Arc<Session>,
+        conversation: ConversationId,
+    ) -> crate::error::BridgeResult<bool> {
+        let stage = crate::reserve_staged_composer(state, label).unwrap();
+        state.prestage_reserved_composer_snapshot(label, session, conversation, stage)
+    }
+
+    #[test]
+    fn deferred_panel_deadline_and_replacement_registration_are_independent() {
+        let mut store = StagedComposerStore::default();
+        let before = tokio::time::Instant::now();
+        let first = store.register_panel("composer-test");
+        let after = tokio::time::Instant::now();
+        assert!(first.deadline >= before + crate::DEFERRED_PANEL_STATE_EVENT_TIMEOUT);
+        assert!(first.deadline <= after + crate::DEFERRED_PANEL_STATE_EVENT_TIMEOUT);
+        let mut replacement = store.register_panel("composer-test");
+        store.remove_panel_registration("composer-test", first.id);
+        assert_eq!(
+            store.panel_consumed.get("composer-test").unwrap().0,
+            replacement.id
+        );
+        assert!(matches!(
+            replacement.receiver.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn stale_panel_load_does_not_signal_replacement() {
+        let fixture = fixture_at("http://127.0.0.1:9");
+        let state = AppState::new(
+            fixture.dir.path().to_path_buf(),
+            Arc::new(fixture.store),
+            noop(),
+        );
+        let label = "composer-test";
+        let first = state.staged_composers.lock().unwrap().register_panel(label);
+        let mut replacement = state.staged_composers.lock().unwrap().register_panel(label);
+        crate::notify_panel_initial_load_complete(&state, label, Some(first.id));
+        assert_ne!(first.id, replacement.id);
+        assert!(matches!(
+            replacement.receiver.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(state
+            .staged_composers
+            .lock()
+            .unwrap()
+            .panel_consumed
+            .contains_key(label));
+        crate::notify_panel_initial_load_complete(&state, label, Some(replacement.id));
+        assert!(replacement.receiver.try_recv().is_ok());
+    }
+
+    #[test]
+    fn window_build_reserves_before_navigation_and_releases_on_failure_or_reuse() {
+        let fixture = fixture_at("http://127.0.0.1:9");
+        let state = AppState::new(
+            fixture.dir.path().to_path_buf(),
+            Arc::new(fixture.store),
+            noop(),
+        );
+        let label = "composer-build";
+        let ((), stage) = crate::build_with_staged_reservation(&state, label, true, || {
+            assert!(state
+                .staged_composers
+                .lock()
+                .unwrap()
+                .pending
+                .contains_key(label));
+            Ok(())
+        })
+        .unwrap();
+        drop(stage);
+        assert!(!state
+            .staged_composers
+            .lock()
+            .unwrap()
+            .pending
+            .contains_key(label));
+        let failed: crate::error::BridgeResult<((), _)> =
+            crate::build_with_staged_reservation(&state, label, true, || {
+                Err(crate::error::BridgeError::host_state())
+            });
+        assert!(failed.is_err());
+        assert!(!state
+            .staged_composers
+            .lock()
+            .unwrap()
+            .pending
+            .contains_key(label));
+        let (_, stage) = crate::build_with_staged_reservation(&state, label, false, || {
+            assert!(!state
+                .staged_composers
+                .lock()
+                .unwrap()
+                .pending
+                .contains_key(label));
+            Ok(())
+        })
+        .unwrap();
+        assert!(stage.is_none());
+    }
+
+    #[test]
+    fn competing_failed_window_build_keeps_existing_reservation() {
+        let fixture = fixture_at("http://127.0.0.1:9");
+        let state = AppState::new(
+            fixture.dir.path().to_path_buf(),
+            Arc::new(fixture.store),
+            noop(),
+        );
+        let label = "composer-competing";
+        let (_, first) =
+            crate::build_with_staged_reservation(&state, label, true, || Ok(())).unwrap();
+        let ticket = first.as_ref().unwrap().ticket;
+        let failed: crate::error::BridgeResult<((), _)> =
+            crate::build_with_staged_reservation(&state, label, true, || {
+                Err(crate::error::BridgeError::host_state())
+            });
+        assert!(failed.is_err());
+        assert_eq!(
+            state
+                .staged_composers
+                .lock()
+                .unwrap()
+                .pending
+                .get(label)
+                .map(|entry| entry.0),
+            Some(ticket)
+        );
+    }
+
+    #[tokio::test]
+    async fn prestaging_cold_media_preserves_download_demand_and_cache() {
+        let Fixture {
+            dir,
+            store,
+            binding,
+            profile,
+            header,
+        } = fixture_at("http://127.0.0.1:9");
+        let wake_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let notifier = {
+            let wake_count = wake_count.clone();
+            Arc::new(move || {
+                wake_count.fetch_add(1, Ordering::Relaxed);
+            })
+        };
+        let state = AppState::new(dir.path().to_path_buf(), Arc::new(store), notifier);
+        state.app_locked.store(false, Ordering::Release);
+        state
+            .update_config(|cfg| {
+                cfg.remember(&binding);
+                cfg.active = Some(binding.clone());
+                cfg.select_origin(&binding.origin);
+            })
+            .unwrap();
+        let session = state.session().await.unwrap().unwrap();
+        session.client.unlock(&profile, &header, PHRASE).unwrap();
+        while session.client.recover_decoder_page(100).unwrap().is_some() {}
+        let prefs = NotificationPreferences {
+            message_banners: false,
+            ..NotificationPreferences::default()
+        };
+        session.client.set_notification_preferences(prefs).unwrap();
+        let source = dir.path().join("cold-stage.png");
+        std::fs::write(&source, sample_png(2, 2)).unwrap();
+        let attachment = session.prepare_attachment(&source).unwrap();
+        let id = attachment.id.parse().unwrap();
+        session.invalidate_cached_attachment(&id);
+        let acquisition = session
+            .client
+            .begin_mms_acquisition(MmsAcquisitionInput {
+                source: MmsSource {
+                    source_generation: "staging-test".into(),
+                    subscription_id: "sim-1".into(),
+                    provider_message_id: "stage-cold-media".into(),
+                    provider_thread_id: Some("stage-cold-thread".into()),
+                },
+                direction: Direction::Incoming,
+                sender_address: Some("+12025550123".into()),
+                recipients: vec![],
+                subject: None,
+                body: "image".into(),
+                imported: false,
+                observed_at_ms: 1,
+                provider_read: None,
+                transaction_id: None,
+            })
+            .unwrap();
+        session
+            .client
+            .set_mms_acquisition_part(&acquisition.acquisition_id, "part-0", id)
+            .unwrap();
+        let conversation = session
+            .client
+            .complete_mms_acquisition(&acquisition.acquisition_id)
+            .unwrap()
+            .conversation_id;
+        session.client.test_make_downloaded_attachment(id).unwrap();
+        let before = session.client.test_attachment_cache_state(id).unwrap();
+        let plaintext_dir = session
+            .data_dir
+            .join("client.sqlcipher.media")
+            .join("plain");
+        let plaintext_before = std::fs::read_dir(&plaintext_dir).unwrap().count();
+        let label = format!("composer-{conversation}");
+        assert!(prestage(&state, &label, session.clone(), conversation).unwrap());
+        let failed: crate::error::BridgeResult<((), _)> =
+            crate::build_with_staged_reservation(&state, &label, true, || {
+                Err(crate::error::BridgeError::host_state())
+            });
+        assert!(failed.is_err());
+        assert_eq!(state.staged_composer_snapshot_count(), 1);
+        assert_eq!(
+            session.client.test_attachment_cache_state(id).unwrap(),
+            before
+        );
+        assert_eq!(
+            std::fs::read_dir(&plaintext_dir).unwrap().count(),
+            plaintext_before
+        );
+        let staged = state
+            .take_staged_composer_snapshot(&label, &session, conversation)
+            .await
+            .unwrap();
+        assert!(staged.0.conversations[0].messages[0].attachments[0]
+            .preview_url
+            .is_none());
+        let before_wake = wake_count.load(Ordering::Relaxed);
+        assert!(session.schedule_deferred_follow_up(staged.1));
+        assert!(!session.schedule_deferred_follow_up(staged.1));
+        session.notify_deferred_follow_up();
+        assert_eq!(wake_count.load(Ordering::Relaxed), before_wake + 1);
+        let foreground = session
+            .snapshot_scoped(
+                &conversation.to_string(),
+                None,
+                crate::head(),
+                None,
+                NotificationPreferences::default(),
+            )
+            .unwrap();
+        assert!(foreground.0.conversations[0].messages[0].attachments[0]
+            .preview_url
+            .is_some());
+    }
 
     #[test]
     fn missing_history_anchor_falls_back_to_initial_history_page() {
@@ -5904,7 +6259,13 @@ mod conversation_loading_perf_tests {
             .conversation_id
             .to_string();
         let draft_c = session
-            .save_draft(&super::input("", "", "gamma secret draft", &["+14155551003"], "0"))
+            .save_draft(&super::input(
+                "",
+                "",
+                "gamma secret draft",
+                &["+14155551003"],
+                "0",
+            ))
             .unwrap();
 
         let (main_scoped, _) = load_state_for_window_with_options(
@@ -6148,13 +6509,36 @@ mod conversation_loading_perf_tests {
         let conv_str = conv_id.to_string();
         let label = format!("composer-{conv_id}");
 
-        // 1. Pre-stage and consume once.
-        assert!(state
-            .prestage_composer_snapshot_for_window(&label, session.clone(), conv_id)
-            .unwrap());
-        assert_eq!(state.staged_composer_snapshot_count(), 1);
+        // A detached stage must not enter while an update has reserved the host.
+        while session.client.recover_decoder_page(100).unwrap().is_some() {}
+        let legacy_path = state.notifications.claim_path(&binding);
+        let legacy = NotificationPreferences {
+            message_banners: false,
+            ..NotificationPreferences::default()
+        };
+        let legacy_bytes = serde_json::to_vec(&legacy).unwrap();
+        std::fs::write(&legacy_path, &legacy_bytes).unwrap();
+        let reservation = state.update_safety.reserve_now().unwrap();
+        assert!(!prestage(&state, &label, session.clone(), conv_id).unwrap());
+        assert!(legacy_path.exists());
+        assert_eq!(std::fs::read(&legacy_path).unwrap(), legacy_bytes);
+        assert!(session.client.notification_preferences().unwrap().is_none());
+        drop(reservation);
+        assert!(!prestage(&state, &label, session.clone(), conv_id).unwrap());
+        assert!(legacy_path.exists());
+        assert_eq!(std::fs::read(&legacy_path).unwrap(), legacy_bytes);
+        assert!(session.client.notification_preferences().unwrap().is_none());
+        session
+            .notification_preferences(&state.notifications)
+            .unwrap();
+        let reservation = state.update_safety.reserve_now().unwrap();
+        assert!(!prestage(&state, &label, session.clone(), conv_id).unwrap());
+        drop(reservation);
 
-        let (consumed, _) = load_state_for_window_with_options(
+        // A foreground claim waits for an already reserved stage and consumes it.
+        let stage = crate::reserve_staged_composer(&state, &label).unwrap();
+        let ticket = stage.ticket;
+        load_state_for_window_with_options(
             &state,
             &label,
             session.clone(),
@@ -6162,16 +6546,86 @@ mod conversation_loading_perf_tests {
                 conversation_id: Some(conv_str.clone()),
                 history_from_message_id: None,
                 origin: Some(binding.origin.clone()),
-                preferences: NotificationPreferences::default(),
-                metadata_only: false,
+                preferences: legacy.clone(),
+                metadata_only: true,
                 conversation_only: None,
             },
         )
         .await
         .unwrap();
+        assert_eq!(
+            state
+                .staged_composers
+                .lock()
+                .unwrap()
+                .pending
+                .get(&label)
+                .unwrap()
+                .0,
+            ticket
+        );
+        let (claimed, stored) = tokio::join!(
+            state.take_staged_composer_snapshot(&label, &session, conv_id),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                state.prestage_reserved_composer_snapshot(&label, session.clone(), conv_id, stage)
+            }
+        );
+        assert!(stored.unwrap());
+        assert!(claimed.is_some());
+        {
+            let store = state.staged_composers.lock().unwrap();
+            assert!(store.pending.is_empty());
+            assert!(store.entries.is_empty());
+        }
+        let stage = crate::reserve_staged_composer(&state, &label).unwrap();
+        let (claimed, stored) = tokio::join!(
+            state.take_staged_composer_snapshot(&label, &session, conv_id),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                state.lock_app_and_purge_staged();
+                state.prestage_reserved_composer_snapshot(&label, session.clone(), conv_id, stage)
+            }
+        );
+        assert!(claimed.is_none());
+        assert!(!stored.unwrap());
+        state.app_locked.store(false, Ordering::Release);
+        let stage = crate::reserve_staged_composer(&state, &label).unwrap();
+        state.purge_staged_composer_snapshot(&label);
+        assert!(state
+            .take_staged_composer_snapshot(&label, &session, conv_id)
+            .await
+            .is_none());
+        assert!(!state
+            .prestage_reserved_composer_snapshot(&label, session.clone(), conv_id, stage)
+            .unwrap());
+        assert_eq!(state.staged_composer_snapshot_count(), 0);
+
+        let stage = crate::reserve_staged_composer(&state, &label).unwrap();
+        assert!(state
+            .take_staged_composer_snapshot(&label, &session, conv_id)
+            .await
+            .is_none());
+        assert!(!state
+            .prestage_reserved_composer_snapshot(&label, session.clone(), conv_id, stage)
+            .unwrap());
+        assert_eq!(state.staged_composer_snapshot_count(), 0);
+
+        // 1. Pre-stage and consume once.
+        assert!(prestage(&state, &label, session.clone(), conv_id).unwrap());
+        assert_eq!(state.staged_composer_snapshot_count(), 1);
+
+        let (consumed, deferred) = state
+            .take_staged_composer_snapshot(&label, &session, conv_id)
+            .await
+            .unwrap();
+        assert!(!session.schedule_deferred_follow_up(deferred));
         assert_eq!(consumed.conversations.len(), 1);
         assert_eq!(consumed.conversations[0].messages.len(), 1);
-        assert_eq!(consumed.conversations[0].messages[0].body, "prestaged message");
+        assert_eq!(
+            consumed.conversations[0].messages[0].body,
+            "prestaged message"
+        );
         assert_eq!(state.staged_composer_snapshot_count(), 0);
         assert!(matches!(
             crate::finalize_snapshot(&state, &session).await.unwrap(),
@@ -6179,9 +6633,7 @@ mod conversation_loading_perf_tests {
         ));
 
         // 2. `Session::notify()` immediately purges pre-staged entries so subsequent load sees new message.
-        assert!(state
-            .prestage_composer_snapshot_for_window(&label, session.clone(), conv_id)
-            .unwrap());
+        assert!(prestage(&state, &label, session.clone(), conv_id).unwrap());
         assert_eq!(state.staged_composer_snapshot_count(), 1);
         session
             .client
@@ -6213,9 +6665,7 @@ mod conversation_loading_perf_tests {
         assert_eq!(fresh_after_notify.conversations[0].messages.len(), 2);
 
         // 3. Vault lock / epoch advance immediately purges pre-staged entries.
-        assert!(state
-            .prestage_composer_snapshot_for_window(&label, session.clone(), conv_id)
-            .unwrap());
+        assert!(prestage(&state, &label, session.clone(), conv_id).unwrap());
         assert_eq!(state.staged_composer_snapshot_count(), 1);
         session.publish_vault_summary(crate::session::VaultSummary {
             epoch: 2,
@@ -6229,9 +6679,11 @@ mod conversation_loading_perf_tests {
         let root2 = peppy_crypto::derive_root_key(PHRASE, &profile2).unwrap();
         let header2 = peppy_crypto::create_vault_check_header(&root2, profile2.clone()).unwrap();
         session.client.unlock(&profile2, &header2, PHRASE).unwrap();
-        assert!(state
-            .prestage_composer_snapshot_for_window(&label, session.clone(), conv_id)
-            .unwrap());
+        if session.client.decoder_recovery_pending().unwrap().is_some() {
+            assert!(!prestage(&state, &label, session.clone(), conv_id).unwrap());
+            while session.client.recover_decoder_page(100).unwrap().is_some() {}
+        }
+        assert!(prestage(&state, &label, session.clone(), conv_id).unwrap());
         assert_eq!(state.staged_composer_snapshot_count(), 1);
         let gen_before_activate = session.staged_invalidation_generation();
         session.activate_epoch_if_newer(2).unwrap();
@@ -6240,9 +6692,10 @@ mod conversation_loading_perf_tests {
             session.staged_invalidation_generation(),
             gen_before_activate + 1
         );
-        assert!(state
-            .prestage_composer_snapshot_for_window(&label, session.clone(), conv_id)
-            .unwrap());
+        while session.client.recover_decoder_page(100).unwrap().is_some() {}
+        assert!(session.client.decoder_recovery_pending().unwrap().is_none());
+        assert!(session.client.notification_preferences().unwrap().is_some());
+        assert!(prestage(&state, &label, session.clone(), conv_id).unwrap());
         let gen_at_epoch_2 = session.staged_invalidation_generation();
         session.activate_epoch_if_newer(2).unwrap();
         assert_eq!(state.staged_composer_snapshot_count(), 1);
@@ -6250,9 +6703,7 @@ mod conversation_loading_perf_tests {
         state.purge_staged_composer_snapshots();
 
         // 4. App lock purges pre-staged entries and finalize_snapshot returns Locked.
-        assert!(state
-            .prestage_composer_snapshot_for_window(&label, session.clone(), conv_id)
-            .unwrap());
+        assert!(prestage(&state, &label, session.clone(), conv_id).unwrap());
         assert_eq!(state.staged_composer_snapshot_count(), 1);
         state.lock_app_and_purge_staged();
         assert_eq!(state.staged_composer_snapshot_count(), 0);
@@ -6263,17 +6714,13 @@ mod conversation_loading_perf_tests {
         state.app_locked.store(false, Ordering::Release);
 
         // 5. Window close purges that label's pre-staged entry.
-        assert!(state
-            .prestage_composer_snapshot_for_window(&label, session.clone(), conv_id)
-            .unwrap());
+        assert!(prestage(&state, &label, session.clone(), conv_id).unwrap());
         assert_eq!(state.staged_composer_snapshot_count(), 1);
         state.purge_staged_composer_snapshot(&label);
         assert_eq!(state.staged_composer_snapshot_count(), 0);
 
         // 6. 10-second TTL expiry rejects stale entry.
-        assert!(state
-            .prestage_composer_snapshot_for_window(&label, session.clone(), conv_id)
-            .unwrap());
+        assert!(prestage(&state, &label, session.clone(), conv_id).unwrap());
         state.backdate_staged_composer_snapshot(&label, std::time::Duration::from_secs(11));
         session
             .client
@@ -6303,9 +6750,7 @@ mod conversation_loading_perf_tests {
         assert_eq!(after_ttl.conversations[0].messages.len(), 3);
 
         // 7. Session retirement purges pre-staged entries and finalize_snapshot returns Empty.
-        assert!(state
-            .prestage_composer_snapshot_for_window(&label, session.clone(), conv_id)
-            .unwrap());
+        assert!(prestage(&state, &label, session.clone(), conv_id).unwrap());
         assert_eq!(state.staged_composer_snapshot_count(), 1);
         state.close_session().await;
         assert_eq!(state.staged_composer_snapshot_count(), 0);
@@ -6315,4 +6760,3 @@ mod conversation_loading_perf_tests {
         ));
     }
 }
-

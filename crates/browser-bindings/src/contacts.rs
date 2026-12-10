@@ -54,12 +54,29 @@ fn now_seconds() -> i64 {
         .as_secs() as i64
 }
 
+fn next_contact_edit_expiry_ms(raw: &Value, now: i64) -> Option<i64> {
+    raw.get("requests")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter(|request| {
+            matches!(
+                request.get("state").and_then(Value::as_str),
+                Some("requested" | "approved" | "awaiting_approval")
+            )
+        })
+        .filter_map(|request| request.get("expires_at").and_then(Value::as_i64))
+        .filter(|expiry| *expiry > now)
+        .min()
+        .and_then(|expiry| expiry.checked_mul(1000))
+}
+
 struct ContactSnapshot {
     resolution: Option<serde_json::Map<String, Value>>,
     name_conflicts: Option<Vec<String>>,
     books: Option<Vec<Value>>,
     pending_count: Option<u64>,
     sync: Option<Value>,
+    next_edit_expiry_ms: Option<i64>,
 }
 
 fn projection_state_display(
@@ -116,23 +133,32 @@ impl BrowserCore {
 
     /// Requester rows are queried with this browser's own device ID, then filtered locally.
     fn ledger(&self, book_id: Option<&str>) -> Result<Vec<Value>, Failure> {
+        shared::requester_ledger_view(&self.raw_ledger()?, book_id, now_seconds())
+            .map_err(contact_error)
+    }
+
+    fn raw_ledger(&self) -> Result<Value, Failure> {
         let requester = self.own_device_id()?.to_string();
-        let raw = parse(self.client()?.list_contact_requests_json(
+        parse(self.client()?.list_contact_requests_json(
             &json!({"schema_version": 1, "requester": requester}).to_string(),
-        ))?;
-        shared::requester_ledger_view(&raw, book_id, now_seconds()).map_err(contact_error)
+        ))
     }
 
     fn contact_books(&self) -> Result<Value, Failure> {
-        let pending = shared::pending_counts(&self.ledger(None)?);
+        self.contact_books_from_ledger(&self.ledger(None)?)
+            .map(Value::Array)
+    }
+
+    fn contact_books_from_ledger(&self, ledger: &[Value]) -> Result<Vec<Value>, Failure> {
+        let pending = shared::pending_counts(ledger);
         let own = self.own_device_id()?.to_string();
-        Ok(Value::Array(shared::book_list_view(
+        Ok(shared::book_list_view(
             &self.raw_books()?,
             &own,
             &std::collections::HashMap::new(),
             &pending,
             &self.context.revoked_device_ids,
-        )))
+        ))
     }
 
     /// Display-only contact state for a browser snapshot. No provider data, photo attachment ID,
@@ -141,6 +167,7 @@ impl BrowserCore {
         &self,
         addresses: &[(String, Option<String>)],
         conversation_only: bool,
+        now: i64,
     ) -> Result<ContactSnapshot, Failure> {
         let mut resolution = serde_json::Map::new();
         let mut seen_conflicts = std::collections::HashSet::new();
@@ -186,12 +213,18 @@ impl BrowserCore {
                 books: None,
                 pending_count: None,
                 sync: None,
+                next_edit_expiry_ms: None,
             });
         }
-        let books = self
-            .contact_books()
-            .ok()
-            .and_then(|value| value.as_array().cloned());
+        // Count and deadline share one requester-ledger window and clock sample.
+        let ledger = self.raw_ledger().ok();
+        let next_edit_expiry_ms = ledger
+            .as_ref()
+            .and_then(|raw| next_contact_edit_expiry_ms(raw, now));
+        let books = ledger
+            .as_ref()
+            .and_then(|raw| shared::requester_ledger_view(raw, None, now).ok())
+            .and_then(|ledger| self.contact_books_from_ledger(&ledger).ok());
         let pending = books.as_ref().map(|books| {
             books
                 .iter()
@@ -222,10 +255,15 @@ impl BrowserCore {
             books,
             pending_count: pending,
             sync: Some(sync),
+            next_edit_expiry_ms,
         })
     }
 
     fn contact_snapshot(&self, args: Value) -> Result<Value, Failure> {
+        self.contact_snapshot_at(args, now_seconds())
+    }
+
+    fn contact_snapshot_at(&self, args: Value, now: i64) -> Result<Value, Failure> {
         let conversation_only = match args.get("conversationOnly") {
             Some(Value::Bool(value)) => *value,
             Some(_) => return Err(invalid()),
@@ -248,7 +286,7 @@ impl BrowserCore {
                 ))
             })
             .collect::<Result<Vec<_>, Failure>>()?;
-        let snapshot = self.snapshot_contacts(&addresses, conversation_only)?;
+        let snapshot = self.snapshot_contacts(&addresses, conversation_only, now)?;
         let mut view = if conversation_only {
             json!({
                 "contactResolution": snapshot.resolution,
@@ -263,6 +301,9 @@ impl BrowserCore {
         };
         if let Some(conflicts) = snapshot.name_conflicts {
             view["contactNameConflicts"] = json!(conflicts);
+        }
+        if let Some(expiry) = snapshot.next_edit_expiry_ms {
+            view["nextContactEditExpiryMs"] = json!(expiry);
         }
         Ok(view)
     }
@@ -799,6 +840,118 @@ mod tests {
         fn error(&mut self, command: &str, args: Value) -> Value {
             dispatch_error(&mut self.browser, command, args)
         }
+    }
+
+    #[test]
+    fn contact_snapshot_expiry_ignores_expired_and_non_expirable_requests() {
+        let raw = json!({"requests": [
+            {"state": "requested", "expires_at": 99},
+            {"state": "approved", "expires_at": 120},
+            {"state": "awaiting_approval", "expires_at": 110},
+            {"state": "applying", "expires_at": 105}
+        ]});
+        assert_eq!(next_contact_edit_expiry_ms(&raw, 100), Some(110_000));
+        assert_eq!(next_contact_edit_expiry_ms(&raw, 120), None);
+    }
+
+    #[test]
+    fn contact_snapshot_pending_count_has_deadline_at_expiry_boundary() {
+        let mut fixture = ContactFixture::new();
+        fixture.command(
+            "submit_contact_edit",
+            json!({
+                "targetBookId": OTHER_BOOK_ID,
+                "kind": "create",
+                "patches": [{"field": "givenName", "value": "Boundary"}],
+            }),
+        );
+        let connection =
+            rusqlite::Connection::open(fixture._root.path().join("browser").join("client.db"))
+                .unwrap();
+        connection
+            .execute_batch(&format!(
+                "PRAGMA key = \"x'{}'\"; PRAGMA cipher_compatibility = 4;",
+                "2f".repeat(32)
+            ))
+            .unwrap();
+        let expiry = now_seconds() + 100;
+        connection
+            .execute("UPDATE contact_edit_ledger SET expires_at=?", [expiry])
+            .unwrap();
+        let before = fixture
+            .browser
+            .contact_snapshot_at(json!({"addresses": []}), expiry - 1)
+            .unwrap();
+        assert_eq!(before["contactsPendingCount"], 1);
+        assert_eq!(before["nextContactEditExpiryMs"], expiry * 1000);
+        let at_expiry = fixture
+            .browser
+            .contact_snapshot_at(json!({"addresses": []}), expiry)
+            .unwrap();
+        assert_eq!(at_expiry["contactsPendingCount"], 0);
+        assert!(at_expiry.get("nextContactEditExpiryMs").is_none());
+    }
+
+    #[test]
+    fn contact_snapshot_reports_next_request_expiry_only_for_full_snapshots() {
+        let mut fixture = ContactFixture::new();
+        let empty = fixture.command("contact_snapshot", json!({"addresses": []}));
+        assert!(empty.get("nextContactEditExpiryMs").is_none());
+        let expired = fixture.command(
+            "submit_contact_edit",
+            json!({
+                "targetBookId": OTHER_BOOK_ID,
+                "kind": "create",
+                "patches": [{"field": "givenName", "value": "Expired"}],
+            }),
+        );
+        fixture.command(
+            "submit_contact_edit",
+            json!({
+                "targetBookId": OTHER_BOOK_ID,
+                "kind": "create",
+                "patches": [{"field": "givenName", "value": "Pending"}],
+            }),
+        );
+        let connection =
+            rusqlite::Connection::open(fixture._root.path().join("browser").join("client.db"))
+                .unwrap();
+        connection
+            .execute_batch(&format!(
+                "PRAGMA key = \"x'{}'\"; PRAGMA cipher_compatibility = 4;",
+                "2f".repeat(32)
+            ))
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE contact_edit_ledger SET expires_at=? WHERE request_id=?",
+                rusqlite::params![now_seconds() - 1, expired["requestId"].as_str().unwrap()],
+            )
+            .unwrap();
+        let ledger = fixture.command("list_contact_edits", json!({}));
+        let expiry = ledger
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|request| request["state"] == "pending")
+            .unwrap()["expiresAt"]
+            .as_i64()
+            .unwrap();
+        let full = fixture.command("contact_snapshot", json!({"addresses": []}));
+        assert_eq!(full["nextContactEditExpiryMs"], expiry * 1000);
+        let partial = fixture.command(
+            "contact_snapshot",
+            json!({"addresses": [], "conversationOnly": true}),
+        );
+        assert!(partial.get("nextContactEditExpiryMs").is_none());
+        connection
+            .execute(
+                "UPDATE contact_edit_ledger SET expires_at=?",
+                [now_seconds() - 1],
+            )
+            .unwrap();
+        let expired_only = fixture.command("contact_snapshot", json!({"addresses": []}));
+        assert!(expired_only.get("nextContactEditExpiryMs").is_none());
     }
 
     #[test]
@@ -1543,7 +1696,7 @@ mod tests {
 
     #[test]
     fn contact_snapshot_conversation_only_resolves_names_and_conflicts_while_omitting_books_and_sync()
-    {
+     {
         let mut fixture = ContactFixture::new();
         fixture.capture_book(
             OTHER_BOOK_ID,

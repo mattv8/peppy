@@ -6,6 +6,7 @@ import { MediaActionsProvider } from "./MediaActionsContext";
 import { MediaTile } from "./MediaTile";
 import type { GalleryAttachment, GalleryMessage } from "./grouping";
 import { MAX_BUSY_ATTEMPTS, type HydratePreview } from "./previewHydration";
+import { HydratedPreviewCache } from "../conversations/conversationCache";
 
 const messageOf = (id: string): GalleryMessage => ({ id, revision: "1", sender: "other", body: "", timestamp: "2026-01-01T12:00:00.000Z", attachments: [] });
 const message = messageOf("message-13");
@@ -78,6 +79,47 @@ function deferred<T>() {
 afterEach(() => { cleanup(); observers.length = 0; vi.unstubAllGlobals(); });
 
 describe("MediaTile preview hydration", () => {
+  it("discards a pending preview across a scope change and requests the new scope", async () => {
+    vi.stubGlobal("IntersectionObserver", Observer);
+    const old = deferred<AttachmentView>();
+    const fresh = deferred<AttachmentView>();
+    const hydrateMediaPreview = vi.fn<HydratePreview>().mockReturnValueOnce(old.promise).mockReturnValueOnce(fresh.promise);
+    const props = providerProps({ hydrateMediaPreview });
+    const cache = new HydratedPreviewCache();
+    cache.syncSession("one");
+    const view = () => <MediaActionsProvider {...props} previewCache={cache}><MediaTile attachment={localThumbnail()} message={message} variant="cell" onOpen={vi.fn()} /></MediaActionsProvider>;
+    const { rerender } = render(view());
+    setAllVisible(true);
+    expect(hydrateMediaPreview).toHaveBeenCalledTimes(1);
+    cache.syncSession("two");
+    rerender(view());
+    old.resolve(nativeOriginal("thumb-13", "blob:old"));
+    await flushMicrotasks();
+    expect(previewSrc()).toBeUndefined();
+    expect(cache.get("message-13", "image-13")).toBeUndefined();
+    await waitFor(() => expect(hydrateMediaPreview).toHaveBeenCalledTimes(2));
+    fresh.resolve(nativeOriginal("thumb-13", "blob:new"));
+    await waitFor(() => expect(previewSrc()).toBe("blob:new"));
+  });
+
+  it("removes an already hydrated preview when the scope changes", async () => {
+    vi.stubGlobal("IntersectionObserver", Observer);
+    const fresh = deferred<AttachmentView>();
+    const hydrateMediaPreview = vi.fn<HydratePreview>().mockResolvedValueOnce(nativeOriginal("thumb-13", "blob:old")).mockReturnValueOnce(fresh.promise);
+    const props = providerProps({ hydrateMediaPreview });
+    const cache = new HydratedPreviewCache();
+    cache.syncSession("one");
+    const view = () => <MediaActionsProvider {...props} previewCache={cache}><MediaTile attachment={localThumbnail()} message={message} variant="cell" onOpen={vi.fn()} /></MediaActionsProvider>;
+    const { rerender } = render(view());
+    setAllVisible(true);
+    await waitFor(() => expect(previewSrc()).toBe("blob:old"));
+    cache.syncSession("two");
+    rerender(view());
+    expect(previewSrc()).toBeUndefined();
+    await waitFor(() => expect(hydrateMediaPreview).toHaveBeenCalledTimes(2));
+    fresh.resolve(nativeOriginal("thumb-13", "blob:new"));
+    await waitFor(() => expect(previewSrc()).toBe("blob:new"));
+  });
   it("recovers an image 13 thumbnail with no URL once visible, and keeps it across later snapshots", async () => {
     vi.stubGlobal("IntersectionObserver", Observer);
     const props = providerProps();

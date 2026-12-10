@@ -503,10 +503,7 @@ impl Client {
         self.lock()?
             .conn
             .prepare_cached("SELECT rcs_reported FROM rcs_message_status WHERE message_id=?")?
-            .query_row(
-                [message_id.to_string()],
-                |row| row.get(0),
-            )
+            .query_row([message_id.to_string()], |row| row.get(0))
             .optional()
             .map_err(Into::into)
     }
@@ -596,7 +593,9 @@ impl Client {
             if is_rcs && message.direction == Direction::Incoming && seen_incoming_rcs.insert(id) {
                 incoming_rcs_ids.push(id);
             }
-            if is_outgoing && !message.record.attachments.is_empty() && seen_outgoing_media.insert(id)
+            if is_outgoing
+                && !message.record.attachments.is_empty()
+                && seen_outgoing_media.insert(id)
             {
                 outgoing_media_ids.push(id);
             }
@@ -662,19 +661,22 @@ impl Client {
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
-            let mut loaded_messages: HashMap<MessageId, MessagePayload> = HashMap::new();
+            let mut page_messages = HashMap::new();
+            for message in messages {
+                if message.direction == Direction::Outgoing
+                    && !message.record.attachments.is_empty()
+                {
+                    page_messages
+                        .entry(message.record.message_id)
+                        .or_insert(*message);
+                }
+            }
             for (id_str, index_i64, state_str, reason_str) in rows {
                 let id: MessageId = crate::parse(&id_str)?;
                 let attachment_index = u32::try_from(index_i64).map_err(|_| Error::Database)?;
-                let stored = match loaded_messages.get(&id) {
-                    Some(msg) => msg,
-                    None => {
-                        let msg = rcs_media::load_message(conn, id)?.ok_or(Error::NotFound)?;
-                        loaded_messages.insert(id, msg);
-                        loaded_messages.get(&id).unwrap()
-                    }
-                };
-                let attachment_id = stored
+                let attachment_id = page_messages
+                    .get(&id)
+                    .ok_or(Error::NotFound)?
                     .record
                     .attachments
                     .get(attachment_index as usize)
@@ -686,7 +688,9 @@ impl Client {
                     attachment_id,
                     state: RcsMediaSyncState::from_code(&state_str).ok_or(Error::Database)?,
                     reason: reason_str
-                        .map(|value| RcsMediaNotSentReason::from_code(&value).ok_or(Error::Database))
+                        .map(|value| {
+                            RcsMediaNotSentReason::from_code(&value).ok_or(Error::Database)
+                        })
                         .transpose()?,
                 };
                 projection
@@ -745,6 +749,50 @@ impl Client {
                 }
             }
 
+            let command_ids: Vec<String> = first_commands
+                .iter()
+                .filter(|(id, _)| !existing_rows.contains_key(*id))
+                .map(|(_, (command, _))| {
+                    let command: CommandId = crate::parse(command)?;
+                    Ok(command.to_string())
+                })
+                .collect::<Result<_, Error>>()?;
+            let mut submitted = HashSet::new();
+            if !command_ids.is_empty() {
+                let command_ids_json =
+                    serde_json::to_string(&command_ids).map_err(|_| Error::Database)?;
+                {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT command_id,state FROM attempts WHERE command_id IN (SELECT value FROM json_each(?1))",
+                    )?;
+                    let rows = stmt.query_map([&command_ids_json], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?;
+                    for row in rows {
+                        let (command, state) = row?;
+                        if matches!(
+                            crate::decode_state(&state)?,
+                            crate::SendState::SubmittedToOs
+                                | crate::SendState::Sent
+                                | crate::SendState::Delivered
+                        ) {
+                            submitted.insert(command);
+                        }
+                    }
+                }
+                for sql in [
+                    "SELECT s.command_id FROM send_status s JOIN commands c ON c.command_id=s.command_id WHERE s.command_id IN (SELECT value FROM json_each(?1)) AND s.producer_device_id=c.gateway_device_id AND s.state IN ('submitted_to_os','sent','delivered')",
+                    "SELECT command_id FROM rcs_media_send_ledger WHERE command_id IN (SELECT value FROM json_each(?1)) AND state IN ('submitted','accepted')",
+                ] {
+                    let mut stmt = conn.prepare_cached(sql)?;
+                    let rows =
+                        stmt.query_map([&command_ids_json], |row| row.get::<_, String>(0))?;
+                    for row in rows {
+                        submitted.insert(row?);
+                    }
+                }
+            }
+
             for id in outgoing_ids {
                 if let Some((state_str, target)) = existing_rows.get(&id) {
                     let state = crate::cancellation_state(state_str)?;
@@ -787,7 +835,8 @@ impl Client {
                 let target = first_commands.get(&id);
                 let eligible = target
                     .map(|(command, _)| {
-                        crate::cancellation_request_eligible(conn, crate::parse(command)?)
+                        let command: CommandId = crate::parse(command)?;
+                        Ok::<_, Error>(!submitted.contains(&command.to_string()))
                     })
                     .transpose()?
                     .unwrap_or(false);
@@ -3653,6 +3702,243 @@ fn load_receive_state(
 mod tests {
     use super::*;
     use crate::{ClientConfig, DatabaseKey, DeviceId, VaultId};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static STATEMENTS: AtomicUsize = AtomicUsize::new(0);
+
+    fn count_statement(_: &str) {
+        STATEMENTS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn outgoing_media_page_statement_count_is_independent_of_page_size() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let client =
+            Client::open(config(&directory), DatabaseKey::new(&[17; 32]).unwrap()).unwrap();
+        let mut messages = Vec::new();
+        {
+            let mut store = client.lock().unwrap();
+            store.active_epoch = Some(1);
+            for _ in 0..50 {
+                let message = MessagePayload {
+                    reply_to: None,
+                    record: peppy_domain::MessageRecord {
+                        message_id: MessageId::new(),
+                        conversation_id: ConversationId::new(),
+                        source_sequence: peppy_domain::SourceSequence(messages.len() as u64 + 1),
+                        attachments: vec![peppy_domain::AttachmentReference {
+                            attachment_id: peppy_domain::AttachmentId::new(),
+                            pending: true,
+                        }],
+                    },
+                    source_device_id: DeviceId::new(),
+                    provider_message_id: None,
+                    sender_address: None,
+                    recipients: vec![],
+                    subject: None,
+                    body: "caption".into(),
+                    transport: Transport::Rcs,
+                    direction: Direction::Outgoing,
+                    rcs_capture: false,
+                    imported: false,
+                    sent_at_ms: Some(1),
+                    ordered_at_ms: None,
+                    mms_context: None,
+                };
+                crate::insert_message(&store.conn, &message).unwrap();
+                store
+                    .conn
+                    .execute(
+                        "INSERT INTO commands(command_id,message_id,gateway_device_id) VALUES(?,?,?)",
+                        params![crate::CommandId::new().to_string(), message.record.message_id.to_string(), "gateway"],
+                    )
+                    .unwrap();
+                store
+                    .conn
+                    .execute(
+                        "INSERT INTO rcs_media_send_status(message_id,attachment_index,state) VALUES(?,0,'sending')",
+                        [message.record.message_id.to_string()],
+                    )
+                    .unwrap();
+                messages.push(message);
+            }
+            store.conn.trace(Some(count_statement));
+        }
+        let count = |size| {
+            STATEMENTS.store(0, Ordering::Relaxed);
+            let refs: Vec<_> = messages[..size].iter().collect();
+            client.page_rcs_projection(&refs).unwrap();
+            STATEMENTS.load(Ordering::Relaxed)
+        };
+        let small = count(10);
+        let large = count(50);
+        client.lock().unwrap().conn.trace(None);
+        assert_eq!(small, large);
+
+        let mut changed = messages[0].clone();
+        let attachment_id = peppy_domain::AttachmentId::new();
+        changed.record.attachments[0].attachment_id = attachment_id;
+        let projected = client.page_rcs_projection(&[&changed]).unwrap();
+        assert_eq!(
+            projected.outgoing_media_statuses[&(changed.record.message_id, 0)].attachment_id,
+            attachment_id
+        );
+        client
+            .lock()
+            .unwrap()
+            .conn
+            .execute(
+                "INSERT INTO rcs_media_send_status(message_id,attachment_index,state) VALUES(?,1,'sending')",
+                [changed.record.message_id.to_string()],
+            )
+            .unwrap();
+        assert!(matches!(
+            client.page_rcs_projection(&[&changed]),
+            Err(Error::NotFound)
+        ));
+    }
+
+    #[test]
+    fn page_cancellation_eligibility_matches_point_reads() {
+        let directory = tempfile::TempDir::new().unwrap();
+        let client =
+            Client::open(config(&directory), DatabaseKey::new(&[17; 32]).unwrap()).unwrap();
+        let gateway = DeviceId::new();
+        let mut messages = Vec::new();
+        let mut commands = Vec::new();
+        {
+            let mut store = client.lock().unwrap();
+            store.active_epoch = Some(1);
+            // Exercise the point reader's "submitted" branch despite the current ledger constraint.
+            store
+                .conn
+                .execute_batch("PRAGMA foreign_keys=OFF; PRAGMA ignore_check_constraints=ON;")
+                .unwrap();
+            for index in 0..12 {
+                let command = if index == 11 {
+                    "00000000-0000-4000-8000-0000000000ab".parse().unwrap()
+                } else {
+                    crate::CommandId::new()
+                };
+                let message = MessagePayload {
+                    reply_to: None,
+                    record: peppy_domain::MessageRecord {
+                        message_id: MessageId::new(),
+                        conversation_id: ConversationId::new(),
+                        source_sequence: peppy_domain::SourceSequence(index + 1),
+                        attachments: vec![],
+                    },
+                    source_device_id: DeviceId::new(),
+                    provider_message_id: None,
+                    sender_address: None,
+                    recipients: vec![],
+                    subject: None,
+                    body: String::new(),
+                    transport: Transport::Rcs,
+                    direction: Direction::Outgoing,
+                    rcs_capture: false,
+                    imported: false,
+                    sent_at_ms: Some(1),
+                    ordered_at_ms: None,
+                    mms_context: None,
+                };
+                store
+                    .conn
+                    .execute(
+                        "INSERT INTO commands(command_id,message_id,gateway_device_id) VALUES(?,?,?)",
+                        params![
+                            if index == 11 { command.to_string().to_uppercase() } else { command.to_string() },
+                            message.record.message_id.to_string(),
+                            gateway.to_string()
+                        ],
+                    )
+                    .unwrap();
+                match index {
+                    1..=4 => {
+                        let state = ["submitted_to_os", "sent", "delivered", "attempt_recorded"]
+                            [(index - 1) as usize];
+                        store
+                            .conn
+                            .execute(
+                                "INSERT INTO attempts(command_id,state) VALUES(?,?)",
+                                params![command.to_string(), state],
+                            )
+                            .unwrap();
+                    }
+                    5..=7 => {
+                        let producer = if index == 5 { DeviceId::new() } else { gateway };
+                        let state = if index == 7 {
+                            "failed_confirmed"
+                        } else {
+                            "sent"
+                        };
+                        store
+                            .conn
+                            .execute(
+                                "INSERT INTO send_status(command_id,producer_device_id,producer_sequence,state) VALUES(?,?,1,?)",
+                                params![command.to_string(), producer.to_string(), state],
+                            )
+                            .unwrap();
+                    }
+                    8..=10 => {
+                        let state = ["submitted", "accepted", "pending"][(index - 8) as usize];
+                        store
+                            .conn
+                            .execute(
+                                "INSERT INTO rcs_media_send_ledger(command_id,attachment_index,attachment_id,state) VALUES(?,0,?,?)",
+                                params![command.to_string(), peppy_domain::AttachmentId::new().to_string(), state],
+                            )
+                            .unwrap();
+                    }
+                    11 => {
+                        store
+                            .conn
+                            .execute(
+                                "INSERT INTO attempts(command_id,state) VALUES(?,'sent')",
+                                [command.to_string()],
+                            )
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+                messages.push(message);
+                commands.push(command);
+            }
+        }
+        let refs: Vec<_> = messages.iter().collect();
+        let projection = client.page_rcs_projection(&refs).unwrap();
+        let store = client.lock().unwrap();
+        let expected_cases = [
+            true, false, false, false, true, true, false, true, false, false, true, false,
+        ];
+        for ((message, command), expected_case) in
+            messages.iter().zip(&commands).zip(expected_cases)
+        {
+            let expected = crate::cancellation_request_eligible(&store.conn, *command).unwrap();
+            assert_eq!(expected, expected_case, "point read for {command}");
+            let view = projection.send_cancellations[&message.record.message_id]
+                .as_ref()
+                .unwrap();
+            assert_eq!(view.requires_gateway_update, expected, "command {command}");
+            assert!(!view.can_request);
+        }
+        store
+            .conn
+            .execute(
+                "INSERT INTO attempts(command_id,state) VALUES(?,'malformed')",
+                [commands[0].to_string()],
+            )
+            .unwrap();
+        assert!(matches!(
+            crate::cancellation_request_eligible(&store.conn, commands[0]),
+            Err(Error::Database)
+        ));
+        drop(store);
+        assert!(matches!(
+            client.page_rcs_projection(&refs),
+            Err(Error::Database)
+        ));
+    }
 
     fn config(directory: &tempfile::TempDir) -> ClientConfig {
         ClientConfig {

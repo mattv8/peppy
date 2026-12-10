@@ -617,6 +617,7 @@ impl BrowserCore {
             && owner.is_some_and(|owner| self.context.verified_gateways.contains(&owner)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn project_carrier_conversation_view(
         &self,
         client: &Client,
@@ -624,6 +625,7 @@ impl BrowserCore {
         draft: Option<(&peppy_client_core::ComposeDraft, bool)>,
         load_messages: bool,
         history_from_message_id: Option<MessageId>,
+        bounded_history: bool,
         revoked: &HashSet<String>,
     ) -> Result<dto::ConversationView, Failure> {
         let reaction_gateways = self.context.gateways.as_deref().unwrap_or_default();
@@ -659,6 +661,7 @@ impl BrowserCore {
                 client,
                 conversation.conversation_id,
                 history_from_message_id,
+                bounded_history,
                 revoked,
             )?;
             (messages, Some(has_more))
@@ -720,11 +723,10 @@ impl BrowserCore {
             let view = self.project_carrier_conversation_view(
                 client,
                 row,
-                draft_entry
-                    .as_ref()
-                    .map(|(draft, is_new)| (draft, *is_new)),
+                draft_entry.as_ref().map(|(draft, is_new)| (draft, *is_new)),
                 !metadata_only,
                 history_from_message_id,
+                true,
                 revoked,
             )?;
             return Ok(SingleConversationResolution {
@@ -735,7 +737,9 @@ impl BrowserCore {
                 redirect: None,
             });
         }
-        if let Some(mut view) = dto::networks::network_conversation(client, requested_id).map_err(core)? {
+        if let Some(mut view) =
+            dto::networks::network_conversation(client, requested_id).map_err(core)?
+        {
             if !metadata_only {
                 populate_active_network_messages(client, requested_id, &mut view)?;
             }
@@ -768,11 +772,10 @@ impl BrowserCore {
                 let view = self.project_carrier_conversation_view(
                     client,
                     row,
-                    draft_entry
-                        .as_ref()
-                        .map(|(draft, is_new)| (draft, *is_new)),
+                    draft_entry.as_ref().map(|(draft, is_new)| (draft, *is_new)),
                     !metadata_only,
                     history_from_message_id,
+                    true,
                     revoked,
                 )?;
                 return Ok(SingleConversationResolution {
@@ -955,14 +958,15 @@ impl BrowserCore {
                         draft,
                         load_messages,
                         history_from_message_id,
+                        false,
                         &revoked,
                     )?);
                 }
                 // Network conversations are read-only here: rows carry `source`, the active one carries its
                 // newest page, and nothing is sent from them (see `send_draft`).
                 for mut view in network_views {
-                    let conversation_id =
-                        ConversationId::from_str(&view.id).map_err(|_| core(CoreError::Database))?;
+                    let conversation_id = ConversationId::from_str(&view.id)
+                        .map_err(|_| core(CoreError::Database))?;
                     if !metadata_only && Some(conversation_id) == active {
                         populate_active_network_messages(client, conversation_id, &mut view)?;
                     }
@@ -1461,9 +1465,7 @@ fn latest_counterpart(latest: &peppy_client_core::LatestMessageSummary) -> Strin
     }
 }
 
-fn draft_only_conversation_view(
-    draft: &peppy_client_core::ComposeDraft,
-) -> dto::ConversationView {
+fn draft_only_conversation_view(draft: &peppy_client_core::ComposeDraft) -> dto::ConversationView {
     dto::ConversationView {
         source: None,
         id: draft.conversation_id.to_string(),
@@ -1503,31 +1505,35 @@ fn load_carrier_history(
     client: &Client,
     conversation_id: ConversationId,
     history_from_message_id: Option<MessageId>,
+    bounded_history: bool,
     revoked: &HashSet<String>,
 ) -> Result<(Vec<dto::MessageView>, bool), Failure> {
-    let (history, has_more) = match history_from_message_id {
+    let anchored = match history_from_message_id {
         Some(anchor) => match client.messages_page(conversation_id, Some(anchor), 1) {
             Ok(older_probe) => {
                 let has_more = !older_probe.messages.is_empty();
-                match client.messages_since(conversation_id, anchor) {
-                    Ok(messages) => (messages, has_more),
-                    Err(CoreError::InvalidRequest("history anchor")) => {
-                        let page = client
-                            .messages_page(conversation_id, None, HISTORY_PAGE_SIZE)
-                            .map_err(core)?;
-                        (page.messages, page.has_more)
-                    }
+                let messages = if bounded_history {
+                    client.messages_since_bounded(
+                        conversation_id,
+                        anchor,
+                        peppy_client_core::MAX_HISTORY_PAGE,
+                    )
+                } else {
+                    client.messages_since(conversation_id, anchor).map(Some)
+                };
+                match messages {
+                    Ok(messages) => messages.map(|messages| (messages, has_more)),
+                    Err(CoreError::InvalidRequest("history anchor")) => None,
                     Err(err) => return Err(core(err)),
                 }
             }
-            Err(CoreError::InvalidRequest("history anchor")) => {
-                let page = client
-                    .messages_page(conversation_id, None, HISTORY_PAGE_SIZE)
-                    .map_err(core)?;
-                (page.messages, page.has_more)
-            }
+            Err(CoreError::InvalidRequest("history anchor")) => None,
             Err(err) => return Err(core(err)),
         },
+        None => None,
+    };
+    let (history, has_more) = match anchored {
+        Some(history) => history,
         None => {
             let page = client
                 .messages_page(conversation_id, None, HISTORY_PAGE_SIZE)
@@ -1548,17 +1554,13 @@ fn populate_active_network_messages(
     conversation_id: ConversationId,
     view: &mut dto::ConversationView,
 ) -> Result<(), Failure> {
-    let page_size =
-        u32::try_from(HISTORY_PAGE_SIZE + 1).map_err(|_| core(CoreError::Database))?;
-    let mut page = dto::networks::network_message_page(
-        client,
-        &conversation_id.to_string(),
-        None,
-        page_size,
-    )
-    .map_err(core)?;
+    let page_size = u32::try_from(HISTORY_PAGE_SIZE + 1).map_err(|_| core(CoreError::Database))?;
+    let mut page =
+        dto::networks::network_message_page(client, &conversation_id.to_string(), None, page_size)
+            .map_err(core)?;
     let has_more = page.len() > HISTORY_PAGE_SIZE;
     page.truncate(HISTORY_PAGE_SIZE);
+    page.reverse();
     view.messages = page;
     view.has_older_messages = Some(has_more);
     Ok(())
@@ -3051,12 +3053,12 @@ mod tests {
 
     #[test]
     fn conversation_only_snapshot_projects_single_thread_parity_redirects_and_not_found() {
+        use peppy_client_core::NetworkSeed;
         use peppy_client_core::NotificationCapture;
         use peppy_client_core::networks::payload::{
             NetworkAccountStatus, NetworkConversation, NetworkConversationKind, NetworkDirection,
             NetworkMessage, NetworkPlaceholder, network_conversation_id, network_message_id,
         };
-        use peppy_client_core::NetworkSeed;
 
         let root = tempfile::tempdir().unwrap();
         let vault = VaultId::new();
@@ -3095,9 +3097,7 @@ mod tests {
             })
             .unwrap()
             .conversation_id;
-        client
-            .set_conversation_pinned(carrier_a, true)
-            .unwrap();
+        client.set_conversation_pinned(carrier_a, true).unwrap();
         let reply_draft = client.create_compose_draft(Some(carrier_a)).unwrap();
         client
             .save_compose_draft(
@@ -3143,25 +3143,32 @@ mod tests {
             let mut seed =
                 NetworkSeed::register(client, connector, vec!["whatsapp".into()]).unwrap();
             seed.conversation(net_conv.clone()).unwrap();
-            seed.message(NetworkMessage {
-                message_id: network_message_id("whatsapp", "acct-1", "chat-conv-only", "m1"),
-                conversation_id: net_conv.conversation_id,
-                conversation_ref: net_conv.remote_ref.clone(),
-                network: "whatsapp".into(),
-                account_id: "acct-1".into(),
-                remote_id: "m1".into(),
-                request_id: None,
-                direction: NetworkDirection::Incoming,
-                sender_ref: "alice".into(),
-                sender_name: Some("Alice WA".into()),
-                body: "hello over network".into(),
-                reply_to_remote_id: None,
-                sent_at_ms: 50,
-                attachments: Vec::new(),
-                placeholder: NetworkPlaceholder::None,
-                imported: false,
-            })
-            .unwrap();
+            for index in 1..=3 {
+                seed.message(NetworkMessage {
+                    message_id: network_message_id(
+                        "whatsapp",
+                        "acct-1",
+                        "chat-conv-only",
+                        &format!("m{index}"),
+                    ),
+                    conversation_id: net_conv.conversation_id,
+                    conversation_ref: net_conv.remote_ref.clone(),
+                    network: "whatsapp".into(),
+                    account_id: "acct-1".into(),
+                    remote_id: format!("m{index}"),
+                    request_id: None,
+                    direction: NetworkDirection::Incoming,
+                    sender_ref: "alice".into(),
+                    sender_name: Some("Alice WA".into()),
+                    body: format!("network-{index}"),
+                    reply_to_remote_id: None,
+                    sent_at_ms: 50 + index,
+                    attachments: Vec::new(),
+                    placeholder: NetworkPlaceholder::None,
+                    imported: false,
+                })
+                .unwrap();
+            }
         }
         {
             let db = rusqlite::Connection::open(root.path().join("client.db")).unwrap();
@@ -3200,7 +3207,10 @@ mod tests {
         // Check `is_network_conversation` O(1) helper directly.
         assert!(is_network_conversation(client, &net_conv.conversation_id.to_string()).unwrap());
         assert!(!is_network_conversation(client, &carrier_a.to_string()).unwrap());
-        assert!(!is_network_conversation(client, &standalone_draft.conversation_id.to_string()).unwrap());
+        assert!(
+            !is_network_conversation(client, &standalone_draft.conversation_id.to_string())
+                .unwrap()
+        );
         assert!(!is_network_conversation(client, "not-a-uuid").unwrap());
 
         // Reject invalid `conversationOnly` types and missing/invalid `conversationId` when `conversationOnly: true`.
@@ -3242,6 +3252,15 @@ mod tests {
                 .find(|row| row["id"] == target_id.to_string())
                 .unwrap();
             assert_eq!(&single_rows[0], expected_row);
+            if target_id == net_conv.conversation_id {
+                let bodies: Vec<_> = single_rows[0]["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|message| message["body"].as_str().unwrap())
+                    .collect();
+                assert_eq!(bodies, ["network-1", "network-2", "network-3"]);
+            }
             assert_eq!(single["activeConversationId"], full["activeConversationId"]);
             assert_eq!(single["draft"], full["draft"]);
             assert_eq!(single["encryption"], full["encryption"]);
@@ -3291,7 +3310,10 @@ mod tests {
                 &json!({"command":"snapshot","args":{"conversationId":from,"conversationOnly":true}}).to_string(),
             ));
             assert_eq!(redirected["conversations"].as_array().unwrap().len(), 1);
-            assert_eq!(redirected["conversations"][0]["id"], expected_to.to_string());
+            assert_eq!(
+                redirected["conversations"][0]["id"],
+                expected_to.to_string()
+            );
             assert_eq!(redirected["activeConversationId"], expected_to.to_string());
             assert_eq!(
                 redirected["requestedRedirect"],
@@ -3326,7 +3348,7 @@ mod tests {
             &json!({"command":"unlock","args":{"profile":profile,"header":header,"passphrase":"passphrase"}}).to_string(),
         ));
 
-        let client = core.client().unwrap();
+        let client = core.client().unwrap().clone();
         let conversation = client
             .capture_incoming(IncomingSms {
                 conversation_id: None,
@@ -3351,17 +3373,19 @@ mod tests {
         let stale_anchor = MessageId::new();
 
         for conversation_only in [false, true] {
-            let snapshot = value(&core.dispatch(
-                &json!({
-                    "command": "snapshot",
-                    "args": {
-                        "conversationId": conversation,
-                        "historyFromMessageId": stale_anchor,
-                        "conversationOnly": conversation_only,
-                    }
-                })
-                .to_string(),
-            ));
+            let snapshot = value(
+                &core.dispatch(
+                    &json!({
+                        "command": "snapshot",
+                        "args": {
+                            "conversationId": conversation,
+                            "historyFromMessageId": stale_anchor,
+                            "conversationOnly": conversation_only,
+                        }
+                    })
+                    .to_string(),
+                ),
+            );
             let row = snapshot["conversations"]
                 .as_array()
                 .unwrap()
@@ -3373,5 +3397,41 @@ mod tests {
             assert_eq!(row["hasOlderMessages"], true);
             assert_eq!(messages.last().unwrap()["body"], "msg-54");
         }
+
+        let original = client.messages(conversation).unwrap();
+        let anchor = original[10].payload.record.message_id;
+        let mut scoped = |anchor: MessageId| {
+            value(
+                &core.dispatch(
+                    &json!({"command":"snapshot","args":{"conversationId":conversation,
+                "historyFromMessageId":anchor,"conversationOnly":true}})
+                    .to_string(),
+                ),
+            )
+        };
+        let within_cap = scoped(anchor);
+        let row = &within_cap["conversations"][0];
+        assert_eq!(row["messages"][0]["id"], anchor.to_string());
+        assert_eq!(row["hasOlderMessages"], true);
+
+        for index in 55..=peppy_client_core::MAX_HISTORY_PAGE {
+            client
+                .capture_incoming(IncomingSms {
+                    conversation_id: Some(conversation),
+                    sender_address: "+15555550333".into(),
+                    body: format!("msg-{index}"),
+                    provider_message_id: Some(format!("anchor-fallback-{index}")),
+                    imported: false,
+                })
+                .unwrap();
+        }
+        let over_cap = scoped(original[0].payload.record.message_id);
+        let row = &over_cap["conversations"][0];
+        assert_eq!(row["messages"].as_array().unwrap().len(), HISTORY_PAGE_SIZE);
+        assert_eq!(row["hasOlderMessages"], true);
+        assert_eq!(
+            row["messages"].as_array().unwrap().last().unwrap()["body"],
+            format!("msg-{}", peppy_client_core::MAX_HISTORY_PAGE)
+        );
     }
 }

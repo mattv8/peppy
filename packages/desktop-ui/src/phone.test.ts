@@ -15,27 +15,26 @@ vi.mock("libphonenumber-js/min", async (importOriginal) => {
   };
 });
 
-import {
-  canonicalRecipientAddress,
-  formatPhoneInput,
-  formatPhoneNumber,
-  isValidPhoneNumber,
-  normalizePhoneNumber,
-} from "./phone";
+type PhoneModule = typeof import("./phone");
 
-beforeEach(() => {
+// The formatted-number cache is module-level; a fresh module per test keeps each test's cache state its own.
+let phone: PhoneModule;
+
+beforeEach(async () => {
+  vi.resetModules();
   parseSpy.mockClear();
+  phone = await import("./phone");
 });
 
 describe("normalizePhoneNumber", () => {
   it("canonicalizes equivalent valid US numbers", () => {
-    expect(normalizePhoneNumber("2025550123")).toBe("+12025550123");
-    expect(normalizePhoneNumber("1 (202) 555-0123")).toBe("+12025550123");
-    expect(normalizePhoneNumber("+1 202.555.0123")).toBe("+12025550123");
+    expect(phone.normalizePhoneNumber("2025550123")).toBe("+12025550123");
+    expect(phone.normalizePhoneNumber("1 (202) 555-0123")).toBe("+12025550123");
+    expect(phone.normalizePhoneNumber("+1 202.555.0123")).toBe("+12025550123");
   });
 
   it("accepts explicit international numbers", () => {
-    expect(normalizePhoneNumber("+44 20 7946 0018")).toBe("+442079460018");
+    expect(phone.normalizePhoneNumber("+44 20 7946 0018")).toBe("+442079460018");
   });
 
   it("rejects incomplete, malformed, and extension-bearing values", () => {
@@ -49,51 +48,55 @@ describe("normalizePhoneNumber", () => {
       "2025550123 ext 4",
       "+1+2025550123",
     ]) {
-      expect(normalizePhoneNumber(value)).toBeNull();
-      expect(isValidPhoneNumber(value)).toBe(false);
+      expect(phone.normalizePhoneNumber(value)).toBeNull();
+      expect(phone.isValidPhoneNumber(value)).toBe(false);
     }
   });
 });
 
 describe("formatPhoneNumber", () => {
   it("uses US national format and explicit international format", () => {
-    expect(formatPhoneNumber("+12025550123")).toBe("(202) 555-0123");
-    expect(formatPhoneNumber("2025550123")).toBe("(202) 555-0123");
-    expect(formatPhoneNumber("+442079460018")).toBe("+44 20 7946 0018");
+    expect(phone.formatPhoneNumber("+12025550123")).toBe("(202) 555-0123");
+    expect(phone.formatPhoneNumber("2025550123")).toBe("(202) 555-0123");
+    expect(phone.formatPhoneNumber("+442079460018")).toBe("+44 20 7946 0018");
   });
 
   it("leaves invalid values and names unchanged", () => {
-    expect(formatPhoneNumber("Aurora")).toBe("Aurora");
-    expect(formatPhoneNumber("555")).toBe("555");
-    expect(formatPhoneNumber("2025550123 ext 4")).toBe("2025550123 ext 4");
+    expect(phone.formatPhoneNumber("Aurora")).toBe("Aurora");
+    expect(phone.formatPhoneNumber("555")).toBe("555");
+    expect(phone.formatPhoneNumber("2025550123 ext 4")).toBe("2025550123 ext 4");
+  });
+
+  it("passes non-phone text through unchanged", () => {
+    expect(phone.formatPhoneNumber("Aurora")).toBe("Aurora");
   });
 
   it("returns the same output from the cache as from a fresh parse", () => {
     for (const value of ["+12025550123", "2025550123", "+442079460018", "Aurora", "555", "2025550123 ext 4"]) {
-      const first = formatPhoneNumber(value);
-      expect(formatPhoneNumber(value)).toBe(first);
+      const first = phone.formatPhoneNumber(value);
+      expect(phone.formatPhoneNumber(value)).toBe(first);
     }
-    expect(formatPhoneNumber("+12025550123")).toBe("(202) 555-0123");
+    expect(phone.formatPhoneNumber("+12025550123")).toBe("(202) 555-0123");
   });
 
   it("parses an uncached valid or short-code number at most once", () => {
-    expect(formatPhoneNumber("+12025550198")).toBe("(202) 555-0198");
+    expect(phone.formatPhoneNumber("+12025550198")).toBe("(202) 555-0198");
     expect(parseSpy).toHaveBeenCalledTimes(1);
 
     parseSpy.mockClear();
-    expect(formatPhoneNumber("+442079460991")).toBe("+44 20 7946 0991");
+    expect(phone.formatPhoneNumber("+442079460991")).toBe("+44 20 7946 0991");
     expect(parseSpy).toHaveBeenCalledTimes(1);
 
     parseSpy.mockClear();
-    expect(formatPhoneNumber("28432")).toBe("28432");
+    expect(phone.formatPhoneNumber("28432")).toBe("28432");
     expect(parseSpy).toHaveBeenCalledTimes(1);
 
     parseSpy.mockClear();
-    expect(formatPhoneNumber("28432")).toBe("28432");
+    expect(phone.formatPhoneNumber("28432")).toBe("28432");
     expect(parseSpy).not.toHaveBeenCalled();
   });
 
-  it("formats 1,000 distinct numbers twice without cache thrash or eviction at 500 entries", () => {
+  it("serves a second pass over 1,000 distinct numbers from the cache", () => {
     const entries: Array<{ input: string; expected: string }> = [];
     for (let index = 0; index < 900; index += 1) {
       const suffix = String(1000 + index);
@@ -112,19 +115,19 @@ describe("formatPhoneNumber", () => {
     const shortCodes = ["28432", "72465", "  555  "];
 
     for (const entry of entries) {
-      expect(formatPhoneNumber(entry.input)).toBe(entry.expected);
+      expect(phone.formatPhoneNumber(entry.input)).toBe(entry.expected);
     }
     for (const code of shortCodes) {
-      expect(formatPhoneNumber(code)).toBe(code);
+      expect(phone.formatPhoneNumber(code)).toBe(code);
     }
 
     parseSpy.mockClear();
 
     for (const entry of entries) {
-      expect(formatPhoneNumber(entry.input)).toBe(entry.expected);
+      expect(phone.formatPhoneNumber(entry.input)).toBe(entry.expected);
     }
     for (const code of shortCodes) {
-      expect(formatPhoneNumber(code)).toBe(code);
+      expect(phone.formatPhoneNumber(code)).toBe(code);
     }
     expect(parseSpy).not.toHaveBeenCalled();
   });
@@ -137,70 +140,69 @@ describe("formatPhoneNumber", () => {
     };
 
     for (let index = 0; index < 4096; index += 1) {
-      formatPhoneNumber(numberForIndex(index));
+      phone.formatPhoneNumber(numberForIndex(index));
     }
 
     parseSpy.mockClear();
     // Touch index 0 so it becomes most-recently-used; index 1 is now least-recently-used.
-    expect(formatPhoneNumber(numberForIndex(0))).toBe("(201) 555-1000");
+    expect(phone.formatPhoneNumber(numberForIndex(0))).toBe("(201) 555-1000");
     expect(parseSpy).not.toHaveBeenCalled();
 
     // Insert index 4096 to trigger eviction of one entry (index 1).
-    expect(formatPhoneNumber(numberForIndex(4096))).toBe("(205) 555-1096");
+    expect(phone.formatPhoneNumber(numberForIndex(4096))).toBe("(205) 555-1096");
     expect(parseSpy).toHaveBeenCalledTimes(1);
 
     parseSpy.mockClear();
     // Index 0 was promoted and must still be cached.
-    expect(formatPhoneNumber(numberForIndex(0))).toBe("(201) 555-1000");
+    expect(phone.formatPhoneNumber(numberForIndex(0))).toBe("(201) 555-1000");
     expect(parseSpy).not.toHaveBeenCalled();
 
     // Index 1 was evicted as LRU and must re-parse cleanly with identical output.
-    expect(formatPhoneNumber(numberForIndex(1))).toBe("(201) 555-1001");
+    expect(phone.formatPhoneNumber(numberForIndex(1))).toBe("(201) 555-1001");
     expect(parseSpy).toHaveBeenCalledTimes(1);
-    expect(formatPhoneNumber("Aurora")).toBe("Aurora");
   });
 });
 
 describe("canonicalRecipientAddress", () => {
   it("canonicalizes valid numbers and keeps other addresses trimmed", () => {
-    expect(canonicalRecipientAddress("1 (202) 555-0123")).toBe("+12025550123");
-    expect(canonicalRecipientAddress("  +44 20 7946 0018 ")).toBe("+442079460018");
-    expect(canonicalRecipientAddress("  28432  ")).toBe("28432");
-    expect(canonicalRecipientAddress("   ")).toBe("");
+    expect(phone.canonicalRecipientAddress("1 (202) 555-0123")).toBe("+12025550123");
+    expect(phone.canonicalRecipientAddress("  +44 20 7946 0018 ")).toBe("+442079460018");
+    expect(phone.canonicalRecipientAddress("  28432  ")).toBe("28432");
+    expect(phone.canonicalRecipientAddress("   ")).toBe("");
   });
 });
 
 describe("formatPhoneInput", () => {
   it("formats a US number as it is typed", () => {
-    expect(formatPhoneInput("2")).toBe("2");
-    expect(formatPhoneInput("202")).toBe("(202)");
-    expect(formatPhoneInput("2025")).toBe("(202) 5");
-    expect(formatPhoneInput("2025550123")).toBe("(202) 555-0123");
+    expect(phone.formatPhoneInput("2")).toBe("2");
+    expect(phone.formatPhoneInput("202")).toBe("(202)");
+    expect(phone.formatPhoneInput("2025")).toBe("(202) 5");
+    expect(phone.formatPhoneInput("2025550123")).toBe("(202) 555-0123");
   });
 
   it("preserves invalid or multi-recipient input for correction", () => {
-    expect(formatPhoneInput("202abc")).toBe("202abc");
-    expect(formatPhoneInput("2025550123, 3035550123")).toBe(
+    expect(phone.formatPhoneInput("202abc")).toBe("202abc");
+    expect(phone.formatPhoneInput("2025550123, 3035550123")).toBe(
       "2025550123, 3035550123",
     );
-    expect(formatPhoneInput("2025550123 ext 4")).toBe("2025550123 ext 4");
+    expect(phone.formatPhoneInput("2025550123 ext 4")).toBe("2025550123 ext 4");
   });
 
   it("preserves a whitespace boundary after a complete number", () => {
-    expect(formatPhoneInput("2025550100 2025550101")).toBe(
+    expect(phone.formatPhoneInput("2025550100 2025550101")).toBe(
       "2025550100 2025550101",
     );
-    expect(formatPhoneInput("(202) 555-0100 2025550101")).toBe(
+    expect(phone.formatPhoneInput("(202) 555-0100 2025550101")).toBe(
       "(202) 555-0100 2025550101",
     );
   });
 
   it("preserves overlong input instead of truncating it", () => {
-    expect(formatPhoneInput("2025550100123456")).toBe("2025550100123456");
+    expect(phone.formatPhoneInput("2025550100123456")).toBe("2025550100123456");
   });
 
   it("continues formatting one spaced valid number", () => {
-    expect(formatPhoneInput("202 555 0100")).toBe("(202) 555-0100");
-    expect(formatPhoneInput("+44 20 7946 0018")).toBe("+44 20 7946 0018");
+    expect(phone.formatPhoneInput("202 555 0100")).toBe("(202) 555-0100");
+    expect(phone.formatPhoneInput("+44 20 7946 0018")).toBe("+44 20 7946 0018");
   });
 });

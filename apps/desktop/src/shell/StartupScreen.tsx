@@ -18,8 +18,6 @@ const labels: Record<LaunchPhase, string> = {
 };
 const phaseTitle = (variant: "main" | "composer", phase: LaunchPhase): string =>
   variant === "composer" && (phase === "loading" || phase === "ready") ? "Loading conversation…" : titles[phase];
-const phaseLabel = (variant: "main" | "composer", phase: LaunchPhase): string =>
-  variant === "composer" && (phase === "loading" || phase === "ready") ? "Loading conversation" : labels[phase];
 const numberFormat = new Intl.NumberFormat();
 const formatUpdateCount = (completed: number, total: number) =>
   `${numberFormat.format(completed)} of ${numberFormat.format(total)}`;
@@ -87,10 +85,10 @@ export function StartupScreen({ variant, progress, error }: StartupScreenProps) 
       {(updating || isSlow) && <p id="startup-detail">{updating ? "This happens once after an update." : "This is taking longer than usual. Peppy is still working."}</p>}
       {variant === "main" && isSlow && !updating && phase !== "ready" && Boolean(progress?.steps.length) && <ul id="startup-steps">
         {progress!.steps.map((step, index) => <li id={`startup-step-${step.phase}`} key={index} className="startup-step-completed">
-          <Check size={14} strokeWidth={1.75} aria-hidden />{phaseLabel(variant, step.phase)}<span>{formatDuration(step.durationMs)}</span>
+          <Check size={14} strokeWidth={1.75} aria-hidden />{labels[step.phase]}<span>{formatDuration(step.durationMs)}</span>
         </li>)}
         {!progress!.steps.some(step => step.phase === phase) && <li id={`startup-step-${phase}`} aria-current="step" className="startup-step-current">
-          <Loader2 size={14} strokeWidth={1.75} className="busy-indicator-icon" aria-hidden />{phaseLabel(variant, phase)}<span>{formatDuration(Math.max(0, elapsed - completedDuration))}</span>
+          <Loader2 size={14} strokeWidth={1.75} className="busy-indicator-icon" aria-hidden />{labels[phase]}<span>{formatDuration(Math.max(0, elapsed - completedDuration))}</span>
         </li>}
       </ul>}
     </div>}

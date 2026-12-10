@@ -309,6 +309,8 @@ const subscribeEvent = (event: string, listener: (payload: unknown) => void, onR
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let retryDelay = 1000;
   let retried = false;
+  let resolveReady: () => void = () => undefined;
+  const ready = new Promise<void>((resolve) => { resolveReady = resolve; });
   const maxRetryDelay = 30_000;
   const register = () => {
     void import("@tauri-apps/api/event")
@@ -325,10 +327,11 @@ const subscribeEvent = (event: string, listener: (payload: unknown) => void, onR
         retried = true;
         retryTimer = setTimeout(register, retryDelay);
         retryDelay = Math.min(retryDelay * 2, maxRetryDelay);
-      }).catch(() => {});
+      }).finally(resolveReady).catch(() => {});
   };
   register();
-  return () => { disposed = true; clearTimeout(retryTimer); unlisten?.(); };
+  const stop = () => { disposed = true; clearTimeout(retryTimer); unlisten?.(); };
+  return Object.assign(stop, { ready });
 };
 type WindowSubscription = (() => void) & { ready: Promise<void> };
 const subscribeWindowEvent = (event: string, listener: (payload: unknown) => void): WindowSubscription => {

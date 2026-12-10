@@ -102,6 +102,13 @@ enum SnapshotScope<'a> {
     },
 }
 
+#[derive(Clone, Copy)]
+struct ProjectionMode {
+    metadata_only: bool,
+    bounded_history: bool,
+    cached_media_only: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VaultSummary {
     pub epoch: u32,
@@ -696,25 +703,13 @@ impl BoundedCache {
         }
     }
 
-    fn touch(&mut self, id: &AttachmentId) {
-        if self.insertion_order.back() != Some(id) {
-            if let Some(pos) = self.insertion_order.iter().position(|cached| cached == id) {
-                self.insertion_order.remove(pos);
-            }
-            self.insertion_order.push_back(*id);
-        }
-    }
-
-    fn get(&mut self, id: &AttachmentId) -> Option<Option<String>> {
-        let value = self.entries.get(id).cloned()?;
-        self.touch(id);
-        Some(value)
+    fn get(&self, id: &AttachmentId) -> Option<Option<String>> {
+        self.entries.get(id).cloned()
     }
 
     fn insert(&mut self, id: AttachmentId, value: Option<String>) {
         self.retry_after.remove(&id);
         if self.entries.insert(id, value).is_some() {
-            self.touch(&id);
             return;
         }
         if self.entries.len() > self.capacity {
@@ -775,11 +770,12 @@ enum PreviewSlot {
 pub struct DeferredHydration {
     pub hydrated: usize,
     pub eligible_remain: bool,
+    pub deferred_staging: bool,
 }
 
 impl DeferredHydration {
     pub fn should_notify(self) -> bool {
-        self.hydrated > 0 && self.eligible_remain
+        self.deferred_staging || (self.hydrated > 0 && self.eligible_remain)
     }
 }
 
@@ -795,7 +791,7 @@ impl DeferredFollowUp {
     }
 
     fn schedule(&self, hydration: DeferredHydration) -> bool {
-        if !hydration.eligible_remain {
+        if !hydration.eligible_remain && !hydration.deferred_staging {
             self.reset();
             return false;
         }
@@ -1899,7 +1895,7 @@ impl Session {
                     self.previews
                         .lock()
                         .ok()
-                        .and_then(|mut cache| cache.get(id))
+                        .and_then(|cache| cache.get(id))
                         .flatten()
                 });
                 let mut view = dto::attachment_view(&info, errors.get(id).cloned(), preview);
@@ -3728,8 +3724,12 @@ impl Session {
             head,
             origin,
             notification_preferences,
-            metadata_only,
             SnapshotScope::All(requested),
+            ProjectionMode {
+                metadata_only,
+                bounded_history: false,
+                cached_media_only: false,
+            },
         )
     }
 
@@ -3737,6 +3737,7 @@ impl Session {
         &self,
         conversation_id: ConversationId,
         history_from_message_id: Option<&str>,
+        bounded_history: bool,
     ) -> BridgeResult<(Vec<Message>, bool)> {
         if let Some(anchor) = history_from_message_id {
             let anchor = MessageId::from_str(anchor)
@@ -3746,12 +3747,23 @@ impl Session {
                 .messages_page(conversation_id, Some(anchor), 1)
                 .and_then(|older| {
                     let has_more = !older.messages.is_empty();
-                    self.client
-                        .messages_since(conversation_id, anchor)
-                        .map(|messages| (messages, has_more))
+                    if bounded_history {
+                        self.client
+                            .messages_since_bounded(
+                                conversation_id,
+                                anchor,
+                                peppy_client_core::MAX_HISTORY_PAGE,
+                            )
+                            .map(|messages| messages.map(|messages| (messages, has_more)))
+                    } else {
+                        self.client
+                            .messages_since(conversation_id, anchor)
+                            .map(|messages| Some((messages, has_more)))
+                    }
                 });
             match anchored {
-                Ok(result) => return Ok(result),
+                Ok(Some(result)) => return Ok(result),
+                Ok(None) => {}
                 Err(peppy_client_core::Error::InvalidRequest("history anchor")) => {}
                 Err(error) => return Err(core_error(error)),
             }
@@ -3762,11 +3774,13 @@ impl Session {
             .map_err(core_error)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_carrier_row(
         &self,
         row: &peppy_client_core::ConversationProjectionRow,
         draft: Option<(&peppy_client_core::ComposeDraft, bool)>,
         active_history: Option<Option<&str>>,
+        bounded_history: bool,
         reaction_gateways: &[GatewayView],
         hydration_state: (&mut usize, &mut DeferredHydration),
         tie_index: usize,
@@ -3795,8 +3809,11 @@ impl Session {
             .unwrap_or_default();
         let (message_views, has_older_messages) = match active_history {
             Some(history_anchor) => {
-                let (messages, has_more) = self
-                    .load_active_carrier_messages(conversation.conversation_id, history_anchor)?;
+                let (messages, has_more) = self.load_active_carrier_messages(
+                    conversation.conversation_id,
+                    history_anchor,
+                    bounded_history,
+                )?;
                 let eligible = snapshot_preview_ids(&messages);
                 (
                     self.message_views(messages, budget, hydration, Some(&eligible))?,
@@ -3805,7 +3822,8 @@ impl Session {
             }
             None => (Vec::new(), None),
         };
-        let (rcs_encryption, rcs_history_gap) = rcs_conversation_flags(Ok(row.rcs_metadata.clone()));
+        let (rcs_encryption, rcs_history_gap) =
+            rcs_conversation_flags(Ok(row.rcs_metadata.clone()));
         let reactions = peppy_desktop_api::reactions::conversation_reactions(
             conversation,
             reaction_gateways,
@@ -3816,8 +3834,10 @@ impl Session {
                 .map_err(core_error)?;
         if let Some(group) = &mut group {
             group.can_change_members = group.can_change_members
-                && self
-                    .group_member_owner_available(conversation.conversation_id, reaction_gateways)?;
+                && self.group_member_owner_available(
+                    conversation.conversation_id,
+                    reaction_gateways,
+                )?;
         }
         Ok(EstablishedRow {
             pinned: conversation.pinned,
@@ -3856,9 +3876,14 @@ impl Session {
         mut head: Head,
         origin: Option<String>,
         notification_preferences: NotificationPreferences,
-        metadata_only: bool,
         scope: SnapshotScope<'_>,
+        mode: ProjectionMode,
     ) -> BridgeResult<(Snapshot, DeferredHydration)> {
+        let ProjectionMode {
+            metadata_only,
+            bounded_history,
+            cached_media_only,
+        } = mode;
         let mut requested = match scope {
             SnapshotScope::All(requested) => requested,
             SnapshotScope::Conversation { requested, .. } => Some(requested),
@@ -3909,7 +3934,14 @@ impl Session {
             }
         }
         let (reaction_gateways, _) = self.gateways();
-        let (mut budget, mut hydration) = (MAX_PREVIEWS_PER_SNAPSHOT, DeferredHydration::default());
+        let (mut budget, mut hydration) = (
+            if cached_media_only {
+                0
+            } else {
+                MAX_PREVIEWS_PER_SNAPSHOT
+            },
+            DeferredHydration::default(),
+        );
         let (
             views,
             active,
@@ -3999,6 +4031,7 @@ impl Session {
                         row,
                         active_draft.as_ref().map(|(d, is_new)| (d, *is_new)),
                         active_history,
+                        bounded_history,
                         &reaction_gateways,
                         (&mut budget, &mut hydration),
                         0,
@@ -4054,7 +4087,12 @@ impl Session {
                         addresses.push((recipient.clone(), source.clone()));
                     }
                 }
-                let contacts = crate::contacts::snapshot_contacts_resolution_only(self, &addresses);
+                let contacts = crate::contacts::snapshot_contacts_resolution_only(
+                    self,
+                    &addresses,
+                    cached_media_only,
+                );
+                hydration.deferred_staging |= contacts.deferred_avatar;
                 let empty_notifications = peppy_client_core::NotificationSnapshot {
                     notifications: Vec::new(),
                     app_filters: Vec::new(),
@@ -4084,11 +4122,7 @@ impl Session {
                 };
                 let network_with_ids: Vec<(ConversationId, ConversationView)> = network
                     .into_iter()
-                    .filter_map(|view| {
-                        ConversationId::from_str(&view.id)
-                            .ok()
-                            .map(|id| (id, view))
-                    })
+                    .filter_map(|view| ConversationId::from_str(&view.id).ok().map(|id| (id, view)))
                     .collect();
                 let network_id_list: Vec<ConversationId> =
                     network_with_ids.iter().map(|(id, _)| *id).collect();
@@ -4164,6 +4198,7 @@ impl Session {
                         row,
                         draft_entry,
                         active_history,
+                        bounded_history,
                         &reaction_gateways,
                         (&mut budget, &mut hydration),
                         tie_index,
@@ -4379,6 +4414,7 @@ impl Session {
             sync_progress: Some(sync_progress),
             rcs_status,
         };
+        hydration.deferred_staging |= cached_media_only && hydration.eligible_remain;
         Ok((snapshot, hydration))
     }
 
@@ -4396,10 +4432,14 @@ impl Session {
             head,
             origin,
             notification_preferences,
-            metadata_only,
             SnapshotScope::Conversation {
                 requested,
                 allow_redirect: true,
+            },
+            ProjectionMode {
+                metadata_only,
+                bounded_history: true,
+                cached_media_only: false,
             },
         )
     }
@@ -4417,10 +4457,38 @@ impl Session {
             head,
             origin,
             notification_preferences,
-            false,
             SnapshotScope::Conversation {
                 requested,
                 allow_redirect: false,
+            },
+            ProjectionMode {
+                metadata_only: false,
+                bounded_history: false,
+                cached_media_only: false,
+            },
+        )
+    }
+
+    pub(crate) fn snapshot_scoped_for_staging(
+        &self,
+        requested: &str,
+        head: Head,
+        origin: Option<String>,
+        notification_preferences: NotificationPreferences,
+    ) -> BridgeResult<(Snapshot, DeferredHydration)> {
+        self.snapshot_projected(
+            None,
+            head,
+            origin,
+            notification_preferences,
+            SnapshotScope::Conversation {
+                requested,
+                allow_redirect: false,
+            },
+            ProjectionMode {
+                metadata_only: false,
+                bounded_history: false,
+                cached_media_only: true,
             },
         )
     }
@@ -4437,10 +4505,14 @@ impl Session {
             head,
             origin,
             notification_preferences,
-            true,
             SnapshotScope::Conversation {
                 requested,
                 allow_redirect: false,
+            },
+            ProjectionMode {
+                metadata_only: true,
+                bounded_history: false,
+                cached_media_only: false,
             },
         )
     }
@@ -5944,14 +6016,17 @@ mod tests {
         let no_progress = DeferredHydration {
             hydrated: 0,
             eligible_remain: true,
+            deferred_staging: false,
         };
         let progress = DeferredHydration {
             hydrated: 1,
             eligible_remain: true,
+            deferred_staging: false,
         };
         let complete = DeferredHydration {
             hydrated: 1,
             eligible_remain: false,
+            deferred_staging: false,
         };
 
         assert!(!follow_up.schedule(no_progress));
@@ -6256,7 +6331,7 @@ mod activity_order_tests {
     }
 
     #[test]
-    fn bounded_cache_evicts_least_recently_used_and_avatar_capacity_is_2048() {
+    fn bounded_cache_evicts_oldest_inserted_entry_and_avatar_capacity_is_2048() {
         assert_eq!(MAX_AVATAR_CACHE, 2048);
         let mut cache = BoundedCache::new(3);
         let a = AttachmentId::new();
@@ -6268,13 +6343,31 @@ mod activity_order_tests {
         cache.insert(b, Some("b".into()));
         cache.insert(c, Some("c".into()));
 
-        // Accessing `a` promotes it to most-recently-used so `b` becomes least-recently-used.
+        // Reading `a` does not protect it: it is still the oldest inserted entry.
         assert_eq!(cache.get(&a), Some(Some("a".into())));
         cache.insert(d, Some("d".into()));
 
-        assert_eq!(cache.get(&a), Some(Some("a".into())));
-        assert_eq!(cache.get(&b), None);
+        assert_eq!(cache.get(&a), None);
+        assert_eq!(cache.get(&b), Some(Some("b".into())));
         assert_eq!(cache.get(&c), Some(Some("c".into())));
         assert_eq!(cache.get(&d), Some(Some("d".into())));
+    }
+
+    #[test]
+    fn bounded_cache_reinsert_replaces_value_without_moving_entry() {
+        let mut cache = BoundedCache::new(2);
+        let a = AttachmentId::new();
+        let b = AttachmentId::new();
+        let c = AttachmentId::new();
+
+        cache.insert(a, Some("a".into()));
+        cache.insert(b, Some("b".into()));
+        cache.insert(a, Some("a-replaced".into()));
+        assert_eq!(cache.get(&a), Some(Some("a-replaced".into())));
+        cache.insert(c, Some("c".into()));
+
+        assert_eq!(cache.get(&a), None);
+        assert_eq!(cache.get(&b), Some(Some("b".into())));
+        assert_eq!(cache.get(&c), Some(Some("c".into())));
     }
 }

@@ -386,7 +386,7 @@ fn snapshot_lists_network_conversations_with_their_source_and_loads_only_the_act
             .dispatch(&json!({"command":"snapshot","args":{"conversationId":network}}).to_string()),
     );
     let net = conversation_named(&active, &network);
-    assert_eq!(bodies(&net["messages"]), vec!["newer body", "older body"]);
+    assert_eq!(bodies(&net["messages"]), vec!["older body", "newer body"]);
     assert_eq!(net["messages"][0]["network"], "whatsapp");
     assert_eq!(net["hasOlderMessages"], false);
     assert!(net["messages"][0].get("source").is_none());

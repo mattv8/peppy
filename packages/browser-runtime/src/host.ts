@@ -58,7 +58,7 @@ function catchingUp(progress: SchedulerSyncProgress | undefined, replayPageInFli
 export type RpcError = { code: string; message: string; conversationId?: string; currentRevision?: string; draftId?: string; submittedRevision?: string };
 export type RpcResponse = { id: number; ok: true; value: unknown } | { id: number; ok: false; error: RpcError };
 export type RpcRequest = { id: number; command: string; args: Record<string, unknown> };
-export type BrowserDispatchContext = { sessionScopeId?: string };
+export type BrowserDispatchContext = { sessionScopeId?: string; onContactEditExpiry?: (expiry: number) => void };
 export type WorkerMessage = RpcRequest | { event: "changed" } | { event: "ready"; version: 1 } | { event: "stopped"; reason: string } | { event: "banner"; candidate: Record<string, unknown> } | { event: "typing"; signal: TypingSignal };
 
 export interface BrowserPort {
@@ -169,6 +169,7 @@ export interface BrowserNetwork {
   mcpApproveAuthorization(id: string, scopes: McpScope[]): Promise<McpAuthorizationDecision>;
   mcpDenyAuthorization(id: string): Promise<McpAuthorizationDecision>;
   subscribeChanges?(listener: () => void): () => void;
+  subscribePollSettled?(listener: () => void): () => void;
   subscribeTyping?(listener: (signal: TypingSignal) => void): () => void;
   sendTyping?(port: BrowserPort, conversationId: string, state: "started" | "stopped"): Promise<void>;
   setTypingSharing?(enabled: boolean): Promise<void>;
@@ -592,6 +593,12 @@ export async function dispatchBrowserRpc(session: HostSession, request: unknown,
   return dispatchValidatedBrowserRpc(session, request, legacySettings, publisher, mediaLeases, syncProgress, context);
 }
 
+function rendererContactSnapshot(contacts: Record<string, unknown>, context?: BrowserDispatchContext): Record<string, unknown> {
+  const { nextContactEditExpiryMs, ...rendererContacts } = contacts;
+  if (Number.isSafeInteger(nextContactEditExpiryMs)) context?.onContactEditExpiry?.(nextContactEditExpiryMs as number);
+  return rendererContacts;
+}
+
 async function dispatchValidatedBrowserRpc(session: HostSession, request: RpcRequest, legacySettings?: LegacyNotificationSettings, publisher?: PublicCopyTransport & { origin: string }, mediaLeases?: MediaLeases, syncProgress?: SchedulerSyncProgress, context?: BrowserDispatchContext): Promise<RpcResponse> {
   const { id, command, args } = request;
   try {
@@ -612,10 +619,11 @@ async function dispatchValidatedBrowserRpc(session: HostSession, request: RpcReq
         ...(conversationOnly ? { conversationOnly: true } : {}),
       });
       if (typeof contacts !== "object" || contacts === null || Array.isArray(contacts)) throw { code: "invalid-request" };
+      const rendererContacts = rendererContactSnapshot(contacts as Record<string, unknown>, context);
       const enriched = metadataOnly
         ? { ...(snapshot as Record<string, unknown>), draft: await addDraftPreviews(session, (snapshot as Record<string, unknown>).draft, { remaining: MAX_PREVIEWS_PER_SNAPSHOT }) }
         : await addVisiblePreviews(session, snapshot as Record<string, unknown>, MAX_PREVIEWS_PER_SNAPSHOT);
-      return { id, ok: true, value: { ...enriched, ...contacts as Record<string, unknown>, ...(syncProgress ? { syncProgress } : {}), ...(context?.sessionScopeId ? { sessionScopeId: context.sessionScopeId } : {}) } };
+      return { id, ok: true, value: { ...enriched, ...rendererContacts, ...(syncProgress ? { syncProgress } : {}), ...(context?.sessionScopeId ? { sessionScopeId: context.sessionScopeId } : {}) } };
     }
     if (command === "load_history" || command === "load_message_window") {
       const page = await session.query(command, args);
@@ -699,6 +707,9 @@ async function dispatchValidatedBrowserRpc(session: HostSession, request: RpcReq
     const value = invocation.mutation
       ? await session.mutate(invocation.coreCommand, invocationArgs)
       : await session.query(invocation.coreCommand, invocationArgs);
+    if (command === "contact_snapshot" && typeof value === "object" && value !== null && !Array.isArray(value)) {
+      return { id, ok: true, value: rendererContactSnapshot(value as Record<string, unknown>, context) };
+    }
     if (DRAFT_SAVE_COMMANDS.has(command)) {
       return { id, ok: true, value: await addDraftPreviews(session, value, { remaining: MAX_PREVIEWS_PER_SNAPSHOT }) };
     }
@@ -1032,6 +1043,9 @@ export class BrowserWorkerHost {
   private starting?: Promise<void>;
   private stopping = false;
   private unsubscribeNetwork?: () => void;
+  private unsubscribePollSettled?: () => void;
+  private contactExpiryTimer?: ReturnType<typeof setTimeout>;
+  private contactExpiryDeadline?: number;
   private unsubscribeTyping?: () => void;
   private presenter?: BannerPresenter;
   private readonly presentationContexts = new Map<BrowserPort, PresentationContext>();
@@ -1097,6 +1111,9 @@ export class BrowserWorkerHost {
   private beginStop(): boolean {
     if (this.stopping) return false;
     this.stopping = true;
+    clearTimeout(this.contactExpiryTimer);
+    this.contactExpiryTimer = undefined;
+    this.contactExpiryDeadline = undefined;
     void this.dependencies.network?.stopTyping?.().catch(() => {});
     this.presenter?.clear();
     this.presentationContexts.clear();
@@ -1108,6 +1125,7 @@ export class BrowserWorkerHost {
     try {
       try { await this.dependencies.network?.stop(); } catch {}
       this.unsubscribeNetwork?.();
+      this.unsubscribePollSettled?.();
       this.unsubscribeTyping?.();
       this.cancelSearchIndex();
       this.owner?.owner.shutdown();
@@ -1147,6 +1165,9 @@ export class BrowserWorkerHost {
         this.dependencies.network?.replayPageInFlight?.(),
       ));
       this.unsubscribeNetwork = this.dependencies.network?.subscribeChanges?.(() => this.changed());
+      this.unsubscribePollSettled = this.dependencies.network?.subscribePollSettled?.(() => {
+        if (this.presenter?.needsRetry) this.drainPresentation();
+      });
       this.unsubscribeTyping = this.dependencies.network?.subscribeTyping?.(signal => {
         if (!this.stopping) for (const port of this.ports) port.postMessage({ event: "typing", signal });
       });
@@ -1157,6 +1178,7 @@ export class BrowserWorkerHost {
         throw error;
       }
       this.unsubscribeNetwork?.();
+      this.unsubscribePollSettled?.();
       this.unsubscribeTyping?.();
       try { await this.dependencies.network?.stop(); } catch {}
       owner.owner.shutdown();
@@ -1329,7 +1351,7 @@ export class BrowserWorkerHost {
     this.dispatchesInFlight += 1;
     try {
       const sessionScopeId = command === "load_state" ? await this.currentSessionScopeId() : undefined;
-      response = await dispatchValidatedBrowserRpc(this.owner.owner, request, this.dependencies.legacySettings, this.dependencies.publisher, this.portMediaLeases(port), this.dependencies.network?.syncProgress?.(), sessionScopeId ? { sessionScopeId } : undefined);
+      response = await dispatchValidatedBrowserRpc(this.owner.owner, request, this.dependencies.legacySettings, this.dependencies.publisher, this.portMediaLeases(port), this.dependencies.network?.syncProgress?.(), { sessionScopeId, onContactEditExpiry: expiry => this.scheduleContactEditExpiry(expiry) });
     } finally {
       this.dispatchesInFlight -= 1;
     }
@@ -1467,6 +1489,20 @@ export class BrowserWorkerHost {
 
   private broadcastChanged(): void {
     for (const port of this.ports) port.postMessage({ event: "changed" });
+  }
+
+  private scheduleContactEditExpiry(expiry: number): void {
+    if (this.stopping) return;
+    const delay = Math.min(Math.max(0, expiry - Date.now()) + 1_000, 6 * 60 * 60 * 1_000);
+    const deadline = Date.now() + delay;
+    if (this.contactExpiryDeadline !== undefined && this.contactExpiryDeadline <= deadline) return;
+    clearTimeout(this.contactExpiryTimer);
+    this.contactExpiryDeadline = deadline;
+    this.contactExpiryTimer = setTimeout(() => {
+      this.contactExpiryTimer = undefined;
+      this.contactExpiryDeadline = undefined;
+      this.changed();
+    }, delay);
   }
 
   private changed(): void {
@@ -2144,10 +2180,11 @@ export function browserHostDependencies(locks: OwnerLockManager | undefined, ter
   let activeSession: BrowserSession | undefined;
   let typingController: TypingController | undefined;
   const changeListeners = new Set<() => void>();
+  const pollSettledListeners = new Set<() => void>();
   const typingListeners = new Set<(signal: TypingSignal) => void>();
   const notifyChanges = () => { for (const listener of changeListeners) listener(); };
   const currentSessionGeneration = (): number => activeSession?.generation ?? 0;
-  const currentSchedulerMutations = (): number => scheduler?.mutationCount ?? 0;
+  const currentSchedulerMutationAttempts = (): number => scheduler?.mutationAttemptCount ?? 0;
   const observablePollState = (): string => JSON.stringify({
     generation: currentSessionGeneration(),
     scheduler: scheduler?.observableStatusKey() ?? null,
@@ -2166,7 +2203,7 @@ export function browserHostDependencies(locks: OwnerLockManager | undefined, ter
     if (!currentScheduler) return undefined;
     if (activePoll) return activePoll;
     const before = observablePollState();
-    activePollStartMutations = currentSchedulerMutations();
+    activePollStartMutations = currentSchedulerMutationAttempts();
     activePollStartGeneration = currentSessionGeneration();
     lastNotifiedPollState = undefined;
     const run = currentScheduler.poll()
@@ -2192,6 +2229,7 @@ export function browserHostDependencies(locks: OwnerLockManager | undefined, ter
       .finally(() => {
         clearReplayPageInFlight();
         if (activePoll === run) activePoll = undefined;
+        for (const listener of pollSettledListeners) listener();
       });
     activePoll = run;
     return run;
@@ -2266,6 +2304,7 @@ export function browserHostDependencies(locks: OwnerLockManager | undefined, ter
       },
       stop: stopNetwork,
       subscribeChanges(listener) { changeListeners.add(listener); return () => changeListeners.delete(listener); },
+      subscribePollSettled(listener) { pollSettledListeners.add(listener); return () => pollSettledListeners.delete(listener); },
       subscribeTyping(listener) { typingListeners.add(listener); return () => typingListeners.delete(listener); },
       async sendTyping(port, conversationId, state) { await typingController?.send(port, conversationId, state); },
       async setTypingSharing(enabled) { await typingController?.setSharing(enabled); },
@@ -2368,11 +2407,11 @@ export function browserHostDependencies(locks: OwnerLockManager | undefined, ter
              }
            },
             onProgress: progress => {
-             const pollMutated = currentSchedulerMutations() !== activePollStartMutations
+             const pollMutated = currentSchedulerMutationAttempts() !== activePollStartMutations
                || currentSessionGeneration() !== activePollStartGeneration;
              const progressChanged = !sameSyncProgress(syncProgress, progress);
              if (!progressChanged && !pollMutated && !replayPageInFlight) return;
-             const nextInFlight = progress.phase === "receiving" && (progressChanged || pollMutated || replayPageInFlight);
+             const nextInFlight = progress.phase === "receiving";
              const changed = progressChanged || replayPageInFlight !== nextInFlight;
              syncProgress = progress;
              replayPageInFlight = nextInFlight;

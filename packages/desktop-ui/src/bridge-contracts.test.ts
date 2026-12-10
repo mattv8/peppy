@@ -9,13 +9,10 @@ import {
 
 describe("load_state bridge options contract", () => {
   it("accepts metadataOnly and conversationOnly on LoadStateOptions", () => {
-    const metadataOpts: LoadStateOptions = { metadataOnly: true };
-    const conversationOpts: LoadStateOptions = { conversationOnly: true };
-    const combinedOpts: LoadStateOptions = { metadataOnly: false, conversationOnly: true };
     expectTypeOf<Parameters<DesktopBridge["load_state"]>[2]>().toEqualTypeOf<LoadStateOptions | undefined>();
-    expect(metadataOpts).toEqual({ metadataOnly: true });
-    expect(conversationOpts).toEqual({ conversationOnly: true });
-    expect(combinedOpts).toEqual({ metadataOnly: false, conversationOnly: true });
+    expectTypeOf<{ metadataOnly: true }>().toExtend<LoadStateOptions>();
+    expectTypeOf<{ conversationOnly: true }>().toExtend<LoadStateOptions>();
+    expectTypeOf<{ metadataOnly: false; conversationOnly: true }>().toExtend<LoadStateOptions>();
   });
 });
 

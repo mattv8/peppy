@@ -1,7 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { App, mergeConversationOnlySnapshot } from "./App";
+import { App, activateCachedConversation, mergeConversationOnlySnapshot } from "./App";
 import {
   bridge,
   fixtureBridge,
@@ -177,6 +177,34 @@ describe("App conversation switching performance & caching", () => {
     return clone;
   };
 
+  it("waits for both startup listeners before reading the current draft", async () => {
+    const stateReady = deferred<void>();
+    const draftReady = deferred<void>();
+    let startupHint: (() => void) | undefined;
+    vi.mocked(bridge.subscribe).mockImplementation((listener) => {
+      startupHint = listener;
+      return Object.assign(() => undefined, { ready: stateReady.promise });
+    });
+    vi.mocked(bridge.subscribe_drafts!).mockReturnValue(Object.assign(() => undefined, { ready: draftReady.promise }));
+    let text = "old draft";
+    const load = vi.spyOn(bridge, "load_state").mockImplementation(async () => ({
+      ...buildFullSnapshot(),
+      draft: { id: "draft-a", conversationId: "conv-a", text, recipientIds: [], attachmentIds: [], revision: "2" },
+    }));
+
+    render(<App />);
+    await act(async () => { await Promise.resolve(); });
+    expect(load).not.toHaveBeenCalled();
+    await act(async () => { stateReady.resolve(); });
+    expect(load).not.toHaveBeenCalled();
+    await act(async () => { startupHint?.(); startupHint?.(); });
+    expect(load).not.toHaveBeenCalled();
+    text = "latest draft";
+    await act(async () => { draftReady.resolve(); });
+    await waitFor(() => expect(screen.getByDisplayValue("latest draft")).toBeInTheDocument());
+    expect(load).toHaveBeenCalledTimes(1);
+  });
+
   const buildScopedPartial = (conversationId: string, historyFromMessageId?: string): DesktopSnapshot => {
     const source = baseSnapshot.conversations.find((item) => item.id === conversationId);
     if (!source) throw { code: "not-found", message: "Conversation not found" };
@@ -207,6 +235,367 @@ describe("App conversation switching performance & caching", () => {
 
   const waitForMessageInList = (text: string) =>
     waitFor(() => expect(within(document.getElementById("message-list")!).getByText(text)).toBeInTheDocument());
+
+  it("replaces cached history when the host does not return the requested anchor", () => {
+    const previous = buildFullSnapshot();
+    previous.conversations[0].messages.push(makeMessage("msg-a-3", "Third"));
+    const partial = buildScopedPartial("conv-a");
+    partial.conversations[0].messages = previous.conversations[0].messages.slice(1);
+    const merged = mergeConversationOnlySnapshot(previous, partial, "msg-a-1", "conv-a");
+    expect(merged.conversations[0].messages.map((message) => message.id)).toEqual(["msg-a-2", "msg-a-3"]);
+  });
+
+  it("indexes previous messages only once for an anchored merge", () => {
+    const previous = buildFullSnapshot();
+    const index = vi.spyOn(previous.conversations[0].messages, "map");
+    mergeConversationOnlySnapshot(previous, buildScopedPartial("conv-a", "msg-a-1"), "msg-a-1", "conv-a");
+    expect(index).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, true])("drops inactive windows from the partial merge (multiple rows: %s)", (multiple) => {
+    const previous = buildFullSnapshot();
+    const partial = buildScopedPartial("conv-b");
+    if (multiple) partial.conversations.push(structuredClone(baseSnapshot.conversations[0]));
+    const merged = mergeConversationOnlySnapshot(previous, partial, undefined, "conv-b");
+    expect(merged.conversations.find((item) => item.id === "conv-a")?.messages).toEqual([]);
+    expect(merged.conversations.find((item) => item.id === "conv-b")?.messages).toHaveLength(1);
+  });
+
+  it("drops the previous window when activating a cached conversation", () => {
+    const snapshot = buildFullSnapshot();
+    const cached = { messages: baseSnapshot.conversations[1].messages, hasOlderMessages: true, historyExhausted: false };
+    const activated = activateCachedConversation(snapshot, "conv-b", cached);
+    expect(activated.conversations.find((item) => item.id === "conv-a")?.messages).toEqual([]);
+    expect(activated.conversations.find((item) => item.id === "conv-b")?.messages).toEqual(cached.messages);
+  });
+
+  it("keeps the inactive empty message window stable across fast commits", () => {
+    const first = mergeConversationOnlySnapshot(buildFullSnapshot(), buildScopedPartial("conv-b"), undefined, "conv-b");
+    const second = mergeConversationOnlySnapshot(first, buildScopedPartial("conv-b"), undefined, "conv-b");
+    expect(second.conversations.find((item) => item.id === "conv-a")?.messages)
+      .toBe(first.conversations.find((item) => item.id === "conv-a")?.messages);
+  });
+
+  it("keeps only the active window through 26 fast switches", () => {
+    const rows = Array.from({ length: 27 }, (_, index) =>
+      makeConversation(`thread-${index}`, `Thread ${index}`, [], [makeMessage(`message-${index}`, `Message ${index}`)]));
+    let snapshot: DesktopSnapshot = { ...buildFullSnapshot(), activeConversationId: rows[0].id, conversations: rows };
+    for (const row of rows.slice(1)) {
+      snapshot = activateCachedConversation(snapshot, row.id, { messages: row.messages, hasOlderMessages: false });
+      const partial = { ...snapshot, activeConversationId: row.id, conversations: [row] };
+      snapshot = mergeConversationOnlySnapshot(snapshot, partial, undefined, row.id);
+      expect(snapshot.conversations.filter((item) => item.id !== row.id).every((item) => item.messages.length === 0)).toBe(true);
+    }
+  });
+
+  it("revalidates a cached network conversation without an anchor", async () => {
+    const revisit = deferred<DesktopSnapshot>();
+    let revisiting = false;
+    baseSnapshot.conversations[0].source = { kind: "network", network: "example", accountId: "account", label: "Example" };
+    baseSnapshot.conversations[0].messages = Array.from({ length: 51 }, (_, index) => makeMessage(`network-${index}`, `Network ${index}`));
+    vi.spyOn(bridge, "load_state").mockImplementation(async (id, anchor, options) => {
+      if (revisiting && options?.conversationOnly && id === "conv-a") return revisit.promise;
+      return options?.conversationOnly && id ? buildScopedPartial(id, anchor) : buildFullSnapshot(id ?? "conv-a");
+    });
+    render(<App />);
+    await screen.findByText("Network 50");
+    fireEvent.click(screen.getByRole("button", { name: /^Bob Baker/ }));
+    await waitForMessageInList("Hello from Bob");
+    revisiting = true;
+    fireEvent.click(screen.getByRole("button", { name: /ExampleAlice Adams/ }));
+    expect(screen.getByText("Network 50")).toBeInTheDocument();
+    expect(bridge.load_state).toHaveBeenLastCalledWith("conv-a", undefined, { conversationOnly: true });
+    const partial = buildScopedPartial("conv-a");
+    partial.conversations[0].messages = partial.conversations[0].messages.slice(25);
+    partial.conversations[0].hasOlderMessages = true;
+    await act(async () => revisit.resolve(partial));
+    await waitFor(() => expect(screen.queryByText("Network 0")).not.toBeInTheDocument());
+  });
+
+  it("keeps an older page loaded while an honored fast-switch anchor is in flight", async () => {
+    const revisit = deferred<DesktopSnapshot>();
+    let revisiting = false;
+    baseSnapshot.conversations[0].hasOlderMessages = true;
+    vi.spyOn(bridge, "load_state").mockImplementation(async (id, anchor, options) => {
+      if (revisiting && options?.conversationOnly && id === "conv-a") return revisit.promise;
+      return options?.conversationOnly && id ? buildScopedPartial(id, anchor) : buildFullSnapshot(id ?? "conv-a");
+    });
+    vi.spyOn(bridge, "load_history").mockResolvedValue({
+      conversationId: "conv-a", messages: [makeMessage("older", "Older during revisit")], hasMore: false,
+    });
+    render(<App />);
+    await screen.findByText("First message from Alice");
+    fireEvent.click(screen.getByRole("button", { name: /^Bob Baker/ }));
+    await waitForMessageInList("Hello from Bob");
+    revisiting = true;
+    fireEvent.click(screen.getByRole("button", { name: /^Alice Adams/ }));
+    expect(screen.getByText("First message from Alice")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Load older messages" }));
+    await screen.findByText("Older during revisit");
+    await act(async () => revisit.resolve(buildScopedPartial("conv-a", "msg-a-1")));
+    expect(screen.getByText("Older during revisit")).toBeInTheDocument();
+  });
+
+  it("replaces the full snapshot and draft on a scope change without old history", async () => {
+    baseSnapshot.draft = { id: "old-draft", conversationId: "conv-a", text: "old scoped draft", recipientIds: [], attachmentIds: [], revision: "1" };
+    baseSnapshot.conversations[0].hasOlderMessages = true;
+    const full = deferred<DesktopSnapshot>();
+    vi.spyOn(bridge, "load_state").mockImplementation(async (id, anchor, options) =>
+      options?.conversationOnly && id ? buildScopedPartial(id, anchor) : buildFullSnapshot(id ?? "conv-a"));
+    render(<App />);
+    await screen.findByText("First message from Alice");
+    await screen.findByDisplayValue("old scoped draft");
+    vi.mocked(bridge.load_state).mockReturnValueOnce(full.promise);
+    vi.spyOn(bridge, "load_history").mockResolvedValueOnce({ conversationId: "conv-a", messages: [makeMessage("old-prefix", "Old scoped history")], hasMore: false });
+    await act(async () => stateListener?.());
+    fireEvent.click(screen.getByRole("button", { name: "Load older messages" }));
+    await screen.findByText("Old scoped history");
+    const replacement = buildFullSnapshot();
+    replacement.sessionScopeId = "new-scope";
+    replacement.connection = { ...replacement.connection, origin: "https://another.example" };
+    replacement.conversations[0].messages = [makeMessage("msg-a-1", "New scope message")];
+    replacement.draft = { id: "new-draft", conversationId: "conv-a", text: "new scoped draft", recipientIds: [], attachmentIds: [], revision: "1" };
+    const nextRead = deferred<DesktopSnapshot>();
+    vi.mocked(bridge.load_state).mockReturnValue(nextRead.promise);
+    await act(async () => full.resolve(replacement));
+    await screen.findByText("New scope message");
+    expect(screen.queryByText("Old scoped history")).not.toBeInTheDocument();
+    expect(screen.getByDisplayValue("new scoped draft")).toBeInTheDocument();
+  });
+
+  it("discards an old-scope history page after a full scope replacement", async () => {
+    baseSnapshot.conversations[0].hasOlderMessages = true;
+    const older = deferred<{ conversationId: string; messages: MessageView[]; hasMore: boolean }>();
+    vi.spyOn(bridge, "load_state").mockImplementation(async (id) => buildFullSnapshot(id ?? "conv-a"));
+    vi.spyOn(bridge, "load_history").mockReturnValueOnce(older.promise);
+    render(<App />);
+    await screen.findByText("First message from Alice");
+    fireEvent.click(screen.getByRole("button", { name: "Load older messages" }));
+    const replacement = buildFullSnapshot();
+    replacement.sessionScopeId = "other-scope";
+    replacement.conversations[0].messages = [makeMessage("msg-a-1", "New scoped timeline")];
+    vi.mocked(bridge.load_state).mockResolvedValueOnce(replacement);
+    await act(async () => stateListener?.());
+    await screen.findByText("New scoped timeline");
+    await act(async () => older.resolve({ conversationId: "conv-a", messages: [makeMessage("old", "Old scoped page")], hasMore: false }));
+    expect(screen.queryByText("Old scoped page")).not.toBeInTheDocument();
+  });
+
+  it.each(["locked", "revoked", "local update"] as const)("applies a %s invalidation after the replacement full refresh starts", async (scenario) => {
+    const first = deferred<DesktopSnapshot>();
+    const scoped = deferred<DesktopSnapshot>();
+    const replacement = deferred<DesktopSnapshot>();
+    let fullCount = 0;
+    let inRace = false;
+    baseSnapshot.conversations[0].hasOlderMessages = true;
+    vi.spyOn(bridge, "load_history").mockResolvedValue({ conversationId: "conv-a", messages: [makeMessage("older-race", "Local history update")], hasMore: false });
+    vi.spyOn(bridge, "load_state").mockImplementation(async (id, anchor, options) => {
+      if (inRace && options?.conversationOnly && id === "conv-a") return scoped.promise;
+      if (inRace && !options?.conversationOnly) return ++fullCount === 1 ? first.promise : replacement.promise;
+      return options?.conversationOnly && id ? buildScopedPartial(id, anchor) : buildFullSnapshot(id ?? "conv-a");
+    });
+    render(<App />);
+    await screen.findByText("First message from Alice");
+    fireEvent.click(screen.getByRole("button", { name: /^Bob Baker/ }));
+    await waitForMessageInList("Hello from Bob");
+    inRace = true;
+    await act(async () => stateListener?.());
+    fireEvent.click(screen.getByRole("button", { name: /^Alice Adams/ }));
+    expect(screen.getByText("First message from Alice")).toBeInTheDocument();
+    if (scenario === "local update") {
+      fireEvent.click(screen.getByRole("button", { name: "Load older messages" }));
+      await screen.findByText("Local history update");
+    }
+    await act(async () => first.resolve(buildFullSnapshot("conv-b")));
+    await waitFor(() => expect(fullCount).toBe(2));
+    const locked = { ...buildFullSnapshot(), encryption: { state: "locked" as const }, connection: scenario === "revoked" ? { state: "offline" as const, errorCode: "revoked" } : baseSnapshot.connection, conversations: [], activeConversationId: undefined, draft: undefined };
+    await act(async () => scoped.resolve(locked));
+    expect(screen.queryByText("First message from Alice")).not.toBeInTheDocument();
+    await act(async () => replacement.reject(new Error("offline")));
+    expect(screen.queryByText("First message from Alice")).not.toBeInTheDocument();
+  });
+
+  it.each(["locked", "account"] as const)("commits the replacement after a stale %s scoped reply", async (kind) => {
+    const first = deferred<DesktopSnapshot>();
+    const scoped = deferred<DesktopSnapshot>();
+    const replacement = deferred<DesktopSnapshot>();
+    let fullCount = 0;
+    let inRace = false;
+    vi.spyOn(bridge, "load_state").mockImplementation(async (id, anchor, options) => {
+      if (inRace && options?.conversationOnly && id === "conv-a") return scoped.promise;
+      if (inRace && !options?.conversationOnly) return ++fullCount === 1 ? first.promise : replacement.promise;
+      return options?.conversationOnly && id ? buildScopedPartial(id, anchor) : buildFullSnapshot(id ?? "conv-a");
+    });
+    render(<App />);
+    await screen.findByText("First message from Alice");
+    fireEvent.click(screen.getByRole("button", { name: /^Bob Baker/ }));
+    await waitForMessageInList("Hello from Bob");
+    inRace = true;
+    await act(async () => stateListener?.());
+    fireEvent.click(screen.getByRole("button", { name: /^Alice Adams/ }));
+    await act(async () => first.resolve(buildFullSnapshot("conv-b")));
+    await waitFor(() => expect(fullCount).toBe(2));
+    const incoming = buildFullSnapshot();
+    if (kind === "locked") {
+      incoming.encryption = { state: "locked" };
+      incoming.conversations = [];
+      incoming.activeConversationId = undefined;
+    } else {
+      incoming.connection = { ...incoming.connection, origin: "https://another.example" };
+    }
+    await act(async () => scoped.resolve(incoming));
+    const latest = buildFullSnapshot();
+    if (kind === "account") latest.connection = { ...latest.connection, origin: "https://another.example" };
+    latest.conversations[0].messages = [makeMessage("latest", "Replacement timeline")];
+    await act(async () => replacement.resolve(latest));
+    await screen.findByText("Replacement timeline");
+  });
+
+  it("keeps the host fence after an older latest-page navigation commits", async () => {
+    const latest = deferred<DesktopSnapshot>();
+    const stale = deferred<DesktopSnapshot>();
+    let fallback = false;
+    let switching = false;
+    vi.spyOn(bridge, "search_local").mockResolvedValue({
+      query: "missing", items: [{ kind: "message", conversationId: "conv-a", messageId: "missing", title: "Alice", snippet: "missing", timestamp: "1" }],
+      indexState: "ready", hasMore: { conversation: false, message: false, contact: false },
+    });
+    vi.spyOn(bridge, "load_message_window").mockResolvedValue({
+      conversationId: "conv-a", messages: [], hasOlder: false, hasNewer: false,
+    });
+    vi.spyOn(bridge, "load_state").mockImplementation(async (id, anchor, options) => {
+      if (fallback && id === "conv-a" && !options) {
+        fallback = false;
+        return latest.promise;
+      }
+      if (switching && id === "conv-b" && options?.conversationOnly) return stale.promise;
+      if (switching && id === "conv-a" && options?.conversationOnly) {
+        const newer = buildScopedPartial(id, anchor);
+        newer.conversations[0].messages = [makeMessage("newer-fence", "Newer unlocked commit")];
+        return newer;
+      }
+      return options?.conversationOnly && id ? buildScopedPartial(id, anchor) : buildFullSnapshot(id ?? "conv-a");
+    });
+    render(<App />);
+    await screen.findByText("First message from Alice");
+    fireEvent.change(screen.getByRole("combobox", { name: "Search Peppy" }), { target: { value: "missing" } });
+    const hit = await waitFor(() => {
+      const element = document.querySelector<HTMLElement>("[data-search-hit]");
+      expect(element).not.toBeNull();
+      return element!;
+    });
+    fallback = true;
+    fireEvent.click(hit);
+    await waitFor(() => expect(fallback).toBe(false));
+    switching = true;
+    fireEvent.click(screen.getByRole("button", { name: /^Bob Baker/ }));
+    await waitFor(() => expect(bridge.load_state).toHaveBeenCalledWith("conv-b", undefined, { conversationOnly: true }));
+    fireEvent.click(screen.getByRole("button", { name: /^Alice Adams/ }));
+    await waitFor(() => expect(bridge.load_state).toHaveBeenCalledWith("conv-a", expect.anything(), { conversationOnly: true }));
+    await waitForMessageInList("Newer unlocked commit");
+    await act(async () => latest.resolve(buildFullSnapshot("conv-a")));
+    await act(async () => stale.resolve({ ...buildFullSnapshot(), encryption: { state: "locked" }, conversations: [], activeConversationId: undefined }));
+    expect(screen.getByText("First message from Alice")).toBeInTheDocument();
+  });
+
+  it("ignores a stale locked scoped reply after a newer unlocked host commit", async () => {
+    const scoped = deferred<DesktopSnapshot>();
+    let holding = false;
+    vi.spyOn(bridge, "load_state").mockImplementation(async (id, anchor, options) => {
+      if (holding && options?.conversationOnly && id === "conv-a") return scoped.promise;
+      return options?.conversationOnly && id ? buildScopedPartial(id, anchor) : buildFullSnapshot(id ?? "conv-a");
+    });
+    render(<App />);
+    await screen.findByText("First message from Alice");
+    fireEvent.click(screen.getByRole("button", { name: /^Bob Baker/ }));
+    await waitForMessageInList("Hello from Bob");
+    holding = true;
+    fireEvent.click(screen.getByRole("button", { name: /^Alice Adams/ }));
+    await act(async () => stateListener?.());
+    await waitFor(() => expect(bridge.load_state).toHaveBeenLastCalledWith("conv-a", "msg-a-1"));
+    await act(async () => scoped.resolve({ ...buildFullSnapshot(), encryption: { state: "locked" }, conversations: [], activeConversationId: undefined }));
+    expect(screen.getByText("First message from Alice")).toBeInTheDocument();
+  });
+
+  it.each([
+    ["carrier", "replacement-first"], ["network", "replacement-first"],
+    ["carrier", "page-first"], ["network", "page-first"],
+  ] as const)("discards an older page after a %s replacement (%s)", async (kind, order) => {
+    const revisit = deferred<DesktopSnapshot>();
+    const older = deferred<{ conversationId: string; messages: MessageView[]; hasMore: boolean }>();
+    let revisiting = false;
+    baseSnapshot.conversations[0].hasOlderMessages = true;
+    if (kind === "network") baseSnapshot.conversations[0].source = { kind: "network", network: "example", accountId: "account", label: "Example" };
+    vi.spyOn(bridge, "load_state").mockImplementation(async (id, anchor, options) => {
+      if (revisiting && options?.conversationOnly && id === "conv-a") return revisit.promise;
+      return options?.conversationOnly && id ? buildScopedPartial(id, anchor) : buildFullSnapshot(id ?? "conv-a");
+    });
+    vi.spyOn(bridge, "load_history").mockReturnValue(older.promise);
+    render(<App />);
+    await screen.findByText("First message from Alice");
+    fireEvent.click(screen.getByRole("button", { name: /^Bob Baker/ }));
+    await waitForMessageInList("Hello from Bob");
+    revisiting = true;
+    fireEvent.click(screen.getByRole("button", { name: kind === "network" ? /ExampleAlice Adams/ : /^Alice Adams/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Load older messages" }));
+    const replacement = buildScopedPartial("conv-a");
+    replacement.conversations[0].messages = [makeMessage("newest", "New replacement")];
+    replacement.conversations[0].hasOlderMessages = true;
+    if (order === "page-first") {
+      await act(async () => older.resolve({ conversationId: "conv-a", messages: [makeMessage("obsolete", "Obsolete page")], hasMore: false }));
+      await screen.findByText("Obsolete page");
+    }
+    await act(async () => revisit.resolve(replacement));
+    await screen.findByText("New replacement");
+    if (order === "replacement-first") {
+      await act(async () => older.resolve({ conversationId: "conv-a", messages: [makeMessage("obsolete", "Obsolete page")], hasMore: false }));
+    }
+    expect(screen.queryByText("Obsolete page")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Load older messages" })).toBeInTheDocument();
+  });
+
+  it.each(["locked", "revoked", "scope"] as const)("removes cached plaintext on a %s scoped response before fallback", async (kind) => {
+    const scoped = deferred<DesktopSnapshot>();
+    const fallback = deferred<DesktopSnapshot>();
+    let revisiting = false;
+    baseSnapshot.draft = { id: "draft-a", conversationId: "conv-a", text: "private draft", recipientIds: [], attachmentIds: [], revision: "1" };
+    vi.spyOn(bridge, "load_state").mockImplementation(async (id, anchor, options) => {
+      if (revisiting && options?.conversationOnly && id === "conv-a") return scoped.promise;
+      if (revisiting && !options?.conversationOnly) return fallback.promise;
+      return options?.conversationOnly && id ? buildScopedPartial(id, anchor) : buildFullSnapshot(id ?? "conv-a");
+    });
+    render(<App />);
+    await screen.findByText("First message from Alice");
+    await screen.findByDisplayValue("private draft");
+    fireEvent.click(screen.getByRole("button", { name: /^Bob Baker/ }));
+    await waitForMessageInList("Hello from Bob");
+    revisiting = true;
+    fireEvent.click(screen.getByRole("button", { name: /^Alice Adams/ }));
+    expect(screen.getByText("First message from Alice")).toBeInTheDocument();
+    const partial = buildScopedPartial("conv-a");
+    partial.draft = undefined;
+    if (kind === "locked") {
+      partial.encryption = { state: "locked" };
+      partial.conversations = [];
+      partial.activeConversationId = undefined;
+    } else if (kind === "revoked") {
+      partial.connection = { state: "offline", origin: "https://peppy.example", errorCode: "revoked" };
+      partial.conversations = [];
+      partial.activeConversationId = undefined;
+    } else {
+      partial.sessionScopeId = "new-scope";
+      partial.connection = { ...partial.connection, origin: "https://another.example" };
+      partial.conversations[0].messages = [];
+    }
+    await act(async () => scoped.resolve(partial));
+    await waitFor(() => {
+      expect(screen.queryByText("First message from Alice")).not.toBeInTheDocument();
+      expect(screen.queryByDisplayValue("private draft")).not.toBeInTheDocument();
+    });
+    await act(async () => fallback.reject(new Error("offline")));
+    expect(screen.queryByText("First message from Alice")).not.toBeInTheDocument();
+    expect(screen.queryByDisplayValue("private draft")).not.toBeInTheDocument();
+  });
 
   it("uses conversationOnly partial merge on uncached switch, renders cached revisits in 0 ms without aria-busy, and purges on lock", async () => {
     const switchToB = deferred<DesktopSnapshot>();
@@ -441,9 +830,13 @@ describe("App conversation switching performance & caching", () => {
     await messageLog().findByText("Hello from Bob");
 
     // Now resolve slowBackgroundA late: Conv B MUST remain selected with its messages intact!
+    baseSnapshot.conversations[2].preview = "Carol updated preview";
+    baseSnapshot.conversations[2].unread = 3;
     await act(async () => {
       slowBackgroundA.resolve(buildFullSnapshot("conv-a"));
     });
+    await screen.findByText("Carol updated preview");
+    expect(screen.getByRole("button", { name: /^Carol Clark/ })).toHaveTextContent("3");
     expect(messageLog().getByText("Hello from Bob")).toBeInTheDocument();
     expect(messageLog().queryByText("First message from Alice")).not.toBeInTheDocument();
   });

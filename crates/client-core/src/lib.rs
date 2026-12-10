@@ -241,8 +241,7 @@ pub use rcs_native::{
 };
 pub use rcs_receive::{
     PageRcsProjection, RcsContextExpectation, RcsConversationMetadata, RcsConversationTransport,
-    RcsCutover,
-    RcsCutoverAlerts, RcsGroupSender, RcsIdentityOutcome, RcsIncomingAttachment,
+    RcsCutover, RcsCutoverAlerts, RcsGroupSender, RcsIdentityOutcome, RcsIncomingAttachment,
     RcsLinkOwnershipClaim, RcsLinkOwnershipClaimOutcome, RcsMessageStatusProjection,
     RcsObservationProvenance, RcsOwnerUnlinkCutoverCandidate, RcsOwnership, RcsProjectedRecord,
     RcsProjectedStatus, RcsProviderDetector, RcsProviderRouteReason, RcsProviderRow,
@@ -4516,12 +4515,16 @@ fn build_conversation_projection_row(
         reaction_gateway_id: reactions.gateway_id,
     };
     let latest = latest_payload
-        .map(|json| decode::<MessagePayload>(json.as_bytes()).map(LatestMessageSummary::from_payload))
+        .map(|json| {
+            decode::<MessagePayload>(json.as_bytes()).map(LatestMessageSummary::from_payload)
+        })
         .transpose()?;
     let mms_recipients = match cached_region.as_deref() {
-        Some(region) => mms_identity::mms_reply_context_with_region(conn, conversation_id, Some(region))
-            .ok()
-            .map(|ctx| ctx.recipients),
+        Some(region) => {
+            mms_identity::mms_reply_context_with_region(conn, conversation_id, Some(region))
+                .ok()
+                .map(|ctx| ctx.recipients)
+        }
         None => {
             // Probe whether this conversation has any MMS row first via mms_reply_context_with_region;
             // only materialize and cache `identity_region` once an MMS conversation is actually seen.
@@ -8654,8 +8657,9 @@ impl Client {
             .collect()
     }
 
-    /// Single-lock `O(1)` carrier conversation projection for `conversation_id`, or `Ok(None)`
-    /// when `conversation_id` has no non-cancelled carrier messages.
+    /// Single-lock carrier conversation projection, or `Ok(None)` when the conversation has no
+    /// non-cancelled carrier messages. Work is proportional to the selected conversation's rows,
+    /// independent of other conversations.
     pub fn single_conversation_projection(
         &self,
         conversation_id: ConversationId,
@@ -8700,9 +8704,53 @@ impl Client {
 
     #[doc(hidden)]
     #[cfg(any(test, feature = "test-support"))]
+    pub fn test_make_downloaded_attachment(&self, id: AttachmentId) -> Result<(), Error> {
+        let store = self.lock()?;
+        store.conn.execute(
+            "UPDATE attachments SET state='available', remote_object_id='test-object' WHERE attachment_id=?",
+            [id.to_string()],
+        )?;
+        store.conn.execute(
+            "INSERT OR REPLACE INTO media_cache_entries(attachment_id,last_access) VALUES(?,1)",
+            [id.to_string()],
+        )?;
+        store.conn.execute(
+            "INSERT OR REPLACE INTO attachment_demand(attachment_id,requested_at) VALUES(?,1)",
+            [id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_attachment_cache_state(
+        &self,
+        id: AttachmentId,
+    ) -> Result<(Option<i64>, bool), Error> {
+        let store = self.lock()?;
+        let access = store
+            .conn
+            .query_row(
+                "SELECT last_access FROM media_cache_entries WHERE attachment_id=?",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let demand = store.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM attachment_demand WHERE attachment_id=?)",
+            [id.to_string()],
+            |row| row.get(0),
+        )?;
+        Ok((access, demand))
+    }
+
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn connection_cache_size(&self) -> Result<i64, Error> {
         let store = self.lock()?;
-        Ok(store.conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?)
+        Ok(store
+            .conn
+            .query_row("PRAGMA cache_size", [], |r| r.get(0))?)
     }
 
     #[doc(hidden)]
@@ -8752,7 +8800,9 @@ impl Client {
 
     #[doc(hidden)]
     #[cfg(any(test, feature = "test-support"))]
-    pub fn explain_conversation_loading_plans(&self) -> Result<BTreeMap<String, Vec<String>>, Error> {
+    pub fn explain_conversation_loading_plans(
+        &self,
+    ) -> Result<BTreeMap<String, Vec<String>>, Error> {
         let store = self.lock()?;
         let explain = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Result<Vec<String>, Error> {
             let mut stmt = store.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
@@ -8777,12 +8827,18 @@ impl Client {
             explain(reactions::ELIGIBILITY_LOOKUP_SQL, &[&"conv-1"])?,
         );
         plans.insert(
-            "reaction_own_request".into(),
-            explain(&reactions::own_request_sql(), &[&"msg-1", &"dev-1"])?,
+            "reaction_batch_own_request".into(),
+            explain(
+                &reactions::batch_own_request_sql(),
+                &[&"[\"msg-1\"]", &"dev-1"],
+            )?,
         );
         plans.insert(
             "reaction_latest_failed".into(),
-            explain(&reactions::latest_failed_request_sql(), &[&"conv-1", &"dev-1"])?,
+            explain(
+                &reactions::latest_failed_request_sql(),
+                &[&"conv-1", &"dev-1"],
+            )?,
         );
         plans.insert(
             "compose_draft_for_conversation".into(),
@@ -9095,6 +9151,42 @@ impl Client {
         let mut messages = messages_from_rows(&s.conn, rows)?;
         s.project_reactions_all(&mut messages)?;
         Ok(messages)
+    }
+
+    /// Messages from `from` through the newest, oldest first, when that suffix holds at most `limit`
+    /// rows (`limit` is clamped to `1..=MAX_HISTORY_PAGE`). Returns `Ok(None)` when the suffix is
+    /// longer than `limit`, and `Err(Error::InvalidRequest("history anchor"))` when `from` is not in
+    /// the conversation. A confirmed-cancelled anchor is found but not returned, so the result then
+    /// starts after it.
+    pub fn messages_since_bounded(
+        &self,
+        conversation_id: ConversationId,
+        from: MessageId,
+        limit: usize,
+    ) -> Result<Option<Vec<Message>>, Error> {
+        let s = self.lock()?;
+        let from_order = history_anchor_order(&s.conn, conversation_id, from)?;
+        let limit = limit.clamp(1, MAX_HISTORY_PAGE);
+        let rows = {
+            let mut query = s.conn.prepare_cached(MESSAGE_SINCE_BOUNDED_SELECT)?;
+            query
+                .query_map(
+                    params![
+                        conversation_id.to_string(),
+                        from_order.sort_at_ms,
+                        from_order.local_order,
+                        to_i64((limit + 1) as u64)?
+                    ],
+                    message_row,
+                )?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        if rows.len() > limit {
+            return Ok(None);
+        }
+        let mut messages = messages_from_rows(&s.conn, rows)?;
+        s.project_reactions_all(&mut messages)?;
+        Ok(Some(messages))
     }
 
     /// Marks one displayed incoming message seen and queues an encrypted `ReadState`.
@@ -10956,7 +11048,7 @@ macro_rules! message_select {
     ($suffix:literal) => {
         concat!(
             "SELECT m.payload, m.seen, selected_status.state, selected_status.status_at_ms, selected_status.refusal_reason, ",
-            "primary_outbox.state, ",
+            "(SELECT o.state FROM commands c JOIN outbox o ON o.command_id=c.command_id WHERE c.message_id=m.id ORDER BY c.rowid LIMIT 1), ",
             "(primary_cmd.command_id IS NOT NULL), ",
             "primary_cmd.gateway_device_id, ",
             "EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id), ",
@@ -10964,8 +11056,7 @@ macro_rules! message_select {
             "primary_cmd.command_id ",
             "FROM messages m ",
             "LEFT JOIN commands primary_cmd ON primary_cmd.rowid=(SELECT c.rowid FROM commands c WHERE c.message_id=m.id ORDER BY c.rowid LIMIT 1) ",
-            "LEFT JOIN outbox primary_outbox ON primary_cmd.command_id IS NOT NULL AND primary_outbox.command_id=primary_cmd.command_id ",
-            "LEFT JOIN send_status selected_status ON selected_status.rowid=(SELECT st.rowid FROM send_status st WHERE primary_cmd.command_id IS NOT NULL AND st.command_id=primary_cmd.command_id AND st.producer_device_id=primary_cmd.gateway_device_id ORDER BY st.rowid LIMIT 1) ",
+            "LEFT JOIN send_status selected_status ON selected_status.rowid=(SELECT st.rowid FROM commands c JOIN send_status st ON st.command_id=c.command_id AND st.producer_device_id=c.gateway_device_id WHERE c.message_id=m.id ORDER BY c.rowid LIMIT 1) ",
             $suffix,
         )
     };
@@ -10990,6 +11081,9 @@ const MESSAGE_PAGE_SELECT: &str = message_select!(
 );
 const MESSAGE_SINCE_SELECT: &str = message_select!(
     "WHERE m.effective_conversation_id=?1 AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed') AND (m.sort_at_ms > ?2 OR (m.sort_at_ms = ?2 AND m.local_order >= ?3)) ORDER BY m.sort_at_ms,m.local_order"
+);
+const MESSAGE_SINCE_BOUNDED_SELECT: &str = message_select!(
+    "WHERE m.effective_conversation_id=?1 AND NOT EXISTS(SELECT 1 FROM send_cancellations x WHERE x.message_id=m.id AND x.state='confirmed') AND (m.sort_at_ms > ?2 OR (m.sort_at_ms = ?2 AND m.local_order >= ?3)) ORDER BY m.sort_at_ms,m.local_order LIMIT ?4"
 );
 
 fn cancellation_state_code(state: SendCancellationState) -> &'static str {
@@ -21534,6 +21628,72 @@ mod tests {
     }
 
     #[test]
+    fn messages_since_bounded_respects_cap_and_cancelled_anchor() {
+        let (_directory, client) = webhook_test_client();
+        let conversation = ConversationId::new();
+        let mut ids = Vec::new();
+        {
+            let store = client.lock().unwrap();
+            for sequence in 1..=3 {
+                let mut message = webhook_test_message(sequence, Direction::Incoming);
+                message.record.conversation_id = conversation;
+                ids.push(message.record.message_id);
+                insert_message(&store.conn, &message).unwrap();
+            }
+        }
+        let within = client
+            .messages_since_bounded(conversation, ids[1], 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            within
+                .iter()
+                .map(|m| m.payload.record.message_id)
+                .collect::<Vec<_>>(),
+            ids[1..]
+        );
+        assert!(
+            client
+                .messages_since_bounded(conversation, ids[0], 2)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            client
+                .messages_since_bounded(conversation, ids[2], 0)
+                .unwrap()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(matches!(
+            client.messages_since_bounded(conversation, MessageId::new(), 2),
+            Err(Error::InvalidRequest("history anchor"))
+        ));
+        {
+            let store = client.lock().unwrap();
+            store
+                .conn
+                .execute(
+                    "INSERT INTO send_cancellations(message_id,command_id,target_gateway_id,state) VALUES(?,?,?,'confirmed')",
+                    params![ids[0].to_string(), CommandId::new().to_string(), DeviceId::new().to_string()],
+                )
+                .unwrap();
+        }
+        let after = client
+            .messages_since_bounded(conversation, ids[0], 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after
+                .iter()
+                .map(|m| m.payload.record.message_id)
+                .collect::<Vec<_>>(),
+            ids[1..]
+        );
+    }
+
+    #[test]
     fn latest_message_local_order_is_zero_for_an_empty_database() {
         let (_directory, client) = webhook_test_client();
 
@@ -22474,6 +22634,27 @@ mod tests {
         assert_eq!(selected.2.as_deref(), Some(state_code(SendState::Sent)));
         assert_eq!(selected.3, Some(10));
         assert_eq!(selected.4, None);
+
+        conn.execute("DELETE FROM send_status WHERE command_id='first'", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO outbox(command_id,state) VALUES('second','pending')",
+            [],
+        )
+        .unwrap();
+        let selected = conn
+            .query_row(
+                MESSAGE_FULL_SELECT,
+                params![conversation_id.to_string()],
+                message_row,
+            )
+            .unwrap();
+        assert_eq!(
+            selected.2.as_deref(),
+            Some(state_code(SendState::Delivered))
+        );
+        assert_eq!(selected.3, Some(20));
+        assert_eq!(selected.5.as_deref(), Some("pending"));
     }
 
     #[test]

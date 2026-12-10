@@ -30,6 +30,59 @@ const flush = () => new Promise((done) => setTimeout(done, 0));
 afterEach(() => vi.restoreAllMocks());
 
 describe("createPreviewHydrator", () => {
+  it("starts a fresh job after the last waiter aborts without sharing the abandoned result", async () => {
+    const old = deferred<AttachmentView>();
+    const fresh = deferred<AttachmentView>();
+    const hydrate = vi.fn().mockReturnValueOnce(old.promise).mockReturnValueOnce(fresh.promise);
+    const hydrator = createPreviewHydrator(hydrate);
+    const controller = new AbortController();
+    const abandoned = hydrator("message-1", "image-1", controller.signal);
+    controller.abort();
+    const next = hydrator("message-1", "image-1");
+    expect(hydrate).toHaveBeenCalledTimes(2);
+    old.resolve(nativeOriginal({ originalUrl: "blob:old" }));
+    fresh.resolve(nativeOriginal({ originalUrl: "blob:new" }));
+    expect(await abandoned).toEqual({ status: "settled", view: nativeOriginal({ originalUrl: "blob:old" }) });
+    expect(await next).toEqual({ status: "settled", view: nativeOriginal({ originalUrl: "blob:new" }) });
+  });
+
+  it("keeps the abandoned running job's concurrency slot until it settles", async () => {
+    const old = deferred<AttachmentView>();
+    const fresh = deferred<AttachmentView>();
+    const hydrate = vi.fn().mockReturnValueOnce(old.promise).mockReturnValueOnce(fresh.promise);
+    const hydrator = createPreviewHydrator(hydrate, 1);
+    const controller = new AbortController();
+    hydrator("message-1", "image-1", controller.signal);
+    controller.abort();
+    const next = hydrator("message-1", "image-1");
+    expect(hydrate).toHaveBeenCalledTimes(1);
+    old.resolve(nativeOriginal({ originalUrl: "blob:old" }));
+    await flush();
+    expect(hydrate).toHaveBeenCalledTimes(2);
+    fresh.resolve(nativeOriginal({ originalUrl: "blob:new" }));
+    expect(await next).toEqual({ status: "settled", view: nativeOriginal({ originalUrl: "blob:new" }) });
+  });
+
+  it("cancels unobserved queued work and keeps deduplicating while a waiter remains", async () => {
+    const running = deferred<AttachmentView>();
+    const hydrate = vi.fn(() => running.promise);
+    const hydrator = createPreviewHydrator(hydrate, 1);
+    const controller = new AbortController();
+    const first = hydrator("message-1", "image-1", controller.signal);
+    const second = hydrator("message-1", "image-1");
+    controller.abort();
+    const third = hydrator("message-1", "image-1");
+    const queuedController = new AbortController();
+    const queued = hydrator("message-1", "image-2", queuedController.signal);
+    queuedController.abort();
+    expect(await queued).toEqual({ status: "cancelled" });
+    expect(hydrate).toHaveBeenCalledTimes(1);
+    running.resolve(nativeOriginal());
+    expect(await first).toEqual(await second);
+    expect(await third).toEqual(await second);
+    await flush();
+    expect(hydrate).toHaveBeenCalledTimes(1);
+  });
   it("deduplicates in-flight requests for one message's attachment", async () => {
     const gate = deferred<AttachmentView>();
     const hydrate = vi.fn(() => gate.promise);

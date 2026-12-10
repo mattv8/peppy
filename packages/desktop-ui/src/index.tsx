@@ -1221,16 +1221,23 @@ function folderActionsFor(folder: ConversationFolder): FolderActionKind[] {
   return folder === "archived" ? ["restore", "spam"] : ["archive", "spam"];
 }
 
+function canPinRow(c: Conversation, canTogglePin: boolean): boolean {
+  return canTogglePin && !c.draftOnly && (c.folder ?? "inbox") !== "spam";
+}
+
+function canChangeRowFolder(c: Conversation, canChangeFolder: boolean): boolean {
+  return canChangeFolder && !c.draftOnly;
+}
+
 function hasConversationRowMenu(c: Conversation, canTogglePin: boolean, canChangeFolder: boolean): boolean {
-  if (c.draftOnly) return false;
-  return canChangeFolder || (canTogglePin && (c.folder ?? "inbox") !== "spam");
+  return canPinRow(c, canTogglePin) || canChangeRowFolder(c, canChangeFolder);
 }
 
 /** The row's pin and folder actions in menu order. Empty means no ⋯ and no right-click menu. */
 function conversationRowMenuEntries(c: Conversation, canTogglePin: boolean, canChangeFolder: boolean): ConversationRowMenuEntry[] {
   const folder = c.folder ?? "inbox";
-  const pinItems: ConversationRowMenuItem[] = canTogglePin && !c.draftOnly && folder !== "spam" ? [c.pinned ? UNPIN_ITEM : PIN_ITEM] : [];
-  const folderItems: ConversationRowMenuItem[] = canChangeFolder && !c.draftOnly
+  const pinItems: ConversationRowMenuItem[] = canPinRow(c, canTogglePin) ? [c.pinned ? UNPIN_ITEM : PIN_ITEM] : [];
+  const folderItems: ConversationRowMenuItem[] = canChangeRowFolder(c, canChangeFolder)
     ? folderActionsFor(folder).map((kind) => (kind === "notSpam" && c.folderReason === "blocked" ? BLOCKED_NOT_SPAM_ITEM : FOLDER_MENU_ITEMS[kind]))
     : [];
   return pinItems.length && folderItems.length ? [...pinItems, "separator" as const, ...folderItems] : [...pinItems, ...folderItems];
@@ -1512,7 +1519,7 @@ export type ConversationListProps = {
   popoutMode?: PopoutMode;
 };
 
-function ConversationListInner({
+export function ConversationList({
   conversations,
   selectedId,
   onSelect,
@@ -1707,8 +1714,6 @@ function ConversationListInner({
     </nav>
   );
 }
-
-export const ConversationList = memo(ConversationListInner);
 
 export const COMPOSER_TEXTAREA_ID = "composer-textarea";
 export function mapSelectionThroughEdit(oldText: string, newText: string, position: number): number {

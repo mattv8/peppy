@@ -365,7 +365,7 @@ export interface DesktopBridge {
   close_composer(): Promise<void>;
   close_head_panel(): Promise<void>;
   set_maximize_button_region(region: MaximizeButtonRegion | null): Promise<void>;
-  subscribe(listener: () => void): () => void;
+  subscribe(listener: () => void): (() => void) & { ready?: Promise<void> };
   subscribe_maximize_button_hover(listener: (hovered: boolean) => void): () => void;
   /** `ready` resolves once the native listener is installed and rejects if registration fails; legacy callers may ignore it. */
   subscribe_drafts?(listener: (draft: Draft) => void): (() => void) & { ready?: Promise<void> };

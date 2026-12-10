@@ -49,7 +49,8 @@ export type MediaActions = {
   /** Classified outcome: `busy` is retryable; `terminal` and `settled` without a preview are not. */
   hydratePreview?(messageId: string, attachmentId: string, signal?: AbortSignal): Promise<HydrationOutcome>;
   getCachedPreview?(messageId: string, attachmentId: string): HydratedPreview | undefined;
-  setCachedPreview?(preview: HydratedPreview): void;
+  setCachedPreview?(preview: HydratedPreview, generation: number): void;
+  previewGeneration?: number;
   /** Native Copy also runs for pending originals: it demands the download and reports that it is pending. */
   nativeCopy: boolean;
 };
@@ -101,12 +102,13 @@ export function MediaActionsProvider(props: MediaActionsProviderProps): JSX.Elem
   }
   const activePreviewCacheRef = useRef<HydratedPreviewCache>(props.previewCache ?? fallbackPreviewCacheRef.current!);
   activePreviewCacheRef.current = props.previewCache ?? fallbackPreviewCacheRef.current!;
+  const previewGeneration = activePreviewCacheRef.current.generation;
   const getCachedPreview = useCallback(
     (messageId: string, attachmentId: string) => activePreviewCacheRef.current.get(messageId, attachmentId),
     [],
   );
-  const setCachedPreview = useCallback((preview: HydratedPreview) => {
-    activePreviewCacheRef.current.set(preview);
+  const setCachedPreview = useCallback((preview: HydratedPreview, generation: number) => {
+    activePreviewCacheRef.current.set(preview, generation);
   }, []);
   const hydratePreview = useMemo(() => props.hydrateMediaPreview && createPreviewHydrator(props.hydrateMediaPreview), [props.hydrateMediaPreview]);
   const canCopyImage = Boolean(props.copyNativeImage) || props.canCopyImage;
@@ -255,8 +257,9 @@ export function MediaActionsProvider(props: MediaActionsProviderProps): JSX.Elem
     hydratePreview,
     getCachedPreview,
     setCachedPreview,
+    previewGeneration,
     nativeCopy: Boolean(props.copyNativeImage),
-  }), [canCopyImage, copyImage, getCachedPreview, hydratePreview, props.copyNativeImage, props.loadOriginal, props.releaseMedia, props.onPublish, props.publicCopies, props.requestMediaSync, requestDownload, requestMediaSync, retry, save, savingIds, setCachedPreview, shareLink]);
+  }), [canCopyImage, copyImage, getCachedPreview, hydratePreview, previewGeneration, props.copyNativeImage, props.loadOriginal, props.releaseMedia, props.onPublish, props.publicCopies, props.requestMediaSync, requestDownload, requestMediaSync, retry, save, savingIds, setCachedPreview, shareLink]);
 
   const statusNode = <div id="media-action-status" role="status" aria-live="polite" aria-atomic="true" data-tone={status.tone}>{status.text}</div>;
   return <MediaActionsContext.Provider value={actions}>{props.children}{createPortal(statusNode, status.host ?? document.body)}</MediaActionsContext.Provider>;
