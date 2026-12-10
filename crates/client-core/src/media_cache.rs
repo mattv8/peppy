@@ -205,7 +205,9 @@ impl Client {
 }
 
 /// Creates durable cache inventory and LRU metadata. Safe on fresh and upgraded stores.
-pub(crate) fn initialize(conn: &Connection) -> Result<(), Error> {
+pub(crate) fn initialize(conn: &mut Connection) -> Result<(), Error> {
+    let tx = crate::immediate_tx(conn)?;
+    let conn = &tx;
     conn.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS media_cache_entries(
@@ -255,6 +257,7 @@ pub(crate) fn initialize(conn: &Connection) -> Result<(), Error> {
         "#,
         [],
     )?;
+    tx.commit()?;
     Ok(())
 }
 

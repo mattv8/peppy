@@ -52,20 +52,12 @@ impl Client {
         let mut guard = self.lock()?;
         ensure_recovery_complete(&guard)?;
         let (conn, ctx) = guard.parts();
-        if ctx
-            .active_epoch
-            .is_none_or(|epoch| !ctx.keys.contains_key(&epoch))
-        {
-            return Err(Error::KeysUnavailable);
-        }
+        conversation_folders::ensure_keys(&ctx)?;
         let device_id = ctx.device_id.to_string();
         if !valid_event(seed, palette_index, 1, &device_id, &device_id) {
             return Err(Error::InvalidRequest("conversation tone"));
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let clock = get_meta(&tx, CLOCK)?
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(0);
         let existing: Option<i64> = tx
             .query_row(
                 "SELECT logical_revision FROM conversation_tones WHERE seed=?",
@@ -73,16 +65,7 @@ impl Client {
                 |row| row.get(0),
             )
             .optional()?;
-        let base_revision = clock.max(
-            existing
-                .and_then(|value| u64::try_from(value).ok())
-                .unwrap_or(0),
-        );
-        if base_revision >= i64::MAX as u64 - 1 {
-            return Err(Error::InvalidRequest("conversation tone revision"));
-        }
-        let revision = base_revision + 1;
-        set_meta(&tx, CLOCK, &revision.to_string())?;
+        let revision = reserve_lww_revision(&tx, CLOCK, existing, "conversation tone revision")?;
         let (_, sequence) = enqueue(
             &tx,
             &ctx,

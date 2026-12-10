@@ -147,6 +147,11 @@ const UNKNOWN: &str = "unknown";
 const NOT_RCS: &str = "not_rcs";
 const REFUSED: &str = "refused";
 const LINKED: &str = "linked";
+const GOOGLE_SMS_CONVERSATION_TYPE: i32 = 1;
+const GOOGLE_RCS_CONVERSATION_TYPE: i32 = 2;
+const GOOGLE_ACTIVE_STATUS: i32 = 1;
+const GOOGLE_FIRST_INACTIVE_STATUS: i32 = 2;
+const GOOGLE_LAST_KNOWN_STATUS: i32 = 8;
 /// States in which a create is in flight or awaiting proof; other groups must not take them.
 const ACTIVE_STATES: [&str; 3] = [BEGUN, PENDING, UNKNOWN];
 
@@ -734,10 +739,12 @@ fn resolve_unknown(
     report: &mut GroupIngestReport,
 ) -> Result<(), Error> {
     if unidentified.iter().any(|record| {
-        let known_status = (1..=8).contains(&record.conversation_status);
-        let known_sms = record.conversation_type == 1 && known_status;
-        let known_inactive_rcs =
-            record.conversation_type == 2 && (2..=8).contains(&record.conversation_status);
+        let known_status =
+            (GOOGLE_ACTIVE_STATUS..=GOOGLE_LAST_KNOWN_STATUS).contains(&record.conversation_status);
+        let known_sms = record.conversation_type == GOOGLE_SMS_CONVERSATION_TYPE && known_status;
+        let known_inactive_rcs = record.conversation_type == GOOGLE_RCS_CONVERSATION_TYPE
+            && (GOOGLE_FIRST_INACTIVE_STATUS..=GOOGLE_LAST_KNOWN_STATUS)
+                .contains(&record.conversation_status);
         let single_peer = !record.group
             && record.visible_non_self_count == 1
             && record
@@ -746,7 +753,8 @@ fn resolve_unknown(
                 .filter(|p| p.visible && !p.self_)
                 .count()
                 == 1
-            && (1..=2).contains(&record.conversation_type)
+            && (GOOGLE_SMS_CONVERSATION_TYPE..=GOOGLE_RCS_CONVERSATION_TYPE)
+                .contains(&record.conversation_type)
             && known_status;
         !known_sms && !known_inactive_rcs && !single_peer
     }) {

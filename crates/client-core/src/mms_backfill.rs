@@ -2177,7 +2177,8 @@ pub(crate) fn record_recovery_ack(conn: &Connection) -> Result<(), Error> {
     )
 }
 
-fn pragma_integer(conn: &Connection, pragma: &str) -> Result<i64, Error> {
+/// SQLCipher can report integer pragmas as text.
+pub(crate) fn pragma_integer(conn: &Connection, pragma: &str) -> Result<i64, Error> {
     match conn.query_row(pragma, [], |row| row.get::<_, rusqlite::types::Value>(0))? {
         rusqlite::types::Value::Integer(value) => Ok(value),
         rusqlite::types::Value::Text(value) => value.parse().map_err(|_| Error::Database),

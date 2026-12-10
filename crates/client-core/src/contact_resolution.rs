@@ -121,8 +121,11 @@ fn invalid() -> Error {
 }
 
 pub(crate) fn region(body: &str) -> Option<String> {
-    serde_json::from_str::<Value>(body)
-        .ok()?
+    region_value(&serde_json::from_str::<Value>(body).ok()?)
+}
+
+fn region_value(value: &Value) -> Option<String> {
+    value
         .get("region")?
         .as_str()
         .filter(|v| v.len() == 2 && v.bytes().all(|b| b.is_ascii_alphabetic()))
@@ -137,7 +140,7 @@ fn normalization_fingerprint(body: &str) -> String {
         .get("schema_version")
         .and_then(Value::as_u64)
         .map_or_else(String::new, |value| value.to_string());
-    format!("{schema}:{}", region(body).unwrap_or_default())
+    format!("{schema}:{}", region_value(&value).unwrap_or_default())
 }
 
 pub(crate) fn normalized(address: &str, region: Option<&str>) -> Option<String> {

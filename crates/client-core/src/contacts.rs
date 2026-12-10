@@ -2386,24 +2386,36 @@ fn prune_observed_hold_members<'a>(
     book_id: &str,
     observed: impl Iterator<Item = &'a str>,
 ) -> Result<(), Error> {
+    let mut observed = observed.peekable();
+    if observed.peek().is_none() {
+        return Ok(());
+    }
+    let has_members: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM contact_hold_members WHERE book_id=?)",
+        [book_id],
+        |row| row.get(0),
+    )?;
+    if !has_members {
+        return Ok(());
+    }
+    let mut delete =
+        tx.prepare_cached("DELETE FROM contact_hold_members WHERE book_id=? AND contact_id=?")?;
     for id in observed {
-        tx.execute(
-            "DELETE FROM contact_hold_members WHERE book_id=? AND contact_id=?",
-            params![book_id, id],
-        )?;
+        delete.execute(params![book_id, id])?;
     }
     Ok(())
 }
 
 fn remaining_hold_members(tx: &Connection, scan: &str, members: &str) -> Result<Vec<Value>, Error> {
     let members: Vec<Value> = serde_json::from_str(members).map_err(|_| Error::Database)?;
+    let mut lookup = tx.prepare("SELECT contact_id FROM contact_hold_members WHERE scan_id=?")?;
+    let ids = lookup
+        .query_map([scan], |row| row.get::<_, String>(0))?
+        .collect::<Result<std::collections::HashSet<_>, _>>()?;
     let mut remaining = Vec::new();
-    let mut lookup = tx.prepare(
-        "SELECT EXISTS(SELECT 1 FROM contact_hold_members WHERE scan_id=? AND contact_id=?)",
-    )?;
     for member in members {
         let id = req(&member, "id")?;
-        if lookup.query_row(params![scan, id], |row| row.get::<_, bool>(0))? {
+        if ids.contains(id) {
             remaining.push(member);
         }
     }

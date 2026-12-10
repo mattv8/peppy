@@ -55,9 +55,11 @@ impl SigningEvidence {
                 .bytes()
                 .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
             && match &self.publisher_key {
-                None => plugin_id == "pro.peppy.whatsapp",
+                None => crate::is_bundled_first_party_plugin(plugin_id),
                 Some(key) => {
-                    plugin_id != "pro.peppy.whatsapp" && !key.is_empty() && key.len() <= 4096
+                    !crate::is_bundled_first_party_plugin(plugin_id)
+                        && !key.is_empty()
+                        && key.len() <= 4096
                 }
             }
     }

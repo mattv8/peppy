@@ -742,7 +742,6 @@ impl Client {
             Some(_) => None,
         };
         if let Some(outcome) = refusal {
-            require_keys(&ctx)?;
             emit_result(&tx, &ctx, request, outcome)?;
         }
         tx.commit()?;

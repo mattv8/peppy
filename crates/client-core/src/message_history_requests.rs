@@ -1177,17 +1177,7 @@ fn ensure_column(
     column: &str,
     definition: &str,
 ) -> Result<(), Error> {
-    let present: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
-        params![table, column],
-        |row| row.get(0),
-    )?;
-    if !present {
-        conn.execute_batch(&format!(
-            "ALTER TABLE {table} ADD COLUMN {column} {definition}"
-        ))?;
-    }
-    Ok(())
+    crate::add_column_if_missing(conn, table, &format!("{column} {definition}"))
 }
 
 fn drop_legacy_column(conn: &Connection, table: &str, column: &str) -> Result<(), Error> {

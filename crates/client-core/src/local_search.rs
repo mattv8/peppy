@@ -159,7 +159,7 @@ impl Client {
         if store.keys.is_empty() {
             return Err(Error::KeysUnavailable);
         }
-        let tx = store.conn.transaction()?;
+        let tx = crate::immediate_tx(&mut store.conn)?;
         let highwater = metadata_i64(&tx, "search_backfill_highwater")?;
         let watermark = metadata_i64(&tx, "search_backfill_watermark")?;
         let rows = tx
@@ -997,6 +997,7 @@ fn contact_hits(
         })?
         .collect::<Result<Vec<_>, _>>()?;
     let mut matches = Vec::new();
+    let mut book_labels = HashMap::new();
     for (book_id, contact_id, contact_body, _owner, _state, book_body) in rows {
         if !visible_book_ids.contains(&book_id) {
             continue;
@@ -1007,13 +1008,17 @@ fn contact_hits(
         let Some(matched) = contact_match(&contact, query) else {
             continue;
         };
-        let book = serde_json::from_str::<Value>(&book_body).unwrap_or(Value::Null);
-        let book_label = book
-            .get("display_name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned);
+        let book_label = book_labels
+            .entry(book_id.clone())
+            .or_insert_with(|| {
+                let book = serde_json::from_str::<Value>(&book_body).unwrap_or(Value::Null);
+                book.get("display_name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+            })
+            .clone();
         let mut phones = contact
             .get("phones")
             .and_then(Value::as_array)

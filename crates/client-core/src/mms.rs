@@ -185,14 +185,8 @@ impl Client {
                 acquisition.state == MmsAcquisitionState::Pending
                     && !strongly_distinct_provider_instance(&acquisition.input, &input)
             });
-            let detached = retire_provider_identity_acquisitions(
-                &tx,
-                ambiguous_pending,
-                "provider identity is ambiguous",
-            )?;
-            let quarantine =
-                provider_identity_quarantine(&tx, &input, "provider identity is ambiguous")?;
-            prune_terminal_acquisitions(&tx)?;
+            let (detached, quarantine) =
+                quarantine_ambiguous_identity(&tx, &input, ambiguous_pending)?;
             tx.commit()?;
             drop(guard);
             discard_detached(self, detached)?;
@@ -203,7 +197,7 @@ impl Client {
                 && same_provider_identity(&acquisition.input, &input)
         }) {
             let (message_id, _) = acquisition_identity(&tx, &completed.acquisition_id)?;
-            if crate::phone_read::observe_captured_read(
+            observe_captured_mms_read(
                 &tx,
                 &ctx,
                 crate::phone_read::CapturedRead {
@@ -214,9 +208,7 @@ impl Client {
                     message_id,
                     message_exists: true,
                 },
-            )? {
-                crate::seal_pending(&tx, &ctx, crate::MAX_SEAL_BATCH)?;
-            }
+            )?;
             tx.commit()?;
             return Ok(MmsBeginOutcome::Acquired(completed.clone()));
         }
@@ -240,14 +232,8 @@ impl Client {
             })
             .collect::<Vec<_>>();
         if exact.is_none() && compatible.len() + terminal.len() > 1 {
-            let detached = retire_provider_identity_acquisitions(
-                &tx,
-                compatible.iter().copied(),
-                "provider identity is ambiguous",
-            )?;
-            let quarantine =
-                provider_identity_quarantine(&tx, &input, "provider identity is ambiguous")?;
-            prune_terminal_acquisitions(&tx)?;
+            let (detached, quarantine) =
+                quarantine_ambiguous_identity(&tx, &input, compatible.iter().copied())?;
             tx.commit()?;
             drop(guard);
             discard_detached(self, detached)?;
@@ -292,15 +278,13 @@ impl Client {
             source_sequence,
         } = reconciliation
         {
-            let mut stored_input = input;
-            let acquisition_id = if let Some(existing) = existing.as_ref() {
-                validate_thread_update(&existing.input.source, &stored_input.source)?;
-                stored_input.imported = existing.input.imported;
-                stored_input.source.provider_thread_id =
-                    existing.input.source.provider_thread_id.clone();
-                existing.acquisition_id.clone()
-            } else {
-                uuid::Uuid::new_v4().to_string()
+            let stored_input = match existing.as_ref() {
+                Some(existing) => inherit_stored_identity(existing, input)?,
+                None => input,
+            };
+            let acquisition_id = match existing.as_ref() {
+                Some(existing) => existing.acquisition_id.clone(),
+                None => uuid::Uuid::new_v4().to_string(),
             };
             link_reconciled_thread(
                 &tx,
@@ -315,39 +299,17 @@ impl Client {
             } else {
                 Vec::new()
             };
-            if existing.is_some() {
-                tx.execute(
-                    "UPDATE mms_acquisitions SET conversation_id=?,input=?,source_instance_id=?,state='complete',reason=NULL,message_id=?,source_sequence=? WHERE acquisition_id=?",
-                    params![
-                        conversation_id.to_string(),
-                        super::json(&stored_input)?,
-                        source_instance_id(&stored_input),
-                        message_id.to_string(),
-                        super::to_i64(source_sequence.0)?,
-                        acquisition_id,
-                    ],
-                )?;
-            } else {
-                let order = next_acquisition_order(&tx)?;
-                tx.execute(
-                    "INSERT INTO mms_acquisitions(acquisition_id,source_generation,subscription_id,provider_message_id,source_instance_id,direction,conversation_id,input,state,reason,message_id,source_sequence,local_order) VALUES(?,?,?,?,?,?,? ,?,'complete',NULL,?,?,?)",
-                    params![
-                        acquisition_id,
-                        stored_input.source.source_generation,
-                        stored_input.source.subscription_id,
-                        stored_input.source.provider_message_id,
-                        source_instance_id(&stored_input),
-                        direction_code(stored_input.direction),
-                        conversation_id.to_string(),
-                        super::json(&stored_input)?,
-                        message_id.to_string(),
-                        super::to_i64(source_sequence.0)?,
-                        order,
-                    ],
-                )?;
-            }
+            store_reconciled_acquisition(
+                &tx,
+                existing.is_some(),
+                &stored_input,
+                &acquisition_id,
+                conversation_id,
+                message_id,
+                source_sequence,
+            )?;
             prune_terminal_acquisitions(&tx)?;
-            if crate::phone_read::observe_captured_read(
+            observe_captured_mms_read(
                 &tx,
                 &ctx,
                 crate::phone_read::CapturedRead {
@@ -358,9 +320,7 @@ impl Client {
                     message_id,
                     message_exists: true,
                 },
-            )? {
-                crate::seal_pending(&tx, &ctx, crate::MAX_SEAL_BATCH)?;
-            }
+            )?;
             tx.commit()?;
             drop(guard);
             retired_detached.extend(detached);
@@ -376,66 +336,46 @@ impl Client {
         }
 
         if reconciliation == Reconciliation::Ambiguous {
-            const REASON: &str = "transaction id reconciliation unavailable";
-            let mut stored_input = input;
+            let stored_input = match existing.as_ref() {
+                Some(existing) => inherit_stored_identity(existing, input)?,
+                None => input,
+            };
             let (acquisition_id, conversation_id, message_id, source_sequence) =
-                if let Some(existing) = existing.as_ref() {
-                    validate_thread_update(&existing.input.source, &stored_input.source)?;
-                    stored_input.imported = existing.input.imported;
-                    stored_input.source.provider_thread_id =
-                        existing.input.source.provider_thread_id.clone();
-                    let (message_id, source_sequence) =
-                        acquisition_identity(&tx, &existing.acquisition_id)?;
-                    (
-                        existing.acquisition_id.clone(),
-                        existing.conversation_id,
-                        message_id,
-                        source_sequence,
-                    )
-                } else {
-                    let conversation_id = ConversationId::new();
-                    (
-                        uuid::Uuid::new_v4().to_string(),
-                        conversation_id,
-                        MessageId::new(),
-                        next_acquisition_sequence(&tx, conversation_id, ctx.device_id)?,
-                    )
+                match existing.as_ref() {
+                    Some(existing) => {
+                        let (message_id, source_sequence) =
+                            acquisition_identity(&tx, &existing.acquisition_id)?;
+                        (
+                            existing.acquisition_id.clone(),
+                            existing.conversation_id,
+                            message_id,
+                            source_sequence,
+                        )
+                    }
+                    None => {
+                        let conversation_id = ConversationId::new();
+                        (
+                            uuid::Uuid::new_v4().to_string(),
+                            conversation_id,
+                            MessageId::new(),
+                            next_acquisition_sequence(&tx, conversation_id, ctx.device_id)?,
+                        )
+                    }
                 };
             let detached = if existing.is_some() {
                 unlink_acquisition_parts(&tx, &acquisition_id)?
             } else {
                 Vec::new()
             };
-            if existing.is_some() {
-                tx.execute(
-                    "UPDATE mms_acquisitions SET input=?,source_instance_id=?,state='unavailable',reason=? WHERE acquisition_id=?",
-                    params![
-                        super::json(&stored_input)?,
-                        source_instance_id(&stored_input),
-                        REASON,
-                        acquisition_id
-                    ],
-                )?;
-            } else {
-                let order = next_acquisition_order(&tx)?;
-                tx.execute(
-                "INSERT INTO mms_acquisitions(acquisition_id,source_generation,subscription_id,provider_message_id,source_instance_id,direction,conversation_id,input,state,reason,message_id,source_sequence,local_order) VALUES(?,?,?,?,?,?,? ,?,'unavailable',?,?,?,?)",
-                    params![
-                        acquisition_id,
-                        stored_input.source.source_generation,
-                        stored_input.source.subscription_id,
-                        stored_input.source.provider_message_id,
-                        source_instance_id(&stored_input),
-                        direction_code(stored_input.direction),
-                        conversation_id.to_string(),
-                        super::json(&stored_input)?,
-                        REASON,
-                        message_id.to_string(),
-                        super::to_i64(source_sequence.0)?,
-                        order,
-                    ],
-                )?;
-            }
+            store_unavailable_acquisition(
+                &tx,
+                existing.is_some(),
+                &stored_input,
+                &acquisition_id,
+                conversation_id,
+                message_id,
+                source_sequence,
+            )?;
             prune_terminal_acquisitions(&tx)?;
             tx.commit()?;
             drop(guard);
@@ -446,50 +386,15 @@ impl Client {
                 conversation_id,
                 input: stored_input,
                 state: MmsAcquisitionState::Unavailable,
-                reason: Some(REASON.into()),
+                reason: Some(RECONCILIATION_UNAVAILABLE_REASON.into()),
                 attachment_ids: Vec::new(),
             }));
         }
 
-        if let Some(mut acquisition) = existing {
-            let mut stored_input = input;
-            validate_thread_update(&acquisition.input.source, &stored_input.source)?;
-            stored_input.imported = acquisition.input.imported;
-            stored_input.source.provider_thread_id =
-                acquisition.input.source.provider_thread_id.clone();
-            let state = if unavailable_reason.is_some() {
-                MmsAcquisitionState::Unavailable
-            } else {
-                acquisition.state
-            };
-            let reason = if let Some(reason) = unavailable_reason {
-                Some(reason.to_owned())
-            } else {
-                acquisition.reason.clone()
-            };
-            let detached = if state == MmsAcquisitionState::Unavailable {
-                unlink_acquisition_parts(&tx, &acquisition.acquisition_id)?
-            } else {
-                Vec::new()
-            };
-            tx.execute(
-                "UPDATE mms_acquisitions SET input=?,source_instance_id=?,state=?,reason=? WHERE acquisition_id=?",
-                params![
-                    super::json(&stored_input)?,
-                    source_instance_id(&stored_input),
-                    state.code(),
-                    reason,
-                    acquisition.acquisition_id
-                ],
-            )?;
-            prune_terminal_acquisitions(&tx)?;
+        if let Some(acquisition) = existing {
+            let (acquisition, detached) =
+                update_existing_acquisition(&tx, acquisition, input, unavailable_reason)?;
             tx.commit()?;
-            acquisition.input = stored_input;
-            acquisition.state = state;
-            acquisition.reason = reason;
-            if !detached.is_empty() {
-                acquisition.attachment_ids.clear();
-            }
             drop(guard);
             retired_detached.extend(detached);
             discard_detached(self, retired_detached)?;
@@ -501,85 +406,9 @@ impl Client {
         } else {
             MmsAcquisitionState::Pending
         };
-        if matches!(
-            state,
-            MmsAcquisitionState::Pending | MmsAcquisitionState::Blocked
-        ) && pending_acquisition_capacity_reached(&tx)?
-        {
-            return Err(Error::MmsAcquisitionLimit);
-        }
-        if input.imported
-            && state == MmsAcquisitionState::Pending
-            && !crate::mms_backfill::imported_mms_acquisition_capacity_available(&tx)?
-        {
-            return Err(Error::MmsAcquisitionLimit);
-        }
-        let mapped = mapped_thread_conversation(&tx, &ctx.device_id.to_string(), &input.source)?;
-        let participants = crate::conversation_match::mms_participant_set(
-            &tx,
-            input.direction,
-            input.sender_address.as_deref(),
-            &input.recipients,
-            Some((&ctx.device_id, &input.source.subscription_id)),
-            Some(&crate::conversation_match::identity_region(&tx)?),
-            &mut crate::conversation_match::OwnAddressCache::new(),
-        )?;
-        let fallback = if mapped.is_none() {
-            conversation_for_mms_participants(&tx, ctx.device_id, &input)?
-        } else {
-            mapped
-        };
-        let mirror_id = unavailable_reason
-            .is_none()
-            .then(|| mirrored_message_id(&input))
-            .flatten();
-        // A proven roster places a mirrored chat row without rebinding an already mapped thread.
-        let group_match = if unavailable_reason.is_none() && mirror_id.is_some() {
-            let own = crate::rcs_group::own_addresses(&tx)?;
-            let group_participants = input
-                .sender_address
-                .iter()
-                .chain(input.recipients.iter())
-                .filter_map(|address| crate::rcs_mapping::canonical_recipient(address))
-                .filter(|address| !own.contains(address))
-                .collect::<std::collections::BTreeSet<_>>();
-            if group_participants.len() >= 2 {
-                let matches = crate::rcs_group::receivable_conversations_for_roster(
-                    &tx,
-                    &group_participants,
-                )?;
-                match matches.as_slice() {
-                    [conversation] => Some(*conversation),
-                    _ => None,
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let carrier_override = match participants.as_ref() {
-            Some(participants) if participants.len() == 1 && mirror_id.is_none() => {
-                crate::conversation_match::resolve_carrier_counterpart(
-                    &tx,
-                    participants.iter().next().expect("one participant"),
-                    fallback,
-                )?
-            }
-            _ => None,
-        };
-        let conversation_id = group_match
-            .or(carrier_override)
-            .or(fallback)
-            .unwrap_or_else(ConversationId::new);
-        if unavailable_reason.is_none() && (carrier_override.is_some() || mapped.is_none()) {
-            link_thread_conversation(
-                &tx,
-                &ctx.device_id.to_string(),
-                &input.source,
-                conversation_id,
-            )?;
-        }
+        check_acquisition_capacity(&tx, state, &input)?;
+        let conversation_id =
+            resolve_new_acquisition_conversation(&tx, &ctx, &input, unavailable_reason)?;
         let source_sequence = next_acquisition_sequence(&tx, conversation_id, ctx.device_id)?;
         let acquisition = MmsAcquisition {
             acquisition_id: uuid::Uuid::new_v4().to_string(),
@@ -589,24 +418,7 @@ impl Client {
             reason: unavailable_reason.map(str::to_owned),
             attachment_ids: Vec::new(),
         };
-        tx.execute(
-            "INSERT INTO mms_acquisitions(acquisition_id,source_generation,subscription_id,provider_message_id,source_instance_id,direction,conversation_id,input,state,reason,message_id,source_sequence,local_order) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            params![
-                acquisition.acquisition_id,
-                acquisition.input.source.source_generation,
-                acquisition.input.source.subscription_id,
-                acquisition.input.source.provider_message_id,
-                source_instance_id(&acquisition.input),
-                direction_code(acquisition.input.direction),
-                acquisition.conversation_id.to_string(),
-                super::json(&acquisition.input)?,
-                acquisition.state.code(),
-                acquisition.reason,
-                MessageId::new().to_string(),
-                super::to_i64(source_sequence.0)?,
-                next_acquisition_order(&tx)?,
-            ],
-        )?;
+        insert_new_acquisition(&tx, &acquisition, source_sequence)?;
         prune_terminal_acquisitions(&tx)?;
         tx.commit()?;
         drop(guard);
@@ -1193,6 +1005,308 @@ impl Client {
     }
 }
 
+const RECONCILIATION_UNAVAILABLE_REASON: &str = "transaction id reconciliation unavailable";
+
+/// Carries the stored identity of an already reserved acquisition into a re-observed input.
+fn inherit_stored_identity(
+    existing: &MmsAcquisition,
+    input: MmsAcquisitionInput,
+) -> Result<MmsAcquisitionInput, Error> {
+    validate_thread_update(&existing.input.source, &input.source)?;
+    let mut stored_input = input;
+    stored_input.imported = existing.input.imported;
+    stored_input.source.provider_thread_id = existing.input.source.provider_thread_id.clone();
+    Ok(stored_input)
+}
+
+/// Retires the pending rows of an ambiguous provider identity and quarantines it. The caller
+/// commits, then discards the detached attachments.
+fn quarantine_ambiguous_identity<'a>(
+    conn: &rusqlite::Connection,
+    input: &MmsAcquisitionInput,
+    pending: impl Iterator<Item = &'a MmsAcquisition>,
+) -> Result<(Vec<AttachmentId>, MmsProviderIdentityQuarantine), Error> {
+    const REASON: &str = "provider identity is ambiguous";
+    let detached = retire_provider_identity_acquisitions(conn, pending, REASON)?;
+    let quarantine = provider_identity_quarantine(conn, input, REASON)?;
+    prune_terminal_acquisitions(conn)?;
+    Ok((detached, quarantine))
+}
+
+/// Records a captured MMS read and seals the phone-read rows it made pending.
+fn observe_captured_mms_read(
+    conn: &rusqlite::Connection,
+    ctx: &crate::Ctx<'_>,
+    read: crate::phone_read::CapturedRead,
+) -> Result<(), Error> {
+    if crate::phone_read::observe_captured_read(conn, ctx, read)? {
+        crate::seal_pending(conn, ctx, crate::MAX_SEAL_BATCH)?;
+    }
+    Ok(())
+}
+
+fn check_acquisition_capacity(
+    conn: &rusqlite::Connection,
+    state: MmsAcquisitionState,
+    input: &MmsAcquisitionInput,
+) -> Result<(), Error> {
+    if matches!(
+        state,
+        MmsAcquisitionState::Pending | MmsAcquisitionState::Blocked
+    ) && pending_acquisition_capacity_reached(conn)?
+    {
+        return Err(Error::MmsAcquisitionLimit);
+    }
+    if input.imported
+        && state == MmsAcquisitionState::Pending
+        && !crate::mms_backfill::imported_mms_acquisition_capacity_available(conn)?
+    {
+        return Err(Error::MmsAcquisitionLimit);
+    }
+    Ok(())
+}
+
+/// Places a mirrored row in the single conversation whose roster matches its proven members.
+fn conversation_for_proven_roster(
+    conn: &rusqlite::Connection,
+    input: &MmsAcquisitionInput,
+) -> Result<Option<ConversationId>, Error> {
+    let own = crate::rcs_group::own_addresses(conn)?;
+    let group_participants = input
+        .sender_address
+        .iter()
+        .chain(input.recipients.iter())
+        .filter_map(|address| crate::rcs_mapping::canonical_recipient(address))
+        .filter(|address| !own.contains(address))
+        .collect::<std::collections::BTreeSet<_>>();
+    if group_participants.len() < 2 {
+        return Ok(None);
+    }
+    let matches = crate::rcs_group::receivable_conversations_for_roster(conn, &group_participants)?;
+    Ok(match matches.as_slice() {
+        [conversation] => Some(*conversation),
+        _ => None,
+    })
+}
+
+/// Chooses the conversation for a newly reserved acquisition and links its provider thread
+/// when the mapping is new or carrier-resolved.
+fn resolve_new_acquisition_conversation(
+    conn: &rusqlite::Connection,
+    ctx: &crate::Ctx<'_>,
+    input: &MmsAcquisitionInput,
+    unavailable_reason: Option<&str>,
+) -> Result<ConversationId, Error> {
+    let mapped = mapped_thread_conversation(conn, &ctx.device_id.to_string(), &input.source)?;
+    let mapped_is_none = mapped.is_none();
+    let participants = crate::conversation_match::mms_participant_set(
+        conn,
+        input.direction,
+        input.sender_address.as_deref(),
+        &input.recipients,
+        Some((&ctx.device_id, &input.source.subscription_id)),
+        Some(&crate::conversation_match::identity_region(conn)?),
+        &mut crate::conversation_match::OwnAddressCache::new(),
+    )?;
+    let fallback = if mapped_is_none {
+        conversation_for_mms_participants(conn, ctx.device_id, input)?
+    } else {
+        mapped
+    };
+    let mirror_id = unavailable_reason
+        .is_none()
+        .then(|| mirrored_message_id(input))
+        .flatten();
+    // A proven roster places a mirrored chat row without rebinding an already mapped thread.
+    let group_match = if unavailable_reason.is_none() && mirror_id.is_some() {
+        conversation_for_proven_roster(conn, input)?
+    } else {
+        None
+    };
+    let carrier_override = match participants.as_ref() {
+        Some(participants) if participants.len() == 1 && mirror_id.is_none() => {
+            crate::conversation_match::resolve_carrier_counterpart(
+                conn,
+                participants.iter().next().expect("one participant"),
+                fallback,
+            )?
+        }
+        _ => None,
+    };
+    let conversation_id = group_match
+        .or(carrier_override)
+        .or(fallback)
+        .unwrap_or_else(ConversationId::new);
+    if unavailable_reason.is_none() && (carrier_override.is_some() || mapped_is_none) {
+        link_thread_conversation(
+            conn,
+            &ctx.device_id.to_string(),
+            &input.source,
+            conversation_id,
+        )?;
+    }
+    Ok(conversation_id)
+}
+
+/// Updates a reserved acquisition with a re-observed input and its state. Returns the updated
+/// acquisition and the attachments its unlinked parts detached.
+fn update_existing_acquisition(
+    conn: &rusqlite::Connection,
+    mut acquisition: MmsAcquisition,
+    input: MmsAcquisitionInput,
+    unavailable_reason: Option<&str>,
+) -> Result<(MmsAcquisition, Vec<AttachmentId>), Error> {
+    let stored_input = inherit_stored_identity(&acquisition, input)?;
+    let state = if unavailable_reason.is_some() {
+        MmsAcquisitionState::Unavailable
+    } else {
+        acquisition.state
+    };
+    let reason = if let Some(reason) = unavailable_reason {
+        Some(reason.to_owned())
+    } else {
+        acquisition.reason.clone()
+    };
+    let detached = if state == MmsAcquisitionState::Unavailable {
+        unlink_acquisition_parts(conn, &acquisition.acquisition_id)?
+    } else {
+        Vec::new()
+    };
+    conn.execute(
+        "UPDATE mms_acquisitions SET input=?,source_instance_id=?,state=?,reason=? WHERE acquisition_id=?",
+        params![
+            super::json(&stored_input)?,
+            source_instance_id(&stored_input),
+            state.code(),
+            reason,
+            acquisition.acquisition_id
+        ],
+    )?;
+    prune_terminal_acquisitions(conn)?;
+    acquisition.input = stored_input;
+    acquisition.state = state;
+    acquisition.reason = reason;
+    if !detached.is_empty() {
+        acquisition.attachment_ids.clear();
+    }
+    Ok((acquisition, detached))
+}
+
+/// Stores a transaction-reconciled acquisition as complete, updating the reserved row when one
+/// exists and inserting it otherwise.
+fn store_reconciled_acquisition(
+    conn: &rusqlite::Connection,
+    existing: bool,
+    stored_input: &MmsAcquisitionInput,
+    acquisition_id: &str,
+    conversation_id: ConversationId,
+    message_id: MessageId,
+    source_sequence: SourceSequence,
+) -> Result<(), Error> {
+    if existing {
+        conn.execute(
+            "UPDATE mms_acquisitions SET conversation_id=?,input=?,source_instance_id=?,state='complete',reason=NULL,message_id=?,source_sequence=? WHERE acquisition_id=?",
+            params![
+                conversation_id.to_string(),
+                super::json(stored_input)?,
+                source_instance_id(stored_input),
+                message_id.to_string(),
+                super::to_i64(source_sequence.0)?,
+                acquisition_id,
+            ],
+        )?;
+    } else {
+        let order = next_acquisition_order(conn)?;
+        conn.execute(
+            "INSERT INTO mms_acquisitions(acquisition_id,source_generation,subscription_id,provider_message_id,source_instance_id,direction,conversation_id,input,state,reason,message_id,source_sequence,local_order) VALUES(?,?,?,?,?,?,? ,?,'complete',NULL,?,?,?)",
+            params![
+                acquisition_id,
+                stored_input.source.source_generation,
+                stored_input.source.subscription_id,
+                stored_input.source.provider_message_id,
+                source_instance_id(stored_input),
+                direction_code(stored_input.direction),
+                conversation_id.to_string(),
+                super::json(stored_input)?,
+                message_id.to_string(),
+                super::to_i64(source_sequence.0)?,
+                order,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Stores a transaction-reconciliation failure as an unavailable acquisition, updating the
+/// reserved row when one exists and inserting it otherwise.
+fn store_unavailable_acquisition(
+    conn: &rusqlite::Connection,
+    existing: bool,
+    stored_input: &MmsAcquisitionInput,
+    acquisition_id: &str,
+    conversation_id: ConversationId,
+    message_id: MessageId,
+    source_sequence: SourceSequence,
+) -> Result<(), Error> {
+    if existing {
+        conn.execute(
+            "UPDATE mms_acquisitions SET input=?,source_instance_id=?,state='unavailable',reason=? WHERE acquisition_id=?",
+            params![
+                super::json(stored_input)?,
+                source_instance_id(stored_input),
+                RECONCILIATION_UNAVAILABLE_REASON,
+                acquisition_id
+            ],
+        )?;
+    } else {
+        let order = next_acquisition_order(conn)?;
+        conn.execute(
+            "INSERT INTO mms_acquisitions(acquisition_id,source_generation,subscription_id,provider_message_id,source_instance_id,direction,conversation_id,input,state,reason,message_id,source_sequence,local_order) VALUES(?,?,?,?,?,?,? ,?,'unavailable',?,?,?,?)",
+            params![
+                acquisition_id,
+                stored_input.source.source_generation,
+                stored_input.source.subscription_id,
+                stored_input.source.provider_message_id,
+                source_instance_id(stored_input),
+                direction_code(stored_input.direction),
+                conversation_id.to_string(),
+                super::json(stored_input)?,
+                RECONCILIATION_UNAVAILABLE_REASON,
+                message_id.to_string(),
+                super::to_i64(source_sequence.0)?,
+                order,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn insert_new_acquisition(
+    conn: &rusqlite::Connection,
+    acquisition: &MmsAcquisition,
+    source_sequence: SourceSequence,
+) -> Result<(), Error> {
+    conn.execute(
+        "INSERT INTO mms_acquisitions(acquisition_id,source_generation,subscription_id,provider_message_id,source_instance_id,direction,conversation_id,input,state,reason,message_id,source_sequence,local_order) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        params![
+            acquisition.acquisition_id,
+            acquisition.input.source.source_generation,
+            acquisition.input.source.subscription_id,
+            acquisition.input.source.provider_message_id,
+            source_instance_id(&acquisition.input),
+            direction_code(acquisition.input.direction),
+            acquisition.conversation_id.to_string(),
+            super::json(&acquisition.input)?,
+            acquisition.state.code(),
+            acquisition.reason,
+            MessageId::new().to_string(),
+            super::to_i64(source_sequence.0)?,
+            next_acquisition_order(conn)?,
+        ],
+    )?;
+    Ok(())
+}
+
 /// Keeps provider identity while reducing malformed metadata to a bounded health record. Callers
 /// must not advance a scan checkpoint when this returns `Some`; Android may retry the same row.
 fn normalize_pending_input(
@@ -1529,13 +1643,15 @@ fn conversation_for_mms_participants(
     // A conversation with a synced roster matches only by that roster: its old message history
     // must not keep routing a previous member set into it after a membership change.
     let mut statement = conn.prepare(
-        "SELECT conversation_id,payload FROM messages
-          WHERE json_extract(payload,'$.transport')='mms'
-            AND conversation_id NOT IN (SELECT conversation_id FROM conversation_group_members)
-            AND (conversation_id,sort_at_ms,local_order) IN (
-              SELECT conversation_id,sort_at_ms,local_order FROM (SELECT conversation_id,sort_at_ms,local_order,ROW_NUMBER() OVER (PARTITION BY conversation_id ORDER BY sort_at_ms DESC,local_order DESC) AS newest FROM messages WHERE json_extract(payload,'$.transport')='mms') WHERE newest=1
-            )
-          ORDER BY sort_at_ms DESC,local_order DESC",
+        "SELECT m.conversation_id,m.payload FROM
+          (SELECT DISTINCT conversation_id FROM messages) c
+          JOIN messages m ON m.local_order=(
+            SELECT n.local_order FROM messages n
+            WHERE n.conversation_id=c.conversation_id AND json_extract(n.payload,'$.transport')='mms'
+            ORDER BY n.sort_at_ms DESC,n.local_order DESC LIMIT 1
+          )
+          WHERE m.conversation_id NOT IN (SELECT conversation_id FROM conversation_group_members)
+          ORDER BY m.sort_at_ms DESC,m.local_order DESC",
     )?;
     let rows = statement.query_map([], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))

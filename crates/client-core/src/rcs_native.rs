@@ -171,14 +171,6 @@ fn candidate(
     let command_id: CommandId = command_id
         .parse()
         .map_err(|_| Error::InvalidRequest("invalid command id"))?;
-    let cancelled: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM send_cancellations WHERE command_id=? AND state IN ('requested','confirmed'))",
-        [command_id.to_string()],
-        |row| row.get(0),
-    )?;
-    if cancelled {
-        return Ok(None);
-    }
     let result = match kind {
         CandidateKind::Text => {
             crate::unattempted_native_message(conn, Some(active_epoch), command_id)

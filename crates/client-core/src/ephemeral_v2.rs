@@ -14,7 +14,8 @@ use std::collections::HashMap;
 use super::{
     ephemeral_v2_control::{ControlBudget, IngressBudget, ReplayBudget},
     ephemeral_v2_decode::{
-        AuthenticatedPlaintext, DecodeDrop, decode_authenticated_frame_with_reason,
+        AuthenticatedFrame, AuthenticatedPlaintext, DecodeDrop,
+        decode_authenticated_frame_with_reason,
     },
     ephemeral_v2_policy::{
         ClockState, LiveClock as PolicyClock, PolicyError, SenderBudget, TypingSlot,
@@ -417,11 +418,12 @@ fn seal_typing(
         store.ephemeral_v2.count(LiveTypingCause::SealExpired);
         return Ok(None);
     }
-    let mut signal = EphemeralSignalV2 {
+    let epoch = store.active_epoch.ok_or(LiveError::Disabled)?;
+    let signal = EphemeralSignalV2 {
         protocol_version: EPHEMERAL_V2_PROTOCOL_VERSION,
         kind: EphemeralSignalV2Kind::Typing,
         sender_device_id: store.config.device_id,
-        key_epoch: store.active_epoch.ok_or(LiveError::Disabled)?,
+        key_epoch: epoch,
         session_id: URL_SAFE_NO_PAD.encode(store.ephemeral_v2.session_id),
         sent_at_ms: sent_at.to_string(),
         expires_at_ms: expires_at.to_string(),
@@ -434,17 +436,7 @@ fn seal_typing(
     let aad = signal
         .aad_bytes(store.config.vault_id)
         .map_err(|_| LiveError::Crypto)?;
-    let epoch = store.active_epoch.ok_or(LiveError::Disabled)?;
-    let encrypted = encrypt(
-        &store.keys.get(&epoch).ok_or(LiveError::Disabled)?.event,
-        &aad,
-        &plaintext,
-    )
-    .map_err(|_| LiveError::Crypto)?;
-    let mut frame = encrypted.nonce.to_vec();
-    frame.extend_from_slice(&encrypted.ciphertext);
-    signal.ciphertext_b64 = STANDARD.encode(frame);
-    signal.validate().map_err(|_| LiveError::Crypto)?;
+    let signal = seal_frame(store, signal, epoch, &aad, &plaintext)?;
     store.ephemeral_v2.budget = budget_candidate;
     store.ephemeral_v2.last_sequence = sequence;
     if state == TypingStateV2::Started && !skip_start_budget {
@@ -564,13 +556,31 @@ pub(crate) fn open(
         }
     };
 
-    let mut receiver_candidate = receiver.clone();
+    let receiver_candidate = receiver.clone();
+    let local_gateway = context.local_gateway_device_id == store.config.device_id
+        && context.local_executor == LiveExecutor::CurrentGateway;
+    project_authenticated_frame(
+        store,
+        authenticated,
+        receiver_candidate,
+        local_gateway,
+        clock,
+        effective_wall,
+    )
+}
+
+fn project_authenticated_frame(
+    store: &mut Store,
+    authenticated: AuthenticatedFrame,
+    mut receiver_candidate: EphemeralV2SessionState,
+    local_gateway: bool,
+    clock: LiveClock,
+    effective_wall: i64,
+) -> Result<LiveOutcome, LiveError> {
     let mut control_candidate = store.ephemeral_v2.control_budget.clone();
     let mut causes = Vec::new();
     let (session_update, action, reply, next_sequence) = match authenticated.plaintext {
         AuthenticatedPlaintext::Typing(typing) => {
-            let local_gateway = context.local_gateway_device_id == store.config.device_id
-                && context.local_executor == LiveExecutor::CurrentGateway;
             let (routing, gateway) = match typing.origin {
                 TypingOriginV2::VaultDevice if local_gateway => {
                     (RoutedTyping::GatewayIntent, store.config.device_id)
@@ -962,7 +972,7 @@ fn seal_control<T: serde::Serialize>(
     let sent_at = u64::try_from(sent_at).map_err(|_| LiveError::Clock)?;
     let expires_at = sent_at.checked_add(TTL_MS).ok_or(LiveError::Clock)?;
     let epoch = store.active_epoch.ok_or(LiveError::Disabled)?;
-    let mut signal = EphemeralSignalV2 {
+    let signal = EphemeralSignalV2 {
         protocol_version: EPHEMERAL_V2_PROTOCOL_VERSION,
         kind,
         sender_device_id: store.config.device_id,
@@ -977,10 +987,20 @@ fn seal_control<T: serde::Serialize>(
         .aad_bytes(store.config.vault_id)
         .map_err(|_| LiveError::Crypto)?;
     let plaintext = serde_json::to_vec(plaintext).map_err(|_| LiveError::Crypto)?;
+    seal_frame(store, signal, epoch, &aad, &plaintext)
+}
+
+fn seal_frame(
+    store: &Store,
+    mut signal: EphemeralSignalV2,
+    epoch: u32,
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<EphemeralSignalV2, LiveError> {
     let encrypted = encrypt(
         &store.keys.get(&epoch).ok_or(LiveError::Disabled)?.event,
-        &aad,
-        &plaintext,
+        aad,
+        plaintext,
     )
     .map_err(|_| LiveError::Crypto)?;
     let mut frame = encrypted.nonce.to_vec();

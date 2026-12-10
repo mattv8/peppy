@@ -209,47 +209,13 @@ pub(crate) fn initialize(conn: &Connection) -> Result<(), Error> {
             [],
         )?;
     }
-    let has_release_requested = conn
-        .prepare("PRAGMA table_info(attachment_retention_uses)")?
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<Result<Vec<_>, _>>()?
-        .iter()
-        .any(|name| name == "release_requested");
-    if !has_release_requested {
-        conn.execute_batch(
-            "ALTER TABLE attachment_retention_uses ADD COLUMN release_requested INTEGER NOT NULL DEFAULT 0",
-        )?;
-    }
-    let has_suppressed = conn
-        .prepare("PRAGMA table_info(attachment_retention_uses)")?
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<Result<Vec<_>, _>>()?
-        .iter()
-        .any(|name| name == "suppressed");
-    if !has_suppressed {
-        conn.execute_batch(
-            "ALTER TABLE attachment_retention_uses ADD COLUMN suppressed INTEGER NOT NULL DEFAULT 0",
-        )?;
-    }
-    let use_columns = conn
-        .prepare("PRAGMA table_info(attachment_retention_uses)")?
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<Result<Vec<_>, _>>()?;
-    if !use_columns
-        .iter()
-        .any(|name| name == "reconciliation_required")
-    {
-        conn.execute_batch(
-            "ALTER TABLE attachment_retention_uses ADD COLUMN reconciliation_required INTEGER NOT NULL DEFAULT 0",
-        )?;
-    }
-    if !use_columns
-        .iter()
-        .any(|name| name == "reconciliation_queued")
-    {
-        conn.execute_batch(
-            "ALTER TABLE attachment_retention_uses ADD COLUMN reconciliation_queued INTEGER NOT NULL DEFAULT 0",
-        )?;
+    for definition in [
+        "release_requested INTEGER NOT NULL DEFAULT 0",
+        "suppressed INTEGER NOT NULL DEFAULT 0",
+        "reconciliation_required INTEGER NOT NULL DEFAULT 0",
+        "reconciliation_queued INTEGER NOT NULL DEFAULT 0",
+    ] {
+        crate::add_column_if_missing(conn, "attachment_retention_uses", definition)?;
     }
     let effect_columns = conn
         .prepare("PRAGMA table_info(attachment_retention_effects)")?
@@ -280,6 +246,14 @@ const RECONCILIATION_CANDIDATE_SQL: &str = "SELECT rowid FROM attachment_retenti
      ORDER BY use_id LIMIT 1";
 
 fn install_lifecycle_candidate_triggers(conn: &Connection) -> Result<(), Error> {
+    let current: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM metadata WHERE k='attachment_retention_triggers_version' AND v='1')",
+        [],
+        |row| row.get(0),
+    )?;
+    if current {
+        return Ok(());
+    }
     conn.execute_batch(
         r#"
         DROP TRIGGER IF EXISTS attachment_retention_effect_candidate;
@@ -425,6 +399,7 @@ fn install_lifecycle_candidate_triggers(conn: &Connection) -> Result<(), Error> 
         END;
         "#,
     )?;
+    crate::set_meta(conn, "attachment_retention_triggers_version", "1")?;
     Ok(())
 }
 
@@ -1557,11 +1532,20 @@ mod tests {
              CREATE TABLE outbox_contact_photos(outbox_sequence INTEGER, attachment_id TEXT);
              CREATE TABLE outbox(seq INTEGER, state TEXT);
              CREATE TABLE attachment_retention_restores(use_id TEXT, state TEXT);
+             CREATE TABLE metadata(k TEXT PRIMARY KEY,v TEXT NOT NULL);
              CREATE TRIGGER attachment_retention_contact_reference_candidate_delete
              AFTER DELETE ON contact_photo_references BEGIN SELECT 1; END;",
         )
         .unwrap();
         install_lifecycle_candidate_triggers(&conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "schema_version", |row| row.get(0))
+            .unwrap();
+        install_lifecycle_candidate_triggers(&conn).unwrap();
+        let after: i64 = conn
+            .pragma_query_value(None, "schema_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, after, "current triggers must not be recreated");
         install_work_indexes(&conn).unwrap();
 
         let use_id = Uuid::new_v4();

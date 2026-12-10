@@ -4201,6 +4201,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "image",
+ "libsodium-rs",
  "peppy-crypto",
  "peppy-domain",
  "peppy-phone-rules",

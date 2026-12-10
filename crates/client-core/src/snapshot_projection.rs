@@ -797,6 +797,12 @@ pub(super) fn reduce(
     let Ok(sequence) = i64::try_from(sequence) else {
         return Ok(false);
     };
+    let staging = Staging {
+        conn,
+        generation,
+        producer,
+        sequence,
+    };
     match payload {
         PrivatePayload::RcsMessageReported {
             message_id,
@@ -820,19 +826,7 @@ pub(super) fn reduce(
             Ok(true)
         }
         PrivatePayload::RcsConversationMetadata(metadata) => {
-            let producer_id = producer
-                .parse()
-                .map_err(|_| Error::InvalidRequest("producer"))?;
-            if !crate::rcs_receive::valid_metadata(&metadata, producer_id) {
-                return Ok(false);
-            }
-            let conversation_id =
-                crate::conversation_merge::survivor(conn, metadata.conversation_id)?;
-            conn.execute(
-                "INSERT INTO projection_rcs_conversation_metadata(generation,conversation_id,rcs_encryption,rcs_history_gap,logical_revision,writer_device_id,producer_device_id,source_sequence) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(generation,conversation_id) DO UPDATE SET rcs_encryption=excluded.rcs_encryption,rcs_history_gap=excluded.rcs_history_gap,logical_revision=excluded.logical_revision,writer_device_id=excluded.writer_device_id,producer_device_id=excluded.producer_device_id,source_sequence=excluded.source_sequence WHERE excluded.logical_revision>projection_rcs_conversation_metadata.logical_revision OR (excluded.logical_revision=projection_rcs_conversation_metadata.logical_revision AND excluded.writer_device_id>projection_rcs_conversation_metadata.writer_device_id)",
-                params![generation, conversation_id.to_string(), metadata.rcs_encryption.map(i64::from), metadata.rcs_history_gap, to_i64(metadata.logical_revision)?, metadata.writer_device_id, producer, sequence],
-            )?;
-            Ok(true)
+            stage_rcs_conversation_metadata(&staging, metadata)
         }
         deletion @ (PrivatePayload::ContactBookDeleted { .. }
         | PrivatePayload::ContactBookDeletedMember { .. }) => {
@@ -856,101 +850,54 @@ pub(super) fn reduce(
             stage_contact_payload(conn, generation, producer, &payload)
         }
         PrivatePayload::NotificationPosted { notification } => {
-            if !notifications::valid_wire(&notification)
-                || notification.target.source_device_id != producer
-            {
-                return Ok(false);
-            }
-            if producer != me {
-                stage_post(conn, generation, &notification, sequence)?;
-            }
-            Ok(true)
+            stage_notification_posted(&staging, me, notification)
         }
         PrivatePayload::NotificationRemoved { target, instance } => {
-            if !notifications::valid_target(&target)
-                || !notifications::valid(&instance)
-                || target.source_device_id != producer
-            {
-                return Ok(false);
-            }
-            if producer != me {
-                stage_removal(conn, generation, &target, sequence)?;
-            }
-            Ok(true)
+            stage_notification_removed(&staging, me, target, instance)
         }
         PrivatePayload::AppFilter {
             filter,
             logical_revision,
             writer_device_id,
-        } => {
-            if !notifications::valid_filter_event(
-                &filter,
-                logical_revision,
-                &writer_device_id,
-                producer,
-            ) {
-                return Ok(false);
-            }
-            conn.execute(
-                "INSERT INTO projection_filters(generation,source_device_id,package_name,app_name,muted,source_sequence,producer_device_id,logical_revision,writer_device_id) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(generation,source_device_id,package_name) DO UPDATE SET app_name=excluded.app_name,muted=excluded.muted,source_sequence=excluded.source_sequence,producer_device_id=excluded.producer_device_id,logical_revision=excluded.logical_revision,writer_device_id=excluded.writer_device_id WHERE excluded.logical_revision>projection_filters.logical_revision OR (excluded.logical_revision=projection_filters.logical_revision AND excluded.writer_device_id>projection_filters.writer_device_id)",
-                params![generation, filter.source_device_id, filter.package_name, filter.app_name, filter.muted, sequence, producer, to_i64(logical_revision)?, writer_device_id],
-            )?;
-            Ok(true)
-        }
+        } => stage_app_filter(&staging, filter, logical_revision, writer_device_id),
         PrivatePayload::ConversationPin {
             conversation_id,
             pinned,
             logical_revision,
             writer_device_id,
-        } => {
-            if !conversation_pinning::valid_event(
-                conversation_id,
-                logical_revision,
-                &writer_device_id,
-                producer,
-            ) {
-                return Ok(false);
-            }
-            conn.execute("INSERT INTO projection_conversation_pins(generation,conversation_id,pinned,source_sequence,producer_device_id,logical_revision,writer_device_id) VALUES(?,?,?,?,?,?,?) ON CONFLICT(generation,conversation_id) DO UPDATE SET pinned=excluded.pinned,source_sequence=excluded.source_sequence,producer_device_id=excluded.producer_device_id,logical_revision=excluded.logical_revision,writer_device_id=excluded.writer_device_id WHERE excluded.logical_revision>projection_conversation_pins.logical_revision OR (excluded.logical_revision=projection_conversation_pins.logical_revision AND (excluded.writer_device_id>projection_conversation_pins.writer_device_id OR (excluded.writer_device_id=projection_conversation_pins.writer_device_id AND excluded.source_sequence>projection_conversation_pins.source_sequence)))", params![generation, conversation_id.to_string(), pinned, sequence, producer, to_i64(logical_revision)?, writer_device_id])?;
-            Ok(true)
-        }
+        } => stage_conversation_pin(
+            &staging,
+            conversation_id,
+            pinned,
+            logical_revision,
+            writer_device_id,
+        ),
         PrivatePayload::ConversationFolder {
             conversation_id,
             folder,
             archived_through_ms,
             logical_revision,
             writer_device_id,
-        } => {
-            if !conversation_folders::valid_event(
-                conversation_id,
-                folder,
-                archived_through_ms,
-                logical_revision,
-                &writer_device_id,
-                producer,
-            ) {
-                return Ok(false);
-            }
-            conn.execute("INSERT INTO projection_conversation_folders(generation,conversation_id,folder,archived_through_ms,source_sequence,producer_device_id,logical_revision,writer_device_id) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(generation,conversation_id) DO UPDATE SET folder=excluded.folder,archived_through_ms=excluded.archived_through_ms,source_sequence=excluded.source_sequence,producer_device_id=excluded.producer_device_id,logical_revision=excluded.logical_revision,writer_device_id=excluded.writer_device_id WHERE excluded.logical_revision>projection_conversation_folders.logical_revision OR (excluded.logical_revision=projection_conversation_folders.logical_revision AND (excluded.writer_device_id>projection_conversation_folders.writer_device_id OR (excluded.writer_device_id=projection_conversation_folders.writer_device_id AND excluded.source_sequence>projection_conversation_folders.source_sequence)))", params![generation, conversation_id.to_string(), folder.as_str(), archived_through_ms, sequence, producer, to_i64(logical_revision)?, writer_device_id])?;
-            Ok(true)
-        }
+        } => stage_conversation_folder(
+            &staging,
+            conversation_id,
+            folder,
+            archived_through_ms,
+            logical_revision,
+            writer_device_id,
+        ),
         PrivatePayload::SenderBlocklist {
             numbers,
             can_unblock,
             logical_revision,
             writer_device_id,
-        } => {
-            if !crate::sender_blocklist::valid_blocklist(
-                &numbers,
-                logical_revision,
-                &writer_device_id,
-                producer,
-            ) {
-                return Ok(false);
-            }
-            conn.execute("INSERT INTO projection_sender_blocklists(generation,producer_device_id,numbers,can_unblock,logical_revision,writer_device_id,source_sequence) VALUES(?,?,?,?,?,?,?) ON CONFLICT(generation,producer_device_id) DO UPDATE SET numbers=excluded.numbers,can_unblock=excluded.can_unblock,logical_revision=excluded.logical_revision,writer_device_id=excluded.writer_device_id,source_sequence=excluded.source_sequence WHERE excluded.logical_revision>projection_sender_blocklists.logical_revision OR (excluded.logical_revision=projection_sender_blocklists.logical_revision AND excluded.writer_device_id>projection_sender_blocklists.writer_device_id)", params![generation,producer,crate::json(&numbers)?,can_unblock,to_i64(logical_revision)?,writer_device_id,sequence])?;
-            Ok(true)
-        }
+        } => stage_sender_blocklist(
+            &staging,
+            numbers,
+            can_unblock,
+            logical_revision,
+            writer_device_id,
+        ),
         PrivatePayload::SenderUnblockRequest {
             request_id,
             conversation_id,
@@ -958,65 +905,317 @@ pub(super) fn reduce(
             target_device_id,
             writer_device_id,
             created_at_ms,
-        } => {
-            if !crate::sender_blocklist::valid_request(
-                conversation_id,
-                &numbers,
-                &target_device_id,
-                &writer_device_id,
-                producer,
-                created_at_ms,
-            ) {
-                return Ok(false);
-            }
-            let conversation_id = crate::conversation_merge::survivor(conn, conversation_id)?;
-            conn.execute("INSERT INTO projection_sender_unblock_requests(generation,request_id,conversation_id,target_device_id,numbers,status,created_at_ms) VALUES(?,?,?,?,?,'pending',?) ON CONFLICT(generation,request_id) DO NOTHING", params![generation,request_id.to_string(),conversation_id.to_string(),target_device_id,crate::json(&numbers)?,created_at_ms])?;
-            Ok(true)
-        }
+        } => stage_sender_unblock_request(
+            &staging,
+            request_id,
+            conversation_id,
+            numbers,
+            target_device_id,
+            writer_device_id,
+            created_at_ms,
+        ),
         PrivatePayload::SenderUnblockResult {
             request_id,
             outcome,
             writer_device_id,
-        } => {
-            if writer_device_id != producer {
-                return Ok(false);
-            }
-            conn.execute("UPDATE projection_sender_unblock_requests SET status=? WHERE generation=? AND request_id=? AND target_device_id=? AND status='pending'", params![crate::sender_blocklist::outcome_code(outcome), generation, request_id.to_string(), producer])?;
-            Ok(true)
-        }
+        } => stage_sender_unblock_result(&staging, request_id, outcome, writer_device_id),
         PrivatePayload::ConversationTone {
             seed,
             palette_index,
             logical_revision,
             writer_device_id,
-        } => {
-            if !conversation_tones::valid_event(
-                &seed,
-                palette_index,
-                logical_revision,
-                &writer_device_id,
-                producer,
-            ) {
-                return Ok(false);
-            }
-            conn.execute("INSERT INTO projection_conversation_tones(generation,seed,palette_index,source_sequence,producer_device_id,logical_revision,writer_device_id) VALUES(?,?,?,?,?,?,?) ON CONFLICT(generation,seed) DO UPDATE SET palette_index=excluded.palette_index,source_sequence=excluded.source_sequence,producer_device_id=excluded.producer_device_id,logical_revision=excluded.logical_revision,writer_device_id=excluded.writer_device_id WHERE excluded.logical_revision>projection_conversation_tones.logical_revision OR (excluded.logical_revision=projection_conversation_tones.logical_revision AND excluded.writer_device_id>projection_conversation_tones.writer_device_id)", params![generation, seed, palette_index, sequence, producer, to_i64(logical_revision)?, writer_device_id])?;
-            Ok(true)
-        }
+        } => stage_conversation_tone(
+            &staging,
+            seed,
+            palette_index,
+            logical_revision,
+            writer_device_id,
+        ),
         PrivatePayload::NotificationPreferences {
             preferences,
             logical_revision,
             writer_device_id,
-        } => {
-            if !notification_preferences::valid_event(logical_revision, &writer_device_id, producer)
-            {
-                return Ok(false);
-            }
-            conn.execute("INSERT INTO projection_notification_preferences(generation,message_banners,mirrored_banners,preview,mute_with_heads,show_source,source_sequence,producer_device_id,logical_revision,writer_device_id) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(generation) DO UPDATE SET message_banners=excluded.message_banners,mirrored_banners=excluded.mirrored_banners,preview=excluded.preview,mute_with_heads=excluded.mute_with_heads,show_source=excluded.show_source,source_sequence=excluded.source_sequence,producer_device_id=excluded.producer_device_id,logical_revision=excluded.logical_revision,writer_device_id=excluded.writer_device_id WHERE excluded.logical_revision>projection_notification_preferences.logical_revision OR (excluded.logical_revision=projection_notification_preferences.logical_revision AND excluded.writer_device_id>projection_notification_preferences.writer_device_id)", params![generation, preferences.message_banners, preferences.mirrored_banners, notification_preferences::preview_code(preferences.preview), preferences.mute_with_heads, preferences.show_source, sequence, producer, to_i64(logical_revision)?, writer_device_id])?;
-            Ok(true)
-        }
+        } => stage_notification_preferences(
+            &staging,
+            preferences,
+            logical_revision,
+            writer_device_id,
+        ),
         // Edit requests/results, dismissals and unknown kinds carry no staged state.
         _ => Ok(true),
     }
+}
+
+/// The stage one private record is reduced into: its generation, producer and sequence.
+#[derive(Clone, Copy)]
+struct Staging<'a> {
+    conn: &'a Connection,
+    generation: i64,
+    producer: &'a str,
+    sequence: i64,
+}
+
+fn stage_rcs_conversation_metadata(
+    staging: &Staging<'_>,
+    metadata: crate::rcs_receive::RcsConversationMetadata,
+) -> Result<bool, Error> {
+    let Staging {
+        conn,
+        generation,
+        producer,
+        sequence,
+    } = *staging;
+    let producer_id = producer
+        .parse()
+        .map_err(|_| Error::InvalidRequest("producer"))?;
+    if !crate::rcs_receive::valid_metadata(&metadata, producer_id) {
+        return Ok(false);
+    }
+    let conversation_id = crate::conversation_merge::survivor(conn, metadata.conversation_id)?;
+    conn.execute(
+        "INSERT INTO projection_rcs_conversation_metadata(generation,conversation_id,rcs_encryption,rcs_history_gap,logical_revision,writer_device_id,producer_device_id,source_sequence) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(generation,conversation_id) DO UPDATE SET rcs_encryption=excluded.rcs_encryption,rcs_history_gap=excluded.rcs_history_gap,logical_revision=excluded.logical_revision,writer_device_id=excluded.writer_device_id,producer_device_id=excluded.producer_device_id,source_sequence=excluded.source_sequence WHERE excluded.logical_revision>projection_rcs_conversation_metadata.logical_revision OR (excluded.logical_revision=projection_rcs_conversation_metadata.logical_revision AND excluded.writer_device_id>projection_rcs_conversation_metadata.writer_device_id)",
+        params![generation, conversation_id.to_string(), metadata.rcs_encryption.map(i64::from), metadata.rcs_history_gap, to_i64(metadata.logical_revision)?, metadata.writer_device_id, producer, sequence],
+    )?;
+    Ok(true)
+}
+
+fn stage_notification_posted(
+    staging: &Staging<'_>,
+    me: &str,
+    notification: NotificationWire,
+) -> Result<bool, Error> {
+    let Staging {
+        conn,
+        generation,
+        producer,
+        sequence,
+    } = *staging;
+    if !notifications::valid_wire(&notification) || notification.target.source_device_id != producer
+    {
+        return Ok(false);
+    }
+    if producer != me {
+        stage_post(conn, generation, &notification, sequence)?;
+    }
+    Ok(true)
+}
+
+fn stage_notification_removed(
+    staging: &Staging<'_>,
+    me: &str,
+    target: NotificationTarget,
+    instance: String,
+) -> Result<bool, Error> {
+    let Staging {
+        conn,
+        generation,
+        producer,
+        sequence,
+    } = *staging;
+    if !notifications::valid_target(&target)
+        || !notifications::valid(&instance)
+        || target.source_device_id != producer
+    {
+        return Ok(false);
+    }
+    if producer != me {
+        stage_removal(conn, generation, &target, sequence)?;
+    }
+    Ok(true)
+}
+
+fn stage_app_filter(
+    staging: &Staging<'_>,
+    filter: AppFilter,
+    logical_revision: u64,
+    writer_device_id: String,
+) -> Result<bool, Error> {
+    let Staging {
+        conn,
+        generation,
+        producer,
+        sequence,
+    } = *staging;
+    if !notifications::valid_filter_event(&filter, logical_revision, &writer_device_id, producer) {
+        return Ok(false);
+    }
+    conn.execute(
+        "INSERT INTO projection_filters(generation,source_device_id,package_name,app_name,muted,source_sequence,producer_device_id,logical_revision,writer_device_id) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(generation,source_device_id,package_name) DO UPDATE SET app_name=excluded.app_name,muted=excluded.muted,source_sequence=excluded.source_sequence,producer_device_id=excluded.producer_device_id,logical_revision=excluded.logical_revision,writer_device_id=excluded.writer_device_id WHERE excluded.logical_revision>projection_filters.logical_revision OR (excluded.logical_revision=projection_filters.logical_revision AND excluded.writer_device_id>projection_filters.writer_device_id)",
+        params![generation, filter.source_device_id, filter.package_name, filter.app_name, filter.muted, sequence, producer, to_i64(logical_revision)?, writer_device_id],
+    )?;
+    Ok(true)
+}
+
+fn stage_conversation_pin(
+    staging: &Staging<'_>,
+    conversation_id: crate::ConversationId,
+    pinned: bool,
+    logical_revision: u64,
+    writer_device_id: String,
+) -> Result<bool, Error> {
+    let Staging {
+        conn,
+        generation,
+        producer,
+        sequence,
+    } = *staging;
+    if !conversation_pinning::valid_event(
+        conversation_id,
+        logical_revision,
+        &writer_device_id,
+        producer,
+    ) {
+        return Ok(false);
+    }
+    conn.execute("INSERT INTO projection_conversation_pins(generation,conversation_id,pinned,source_sequence,producer_device_id,logical_revision,writer_device_id) VALUES(?,?,?,?,?,?,?) ON CONFLICT(generation,conversation_id) DO UPDATE SET pinned=excluded.pinned,source_sequence=excluded.source_sequence,producer_device_id=excluded.producer_device_id,logical_revision=excluded.logical_revision,writer_device_id=excluded.writer_device_id WHERE excluded.logical_revision>projection_conversation_pins.logical_revision OR (excluded.logical_revision=projection_conversation_pins.logical_revision AND (excluded.writer_device_id>projection_conversation_pins.writer_device_id OR (excluded.writer_device_id=projection_conversation_pins.writer_device_id AND excluded.source_sequence>projection_conversation_pins.source_sequence)))", params![generation, conversation_id.to_string(), pinned, sequence, producer, to_i64(logical_revision)?, writer_device_id])?;
+    Ok(true)
+}
+
+fn stage_conversation_folder(
+    staging: &Staging<'_>,
+    conversation_id: crate::ConversationId,
+    folder: crate::ConversationFolder,
+    archived_through_ms: Option<i64>,
+    logical_revision: u64,
+    writer_device_id: String,
+) -> Result<bool, Error> {
+    let Staging {
+        conn,
+        generation,
+        producer,
+        sequence,
+    } = *staging;
+    if !conversation_folders::valid_event(
+        conversation_id,
+        folder,
+        archived_through_ms,
+        logical_revision,
+        &writer_device_id,
+        producer,
+    ) {
+        return Ok(false);
+    }
+    conn.execute("INSERT INTO projection_conversation_folders(generation,conversation_id,folder,archived_through_ms,source_sequence,producer_device_id,logical_revision,writer_device_id) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(generation,conversation_id) DO UPDATE SET folder=excluded.folder,archived_through_ms=excluded.archived_through_ms,source_sequence=excluded.source_sequence,producer_device_id=excluded.producer_device_id,logical_revision=excluded.logical_revision,writer_device_id=excluded.writer_device_id WHERE excluded.logical_revision>projection_conversation_folders.logical_revision OR (excluded.logical_revision=projection_conversation_folders.logical_revision AND (excluded.writer_device_id>projection_conversation_folders.writer_device_id OR (excluded.writer_device_id=projection_conversation_folders.writer_device_id AND excluded.source_sequence>projection_conversation_folders.source_sequence)))", params![generation, conversation_id.to_string(), folder.as_str(), archived_through_ms, sequence, producer, to_i64(logical_revision)?, writer_device_id])?;
+    Ok(true)
+}
+
+fn stage_sender_blocklist(
+    staging: &Staging<'_>,
+    numbers: Vec<String>,
+    can_unblock: bool,
+    logical_revision: u64,
+    writer_device_id: String,
+) -> Result<bool, Error> {
+    let Staging {
+        conn,
+        generation,
+        producer,
+        sequence,
+    } = *staging;
+    if !crate::sender_blocklist::valid_blocklist(
+        &numbers,
+        logical_revision,
+        &writer_device_id,
+        producer,
+    ) {
+        return Ok(false);
+    }
+    conn.execute("INSERT INTO projection_sender_blocklists(generation,producer_device_id,numbers,can_unblock,logical_revision,writer_device_id,source_sequence) VALUES(?,?,?,?,?,?,?) ON CONFLICT(generation,producer_device_id) DO UPDATE SET numbers=excluded.numbers,can_unblock=excluded.can_unblock,logical_revision=excluded.logical_revision,writer_device_id=excluded.writer_device_id,source_sequence=excluded.source_sequence WHERE excluded.logical_revision>projection_sender_blocklists.logical_revision OR (excluded.logical_revision=projection_sender_blocklists.logical_revision AND excluded.writer_device_id>projection_sender_blocklists.writer_device_id)", params![generation,producer,crate::json(&numbers)?,can_unblock,to_i64(logical_revision)?,writer_device_id,sequence])?;
+    Ok(true)
+}
+
+fn stage_sender_unblock_request(
+    staging: &Staging<'_>,
+    request_id: uuid::Uuid,
+    conversation_id: crate::ConversationId,
+    numbers: Vec<String>,
+    target_device_id: String,
+    writer_device_id: String,
+    created_at_ms: i64,
+) -> Result<bool, Error> {
+    let Staging {
+        conn,
+        generation,
+        producer,
+        ..
+    } = *staging;
+    if !crate::sender_blocklist::valid_request(
+        conversation_id,
+        &numbers,
+        &target_device_id,
+        &writer_device_id,
+        producer,
+        created_at_ms,
+    ) {
+        return Ok(false);
+    }
+    let conversation_id = crate::conversation_merge::survivor(conn, conversation_id)?;
+    conn.execute("INSERT INTO projection_sender_unblock_requests(generation,request_id,conversation_id,target_device_id,numbers,status,created_at_ms) VALUES(?,?,?,?,?,'pending',?) ON CONFLICT(generation,request_id) DO NOTHING", params![generation,request_id.to_string(),conversation_id.to_string(),target_device_id,crate::json(&numbers)?,created_at_ms])?;
+    Ok(true)
+}
+
+fn stage_sender_unblock_result(
+    staging: &Staging<'_>,
+    request_id: uuid::Uuid,
+    outcome: crate::SenderUnblockOutcome,
+    writer_device_id: String,
+) -> Result<bool, Error> {
+    let Staging {
+        conn,
+        generation,
+        producer,
+        ..
+    } = *staging;
+    if writer_device_id != producer {
+        return Ok(false);
+    }
+    conn.execute("UPDATE projection_sender_unblock_requests SET status=? WHERE generation=? AND request_id=? AND target_device_id=? AND status='pending'", params![crate::sender_blocklist::outcome_code(outcome), generation, request_id.to_string(), producer])?;
+    Ok(true)
+}
+
+fn stage_conversation_tone(
+    staging: &Staging<'_>,
+    seed: String,
+    palette_index: Option<u8>,
+    logical_revision: u64,
+    writer_device_id: String,
+) -> Result<bool, Error> {
+    let Staging {
+        conn,
+        generation,
+        producer,
+        sequence,
+    } = *staging;
+    if !conversation_tones::valid_event(
+        &seed,
+        palette_index,
+        logical_revision,
+        &writer_device_id,
+        producer,
+    ) {
+        return Ok(false);
+    }
+    conn.execute("INSERT INTO projection_conversation_tones(generation,seed,palette_index,source_sequence,producer_device_id,logical_revision,writer_device_id) VALUES(?,?,?,?,?,?,?) ON CONFLICT(generation,seed) DO UPDATE SET palette_index=excluded.palette_index,source_sequence=excluded.source_sequence,producer_device_id=excluded.producer_device_id,logical_revision=excluded.logical_revision,writer_device_id=excluded.writer_device_id WHERE excluded.logical_revision>projection_conversation_tones.logical_revision OR (excluded.logical_revision=projection_conversation_tones.logical_revision AND excluded.writer_device_id>projection_conversation_tones.writer_device_id)", params![generation, seed, palette_index, sequence, producer, to_i64(logical_revision)?, writer_device_id])?;
+    Ok(true)
+}
+
+fn stage_notification_preferences(
+    staging: &Staging<'_>,
+    preferences: crate::NotificationPreferences,
+    logical_revision: u64,
+    writer_device_id: String,
+) -> Result<bool, Error> {
+    let Staging {
+        conn,
+        generation,
+        producer,
+        sequence,
+    } = *staging;
+    if !notification_preferences::valid_event(logical_revision, &writer_device_id, producer) {
+        return Ok(false);
+    }
+    conn.execute("INSERT INTO projection_notification_preferences(generation,message_banners,mirrored_banners,preview,mute_with_heads,show_source,source_sequence,producer_device_id,logical_revision,writer_device_id) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(generation) DO UPDATE SET message_banners=excluded.message_banners,mirrored_banners=excluded.mirrored_banners,preview=excluded.preview,mute_with_heads=excluded.mute_with_heads,show_source=excluded.show_source,source_sequence=excluded.source_sequence,producer_device_id=excluded.producer_device_id,logical_revision=excluded.logical_revision,writer_device_id=excluded.writer_device_id WHERE excluded.logical_revision>projection_notification_preferences.logical_revision OR (excluded.logical_revision=projection_notification_preferences.logical_revision AND excluded.writer_device_id>projection_notification_preferences.writer_device_id)", params![generation, preferences.message_banners, preferences.mirrored_banners, notification_preferences::preview_code(preferences.preview), preferences.mute_with_heads, preferences.show_source, sequence, producer, to_i64(logical_revision)?, writer_device_id])?;
+    Ok(true)
 }
 
 /// The publication-generation merge of a staged contact upsert. Staged rows always carry a
@@ -1564,6 +1763,26 @@ fn promote(
     retarget_succeeded_owners(conn, generation)?;
     // Stored books named by a succeeded owner move first, so the stage is applied over them.
     crate::device_succession::move_stale_book_owners(conn)?;
+    promote_contact_books(conn, generation, me)?;
+    // A staged book or contact may name a succeeded owner; it moves to the terminal successor as
+    // live succession moves it, so a later deletion of that successor's book matches it.
+    crate::device_succession::move_stale_book_owners(conn)?;
+    promote_contact_photos(conn, generation)?;
+    promote_notifications(conn, generation, me)?;
+    promote_rcs_state(conn, ctx, generation, high_water)?;
+    promote_stale_filters_and_pins(conn, generation, me, high_water)?;
+    promote_stale_folders(conn, generation, me, high_water)?;
+    promote_sender_lists(conn, generation, me)?;
+    promote_folder_rows(conn, generation)?;
+    promote_pin_rows(conn, generation)?;
+    promote_tone_rows(conn, generation, me, high_water)?;
+    promote_notification_preferences(conn, generation)?;
+    promote_filter_rows(conn, generation)?;
+    finish_promotion(conn, generation)
+}
+
+/// Replaces contact books, contacts and deletions with the staged ones (`promote` steps 1-3).
+fn promote_contact_books(conn: &Connection, generation: i64, me: &str) -> Result<(), Error> {
     // A NULL-provenance contact is judged by its book as it stood before this promotion.
     conn.execute("DROP TABLE IF EXISTS temp.prior_book_generations", [])?;
     conn.execute(
@@ -1605,9 +1824,11 @@ fn promote(
         params![me, generation],
     )?;
     conn.execute("DROP TABLE temp.prior_book_generations", [])?;
-    // A staged book or contact may name a succeeded owner; it moves to the terminal successor as
-    // live succession moves it, so a later deletion of that successor's book matches it.
-    crate::device_succession::move_stale_book_owners(conn)?;
+    Ok(())
+}
+
+/// Syncs photo holders of the promoted contacts, then drops orphaned contact references.
+fn promote_contact_photos(conn: &Connection, generation: i64) -> Result<(), Error> {
     // Photo holders follow the stored rows, exactly as after a live apply.
     let mut after = (String::new(), String::new());
     loop {
@@ -1631,7 +1852,11 @@ fn promote(
         "DELETE FROM contact_photo_references WHERE holder_kind='contact' AND NOT EXISTS(SELECT 1 FROM contacts c WHERE c.book_id=contact_photo_references.book_id AND c.id=contact_photo_references.holder_id)",
         [],
     )?;
+    Ok(())
+}
 
+/// Applies notifications, tombstones, dismissals and app filters from other sources.
+fn promote_notifications(conn: &Connection, generation: i64, me: &str) -> Result<(), Error> {
     // Notifications from other sources. Tombstones only accumulate (a lifetime never returns).
     // A row still produced by a retained legacy record that was applied by promotion stays
     // unless a staged tombstone for its lifetime is at least as new.
@@ -1659,7 +1884,16 @@ fn promote(
         params![me, generation],
     )?;
     notifications::prune_banners(conn)?;
+    Ok(())
+}
 
+/// Applies RCS message status and conversation metadata, then releases snapshot origins.
+fn promote_rcs_state(
+    conn: &Connection,
+    ctx: &Ctx,
+    generation: i64,
+    high_water: i64,
+) -> Result<(), Error> {
     conn.execute(
         "INSERT INTO rcs_message_status(message_id,status_rank,rcs_reported) SELECT message_id,status_rank,rcs_reported FROM projection_rcs_message_status WHERE generation=? ON CONFLICT(message_id) DO UPDATE SET status_rank=MAX(rcs_message_status.status_rank,excluded.status_rank),rcs_reported=MAX(rcs_message_status.rcs_reported,excluded.rcs_reported) WHERE excluded.status_rank>rcs_message_status.status_rank OR excluded.rcs_reported>rcs_message_status.rcs_reported",
         [generation],
@@ -1669,7 +1903,16 @@ fn promote(
         [generation],
     )?;
     release_promoted_snapshot_origins(conn, ctx, generation, high_water)?;
+    Ok(())
+}
 
+/// Removes app filters and conversation pins the staged snapshot does not cover.
+fn promote_stale_filters_and_pins(
+    conn: &Connection,
+    generation: i64,
+    me: &str,
+    high_water: i64,
+) -> Result<(), Error> {
     // App filters (any source, any writer). This device's own write is kept while there is
     // no proof the snapshot covers it: its outbox row's echo is not journaled at or below the
     // high-water (unsent, or accepted after the snapshot was taken). A write still produced by
@@ -1692,6 +1935,16 @@ fn promote(
                 AND NOT EXISTS(SELECT 1 FROM journal j WHERE j.envelope_id=o.envelope_id AND j.cursor<=?3)))",
         params![me, generation, high_water],
     )?;
+    Ok(())
+}
+
+/// Removes conversation folders the staged snapshot does not cover.
+fn promote_stale_folders(
+    conn: &Connection,
+    generation: i64,
+    me: &str,
+    high_water: i64,
+) -> Result<(), Error> {
     conn.execute(
         "DELETE FROM conversation_folders WHERE logical_revision>0
            AND NOT EXISTS(SELECT 1 FROM projection_conversation_folders s WHERE s.generation=?2 AND s.conversation_id=conversation_folders.conversation_id)
@@ -1699,11 +1952,21 @@ fn promote(
            AND NOT (conversation_folders.producer_device_id=?1 AND EXISTS(SELECT 1 FROM outbox o WHERE o.seq=conversation_folders.source_sequence AND NOT EXISTS(SELECT 1 FROM journal j WHERE j.envelope_id=o.envelope_id AND j.cursor<=?3)))",
         params![me, generation, high_water],
     )?;
+    Ok(())
+}
+
+/// Replaces remote sender blocklists and unblock requests with the staged ones.
+fn promote_sender_lists(conn: &Connection, generation: i64, me: &str) -> Result<(), Error> {
     // This device's own list is republished from the phone; never drop it on promotion.
     conn.execute("DELETE FROM sender_blocklists WHERE producer_device_id<>?2 AND NOT EXISTS(SELECT 1 FROM projection_sender_blocklists s WHERE s.generation=?1 AND s.producer_device_id=sender_blocklists.producer_device_id)", params![generation, me])?;
     conn.execute("INSERT INTO sender_blocklists(producer_device_id,numbers,can_unblock,logical_revision,writer_device_id,source_sequence) SELECT producer_device_id,numbers,can_unblock,logical_revision,writer_device_id,source_sequence FROM projection_sender_blocklists WHERE generation=? ON CONFLICT(producer_device_id) DO UPDATE SET numbers=excluded.numbers,can_unblock=excluded.can_unblock,logical_revision=excluded.logical_revision,writer_device_id=excluded.writer_device_id,source_sequence=excluded.source_sequence WHERE excluded.logical_revision>sender_blocklists.logical_revision OR (excluded.logical_revision=sender_blocklists.logical_revision AND excluded.writer_device_id>sender_blocklists.writer_device_id)", [generation])?;
     conn.execute("DELETE FROM sender_unblock_requests WHERE historical=1 AND NOT EXISTS(SELECT 1 FROM projection_sender_unblock_requests s WHERE s.generation=? AND s.request_id=sender_unblock_requests.request_id)", [generation])?;
     conn.execute("INSERT INTO sender_unblock_requests(request_id,conversation_id,target_device_id,numbers,status,historical,created_at_ms) SELECT s.request_id,COALESCE(m.target_id,s.conversation_id),s.target_device_id,s.numbers,s.status,1,s.created_at_ms FROM projection_sender_unblock_requests s LEFT JOIN conversation_merges m ON m.source_id=s.conversation_id WHERE s.generation=? ON CONFLICT(request_id) DO UPDATE SET status=excluded.status WHERE sender_unblock_requests.status='pending' AND excluded.status<>'pending'", [generation])?;
+    Ok(())
+}
+
+/// Applies staged conversation folders through the live last-writer-wins gate.
+fn promote_folder_rows(conn: &Connection, generation: i64) -> Result<(), Error> {
     let mut after_folder = String::new();
     loop {
         type FolderRow = (String, String, Option<i64>, i64, String, i64, String);
@@ -1741,6 +2004,11 @@ fn promote(
             )?;
         }
     }
+    Ok(())
+}
+
+/// Applies staged conversation pins through the live last-writer-wins gate.
+fn promote_pin_rows(conn: &Connection, generation: i64) -> Result<(), Error> {
     let mut after_pin = String::new();
     loop {
         let page: Vec<(String, bool, i64, String, i64, String)> = conn.prepare("SELECT conversation_id,pinned,source_sequence,producer_device_id,logical_revision,writer_device_id FROM projection_conversation_pins WHERE generation=? AND conversation_id>? ORDER BY conversation_id LIMIT ?")?.query_map(params![generation, after_pin, PROMOTE_PAGE], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?.collect::<Result<_, _>>()?;
@@ -1760,6 +2028,16 @@ fn promote(
             )?;
         }
     }
+    Ok(())
+}
+
+/// Removes unproven conversation tones, then applies staged ones.
+fn promote_tone_rows(
+    conn: &Connection,
+    generation: i64,
+    me: &str,
+    high_water: i64,
+) -> Result<(), Error> {
     conn.execute(
         "DELETE FROM conversation_tones WHERE logical_revision>0
            AND NOT EXISTS(SELECT 1 FROM projection_conversation_tones s WHERE s.generation=?2 AND s.seed=conversation_tones.seed)
@@ -1788,6 +2066,11 @@ fn promote(
             )?;
         }
     }
+    Ok(())
+}
+
+/// Applies the staged notification preferences through the live gate.
+fn promote_notification_preferences(conn: &Connection, generation: i64) -> Result<(), Error> {
     // Preferences have no deletion semantics: a snapshot that omits them cannot prove an older
     // value was removed (for example, a pre-compaction event is absent from retained records).
     type StagedNotificationPreferences = (bool, bool, String, bool, bool, i64, String, i64, String);
@@ -1823,6 +2106,11 @@ fn promote(
             u64::try_from(sequence).map_err(|_| Error::Database)?,
         )?;
     }
+    Ok(())
+}
+
+/// Applies staged app filters through the live gate, with their mute side effects.
+fn promote_filter_rows(conn: &Connection, generation: i64) -> Result<(), Error> {
     let mut after = (String::new(), String::new());
     loop {
         type Row = (String, String, String, bool, i64, String, i64, String);
@@ -1865,7 +2153,11 @@ fn promote(
             )?;
         }
     }
+    Ok(())
+}
 
+/// Marks the generation promoted and supersedes the previous one.
+fn finish_promotion(conn: &Connection, generation: i64) -> Result<(), Error> {
     conn.execute(
         "UPDATE projection_generations SET state='superseded' WHERE state='promoted' AND generation!=?",
         params![generation],

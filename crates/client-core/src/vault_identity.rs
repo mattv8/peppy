@@ -57,12 +57,7 @@ pub enum VaultIdentityAdoption {
     },
 }
 
-pub(crate) struct StagedPending {
-    pub operation: Uuid,
-    pub epoch: u32,
-    pub fingerprint: String,
-    pub anchor: VaultIdentityAnchor,
-}
+pub(crate) type StagedPending = StagedAnchor;
 
 pub(crate) struct StagedAnchor {
     pub operation: Uuid,
@@ -402,7 +397,7 @@ pub(crate) fn export_recovery_key(store: &Store, epoch: u32) -> Result<Vec<u8>, 
         .identity_recovery_keys
         .get(&epoch)
         .ok_or(Error::KeysUnavailable)?;
-    let mut bytes = Vec::with_capacity(137);
+    let mut bytes = Zeroizing::new(Vec::with_capacity(137));
     bytes.extend_from_slice(b"PIK1");
     bytes.push(1);
     bytes.extend_from_slice(store.config.vault_id.0.as_bytes());
@@ -410,7 +405,7 @@ pub(crate) fn export_recovery_key(store: &Store, epoch: u32) -> Result<Vec<u8>, 
     bytes.extend_from_slice(&epoch.to_be_bytes());
     bytes.extend_from_slice(profile.fingerprint.as_bytes());
     key.with_native_cache_bytes(|value| bytes.extend_from_slice(value));
-    Ok(bytes)
+    Ok(bytes.to_vec())
 }
 pub(crate) fn import_recovery_key(store: &mut Store, bytes: &[u8]) -> Result<(), Error> {
     if bytes.len() != 137 || &bytes[..4] != b"PIK1" || bytes[4] != 1 {

@@ -123,6 +123,7 @@ path = "tests/send_cancellation_projections.rs"
 
 [dependencies]
 base64.workspace = true
+libsodium-rs.workspace = true
 peppy-crypto.workspace = true
 peppy-domain.workspace = true
 peppy-phone-rules.workspace = true

@@ -281,6 +281,13 @@ pub(crate) fn classify_record(
     conn: &Connection,
     record: &ConversationCandidateRecord,
 ) -> Result<(GroupProof, BTreeSet<String>), Error> {
+    Ok(classify_record_with_own(record, &own_addresses(conn)?))
+}
+
+fn classify_record_with_own(
+    record: &ConversationCandidateRecord,
+    own: &BTreeSet<String>,
+) -> (GroupProof, BTreeSet<String>) {
     let visible = record
         .participants
         .iter()
@@ -296,7 +303,6 @@ pub(crate) fn classify_record(
                 || !participant.canonical_address_present
                 || !canonical_e164(&participant.canonical_address)
         });
-    let own = own_addresses(conn)?;
     let members = visible
         .iter()
         .filter(|participant| !participant.self_)
@@ -304,7 +310,7 @@ pub(crate) fn classify_record(
         .filter(|address| !own.contains(address))
         .collect::<BTreeSet<_>>();
     if record.read_only || self_count != 1 {
-        return Ok((GroupProof::Withdrawn, members));
+        return (GroupProof::Withdrawn, members);
     }
     if !record.group
         || !record.is_group_chat
@@ -318,9 +324,9 @@ pub(crate) fn classify_record(
                 .count()
         || members.len() < 2
     {
-        return Ok((GroupProof::NotProvable, members));
+        return (GroupProof::NotProvable, members);
     }
-    Ok((GroupProof::Provable, members))
+    (GroupProof::Provable, members)
 }
 
 /// Every vault own address (all devices and SIMs), canonicalised like Google's participants.
@@ -333,14 +339,7 @@ pub(crate) fn own_addresses(conn: &Connection) -> Result<BTreeSet<String>, Error
         .map_err(Into::into)
 }
 
-fn canonical_e164(address: &str) -> bool {
-    let Some(digits) = address.strip_prefix('+') else {
-        return false;
-    };
-    (1..=15).contains(&digits.len())
-        && matches!(digits.as_bytes().first(), Some(b'1'..=b'9'))
-        && digits.bytes().all(|digit| digit.is_ascii_digit())
-}
+use crate::group_metadata::canonical_e164;
 
 fn valid_snapshot(snapshot: &ConversationCandidateSnapshot) -> bool {
     snapshot.code == "conversation_candidate_snapshot"
@@ -405,6 +404,7 @@ pub(crate) fn ingest_snapshot(
     )?;
     let claimed = claimed_google_ids(conn)?;
     let mut candidates = None;
+    let mut own = None;
     for (google, record) in &records {
         if handled.contains(*google) {
             continue;
@@ -413,15 +413,29 @@ pub(crate) fn ingest_snapshot(
             report.conflicts += 1;
             continue;
         }
-        let (proof, members) = classify_record(conn, record)?;
+        if own.is_none() {
+            own = Some(own_addresses(conn)?);
+        }
+        let (proof, members) = classify_record_with_own(record, own.as_ref().unwrap());
         if proof != GroupProof::Provable {
             report.not_provable += 1;
             continue;
         }
         if candidates.is_none() {
-            candidates = Some(roster_candidates(conn)?);
+            let mut by_roster: HashMap<BTreeSet<String>, Vec<Candidate>> = HashMap::new();
+            for candidate in roster_candidates(conn)? {
+                by_roster
+                    .entry(candidate.members.clone())
+                    .or_default()
+                    .push(candidate);
+            }
+            candidates = Some(by_roster);
         }
-        let candidate_list = candidates.as_deref().unwrap_or_default();
+        let candidate_list = candidates
+            .as_ref()
+            .and_then(|index| index.get(&members))
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         if let Some(conversation_id) = first_eligible(conn, candidate_list, &members)? {
             link(conn, ctx, conversation_id, record, &members, token, now_ms)?;
             report.linked += 1;
