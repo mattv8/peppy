@@ -343,6 +343,25 @@ func temporaryDirectory() -> URL {
     return url
 }
 
+final class ScopedTemporaryDirectory {
+    let url = temporaryDirectory()
+
+    deinit { try? FileManager.default.removeItem(at: url) }
+}
+
+final class IsolatedSnapshotTooLargeStore {
+    private let suite = "peppy.test.\(UUID().uuidString)"
+    private let defaults: UserDefaults
+    let store: SnapshotTooLargeStore
+
+    init() {
+        defaults = UserDefaults(suiteName: suite)!
+        store = SnapshotTooLargeStore(defaults: defaults)
+    }
+
+    deinit { defaults.removePersistentDomain(forName: suite) }
+}
+
 /// Each device publishes one `network_records_capability` record when its keys install (ADR A4). The record
 /// is journaled and uploaded beside the SMS these tests send, so counts and cursors include it per device.
 let capabilityEnvelopesPerDevice = 1

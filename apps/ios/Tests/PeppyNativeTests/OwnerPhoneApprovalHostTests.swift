@@ -206,7 +206,7 @@ import Testing
         #expect(status.stage == .approved, "an approved invitation past expiry is still approved")
         #expect(await approver.rotateIfNeeded(requested: .transfer) == polled)
         #expect(await approver.cancel() == .failed("enrollment-state"))
-        #expect(transport.requests.allSatisfy { !$0.hasPrefix("DELETE") && !$0.hasPrefix("POST /v1/enrollment/invitations ") })
+        #expect(transport.requests.allSatisfy { !$0.hasPrefix("DELETE") && $0 != "POST /v1/enrollment/invitations" })
     }
 
     @Test func approvedPollFailureNeverCreatesAReplacementInvitation() async {

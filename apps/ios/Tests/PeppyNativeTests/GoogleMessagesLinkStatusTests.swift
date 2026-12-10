@@ -140,7 +140,9 @@ import Testing
             allowLoopbackHTTP: false
         )
         _ = try await session.importCredential(server.credential(deviceId: gatewayID))
+        _ = try await session.unlock(passphrase: "io synthetic vault passphrase")
         let pathsBeforeRead = server.paths
+        let accountsBeforeRead = Dictionary(uniqueKeysWithValues: store.accounts.map { ($0, store.value($0)) })
 
         let values = await session.googleMessagesLinkStatuses(
             for: [DeviceRosterItem(id: gatewayID, role: "gateway", revoked: false, keyEpoch: 1)],
@@ -149,5 +151,7 @@ import Testing
 
         #expect(values.isEmpty)
         #expect(server.paths == pathsBeforeRead)
+        #expect(Dictionary(uniqueKeysWithValues: store.accounts.map { ($0, store.value($0)) }) == accountsBeforeRead)
+        await session.close()
     }
 }

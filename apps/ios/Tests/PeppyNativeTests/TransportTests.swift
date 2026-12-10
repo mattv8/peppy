@@ -7,15 +7,30 @@ import XCTest
 
 /// Serves canned responses to `URLSessionTransport` without a network.
 final class StubProtocol: URLProtocol, @unchecked Sendable {
-    nonisolated(unsafe) static var response: (status: Int, headers: [String: String], body: Data) = (200, [:], Data())
-    nonisolated(unsafe) static var hang = false
+    struct Reply: Sendable {
+        let status: Int
+        let headers: [String: String]
+        let body: Data
+        let hang: Bool
+        var started: (@Sendable () -> Void)? = nil
+    }
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var replies: [String: Reply] = [:]
+
+    static func set(_ reply: Reply?, for host: String) {
+        lock.withLock { replies[host] = reply }
+    }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
-        if Self.hang { return }
-        let reply = Self.response
+        guard let host = request.url?.host, let reply = Self.lock.withLock({ Self.replies[host] }) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.resourceUnavailable))
+            return
+        }
+        reply.started?()
+        if reply.hang { return }
         let http = HTTPURLResponse(url: request.url!, statusCode: reply.status, httpVersion: "HTTP/1.1", headerFields: reply.headers)!
         client?.urlProtocol(self, didReceive: http, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: reply.body)
@@ -25,36 +40,39 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
-@Suite(.serialized) struct TransportTests {
+@Suite struct TransportTests {
     func transport() -> URLSessionTransport {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [StubProtocol.self]
         return URLSessionTransport(configuration: configuration)
     }
 
-    func request(limit: Int = 1024) -> HTTPRequest {
-        HTTPRequest(method: "GET", url: URL(string: "https://push.example.test/v1/vault")!, headers: [:], body: nil, maxResponseBytes: limit)
+    func request(host: String, limit: Int = 1024) -> HTTPRequest {
+        HTTPRequest(method: "GET", url: URL(string: "https://\(host)/v1/vault")!, headers: [:], body: nil, maxResponseBytes: limit)
     }
 
     @Test func boundedBodiesAreReturned() async throws {
-        StubProtocol.hang = false
-        StubProtocol.response = (200, [:], Data("{\"ok\":true}".utf8))
-        let response = try await transport().send(request())
+        let host = UUID().uuidString.lowercased() + ".example.test"
+        defer { StubProtocol.set(nil, for: host) }
+        StubProtocol.set(.init(status: 200, headers: [:], body: Data("{\"ok\":true}".utf8), hang: false), for: host)
+        let response = try await transport().send(request(host: host))
         #expect(response.status == 200 && response.body == Data("{\"ok\":true}".utf8))
     }
 
     @Test func oversizedBodiesAreDiscarded() async throws {
-        StubProtocol.hang = false
-        StubProtocol.response = (200, [:], Data(repeating: 0x41, count: 2048))
-        await #expect(throws: ClientError.responseTooLarge(limit: 1024)) { try await transport().send(request()) }
-        StubProtocol.response = (200, ["Content-Length": "4096"], Data(repeating: 0x41, count: 4096))
-        await #expect(throws: ClientError.responseTooLarge(limit: 1024)) { try await transport().send(request()) }
+        let host = UUID().uuidString.lowercased() + ".example.test"
+        defer { StubProtocol.set(nil, for: host) }
+        StubProtocol.set(.init(status: 200, headers: [:], body: Data(repeating: 0x41, count: 2048), hang: false), for: host)
+        await #expect(throws: ClientError.responseTooLarge(limit: 1024)) { try await transport().send(request(host: host)) }
+        StubProtocol.set(.init(status: 200, headers: ["Content-Length": "4096"], body: Data(repeating: 0x41, count: 4096), hang: false), for: host)
+        await #expect(throws: ClientError.responseTooLarge(limit: 1024)) { try await transport().send(request(host: host)) }
     }
 
     @Test func redirectResponsesAreRefused() async throws {
-        StubProtocol.hang = false
-        StubProtocol.response = (302, ["Location": "https://evil.example.test/"], Data())
-        await #expect(throws: ClientError.redirectRefused) { try await transport().send(request()) }
+        let host = UUID().uuidString.lowercased() + ".example.test"
+        defer { StubProtocol.set(nil, for: host) }
+        StubProtocol.set(.init(status: 302, headers: ["Location": "https://evil.example.test/"], body: Data(), hang: false), for: host)
+        await #expect(throws: ClientError.redirectRefused) { try await transport().send(request(host: host)) }
         let followed = await RedirectRefusal().urlSession(
             URLSession.shared,
             task: URLSession.shared.dataTask(with: URL(string: "https://push.example.test")!),
@@ -65,11 +83,15 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
     }
 
     @Test func cancellingTheTaskCancelsTheRequest() async throws {
-        StubProtocol.hang = true
-        defer { StubProtocol.hang = false }
+        let host = UUID().uuidString.lowercased() + ".example.test"
+        defer { StubProtocol.set(nil, for: host) }
         let transport = transport()
-        let task = Task { try await transport.send(request()) }
-        try await Task.sleep(for: .milliseconds(100))
+        let started = AsyncStream<Void>.makeStream()
+        StubProtocol.set(.init(status: 200, headers: [:], body: Data(), hang: true, started: { started.continuation.yield(()) }), for: host)
+        let task = Task { try await transport.send(request(host: host)) }
+        defer { task.cancel(); started.continuation.finish() }
+        var iterator = started.stream.makeAsyncIterator()
+        _ = await iterator.next()
         task.cancel()
         await #expect(throws: ClientError.canceled) { try await task.value }
     }

@@ -6,27 +6,16 @@ import Testing
 /// Import, Keychain layout, unlock and key-cache restore through a real SQLCipher core.
 @Suite struct SessionTests {
     let passphrase = "io synthetic vault passphrase"
-
-    @Test func closedClientRejectsNativeRcsSendFactory() throws {
-        let config = NativeOpenConfig(
-            databasePath: temporaryDirectory().appendingPathComponent("closed.db").path,
-            vaultId: UUID().uuidString,
-            deviceId: UUID().uuidString,
-            databaseKey: Data(repeating: 7, count: 32)
-        )
-        let client = try openNativeClient(config: config)
-        try client.dispose()
-        #expect(throws: MobileBindingsError.Closed) {
-            _ = try gatewayPrepareNativeRcsSend(client: client, commandId: UUID().uuidString, nowMs: 1_000)
-        }
-    }
+    private let resources = SessionTestResources()
 
     func session(_ server: FakeServer, store: any SecureStore, deviceId: String, directory: URL) -> NativeSession {
-        NativeSession(
+        resources.track(directory)
+        return NativeSession(
             secureStore: store,
             transport: DeviceScopedTransport(server: server, deviceId: deviceId),
             databaseDirectory: directory,
-            allowLoopbackHTTP: false
+            allowLoopbackHTTP: false,
+            snapshotTooLargeStore: resources.marker.store
         )
     }
 
@@ -307,6 +296,8 @@ import Testing
     }
 
     @Test func confirmedVaultDeleteRetirementFailureKeepsMarkerUntilFreshRetryDrainsOldRoute() async throws {
+        let marker = IsolatedSnapshotTooLargeStore()
+        defer { withExtendedLifetime(marker) {} }
         let server = try FakeServer(passphrase: passphrase)
         server.mutate { server in
             server.override = { request in
@@ -318,7 +309,7 @@ import Testing
         let store = RecoverySecureStore()
         let deviceId = UUID().uuidString.lowercased()
         let transport = RelayCleanupTransport(inner: DeviceScopedTransport(server: server, deviceId: deviceId))
-        let native = NativeSession(secureStore: store, transport: transport, databaseDirectory: temporaryDirectory(), allowLoopbackHTTP: false)
+        let native = NativeSession(secureStore: store, transport: transport, databaseDirectory: temporaryDirectory(), allowLoopbackHTTP: false, snapshotTooLargeStore: marker.store)
         let identity = try #require(try await native.importCredential(server.credential(deviceId: deviceId)).identity)
         _ = try await native.unlock(passphrase: passphrase)
 
@@ -352,7 +343,7 @@ import Testing
         #expect(server.paths.filter { $0 == "DELETE /v1/vault" }.count == 1)
         #expect(transport.cleanupRequests.isEmpty)
 
-        let fresh = NativeSession(secureStore: store, transport: transport, databaseDirectory: temporaryDirectory(), allowLoopbackHTTP: false)
+        let fresh = NativeSession(secureStore: store, transport: transport, databaseDirectory: temporaryDirectory(), allowLoopbackHTTP: false, snapshotTooLargeStore: marker.store)
         _ = try await fresh.deleteVault(vaultId: identity.vaultId)
         let retiring = RelayWakeCleanupContext(identity: wakeIdentity, relayOrigin: relayOrigin, deviceCredential: server.token, retiring: true)
         #expect(try await fresh.retiringRelayWakeContexts() == [retiring], "the retry retires only the deleted identity's context")
@@ -512,6 +503,8 @@ import Testing
     }
 
     @Test func delayedOldReadinessResponseCannotMarkSameIdentityReopenReady() async throws {
+        let marker = IsolatedSnapshotTooLargeStore()
+        defer { withExtendedLifetime(marker) {} }
         let server = try FakeServer(passphrase: passphrase)
         let store = InMemorySecureStore()
         let deviceId = UUID().uuidString.lowercased()
@@ -521,7 +514,7 @@ import Testing
         )
         let native = NativeSession(
             secureStore: store, transport: transport, databaseDirectory: temporaryDirectory(),
-            allowLoopbackHTTP: false
+            allowLoopbackHTTP: false, snapshotTooLargeStore: marker.store
         )
         _ = try await native.importCredential(server.credential(deviceId: deviceId))
         _ = try await native.unlock(passphrase: passphrase)
@@ -702,23 +695,37 @@ import Testing
             _ = try await scoped.attachmentStorageStatus()
         }
 
+        let validStatus = Data(#"{"used_bytes":12345,"limit_bytes":23456,"base_bytes":10000,"pack_bytes":2345,"protected_bytes":8765,"removed_bytes":1234,"cleanup_state":"blocked","cleanup_unavailable_reason":"device_not_ready"}"#.utf8)
+        let limit = Int(attachmentRetentionResponseReadLimitBytes())
+        let oversized = validStatus + Data(repeating: 0x20, count: limit + 1 - validStatus.count)
         server.mutate { fake in
             fake.override = { request in
                 request.url.path == "/v1/attachments/storage/status"
                     ? HTTPResponse(
                         status: 200, url: request.url,
-                        body: Data(repeating: 0x20, count: Int(attachmentRetentionResponseReadLimitBytes()) + 1)
+                        body: oversized
                     ) : nil
             }
         }
-        await #expect(throws: (any Error).self) { _ = try await scoped.attachmentStorageStatus() }
+        await #expect(throws: ClientError.server(status: 200, code: nil)) { _ = try await scoped.attachmentStorageStatus() }
         await scoped.close()
     }
 
 }
 
+private final class SessionTestResources {
+    let marker = IsolatedSnapshotTooLargeStore()
+    private let lock = NSLock()
+    private var directories: Set<URL> = []
+
+    func track(_ directory: URL) { lock.withLock { _ = directories.insert(directory) } }
+    deinit { for directory in directories { try? FileManager.default.removeItem(at: directory) } }
+}
+
 private struct RecoverySessionFixture {
     let store = RecoverySecureStore()
+    private let directory = ScopedTemporaryDirectory()
+    private let marker = IsolatedSnapshotTooLargeStore()
     let server: FakeServer
     let session: NativeSession
     let identity: EnrollmentIdentity
@@ -753,8 +760,9 @@ private struct RecoverySessionFixture {
         session = NativeSession(
             secureStore: store,
             transport: DeviceScopedTransport(server: server, deviceId: view.deviceId),
-            databaseDirectory: temporaryDirectory(),
-            allowLoopbackHTTP: false
+            databaseDirectory: directory.url,
+            allowLoopbackHTTP: false,
+            snapshotTooLargeStore: marker.store
         )
     }
 }

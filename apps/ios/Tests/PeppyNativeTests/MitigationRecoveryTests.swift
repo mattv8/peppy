@@ -9,7 +9,10 @@ struct MitigationRecoveryTests {
         let store = InMemorySecureStore()
         let device = UUID().uuidString.lowercased()
         let identity = EnrollmentIdentity(origin: FakeServer.origin, vaultId: server.vaultId, deviceId: device)
-        let session = NativeSession(secureStore: store, transport: DeviceScopedTransport(server: server, deviceId: device), databaseDirectory: temporaryDirectory(), allowLoopbackHTTP: false)
+        let directory = ScopedTemporaryDirectory()
+        let markerStore = IsolatedSnapshotTooLargeStore()
+        defer { withExtendedLifetime((directory, markerStore)) {} }
+        let session = NativeSession(secureStore: store, transport: DeviceScopedTransport(server: server, deviceId: device), databaseDirectory: directory.url, allowLoopbackHTTP: false, snapshotTooLargeStore: markerStore.store)
         _ = try await session.importCredential(server.credential(deviceId: device))
         _ = try await session.unlock(passphrase: "io synthetic vault passphrase")
         server.mutate { server in
@@ -32,7 +35,10 @@ struct MitigationRecoveryTests {
         let device = UUID().uuidString.lowercased()
         let identity = EnrollmentIdentity(origin: FakeServer.origin, vaultId: server.vaultId, deviceId: device)
         let otherDevice = UUID().uuidString.lowercased()
-        let session = NativeSession(secureStore: store, transport: DeviceScopedTransport(server: server, deviceId: device), databaseDirectory: temporaryDirectory(), allowLoopbackHTTP: false)
+        let directory = ScopedTemporaryDirectory()
+        let markerStore = IsolatedSnapshotTooLargeStore()
+        defer { withExtendedLifetime((directory, markerStore)) {} }
+        let session = NativeSession(secureStore: store, transport: DeviceScopedTransport(server: server, deviceId: device), databaseDirectory: directory.url, allowLoopbackHTTP: false, snapshotTooLargeStore: markerStore.store)
         _ = try await session.importCredential(server.credential(deviceId: device))
         _ = try await session.unlock(passphrase: "io synthetic vault passphrase")
         server.mutate { server in
@@ -55,7 +61,10 @@ struct MitigationRecoveryTests {
         let device = UUID().uuidString.lowercased()
         let identity = EnrollmentIdentity(origin: FakeServer.origin, vaultId: server.vaultId, deviceId: device)
         let transport = RevokeFailureTransport(inner: DeviceScopedTransport(server: server, deviceId: device))
-        let session = NativeSession(secureStore: store, transport: transport, databaseDirectory: temporaryDirectory(), allowLoopbackHTTP: false)
+        let directory = ScopedTemporaryDirectory()
+        let markerStore = IsolatedSnapshotTooLargeStore()
+        defer { withExtendedLifetime((directory, markerStore)) {} }
+        let session = NativeSession(secureStore: store, transport: transport, databaseDirectory: directory.url, allowLoopbackHTTP: false, snapshotTooLargeStore: markerStore.store)
         _ = try await session.importCredential(server.credential(deviceId: device))
         _ = try await session.unlock(passphrase: "io synthetic vault passphrase")
         transport.failure = .forbidden
@@ -72,7 +81,10 @@ struct MitigationRecoveryTests {
         let device = UUID().uuidString.lowercased()
         let identity = EnrollmentIdentity(origin: FakeServer.origin, vaultId: server.vaultId, deviceId: device)
         let transport = RevokeFailureTransport(inner: DeviceScopedTransport(server: server, deviceId: device))
-        let session = NativeSession(secureStore: store, transport: transport, databaseDirectory: temporaryDirectory(), allowLoopbackHTTP: false)
+        let directory = ScopedTemporaryDirectory()
+        let markerStore = IsolatedSnapshotTooLargeStore()
+        defer { withExtendedLifetime((directory, markerStore)) {} }
+        let session = NativeSession(secureStore: store, transport: transport, databaseDirectory: directory.url, allowLoopbackHTTP: false, snapshotTooLargeStore: markerStore.store)
         _ = try await session.importCredential(server.credential(deviceId: device))
         _ = try await session.unlock(passphrase: "io synthetic vault passphrase")
         transport.failure = .network(code: -1009)

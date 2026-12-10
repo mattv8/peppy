@@ -47,6 +47,12 @@ import Testing
         #expect(producer.phrases == ["vault phrase", "vault phrase"])
         #expect(secure.value(identity.account("vault-secret-v2")) == "vault phrase")
         #expect(transport.bodies == ["approval", "approval"], "a retry must retain the binding's exact approval body")
+        #expect(await approvalHost.cancel() == .cancelled)
+        #expect(producer.cancelled == 0)
+        #expect(transport.requests == [
+            "POST /v1/enrollment/computers/invite/approve",
+            "POST /v1/enrollment/computers/invite/approve",
+        ])
     }
 
     @Test func secureStoreReadFailureFailsClosedWithoutPrompt() async {

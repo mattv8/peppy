@@ -125,6 +125,7 @@ import Testing
         let stored = try JSONEncoder().encode(["vault": marker])
         defaults.set(stored, forKey: "peppy.snapshot-too-large")
         let start = Date(timeIntervalSinceReferenceDate: 1_000_000)
+        #expect(!store.shouldBeginSnapshot(vaultID: "vault", build: "1", now: start.addingTimeInterval(SnapshotTooLargeStore.beginRecheckInterval - 1)))
         #expect(store.shouldBeginSnapshot(vaultID: "vault", build: "1", now: start.addingTimeInterval(SnapshotTooLargeStore.beginRecheckInterval)))
     }
 
