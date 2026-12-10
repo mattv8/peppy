@@ -191,19 +191,6 @@ public actor OwnerComputerApprovalHost {
         "/v1/enrollment/computers/\(invitationID)\(suffix.isEmpty ? "" : "/\(suffix)")"
     }
 
-    private func code(_ status: Int) -> String? {
-        guard !(200..<300).contains(status) else { return nil }
-        switch status {
-        case 404, 410: return "expired"
-        case 409: return "enrollment-state"
-        default: return "server-rejected"
-        }
-    }
-
-    private func errorCode(_ error: any Error) -> String {
-        if case ClientError.network = ClientError.wrap(error) { return "offline" }
-        return "enrollment"
-    }
 }
 
 public final class NativeOwnerComputerProducer: OwnerComputerProducer, @unchecked Sendable {

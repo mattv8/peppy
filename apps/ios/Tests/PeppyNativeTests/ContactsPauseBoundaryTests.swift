@@ -85,9 +85,6 @@ private actor PausedProvider: ContactsProvider {
         return try await base.save(write)
     }
 
-    func identifiers(matchingName name: String) async throws -> [String]? {
-        try await base.identifiers(matchingName: name)
-    }
 }
 
 @Suite(.serialized) struct ContactsPauseBoundaryTests {

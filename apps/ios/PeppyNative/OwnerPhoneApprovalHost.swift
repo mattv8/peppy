@@ -172,8 +172,8 @@ public actor OwnerPhoneApprovalHost {
             }
             let response = try await send("DELETE", path(status.invitationId), nil)
             guard let response else { return .failed("offline") }
-            guard response.status == 404 || response.status == 410 || code(response.status) == nil else {
-                return .failed(code(response.status)!)
+            if response.status != 404, response.status != 410, let error = code(response.status) {
+                return .failed(error)
             }
             try resetProducerAfterTerminalWithdrawal()
             return await start(method: requested)
@@ -323,19 +323,20 @@ public actor OwnerPhoneApprovalHost {
         "/v1/enrollment/invitations/\(id)"
     }
 
-    private func code(_ status: Int) -> String? {
-        guard !(200..<300).contains(status) else { return nil }
-        switch status {
-        case 404, 410: return "expired"
-        case 409: return "enrollment-state"
-        default: return "server-rejected"
-        }
-    }
+}
 
-    private func errorCode(_ error: any Error) -> String {
-        if case ClientError.network = ClientError.wrap(error) { return "offline" }
-        return "enrollment"
+func code(_ status: Int) -> String? {
+    guard !(200..<300).contains(status) else { return nil }
+    switch status {
+    case 404, 410: return "expired"
+    case 409: return "enrollment-state"
+    default: return "server-rejected"
     }
+}
+
+func errorCode(_ error: any Error) -> String {
+    if case ClientError.network = ClientError.wrap(error) { return "offline" }
+    return "enrollment"
 }
 
 private struct Failure: Error {

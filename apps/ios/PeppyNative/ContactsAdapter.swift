@@ -193,8 +193,6 @@ public protocol ContactsProvider: Sendable {
     func save(_ write: ContactsWrite) async throws -> ContactsWriteResult
     /// Added/updated underlying contacts since `token`, or `.fullScanRequired`.
     func changes(since token: Data, limit: Int) async -> ContactsHistoryChanges
-    /// Underlying contact identifiers whose name matches (create evidence); nil when unsupported.
-    func identifiers(matchingName name: String) async throws -> [String]?
 }
 
 /// Incremental OS change history. Anything the fast path cannot prove complete and deletion-free
@@ -214,7 +212,6 @@ public extension ContactsProvider {
                             complete: all.complete, limitExceeded: all.limitExceeded)
     }
     func changes(since token: Data, limit: Int) async -> ContactsHistoryChanges { .fullScanRequired }
-    func identifiers(matchingName name: String) async throws -> [String]? { nil }
 }
 
 public enum ContactsPassReason: Sendable, Equatable { case foreground, changeNotification, backgroundRefresh, backgroundProcessing }
@@ -439,19 +436,6 @@ public final class CNContactStoreProvider: ContactsProvider, @unchecked Sendable
         }
         // Read after enumeration: the token then covers every event returned above.
         return .changed(ids: ids, token: result.currentHistoryToken)
-    }
-
-    public func identifiers(matchingName name: String) async throws -> [String]? {
-        guard !name.isEmpty else { return [] }
-        let request = CNContactFetchRequest(keysToFetch: [CNContactIdentifierKey as CNKeyDescriptor])
-        request.unifyResults = false
-        request.predicate = CNContact.predicateForContacts(matchingName: name)
-        var ids: [String] = []
-        try store.enumerateContacts(with: request) { contact, stop in
-            ids.append(contact.identifier)
-            if ids.count > 200 { stop.pointee = true }
-        }
-        return ids
     }
 
     /// Lazily reads one contact's photo. Full images above the decode bound are reported, not returned.
