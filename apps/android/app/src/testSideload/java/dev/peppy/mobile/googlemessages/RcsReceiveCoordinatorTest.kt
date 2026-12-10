@@ -840,6 +840,112 @@ class RcsReceiveCoordinatorTest {
         assertEquals(0, uploads.get())
     }
 
+    @Test fun `history signal retries a changed revision and skips a superseded signal`() {
+        val uploads = AtomicInteger()
+        val core = FakeCore(listOf(conv("core-a", "google-a")))
+        val google = FakeGoogle(emptyMap()).apply {
+            fetchHook = { _, _ -> core.revision = 20u; signalPage("google-a", BASE) }
+        }
+        core.fenceInvalidation = true
+        core.invalidateResult = false
+        val (result, records) = recordedDiagnostics {
+            coordinator(core, requestUpload = { uploads.incrementAndGet() }).resumeConversation(google, "google-a")
+        }
+        assertEquals(RcsRecoveryResult.COMPLETE, result)
+        assertEquals(listOf(19uL, 20uL), core.invalidationRevisions)
+        assertEquals(0, uploads.get())
+        assertEquals(false, records.linkReasons().contains(260L))
+    }
+
+    @Test fun `history signal retries a changed revision and invalidates a current signal`() {
+        val uploads = AtomicInteger()
+        val core = FakeCore(listOf(conv("core-a", "google-a"))).apply { fenceInvalidation = true }
+        val google = FakeGoogle(emptyMap()).apply {
+            fetchHook = { _, _ -> core.revision = 20u; signalPage("google-a", BASE) }
+        }
+        val (result, records) = recordedDiagnostics {
+            coordinator(core, requestUpload = { uploads.incrementAndGet() }).resumeConversation(google, "google-a")
+        }
+        assertEquals(RcsRecoveryResult.ABORTED, result)
+        assertTrue(records.linkReasons().contains(256L))
+        assertEquals(false, records.linkReasons().contains(260L))
+        assertEquals(listOf(19uL, 20uL), core.invalidationRevisions)
+        assertEquals(1, uploads.get())
+    }
+
+    @Test fun `history signal does not retry after ownership changes`() {
+        val core = FakeCore(listOf(conv("core-a", "google-a"))).apply { fenceInvalidation = true }
+        val google = FakeGoogle(emptyMap()).apply {
+            fetchHook = { _, _ -> core.revision = 20u; core.generation = 8u; signalPage("google-a", BASE) }
+        }
+        assertRecoveryAbort(260L) { coordinator(core).resumeConversation(google, "google-a") }
+        assertEquals(listOf(19uL), core.invalidationRevisions)
+    }
+
+    @Test fun `history signal does not retry across link or session changes`() {
+        for (changeLink in listOf(false, true)) {
+            val uploads = AtomicInteger()
+            val core = FakeCore(listOf(conv("core-a", "google-a"))).apply { fenceInvalidation = true }
+            val google = FakeGoogle(emptyMap()).apply {
+                fetchHook = { _, _ ->
+                    core.revision = 20u
+                    if (changeLink) core.linkGeneration = 14u else core.sessionGeneration = 18u
+                    signalPage("google-a", BASE)
+                }
+            }
+            assertRecoveryAbort(260L) {
+                coordinator(core, requestUpload = { uploads.incrementAndGet() }).resumeConversation(google, "google-a")
+            }
+            assertEquals(listOf(19uL), core.invalidationRevisions)
+            assertEquals(0, uploads.get())
+        }
+    }
+
+    @Test fun `history signal does not retry a decreased revision`() {
+        val core = FakeCore(listOf(conv("core-a", "google-a"))).apply { fenceInvalidation = true }
+        val google = FakeGoogle(emptyMap()).apply {
+            fetchHook = { _, _ -> core.revision = 18u; signalPage("google-a", BASE) }
+        }
+        assertRecoveryAbort(260L) { coordinator(core).resumeConversation(google, "google-a") }
+        assertEquals(listOf(19uL), core.invalidationRevisions)
+    }
+
+    @Test fun `live switch does not retry across session changes`() {
+        val uploads = AtomicInteger()
+        val core = FakeCore(listOf(conv("core-a", "google-a"))).apply {
+            fenceInvalidation = true
+            beforeInvalidate = { sessionGeneration = 18u; revision = 20u }
+        }
+        coordinator(core, requestUpload = { uploads.incrementAndGet() }).receive(protocolSwitch("google-a"))
+        assertEquals(listOf(19uL), core.invalidationRevisions)
+        assertEquals(0, uploads.get())
+    }
+
+    @Test fun `sweep retries a stale context revision`() {
+        val core = FakeCore(listOf(conv("core-a", "google-a"))).apply {
+            fenceInvalidation = true
+            invalidateResult = false
+        }
+        val google = FakeGoogle(emptyMap()).apply {
+            fetchHook = { _, _ -> core.revision = 20u; signalPage("google-a", BASE) }
+        }
+        val (_, records) = recordedDiagnostics { coordinator(core).resume(google) }
+        assertEquals(listOf(19uL, 20uL), core.invalidationRevisions)
+        assertEquals(1L, records.sweeps().single().field(SyncTraceField.PROCESSED))
+        assertEquals(false, records.linkReasons().contains(260L))
+    }
+
+    @Test fun `live switch retries a stale context revision`() {
+        val uploads = AtomicInteger()
+        val core = FakeCore(listOf(conv("core-a", "google-a"))).apply {
+            fenceInvalidation = true
+            beforeInvalidate = { revision = 20u }
+        }
+        coordinator(core, requestUpload = { uploads.incrementAndGet() }).receive(protocolSwitch("google-a"))
+        assertEquals(listOf(19uL, 20uL), core.invalidationRevisions)
+        assertEquals(1, uploads.get())
+    }
+
     @Test fun `a throwing history upload request leaves the abort and its diagnostics unchanged`() {
         val now = BASE + 24 * HOUR
         val records = mutableListOf<String>()
@@ -1537,6 +1643,13 @@ private class FakeCore(initial: List<Conv>) : RcsReceiveCore {
     var contextMissingAfterProgress = false
     private var contextAvailable = true
     var invalidateFailure: Throwable? = null
+    var revision = 19uL
+    var generation = 7uL
+    var linkGeneration = 13uL
+    var sessionGeneration = 17uL
+    var fenceInvalidation = false
+    var beforeInvalidate: (() -> Unit)? = null
+    val invalidationRevisions = mutableListOf<ULong>()
     var invalidateResult = true
     val invalidateResults = ArrayDeque<Boolean>()
     var onIngest: ((NativeRcsReceiveContext, String, NativeRcsObservationProvenance) -> NativeRcsIngestOutcome)? = null
@@ -1630,6 +1743,9 @@ private class FakeCore(initial: List<Conv>) : RcsReceiveCore {
 
     override fun invalidate(context: NativeRcsReceiveContext, googleId: String, eventAtMs: Long?): Boolean = used {
             invalidations += googleId to eventAtMs
+            invalidationRevisions += context.expectation.contextRevision
+            beforeInvalidate?.invoke()
+            if (fenceInvalidation && context.expectation != snapshot(conversation(context.conversationId)).expectation) throw IllegalStateException("stale")
             invalidateFailure?.let { throw it }
             return@used if (invalidateResults.isEmpty()) invalidateResult else invalidateResults.removeFirst()
     }
@@ -1637,13 +1753,13 @@ private class FakeCore(initial: List<Conv>) : RcsReceiveCore {
     private fun snapshot(conv: Conv) = NativeRcsReceiveContext(
         conv.conversationId,
         conv.googleId,
-        7u,
+        generation,
         11u,
         NativeRcsReceiveOwner.LINK,
         conv.watermarkMs,
         conv.hint?.let { NativeRcsResumeHint(it.first, it.second) },
         conv.incomplete,
-        NativeRcsContextExpectation(7u, 13u, 17u, 19u),
+        NativeRcsContextExpectation(generation, linkGeneration, sessionGeneration, revision),
     )
 
     private fun <T> used(block: () -> T): T {

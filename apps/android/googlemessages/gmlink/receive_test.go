@@ -469,6 +469,26 @@ func TestFetchRcsGapKeepsProtocolSwitchSignalsAndText(t *testing.T) {
 	}
 }
 
+func TestFetchRcsGapGroupSuppressesProtocolSwitchSignals(t *testing.T) {
+	page := &gmproto.ListMessagesResponse{
+		Messages: []*gmproto.Message{
+			textMessage(gmproto.MessageStatusType_INCOMING_COMPLETE).Message,
+			protocolSwitchMessage(gmproto.MessageStatusType_MESSAGE_STATUS_TOMBSTONE_GROUP_PROTOCOL_SWITCH_RCS_TO_E2EE).Message,
+			protocolSwitchMessage(gmproto.MessageStatusType_TOMBSTONE_SWITCH_TO_GROUP_MMS).Message,
+			protocolSwitchMessage(gmproto.MessageStatusType_TOMBSTONE_PROTOCOL_SWITCH_TO_ENCRYPTED_RCS).Message,
+		},
+		Cursor: &gmproto.Cursor{LastItemID: "page-id", LastItemTimestamp: 1234},
+	}
+	link := fetchGapTestLink(func(context.Context, string, int64, *gmproto.Cursor) (*gmproto.ListMessagesResponse, error) {
+		return page, nil
+	})
+	link.conversationRecords["conversation-1"].IsGroupChat = true
+	got := decodeGapResult(t, link.FetchRcsGap("conversation-1", ""))
+	if got.Code != "ok" || len(got.Records) != 1 || len(got.Signals) != 0 || got.Skipped != 0 {
+		t.Fatalf("group page = %#v", got)
+	}
+}
+
 func TestRcsPageContinuesPastKnownInformationalTombstones(t *testing.T) {
 	conversation := &gmproto.Conversation{ConversationID: "conversation-1", Type: gmproto.ConversationType_RCS}
 	first := textMessage(gmproto.MessageStatusType_INCOMING_COMPLETE).Message

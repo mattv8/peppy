@@ -309,7 +309,9 @@ func projectRcsPage(page *gmproto.ListMessagesResponse, conversation *gmproto.Co
 		case "ok":
 			result.Records = append(result.Records, *projection.Record)
 		case "protocol_switch":
-			result.Signals = append(result.Signals, rcsPageSignal{Code: projection.Code, GoogleConversationID: projection.GoogleConversationID, SentAtMS: messageMS})
+			if conversation == nil || !conversation.GetIsGroupChat() {
+				result.Signals = append(result.Signals, rcsPageSignal{Code: projection.Code, GoogleConversationID: projection.GoogleConversationID, SentAtMS: messageMS})
+			}
 		case "informational_tombstone":
 			// Known informational tombstones carry no history text and are not counted.
 		default:

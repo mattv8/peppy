@@ -84,7 +84,7 @@ internal class RcsReceiveCoordinator(
                     if (outcome.recordOutcome == UNPROVEN_REFUSAL) bootstrapRequest(googleId)
                 }
                 is LiveEvent.ProtocolSwitch -> {
-                    invalidated = runCatching { core.invalidate(context, googleId, null) }.getOrNull() == true
+                    invalidated = invalidateWithFreshContext(context, googleId, null).second.getOrNull() == true
                     if (invalidated) {
                         recordGoogleMessagesLinkEvent("recovery", "live_switch_invalidated", 0)
                     }
@@ -280,8 +280,9 @@ internal class RcsReceiveCoordinator(
             }
             for (signal in page.signals) {
                 if (!active(cancelled, current)) return aborted("cancelled")
-                val signalInvalidated = runCatching { core.invalidate(context, signal.googleConversationId, signal.sentAtMs) }
-                    .getOrElse { return aborted("signal_failed") }
+                val (updatedContext, result) = invalidateWithFreshContext(context, signal.googleConversationId, signal.sentAtMs)
+                context = updatedContext
+                val signalInvalidated = result.getOrElse { return aborted("signal_failed") }
                 if (signalInvalidated) {
                     invalidated.set(true)
                     recordGoogleMessagesLinkEvent("recovery_signal_age", signalAge(signal.sentAtMs), 0)
@@ -305,6 +306,24 @@ internal class RcsReceiveCoordinator(
         }
         recordGoogleMessagesLinkEvent("recovery_incomplete", "page_cap", 0)
         return RcsRecoveryResult.INCOMPLETE
+    }
+
+    private fun invalidateWithFreshContext(
+        currentContext: NativeRcsReceiveContext,
+        signalGoogleId: String,
+        sentAtMs: Long?,
+    ): Pair<NativeRcsReceiveContext, Result<Boolean>> {
+        val first = runCatching { core.invalidate(currentContext, signalGoogleId, sentAtMs) }
+        if (first.isSuccess) return currentContext to first
+        val refreshed = runCatching { core.context(currentContext.googleConversationId) }.getOrNull()
+        if (refreshed != null && refreshed.conversationId == currentContext.conversationId &&
+            refreshed.ownershipGeneration == currentContext.ownershipGeneration &&
+            refreshed.expectation.linkGeneration == currentContext.expectation.linkGeneration &&
+            refreshed.expectation.sessionGeneration == currentContext.expectation.sessionGeneration &&
+            refreshed.expectation.contextRevision > currentContext.expectation.contextRevision) {
+            return refreshed to runCatching { core.invalidate(refreshed, signalGoogleId, sentAtMs) }
+        }
+        return currentContext to first
     }
 
     /** Closes the gap at [targetMs]. An empty first page writes nothing unless a stale gap or hint must be cleared. */
