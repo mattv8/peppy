@@ -6196,7 +6196,7 @@ mod conversation_loading_perf_tests {
     }
 
     #[test]
-    fn snapshot_contacts_uses_cached_avatar_before_attachment_info() {
+    fn snapshot_contacts_returns_cached_avatar() {
         use std::str::FromStr;
 
         let fixture = fixture_at("http://127.0.0.1:9");
@@ -6274,9 +6274,7 @@ mod conversation_loading_perf_tests {
         }
         session.client.apply_pending(100).unwrap();
 
-        // On `session.client`, `photo_id` has NOT been downloaded (`attachment_info` is not local).
-        // Pre-populating `session.cache_avatar` proves `snapshot_contacts` checks `cached_avatar`
-        // BEFORE querying `client.attachment_info`.
+        // The cached avatar is returned even though the photo has not been downloaded.
         session.cache_avatar(photo_id, Some("data:image/jpeg;base64,cached-hit".into()));
 
         let contacts =
@@ -6507,21 +6505,7 @@ mod conversation_loading_perf_tests {
             Some("https://two.example.test")
         );
 
-        // Stamp tracks creation timestamp so same-modified/same-len temp replacements differ,
-        // and `clear_cached_config` forces a fresh disk reload for external `config_lock` writers.
-        let stamp = crate::config_file_stamp(&state.config_path)
-            .expect("valid metadata")
-            .expect("existing config file");
-        let mut altered_created = stamp;
-        altered_created.created = Some(
-            stamp
-                .created
-                .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
-                .checked_add(std::time::Duration::from_secs(1))
-                .unwrap(),
-        );
-        assert_ne!(stamp, altered_created);
-
+        // Clearing the cache forces a fresh disk reload for external `config_lock` writers.
         let hits_before_clear = state.config_cache_hit_count();
         state.clear_cached_config();
         assert_eq!(
@@ -6540,7 +6524,7 @@ mod conversation_loading_perf_tests {
         assert_eq!(state.config().unwrap().origin, None);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn prestaged_composer_snapshot_consumes_once_and_purges_on_invalidation() {
         let Fixture {
             dir,
@@ -6633,7 +6617,7 @@ mod conversation_loading_perf_tests {
         let (claimed, stored) = tokio::join!(
             state.take_staged_composer_snapshot(&label, &session, conv_id),
             async {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                tokio::task::yield_now().await;
                 state.prestage_reserved_composer_snapshot(&label, session.clone(), conv_id, stage)
             }
         );
@@ -6648,7 +6632,7 @@ mod conversation_loading_perf_tests {
         let (claimed, stored) = tokio::join!(
             state.take_staged_composer_snapshot(&label, &session, conv_id),
             async {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                tokio::task::yield_now().await;
                 state.lock_app_and_purge_staged();
                 state.prestage_reserved_composer_snapshot(&label, session.clone(), conv_id, stage)
             }

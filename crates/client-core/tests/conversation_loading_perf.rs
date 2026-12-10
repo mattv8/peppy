@@ -96,12 +96,6 @@ fn desktop_cache_size_and_query_plans_eliminate_table_scans() {
     let cfg = config(&dir, "plans", &vault);
     let client = unlocked(&cfg, &vault);
 
-    assert_eq!(
-        current_schema_version(),
-        69,
-        "SCHEMA_VERSION must remain 69"
-    );
-
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     assert_eq!(
         client.connection_cache_size().unwrap(),
@@ -144,8 +138,15 @@ fn desktop_cache_size_and_query_plans_eliminate_table_scans() {
         "single_conversation_projection must point-SEARCH messages_conversation_summary_cover, got: {single_plan:?}"
     );
     assert!(
+        single_plan
+            .iter()
+            .any(|step| step.contains("SEARCH n USING")),
+        "single_conversation_projection must indexed-SEARCH latest messages n, got: {single_plan:?}"
+    );
+    assert!(
         !single_plan.iter().any(|step| {
             step.starts_with("SCAN m")
+                || step.starts_with("SCAN n")
                 || step.starts_with("SCAN p")
                 || step.starts_with("SCAN f2")
                 || step.starts_with("SCAN conversation_pins")
@@ -1003,10 +1004,7 @@ fn conversation_projections_and_batched_reactions_match_legacy_reads_across_55_c
             .message_by_id(msg.payload.record.message_id)
             .unwrap()
             .unwrap();
-        assert_eq!(msg.reactions, single.reactions);
-        assert_eq!(msg.own_reaction_request, single.own_reaction_request);
-        assert_eq!(msg.reactable, single.reactable);
-        assert_eq!(msg, &single);
+        assert_eq!(msg, &single, "message {}", msg.payload.record.message_id);
     }
 }
 

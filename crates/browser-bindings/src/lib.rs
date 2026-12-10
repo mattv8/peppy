@@ -3143,6 +3143,13 @@ mod tests {
             let mut seed =
                 NetworkSeed::register(client, connector, vec!["whatsapp".into()]).unwrap();
             seed.conversation(net_conv.clone()).unwrap();
+            seed.account_state(
+                "whatsapp",
+                "acct-1",
+                NetworkAccountStatus::Connected,
+                "Primary WA",
+            )
+            .unwrap();
             for index in 1..=3 {
                 seed.message(NetworkMessage {
                     message_id: network_message_id(
@@ -3170,21 +3177,7 @@ mod tests {
                 .unwrap();
             }
         }
-        {
-            let db = rusqlite::Connection::open(root.path().join("client.db")).unwrap();
-            db.execute_batch(
-                "PRAGMA key = \"x'0707070707070707070707070707070707070707070707070707070707070707'\";",
-            )
-            .unwrap();
-            db.execute(
-                "INSERT INTO network_accounts(network,account_id,producer_device_id,display_name,state,observed_at_ms,producer_sequence,authorized_by_cursor) VALUES('whatsapp','acct-1',?,'Primary WA','connected',50,1,1)",
-                [connector.to_string()],
-            )
-            .unwrap();
-        }
-        let _ = NetworkAccountStatus::Connected;
-
-        // Seed a mirrored notification + muted app filter so full snapshot has non-empty notices.
+        // Seed a visible notification, a separate muted app filter, and a dismissal block.
         client
             .capture_notification(NotificationCapture {
                 notification_key: "n-1".into(),
@@ -3201,8 +3194,20 @@ mod tests {
             })
             .unwrap();
         client
-            .set_app_muted(&device.to_string(), "dev.fixture", "Fixture", true)
+            .set_app_muted(&device.to_string(), "dev.muted", "Muted", true)
             .unwrap();
+        {
+            let db = rusqlite::Connection::open(root.path().join("client.db")).unwrap();
+            db.execute_batch(
+                "PRAGMA key = \"x'0707070707070707070707070707070707070707070707070707070707070707'\";",
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO notification_dismissal_statuses(device_id,blocked_reason,observed_at_ms,key_epoch,producer_sequence) VALUES(?,'other',100,1,1)",
+                [device.to_string()],
+            )
+            .unwrap();
+        }
 
         // Check `is_network_conversation` O(1) helper directly.
         assert!(is_network_conversation(client, &net_conv.conversation_id.to_string()).unwrap());
@@ -3239,6 +3244,13 @@ mod tests {
             ));
             assert!(full["conversations"].as_array().unwrap().len() >= 4);
             assert!(!full["appFilters"].as_array().unwrap().is_empty());
+            assert!(!full["notifications"].as_array().unwrap().is_empty());
+            assert!(
+                !full["notificationDismissalBlocks"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
 
             let single = value(&core.dispatch(
                 &json!({"command":"snapshot","args":{"conversationId":target_id,"conversationOnly":true}}).to_string(),

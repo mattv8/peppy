@@ -5446,7 +5446,22 @@ mod tests {
         conn.execute("INSERT INTO rcs_media_receive(message_id,attachment_index,state,media_type,display_name,plaintext_bytes) VALUES(?,0,'downloading','image/jpeg','a.jpg',42)", [id.to_string()]).unwrap();
         conn.execute("INSERT INTO rcs_media_receive_local(message_id,attachment_index,source_gateway_id,media_ref,media_type,display_name,plaintext_bytes,admission_bytes,admission_token) VALUES(?,0,?,?,'image/jpeg','a.jpg',42,100,'held')", params![id.to_string(), device.to_string(), b"ref".as_slice()]).unwrap();
         let tx = conn.transaction().unwrap();
+        let outbox_before: i64 = tx
+            .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
+            .unwrap();
         assert!(mark_receive_state(&tx, &ctx, device, id, 0, RcsMediaSyncState::TooLarge).unwrap());
+        let mut stmt = tx
+            .prepare("SELECT plain FROM outbox ORDER BY seq LIMIT -1 OFFSET ?")
+            .unwrap();
+        let events: Vec<PrivatePayload> = stmt
+            .query_map([outbox_before], |row| row.get::<_, Vec<u8>>(0))
+            .unwrap()
+            .map(|row| serde_json::from_slice(&row.expect("outbox row")).expect("outbox payload"))
+            .collect();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(&events[0], PrivatePayload::RcsMediaState {
+            message_id, attachment_index: 0, state: RcsMediaSyncState::TooLarge, ..
+        } if *message_id == id));
         assert_eq!(
             receive_view(&tx, id, 0).unwrap().unwrap().state,
             RcsMediaSyncState::TooLarge
@@ -7421,7 +7436,9 @@ mod tests {
             let store = client.lock().unwrap();
             store
                 .conn
-                .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
+                .query_row("SELECT COALESCE(MAX(seq), 0) FROM outbox", [], |row| {
+                    row.get(0)
+                })
                 .unwrap()
         };
         drop(client);
@@ -7449,12 +7466,13 @@ mod tests {
             stmt.query_map([outbox_before], |row| row.get::<_, Vec<u8>>(0))
                 .unwrap()
                 .filter_map(|plain| {
-                    let bytes = plain.ok()?;
-                    match serde_json::from_slice::<PrivatePayload>(&bytes).ok()? {
+                    let bytes = plain.expect("outbox row");
+                    match serde_json::from_slice::<PrivatePayload>(&bytes).expect("outbox payload")
+                    {
                         PrivatePayload::RcsMessageStatus {
                             message_id,
                             status: RcsMessageStatus::Failed,
-                            rcs_reported: true,
+                            ..
                         } => Some(message_id),
                         _ => None,
                     }

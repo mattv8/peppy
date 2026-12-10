@@ -1400,7 +1400,7 @@ fn run_live_group_ticket_with_media(
 
 #[test]
 fn group_media_members_changed_refuses_remaining_indexes_and_caption() {
-    let fixture = super::group_fixture::group_media_fixture_with_count(&GROUP_MEMBERS, 2);
+    let fixture = super::group_fixture::group_media_fixture_with_count(&GROUP_MEMBERS, 3);
     let mut observation = super::group_fixture::group_observation(&GROUP_MEMBERS, 1_000);
     observation.selected_sim_id = "android-subscription-1".into();
     observation.carrier_binding.carrier_route_id = "android-subscription-1".into();
@@ -1433,44 +1433,54 @@ fn group_media_members_changed_refuses_remaining_indexes_and_caption() {
             .iter()
             .any(|candidate| candidate.command_id == fixture.command_id)
     );
-    let attachment = gateway_next_rcs_media_attachment(
-        fixture.gateway.clone(),
-        fixture.command_id.clone(),
-        1_000,
-    )
-    .unwrap()
-    .unwrap();
-    gateway_mark_rcs_media_uploading(
-        fixture.gateway.clone(),
-        fixture.command_id.clone(),
-        attachment.attachment_index,
-    )
-    .unwrap();
-    gateway_mark_rcs_media_reference_ready(
-        fixture.gateway.clone(),
-        fixture.command_id.clone(),
-        attachment.attachment_index,
-        uploaded_media_reference(&attachment),
-        1_000,
-    )
-    .unwrap();
-    gateway_issue_rcs_media_permit(
-        fixture.gateway.clone(),
-        fixture.command_id.clone(),
-        attachment.attachment_index,
-        1_000,
-    )
-    .unwrap()
-    .begin(serde_json::to_string(&observation).unwrap(), 1_000)
-    .unwrap();
-    gateway_record_rcs_media_outcome(
-        fixture.gateway.clone(),
-        fixture.command_id.clone(),
-        attachment.attachment_index,
-        "members_changed".into(),
-        1_001,
-    )
-    .unwrap();
+    for outcome in ["ok", "members_changed"] {
+        let attachment = gateway_next_rcs_media_attachment(
+            fixture.gateway.clone(),
+            fixture.command_id.clone(),
+            1_000,
+        )
+        .unwrap()
+        .unwrap();
+        gateway_mark_rcs_media_uploading(
+            fixture.gateway.clone(),
+            fixture.command_id.clone(),
+            attachment.attachment_index,
+        )
+        .unwrap();
+        gateway_mark_rcs_media_reference_ready(
+            fixture.gateway.clone(),
+            fixture.command_id.clone(),
+            attachment.attachment_index,
+            uploaded_media_reference(&attachment),
+            1_000,
+        )
+        .unwrap();
+        gateway_issue_rcs_media_permit(
+            fixture.gateway.clone(),
+            fixture.command_id.clone(),
+            attachment.attachment_index,
+            1_000,
+        )
+        .unwrap()
+        .begin(serde_json::to_string(&observation).unwrap(), 1_000)
+        .unwrap();
+        if outcome == "ok" {
+            gateway_record_rcs_media_commit(
+                fixture.gateway.clone(),
+                fixture.command_id.clone(),
+                attachment.attachment_index,
+            )
+            .unwrap();
+        }
+        gateway_record_rcs_media_outcome(
+            fixture.gateway.clone(),
+            fixture.command_id.clone(),
+            attachment.attachment_index,
+            outcome.into(),
+            1_001,
+        )
+        .unwrap();
+    }
     assert!(
         gateway_next_rcs_media_attachment(
             fixture.gateway.clone(),
