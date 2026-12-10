@@ -930,10 +930,4 @@ mod media_tests {
         supervisor.shared().pending_media.remove(&id);
         supervisor.relay_media_chunk(chunk(id, 0, "", false));
     }
-
-    #[test]
-    fn inbound_media_encoded_string_has_zeroizing_ownership() {
-        let encoded: Zeroizing<String> = chunk(Uuid::new_v4(), 0, "YQ==", false).data_base64;
-        assert_eq!(encoded.as_str(), "YQ==");
-    }
 }

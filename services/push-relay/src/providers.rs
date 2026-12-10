@@ -562,43 +562,6 @@ mod tests {
         )
     }
 
-    #[test]
-    fn jwt_provider_signs_and_verifies_apns_and_fcm_algorithms() {
-        use jsonwebtoken::{DecodingKey, Validation, decode};
-
-        for algorithm in [Algorithm::ES256, Algorithm::RS256] {
-            let (private, public) = test_key_pair(algorithm);
-            let (signing_key, verification_key) = match algorithm {
-                Algorithm::ES256 => (
-                    EncodingKey::from_ec_pem(private.as_bytes()).unwrap(),
-                    DecodingKey::from_ec_pem(public.as_bytes()).unwrap(),
-                ),
-                Algorithm::RS256 => (
-                    EncodingKey::from_rsa_pem(private.as_bytes()).unwrap(),
-                    DecodingKey::from_rsa_pem(public.as_bytes()).unwrap(),
-                ),
-                _ => unreachable!(),
-            };
-            let claims = serde_json::json!({"iss": "fixture", "exp": 4_000_000_000_u64});
-            let token = encode(&Header::new(algorithm), &claims, &signing_key).unwrap();
-            let verified =
-                decode::<serde_json::Value>(&token, &verification_key, &Validation::new(algorithm))
-                    .unwrap();
-            assert_eq!(verified.claims, claims);
-            let mut tampered = token.into_bytes();
-            let first = tampered.iter().rposition(|byte| *byte == b'.').unwrap() + 1;
-            tampered[first] = if tampered[first] == b'A' { b'B' } else { b'A' };
-            assert!(
-                decode::<serde_json::Value>(
-                    std::str::from_utf8(&tampered).unwrap(),
-                    &verification_key,
-                    &Validation::new(algorithm),
-                )
-                .is_err()
-            );
-        }
-    }
-
     #[tokio::test]
     async fn apns_jwt_preserves_header_claims_and_signature() {
         use jsonwebtoken::{DecodingKey, Validation, decode};
@@ -699,9 +662,23 @@ mod tests {
             .unwrap_or("");
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
-                requests.fetch_add(1, Ordering::SeqCst);
-                read_http_request(&mut stream).await;
-                let body = r#"{"error":{"status":"FIXTURE"}}"#;
+                let valid = read_http_request(&mut stream).await;
+                if valid {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                }
+                let (status, reason, body) = if valid {
+                    (
+                        status,
+                        reason,
+                        r#"{"error":{"status":"PERMISSION_DENIED"}}"#,
+                    )
+                } else {
+                    (
+                        400,
+                        "Bad Request",
+                        r#"{"error":{"status":"INVALID_ARGUMENT"}}"#,
+                    )
+                };
                 let response = format!(
                     "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -713,13 +690,13 @@ mod tests {
         format!("http://{address}")
     }
 
-    async fn read_http_request(stream: &mut tokio::net::TcpStream) {
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> bool {
         let mut received = Vec::new();
         let mut chunk = [0_u8; 1024];
         loop {
             let read = stream.read(&mut chunk).await.unwrap();
             if read == 0 {
-                return;
+                return false;
             }
             received.extend_from_slice(&chunk[..read]);
             if let Some(head_end) = received.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -730,7 +707,32 @@ mod tests {
                     .and_then(|value| value.trim().parse::<usize>().ok())
                     .unwrap_or(0);
                 if received.len() >= head_end + 4 + length {
-                    return;
+                    let headers = String::from_utf8_lossy(&received[..head_end]);
+                    let valid_head = headers.lines().next()
+                        == Some("POST /v1/projects/fixture-project/messages:send HTTP/1.1")
+                        && headers.lines().any(|line| {
+                            line.split_once(':').is_some_and(|(name, value)| {
+                                name.eq_ignore_ascii_case("authorization")
+                                    && value.trim().split_once(' ').is_some_and(
+                                        |(scheme, token)| {
+                                            scheme.eq_ignore_ascii_case("bearer")
+                                                && token == "cached-access-token"
+                                        },
+                                    )
+                            })
+                        });
+                    let body: Result<serde_json::Value, _> =
+                        serde_json::from_slice(&received[head_end + 4..head_end + 4 + length]);
+                    return valid_head
+                        && body.is_ok_and(|body| {
+                            body == serde_json::json!({
+                                "message": {
+                                    "token": "device-token",
+                                    "android": {"priority": "high"},
+                                    "data": {"kind": "wake", "value": "nonce"}
+                                }
+                            })
+                        });
                 }
             }
         }

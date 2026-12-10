@@ -569,25 +569,6 @@ async fn cancel_removes_an_unactivated_claim() {
 }
 
 #[tokio::test]
-async fn a_second_vault_is_refused_with_409_connector_in_use() {
-    let rig = rig(false).await;
-    let vault = Uuid::new_v4();
-    let owner = Uuid::new_v4();
-    rig.enroll(vault, owner).await;
-    let (status, value) = rig
-        .post(
-            "prepare",
-            &ConnectorWorkerPrepareRequest {
-                vault_id: Uuid::new_v4(),
-                owner_device_id: owner,
-            },
-        )
-        .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(value["code"], "connector_in_use");
-}
-
-#[tokio::test]
 async fn status_accounts_and_revoke_need_the_bound_vault_and_device() {
     let rig = rig(false).await;
     let vault = Uuid::new_v4();

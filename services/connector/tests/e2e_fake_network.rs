@@ -949,12 +949,8 @@ impl Drop for Bridge {
 
 #[tokio::test]
 async fn the_built_fake_bridge_logs_in_under_the_worker_runtime() {
-    let Some(bin) = std::env::var_os("PEPPY_CONNECTOR_BRIDGE_BIN") else {
-        eprintln!(
-            "skipped: PEPPY_CONNECTOR_BRIDGE_BIN is unset; build services/connector/bridge and set it"
-        );
-        return;
-    };
+    let bin = std::env::var_os("PEPPY_CONNECTOR_BRIDGE_BIN")
+        .expect("build services/connector/bridge and set PEPPY_CONNECTOR_BRIDGE_BIN");
     let server = start_server_with_storage(true).await;
     let vault = new_vault();
     let (owner, owner_token) = create_vault_owner(&server, &vault).await;

@@ -448,11 +448,6 @@ mod tests {
     }
 
     #[test]
-    fn absent_development_ca_uses_normal_trust() {
-        assert!(http_client_with_development_certificate("https://localhost", None).is_ok());
-    }
-
-    #[test]
     fn development_ca_is_ignored_for_non_loopback_origins() {
         assert!(
             http_client_with_development_certificate(

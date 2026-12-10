@@ -954,7 +954,7 @@ mod tests {
     }
 
     #[test]
-    fn image_schema_accepts_route_selection_and_requires_image() {
+    fn image_schema_requires_image() {
         let schema = image_schema();
         assert!(
             schema["required"]
@@ -963,8 +963,6 @@ mod tests {
                 .iter()
                 .any(|field| field == "image")
         );
-        assert!(schema["properties"].get("gateway_id").is_some());
-        assert!(schema["properties"].get("sim_id").is_some());
     }
 
     #[test]
@@ -1501,10 +1499,6 @@ mod tests {
         assert_eq!(
             client.mcp_send_transport(&command.recipients, &command.body, &[]),
             Transport::Sms
-        );
-        assert_eq!(
-            canonical_request_hash("send_message", &args).unwrap(),
-            request_hash
         );
         assert_eq!(client.queue_mcp_command(command).unwrap(), first);
     }

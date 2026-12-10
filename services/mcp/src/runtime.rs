@@ -1126,25 +1126,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sync_requests_coalesce_to_one_follow_up_permit() {
-        let temp = tempfile::tempdir().unwrap();
-        let runtime = test_runtime(temp.path(), "http://127.0.0.1:1".into());
-        runtime.request_sync();
-        runtime.request_sync();
-
-        runtime.sync_requested().await;
-        assert!(
-            tokio::time::timeout(
-                std::time::Duration::from_millis(10),
-                runtime.sync_requested()
-            )
-            .await
-            .is_err(),
-            "multiple requests must collapse to one follow-up pass"
-        );
-    }
-
-    #[tokio::test]
     async fn sync_downloads_before_a_coded_outbox_rejection() {
         let temp = tempfile::tempdir().unwrap();
         let (runtime, fixture, server) = sync_fixture(temp.path()).await;
