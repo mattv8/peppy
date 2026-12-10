@@ -27,7 +27,8 @@ export class MemoryFs implements EmscriptenFilesystem {
   }
 
   public writeFile(path: string, bytes: Uint8Array): void {
-    if (this.nodes.has(path)) throw new Error("already exists");
+    const existing = this.nodes.get(path);
+    if (existing && existing.kind !== "file") throw new Error("not a file");
     this.parent(path).children.add(this.name(path));
     this.nodes.set(path, { kind: "file", bytes: new Uint8Array(bytes) });
   }

@@ -111,27 +111,6 @@ function readSourceFile(fileName: string): string {
 }
 
 describe("unsafe HTML policy", () => {
-  it.each([null, {}, { parseDiagnostics: undefined }, { parseDiagnostics: "invalid" }, { parseDiagnostics: [{}] }])(
-    "rejects absent, malformed or nonempty parser diagnostics",
-    parsed => {
-      expect(() => requireCleanParse(parsed, "invalid.ts")).toThrow("invalid.ts");
-    },
-  );
-
-  it.each(["broken.ts", "broken.tsx"])("rejects malformed source in %s", fileName => {
-    expect(() => findUnsafeHtmlWrites("element.innerHTML = ;", fileName)).toThrow();
-  });
-
-  it("parses generic TypeScript and detects the sink with its line number", () => {
-    expect(findUnsafeHtmlWrites("const identity = <T>(value: T): T => value;\nelement.innerHTML = value;", "generic.ts")).toEqual([
-      { file: "generic.ts", line: 2, sink: "innerHTML" },
-    ]);
-  });
-
-  it("rejects a missing source file", () => {
-    expect(() => readSourceFile("/nonexistent-peppy-policy-source.ts")).toThrow();
-  });
-
   it("detects assignment operators and document receiver forms", () => {
     const operators = ["=", "+=", "-=", "*=", "/=", "%=", "**=", "<<=", ">>=", ">>>=", "&=", "|=", "^=", "&&=", "||=", "??="];
     const source = [

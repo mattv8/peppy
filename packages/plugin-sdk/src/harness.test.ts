@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { readFileSync } from "node:fs";
 import type { Json, PluginManifest } from "../types/peppy.js";
 import { createHarness, HostCallError, PluginHarnessError } from "./harness.js";
 
@@ -246,11 +245,11 @@ describe("createHarness", () => {
 
   it("reports a host call with no host connected as unavailable", () => {
     const source = `peppy.register({ views: { inbox: { render() {
-      try { peppy.host.call("conversations.list", {}); return { version: 1, root: { type: "text", text: "ok" } }; }
+      try { peppy.host.call("storage.keys", {}); return { version: 1, root: { type: "text", text: "ok" } }; }
       catch (error) { return { version: 1, root: { type: "text", text: error.code } }; }
     }, action() { return { kind: "none" }; } } } });`;
     const tree = harnessFor(source).render({ kind: "view", id: "inbox" }) as { root: { text: string } };
-    expect(tree.root.text).toBe("permission_denied");
+    expect(tree.root.text).toBe("unavailable");
   });
 
   it("passes a host failure through to the plugin with its code", () => {
@@ -282,11 +281,14 @@ describe("message actions", () => {
   const message = { id: "m1", conversationId: "c1", direction: "incoming" as const, body: "show", sentAt: "2026-12-04T00:00:00Z", attachments: [] };
   const surface = { kind: "messageAction" as const, id: "translate" };
 
-  it("dispatches the typed consumer through run and action", () => {
-    const source = readFileSync(new URL("../test/consumer.ts", import.meta.url), "utf8")
-      .replace(/^import type.*\n/, "")
-      .replace("export const registration", "const registration")
-      .replace(" satisfies PeppyRegistration", "") + "\npeppy.register(registration);";
+  it("dispatches message actions through run and action", () => {
+    const source = `peppy.register({ messageActions: {
+      interactive: {
+        run: () => ({ kind: "render", tree: { version: 1, root: { type: "divider" } } }),
+        action: () => ({ kind: "none" }),
+      },
+      simple: { run: () => ({ kind: "none" }) },
+    } });`;
     const typedManifest: PluginManifest = { ...manifest, contributes: { messageActions: [
       { id: "interactive", title: "Interactive" }, { id: "simple", title: "Simple" },
     ] } };

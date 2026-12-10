@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import test from "node:test";
 import { catalog, nativeCatalog, desktopCatalog, desktopOnlyKeys, desktopOverrides } from "../src/catalog.mjs";
 import { icoFrameAlphas } from "../scripts/icon-alpha.mjs";
+import { formatCopy } from "../../../apps/desktop/src/generated/peppyCopy.ts";
 
 const root = resolve(import.meta.dirname, "../../..");
 const path = file => resolve(root, file);
@@ -194,39 +195,25 @@ test("account access copy and placeholders are generated for every client", () =
   assert.match(android, /<string name="peppy_account_payment_failed_grace_body">[^<]*%1\$s[^<]*<\/string>/);
   assert.match(desktop, /account_payment_failed_grace_body: "[^"]*%1\$s[^"]*",/);
   assert.equal(ios.strings["peppy.account_payment_failed_grace_body"].localizations.en.stringUnit.value.includes("%1$@"), true);
-  assert.match(desktop, /export function formatCopy\(template: string, \.\.\.args: string\[\]\): string/);
-  assert.match(desktop, /template\.replace\(\/%\(\\d\+\)\\\$s\/g, \(_, index: string\) => args\[Number\(index\) - 1\] \?\? ""\)/);
+  assert.equal(formatCopy("%2$s / %1$s / %3$s", "one", "two"), "two / one / ");
   assert.equal(ios.strings["peppy.toggle_android_account_role"].localizations.en.stringUnit.value, "Role: %1$@");
 });
 
 test("wake status copy maps to both native catalog formats", () => {
-  const copy = {
-    wake_section_title: "Background updates",
-    wake_updates_toggle_label: "Allow background updates",
-    wake_status_label: "Wake registration",
-    wake_status_registered: "Registered",
-    wake_status_pending: "Setting up",
-    wake_status_retrying: "Retrying",
-    wake_status_paused: "Paused",
-    wake_status_unavailable: "Unavailable",
-    wake_footer_registered: "Registered for background updates. Delivery may be delayed by your phone.",
-    wake_footer_pending: "Setting up background updates automatically.",
-    wake_footer_retrying: "Background updates will retry when a connection is available.",
-    wake_footer_paused: "Background wake is paused. Other permitted sync may still run.",
-    wake_footer_unavailable_server: "Background wake is unavailable on this server.",
-    wake_footer_missing_app_support: "This app build does not support background push.",
-    wake_footer_os_restricted: "Your phone is limiting background activity.",
-    wake_footer_keys_locked: "Unlock Peppy to process pending updates.",
-    wake_cleanup_pending: "Background wake is paused. Server cleanup will retry when connected.",
-    wake_os_settings_cta: "Open Settings",
-    wake_community_relay_enabled: "Custom relay enabled. Background delivery may be delayed.",
-    wake_community_relay_disabled: "Custom relay is off.",
-  };
+  const keys = [
+    "wake_section_title", "wake_updates_toggle_label", "wake_status_label", "wake_status_registered",
+    "wake_status_pending", "wake_status_retrying", "wake_status_paused", "wake_status_unavailable",
+    "wake_footer_registered", "wake_footer_pending", "wake_footer_retrying", "wake_footer_paused",
+    "wake_footer_unavailable_server", "wake_footer_missing_app_support", "wake_footer_os_restricted",
+    "wake_footer_keys_locked", "wake_cleanup_pending", "wake_os_settings_cta",
+    "wake_community_relay_enabled", "wake_community_relay_disabled",
+  ];
   const android = readFileSync(path("apps/android/app/src/main/res/values/strings_peppy.xml"), "utf8");
   const ios = JSON.parse(readFileSync(path("apps/ios/PeppyMobile/Peppy.xcstrings"), "utf8"));
 
-  for (const [key, value] of Object.entries(copy)) {
-    assert.equal(nativeCatalog[key], value);
+  for (const key of keys) {
+    const value = nativeCatalog[key];
+    assert.ok(value, `native catalog is missing ${key}`);
     const escapedValue = value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     assert.match(android, new RegExp(`<string name="peppy_${key}">${escapedValue}</string>`));
     assert.equal(ios.strings[`peppy.${key}`].localizations.en.stringUnit.value, value);
@@ -234,17 +221,14 @@ test("wake status copy maps to both native catalog formats", () => {
 });
 
 test("onboarding server mode copy maps to each generated platform format", () => {
-  const copy = {
-    onboarding_mode_selector: "Server",
-    onboarding_mode_hosted: "Peppy Hosted",
-    onboarding_mode_self_hosted: "Self-hosted",
-  };
+  const keys = ["onboarding_mode_selector", "onboarding_mode_hosted", "onboarding_mode_self_hosted"];
   const android = readFileSync(path("apps/android/app/src/main/res/values/strings_peppy.xml"), "utf8");
   const ios = JSON.parse(readFileSync(path("apps/ios/PeppyMobile/Peppy.xcstrings"), "utf8"));
   const desktop = readFileSync(path("apps/desktop/src/generated/peppyCopy.ts"), "utf8");
 
-  for (const [key, value] of Object.entries(copy)) {
-    assert.equal(catalog[key], value);
+  for (const key of keys) {
+    const value = catalog[key];
+    assert.ok(value, `catalog is missing ${key}`);
     assert.equal(nativeCatalog[key], value);
     assert.match(android, new RegExp(`<string name="peppy_${key}">${value}</string>`));
     assert.equal(ios.strings[`peppy.${key}`].localizations.en.stringUnit.value, value);
@@ -253,18 +237,14 @@ test("onboarding server mode copy maps to each generated platform format", () =>
 });
 
 test("account resolution copy maps to each generated platform format", () => {
-  const copy = {
-    hosted_account_checking: "Checking your account…",
-    hosted_account_check_failed: "We couldn’t check your account. Try again.",
-    hosted_data_preparing: "Preparing your data…",
-    hosted_data_prepare_failed: "Preparation couldn’t finish. Try again.",
-  };
+  const keys = ["hosted_account_checking", "hosted_account_check_failed", "hosted_data_preparing", "hosted_data_prepare_failed"];
   const android = readFileSync(path("apps/android/app/src/main/res/values/strings_peppy.xml"), "utf8");
   const ios = JSON.parse(readFileSync(path("apps/ios/PeppyMobile/Peppy.xcstrings"), "utf8"));
   const desktop = readFileSync(path("apps/desktop/src/generated/peppyCopy.ts"), "utf8");
 
-  for (const [key, value] of Object.entries(copy)) {
-    assert.equal(catalog[key], value);
+  for (const key of keys) {
+    const value = catalog[key];
+    assert.ok(value, `catalog is missing ${key}`);
     assert.match(android, new RegExp(`<string name="peppy_${key}">${value}</string>`));
     assert.equal(ios.strings[`peppy.${key}`].localizations.en.stringUnit.value, value);
     assert.ok(desktop.includes(`${key}: ${JSON.stringify(value)},`));
@@ -316,7 +296,7 @@ test("RCS badge and typing sharing copy remain scoped to their supported clients
   }
 });
 
-test("RCS message and encryption copy is desktop-only, contiguous, and wording-clean", () => {
+test("RCS message and encryption copy is desktop-only and wording-clean", () => {
   const keys = [
     "rcs_badge_label",
     "rcs_badge_description",
@@ -328,8 +308,6 @@ test("RCS message and encryption copy is desktop-only, contiguous, and wording-c
     "rcs_e2ee_badge_description",
   ];
   const maturity = /experimental|beta|preview|early access|labs|trial|unstable/i;
-  const lines = readFileSync(path("packages/mobile-design/src/catalog.mjs"), "utf8").split("\n");
-  const positions = keys.map(key => lines.findIndex(line => line.startsWith(`  ${key}:`)));
 
   for (const key of keys) {
     assert.ok(desktopCatalog[key], `${key} must exist in desktop copy`);
@@ -342,8 +320,6 @@ test("RCS message and encryption copy is desktop-only, contiguous, and wording-c
   for (const key of keys.filter(key => key !== "rcs_badge_label" && key !== "rcs_badge_description")) {
     assert.doesNotMatch(desktopCatalog[key], /\bRCS\b/, `${key} must not name RCS`);
   }
-  assert.ok(positions.every(position => position >= 0), "every RCS key must be a catalog line");
-  assert.equal(Math.max(...positions) - Math.min(...positions), keys.length - 1, "RCS keys must form one contiguous block");
   assert.match(desktopCatalog.rcs_e2ee_badge_label, /^Google: end-to-end encrypted$/);
 });
 

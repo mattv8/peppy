@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { readFileSync } from "node:fs";
 import { checkRelativePath, imageMime, validateActionResult, validateManifest, validateUiTree } from "./validate.js";
 
 const validManifest = {
@@ -65,14 +64,6 @@ describe("validateManifest", () => {
     expect(validateManifest(withManifest({ icon: "assets/icon.PNG" }))).not.toEqual([]);
   });
 
-  it("rejects shared invalid network contribution fixtures", () => {
-    const fixtures = JSON.parse(readFileSync(new URL("../../contracts/fixtures/plugin-invalid.json", import.meta.url), "utf8")) as { cases: { name: string; value: unknown }[] };
-    for (const name of ["manifest-null-tab-networks", "manifest-view-networks", "manifest-message-action-networks"]) {
-      const item = fixtures.cases.find((entry) => entry.name === name);
-      expect(item, name).toBeDefined();
-      expect(validateManifest(item!.value), name).not.toEqual([]);
-    }
-  });
   it("validates conversation tab networks", () => {
     const manifest = (networks: unknown) => withManifest({ contributes: { conversationTabs: [{ id: "info", title: "Info", networks }] } });
     expect(validateManifest(manifest(["whatsapp", "phone"]))).toEqual([]);

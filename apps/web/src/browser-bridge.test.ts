@@ -27,6 +27,18 @@ class TestPort {
   public reply(message: unknown): void { this.onmessage?.({ data: message } as MessageEvent); }
 }
 
+describe("BrowserBridge.send_again", () => {
+  it("sends flat arguments and resolves with the worker's new message id", async () => {
+    const port = new TestPort();
+    const bridge = new BrowserBridge(port as unknown as MessagePort);
+    const sent = bridge.send_again({ messageId: "message-old", gatewayId: "gateway-pixel", simId: "sim-1" });
+    expect(port.sent).toEqual([{ id: 1, command: "send_again", args: { messageId: "message-old", gatewayId: "gateway-pixel", simId: "sim-1" } }]);
+    port.reply({ id: 1, ok: true, value: { messageId: "message-new" } });
+    await expect(sent).resolves.toEqual({ messageId: "message-new" });
+    bridge.dispose();
+  });
+});
+
 function stubShowModal(showModal = vi.fn()): () => void {
   const original = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, "showModal");
   Object.defineProperty(HTMLDialogElement.prototype, "showModal", { configurable: true, value: showModal });

@@ -26,7 +26,9 @@ async function createIconFixture() {
   const bin = resolve(fixture, "bin");
   await mkdir(bin);
   await writeFile(resolve(bin, "pnpm"), `#!/bin/sh
-shift 4
+while [ "$#" -gt 0 ] && [ "$1" != "tauri" ]; do shift; done
+[ "$#" -gt 0 ] || exit 1
+shift
 exec ${JSON.stringify(resolve(root, "apps/desktop/node_modules/.bin/tauri"))} "$@"
 `, { mode: 0o755 });
   await symlink(resolve(root, "apps/desktop/node_modules"), resolve(fixture, "apps/desktop/node_modules"));

@@ -1,6 +1,7 @@
 import "./styles.css";
 import "@testing-library/jest-dom/vitest";
 import type { ComponentProps } from "react";
+import type { NavigationExtraItem } from "./index";
 import { createRef, useState } from "react";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -11,7 +12,6 @@ import {
   installOverlayScrollbars,
   isRecipientPosition,
   NavButtons,
-  NavigationExtraItem,
   Panel,
   RecipientPanel,
   RecipientChipInput,
@@ -25,6 +25,12 @@ import {
 
 const people = [{ id: "conv-a", name: "Aurora", preview: "Hi", unread: 0 }];
 
+function _assertNavigationExtraIdStrict() {
+  // @ts-expect-error extra rail items need a plugin: id
+  const id: NavigationExtraItem["id"] = "example";
+  return id;
+}
+
 it("navigates to an extra rail item between notifications and settings", () => {
   const onView = vi.fn();
   render(<Panel activeView="conversations" onView={onView} extraItems={[{ id: "plugin:example/view", label: "Example", icon: "E" }]} />);
@@ -34,12 +40,6 @@ it("navigates to an extra rail item between notifications and settings", () => {
   ]);
   fireEvent.click(screen.getByRole("button", { name: "Example" }));
   expect(onView).toHaveBeenCalledWith("plugin:example/view");
-});
-
-it("requires extra rail item ids to be plugin targets", () => {
-  // @ts-expect-error extra rail items need a plugin: id
-  const item: NavigationExtraItem = { id: "example", label: "Example", icon: null };
-  expect(item.label).toBe("Example");
 });
 
 function TestComposer({ draft, onDraftChange }: { draft: string; onDraftChange(value: string): void }) {
@@ -1472,7 +1472,12 @@ describe("desktop UI controls", () => {
     expect(screen.queryByLabelText("SMS character count")).not.toBeInTheDocument();
   });
 
-  it("caps composer auto-grow at the configured height and defaults to 176px", () => {
+  it("caps composer auto-grow at the configured height and defaults to 176px", ({ onTestFinished }) => {
+    const original = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "scrollHeight");
+    onTestFinished(() => {
+      if (original) Object.defineProperty(HTMLTextAreaElement.prototype, "scrollHeight", original);
+      else Reflect.deleteProperty(HTMLTextAreaElement.prototype, "scrollHeight");
+    });
     Object.defineProperty(HTMLTextAreaElement.prototype, "scrollHeight", {
       configurable: true,
       get: () => 240,

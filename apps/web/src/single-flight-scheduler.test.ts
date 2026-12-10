@@ -42,9 +42,7 @@ describe("createSingleFlightTrailingScheduler", () => {
     const scheduler = createSingleFlightTrailingScheduler(run);
     scheduler.request();
     reject(new Error("async failure"));
-    await Promise.resolve();
-    await Promise.resolve();
     scheduler.request();
-    expect(run).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2));
   });
 });

@@ -52,13 +52,16 @@ describe("AppSessionRenewal", () => {
   });
 
   it("refreshes enrollment only for definitive app-session rejection", async () => {
+    let now = 0;
     const rejected = vi.fn();
     const fetch = vi.fn().mockResolvedValueOnce(renewalResponse({}, 401)).mockResolvedValueOnce(sessionResponse()).mockResolvedValueOnce(renewalResponse({}, 500));
-    const renewal = new AppSessionRenewal({ fetch, now: () => 0, onSessionRejected: rejected });
+    const renewal = new AppSessionRenewal({ fetch, now: () => now, onSessionRejected: rejected });
 
     await renewal.onInteraction({ isTrusted: true });
+    now = 30_000;
     await renewal.onInteraction({ isTrusted: true });
 
+    expect(fetch).toHaveBeenCalledTimes(3);
     expect(rejected).toHaveBeenCalledOnce();
   });
 
@@ -69,11 +72,13 @@ describe("AppSessionRenewal", () => {
       { account_id: accountId, expires_in_seconds: 2_592_001 },
       { account_id: accountId, expires_in_seconds: 2_592_000, credential: "unexpected" },
     ]) {
-      const fetch = vi.fn().mockResolvedValueOnce(sessionResponse()).mockResolvedValueOnce(renewalResponse(body));
-      const renewal = new AppSessionRenewal({ fetch, now: () => 0 });
+      let now = 0;
+      const fetch = vi.fn().mockResolvedValueOnce(sessionResponse()).mockResolvedValueOnce(renewalResponse(body)).mockResolvedValueOnce(sessionResponse()).mockResolvedValueOnce(renewalResponse());
+      const renewal = new AppSessionRenewal({ fetch, now: () => now });
       await renewal.onInteraction({ isTrusted: true });
+      now = 30_000;
       await renewal.onInteraction({ isTrusted: true });
-      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(fetch).toHaveBeenCalledTimes(4);
     }
   });
 
