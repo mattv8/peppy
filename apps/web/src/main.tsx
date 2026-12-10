@@ -44,6 +44,7 @@ function showBooting(): void {
   status.setAttribute("aria-label", "Starting Peppy");
   const spinner = document.createElement("span");
   spinner.className = "browser-boot-spinner";
+  spinner.dataset.motion = "live";
   spinner.setAttribute("aria-hidden", "true");
   status.append(spinner);
   page.append(status);
