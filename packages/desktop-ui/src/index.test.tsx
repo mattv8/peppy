@@ -772,12 +772,14 @@ describe("ConversationList interactions", () => {
   it("shows which row is saving and makes every menu wait for it", () => {
     const { rerender } = render(<ConversationList conversations={threads} selectedId="" onSelect={() => {}} onTogglePin={() => {}} onRequestFolderChange={() => {}} pendingFolderId="conv-a" />);
     expect(within(rowOf("conv-a")).getByRole("img", { name: "Saving change to Aurora" })).toHaveAttribute("data-conversation-pending", "folder");
+    expect(rowOf("conv-a").querySelector('.busy-indicator-icon[data-motion="live"]')).not.toBeNull();
     expect(moreButton("conv-a")).toBeEnabled();
     openMenuByRightClick("conv-b");
     expect(document.getElementById("conversation-row-menu-note")).toHaveTextContent("Waiting for the last change to save.");
     for (const item of screen.getAllByRole("menuitem")) expect(item).toHaveAttribute("aria-disabled", "true");
     rerender(<ConversationList conversations={threads} selectedId="" onSelect={() => {}} onTogglePin={() => {}} onRequestFolderChange={() => {}} pendingPinId="conv-c" actionsPaused />);
     expect(within(rowOf("conv-c")).getByRole("img", { name: "Saving pin" })).toHaveAttribute("data-conversation-pending", "pin");
+    expect(rowOf("conv-c").querySelector('.busy-indicator-icon[data-motion="live"]')).not.toBeNull();
     expect(document.getElementById("conversation-row-menu-note")).toHaveTextContent(UPDATE_PAUSED_DESCRIPTION);
   });
 
@@ -888,6 +890,7 @@ describe("ConversationList interactions", () => {
 
     const deleting = screen.getByRole("button", { name: "Delete draft for Draft two" });
     expect(deleting).toBeDisabled();
+    expect(deleting.querySelector('.busy-indicator-icon[data-motion="live"]')).not.toBeNull();
     fireEvent.click(deleting);
     expect(onDelete).not.toHaveBeenCalled();
 
