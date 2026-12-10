@@ -82,6 +82,7 @@ func socketPair(t *testing.T) (net.Conn, net.Conn) {
 type fakeProc struct {
 	host, plug net.Conn
 	done       chan struct{}
+	stop       chan struct{}
 	once       sync.Once
 	delay      time.Duration // Done closes this long after Kill, when set
 	kills      atomic.Int32  // how many times Kill was called
@@ -98,7 +99,12 @@ func (p *fakeProc) Kill() error {
 			return
 		}
 		go func() {
-			time.Sleep(p.delay)
+			timer := time.NewTimer(p.delay)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-p.stop:
+			}
 			close(p.done)
 		}()
 	})
@@ -132,8 +138,12 @@ func newFakePlugin(t *testing.T, desc network.NetworkDescriptor, handlers map[st
 func newFakePluginWith(t *testing.T, desc network.NetworkDescriptor, handlers map[string]handler, killDelay time.Duration) *fakePlugin {
 	t.Helper()
 	host, plug := socketPair(t)
-	fp := &fakePlugin{proc: &fakeProc{host: host, plug: plug, done: make(chan struct{}), delay: killDelay}}
-	t.Cleanup(func() { _ = fp.proc.Kill() })
+	fp := &fakePlugin{proc: &fakeProc{host: host, plug: plug, done: make(chan struct{}), stop: make(chan struct{}), delay: killDelay}}
+	t.Cleanup(func() {
+		_ = fp.proc.Kill()
+		close(fp.proc.stop)
+		<-fp.proc.done
+	})
 	conn := wire.NewConn(plug, wire.Options{Handler: func(ctx context.Context, method string, body json.RawMessage) (any, error) {
 		if h, ok := handlers[method]; ok {
 			return h(ctx, fp.conn.Load(), body)

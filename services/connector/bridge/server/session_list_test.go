@@ -63,8 +63,11 @@ func TestNetworkListIsReadPerSession(t *testing.T) {
 	if ids := helloIDs(first.hello(token, nil)); !slices.Equal(ids, []string{testNetwork}) {
 		t.Fatalf("first session hello_ok networks = %v", ids)
 	}
-	waitFor(t, "first session to be active", srv.EndSession)
-	waitFor(t, "first session to end", func() bool { return !srv.EndSession() })
+	waitFor(t, "first session to be active", func() bool { return srv.activeSession() != nil })
+	if !srv.EndSession() {
+		t.Fatal("first session was not active")
+	}
+	waitFor(t, "first session to end", func() bool { return srv.activeSession() == nil })
 
 	mu.Lock()
 	list = []Network{rig.module, other}
@@ -113,9 +116,12 @@ func TestEndSessionEndsActiveSession(t *testing.T) {
 	conn := rig.dial(t)
 	conn.hello(token, nil)
 	awaitSink(t, rig.module)
-	waitFor(t, "active session", srv.EndSession)
+	waitFor(t, "active session", func() bool { return srv.activeSession() != nil })
+	if !srv.EndSession() {
+		t.Fatal("EndSession did not end the active session")
+	}
 	expectClosed(t, conn.conn)
-	waitFor(t, "session to end", func() bool { return !srv.EndSession() })
+	waitFor(t, "session to end", func() bool { return srv.activeSession() == nil })
 	if srv.EndSession() {
 		t.Fatal("EndSession reported a session after it ended")
 	}

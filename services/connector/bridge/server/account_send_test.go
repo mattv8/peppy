@@ -75,6 +75,7 @@ func TestLogoutWaitsForAdmittedSendAndRefusesNewSend(t *testing.T) {
 }
 
 func TestLogoutSendDrainTimeoutRetainsFenceAndCustody(t *testing.T) {
+	shortCleanupBounds(t)
 	rig := newRig(t)
 	rig.start(t, uint32(os.Geteuid()))
 	token := newToken(t)

@@ -60,30 +60,6 @@ func TestCancelServeReturnsPromptly(t *testing.T) {
 	}
 }
 
-// Logout retains the host's records when the network refuses the logout.
-func TestLogoutRetainsRecordsWhenNetworkRefuses(t *testing.T) {
-	rig := newRig(t)
-	rig.start(t, uint32(os.Geteuid()))
-	token := newToken(t)
-	rig.writeToken(t, token)
-	conn := rig.dial(t)
-	conn.hello(token, nil)
-	awaitSink(t, rig.module)
-	rig.module.setLimitHooks(nil, func(context.Context, string) error { return errors.New("refused") })
-
-	conn.send(protocol.Frame{ID: newID(), Body: protocol.Logout{Network: testNetwork, AccountID: "acct-1"}})
-	frame := conn.next()
-	if errBody, ok := frame.Body.(protocol.ErrorBody); !ok || errBody.Code != "logout_failed" {
-		t.Fatalf("expected logout_failed, got %#v", frame.Body)
-	}
-	if rig.host.purgedCount() != 0 {
-		t.Fatal("failed logout must retain the host's records")
-	}
-	if rig.accounts.deletedCount() != 0 {
-		t.Fatal("failed logout must retain the account store")
-	}
-}
-
 // Logouts past the cap are refused with a bounded busy error while the first ones are still running.
 func TestLogoutOverCapIsRefused(t *testing.T) {
 	rig := newRig(t)

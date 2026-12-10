@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -87,19 +88,39 @@ func TestPendingOperationsFenceTerminalAndRefuseLateUse(t *testing.T) {
 		t.Fatalf("foreign network promotion returned %v", err)
 	}
 	result := make(chan error, 1)
+	var workers sync.WaitGroup
+	var releaseOnce sync.Once
+	defer func() {
+		releaseOnce.Do(func() { close(store.release) })
+		workers.Wait()
+	}()
+	workers.Add(1)
 	go func() {
+		defer workers.Done()
 		_, err := wrapped.OpenPending(context.Background(), testNetwork, string(id))
 		result <- err
 	}()
 	<-store.entered
 	terminal := make(chan error, 1)
-	go func() { terminal <- s.LoginStep(context.Background(), string(id), network.Cancelled{}) }()
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		terminal <- s.LoginStep(context.Background(), string(id), network.Cancelled{})
+	}()
+	// loginStep holds stepMu while waiting for the pending operation's mutex.
+	waitFor(t, "terminal step holds stepMu", func() bool {
+		if s.stepMu.TryLock() {
+			s.stepMu.Unlock()
+			return false
+		}
+		return true
+	})
 	select {
 	case <-store.deleted:
 		t.Fatal("cleanup overtook admitted pending open")
-	default:
+	case <-time.After(100 * time.Millisecond):
 	}
-	close(store.release)
+	releaseOnce.Do(func() { close(store.release) })
 	if err := <-result; err != nil {
 		t.Fatal(err)
 	}

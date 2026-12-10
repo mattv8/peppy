@@ -38,6 +38,8 @@ func TestEndSessionIfQuietWaitsForSendInNetwork(t *testing.T) {
 
 	entered := make(chan struct{})
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	defer releaseOnce.Do(func() { close(release) })
 	rig.module.setHooks(nil, func(_ context.Context, req network.SendRequest) network.SendResult {
 		close(entered)
 		<-release
@@ -61,7 +63,7 @@ func TestEndSessionIfQuietWaitsForSendInNetwork(t *testing.T) {
 		t.Fatal("EndSessionIfQuiet ended a session with a send in a network")
 	}
 
-	close(release)
+	releaseOnce.Do(func() { close(release) })
 	if _, ok := conn.next().Body.(protocol.SendResult); !ok {
 		t.Fatal("expected send_result after the send returned")
 	}
@@ -98,66 +100,75 @@ func TestEndSessionIfQuietRacesAdmission(t *testing.T) {
 	srv := serveWith(t, rig.config(uint32(os.Geteuid())))
 
 	var started, cutOff atomic.Int32
-	rig.module.setHooks(nil, func(ctx context.Context, req network.SendRequest) network.SendResult {
-		started.Add(1)
-		select {
-		case <-ctx.Done():
-			cutOff.Add(1)
-		case <-time.After(2 * time.Millisecond):
-		}
-		return network.SendResult{RequestID: req.RequestID, Outcome: network.SendSent, RemoteID: "remote-1"}
-	}, nil)
-
 	const rounds = 100
 	var ended, admitted int
 	for round := range rounds {
-		token := newToken(t)
-		rig.writeToken(t, token)
-		conn := rig.dial(t)
-		conn.hello(token, nil)
-		waitFor(t, "session ready", func() bool { return sessionReady(srv) })
+		func() {
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			defer releaseOnce.Do(func() { close(release) })
+			rig.module.setHooks(nil, func(ctx context.Context, req network.SendRequest) network.SendResult {
+				started.Add(1)
+				select {
+				case <-ctx.Done():
+					cutOff.Add(1)
+				case <-release:
+				}
+				return network.SendResult{RequestID: req.RequestID, Outcome: network.SendSent, RemoteID: "remote-1"}
+			}, nil)
+			token := newToken(t)
+			rig.writeToken(t, token)
+			conn := rig.dial(t)
+			defer conn.conn.Close()
+			conn.hello(token, nil)
+			waitFor(t, "session ready", func() bool { return sessionReady(srv) })
 
-		before := started.Load()
-		start := make(chan struct{})
-		var wg sync.WaitGroup
-		var endedNow bool
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			<-start
-			// Spread the quiet switch across the send's dispatch so both orders occur.
-			time.Sleep(time.Duration(round%50) * 20 * time.Microsecond)
-			endedNow = srv.EndSessionIfQuiet()
-		}()
-		go func() {
-			defer wg.Done()
-			<-start
-			_ = protocol.WriteFrame(conn.conn, protocol.Frame{ID: newID(), Body: protocol.Send{
-				RequestID: newID(), Network: testNetwork, AccountID: "acct-1", ConversationRef: "conv-1", Text: "hello",
-			}})
-		}()
-		close(start)
-		wg.Wait()
+			before := started.Load()
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			var endedNow bool
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				// Spread the quiet switch across the send's dispatch so both orders occur.
+				time.Sleep(time.Duration(round%50) * 20 * time.Microsecond)
+				endedNow = srv.EndSessionIfQuiet()
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				_ = protocol.WriteFrame(conn.conn, protocol.Frame{ID: newID(), Body: protocol.Send{
+					RequestID: newID(), Network: testNetwork, AccountID: "acct-1", ConversationRef: "conv-1", Text: "hello",
+				}})
+			}()
+			close(start)
+			wg.Wait()
+			releaseOnce.Do(func() { close(release) })
 
-		if endedNow {
-			ended++
-			waitFor(t, "session end", func() bool { return !srv.EndSession() })
-		} else {
-			// The check found work in flight, so the send was admitted and must be answered.
-			admitted++
-			result, ok := conn.next().Body.(protocol.SendResult)
-			if !ok || result.Outcome != "sent" {
-				t.Fatalf("admitted send was not answered as sent: %#v", result)
+			if endedNow {
+				ended++
+				waitFor(t, "session end", func() bool { return srv.activeSession() == nil })
+				if got := started.Load() - before; got != 0 {
+					t.Fatalf("quietly ended send reached the network %d times, want 0", got)
+				}
+			} else {
+				// The check found work in flight, so the send was admitted and must be answered.
+				admitted++
+				result, ok := conn.next().Body.(protocol.SendResult)
+				if !ok || result.Outcome != "sent" {
+					t.Fatalf("admitted send was not answered as sent: %#v", result)
+				}
+				if got := started.Load() - before; got != 1 {
+					t.Fatalf("admitted send reached the network %d times, want 1", got)
+				}
+				srv.EndSession()
+				waitFor(t, "session end", func() bool { return srv.activeSession() == nil })
 			}
-			if got := started.Load() - before; got != 1 {
-				t.Fatalf("admitted send reached the network %d times, want 1", got)
+			if n := cutOff.Load(); n != 0 {
+				t.Fatalf("%d send(s) reached the network and were cut off", n)
 			}
-			srv.EndSession()
-			waitFor(t, "session end", func() bool { return !srv.EndSession() })
-		}
-		if n := cutOff.Load(); n != 0 {
-			t.Fatalf("%d send(s) reached the network and were cut off", n)
-		}
+		}()
 	}
 	t.Logf("rounds: %d ended quietly, %d admitted and kept", ended, admitted)
 }

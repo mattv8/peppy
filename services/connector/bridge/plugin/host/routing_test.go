@@ -23,6 +23,17 @@ type recordCloser struct {
 	onClose func() // runs before the call returns, to observe the file state at call time
 }
 
+type fenceWaitContext struct {
+	context.Context
+	waiting chan struct{}
+	once    sync.Once
+}
+
+func (c *fenceWaitContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
+}
+
 func (c *recordCloser) CloseDatabase(_ context.Context, kind, id string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -470,9 +481,16 @@ func TestRoutingMutationFenceAndCancellation(t *testing.T) {
 	}
 	clear(lease.Key)
 	entered, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	var workers sync.WaitGroup
+	defer func() {
+		releaseOnce.Do(func() { close(release) })
+		workers.Wait()
+	}()
 	f.closerA.onClose = func() { close(entered); <-release }
 	deleted := make(chan error, 1)
-	go func() { deleted <- f.routing.DeleteAccount(ctx, "plug-a", "account") }()
+	workers.Add(1)
+	go func() { defer workers.Done(); deleted <- f.routing.DeleteAccount(ctx, "plug-a", "account") }()
 	<-entered
 	other, err := f.routing.LeaseAccount(ctx, "plug-a", "other")
 	if err != nil {
@@ -480,8 +498,22 @@ func TestRoutingMutationFenceAndCancellation(t *testing.T) {
 	}
 	clear(other.Key)
 	waitCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cancelCtx := &fenceWaitContext{Context: waitCtx, waiting: make(chan struct{})}
 	waiting := make(chan error, 1)
-	go func() { _, err := f.routing.LeaseAccount(waitCtx, "plug-a", "account"); waiting <- err }()
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		_, err := f.routing.LeaseAccount(cancelCtx, "plug-a", "account")
+		waiting <- err
+	}()
+	select {
+	case <-cancelCtx.waiting:
+	case err := <-waiting:
+		t.Fatalf("lease returned before waiting: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("lease did not reach fence")
+	}
 	cancel()
 	select {
 	case err := <-waiting:
@@ -492,17 +524,27 @@ func TestRoutingMutationFenceAndCancellation(t *testing.T) {
 		t.Fatal("cancelled lease did not return")
 	}
 	leased := make(chan error, 1)
+	leaseCtx := &fenceWaitContext{Context: ctx, waiting: make(chan struct{})}
+	workers.Add(1)
 	go func() {
-		l, err := f.routing.LeaseAccount(ctx, "plug-a", "account")
+		defer workers.Done()
+		l, err := f.routing.LeaseAccount(leaseCtx, "plug-a", "account")
 		clear(l.Key)
 		leased <- err
 	}()
 	select {
+	case <-leaseCtx.waiting:
+	case err := <-leased:
+		t.Fatalf("lease returned before waiting: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("lease did not reach fence")
+	}
+	select {
 	case err := <-leased:
 		t.Fatalf("same-key lease overtook delete: %v", err)
-	default:
+	case <-time.After(100 * time.Millisecond):
 	}
-	close(release)
+	releaseOnce.Do(func() { close(release) })
 	if err := <-deleted; err != nil {
 		t.Fatal(err)
 	}

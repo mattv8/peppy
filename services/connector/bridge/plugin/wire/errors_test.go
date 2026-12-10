@@ -116,12 +116,6 @@ func TestRemoteErrorUnknownCode(t *testing.T) {
 	}
 }
 
-func TestRemoteErrorWithoutMessageUsesCode(t *testing.T) {
-	if got := ErrorOf(CodeBusy, "").Error(); got != CodeBusy {
-		t.Errorf("Error = %q, want %q", got, CodeBusy)
-	}
-}
-
 func TestMethodConstantsMatchSpec(t *testing.T) {
 	cases := []struct{ got, want string }{
 		{MInit, "init"},

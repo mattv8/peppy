@@ -62,7 +62,7 @@ func newControlRig(t *testing.T) *controlRig {
 	if _, err := rand.Read(key); err != nil {
 		t.Fatal(err)
 	}
-	stores, err := openStores(stateDir)(key)
+	stores, err := openStores(stateDir, nil)(key)
 	if err != nil {
 		t.Fatalf("open stores: %v", err)
 	}
@@ -96,6 +96,10 @@ func newControlRig(t *testing.T) *controlRig {
 		defer close(rig.done)
 		serveFakeControl(ctx, net, listener)
 	}()
+	t.Cleanup(func() {
+		cancel()
+		<-rig.done
+	})
 	return rig
 }
 

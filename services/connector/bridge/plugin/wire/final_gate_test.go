@@ -3,6 +3,8 @@ package wire
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net"
 	"testing"
 	"time"
 )
@@ -43,6 +45,11 @@ func TestWriterSkipsQueuedRequestWhoseContextEnded(t *testing.T) {
 	_ = fb.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
 	if e, err := ReadFrame(fb); err == nil {
 		t.Fatalf("skipped request reached the peer as %q", e.M)
+	} else {
+		var ne net.Error
+		if !errors.As(err, &ne) || !ne.Timeout() {
+			t.Fatalf("expected read timeout, got %v", err)
+		}
 	}
 	if n := gate.writes.Load(); n != 1 {
 		t.Fatalf("Write called %d times, want 1", n)

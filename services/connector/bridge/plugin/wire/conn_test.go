@@ -256,7 +256,7 @@ func TestCancelReachesHandlerAndCallReturnsAtOnce(t *testing.T) {
 		seen <- ctx.Err()
 		return nil, ctx.Err()
 	}
-	client, _ := pair(t, Options{}, Options{Handler: handler})
+	client, server := pair(t, Options{}, Options{Handler: handler})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	errc := make(chan error, 1)
@@ -280,7 +280,7 @@ func TestCancelReachesHandlerAndCallReturnsAtOnce(t *testing.T) {
 	case <-time.After(waitLimit):
 		t.Fatal("handler context was not cancelled")
 	}
-	waitFor(t, "incoming slot freed", func() bool { return inboundLen(client) == 0 })
+	waitFor(t, "incoming slot freed", func() bool { return inboundLen(server) == 0 })
 }
 
 func TestLateReplyAfterCancelIsDropped(t *testing.T) {

@@ -128,7 +128,10 @@ func TestPlainSQLiteReadFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = io.ReadFull(f, header)
+	if _, err := io.ReadFull(f, header); err != nil {
+		f.Close()
+		t.Fatalf("read database header: %v", err)
+	}
 	_ = f.Close()
 	if string(header) == "SQLite format 3\x00" {
 		t.Fatal("database header is plaintext SQLite")
