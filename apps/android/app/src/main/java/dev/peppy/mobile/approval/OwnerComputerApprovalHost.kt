@@ -135,6 +135,6 @@ internal class OwnerComputerApprovalHost(
         approved = false
         return Result.Failed(code)
     }
-    private fun responseFailure(status: Int) = when (status) { 404, 410 -> "expired"; 401, 403 -> "server-rejected"; else -> "server-rejected" }
+    private fun responseFailure(status: Int) = when (status) { 404, 410 -> "expired"; else -> "server-rejected" }
     private companion object { const val COMPUTER_PATH = "/v1/enrollment/computers" }
 }

@@ -17,6 +17,8 @@ import okhttp3.Request
 import uniffi.peppy_mobile_bindings.NativeAttachmentRetentionProtocolHeader
 import uniffi.peppy_mobile_bindings.NativeAttachmentRetentionRequest
 import uniffi.peppy_mobile_bindings.attachmentRetentionProtocolHeader
+import uniffi.peppy_mobile_bindings.classifyAttachmentRetentionError
+import uniffi.peppy_mobile_bindings.NativeAttachmentRetentionErrorClassification
 
 /** One HTTP response. For non-2xx, [body] is the bounded error body (if any). */
 class HttpResult(val code: Int, val body: String?) {
@@ -25,10 +27,12 @@ class HttpResult(val code: Int, val body: String?) {
     /** The server's `{"code":"..."}` error code, if present and well-formed. */
     val errorCode: String?
         get() = if (ok) null else try {
-            body?.let { org.json.JSONObject(it).optString("code").takeIf { code -> code.matches(Regex("[a-z_]{1,64}")) } }
+            body?.let { org.json.JSONObject(it).optString("code").takeIf { code -> code.matches(ERROR_CODE) } }
         } catch (_: org.json.JSONException) {
             null
         }
+
+    private companion object { val ERROR_CODE = Regex("[a-z_]{1,64}") }
 }
 
 /** Thrown for transport failures and over-budget responses; the worker retries with backoff. */
@@ -293,24 +297,23 @@ class GatewayHttp(
         const val MAX_ERROR_BYTES = 16 * 1024
         const val MAX_MEDIA_BYTES = 33L * 1024 * 1024
 
+        internal fun isRemovedByStoragePolicy(response: HttpResult): Boolean {
+            if (response.code != 410) return false
+            val body = response.body ?: return false
+            return classifyAttachmentRetentionError(410u, body) == NativeAttachmentRetentionErrorClassification.REMOVED_BY_STORAGE_POLICY
+        }
+
         internal fun readBounded(input: InputStream, limit: Int = MAX_RESPONSE_BYTES): String {
             return readBoundedWithCount(input, limit).body
         }
 
         private fun readStrictBounded(input: InputStream, limit: Int): String {
-            val bytes = ByteArrayOutputStream()
-            val buffer = ByteArray(4096)
-            while (true) {
-                val read = input.read(buffer)
-                if (read < 0) break
-                if (bytes.size() + read > limit) throw GatewayTransportException("response exceeds budget")
-                bytes.write(buffer, 0, read)
-            }
+            val bytes = readBoundedBytes(input, limit)
             return try {
                 Charsets.UTF_8.newDecoder()
                     .onMalformedInput(CodingErrorAction.REPORT)
                     .onUnmappableCharacter(CodingErrorAction.REPORT)
-                    .decode(ByteBuffer.wrap(bytes.toByteArray()))
+                    .decode(ByteBuffer.wrap(bytes))
                     .toString()
             } catch (_: java.nio.charset.CharacterCodingException) {
                 throw GatewayTransportException("invalid UTF-8 response")
@@ -318,6 +321,11 @@ class GatewayHttp(
         }
 
         private fun readBoundedWithCount(input: InputStream, limit: Int = MAX_RESPONSE_BYTES): BoundedBody {
+            val bytes = readBoundedBytes(input, limit)
+            return BoundedBody(bytes.toString(Charsets.UTF_8), bytes.size.toLong())
+        }
+
+        private fun readBoundedBytes(input: InputStream, limit: Int): ByteArray {
             val out = ByteArrayOutputStream()
             val buffer = ByteArray(16 * 1024)
             while (true) {
@@ -326,7 +334,7 @@ class GatewayHttp(
                 if (out.size() + read > limit) throw GatewayTransportException("response exceeds budget")
                 out.write(buffer, 0, read)
             }
-            return BoundedBody(out.toString(Charsets.UTF_8.name()), out.size().toLong())
+            return out.toByteArray()
         }
 
         internal fun routeCategory(path: String): GatewayHttpRoute = when (path.substringBefore('?')) {

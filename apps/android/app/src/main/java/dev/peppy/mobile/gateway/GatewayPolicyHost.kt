@@ -53,7 +53,7 @@ class GatewayPolicyHost(private val context: Context) {
     fun decision(notificationIsSilent: Boolean = false, smsAvailable: Boolean = hasReceiveSmsPermission()): NativeGatewayPolicyDecision? = synchronized(settingsLock) {
         val client = NativeGateway.open(appContext) ?: return null
         return try {
-            migrateLegacySettings(client, client.gatewaySettings())
+            if (!migrationDone()) migrateLegacySettings(client, client.gatewaySettings())
             client.gatewayPolicyDecision(NativeGatewayPlatform.ANDROID, hostFacts(notificationIsSilent, smsAvailable))
         } catch (_: MobileBindingsException) {
             null
@@ -80,8 +80,11 @@ class GatewayPolicyHost(private val context: Context) {
     private fun settings(): NativeGatewaySettings? = synchronized(settingsLock) {
         val client = NativeGateway.open(appContext) ?: return null
         return try {
-            migrateLegacySettings(client, client.gatewaySettings())
-            client.gatewaySettings()
+            val settings = client.gatewaySettings()
+            if (!migrationDone()) {
+                migrateLegacySettings(client, settings)
+                client.gatewaySettings()
+            } else settings
         } catch (_: MobileBindingsException) {
             null
         }
@@ -98,6 +101,9 @@ class GatewayPolicyHost(private val context: Context) {
             // Database errors do not create a parallel native policy store.
         }
     }
+
+    private fun migrationDone(): Boolean =
+        appContext.getSharedPreferences(MIGRATION_NAME, Context.MODE_PRIVATE).getBoolean(MIGRATION_DONE, false)
 
     private fun migrateLegacySettings(client: uniffi.peppy_mobile_bindings.NativeClientInterface, settings: NativeGatewaySettings) {
         val migration = appContext.getSharedPreferences(MIGRATION_NAME, Context.MODE_PRIVATE)

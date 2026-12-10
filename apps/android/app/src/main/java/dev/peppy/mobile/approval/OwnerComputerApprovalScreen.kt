@@ -38,7 +38,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import dev.peppy.mobile.R
 import dev.peppy.mobile.enrollment.QRScanner
-import dev.peppy.mobile.granted
 import kotlinx.coroutines.launch
 
 @Composable

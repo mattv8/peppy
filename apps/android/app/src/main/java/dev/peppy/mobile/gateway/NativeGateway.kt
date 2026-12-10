@@ -10,24 +10,29 @@ import dev.peppy.mobile.contacts.ContactSyncHost
 import dev.peppy.mobile.contacts.ContactSyncPreferences
 import dev.peppy.mobile.diagnostics.SyncDiagnostics
 import dev.peppy.mobile.enrollment.HostedProvisioningStorage
+import dev.peppy.mobile.gateway.GatewayStorageHelpers.archiveId
+import dev.peppy.mobile.gateway.GatewayStorageHelpers.databaseFiles
+import dev.peppy.mobile.gateway.GatewayStorageHelpers.hasDatabaseFiles
+import dev.peppy.mobile.gateway.GatewayStorageHelpers.identity
+import dev.peppy.mobile.gateway.GatewayStorageHelpers.isBelowAnchorFloor
+import dev.peppy.mobile.gateway.GatewayStorageHelpers.persistedAnchor
+import dev.peppy.mobile.gateway.GatewayStorageHelpers.prefs
+import dev.peppy.mobile.gateway.GatewayStorageHelpers.rememberVerifiedSecret
 import dev.peppy.mobile.security.CredentialParser
 import dev.peppy.mobile.security.DeviceCredential
 import dev.peppy.mobile.security.KeystoreSecretBox
 import dev.peppy.mobile.security.SecretBox
 import dev.peppy.mobile.security.VaultMaterial
-import dev.peppy.mobile.security.VaultSecretStore
 import dev.peppy.mobile.security.strictUInt
 import java.io.File
 import java.io.IOException
 import java.security.GeneralSecurityException
-import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.concurrent.CopyOnWriteArraySet
 import org.json.JSONException
 import org.json.JSONObject
 import uniffi.peppy_mobile_bindings.MobileBindingsException
-import uniffi.peppy_mobile_bindings.NativeAttachmentRetentionProtocolHeader
 import uniffi.peppy_mobile_bindings.NativeClient
 import uniffi.peppy_mobile_bindings.NativeEnrollmentClientKind
 import uniffi.peppy_mobile_bindings.NativeEnrollmentIdentity
@@ -36,99 +41,6 @@ import uniffi.peppy_mobile_bindings.attachmentRetentionProtocolHeader
 import uniffi.peppy_mobile_bindings.newNativeExistingOwnerEnrollmentClient
 import uniffi.peppy_mobile_bindings.openNativeClient
 import uniffi.peppy_mobile_bindings.restoreHostedProvisioningForIdentity
-
-enum class ImportResult {
-    /** First enrollment: a new SQLCipher key was generated for this vault device. */
-    IMPORTED,
-    /** Same origin/vault/device re-imported: token and vault material refreshed, DB key kept. */
-    UPDATED,
-    INVALID_CREDENTIAL,
-    SERVER_REJECTED,
-    SETUP_TOKEN_REJECTED,
-    SETUP_WINDOW_CLOSED,
-    INSTANCE_ALREADY_CLAIMED,
-    NOT_A_GATEWAY,
-    NETWORK_ERROR,
-    /** A different origin/vault/device is already bound to this install's database. */
-    IDENTITY_MISMATCH,
-    /** Local data exists without its wrapped key; a new key would orphan it, so import refuses. */
-    EXISTING_DATA_WITHOUT_KEY,
-    STORAGE_ERROR,
-}
-
-enum class UnlockResult {
-    UNLOCKED,
-    NOT_ENROLLED,
-    DATABASE_UNAVAILABLE,
-    WRONG_PASSPHRASE,
-    /** A credential re-import replaced the binding while unlocking; nothing was cached. */
-    SUPERSEDED,
-    FAILED,
-}
-
-/** `databaseOpen` (SQLCipher key accepted) is deliberately distinct from shared-vault key readiness. */
-data class GatewayStatus(
-    val enrolled: Boolean,
-    val origin: String?,
-    val databaseOpen: Boolean,
-    val sharedKeysReady: Boolean,
-    val syncPhase: SyncPhase = SyncPhase.BOOTSTRAP,
-    val recoveryReason: RecoveryReason? = null,
-    val outboxRejection: String? = null,
-    val softRejection: SoftRejection? = null,
-    val setupProgress: SetupProgress? = null,
-    val historyTooLarge: Boolean = false,
-    /** True when the marker came from a page-append byte cap (7 day recheck); the card copy names the matching interval. */
-    val historyTooLargeByteCap: Boolean = false,
-)
-
-sealed interface SetupProgress {
-    data object Checking : SetupProgress
-    data class Downloading(val staged: Long, val expected: Long) : SetupProgress
-    data class Organizing(val remaining: Long) : SetupProgress
-}
-
-/** Only produced when the database is open and the shared vault purpose keys are installed. */
-class GatewaySession(
-    val client: NativeClient,
-    val origin: String,
-    val deviceId: String,
-    internal val bearerToken: String,
-    internal val generation: Long,
-    internal val vaultId: String = "",
-) {
-    internal fun reachabilityBinding() = GatewayReachabilityBinding(origin, vaultId, deviceId, bearerToken, generation)
-}
-/** Credential-only binding used for authenticated reachability checks while vault keys are locked. */
-internal class GatewayReachabilityBinding(
-    val origin: String,
-    val vaultId: String,
-    val deviceId: String,
-    val bearerToken: String,
-    val generation: Long,
-) {
-    override fun toString() = "GatewayReachabilityBinding(redacted)"
-}
-/** Token-free identity safe to retain in UI state across suspension. */
-internal data class GatewayAccountIdentity(
-    val origin: String,
-    val vaultId: String,
-    val deviceId: String,
-    val generation: Long,
-)
-
-/** Bearer credentials must not gain a generated `toString`, `copy`, or component API. */
-internal class GatewayAccountCredential(val origin: String, val vaultId: String, val deviceId: String, val bearerToken: String, val generation: Long) {
-    override fun toString() = "GatewayAccountCredential(redacted)"
-}
-internal class OwnerEnrollmentMaterial(
-    val origin: String,
-    val vaultId: String,
-    val deviceId: String,
-    val profileJson: String,
-    val headerJson: String,
-    val retentionProtocolHeader: NativeAttachmentRetentionProtocolHeader?,
-)
 
 /**
  * The one process-wide owner of the generated [NativeClient]. Rust remains the sole owner of
@@ -139,21 +51,6 @@ internal class OwnerEnrollmentMaterial(
  *  - the opaque C3 purpose-key cache, so receivers and workers never run Argon2.
  */
 object NativeGateway {
-    private const val PREFS = "peppy-secure"
-    private const val P_IDENTITY = "identity.v1"
-    private const val P_DB_KEY = "db-key.v1"
-    private const val P_TOKEN = "token.v1"
-    private const val P_PROFILE = "profile.v1"
-    private const val P_HEADER = "header.v1"
-    private const val P_ANCHOR_FLOOR = "epoch-anchor-floor.v1"
-    private const val P_ANCHOR_FINGERPRINT = "epoch-anchor-fingerprint.v1"
-    private const val P_KEY_CACHE = "key-cache.v1"
-    /** Set after the first successful open; a missing database file afterwards is never recreated. */
-    private const val P_DB_INITIALIZED = "db-initialized.v1"
-    private const val DATABASE_NAME = "peppy.sqlcipher"
-    private const val DATABASE_KEY_BYTES = 32
-    private const val MAX_VAULT_RESPONSE_BYTES = 256 * 1024
-
     @VisibleForTesting
     @Volatile
     internal var secretBox: SecretBox = KeystoreSecretBox
@@ -182,17 +79,6 @@ object NativeGateway {
         val revokers: List<() -> Unit>,
         val durableCommitRequired: Boolean = false,
         var state: RetirementState = RetirementState.REVOKING,
-    )
-
-    private data class Identity(val origin: String, val vaultId: String, val deviceId: String) {
-        fun encode() = "$origin\n$vaultId\n$deviceId"
-    }
-
-    private data class HostedRecoveryIdentity(
-        val identity: Identity,
-        val profile: String,
-        val header: String,
-        val generation: Long,
     )
 
     /** Captures this exact open owner and arms the ticket revoker in the same lock section. */
@@ -269,7 +155,7 @@ object NativeGateway {
         lock.notifyAll()
     }
 
-    fun databaseFile(context: Context) = File(context.noBackupFilesDir, DATABASE_NAME)
+    fun databaseFile(context: Context) = GatewayStorageHelpers.databaseFile(context)
 
     /** Opens (once) the SQLCipher database. Does not imply the shared vault keys are available. */
     fun open(context: Context): NativeClient? {
@@ -715,16 +601,6 @@ object NativeGateway {
         return persistVerifiedFenced(context, credential, material, beforeCommit)
     }
 
-    private fun isBelowAnchorFloor(credential: DeviceCredential, material: VaultMaterial): Boolean {
-        val anchor = credential.anchor ?: return false
-        val epoch = try {
-            JSONObject(material.profileJson).strictUInt("key_epoch")
-        } catch (_: JSONException) {
-            return true
-        }
-        return epoch == null || epoch < anchor.epochFloor
-    }
-
     private fun persistVerifiedFenced(context: Context, credential: DeviceCredential, material: VaultMaterial, beforeCommit: () -> Boolean): ImportResult {
         while (true) {
             val decision = synchronized(lock) {
@@ -913,18 +789,6 @@ object NativeGateway {
         }
     }
 
-    /** Absent pairs are legacy v1; partial, mistyped or malformed metadata must never unpin. */
-    private fun persistedAnchor(prefs: SharedPreferences): Pair<UInt, String>? {
-        val values = prefs.all
-        if (!values.containsKey(P_ANCHOR_FLOOR) && !values.containsKey(P_ANCHOR_FINGERPRINT)) return null
-        val rawFloor = values[P_ANCHOR_FLOOR] as? String
-        val floor = rawFloor?.takeIf { it.isNotEmpty() && it.all { c -> c in '0'..'9' } }?.toUIntOrNull()
-        val fingerprint = values[P_ANCHOR_FINGERPRINT] as? String
-        check(floor != null && floor > 0u && fingerprint != null &&
-            fingerprint.length == 64 && fingerprint.all { it in '0'..'9' || it in 'a'..'f' })
-        return floor to fingerprint
-    }
-
     /**
      * Unlocks with the EXISTING shared vault passphrase (the one set when the vault was created),
      * then caches the opaque purpose keys under Keystore so background work never needs it again.
@@ -1073,23 +937,6 @@ object NativeGateway {
         }
     }
 
-    /** Called only after the core verified this exact phrase and the identity generation fence held. */
-    private fun rememberVerifiedSecret(context: Context, identity: Identity, passphrase: String) {
-        val secret = passphrase.toCharArray()
-        try {
-            HostedProvisioningStorage.withStorageLock {
-                val secrets = VaultSecretStore(HostedProvisioningStorage.store(context))
-                if (secrets.saveAndReadbackIfMissing(identity.vaultId, identity.deviceId, secret)) {
-                    secrets.removeOriginPendingIfMatching(identity.origin, secret)
-                }
-            }
-        } catch (_: Exception) {
-            // Unlock remains valid. Protected recovery material is retained for a later repair.
-        } finally {
-            secret.fill('\u0000')
-        }
-    }
-
     /** Simulates process death for tests: drops the in-memory owner without touching storage. */
     @VisibleForTesting
     internal fun closeForTest() {
@@ -1114,35 +961,9 @@ object NativeGateway {
         finishRetirement(retirementToken)
     }
 
-    private fun importCachedKeys(prefs: SharedPreferences, opened: NativeClient): Boolean {
-        val cache = prefs.getString(P_KEY_CACHE, null)?.let { secretBox.open(P_KEY_CACHE, it) } ?: return false
-        return try {
-            opened.importNativeKeyCacheFromNativeStorage(cache)
-            true
-        } catch (_: MobileBindingsException) {
-            false
-        } finally {
-            cache.fill(0)
-        }
-    }
-
-    private fun hasDatabaseFiles(context: Context): Boolean {
-        return databaseFiles(context).any { it.exists() }
-    }
-
-    private fun databaseFiles(context: Context): List<File> {
-        val db = databaseFile(context)
-        return listOf("", "-wal", "-shm", "-journal").map { File(db.path + it) }
-    }
-
-    private fun archiveId(identity: Identity): String = MessageDigest.getInstance("SHA-256")
-        .digest(identity.encode().toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+    private fun importCachedKeys(prefs: SharedPreferences, opened: NativeClient): Boolean =
+        GatewayStorageHelpers.importCachedKeys(secretBox, prefs, opened)
 
     private fun openString(prefs: SharedPreferences, purpose: String): String? =
-        prefs.getString(purpose, null)?.let { secretBox.open(purpose, it) }?.toString(Charsets.UTF_8)
-
-    private fun identity(prefs: SharedPreferences): Identity? =
-        prefs.getString(P_IDENTITY, null)?.split('\n')?.takeIf { it.size == 3 }?.let { Identity(it[0], it[1], it[2]) }
-
-    private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        GatewayStorageHelpers.openString(secretBox, prefs, purpose)
 }

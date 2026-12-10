@@ -104,12 +104,7 @@ func decodeNativeRcsCommit(input string) (nativeRcsCommitProjection, bool) {
 
 func nativeCommitObject(raw []byte) (map[string]json.RawMessage, bool) {
 	base := []string{"command_id", "tmp_id", "mapping_revision", "proof_version", "proof_digest", "message_body", "target"}
-	for _, optional := range [][]string{nil, {"expected_member_digest"}, {"media"}, {"expected_member_digest", "media"}, {"reply_to_google_message_id"}, {"expected_member_digest", "reply_to_google_message_id"}, {"media", "reply_to_google_message_id"}, {"expected_member_digest", "media", "reply_to_google_message_id"}} {
-		if values, ok := nativeObject(raw, append(base, optional...)...); ok {
-			return values, true
-		}
-	}
-	return nil, false
+	return nativeObjectWithOptional(raw, base, []string{"expected_member_digest", "media", "reply_to_google_message_id"})
 }
 
 func decodeNativeMedia(raw json.RawMessage) (*rcsMediaReference, bool) {
@@ -216,11 +211,18 @@ func decodeDigest(raw json.RawMessage) ([32]byte, bool) {
 }
 
 func nativeObject(raw []byte, fields ...string) (map[string]json.RawMessage, bool) {
+	return nativeObjectWithOptional(raw, fields, nil)
+}
+
+func nativeObjectWithOptional(raw []byte, fields, optional []string) (map[string]json.RawMessage, bool) {
 	if !utf8.Valid(raw) {
 		return nil, false
 	}
 	wanted := make(map[string]struct{}, len(fields))
 	for _, field := range fields {
+		wanted[field] = struct{}{}
+	}
+	for _, field := range optional {
 		wanted[field] = struct{}{}
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
@@ -249,8 +251,13 @@ func nativeObject(raw []byte, fields ...string) (map[string]json.RawMessage, boo
 		values[key] = value
 	}
 	end, err := decoder.Token()
-	if err != nil || end != json.Delim('}') || len(values) != len(wanted) {
+	if err != nil || end != json.Delim('}') {
 		return nil, false
+	}
+	for _, field := range fields {
+		if _, ok := values[field]; !ok {
+			return nil, false
+		}
 	}
 	if _, err := decoder.Token(); err != io.EOF {
 		return nil, false

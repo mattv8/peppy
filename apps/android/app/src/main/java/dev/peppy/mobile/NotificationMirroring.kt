@@ -220,6 +220,10 @@ class NotificationMirrorService : NotificationListenerService() {
         val capture = NotificationExtraction.extract(applicationContext, sbn, isSilent(sbn, rankingMap), smsPackage, hasDefaultSms) ?: return
         observed[capture.packageName] = ObservedNotificationApp(capture.packageName, capture.appName)
         if (!permitted(capture.isSilent)) return
+        enqueueCapture(capture)
+    }
+
+    private fun enqueueCapture(capture: NotificationExtraction.Captured) {
         pending[capture.key] = capture
         callbacks.remove(capture.key)?.let(handler::removeCallbacks)
         Runnable { capturePending(capture.key, capture.instance) }.also { callbacks[capture.key] = it; handler.postDelayed(it, COALESCE_MS) }
@@ -410,14 +414,21 @@ class NotificationMirrorService : NotificationListenerService() {
             if (connected !== this) return@post
             // Reconciliation includes removals, so it must observe the same effect-time Wi-Fi
             // and master policy as capture rather than emitting traffic while disabled.
-            if (GatewayPolicyHost(this).decision(notificationIsSilent = false)?.captureNotification != true) return@post
+            val policy = GatewayPolicyHost(this)
+            if (policy.decision(notificationIsSilent = false)?.captureNotification != true) return@post
+            val silentPermitted = policy.decision(notificationIsSilent = true)?.captureNotification == true
             val active = try { activeNotifications ?: return@post } catch (_: SecurityException) { return@post }
             val session = NativeGateway.session(applicationContext) ?: return@post
             val rankings = currentRanking
-            val eligibleKeys = active.filter { capture ->
-                NotificationExtraction.extract(this, capture, isSilent(capture, rankings)) != null &&
-                    permitted(isSilent(capture, rankings))
-            }.map { it.key }.toSet()
+            val hasDefaultSms = phoneReadPendingHint
+            val smsPackage = if (hasDefaultSms) defaultSmsPackage() else null
+            val captures = NotificationExtraction.newestFirst(active.asList(), { it.postTime }, { it.key }).mapNotNull { notification ->
+                if (hasDefaultSms && notification.packageName == smsPackage) schedulePhoneReads()
+                NotificationExtraction.extract(applicationContext, notification, isSilent(notification, rankings), smsPackage, hasDefaultSms)
+                    ?.also { observed[it.packageName] = ObservedNotificationApp(it.packageName, it.appName) }
+                    ?.takeIf { !it.isSilent || silentPermitted }
+            }
+            val eligibleKeys = captures.map { it.key }.toSet()
             try {
                 val source = session.client.notificationSourceDeviceId()
                 val absent = session.client.notificationSnapshot().notifications.filter {
@@ -428,8 +439,7 @@ class NotificationMirrorService : NotificationListenerService() {
                 if (absent.isNotEmpty()) GatewayWork.enqueueUrgent(applicationContext, GatewayEnqueueCause.NOTIFICATION_RECONCILE)
                 if (SyncDiagnostics.enabled) BackgroundDiagnostics.notification(active.size, reconciled = absent.size, dismissed = 0)
             } catch (_: MobileBindingsException) { return@post }
-            NotificationExtraction.newestFirst(active.asList(), { it.postTime }, { it.key })
-                .forEach { capturePosted(it, rankings) }
+            captures.forEach(::enqueueCapture)
         }
     }
 

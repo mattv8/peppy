@@ -15,7 +15,6 @@ data class MmsProviderRecord(val id: Long, val threadId: Long?, val subscription
 data class MmsProviderPage(val records: List<MmsProviderRecord>, val scannedThroughId: Long)
 class MmsProviderException(message: String) : IllegalStateException(message)
 
-/** Bounded public-provider reader. A caller checkpoints only [scannedThroughId]. */
 /**
  * Process-wide discovery of the optional `restricted` and `text_only` message columns, which some
  * providers (Android 14 AOSP) lack. Probed at most once; an inconclusive probe is not cached.
@@ -59,6 +58,7 @@ class MmsOptionalColumns {
     }
 }
 
+/** Bounded public-provider reader. A caller checkpoints only [scannedThroughId]. */
 class MmsProviderReader(context: Context, private val optionalColumns: MmsOptionalColumns = processColumns) {
     private val resolver: ContentResolver = context.contentResolver
     fun page(afterId: Long, limit: Int): MmsProviderPage {
@@ -105,7 +105,7 @@ class MmsProviderReader(context: Context, private val optionalColumns: MmsOption
             if (error == null && parts.value.isEmpty()) error = "provider_content_pending"
             val sub = c.long("sub_id")?.toInt()?.takeIf { it >= 0 }
             return MmsProviderRecord(id, c.long("thread_id"), sub, c.long("msg_box")?.toInt(), c.long("date")?.times(SECONDS_TO_MILLIS), bounded(trId), bounded(subject), addresses.from, addresses.to, addresses.cc, addresses.bcc, type, expiryMs, parts.value, error == null, error, c.long("restricted") == 1L, c.long("text_only") == 1L, c.long("read")?.let { it != 0L })
-        }; return null
+        }
     }
     fun readPartText(part: MmsProviderPart, byteLimit: Int = MAX_TEXT): String? {
         require(byteLimit in 1..MAX_TEXT); valid(part.providerPartId); val charset = charset(part.charset)

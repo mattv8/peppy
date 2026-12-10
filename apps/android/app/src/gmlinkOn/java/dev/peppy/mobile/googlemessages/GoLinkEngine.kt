@@ -32,19 +32,19 @@ private class GoLinkHandle(private val link: Link) : LinkHandle {
     override fun bindNativeRcsFacts(ticketId: String, factsJson: String): String = link.bindNativeRcsFacts(ticketId, factsJson)
     override fun commitNativeRcs(ticketId: String, commitJson: String): String = link.commitNativeRcs(ticketId, commitJson)
     override fun revokeNativeSend(ticketId: String): String = link.revokeNativeSend(ticketId)
-	override fun bootstrapRcsObservation(requestJson: String): String = link.bootstrapRcsObservation(requestJson)
-	override fun refreshConversationIndex(): String = try {
-		link.refreshConversationIndex()
-	} catch (_: Throwable) {
-		"{\"code\":\"unavailable\"}"
-	}
-	override fun ensureConversationIndex(): String = try {
-		link.ensureConversationIndex()
-	} catch (_: Throwable) {
-		"{\"code\":\"unavailable\"}"
-	}
-	override fun conversationCandidateSnapshot(): String = link.conversationCandidateSnapshot()
-	override fun createRcsGroup(requestJson: String): String = link.createRcsGroup(requestJson)
+    override fun bootstrapRcsObservation(requestJson: String): String = link.bootstrapRcsObservation(requestJson)
+    override fun refreshConversationIndex(): String = try {
+        link.refreshConversationIndex()
+    } catch (_: Throwable) {
+        "{\"code\":\"unavailable\"}"
+    }
+    override fun ensureConversationIndex(): String = try {
+        link.ensureConversationIndex()
+    } catch (_: Throwable) {
+        "{\"code\":\"unavailable\"}"
+    }
+    override fun conversationCandidateSnapshot(): String = link.conversationCandidateSnapshot()
+    override fun createRcsGroup(requestJson: String): String = link.createRcsGroup(requestJson)
     override fun conversationLastActivity(googleIdsJson: String): String = link.conversationLastActivity(googleIdsJson)
     override fun fetchRcsGap(googleConversationId: String, pageToken: String): String = link.fetchRcsGap(googleConversationId, pageToken)
     override fun uploadRcsMedia(requestJson: String): String = link.uploadRcsMedia(requestJson)

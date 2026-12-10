@@ -41,7 +41,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import dev.peppy.mobile.R
 import dev.peppy.mobile.gateway.NativeGateway
-import dev.peppy.mobile.granted
 import dev.peppy.mobile.mms.ownAddressError
 import dev.peppy.mobile.ui.ConsentSheet
 import dev.peppy.mobile.ui.DetailsStatusRow as StatusRow
@@ -148,6 +147,12 @@ internal fun OwnNumberSettings(
         }
     }
 
+    fun startEditing(initialDraft: String) {
+        draft = initialDraft
+        editing = true
+        message = null
+    }
+
     val permissionRequest = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         permissionDenied = !granted
         reload()
@@ -180,11 +185,7 @@ internal fun OwnNumberSettings(
                     saved = state.saved ?: state.number,
                     editing = editing,
                     draft = draft,
-                    onEdit = {
-                        draft = state.saved ?: state.number
-                        editing = true
-                        message = null
-                    },
+                    onEdit = { startEditing(state.saved ?: state.number) },
                     onDraftChanged = { draft = it },
                     onCancel = { editing = false; draft = "" },
                     onSave = { saveManual() },
@@ -208,11 +209,7 @@ internal fun OwnNumberSettings(
                     saved = state.saved,
                     editing = editing,
                     draft = draft,
-                    onEdit = {
-                        draft = state.saved.orEmpty()
-                        editing = true
-                        message = null
-                    },
+                    onEdit = { startEditing(state.saved.orEmpty()) },
                     onDraftChanged = { draft = it },
                     onCancel = { editing = false; draft = "" },
                     onSave = { saveManual() },
@@ -229,11 +226,7 @@ internal fun OwnNumberSettings(
                     saved = state.saved,
                     editing = editing,
                     draft = draft,
-                    onEdit = {
-                        draft = state.saved.orEmpty()
-                        editing = true
-                        message = null
-                    },
+                    onEdit = { startEditing(state.saved.orEmpty()) },
                     onDraftChanged = { draft = it },
                     onCancel = { editing = false; draft = "" },
                     onSave = { saveManual() },

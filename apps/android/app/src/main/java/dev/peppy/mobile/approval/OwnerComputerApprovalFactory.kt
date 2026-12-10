@@ -3,7 +3,6 @@ package dev.peppy.mobile.approval
 import android.content.Context
 import dev.peppy.mobile.account.AndroidHostedSecureStore
 import dev.peppy.mobile.account.HostedAccountClient
-import dev.peppy.mobile.gateway.GatewayAccountCredential
 import dev.peppy.mobile.gateway.GatewayAccountHost
 import dev.peppy.mobile.gateway.NativeGateway
 import dev.peppy.mobile.security.VaultSecretStore
@@ -28,18 +27,9 @@ internal fun createOwnerComputerApprovalHost(context: Context): OwnerComputerApp
     return OwnerComputerApprovalHost(
         client, OwnerPhoneTransport { method, path, body, session ->
             val credential = NativeGateway.currentAccountCredential(context, accountIdentity) ?: return@OwnerPhoneTransport null
-            ownerComputerRequest(credential, method, path, body, session, material.retentionProtocolHeader)
+            ownerPhoneRequest(credential, method, path, body, session, material.retentionProtocolHeader)
         },
         VaultSecretStore(AndroidHostedSecureStore(context)), material.vaultId, material.deviceId,
         { NativeGateway.open(context) }, material.origin, material.origin == HostedAccountClient.ORIGIN, accountSession,
     )
 }
-
-private fun ownerComputerRequest(
-    credential: GatewayAccountCredential,
-    method: String,
-    path: String,
-    body: String?,
-    accountSession: String?,
-    retentionHeader: uniffi.peppy_mobile_bindings.NativeAttachmentRetentionProtocolHeader?,
-) = ownerPhoneRequest(credential, method, path, body, accountSession, retentionHeader)

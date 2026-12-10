@@ -39,7 +39,7 @@ object MmsPduComposer {
         val normalized = validateAndNormalize(request)
         val destination = request.outputFile.absoluteFile
         val parent = destination.parentFile ?: throw MmsPduValidationException("output file has no parent")
-        if (!parent.isDirectory) throw MmsPduValidationException("output directory does not exist")
+        if (!parent.isDirectory) throw MmsPduValidationException("output directory does not exist", MmsPduFailure.OUTPUT_DIRECTORY_MISSING)
         var temporary: File? = null
         try {
             temporary = File.createTempFile(".mms-pdu-", ".tmp", parent)
@@ -86,7 +86,7 @@ object MmsPduComposer {
         if (text == null && request.parts.isEmpty()) throw MmsPduValidationException("MMS requires text or a part")
         if (request.parts.size > MAX_PARTS) throw MmsPduValidationException("part count exceeds $MAX_PARTS")
         request.parts.forEach { part ->
-            if (!part.file.isFile) throw MmsPduValidationException("part is not a regular file")
+            if (!part.file.isFile) throw MmsPduValidationException("part is not a regular file", MmsPduFailure.PART_NOT_REGULAR_FILE)
             if (part.mediaType.length > 255 || !mediaType.matches(part.mediaType)) throw MmsPduValidationException("invalid media type")
             if (part.mediaType.equals("application/smil", true)) throw MmsPduValidationException("outgoing SMIL is unsupported; multipart/related is not composed")
             part.name?.let { validateFilename(it) }
@@ -205,7 +205,9 @@ enum class MmsRecipientKind { TO, CC }
 data class MmsFilePart(val file: File, val mediaType: String, val name: String?, val contentId: String?)
 data class MmsPduResult(val byteSize: Long)
 open class MmsPduException(message: String, cause: Throwable? = null) : IOException(message, cause)
-class MmsPduValidationException(message: String) : MmsPduException(message)
+/** Typed kinds for the validation failures the dispatcher reacts to; messages are unchanged. */
+enum class MmsPduFailure { OUTPUT_DIRECTORY_MISSING, PART_NOT_REGULAR_FILE, PDU_TOO_LARGE }
+class MmsPduValidationException(message: String, val failure: MmsPduFailure? = null) : MmsPduException(message)
 
 private class CountingOutput(private val delegate: BufferedOutputStream, private val limit: Long) : java.io.OutputStream() {
     var count = 0L; private set
@@ -213,5 +215,5 @@ private class CountingOutput(private val delegate: BufferedOutputStream, private
     override fun write(bytes: ByteArray, offset: Int, length: Int) { ensure(length.toLong()); delegate.write(bytes, offset, length); count += length }
     override fun flush() = delegate.flush()
     override fun close() = delegate.close()
-    private fun ensure(add: Long) { if (count + add > limit) throw MmsPduValidationException("encoded PDU exceeds maximum size") }
+    private fun ensure(add: Long) { if (count + add > limit) throw MmsPduValidationException("encoded PDU exceeds maximum size", MmsPduFailure.PDU_TOO_LARGE) }
 }

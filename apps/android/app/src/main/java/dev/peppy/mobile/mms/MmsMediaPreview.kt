@@ -2,9 +2,9 @@ package dev.peppy.mobile.mms
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.media.ExifInterface
 import android.media.MediaMetadataRetriever
 import android.os.Build
+import androidx.exifinterface.media.ExifInterface
 import java.io.ByteArrayOutputStream
 import java.io.File
 import kotlin.math.max
@@ -54,6 +54,8 @@ internal class MmsMediaPreview(
                 }
             } catch (_: IllegalArgumentException) {
                 unavailable(MmsMediaPreviewUnavailable.MALFORMED_MEDIA, dimensions)
+            } finally {
+                if (!decoded.isRecycled) decoded.recycle()
             }
         } catch (_: OutOfMemoryError) {
             unavailable(MmsMediaPreviewUnavailable.RESOURCE_LIMIT)
@@ -139,18 +141,7 @@ internal class MmsMediaPreview(
     }
 
     private fun orient(source: Bitmap, orientation: Int): Bitmap {
-        val matrix = android.graphics.Matrix().apply {
-            when (orientation) {
-                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> setScale(-1f, 1f)
-                ExifInterface.ORIENTATION_ROTATE_180 -> setRotate(180f)
-                ExifInterface.ORIENTATION_FLIP_VERTICAL -> setScale(1f, -1f)
-                ExifInterface.ORIENTATION_TRANSPOSE -> { setRotate(90f); postScale(-1f, 1f) }
-                ExifInterface.ORIENTATION_ROTATE_90 -> setRotate(90f)
-                ExifInterface.ORIENTATION_TRANSVERSE -> { setRotate(-90f); postScale(-1f, 1f) }
-                ExifInterface.ORIENTATION_ROTATE_270 -> setRotate(-90f)
-                else -> return source
-            }
-        }
+        val matrix = ExifOrientation.matrix(orientation) ?: return source
         return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
     }
 

@@ -257,7 +257,7 @@ private fun GoogleMessagesLinkPanelContent(
     }
     fun detailsGone(): Boolean = result is LinkOpenResult.Unreadable || status?.state in setOf("unlinked", "unknown")
 
-    suspend fun reloadAuthoritativeStatus(): LinkStatus? {
+    suspend fun loadAuthoritativeStatus(): AuthoritativeLoad {
         val opened = withContext(Dispatchers.IO) { host.open() }
         val observation = (opened as? LinkOpenResult.Open)?.let { open ->
             withContext(Dispatchers.IO) { host.captureStatusObservation(open.handle) }
@@ -265,13 +265,22 @@ private fun GoogleMessagesLinkPanelContent(
         val loadedStatus = (opened as? LinkOpenResult.Open)?.handle?.let { handle ->
             withContext(Dispatchers.IO) { runCatching { LinkStatus.parse(handle.status()) }.getOrNull() }
         }
-        result = opened
-        status = loadedStatus
-        if (observation != null && loadedStatus != null) {
-            withContext(Dispatchers.IO) { host.recordStatusObservation(observation, loadedStatus) }
-        }
-        loadingFailed = opened is LinkOpenResult.Open && (loadedStatus == null || loadedStatus.state == "unknown")
-        return loadedStatus
+        return AuthoritativeLoad(opened, observation, loadedStatus)
+    }
+
+    suspend fun recordAuthoritativeLoad(load: AuthoritativeLoad) {
+        val loadedStatus = load.loadedStatus ?: return
+        val observation = load.observation ?: return
+        withContext(Dispatchers.IO) { host.recordStatusObservation(observation, loadedStatus) }
+    }
+
+    suspend fun reloadAuthoritativeStatus(): LinkStatus? {
+        val load = loadAuthoritativeStatus()
+        result = load.opened
+        status = load.loadedStatus
+        recordAuthoritativeLoad(load)
+        loadingFailed = load.opened is LinkOpenResult.Open && (load.loadedStatus == null || load.loadedStatus.state == "unknown")
+        return load.loadedStatus
     }
 
     fun reload() {
@@ -280,17 +289,11 @@ private fun GoogleMessagesLinkPanelContent(
         refreshJob = scope.launch {
             loadingFailed = false
             try {
-                val opened = withContext(Dispatchers.IO) { host.open() }
-                val observation = (opened as? LinkOpenResult.Open)?.let { open ->
-                    withContext(Dispatchers.IO) { host.captureStatusObservation(open.handle) }
-                }
-                val loadedStatus = (opened as? LinkOpenResult.Open)?.handle?.let { handle ->
-                    withContext(Dispatchers.IO) { runCatching { LinkStatus.parse(handle.status()) }.getOrNull() }
-                }
-                if (observation != null && loadedStatus != null) {
-                    withContext(Dispatchers.IO) { host.recordStatusObservation(observation, loadedStatus) }
-                }
+                val load = loadAuthoritativeStatus()
+                recordAuthoritativeLoad(load)
                 if (request != refreshGeneration) return@launch
+                val opened = load.opened
+                val loadedStatus = load.loadedStatus
                 if (opened is LinkOpenResult.Open && (loadedStatus == null || loadedStatus.state == "unknown")) loadingFailed = true
                 else { result = opened; status = loadedStatus }
             } catch (error: kotlinx.coroutines.CancellationException) { throw error }
@@ -425,47 +428,52 @@ private fun GoogleMessagesLinkPanelContent(
                 onDismissNotice = { setNotice(null) },
             )
             status != null -> StatusPanel(
-                status = checkNotNull(status), emoji = emoji, busy = busy || destructiveOperationInProgress, checkResult = checkResult,
-                notificationsOff = notificationsOff, batteryAllowed = batteryAllowed, batteryUnavailable = batteryUnavailable,
-                signInBlocked = signInBlocked, pairingInProgress = host.pairingInProgress(), localNotice = localNotice,
-                // Only a stop-code notice is recorded as dismissed; dismissing a local notice leaves the stop code visible.
-                dismissedSeq = dismissedSeq, onDismissNotice = {
-                    if (localNotice == null) onDismissedSeqChange(status?.seq)
-                    setNotice(null)
-                },
-                onStart = { sheet = "consent" }, onRelink = { sheet = "relink" }, onUnlink = { sheet = "unlink" },
-                onRemove = { sheet = "remove" }, onCheck = {
-                    val handle = (result as? LinkOpenResult.Open)?.handle
-                    if (handle != null) {
-                        busy = true
-                        scope.launch {
-                            try { checkResult = withContext(Dispatchers.IO) { handle.checkHealth().toInt() } }
-                            catch (error: kotlinx.coroutines.CancellationException) { throw error }
-                            catch (_: Exception) { checkResult = -1 }
-                            finally { busy = false; refreshAfterAction() }
+                state = LinkPanelUiState(
+                    status = checkNotNull(status), emoji = emoji, busy = busy || destructiveOperationInProgress, checkResult = checkResult,
+                    notificationsOff = notificationsOff, batteryAllowed = batteryAllowed, batteryUnavailable = batteryUnavailable,
+                    signInBlocked = signInBlocked, pairingInProgress = host.pairingInProgress(), localNotice = localNotice,
+                    dismissedSeq = dismissedSeq, typingShare = typingShare, typingWriteBusy = typingWriteBusy, typingError = typingError,
+                    details = details,
+                ),
+                callbacks = LinkPanelCallbacks(
+                    // Only a stop-code notice is recorded as dismissed; dismissing a local notice leaves the stop code visible.
+                    onDismissNotice = {
+                        if (localNotice == null) onDismissedSeqChange(status?.seq)
+                        setNotice(null)
+                    },
+                    onStart = { sheet = "consent" }, onRelink = { sheet = "relink" }, onUnlink = { sheet = "unlink" },
+                    onRemove = { sheet = "remove" }, onCheck = {
+                        val handle = (result as? LinkOpenResult.Open)?.handle
+                        if (handle != null) {
+                            busy = true
+                            scope.launch {
+                                try { checkResult = withContext(Dispatchers.IO) { handle.checkHealth().toInt() } }
+                                catch (error: kotlinx.coroutines.CancellationException) { throw error }
+                                catch (_: Exception) { checkResult = -1 }
+                                finally { busy = false; refreshAfterAction() }
+                            }
                         }
-                    }
-                }, onReconnect = { host.startService(); refreshAfterAction() },
-                onBattery = { if (batteryAllowed) openBatterySettings() else sheet = "battery" },
-                onAllowNotifications = {
-                    if (Build.VERSION.SDK_INT >= 33) {
-                        if (notificationAsked) context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
-                        else { onNotificationAskedChange(true); requestNotificationThen(PendingNotificationAction.NOTIFICATIONS_ONLY) }
-                    }
-                },
-                typingShare = typingShare,
-                typingWriteBusy = typingWriteBusy,
-                typingError = typingError,
-                onTypingShareChanged = { enabled ->
-                    if (typingShare == null || busy || typingWriteBusy) return@StatusPanel
-                    typingWriteBusy = true
-                    typingError = false
-                    scope.launch {
-                        if (withContext(Dispatchers.IO) { host.setTypingSharing(enabled) }) typingShare = enabled
-                        else typingError = true
-                        typingWriteBusy = false
-                    }
-                }, details = details, onManage = onManage,
+                    }, onReconnect = { host.startService(); refreshAfterAction() },
+                    onBattery = { if (batteryAllowed) openBatterySettings() else sheet = "battery" },
+                    onAllowNotifications = {
+                        if (Build.VERSION.SDK_INT >= 33) {
+                            if (notificationAsked) context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
+                            else { onNotificationAskedChange(true); requestNotificationThen(PendingNotificationAction.NOTIFICATIONS_ONLY) }
+                        }
+                    },
+                    onTypingShareChanged = { enabled ->
+                        if (typingShare != null && !busy && !typingWriteBusy) {
+                            typingWriteBusy = true
+                            typingError = false
+                            scope.launch {
+                                if (withContext(Dispatchers.IO) { host.setTypingSharing(enabled) }) typingShare = enabled
+                                else typingError = true
+                                typingWriteBusy = false
+                            }
+                        }
+                    },
+                    onManage = onManage,
+                ),
             )
         }
     }
@@ -799,7 +807,63 @@ private class AndroidGoogleMessagesLinkPanelHost(
     PanelButton(stringResource(R.string.peppy_google_messages_link_action_reset), !busy, "google-messages-link-reset", onReset)
 }
 
-@Composable private fun StatusPanel(status: LinkStatus, emoji: String?, busy: Boolean, checkResult: Int?, notificationsOff: Boolean, batteryAllowed: Boolean, batteryUnavailable: Boolean, signInBlocked: Boolean, pairingInProgress: Boolean, localNotice: String?, dismissedSeq: Long?, onDismissNotice: () -> Unit, onStart: () -> Unit, onRelink: () -> Unit, onUnlink: () -> Unit, onRemove: () -> Unit, onCheck: () -> Unit, onReconnect: () -> Unit, onBattery: () -> Unit, onAllowNotifications: () -> Unit, typingShare: Boolean?, typingWriteBusy: Boolean, typingError: Boolean, onTypingShareChanged: (Boolean) -> Unit, details: Boolean, onManage: (() -> Unit)?) {
+private class AuthoritativeLoad(
+    val opened: LinkOpenResult,
+    val observation: LinkObservation?,
+    val loadedStatus: LinkStatus?,
+)
+
+/** Everything the status card renders, grouped so the composables take one value instead of a long argument list. */
+private data class LinkPanelUiState(
+    val status: LinkStatus,
+    val emoji: String?,
+    val busy: Boolean,
+    val checkResult: Int?,
+    val notificationsOff: Boolean,
+    val batteryAllowed: Boolean,
+    val batteryUnavailable: Boolean,
+    val signInBlocked: Boolean,
+    val pairingInProgress: Boolean,
+    val localNotice: String?,
+    val dismissedSeq: Long?,
+    val typingShare: Boolean?,
+    val typingWriteBusy: Boolean,
+    val typingError: Boolean,
+    val details: Boolean,
+)
+
+/** User actions the status card can request; the panel owns the state they change. */
+private data class LinkPanelCallbacks(
+    val onDismissNotice: () -> Unit,
+    val onStart: () -> Unit,
+    val onRelink: () -> Unit,
+    val onUnlink: () -> Unit,
+    val onRemove: () -> Unit,
+    val onCheck: () -> Unit,
+    val onReconnect: () -> Unit,
+    val onBattery: () -> Unit,
+    val onAllowNotifications: () -> Unit,
+    val onTypingShareChanged: (Boolean) -> Unit,
+    val onManage: (() -> Unit)?,
+)
+
+@Composable private fun StatusPanel(state: LinkPanelUiState, callbacks: LinkPanelCallbacks) {
+    val status = state.status
+    val emoji = state.emoji
+    val busy = state.busy
+    val notificationsOff = state.notificationsOff
+    val signInBlocked = state.signInBlocked
+    val pairingInProgress = state.pairingInProgress
+    val localNotice = state.localNotice
+    val dismissedSeq = state.dismissedSeq
+    val details = state.details
+    val onDismissNotice = callbacks.onDismissNotice
+    val onStart = callbacks.onStart
+    val onRelink = callbacks.onRelink
+    val onUnlink = callbacks.onUnlink
+    val onRemove = callbacks.onRemove
+    val onAllowNotifications = callbacks.onAllowNotifications
+    val onManage = callbacks.onManage
     // Stop codes are announced on the card only; details shows the notice the user just caused.
     val stopNoticeVisible = !details && status.stopCode.isNotEmpty() && dismissedSeq != status.seq
     if (localNotice != null || stopNoticeVisible) {
@@ -827,7 +891,7 @@ private class AndroidGoogleMessagesLinkPanelHost(
             }
         }
         "pairing" -> Pairing(emoji, notificationsOff, busy, onAllowNotifications)
-        "linked" -> Linked(status, busy, checkResult, notificationsOff, batteryAllowed, batteryUnavailable, onCheck, onReconnect, onBattery, onAllowNotifications, onUnlink, onRemove, typingShare, typingWriteBusy, typingError, onTypingShareChanged, details, pairingInProgress, manage)
+        "linked" -> Linked(state, callbacks, manage)
         "needs_relink" -> {
             Text(stringResource(R.string.peppy_google_messages_link_needs_relink_body), Modifier.testTag("google-messages-link-needs-relink"))
             val relink: @Composable (Modifier) -> Unit = { m -> PanelButton(stringResource(R.string.peppy_google_messages_link_action_relink), actionsEnabled, "google-messages-link-relink", onRelink, m) }
@@ -906,7 +970,25 @@ private class AndroidGoogleMessagesLinkPanelHost(
     if (notificationsOff) Notifications(busy = busy, onAllow = onAllowNotifications)
 }
 
-@Composable private fun Linked(status: LinkStatus, busy: Boolean, checkResult: Int?, notificationsOff: Boolean, batteryAllowed: Boolean, batteryUnavailable: Boolean, onCheck: () -> Unit, onReconnect: () -> Unit, onBattery: () -> Unit, onAllowNotifications: () -> Unit, onUnlink: () -> Unit, onRemove: () -> Unit, typingShare: Boolean?, typingWriteBusy: Boolean, typingError: Boolean, onTypingShareChanged: (Boolean) -> Unit, details: Boolean, pairingInProgress: Boolean, manage: (@Composable (Modifier) -> Unit)?) {
+@Composable private fun Linked(state: LinkPanelUiState, callbacks: LinkPanelCallbacks, manage: (@Composable (Modifier) -> Unit)?) {
+    val status = state.status
+    val busy = state.busy
+    val checkResult = state.checkResult
+    val notificationsOff = state.notificationsOff
+    val batteryAllowed = state.batteryAllowed
+    val batteryUnavailable = state.batteryUnavailable
+    val typingShare = state.typingShare
+    val typingWriteBusy = state.typingWriteBusy
+    val typingError = state.typingError
+    val details = state.details
+    val pairingInProgress = state.pairingInProgress
+    val onCheck = callbacks.onCheck
+    val onReconnect = callbacks.onReconnect
+    val onBattery = callbacks.onBattery
+    val onAllowNotifications = callbacks.onAllowNotifications
+    val onUnlink = callbacks.onUnlink
+    val onRemove = callbacks.onRemove
+    val onTypingShareChanged = callbacks.onTypingShareChanged
     // Null means the link is healthy: the card then shows the last answer instead of a help line.
     val help = when {
         !status.running -> R.string.peppy_google_messages_link_help_not_running

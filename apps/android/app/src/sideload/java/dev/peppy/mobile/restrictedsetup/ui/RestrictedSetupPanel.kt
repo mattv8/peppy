@@ -149,7 +149,6 @@ private fun CapabilityRow(title: Int, description: Int, access: RestrictedSetupA
 @Composable
 private fun Consent(onDismiss: () -> Unit, onConfirm: () -> Unit) {
     val context = LocalContext.current
-    val activity = context.contextActivity()
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { onConfirm() }
     val command = remember(context.packageName) { "appops set ${context.packageName} READ_RESTRICTED_MESSAGES allow\nappops set ${context.packageName} WRITE_SMS allow" }
     val wifiOffCommand = "settings put global adb_wifi_enabled 0"

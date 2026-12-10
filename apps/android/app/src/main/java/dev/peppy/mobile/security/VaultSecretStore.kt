@@ -3,7 +3,11 @@ package dev.peppy.mobile.security
 import dev.peppy.mobile.account.HostedSecureStore
 
 internal sealed interface StoredSecret {
-    data class Present(val value: CharArray) : StoredSecret
+    class Present(val value: CharArray) : StoredSecret {
+        override fun equals(other: Any?): Boolean = other is Present && value.contentEquals(other.value)
+        override fun hashCode(): Int = value.contentHashCode()
+        override fun toString(): String = "Present([REDACTED])"
+    }
     data object Missing : StoredSecret
 }
 
@@ -14,28 +18,10 @@ internal class VaultSecretStore(private val store: HostedSecureStore) {
     fun pendingAccount(origin: String): String = "vault-secret:pending:v2:$origin"
     fun pendingAccount(origin: String, accountId: String): String = "vault-secret:pending:v3:$origin:$accountId"
 
-    fun read(vaultId: String, deviceId: String): StoredSecret = try {
-        val bytes = store.read(account(vaultId, deviceId)) ?: return StoredSecret.Missing
-        try {
-            if (bytes.isEmpty()) StoredSecret.Missing else StoredSecret.Present(bytes.toString(Charsets.UTF_8).toCharArray())
-        } finally {
-            bytes.fill(0)
-        }
-    } catch (_: Exception) {
-        throw SecureStoreUnavailable()
-    }
+    fun read(vaultId: String, deviceId: String): StoredSecret = readAccount(account(vaultId, deviceId))
 
-    fun saveIfMissing(vaultId: String, deviceId: String, secret: CharArray): Boolean = try {
-        when (val current = read(vaultId, deviceId)) {
-            is StoredSecret.Present -> try { false } finally { current.value.fill('\u0000') }
-            StoredSecret.Missing -> {
-                val bytes = secret.concatToString().toByteArray(Charsets.UTF_8)
-                try { store.write(account(vaultId, deviceId), bytes); true } finally { bytes.fill(0) }
-            }
-        }
-    } catch (_: Exception) {
-        false
-    }
+    fun saveIfMissing(vaultId: String, deviceId: String, secret: CharArray): Boolean =
+        writeIfMissing(account(vaultId, deviceId), secret) { false }
 
     /** Writes only into a missing binding and proves the resulting value by reading it back. */
     fun saveAndReadbackIfMissing(vaultId: String, deviceId: String, secret: CharArray): Boolean = try {
@@ -121,9 +107,9 @@ internal class VaultSecretStore(private val store: HostedSecureStore) {
         } finally { bytes.fill(0) }
     } catch (_: Exception) { throw SecureStoreUnavailable() }
 
-    private fun writeIfMissing(account: String, secret: CharArray): Boolean = try {
+    private fun writeIfMissing(account: String, secret: CharArray, existing: (CharArray) -> Boolean = { true }): Boolean = try {
         when (val current = readAccount(account)) {
-            is StoredSecret.Present -> try { true } finally { current.value.fill('\u0000') }
+            is StoredSecret.Present -> try { existing(current.value) } finally { current.value.fill('\u0000') }
             StoredSecret.Missing -> {
                 val bytes = secret.concatToString().toByteArray(Charsets.UTF_8)
                 try { store.write(account, bytes); true } finally { bytes.fill(0) }
@@ -131,15 +117,8 @@ internal class VaultSecretStore(private val store: HostedSecureStore) {
         }
     } catch (_: Exception) { false }
 
-    private fun writeMatchingOrMissing(account: String, secret: CharArray): Boolean = try {
-        when (val current = readAccount(account)) {
-            is StoredSecret.Present -> try { current.value.contentEquals(secret) } finally { current.value.fill('\u0000') }
-            StoredSecret.Missing -> {
-                val bytes = secret.concatToString().toByteArray(Charsets.UTF_8)
-                try { store.write(account, bytes); true } finally { bytes.fill(0) }
-            }
-        }
-    } catch (_: Exception) { false }
+    private fun writeMatchingOrMissing(account: String, secret: CharArray): Boolean =
+        writeIfMissing(account, secret) { it.contentEquals(secret) }
 
     /**
      * Writes the account's pending secret to a missing binding, verifies it by reading it back, and only then

@@ -46,7 +46,7 @@ interface LinkHandle {
     fun commitNativeRcs(ticketId: String, commitJson: String): String = "{\"code\":\"outcome_unknown\"}"
     fun revokeNativeSend(ticketId: String): String = "{\"code\":\"none\"}"
     fun bootstrapRcsObservation(requestJson: String): String = "{\"code\":\"rejected\"}"
-	fun refreshConversationIndex(): String = "{\"code\":\"unavailable\"}"
+    fun refreshConversationIndex(): String = "{\"code\":\"unavailable\"}"
     /** Reports ok for an index that is still usable; rescans only otherwise. */
     fun ensureConversationIndex(): String = refreshConversationIndex()
     fun conversationCandidateSnapshot(): String = "{\"code\":\"conversation_candidate_snapshot_unavailable\"}"

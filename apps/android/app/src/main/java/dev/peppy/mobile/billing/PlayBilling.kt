@@ -24,8 +24,10 @@ import uniffi.peppy_mobile_bindings.NativePlayLinkOutcome
 
 internal fun isPlayDistribution() = BuildConfig.PEPPY_DISTRIBUTION == "play"
 
+private val PLAY_PRODUCT_ID = Regex("[A-Za-z0-9._-]{1,128}")
+
 internal fun isValidatedPlayProductId(productId: String?) =
-    productId != null && productId.length <= 128 && Regex("[A-Za-z0-9._-]{1,128}").matches(productId)
+    productId != null && productId.length <= 128 && PLAY_PRODUCT_ID.matches(productId)
 
 internal fun playManageUri(
     context: NativePlayBillingContext,

@@ -83,6 +83,21 @@ class SmsDispatcher(
         var proofBlockedCommandIds: MutableSet<String>? = null
         var permits = 0
         var more = false
+        fun refuseAndTally(commandId: String, subscriptionId: String, route: SimRoute) {
+            val outcome = refuseBeforeCarrier(commandId, subscriptionId, route, reasons != null)
+            if (outcome == 0) {
+                refused++
+                permits++
+                return
+            }
+            if (outcome == CarrierWaitReason.PROOF_BLOCKED) {
+                carrierOnlyProofBlocked++
+                (proofBlockedCommandIds ?: mutableSetOf<String>().also { proofBlockedCommandIds = it }).add(commandId)
+                proofBlockedSink?.add(commandId)
+            }
+            waiting++
+            if (reasons != null) reasons[outcome]++
+        }
         try { for (pending in client.pendingCommands()) {
             if (!mayIssueEffect()) break
             // Bound permit/carrier work per run; waiting commands do not starve later ones.
@@ -106,19 +121,7 @@ class SmsDispatcher(
                 continue
             }
             if (message.recipients.size != 1 || message.body.isEmpty() || attachments > 0uL) {
-                val outcome = refuseBeforeCarrier(pending.commandId, pending.subscriptionId, route, reasons != null)
-                if (outcome == 0) {
-                    refused++
-                    permits++
-                } else {
-                    if (outcome == CarrierWaitReason.PROOF_BLOCKED) {
-                        carrierOnlyProofBlocked++
-                        (proofBlockedCommandIds ?: mutableSetOf<String>().also { proofBlockedCommandIds = it }).add(pending.commandId)
-                        proofBlockedSink?.add(pending.commandId)
-                    }
-                    waiting++
-                    if (reasons != null) reasons[outcome]++
-                }
+                refuseAndTally(pending.commandId, pending.subscriptionId, route)
                 continue
             }
             // The body the permit will carry, read before admission. It can quote a reply's target.
@@ -139,19 +142,7 @@ class SmsDispatcher(
                 continue
             }
             if (parts.isEmpty() || parts.size > CallbackIdentity.MAX_PARTS) {
-                val outcome = refuseBeforeCarrier(pending.commandId, pending.subscriptionId, route, reasons != null)
-                if (outcome == 0) {
-                    refused++
-                    permits++
-                } else {
-                    if (outcome == CarrierWaitReason.PROOF_BLOCKED) {
-                        carrierOnlyProofBlocked++
-                        (proofBlockedCommandIds ?: mutableSetOf<String>().also { proofBlockedCommandIds = it }).add(pending.commandId)
-                        proofBlockedSink?.add(pending.commandId)
-                    }
-                    waiting++
-                    if (reasons != null) reasons[outcome]++
-                }
+                refuseAndTally(pending.commandId, pending.subscriptionId, route)
                 continue
             }
             // A route is a current default-SMS route, not a physical-SIM identity. Recheck it
