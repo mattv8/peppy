@@ -25,7 +25,7 @@ use peppy_server::{
     },
     enrollment::manual::{EnrollmentRouterState, router},
 };
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::PgPool;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tower::ServiceExt;
@@ -53,31 +53,15 @@ impl EnrollmentAuthorization for HostedAuthorization {
 async fn app() -> (
     Router,
     PgPool,
-    String,
+    support::SchemaFixture,
     Uuid,
     peppy_crypto::enrollment::AdmissionKeypair,
 ) {
     let database_url = std::env::var("TEST_DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://postgres:postgres@127.0.0.1:55474/postgres".into());
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&database_url)
-        .await
-        .unwrap();
-    let schema = format!("peppy_manual_test_{}", Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
-        .execute(&admin)
-        .await
-        .unwrap();
-    let mut url: url::Url = database_url.parse().unwrap();
-    url.query_pairs_mut()
-        .append_pair("options", &format!("-csearch_path={schema}"));
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(url.as_str())
-        .await
-        .unwrap();
-    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        .expect("TEST_DATABASE_URL is required for enrollment tests");
+    let schema =
+        support::SchemaFixture::new(&database_url, "peppy_manual_test_", 1, 4, false).await;
+    let pool = schema.pool().clone();
     let vault = Uuid::new_v4();
     let fingerprint = "11".repeat(32);
     sqlx::query("INSERT INTO vaults(vault_id,public_key_profile,encrypted_vault_check_header,key_epoch,profile_fingerprint) VALUES($1,$2,$3,1,$4)")
@@ -474,10 +458,7 @@ async fn manual_challenge_rejects_wrong_psk_and_replay_and_expiry() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
-        .execute(&pool)
-        .await
-        .unwrap();
+    schema.cleanup().await;
 }
 
 #[tokio::test]
@@ -587,10 +568,7 @@ async fn manual_challenge_selects_multi_vaults_without_owner_enumeration() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
-        .execute(&pool)
-        .await
-        .unwrap();
+    schema.cleanup().await;
 }
 
 #[tokio::test]
@@ -626,10 +604,7 @@ async fn manual_challenge_retry_reports_its_existing_remaining_ttl() {
             .unwrap();
     assert_eq!(retried_expires_at, expires_at);
 
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
-        .execute(&pool)
-        .await
-        .unwrap();
+    schema.cleanup().await;
 }
 
 #[tokio::test]
@@ -732,10 +707,7 @@ async fn manual_challenge_retry_refreshes_expiry_after_a_vault_lock_wait() {
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
-        .execute(&pool)
-        .await
-        .unwrap();
+    schema.cleanup().await;
 }
 
 #[tokio::test]
@@ -847,10 +819,7 @@ async fn manual_completion_rechecks_expiry_after_an_admission_lock_wait() {
         0
     );
 
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
-        .execute(&pool)
-        .await
-        .unwrap();
+    schema.cleanup().await;
 }
 
 async fn challenge_from(
@@ -907,10 +876,7 @@ async fn anonymous_manual_challenges_are_limited_per_source_including_missing_pe
         challenge_from(&app, challenge_request(None, None), Some(other_peer)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["vault_id"], vault.to_string());
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
-        .execute(&pool)
-        .await
-        .unwrap();
+    schema.cleanup().await;
 }
 
 async fn insert_admission(
@@ -997,8 +963,5 @@ async fn manual_challenges_purge_expired_unconsumed_admissions_in_bounded_vault_
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"], "challenge_already_consumed");
     assert_eq!(body["code"], "challenge_already_consumed");
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
-        .execute(&pool)
-        .await
-        .unwrap();
+    schema.cleanup().await;
 }

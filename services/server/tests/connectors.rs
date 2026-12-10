@@ -7,14 +7,13 @@ use axum::{
     routing::any,
 };
 use http_body_util::BodyExt;
-use peppy_server::api::router;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::PgPool;
 use std::{
     os::unix::fs::PermissionsExt,
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -25,20 +24,15 @@ use tokio::{
     sync::{Mutex, Notify},
 };
 use tower::ServiceExt;
-use url::Url;
 use uuid::Uuid;
+
+mod support;
 
 type WorkerRequests = Arc<Mutex<Vec<(String, Value)>>>;
 
-fn worker_config_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
 struct Fixture {
-    admin: PgPool,
+    schema_fixture: support::SchemaFixture,
     pool: PgPool,
-    schema: String,
     vault: Uuid,
     owner: Uuid,
     device: Uuid,
@@ -50,25 +44,9 @@ struct Fixture {
 impl Fixture {
     async fn new() -> Self {
         let database_url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL required");
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&database_url)
-            .await
-            .unwrap();
-        let schema = format!("peppy_connectors_{}", Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE SCHEMA {schema}"))
-            .execute(&admin)
-            .await
-            .unwrap();
-        let mut url: Url = database_url.parse().unwrap();
-        url.query_pairs_mut()
-            .append_pair("options", &format!("-csearch_path={schema}"));
-        let pool = PgPoolOptions::new()
-            .max_connections(5)
-            .connect(url.as_str())
-            .await
-            .unwrap();
-        peppy_server::MIGRATOR.run(&pool).await.unwrap();
+        let schema_fixture =
+            support::SchemaFixture::new(&database_url, "peppy_connectors_", 1, 5, true).await;
+        let pool = schema_fixture.pool().clone();
         let vault = Uuid::new_v4();
         let owner = Uuid::new_v4();
         let device = Uuid::new_v4();
@@ -91,9 +69,8 @@ impl Fixture {
         sqlx::query("INSERT INTO vault_owners(vault_id,username,password_hash,is_admin,operation_id,request_digest) VALUES($1,'owner','hash',TRUE,$2,$3)").bind(vault).bind(Uuid::new_v4()).bind(vec![1u8; 32]).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO instance_sessions(token_digest,vault_id,expires_at) VALUES($1,$2,now()+interval '1 hour')").bind(Sha256::digest(session_token.as_bytes()).as_slice()).bind(vault).execute(&pool).await.unwrap();
         Self {
-            admin,
+            schema_fixture,
             pool,
-            schema,
             vault,
             owner,
             device,
@@ -104,21 +81,7 @@ impl Fixture {
     }
 
     async fn cleanup(self) {
-        self.pool.close().await;
-        let drop = format!("DROP SCHEMA {} CASCADE", self.schema);
-        // Parallel fixtures migrate and drop schemas concurrently; Postgres may pick this DROP as a
-        // deadlock victim, which rolls it back cleanly and is safe to retry.
-        for attempt in 1.. {
-            match sqlx::query(&drop).execute(&self.admin).await {
-                Ok(_) => return,
-                Err(sqlx::Error::Database(error))
-                    if error.code().as_deref() == Some("40P01") && attempt < 5 =>
-                {
-                    tokio::time::sleep(Duration::from_millis(50 * attempt)).await;
-                }
-                Err(error) => panic!("drop test schema: {error}"),
-            }
-        }
+        self.schema_fixture.cleanup().await;
     }
 }
 
@@ -394,27 +357,38 @@ async fn read_only_policy_blocks_account_link_but_allows_cleanup() {
     fixture.cleanup().await;
 }
 
-/// Builds a router with the connector worker configured. The caller must hold the config lock.
-fn router_for_worker(pool: PgPool, worker: &FakeWorker) -> Router {
-    unsafe {
-        std::env::set_var("PEPPY_CONNECTOR_WORKER_URL", &worker.url);
-        std::env::set_var("PEPPY_CONNECTOR_WORKER_TOKEN_FILE", worker.token.path());
-    }
-    let router = router(pool);
-    unsafe {
-        std::env::remove_var("PEPPY_CONNECTOR_WORKER_URL");
-        std::env::remove_var("PEPPY_CONNECTOR_WORKER_TOKEN_FILE");
-    }
-    router
+async fn router_for_worker(pool: PgPool, worker: &FakeWorker) -> Router {
+    build_test_router(pool, Some(worker)).await
 }
 
-/// Builds a router with no connector worker. The caller must hold the config lock.
-fn router_without_worker(pool: PgPool) -> Router {
-    unsafe {
-        std::env::remove_var("PEPPY_CONNECTOR_WORKER_URL");
-        std::env::remove_var("PEPPY_CONNECTOR_WORKER_TOKEN_FILE");
-    }
-    router(pool)
+async fn router_without_worker(pool: PgPool) -> Router {
+    build_test_router(pool, None).await
+}
+
+async fn build_test_router(pool: PgPool, worker: Option<&FakeWorker>) -> Router {
+    let config = peppy_server::config::Config {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        database_url: String::new(),
+        release_identity: "connector-test".into(),
+        s3: None,
+        public_api_url: None,
+        vault_attachment_quota_bytes: 1,
+        trusted_proxy_cidrs: vec![],
+        replay_retention: Duration::from_secs(1),
+        relay_url: None,
+        mcp_worker_url: None,
+        mcp_worker_token_file: None,
+        connector_worker_url: worker.map(|worker| worker.url.parse().unwrap()),
+        connector_worker_token_file: worker.map(|worker| worker.token.path().to_owned()),
+        web_client: None,
+        web_live_trusted_origin: None,
+    };
+    let mut server = peppy_server::ServerBuilder::new(config, pool)
+        .build()
+        .await
+        .unwrap();
+    server.start_maintenance().unwrap();
+    server.router()
 }
 
 struct Reply {
@@ -507,8 +481,7 @@ async fn install_worker_device(fixture: &Fixture, worker_device: &str) {
 #[tokio::test]
 async fn unconfigured_worker_reports_unavailable_and_refuses_enablement() {
     let fixture = Fixture::new().await;
-    let _config = worker_config_lock().lock().await;
-    let router = router_without_worker(fixture.pool.clone());
+    let router = router_without_worker(fixture.pool.clone()).await;
 
     let status = owner_send(
         router.clone(),
@@ -551,9 +524,7 @@ async fn unconfigured_worker_reports_unavailable_and_refuses_enablement() {
 async fn only_the_owner_may_read_status_or_enable() {
     let fixture = Fixture::new().await;
     let worker = fake_worker().await;
-    let config = worker_config_lock().lock().await;
-    let router = router_for_worker(fixture.pool.clone(), &worker);
-    drop(config);
+    let router = router_for_worker(fixture.pool.clone(), &worker).await;
 
     for (method, path) in [
         (Method::GET, "/v1/connectors"),
@@ -593,9 +564,7 @@ async fn only_the_owner_may_read_status_or_enable() {
 async fn enable_flow_proxies_each_step_and_records_the_device() {
     let fixture = Fixture::new().await;
     let worker = fake_worker().await;
-    let config = worker_config_lock().lock().await;
-    let router = router_for_worker(fixture.pool.clone(), &worker);
-    drop(config);
+    let router = router_for_worker(fixture.pool.clone(), &worker).await;
 
     let prepare = owner_send(
         router.clone(),
@@ -684,9 +653,7 @@ async fn enable_flow_proxies_each_step_and_records_the_device() {
 async fn status_proxies_the_enabled_device_and_marks_responses_no_store() {
     let fixture = Fixture::new().await;
     let worker = fake_worker().await;
-    let config = worker_config_lock().lock().await;
-    let router = router_for_worker(fixture.pool.clone(), &worker);
-    drop(config);
+    let router = router_for_worker(fixture.pool.clone(), &worker).await;
     let worker_device = Uuid::new_v4();
     sqlx::query("INSERT INTO devices(vault_id,device_id,role,public_key,profile_fingerprint,key_epoch,name,kind) VALUES($1,$2,'device','{}',$3,1,'worker','desktop')")
         .bind(fixture.vault)
@@ -725,9 +692,7 @@ async fn status_proxies_the_enabled_device_and_marks_responses_no_store() {
 async fn oversized_device_bodies_are_refused_and_not_cached() {
     let fixture = Fixture::new().await;
     let worker = fake_worker().await;
-    let config = worker_config_lock().lock().await;
-    let router = router_for_worker(fixture.pool.clone(), &worker);
-    drop(config);
+    let router = router_for_worker(fixture.pool.clone(), &worker).await;
 
     let padded = json!({"operation_id": Uuid::new_v4(), "pad": "x".repeat(17 * 1024)});
     let reply = owner_send(
@@ -765,10 +730,8 @@ async fn device_revocation_marks_the_connector_device_for_cleanup() {
     .execute(&fixture.pool)
     .await
     .unwrap();
-    let config = worker_config_lock().lock().await;
     // Without a worker there is no cleanup loop, so the pending flag stays where revocation set it.
-    let router = router_without_worker(fixture.pool.clone());
-    drop(config);
+    let router = router_without_worker(fixture.pool.clone()).await;
 
     let reply = owner_send(
         router,
@@ -801,10 +764,8 @@ async fn cleanup_loop_asks_the_worker_to_revoke_pending_devices() {
         .await
         .unwrap();
     let worker = fake_worker().await;
-    let config = worker_config_lock().lock().await;
     // The maintenance loop starts with the router and runs its first sweep immediately.
-    let _router = router_for_worker(fixture.pool.clone(), &worker);
-    drop(config);
+    let _router = router_for_worker(fixture.pool.clone(), &worker).await;
 
     let expected = vec![json!({"vault_id": fixture.vault, "device_id": fixture.device})];
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -886,9 +847,7 @@ const REVOKE: &str = "/internal/connector/revoke";
 async fn vault_deleted_during_held_call(held: &'static str) {
     let fixture = Fixture::new().await;
     let worker = fake_worker().await;
-    let config = worker_config_lock().lock().await;
-    let router = router_for_worker(fixture.pool.clone(), &worker);
-    drop(config);
+    let router = router_for_worker(fixture.pool.clone(), &worker).await;
 
     let prepare = owner_send(
         router.clone(),
@@ -975,7 +934,7 @@ async fn vault_deleted_during_held_call(held: &'static str) {
 
     worker.refuse_cleanup(false);
     // A new router starts a maintenance loop whose first sweep runs immediately.
-    let _router = router_for_worker(fixture.pool.clone(), &worker);
+    let _router = router_for_worker(fixture.pool.clone(), &worker).await;
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let remaining: i64 =
@@ -1037,9 +996,7 @@ async fn assert_oversized_chunked_post_refused(router: Router, fixture: &Fixture
 async fn oversized_chunked_bodyless_prepare_is_refused_before_the_worker() {
     let fixture = Fixture::new().await;
     let worker = fake_worker().await;
-    let config = worker_config_lock().lock().await;
-    let router = router_for_worker(fixture.pool.clone(), &worker);
-    drop(config);
+    let router = router_for_worker(fixture.pool.clone(), &worker).await;
 
     assert_oversized_chunked_post_refused(router, &fixture, "/v1/connectors/device/prepare").await;
     assert!(
@@ -1055,9 +1012,7 @@ async fn oversized_chunked_bodyless_prepare_is_refused_before_the_worker() {
 async fn oversized_chunked_bodyless_login_cancel_is_refused_before_the_worker() {
     let fixture = Fixture::new().await;
     let worker = fake_worker().await;
-    let config = worker_config_lock().lock().await;
-    let router = router_for_worker(fixture.pool.clone(), &worker);
-    drop(config);
+    let router = router_for_worker(fixture.pool.clone(), &worker).await;
 
     let path = format!("/v1/connectors/login/{}/cancel", Uuid::new_v4());
     assert_oversized_chunked_post_refused(router, &fixture, &path).await;
@@ -1074,9 +1029,7 @@ async fn oversized_chunked_bodyless_login_cancel_is_refused_before_the_worker() 
 async fn oversized_chunked_bodyless_logout_is_refused_before_the_worker() {
     let fixture = Fixture::new().await;
     let worker = fake_worker().await;
-    let config = worker_config_lock().lock().await;
-    let router = router_for_worker(fixture.pool.clone(), &worker);
-    drop(config);
+    let router = router_for_worker(fixture.pool.clone(), &worker).await;
 
     let path = "/v1/connectors/accounts/fake/account-1/logout";
     assert_oversized_chunked_post_refused(router, &fixture, path).await;
@@ -1133,9 +1086,7 @@ async fn wait_for_cleanup_drain(fixture: &Fixture) {
 async fn deleting_a_vault_with_only_a_prepared_operation_queues_a_cancel_job() {
     let fixture = Fixture::new().await;
     let worker = fake_worker().await;
-    let config = worker_config_lock().lock().await;
-    let router = router_for_worker(fixture.pool.clone(), &worker);
-    drop(config);
+    let router = router_for_worker(fixture.pool.clone(), &worker).await;
 
     let (operation, _) = prepare_operation(&router, &fixture).await;
     // Refuse cleanup so no sweep runs before the job's shape is checked.
@@ -1155,7 +1106,7 @@ async fn deleting_a_vault_with_only_a_prepared_operation_queues_a_cancel_job() {
     assert_eq!(operation_id, Some(Uuid::parse_str(&operation).unwrap()));
 
     worker.refuse_cleanup(false);
-    let _router = router_for_worker(fixture.pool.clone(), &worker);
+    let _router = router_for_worker(fixture.pool.clone(), &worker).await;
     wait_for_cleanup_drain(&fixture).await;
     assert!(
         worker
@@ -1171,9 +1122,7 @@ async fn deleting_a_vault_with_only_a_prepared_operation_queues_a_cancel_job() {
 async fn activation_is_refused_while_another_activation_or_completion_is_in_flight() {
     let fixture = Fixture::new().await;
     let worker = fake_worker().await;
-    let config = worker_config_lock().lock().await;
-    let router = router_for_worker(fixture.pool.clone(), &worker);
-    drop(config);
+    let router = router_for_worker(fixture.pool.clone(), &worker).await;
 
     let (operation, worker_device) = prepare_operation(&router, &fixture).await;
     install_worker_device(&fixture, &worker_device).await;

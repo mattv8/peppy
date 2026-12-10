@@ -318,4 +318,27 @@ async fn trusted_forwarded_peers_are_limited_independently_from_untrusted_spoofs
         .unwrap();
     assert_eq!(distinct_peer.status(), StatusCode::CONFLICT);
     server.shutdown().await;
+
+    let server = LiveTestServer::start(FakeLiveBackend::immediate(), true).await;
+    for index in 0..30 {
+        let response = client
+            .delete(format!("{}/v1/live/tickets", server.base_url))
+            .bearer_auth(&server.owner_token)
+            .header("x-forwarded-for", format!("192.0.2.{}", index + 1))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+    let spoofed = client
+        .delete(format!("{}/v1/live/tickets", server.base_url))
+        .bearer_auth(&server.peer_token)
+        .header("x-forwarded-for", "198.51.100.1")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spoofed.status(), StatusCode::TOO_MANY_REQUESTS);
+    server.shutdown().await;
 }

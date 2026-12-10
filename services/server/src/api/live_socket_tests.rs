@@ -3317,25 +3317,26 @@ async fn delayed_ticket_cancel_for_g1_leaves_g2_open() {
     let (mut g1, _) = server.connect_with_ticket(&session_id, &ticket).await;
     expect_strict_hello(&mut g1).await;
     let (session, _) = ticket_parts(&session_id, &ticket);
-    let g1_generation = server
-        .live_hub
-        .ticket_generation(
-            VaultId(server.vault),
-            DeviceId(server.owner_device),
-            session,
-        )
-        .unwrap();
+    let (incarnation, connection_id): (i64, i64) = sqlx::query_as(
+        "SELECT session_incarnation,active_connection_id FROM live_ticket_sessions WHERE vault_id=$1 AND device_id=$2 AND session_id_hash=$3",
+    )
+    .bind(server.vault)
+    .bind(server.owner_device)
+    .bind(Sha256::digest(session).to_vec())
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
+    let g1_identity = crate::live::LiveTicketIdentity::new(session, incarnation, connection_id);
 
     let replacement_ticket = reconnect_ticket(&server, &session_id, &handle).await;
     let (mut g2, _) = server
         .connect_with_ticket(&session_id, &replacement_ticket)
         .await;
     expect_strict_hello(&mut g2).await;
-    server.live_hub.cancel_exact(
+    server.live_hub.cancel_ticket_exact(
         VaultId(server.vault),
         DeviceId(server.owner_device),
-        session,
-        g1_generation,
+        g1_identity,
     );
 
     match tokio::time::timeout(Duration::from_millis(200), g2.next()).await {

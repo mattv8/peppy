@@ -1005,47 +1005,6 @@ mod tests {
     }
 
     #[test]
-    fn exact_ticket_cancel_removes_matching_registration() {
-        let hub = LiveHub::new();
-        let mut registration = hub.register_ticket(vault(1), device(2), [1; 16]);
-        hub.cancel_exact(vault(1), device(2), [1; 16], registration.generation);
-        assert_eq!(hub.forward(vault(1), device(1), frame(), 100000), Ok(0));
-        assert_eq!(
-            registration.receiver.try_recv(),
-            Err(TryRecvError::Disconnected)
-        );
-    }
-
-    #[test]
-    fn stale_ticket_generation_cancels_nothing() {
-        let hub = LiveHub::new();
-        let old = hub.register_ticket(vault(1), device(2), [1; 16]);
-        let mut current = hub.register_ticket(vault(1), device(2), [1; 16]);
-        hub.cancel_exact(vault(1), device(2), [1; 16], old.generation);
-        assert_eq!(hub.forward(vault(1), device(1), frame(), 100000), Ok(1));
-        assert_eq!(current.receiver.try_recv(), Ok(frame()));
-    }
-
-    #[test]
-    fn ticket_cancel_leaves_different_session_untouched() {
-        let hub = LiveHub::new();
-        let old = hub.register_ticket(vault(1), device(2), [1; 16]);
-        let mut current = hub.register_ticket(vault(1), device(2), [2; 16]);
-        hub.cancel_exact(vault(1), device(2), [1; 16], old.generation);
-        assert_eq!(hub.forward(vault(1), device(1), frame(), 100000), Ok(1));
-        assert_eq!(current.receiver.try_recv(), Ok(frame()));
-    }
-
-    #[test]
-    fn ticket_cancel_does_not_remove_bearer_registration() {
-        let hub = LiveHub::new();
-        let mut registration = hub.register(vault(1), device(2));
-        hub.cancel_exact(vault(1), device(2), [1; 16], registration.generation);
-        assert_eq!(hub.forward(vault(1), device(1), frame(), 100000), Ok(1));
-        assert_eq!(registration.receiver.try_recv(), Ok(frame()));
-    }
-
-    #[test]
     fn delayed_ticket_snapshot_cannot_reinstall_after_successor_removal() {
         let hub = LiveHub::new();
         let delayed = hub.ticket_snapshot(vault(1), device(2));

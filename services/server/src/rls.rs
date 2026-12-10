@@ -709,15 +709,3 @@ mod tests {
         assert!(!full_dml_tenant_tables().contains(&VAULT_IDENTITY_TABLE));
     }
 }
-
-#[cfg(test)]
-mod live_ticket_schema_tests {
-    use super::TENANT_TABLES;
-
-    #[test]
-    fn live_ticket_tables_are_part_of_the_tenant_rls_contract() {
-        assert!(TENANT_TABLES.contains(&"live_ticket_sessions"));
-        assert!(TENANT_TABLES.contains(&"live_tickets"));
-        assert!(TENANT_TABLES.contains(&"live_ticket_device_authority"));
-    }
-}

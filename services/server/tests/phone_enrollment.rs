@@ -27,6 +27,8 @@ use std::sync::Arc;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+mod support;
+
 struct HostedAuthorization {
     vault_id: Uuid,
     allowed: bool,
@@ -65,28 +67,11 @@ impl EnrollmentAuthorization for MethodCapture {
     }
 }
 
-async fn fixture() -> (Router, PgPool, String, String, Uuid) {
+async fn fixture() -> (Router, PgPool, support::SchemaFixture, String, Uuid) {
     let database_url = std::env::var("TEST_DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://postgres:postgres@127.0.0.1:55474/postgres".into());
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&database_url)
-        .await
-        .unwrap();
-    let schema = format!("peppy_phone_test_{}", Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
-        .execute(&admin)
-        .await
-        .unwrap();
-    let mut url: url::Url = database_url.parse().unwrap();
-    url.query_pairs_mut()
-        .append_pair("options", &format!("-csearch_path={schema}"));
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .connect(url.as_str())
-        .await
-        .unwrap();
-    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        .expect("TEST_DATABASE_URL is required for enrollment tests");
+    let schema = support::SchemaFixture::new(&database_url, "peppy_phone_test_", 1, 4, false).await;
+    let pool = schema.pool().clone();
     let vault = Uuid::new_v4();
     let owner = Uuid::new_v4();
     let token = "a".repeat(96);
@@ -253,10 +238,7 @@ async fn phone_transfer_claim_approval_and_confirm_bind_the_persisted_transcript
             .unwrap(),
         1
     );
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
-        .execute(&pool)
-        .await
-        .unwrap();
+    schema.cleanup().await;
 }
 
 async fn request(app: Router, request: Request<Body>) -> (Router, StatusCode, serde_json::Value) {
@@ -323,10 +305,7 @@ async fn phone_claim_rejects_unauthorized_and_expired_tokens_without_exposing_ow
         .unwrap();
     let (_, status, _) = request(app, claim).await;
     assert_eq!(status, StatusCode::GONE);
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
-        .execute(&pool)
-        .await
-        .unwrap();
+    schema.cleanup().await;
 }
 
 #[tokio::test]
@@ -432,15 +411,12 @@ async fn hosted_app_origin_is_authorized_by_policy_not_compared_to_api_origin() 
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
-        .execute(&pool)
-        .await
-        .unwrap();
+    schema.cleanup().await;
 }
 
 #[tokio::test]
 async fn phone_claim_failures_carry_matching_error_and_code_fields() {
-    let (mut app, pool, schema, owner_token, _) = fixture().await;
+    let (mut app, _pool, schema, owner_token, _) = fixture().await;
     let invitation_token_digest = URL_SAFE_NO_PAD.encode(Sha256::digest([6; 32]));
     let create = CreateInvitationRequest {
         method: EnrollmentMethod::Transfer,
@@ -488,13 +464,8 @@ async fn phone_claim_failures_carry_matching_error_and_code_fields() {
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(competing["error"], "invitation_already_claimed");
     assert_eq!(competing["code"], "invitation_already_claimed");
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
-        .execute(&pool)
-        .await
-        .unwrap();
+    schema.cleanup().await;
 }
-
-mod support;
 
 #[tokio::test]
 async fn approve_rechecks_the_owner_credential_after_waiting_for_the_vault_lock() {
@@ -636,10 +607,7 @@ async fn approve_rechecks_the_owner_credential_after_waiting_for_the_vault_lock(
         "P-5 POST /v1/enrollment/invitations/{{id}}/approve status={} code={code} approved={approved}",
         status.as_u16()
     );
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
-        .execute(&pool)
-        .await
-        .unwrap();
+    schema.cleanup().await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert!(
         !approved,
@@ -732,10 +700,7 @@ async fn create_rechecks_the_owner_credential_after_waiting_for_the_vault_lock()
         .expect("blocked create did not finish after the lock was released")
         .unwrap();
     let count = invitation_count(&pool, vault).await;
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
-        .execute(&pool)
-        .await
-        .unwrap();
+    schema.cleanup().await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert_eq!(body["code"], "owner_required", "{body}");
     assert_eq!(count, 1, "blocked create wrote an invitation");
@@ -768,10 +733,7 @@ async fn cancel_rechecks_the_owner_credential_after_waiting_for_the_vault_lock()
         .expect("blocked cancel did not finish after the lock was released")
         .unwrap();
     let state = invitation_state(&pool, &invitation_id).await;
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
-        .execute(&pool)
-        .await
-        .unwrap();
+    schema.cleanup().await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert_eq!(body["code"], "owner_required", "{body}");
     assert_eq!(state, "waiting", "blocked cancel changed the invitation");

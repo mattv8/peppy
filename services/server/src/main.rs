@@ -145,7 +145,9 @@ mod tests {
             },
             false,
         );
-        assert!(serve.is_ok());
+        let serve = serve.unwrap();
+        assert_eq!(serve.maintenance_database_url, "postgres://maintenance/db");
+        assert_eq!(serve.migration_database_url, None);
         assert!(
             standalone_rls_config_from(
                 |name| match name {
@@ -156,16 +158,22 @@ mod tests {
             )
             .is_err()
         );
-        assert!(
-            standalone_rls_config_from(
-                |name| match name {
-                    "MAINTENANCE_DATABASE_URL" => Some("postgres://maintenance/db".into()),
-                    "DATABASE_MIGRATION_URL" => Some("postgres://migration/db".into()),
-                    _ => None,
-                },
-                true,
-            )
-            .is_ok()
+        let migration = standalone_rls_config_from(
+            |name| match name {
+                "MAINTENANCE_DATABASE_URL" => Some("postgres://maintenance/db".into()),
+                "DATABASE_MIGRATION_URL" => Some("postgres://migration/db".into()),
+                _ => None,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            migration.maintenance_database_url,
+            "postgres://maintenance/db"
+        );
+        assert_eq!(
+            migration.migration_database_url.as_deref(),
+            Some("postgres://migration/db")
         );
     }
 

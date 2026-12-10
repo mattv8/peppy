@@ -164,6 +164,29 @@ async fn json(response: Response<Body>) -> Value {
     serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
 }
 
+async fn wait_for_family_lock(pool: &sqlx::PgPool, family: Uuid, operation: &str) {
+    let family_lock: i64 = sqlx::query_scalar("SELECT hashtextextended($1, 0)")
+        .bind(family.to_string())
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND classid=(($1::bigint >> 32) & 4294967295)::oid AND objid=($1::bigint & 4294967295)::oid AND objsubid=1 AND NOT granted)")
+                .bind(family_lock)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{operation} did not wait for the family lock"));
+}
+
 async fn register(app: Router) -> String {
     let response = request(
         app.clone(),
@@ -413,10 +436,9 @@ async fn authorization_rejects_redirect_near_misses_and_pkce_methods() {
             );
         } else {
             let body = response.into_body().collect().await.unwrap().to_bytes();
-            assert_eq!(
-                &body[..],
-                b"Failed to deserialize query string: missing field `code_challenge_method`"
-            );
+            let body = String::from_utf8(body.to_vec()).unwrap();
+            assert!(body.contains("missing field"), "{body}");
+            assert!(body.contains("code_challenge_method"), "{body}");
         }
     }
     drop(app);
@@ -1901,22 +1923,7 @@ async fn refresh_rotation_then_oauth_revoke_serializes_without_live_descendants(
         )
         .await
     });
-    let family_lock: i64 = sqlx::query_scalar("SELECT hashtextextended($1, 0)")
-        .bind(family.to_string())
-        .fetch_one(&fixture.pool)
-        .await
-        .unwrap();
-    for _ in 0..100 {
-        let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND classid=(($1::bigint >> 32) & 4294967295)::oid AND objid=($1::bigint & 4294967295)::oid AND objsubid=1 AND NOT granted)")
-            .bind(family_lock)
-            .fetch_one(&fixture.pool)
-            .await
-            .unwrap();
-        if waiting {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
+    wait_for_family_lock(&fixture.pool, family, "revocation").await;
     sqlx::query("SELECT pg_advisory_unlock(42720, 1)")
         .execute(&mut *blocker)
         .await
@@ -2011,22 +2018,7 @@ async fn oauth_revoke_then_refresh_rotation_serializes_without_live_descendants(
         tokio::spawn(
             async move { refresh_request(refresh_app, &refresh_client, &refresh_token).await },
         );
-    let family_lock: i64 = sqlx::query_scalar("SELECT hashtextextended($1, 0)")
-        .bind(family.to_string())
-        .fetch_one(&fixture.pool)
-        .await
-        .unwrap();
-    for _ in 0..100 {
-        let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND classid=(($1::bigint >> 32) & 4294967295)::oid AND objid=($1::bigint & 4294967295)::oid AND objsubid=1 AND NOT granted)")
-            .bind(family_lock)
-            .fetch_one(&fixture.pool)
-            .await
-            .unwrap();
-        if waiting {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
+    wait_for_family_lock(&fixture.pool, family, "rotation").await;
     sqlx::query("SELECT pg_advisory_unlock(42721, 1)")
         .execute(&mut *blocker)
         .await

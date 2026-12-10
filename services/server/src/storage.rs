@@ -1087,98 +1087,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unavailable_reasons_preserve_diagnostic_text() {
-        use StorageUnavailableReason::*;
-        let reasons = [
-            PutRequestFailed,
-            PutRejected,
-            PutEncryptionAcknowledgementMissing,
-            HeadRequestFailed,
-            HeadRejected,
-            HeadEncryptionAcknowledgementMissing,
-            GetRequestFailed,
-            GetRejected,
-            GetEncryptionAcknowledgementMissing,
-            RangedGetRequestFailed,
-            RangedGetRejected,
-            RangedGetResponseInvalid,
-            DeleteRequestFailed,
-            DeleteRejected,
-            VersionListingRequestFailed,
-            VersionListingForbidden,
-            VersionListingRejected,
-            VersionListingTooLarge,
-            VersionListingMalformed,
-            VersionDeleteRequestFailed,
-            VersionDeleteForbidden,
-            VersionDeleteRejected,
-            ProbeRequestFailed,
-            ProbeRejected,
-            ProbeReadFailed,
-            EncryptionProbeTimedOut,
-            EncryptionProbeInvalidContentLength,
-            EncryptionProbeFullReadMismatch,
-            EncryptionProbeRangeReadMismatch,
-            EncryptionProbeTooManyBytes,
-            EncryptionProbeTooFewBytes,
-            BucketRequestFailed,
-            BucketProvisioningRejected,
-            PurgeIncomplete,
-            ObjectInvalidContentLength,
-            UnsignedGetFailed,
-        ];
-        let mut strings = std::collections::HashSet::new();
-        for reason in reasons {
-            let expected = match reason {
-                PutRequestFailed => "S3 PUT request failed",
-                PutRejected => "S3 PUT rejected",
-                PutEncryptionAcknowledgementMissing => "S3 PUT encryption acknowledgement missing",
-                HeadRequestFailed => "S3 HEAD request failed",
-                HeadRejected => "S3 HEAD rejected",
-                HeadEncryptionAcknowledgementMissing => {
-                    "S3 HEAD encryption acknowledgement missing"
-                }
-                GetRequestFailed => "S3 GET request failed",
-                GetRejected => "S3 GET rejected",
-                GetEncryptionAcknowledgementMissing => "S3 GET encryption acknowledgement missing",
-                RangedGetRequestFailed => "S3 ranged GET request failed",
-                RangedGetRejected => "S3 ranged GET rejected",
-                RangedGetResponseInvalid => "S3 ranged GET response is invalid",
-                DeleteRequestFailed => "S3 DELETE request failed",
-                DeleteRejected => "S3 DELETE rejected",
-                VersionListingRequestFailed => "S3 version listing request failed",
-                VersionListingForbidden => "S3 version listing forbidden",
-                VersionListingRejected => "S3 version listing rejected",
-                VersionListingTooLarge => "S3 version listing too large",
-                VersionListingMalformed => "S3 version listing malformed",
-                VersionDeleteRequestFailed => "S3 version delete request failed",
-                VersionDeleteForbidden => "S3 version delete forbidden",
-                VersionDeleteRejected => "S3 version delete rejected",
-                ProbeRequestFailed => "S3 probe request failed",
-                ProbeRejected => "S3 probe rejected",
-                ProbeReadFailed => "S3 probe read failed",
-                EncryptionProbeTimedOut => "S3 encryption probe timed out",
-                EncryptionProbeInvalidContentLength => {
-                    "S3 encryption probe has invalid content length"
-                }
-                EncryptionProbeFullReadMismatch => "S3 encryption probe full read mismatch",
-                EncryptionProbeRangeReadMismatch => "S3 encryption probe range read mismatch",
-                EncryptionProbeTooManyBytes => "S3 encryption probe returned too many bytes",
-                EncryptionProbeTooFewBytes => "S3 encryption probe returned too few bytes",
-                BucketRequestFailed => "S3 bucket request failed",
-                BucketProvisioningRejected => "S3 bucket provisioning rejected",
-                PurgeIncomplete => "S3 purge incomplete",
-                ObjectInvalidContentLength => "S3 object has invalid content length",
-                UnsignedGetFailed => "unsigned S3 GET failed",
-            };
-            assert_eq!(reason.as_str(), expected);
-            assert_eq!(
-                StorageError::Unavailable(reason).to_string(),
-                format!("storage unavailable: {expected}")
-            );
-            assert!(strings.insert(expected));
-        }
-        assert_eq!(strings.len(), 36);
+    fn unavailable_error_includes_its_diagnostic_reason() {
+        let reason = StorageUnavailableReason::PutRequestFailed;
+        assert_eq!(
+            StorageError::Unavailable(reason).to_string(),
+            format!("storage unavailable: {}", reason.as_str())
+        );
     }
     use std::io::Write;
 

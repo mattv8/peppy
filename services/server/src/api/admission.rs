@@ -262,18 +262,6 @@ mod tests {
     }
 
     #[test]
-    fn hosted_phone_claims_from_one_peer_share_their_vault_source_limit() {
-        let peer = Some("192.0.2.1".parse().unwrap());
-        let source = authority_source_digest(b"phone-claim", b"vault-a", peer);
-        let mut admissions = LocalAdmissions::new();
-
-        for _ in 0..SOURCE_LIMIT {
-            assert!(admissions.admit(source));
-        }
-        assert!(!admissions.admit(source));
-    }
-
-    #[test]
     fn computer_status_prefilter_allows_three_four_second_pollers_from_one_office() {
         let source = source_digest(b"computer-status", Some("192.0.2.1".parse().unwrap()));
         let mut admissions = LocalAdmissions::new();

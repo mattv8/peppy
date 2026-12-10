@@ -15,10 +15,11 @@ use peppy_server::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::PgPool;
 use tower::ServiceExt;
-use url::Url;
 use uuid::Uuid;
+
+mod support;
 
 /// Allows exactly the listed operations and reports nothing else.
 struct AllowList(Vec<Operation>);
@@ -35,8 +36,7 @@ impl AccessPolicy for AllowList {
 
 struct Harness {
     pool: PgPool,
-    admin: PgPool,
-    schema: String,
+    fixture: support::SchemaFixture,
     router: Router,
     token: String,
 }
@@ -45,32 +45,27 @@ impl Harness {
     async fn start(allowed: &[Operation]) -> Self {
         let database_url = env::var("TEST_DATABASE_URL")
             .expect("TEST_DATABASE_URL is required; integration tests never silently skip");
-        let admin = PgPoolOptions::new()
-            .max_connections(2)
-            .connect(&database_url)
-            .await
-            .unwrap();
-        let schema = format!("peppy_draft_routes_{}", Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE SCHEMA {schema}"))
-            .execute(&admin)
-            .await
-            .unwrap();
-        let mut isolated: Url = database_url.parse().unwrap();
-        isolated
-            .query_pairs_mut()
-            .append_pair("options", &format!("-csearch_path={schema}"));
-        let pool = PgPoolOptions::new()
-            .max_connections(4)
-            .connect(isolated.as_str())
-            .await
-            .unwrap();
-        peppy_server::MIGRATOR.run(&pool).await.unwrap();
+        let fixture =
+            support::SchemaFixture::new(&database_url, "peppy_draft_routes_", 2, 4, false).await;
+        let pool = fixture.pool().clone();
 
-        let mut config = Config::from_env().expect("complete S3 test configuration is required");
-        config.bind_addr = "127.0.0.1:0".parse::<SocketAddr>().unwrap();
-        config.database_url = isolated.to_string();
-        config.release_identity = "draft-routes-test".into();
-        config.replay_retention = Duration::from_secs(86_400);
+        let config = Config {
+            bind_addr: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+            database_url: fixture.url.to_string(),
+            release_identity: "draft-routes-test".into(),
+            s3: None,
+            public_api_url: None,
+            vault_attachment_quota_bytes: 512 * 1024 * 1024,
+            trusted_proxy_cidrs: Vec::new(),
+            replay_retention: Duration::from_secs(86_400),
+            relay_url: None,
+            mcp_worker_url: None,
+            mcp_worker_token_file: None,
+            connector_worker_url: None,
+            connector_worker_token_file: None,
+            web_client: None,
+            web_live_trusted_origin: None,
+        };
         let server = ServerBuilder::new(config, pool.clone())
             .access_policy(Arc::new(AllowList(allowed.to_vec())))
             .build()
@@ -84,8 +79,7 @@ impl Harness {
             .unwrap();
         Self {
             pool,
-            admin,
-            schema,
+            fixture,
             router: server.router(),
             token: owner.device_token,
         }
@@ -120,12 +114,7 @@ impl Harness {
     }
 
     async fn shutdown(self) {
-        self.pool.close().await;
-        sqlx::query(&format!("DROP SCHEMA {} CASCADE", self.schema))
-            .execute(&self.admin)
-            .await
-            .unwrap();
-        self.admin.close().await;
+        self.fixture.cleanup().await;
     }
 }
 

@@ -1,4 +1,11 @@
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use axum::{
     body::Body,
@@ -46,13 +53,14 @@ fn pool() -> sqlx::PgPool {
         .unwrap()
 }
 
-struct HostedEnrollmentAuthorization;
+struct HostedEnrollmentAuthorization(AtomicBool);
 
 impl EnrollmentAuthorization for HostedEnrollmentAuthorization {
     fn authorize_enrollment(
         &self,
         _request: EnrollmentAuthorizationRequest,
     ) -> EnrollmentAuthorizationFuture<'_, Result<EnrollmentAuthContext, StatusCode>> {
+        self.0.store(true, Ordering::SeqCst);
         Box::pin(async { Err(StatusCode::UNAUTHORIZED) })
     }
 }
@@ -169,13 +177,44 @@ async fn row_security_requires_an_explicit_maintenance_database() {
 
 #[tokio::test]
 async fn builder_accepts_a_private_enrollment_authorization_adapter() {
-    let server = ServerBuilder::new(config("hosted-enrollment"), pool())
+    let authorizer = Arc::new(HostedEnrollmentAuthorization(AtomicBool::new(false)));
+    let mut server_config = config("hosted-enrollment");
+    server_config.public_api_url = Some(Url::parse("https://api.example.test").unwrap());
+    let server = ServerBuilder::new(server_config, pool())
         .setup_token("builder-test-token-at-least-32-bytes")
-        .enrollment_authorization(Arc::new(HostedEnrollmentAuthorization))
+        .enrollment_authorization(authorizer.clone())
         .build()
-        .await;
-
-    assert!(server.is_ok());
+        .await
+        .unwrap();
+    let response = server
+        .router()
+        .oneshot(
+            Request::post("/v1/enrollment/challenges")
+                .header("content-type", "application/json")
+                .header("host", "api.example.test")
+                .body(Body::from(
+                    serde_json::json!({
+                        "device": {
+                            "device_id": "00000000-0000-0000-0000-000000000001",
+                            "kind": "desktop",
+                            "name": "test",
+                            "signing_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                        },
+                        "vault_id": null,
+                        "vault_owner": "invalid owner!",
+                        "credential_digest": "00".repeat(32)
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        authorizer.0.load(Ordering::SeqCst),
+        "adapter was not invoked"
+    );
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]
