@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { ConversationView, DesktopSnapshot, LocalSearchPage } from "@peppy/desktop-ui/bridge-contracts";
-import { groupDraftFields, normalizeGroupSnapshot, normalizeLocalSearchPage, parseConversationSource, parseGroupView, parseSendResult, parseTypingSignal } from "./group-payload";
+import type { ConversationView, DesktopSnapshot, LocalSearchPage, MessageView, MessageWindow } from "@peppy/desktop-ui/bridge-contracts";
+import { groupDraftFields, normalizeGroupSnapshot, normalizeLocalSearchPage, normalizeMessageWindow, parseConversationSource, parseGroupView, parseSendResult, parseTypingSignal } from "./group-payload";
 import { conversationWireDefaults } from "../../desktop/src/test-support/conversationWireDefaults";
 
 /** Member-change fields every group view carries; no request is in flight in these fixtures. */
@@ -127,6 +127,38 @@ describe("normalizeGroupSnapshot", () => {
     expect(result.conversations[0].group).toEqual({ ...fixtures.liveNamed, notices: [] });
     expect(result.conversations[1]).not.toHaveProperty("group");
     expect(result.conversations[2]).not.toHaveProperty("group");
+  });
+});
+
+/** A Peppy-sent RCS message at `read`: the gateway clears its statusAt, so only orderedAt places it in a burst. */
+const peppyOrderedAt = "1788434460000";
+const peppyReadText = { id: "msg-read-text", timestamp: "", orderedAt: peppyOrderedAt, status: "read", body: "On my way" } as unknown as MessageView;
+const peppyReadImage = {
+  id: "msg-read-image",
+  timestamp: "",
+  orderedAt: peppyOrderedAt,
+  status: "read",
+  body: "",
+  attachments: [{ id: "att-1", name: "photo.jpg", mediaType: "image/jpeg", byteSize: 1, state: "ready", rcsSendStatus: "sent", index: 0 }],
+} as unknown as MessageView;
+
+describe("Peppy-sent RCS read messages", () => {
+  it("keeps orderedAt and leaves statusAt absent through normalizeGroupSnapshot", () => {
+    const result = normalizeGroupSnapshot(snapshot([{ ...conversation(), messages: [peppyReadText, peppyReadImage] } as ConversationView]));
+    const [text, image] = result.conversations[0].messages;
+    expect(text).toMatchObject({ orderedAt: peppyOrderedAt, status: "read" });
+    expect(text).not.toHaveProperty("statusAt");
+    expect(image).toMatchObject({ orderedAt: peppyOrderedAt, status: "read" });
+    expect(image).not.toHaveProperty("statusAt");
+  });
+
+  it("keeps orderedAt and leaves statusAt absent through normalizeMessageWindow", () => {
+    const window = normalizeMessageWindow({ conversationId: "conv-group", messages: [peppyReadText, peppyReadImage], hasOlder: false, hasNewer: false } as MessageWindow);
+    const [text, image] = window.messages;
+    expect(text).toMatchObject({ orderedAt: peppyOrderedAt, status: "read" });
+    expect(text).not.toHaveProperty("statusAt");
+    expect(image).toMatchObject({ orderedAt: peppyOrderedAt, status: "read" });
+    expect(image).not.toHaveProperty("statusAt");
   });
 });
 

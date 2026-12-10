@@ -1575,6 +1575,7 @@ function MessageList({
         senderKey: (message) => message.sender === "self" ? "self" : !isGroup ? "other" : message.senderAddress ? `other:${message.senderAddress}` : undefined,
         timestamp: (message) => message.timestamp,
         statusAt: (message) => message.statusAt,
+        orderedAt: (message) => message.orderedAt,
         timeShown: (message) => metaFacts.get(message.id)!.validTime,
         statusKey: (message) => metaFacts.get(message.id)!.consolidatableStatus,
       })

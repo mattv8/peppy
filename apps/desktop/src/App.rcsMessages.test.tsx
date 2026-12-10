@@ -72,6 +72,68 @@ describe("RCS outgoing message states", () => {
       localStorage.setItem("peppy.layout.v1", JSON.stringify({ compactTimestamps: true }));
     });
 
+    it("groups nearby Peppy-sent reads without exposing their ordering times", async () => {
+      const meta = renderMessages([
+        message("first", { timestamp: "", status: "read", statusAt: undefined, orderedAt: SENT_AT }),
+        message("last", { timestamp: "", status: "read", statusAt: undefined, orderedAt: READ_AT }),
+      ]);
+      expect(await meta("first")).toBeNull();
+      const first = document.querySelector('[data-message-row="first"]')!;
+      expect(first.querySelector("article")).toHaveAttribute("title", "Read");
+      expect(first.querySelector("article")).not.toHaveAttribute("title", formatDateTime(SENT_AT)!);
+      expect(first.querySelector("time")).toBeNull();
+      expect((await meta("last"))!.querySelector("[data-message-read]")).toHaveTextContent("Read");
+      expect(document.querySelector('[data-message-row="last"] time')).toBeNull();
+    });
+
+    it("keeps Peppy-sent reads over an hour apart visible", async () => {
+      const meta = renderMessages([
+        message("first", { timestamp: "", status: "read", statusAt: undefined, orderedAt: SENT_AT }),
+        message("last", { timestamp: "", status: "read", statusAt: undefined, orderedAt: "1788438060001" }),
+      ]);
+      for (const id of ["first", "last"]) {
+        expect((await meta(id))!.querySelector("[data-message-read]")).toHaveTextContent("Read");
+        expect(document.querySelector(`[data-message-row="${id}"] time`)).toBeNull();
+      }
+    });
+
+    it("groups reads before a delivery-confirmed message without hiding its status time", async () => {
+      const meta = renderMessages([
+        message("first", { timestamp: "", status: "read", statusAt: undefined, orderedAt: SENT_AT }),
+        message("second", { timestamp: "", status: "read", statusAt: undefined, orderedAt: "1788434490000" }),
+        message("third", { timestamp: "", status: "delivery-confirmed", statusAt: READ_AT, orderedAt: READ_AT }),
+      ]);
+      expect(await meta("first")).toBeNull();
+      expect(document.querySelector('[data-message-row="first"] article')).toHaveAttribute("title", "Read");
+      expect((await meta("second"))!.querySelector("[data-message-read]")).toHaveTextContent("Read");
+      const third = await meta("third");
+      expect(third!.querySelector('[aria-label="Delivery confirmed"]')).toBeInTheDocument();
+      expect(third!.querySelector("time")).toHaveTextContent(formatDateTime(READ_AT)!);
+    });
+
+    it("keeps every Peppy-sent read visible when grouping is disabled", async () => {
+      localStorage.setItem("peppy.layout.v1", JSON.stringify({ compactTimestamps: false }));
+      const meta = renderMessages([
+        message("first", { timestamp: "", status: "read", statusAt: undefined, orderedAt: SENT_AT }),
+        message("second", { timestamp: "", status: "read", statusAt: undefined, orderedAt: "1788434490000" }),
+        message("third", { timestamp: "", status: "delivery-confirmed", statusAt: READ_AT, orderedAt: READ_AT }),
+      ]);
+      for (const id of ["first", "second"]) {
+        expect((await meta(id))!.querySelector("[data-message-read]")).toHaveTextContent("Read");
+      }
+      expect((await meta("third"))!.querySelector('[aria-label="Delivery confirmed"]')).toBeInTheDocument();
+    });
+
+    it("does not display the ordering time for a single Peppy-sent read", async () => {
+      const meta = renderMessages([message("read", { timestamp: "", status: "read", statusAt: undefined, orderedAt: SENT_AT })]);
+      const element = await meta("read");
+      expect(element!.querySelector("[data-message-read]")).toHaveTextContent("Read");
+      const row = document.querySelector('[data-message-row="read"]')!;
+      expect(row.querySelector("time")).toBeNull();
+      expect(row).not.toHaveTextContent(formatDateTime(SENT_AT)!);
+      expect(row.querySelector("article")).not.toHaveAttribute("title", formatDateTime(SENT_AT)!);
+    });
+
     it("groups consecutive read labels without status times", async () => {
       const meta = renderMessages([
         message("first", { status: "read", statusAt: undefined }),
