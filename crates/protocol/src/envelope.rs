@@ -431,15 +431,18 @@ impl Envelope {
 }
 
 fn validate_profile_fingerprint(value: &str) -> Result<(), EnvelopeError> {
-    if value.len() == PROFILE_FINGERPRINT_HEX_LEN
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
+    if is_profile_fingerprint(value) {
         Ok(())
     } else {
         Err(EnvelopeError::InvalidProfileFingerprint)
     }
+}
+
+pub(crate) fn is_profile_fingerprint(value: &str) -> bool {
+    value.len() == PROFILE_FINGERPRINT_HEX_LEN
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 fn write_string(output: &mut Vec<u8>, value: &str) {
     output.extend_from_slice(&(value.len() as u16).to_be_bytes());

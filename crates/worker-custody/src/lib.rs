@@ -50,35 +50,25 @@ impl Custody {
         root: impl AsRef<Path>,
         key_path: impl AsRef<Path>,
     ) -> Result<Self, CustodyError> {
-        libsodium_rs::ensure_init().map_err(|_| CustodyError::Crypto)?;
         let root = root.as_ref().to_path_buf();
-        fs::create_dir_all(&root)?;
-        set_private_dir(&root)?;
         let key_path = key_path.as_ref();
-        reject_key_in_namespace(&root, key_path)?;
-        remove_stale_temps(&root)?;
+        prepare_root(&root, key_path)?;
         match fs::symlink_metadata(key_path) {
-            Ok(_) => return Self::open_existing(&root, key_path),
+            Ok(_) => return Self::open_existing_prepared(root, key_path),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
         if fs::read_dir(&root)?.next().is_some() {
             return Err(CustodyError::Invalid);
         }
-        let key = {
-            let mut key = [0_u8; xchacha20poly1305::KEYBYTES];
-            libsodium_rs::random::fill_bytes(&mut key);
-            if let Some(parent) = key_path.parent() {
-                fs::create_dir_all(parent)?;
-                set_private_dir(parent)?;
-            }
-            write_new_private(key_path, &key)?;
-            key
-        };
-        Ok(Self {
-            root,
-            key: Zeroizing::new(key),
-        })
+        let mut key = Zeroizing::new([0_u8; xchacha20poly1305::KEYBYTES]);
+        libsodium_rs::random::fill_bytes(&mut *key);
+        if let Some(parent) = key_path.parent() {
+            fs::create_dir_all(parent)?;
+            set_private_dir(parent)?;
+        }
+        write_new_private(key_path, &*key)?;
+        Ok(Self { root, key })
     }
 
     /// Opens custody using the startup-created KEK. Missing or unsafe keys are
@@ -87,15 +77,17 @@ impl Custody {
         root: impl AsRef<Path>,
         key_path: impl AsRef<Path>,
     ) -> Result<Self, CustodyError> {
-        libsodium_rs::ensure_init().map_err(|_| CustodyError::Crypto)?;
         let root = root.as_ref().to_path_buf();
-        fs::create_dir_all(&root)?;
-        set_private_dir(&root)?;
         let key_path = key_path.as_ref();
-        reject_key_in_namespace(&root, key_path)?;
-        remove_stale_temps(&root)?;
-        let bytes = read_private(key_path)?;
-        let key = bytes.try_into().map_err(|_| CustodyError::Invalid)?;
+        prepare_root(&root, key_path)?;
+        Self::open_existing_prepared(root, key_path)
+    }
+
+    /// Reads the KEK from an already prepared root. Callers must run
+    /// `prepare_root` first.
+    fn open_existing_prepared(root: PathBuf, key_path: &Path) -> Result<Self, CustodyError> {
+        let bytes = Zeroizing::new(read_private(key_path)?);
+        let key = (&bytes[..]).try_into().map_err(|_| CustodyError::Invalid)?;
         Ok(Self {
             root,
             key: Zeroizing::new(key),
@@ -173,6 +165,17 @@ impl Custody {
         }
         Ok(self.root.join(format!("{name}.sealed")))
     }
+}
+
+/// Initializes libsodium and prepares the custody root for key-aware access:
+/// private directory, key namespace check, and stale temp cleanup.
+fn prepare_root(root: &Path, key_path: &Path) -> Result<(), CustodyError> {
+    libsodium_rs::ensure_init().map_err(|_| CustodyError::Crypto)?;
+    fs::create_dir_all(root)?;
+    set_private_dir(root)?;
+    reject_key_in_namespace(root, key_path)?;
+    remove_stale_temps(root)?;
+    Ok(())
 }
 
 pub fn read_private(path: &Path) -> Result<Vec<u8>, io::Error> {

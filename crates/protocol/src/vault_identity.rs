@@ -203,13 +203,12 @@ impl VaultIdentityStatusV1 {
                 profile_fingerprint,
                 ..
             } => {
-                if *protocol_version != VAULT_IDENTITY_PROTOCOL_VERSION
-                    || operation_id.is_nil()
-                    || *key_epoch == 0
-                    || !is_fingerprint(profile_fingerprint)
-                {
-                    return Err(VaultIdentityError::InvalidRecoveryRecord);
-                }
+                validate_identity(
+                    *protocol_version,
+                    *operation_id,
+                    *key_epoch,
+                    profile_fingerprint,
+                )?;
             }
         }
         Ok(())
@@ -236,22 +235,29 @@ pub enum VaultIdentityError {
 
 impl EstablishVaultIdentityV1 {
     pub fn validate(&self) -> Result<(), VaultIdentityError> {
-        if self.protocol_version != VAULT_IDENTITY_PROTOCOL_VERSION
-            || self.operation_id.is_nil()
-            || self.key_epoch == 0
-            || !is_fingerprint(&self.profile_fingerprint)
-        {
-            return Err(VaultIdentityError::InvalidRecoveryRecord);
-        }
-        Ok(())
+        validate_identity(
+            self.protocol_version,
+            self.operation_id,
+            self.key_epoch,
+            &self.profile_fingerprint,
+        )
     }
 }
 
-fn is_fingerprint(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+fn validate_identity(
+    version: u8,
+    operation_id: Uuid,
+    key_epoch: u32,
+    fingerprint: &str,
+) -> Result<(), VaultIdentityError> {
+    if version != VAULT_IDENTITY_PROTOCOL_VERSION
+        || operation_id.is_nil()
+        || key_epoch == 0
+        || !crate::envelope::is_profile_fingerprint(fingerprint)
+    {
+        return Err(VaultIdentityError::InvalidRecoveryRecord);
+    }
+    Ok(())
 }
 fn schema(value: serde_json::Value) -> Schema {
     serde_json::from_value(value).expect("valid vault identity schema")

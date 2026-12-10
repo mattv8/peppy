@@ -387,14 +387,14 @@ fn update_frame(mac: &mut Hmac<Sha256>, value: &[u8]) -> Result<(), CryptoError>
     Ok(())
 }
 
-fn encode_profile(profile: &KeyProfile, output: &mut Vec<u8>) {
+pub(crate) fn encode_profile(profile: &KeyProfile, output: &mut Vec<u8>) {
     output.extend_from_slice(&profile.crypto_suite.to_be_bytes());
     output.extend_from_slice(&profile.salt);
     output.extend_from_slice(profile.vault_id.as_bytes());
     output.extend_from_slice(&profile.key_epoch.to_be_bytes());
 }
 
-fn decode_profile(bytes: &[u8], offset: &mut usize) -> Result<KeyProfile, CryptoError> {
+pub(crate) fn decode_profile(bytes: &[u8], offset: &mut usize) -> Result<KeyProfile, CryptoError> {
     let crypto_suite = take_u16(bytes, offset)?;
     let salt = take(bytes, offset, 16)?
         .try_into()

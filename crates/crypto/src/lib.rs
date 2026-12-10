@@ -140,10 +140,9 @@ pub fn derive_root_key(passphrase: &str, profile: &KeyProfile) -> Result<RootKey
     {
         return Err(CryptoError::SurroundingWhitespace);
     }
-    let password = Zeroizing::new(normalized.as_bytes().to_vec());
     let mut key = argon2id::pwhash(
         ROOT_KEY_BYTES,
-        &password,
+        normalized.as_bytes(),
         &profile.salt,
         KDF_OPSLIMIT,
         KDF_MEMLIMIT,
@@ -385,7 +384,7 @@ pub fn encrypt_stream(
         .map_err(|_| CryptoError::OperationFailed)?;
     output.write_all(stream_format::MAGIC)?;
     output.write_all(&header)?;
-    let mut buf = vec![0; STREAM_CHUNK_BYTES];
+    let mut buf = Zeroizing::new(vec![0; STREAM_CHUNK_BYTES]);
     loop {
         let count = match input.read(&mut buf) {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -443,11 +442,12 @@ pub fn decrypt_stream_to_path(
             let (plain, tag) = state
                 .pull(&frame, Some(object_aad))
                 .map_err(|_| CryptoError::AuthenticationFailed)?;
-            out.write_all(&plain)?;
-            final_seen = tag == stream::TAG_FINAL;
+            let plain = Zeroizing::new(plain);
             if tag != stream::TAG_MESSAGE && tag != stream::TAG_FINAL {
                 return Err(CryptoError::InvalidStream);
             }
+            out.write_all(&plain)?;
+            final_seen = tag == stream::TAG_FINAL;
         }
         stream_format::require_eof(&mut input)?;
         out.sync_all()?;

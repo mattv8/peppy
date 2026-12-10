@@ -107,7 +107,19 @@ pub fn normalize_address(value: &str) -> String {
 }
 
 fn validate_size(set: &RuleSet) -> Result<(), RuleError> {
-    let bytes = serde_json::to_vec(set).map_or(usize::MAX, |json| json.len());
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    let bytes = serde_json::to_writer(&mut counter, set).map_or(usize::MAX, |()| counter.0);
     if bytes > MAX_RULE_SET_BYTES {
         return Err(RuleError::RuleSetTooLarge { bytes });
     }

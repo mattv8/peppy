@@ -84,6 +84,9 @@ fn condition_holds(condition: &Condition, message: &MessageFacts<'_>, phone: &Ph
 }
 
 fn address_holds(entries: &[String], addresses: &[&str]) -> bool {
+    if entries.is_empty() || addresses.is_empty() {
+        return false;
+    }
     let wanted: Vec<String> = entries
         .iter()
         .map(|entry| normalize_address(entry))
@@ -127,6 +130,9 @@ fn is_digit_run(value: &str) -> bool {
 }
 
 fn body_holds(phrases: &[String], body: &str) -> bool {
+    if phrases.is_empty() || body.is_empty() {
+        return false;
+    }
     let searchable = body
         .chars()
         .take(MATCH_BODY_CHARS)

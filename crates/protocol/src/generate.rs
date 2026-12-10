@@ -15,78 +15,23 @@ pub struct GeneratedContracts {
 }
 
 pub fn generate_contracts() -> GeneratedContracts {
-    let envelope = serde_json::to_value(schema_for!(Envelope)).expect("Envelope schema serializes");
-    let ephemeral = serde_json::to_value(schema_for!(EphemeralSignalV1))
-        .expect("ephemeral signal schema serializes");
-    let ephemeral_v2 = serde_json::to_value(schema_for!(EphemeralSignalV2))
-        .expect("ephemeral v2 signal schema serializes");
-    let hello_v2 =
-        serde_json::to_value(schema_for!(LiveHelloV2)).expect("live hello v2 schema serializes");
-    let typing_plaintext_v2 = serde_json::to_value(schema_for!(TypingPlaintextV2))
-        .expect("typing plaintext v2 schema serializes");
-    let challenge_plaintext_v2 = serde_json::to_value(schema_for!(ChallengePlaintextV2))
-        .expect("challenge plaintext v2 schema serializes");
-    let session_ack_plaintext_v2 = serde_json::to_value(schema_for!(SessionAckPlaintextV2))
-        .expect("session ack plaintext v2 schema serializes");
-    let membership_device = serde_json::to_value(schema_for!(MembershipDeviceV1))
-        .expect("membership device schema serializes");
-    let membership_bootstrap = serde_json::to_value(schema_for!(MembershipBootstrapV1))
-        .expect("membership bootstrap schema serializes");
-    let membership_challenge = serde_json::to_value(schema_for!(MembershipChallengeV1))
-        .expect("membership challenge schema serializes");
-    let membership_response = serde_json::to_value(schema_for!(MembershipResponseV1))
-        .expect("membership response schema serializes");
-    let membership_hint = serde_json::to_value(schema_for!(MembershipHintV1))
-        .expect("membership hint schema serializes");
-    let membership_control = serde_json::to_value(schema_for!(MembershipControlV1))
-        .expect("membership control schema serializes");
-    let vault_identity_establish = serde_json::to_value(schema_for!(EstablishVaultIdentityV1))
-        .expect("vault identity establish schema serializes");
-    let vault_identity_status = serde_json::to_value(schema_for!(VaultIdentityStatusV1))
-        .expect("vault identity status schema serializes");
     let mut components = BTreeMap::new();
-    components.extend(extract_components("Envelope", envelope));
-    components.extend(extract_components("EphemeralSignalV1", ephemeral));
-    components.extend(extract_components("EphemeralSignalV2", ephemeral_v2));
-    let hello =
-        serde_json::to_value(schema_for!(LiveHelloV1)).expect("live hello schema serializes");
-    components.extend(extract_components("LiveHelloV1", hello));
-    components.extend(extract_components("LiveHelloV2", hello_v2));
-    components.extend(extract_components("TypingPlaintextV2", typing_plaintext_v2));
-    components.extend(extract_components(
-        "ChallengePlaintextV2",
-        challenge_plaintext_v2,
-    ));
-    components.extend(extract_components(
-        "SessionAckPlaintextV2",
-        session_ack_plaintext_v2,
-    ));
-    components.extend(extract_components("MembershipDeviceV1", membership_device));
-    components.extend(extract_components(
-        "MembershipBootstrapV1",
-        membership_bootstrap,
-    ));
-    components.extend(extract_components(
-        "MembershipChallengeV1",
-        membership_challenge,
-    ));
-    components.extend(extract_components(
-        "MembershipResponseV1",
-        membership_response,
-    ));
-    components.extend(extract_components("MembershipHintV1", membership_hint));
-    components.extend(extract_components(
-        "MembershipControlV1",
-        membership_control,
-    ));
-    components.extend(extract_components(
-        "EstablishVaultIdentityV1",
-        vault_identity_establish,
-    ));
-    components.extend(extract_components(
-        "VaultIdentityStatusV1",
-        vault_identity_status,
-    ));
+    add_component::<Envelope>(&mut components, "Envelope");
+    add_component::<EphemeralSignalV1>(&mut components, "EphemeralSignalV1");
+    add_component::<EphemeralSignalV2>(&mut components, "EphemeralSignalV2");
+    add_component::<LiveHelloV1>(&mut components, "LiveHelloV1");
+    add_component::<LiveHelloV2>(&mut components, "LiveHelloV2");
+    add_component::<TypingPlaintextV2>(&mut components, "TypingPlaintextV2");
+    add_component::<ChallengePlaintextV2>(&mut components, "ChallengePlaintextV2");
+    add_component::<SessionAckPlaintextV2>(&mut components, "SessionAckPlaintextV2");
+    add_component::<MembershipDeviceV1>(&mut components, "MembershipDeviceV1");
+    add_component::<MembershipBootstrapV1>(&mut components, "MembershipBootstrapV1");
+    add_component::<MembershipChallengeV1>(&mut components, "MembershipChallengeV1");
+    add_component::<MembershipResponseV1>(&mut components, "MembershipResponseV1");
+    add_component::<MembershipHintV1>(&mut components, "MembershipHintV1");
+    add_component::<MembershipControlV1>(&mut components, "MembershipControlV1");
+    add_component::<EstablishVaultIdentityV1>(&mut components, "EstablishVaultIdentityV1");
+    add_component::<VaultIdentityStatusV1>(&mut components, "VaultIdentityStatusV1");
     components.insert(
         "LiveFrameV1".into(),
         json!({"$ref": "#/components/schemas/EphemeralSignalV1"}),
@@ -111,6 +56,11 @@ pub fn generate_contracts() -> GeneratedContracts {
         event_schema,
         typescript,
     }
+}
+
+fn add_component<T: schemars::JsonSchema>(components: &mut BTreeMap<String, Value>, name: &str) {
+    let schema = serde_json::to_value(schema_for!(T)).expect("schema serializes");
+    components.extend(extract_components(name, schema));
 }
 
 fn extract_components(root_name: &str, mut schema: Value) -> BTreeMap<String, Value> {
