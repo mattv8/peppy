@@ -389,6 +389,215 @@ fn blocked() -> PermitDecision {
     PermitDecision::Blocked(PermitBlock::CarrierOnlyProofUnavailable)
 }
 
+#[test]
+fn non_phone_extensions_never_authorize_carrier_absence() {
+    let lab = Lab::new(PEER);
+    lab.book("home", "US");
+    lab.link();
+    for kind in [5, 6] {
+        for number in [
+            "(202) 555-0123 extn. 4567",
+            "(202) 555-0123 ext. ４５",
+            "tel:2034567890;ext=42;phone-context=+64",
+            "+64-3-331-6005;ext=42;phone-context=+64",
+            "+1-202-555-0123;42",
+            "+1-202-555-0123;phone-context=",
+            "+1 (202) 555-0123;phone-context=",
+            "+12025550123 ext. 42",
+            "+12025550123x9",
+            "2025550123;ext=45",
+            "tel:+1-202-555-0123;ext=45",
+        ] {
+            let mut peer = participant(number, false);
+            peer["identifier_type"] = json!(kind);
+            peer["formatted_number"] = json!(number);
+            peer["canonical_address"] = json!("");
+            peer["canonical_address_present"] = json!(false);
+            let verdict = lab
+                .gateway
+                .classify_and_commit_rcs_target_verdict(
+                    lab.conversation,
+                    PEER,
+                    &snapshot(
+                        vec![conversation("extension", 2, 1, "unsupported", vec![peer])],
+                        1,
+                    ),
+                    1_000,
+                )
+                .unwrap();
+            assert!(matches!(
+                verdict.decision,
+                RcsTargetDecision::Unknown { .. }
+            ));
+            assert!(!lab.proof_stored());
+        }
+    }
+}
+
+#[test]
+fn provider_group_never_becomes_one_to_one_target() {
+    let lab = Lab::new(PEER);
+    lab.book("home", "US");
+    lab.link();
+    let mut hidden = participant("", true);
+    hidden["visible"] = json!(false);
+    hidden["participant_id"] = json!("");
+    hidden["participant_id_present"] = json!(false);
+    let mut group = conversation(
+        "group",
+        2,
+        1,
+        "eligible",
+        vec![participant(PEER, false), hidden],
+    );
+    group["is_group_chat"] = json!(true);
+    let verdict = lab
+        .gateway
+        .classify_and_commit_rcs_target_verdict(
+            lab.conversation,
+            PEER,
+            &snapshot(vec![eligible_peer("exact", PEER), group.clone()], 1),
+            1_000,
+        )
+        .unwrap();
+    assert!(
+        matches!(verdict.decision, RcsTargetDecision::Found { ref google_conversation_id, .. } if google_conversation_id == "exact")
+    );
+    let verdict = lab
+        .gateway
+        .classify_and_commit_rcs_target_verdict(
+            lab.conversation,
+            PEER,
+            &snapshot(vec![group], 1),
+            1_000,
+        )
+        .unwrap();
+    assert!(matches!(
+        verdict.decision,
+        RcsTargetDecision::NotFoundComplete { .. }
+    ));
+    assert!(lab.proof_stored());
+}
+
+#[test]
+fn unrelated_supported_wire_facts_allow_target_and_carrier_decisions() {
+    let mut lab = Lab::new(PEER);
+    lab.book("home", "US");
+    lab.link();
+    let mut records = Vec::new();
+    for (id, value) in [("brand", "CAPITALONE"), ("bot", "1800flowers@rbm.goog")] {
+        let mut peer = participant(value, false);
+        peer["identifier_type"] = json!(2);
+        records.push(conversation(id, 2, 1, "unsupported", vec![peer]));
+    }
+    for (id, is_self) in [("hidden-self", true), ("hidden-other", false)] {
+        let mut hidden = participant("", is_self);
+        hidden["visible"] = json!(false);
+        hidden["participant_id"] = json!("");
+        hidden["participant_id_present"] = json!(false);
+        hidden["identifier_type"] = json!(0);
+        let mut chat = conversation(
+            id,
+            1,
+            1,
+            "unsupported",
+            vec![participant(OTHER, false), hidden],
+        );
+        chat["group"] = json!(false);
+        chat["visible_non_self_count"] = json!(1);
+        records.push(chat);
+    }
+    let mut default_peer = participant(OTHER, false);
+    default_peer["identifier_type"] = json!(0);
+    records.push(conversation(
+        "sms",
+        1,
+        1,
+        "unsupported",
+        vec![default_peer.clone()],
+    ));
+    records.push(conversation(
+        "archived",
+        2,
+        2,
+        "unsupported",
+        vec![default_peer.clone()],
+    ));
+    records.push(conversation(
+        "group",
+        2,
+        1,
+        "unsupported",
+        vec![default_peer, participant(PEER, false)],
+    ));
+
+    let mut invalid = participant(PEER, false);
+    invalid["participant_id"] = json!("");
+    invalid["participant_id_present"] = json!(false);
+    let verdict = lab
+        .gateway
+        .classify_and_commit_rcs_target_verdict(
+            lab.conversation,
+            PEER,
+            &snapshot(
+                vec![
+                    eligible_peer("exact", PEER),
+                    conversation("invalid", 2, 1, "eligible", vec![invalid]),
+                ],
+                1,
+            ),
+            1_000,
+        )
+        .unwrap();
+    assert!(matches!(
+        verdict.decision,
+        RcsTargetDecision::Unknown { .. }
+    ));
+    assert!(
+        verdict
+            .reasons
+            .iter()
+            .any(|reason| reason.code == "facts_inconsistent")
+    );
+    assert!(!lab.proof_stored());
+
+    let mut with_exact = records.clone();
+    with_exact.push(eligible_peer("exact", PEER));
+    let verdict = lab
+        .gateway
+        .classify_and_commit_rcs_target_verdict(
+            lab.conversation,
+            PEER,
+            &snapshot(with_exact, 1),
+            1_000,
+        )
+        .unwrap();
+    assert!(matches!(verdict.decision, RcsTargetDecision::Found { .. }));
+    assert!(verdict.reasons.is_empty());
+    assert!(!lab.proof_stored());
+
+    let command = lab.command(PEER, SIM);
+    let verdict = lab
+        .gateway
+        .classify_and_commit_rcs_target_verdict(
+            lab.conversation,
+            PEER,
+            &snapshot(records, 1),
+            1_000,
+        )
+        .unwrap();
+    assert!(matches!(
+        verdict.decision,
+        RcsTargetDecision::NotFoundComplete { .. }
+    ));
+    assert!(verdict.reasons.is_empty());
+    assert!(lab.proof_stored());
+    assert!(matches!(
+        lab.permit(command, 1_000),
+        PermitDecision::Permit(_)
+    ));
+}
+
 // Guards: 78824404 (finding 1). Unknown facts never become a nonmatch, so no absence is recorded.
 #[test]
 fn us_region_does_not_prove_six_digit_peer_is_non_phone() {
