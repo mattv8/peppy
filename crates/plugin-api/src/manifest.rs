@@ -170,9 +170,7 @@ pub fn validate_manifest(manifest: &PluginManifest) -> Result<(), String> {
     }
     if let Some(homepage) = &manifest.homepage {
         require(
-            text(homepage, 1, 200)
-                && url::Url::parse(homepage)
-                    .is_ok_and(|url| url.scheme() == "https" && url.host().is_some()),
+            crate::validation::https_url(homepage, 200),
             "homepage must be an https URL of at most 200 characters",
         )?;
     }

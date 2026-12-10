@@ -4,6 +4,9 @@ use crate::read::read_zip;
 use peppy_plugin_signature::{PEPPY_PUBLISHER_KEY_PEM, PublisherKey};
 use sha2::{Digest, Sha256};
 
+/// The first-party WhatsApp plugin, which only the official publisher may sign.
+pub(crate) const OFFICIAL_WHATSAPP_PLUGIN_ID: &str = "pro.peppy.whatsapp";
+
 /// A validated package bound to its verified archive and canonical publisher key.
 ///
 /// Signature verification alone does not establish publisher trust. The host or browser broker
@@ -51,7 +54,7 @@ pub fn verify_signed_package(
         .map_err(|_| invalid("invalid package signature"))?;
     let package = validate_files(read_zip(bytes)?)?;
     let signer = publisher.fingerprint();
-    if package.manifest.id == "pro.peppy.whatsapp" {
+    if package.manifest.id == OFFICIAL_WHATSAPP_PLUGIN_ID {
         let official = PublisherKey::from_pem(PEPPY_PUBLISHER_KEY_PEM)
             .map_err(|_| invalid("invalid official publisher key"))?;
         if signer != official.fingerprint() {

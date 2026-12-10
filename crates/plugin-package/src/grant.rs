@@ -200,7 +200,7 @@ impl Authenticator {
     }
 
     fn tag<T: Serialize>(&self, domain: &[u8], unsigned: &T) -> String {
-        let json = serde_json::to_vec(unsigned).unwrap_or_default();
+        let json = serde_json::to_vec(unsigned).expect("authenticated grant record must serialize");
         hex::encode(self.mac(domain, &json).finalize().into_bytes())
     }
 
@@ -208,7 +208,9 @@ impl Authenticator {
         let Some(tag) = tag.and_then(|hex_tag| hex::decode(hex_tag).ok()) else {
             return false;
         };
-        let json = serde_json::to_vec(unsigned).unwrap_or_default();
+        let Ok(json) = serde_json::to_vec(unsigned) else {
+            return false;
+        };
         self.mac(domain, &json).verify_slice(&tag).is_ok()
     }
 
@@ -304,10 +306,7 @@ fn difference<T: Clone + PartialEq>(from: &[T], minus: &[T]) -> Vec<T> {
 /// Whether `tree_hash` has the shape of one (64 lowercase hex characters), so it is safe as a
 /// folder name.
 pub fn is_tree_hash(tree_hash: &str) -> bool {
-    tree_hash.len() == 64
-        && tree_hash
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    peppy_plugin_signature::registry::is_lower_hex(tree_hash, 64)
 }
 
 pub fn parse_index(bytes: &[u8], path: &std::path::Path) -> Result<Index> {

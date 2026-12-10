@@ -6,12 +6,27 @@ use ts_rs::TS;
 const JSON_DECLARATION: &str =
     "export type Json = null | boolean | number | string | Json[] | { [key in string]: Json };";
 
+/// Adds `export` before the declaration's own `type` line, after any leading `/** ... */` doc
+/// comments, so text inside a comment is never mistaken for the declaration.
 fn export(declaration: String) -> String {
-    if declaration.starts_with("type ") {
-        format!("export {declaration}")
+    let start = declaration_start(&declaration);
+    if declaration[start..].starts_with("type ") {
+        format!("{}export {}", &declaration[..start], &declaration[start..])
     } else {
         declaration
     }
+}
+
+/// Byte offset of the first line after any leading doc comments and whitespace.
+fn declaration_start(declaration: &str) -> usize {
+    let mut rest = declaration;
+    while let Some(comment) = rest.trim_start().strip_prefix("/**") {
+        let Some(end) = comment.find("*/") else {
+            break;
+        };
+        rest = &comment[end + 2..];
+    }
+    declaration.len() - rest.trim_start().len()
 }
 
 fn contracts() -> String {

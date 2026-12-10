@@ -120,25 +120,41 @@ pub(crate) fn open_dir_chain(root: &Path, components: &[&str]) -> std::io::Resul
 }
 
 pub(crate) fn read_bounded_entry(dir: &Dir, name: &str, max_bytes: u64) -> Result<Vec<u8>> {
-    let file = open_file(dir, name)?;
+    read_bounded_regular_file(dir, name, name, max_bytes, PackageError::from, || {
+        limit(format!("{name:?} exceeds its size limit"))
+    })
+}
+
+/// Reads a single-link regular file through `dir` without following links, refusing it beyond
+/// `max_bytes` both by its metadata and by what it actually yields. `label` names the entry in
+/// refusals; the error builders decide how opening failures and oversize reads are reported.
+fn read_bounded_regular_file(
+    dir: &Dir,
+    name: &str,
+    label: &str,
+    max_bytes: u64,
+    open_error: impl FnOnce(std::io::Error) -> PackageError,
+    too_large: impl Fn() -> PackageError,
+) -> Result<Vec<u8>> {
+    let file = open_file(dir, name).map_err(open_error)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
-        return Err(invalid(format!("{name:?} is not a regular file")));
+        return Err(invalid(format!("{label:?} is not a regular file")));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if metadata.nlink() != 1 {
-            return Err(invalid(format!("{name:?} is hard-linked")));
+            return Err(invalid(format!("{label:?} is hard-linked")));
         }
     }
     if metadata.len() > max_bytes {
-        return Err(limit(format!("{name:?} exceeds its size limit")));
+        return Err(too_large());
     }
     let mut bytes = Vec::new();
     file.take(max_bytes + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max_bytes {
-        return Err(limit(format!("{name:?} exceeds its size limit")));
+        return Err(too_large());
     }
     Ok(bytes)
 }
@@ -157,31 +173,18 @@ fn open_file(dir: &Dir, name: &str) -> std::io::Result<File> {
 }
 
 fn read_regular_file(dir: &Dir, name: &str, relative: &str) -> Result<Vec<u8>> {
-    let file = open_file(dir, name).map_err(|error| {
-        invalid(format!(
-            "{relative:?} cannot be opened as a plain entry: {error}"
-        ))
-    })?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(invalid(format!("{relative:?} is not a regular file")));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if metadata.nlink() != 1 {
-            return Err(invalid(format!("{relative:?} is hard-linked")));
-        }
-    }
-    if metadata.len() > MAX_FILE_BYTES {
-        return Err(limit(format!("{relative:?} is larger than 4 MiB")));
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err(limit(format!("{relative:?} is larger than 4 MiB")));
-    }
-    Ok(bytes)
+    read_bounded_regular_file(
+        dir,
+        name,
+        relative,
+        MAX_FILE_BYTES,
+        |error| {
+            invalid(format!(
+                "{relative:?} cannot be opened as a plain entry: {error}"
+            ))
+        },
+        || limit(format!("{relative:?} is larger than 4 MiB")),
+    )
 }
 
 /// Reads the desktop files of a ZIP archive held in memory. Directory entries are validated and
