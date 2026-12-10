@@ -265,7 +265,6 @@ actor RereadDriftProvider: ContactsProvider {
     func photo(id: String, thumbnail: Bool) async throws -> ContactPhotoRead { try await base.photo(id: id, thumbnail: thumbnail) }
     func save(_ write: ContactsWrite) async throws -> ContactsWriteResult { try await base.save(write) }
     func changes(since token: Data, limit: Int) async -> ContactsHistoryChanges { await base.changes(since: token, limit: limit) }
-    func identifiers(matchingName name: String) async throws -> [String]? { try await base.identifiers(matchingName: name) }
 }
 
 /// Real core + fake HTTP server: reserve/upload/finalize/references order, peer photo edits,

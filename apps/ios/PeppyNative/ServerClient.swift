@@ -189,14 +189,7 @@ struct ServerClient: Sendable, CustomStringConvertible, CustomDebugStringConvert
 
     /// Sends an authenticated POST whose successful response is intentionally bodyless.
     func postNoContent(_ path: String, meter: inout RequestMeter) async throws {
-        try Task.checkCancellation()
-        try meter.spend()
-        let response = try await send(HTTPRequest(
-            method: "POST", url: origin.url(path), headers: mutationHeaders(),
-            body: nil, maxResponseBytes: Self.maxSmallBytes
-        ))
-        guard origin.contains(response.url) else { throw ClientError.originMismatch }
-        observeResponse?(ServerResponseReachability.state(for: response.status))
+        let response = try await dispatch("POST", path, limit: Self.maxSmallBytes, meter: &meter)
         let object = (try? JSONSerialization.jsonObject(with: response.body)) as? [String: Any]
         switch response.status {
         case 200..<300: return
@@ -210,28 +203,15 @@ struct ServerClient: Sendable, CustomStringConvertible, CustomDebugStringConvert
         }
     }
 
-    private func mutationHeaders() -> [String: String] {
-        var headers = ["Authorization": "Bearer \(token)", "Accept": "application/json"]
-        attachmentRetention?.apply(to: &headers, method: "POST")
-        return headers
-    }
-
     /// Authenticated request whose status the caller interprets (attachment transfer). Spends one
     /// request; 401/403 and origin violations still throw.
     func exchange(
         _ method: String, _ path: String, query: [URLQueryItem] = [], body: Data? = nil, contentType: String? = nil, extraHeaders: [String: String] = [:], limit: Int, meter: inout RequestMeter
     ) async throws -> HTTPResponse {
-        try Task.checkCancellation()
-        try meter.spend()
-        var headers = ["Authorization": "Bearer \(token)", "Accept": "application/json"]
-        if let contentType { headers["Content-Type"] = contentType }
-        attachmentRetention?.apply(to: &headers, method: method)
-        headers.merge(extraHeaders, uniquingKeysWith: { _, supplied in supplied })
-        let response = try await send(HTTPRequest(
-            method: method, url: origin.url(path, query: query), headers: headers, body: body, maxResponseBytes: limit
-        ))
-        guard origin.contains(response.url) else { throw ClientError.originMismatch }
-        observeResponse?(ServerResponseReachability.state(for: response.status))
+        let response = try await dispatch(
+            method, path, query: query, body: body, contentType: contentType,
+            extraHeaders: extraHeaders, limit: limit, meter: &meter
+        )
         switch response.status {
         case 401: throw ClientError.unauthorized
         case 403: throw ClientError.forbidden
@@ -242,16 +222,10 @@ struct ServerClient: Sendable, CustomStringConvertible, CustomDebugStringConvert
     private func call(
         _ method: String, _ path: String, query: [URLQueryItem], body: Data?, limit: Int, preserveCodedForbidden: Bool = false, meter: inout RequestMeter
     ) async throws -> sending [String: Any] {
-        try Task.checkCancellation()
-        try meter.spend()
-        var headers = ["Authorization": "Bearer \(token)", "Accept": "application/json"]
-        if body != nil { headers["Content-Type"] = "application/json" }
-        attachmentRetention?.apply(to: &headers, method: method)
-        let response = try await send(HTTPRequest(
-            method: method, url: origin.url(path, query: query), headers: headers, body: body, maxResponseBytes: limit
-        ))
-        guard origin.contains(response.url) else { throw ClientError.originMismatch }
-        observeResponse?(ServerResponseReachability.state(for: response.status))
+        let response = try await dispatch(
+            method, path, query: query, body: body, contentType: body == nil ? nil : "application/json",
+            limit: limit, meter: &meter
+        )
         let object = (try? JSONSerialization.jsonObject(with: response.body)) as? [String: Any]
         switch response.status {
         case 200..<300:
@@ -268,6 +242,24 @@ struct ServerClient: Sendable, CustomStringConvertible, CustomDebugStringConvert
         default:
             throw ClientError.server(status: response.status, code: object?["code"] as? String)
         }
+    }
+
+    private func dispatch(
+        _ method: String, _ path: String, query: [URLQueryItem] = [], body: Data? = nil,
+        contentType: String? = nil, extraHeaders: [String: String] = [:], limit: Int, meter: inout RequestMeter
+    ) async throws -> HTTPResponse {
+        try Task.checkCancellation()
+        try meter.spend()
+        var headers = ["Authorization": "Bearer \(token)", "Accept": "application/json"]
+        if let contentType { headers["Content-Type"] = contentType }
+        attachmentRetention?.apply(to: &headers, method: method)
+        headers.merge(extraHeaders, uniquingKeysWith: { _, supplied in supplied })
+        let response = try await send(HTTPRequest(
+            method: method, url: origin.url(path, query: query), headers: headers, body: body, maxResponseBytes: limit
+        ))
+        guard origin.contains(response.url) else { throw ClientError.originMismatch }
+        observeResponse?(ServerResponseReachability.state(for: response.status))
+        return response
     }
 
     /// A bounded authenticated request used when the vault is locked and a sync pass cannot run.

@@ -1,22 +1,17 @@
 import Foundation
 #if canImport(UIKit)
 import UIKit
-import UserNotifications
 #if canImport(PeppyNative)
 import PeppyNative
 #endif
 
 /// App-owned wiring for bounded APNs wake hints. It does not create a socket or promise execution.
 @MainActor
-final class PushWakeDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+final class PushWakeDelegate: NSObject, UIApplicationDelegate {
     private static weak var model: AppModel?
 
     static func install(model: AppModel) {
         self.model = model
-    }
-
-    func registerForRemoteNotifications() {
-        UIApplication.shared.registerForRemoteNotifications()
     }
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {

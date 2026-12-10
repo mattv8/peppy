@@ -35,7 +35,7 @@ struct ContactMediaTransfer: Sendable {
     // MARK: Upload and reference registration
 
     func uploadAndRegister(meter: inout RequestMeter, report: inout ContactMediaReport) async throws {
-        let state = try Self.object(client.contactPhotoTransferStateJson())
+        let state = try ContactsJSON.object(client.contactPhotoTransferStateJson())
         let uploads = (state["uploads"] as? [[String: Any]] ?? []).compactMap { $0["attachment_id"] as? String }
         if !uploads.isEmpty {
             let pending = Dictionary(try client.pendingUploads().map { ($0.attachmentId, $0) }, uniquingKeysWith: { first, _ in first })
@@ -104,7 +104,7 @@ struct ContactMediaTransfer: Sendable {
     }
 
     func register(meter: inout RequestMeter, report: inout ContactMediaReport) async throws {
-        let state = try Self.object(client.contactPhotoTransferStateJson())
+        let state = try ContactsJSON.object(client.contactPhotoTransferStateJson())
         for row in state["registrations"] as? [[String: Any]] ?? [] {
             guard let envelope = row["envelope_id"] as? String,
                   let local = row["local_attachment_id"] as? String,
@@ -122,7 +122,7 @@ struct ContactMediaTransfer: Sendable {
             if try recordRemoval(response, attachmentId: local) { report.removedByStoragePolicy += 1; continue }
             // Only a 2xx proves the server holds the reference; anything else keeps the envelope withheld.
             guard (200..<300).contains(response.status) else { report.failed += 1; continue }
-            _ = try client.acknowledgeContactPhotoReferenceJson(inputJson: Self.json([
+            _ = try client.acknowledgeContactPhotoReferenceJson(inputJson: ContactsJSON.encode([
                 "schema_version": 1, "envelope_id": envelope, "attachment_id": remote,
             ]))
             report.registered += 1
@@ -164,7 +164,7 @@ struct ContactMediaTransfer: Sendable {
     // MARK: Reclaim
 
     func reclaim(meter: inout RequestMeter, report: inout ContactMediaReport) async throws {
-        let state = try Self.object(client.contactPhotoTransferStateJson())
+        let state = try ContactsJSON.object(client.contactPhotoTransferStateJson())
         let candidates = state["reclaims"] as? [[String: Any]] ?? []
         report.reclaimDeferred += state["reclaims_deferred"] as? Int ?? 0
         guard !candidates.isEmpty else { return }
@@ -191,7 +191,7 @@ struct ContactMediaTransfer: Sendable {
                 limit: ServerClient.maxSmallBytes, meter: &meter
             )
             guard [204, 404, 409].contains(response.status) else { report.failed += 1; continue }
-            let ack = try Self.object(client.acknowledgeContactPhotoReclaimJson(inputJson: Self.json([
+            let ack = try ContactsJSON.object(client.acknowledgeContactPhotoReclaimJson(inputJson: ContactsJSON.encode([
                 "schema_version": 1, "attachment_id": local, "http_status": response.status,
             ])))
             if ack["status"] as? String == "completed" { report.reclaimed += 1 } else { report.reclaimDeferred += 1 }
@@ -211,12 +211,19 @@ struct ContactMediaTransfer: Sendable {
         return classifyAttachmentRetentionError(status: 410, responseJson: json) == .removedByStoragePolicy
     }
 
-    static func json(_ value: [String: Any]) throws -> String {
+}
+
+enum ContactsJSON {
+    static func encode(_ value: [String: Any]) throws -> String {
         String(decoding: try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]), as: UTF8.self)
     }
 
+    static func decode(_ text: String) throws -> Any {
+        try JSONSerialization.jsonObject(with: Data(text.utf8))
+    }
+
     static func object(_ text: String) throws -> [String: Any] {
-        guard let value = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else {
+        guard let value = try decode(text) as? [String: Any] else {
             throw ContactsCoordinatorError.invalidCoreResponse("json")
         }
         return value

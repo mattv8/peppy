@@ -74,10 +74,6 @@ actor WritableFakeProvider: ContactsProvider {
         if hidePhotoAfterSave && !saves.isEmpty { return .none }
         return photos[id].map(ContactPhotoRead.data) ?? .none
     }
-    func identifiers(matchingName name: String) async throws -> [String]? {
-        book.filter { ContactsCoreMapping.displayName($0) == name }.map(\.id)
-    }
-
     private func changed(_ id: String, deleted: Bool = false) {
         seq += 1
         log.append((seq, id, deleted))
