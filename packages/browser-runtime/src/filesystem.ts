@@ -1,5 +1,6 @@
 import { type CheckpointFile, CheckpointError, type CheckpointInput, type LoadedCheckpoint } from "./checkpoint.js";
 import { type CoreResult } from "./core.js";
+import { isRecord, CANONICAL_LOWERCASE_UUID_PATTERN } from "./validation.js";
 
 const ROOT = "/peppy";
 const DATABASE = "client.db";
@@ -7,7 +8,6 @@ const CIPHER_DIRECTORY = "client.db.media/cipher";
 const PAGE_LIMIT = 1_000;
 const MAX_METADATA_PAGES = 100;
 const MAX_WRAPPED_IDENTITY_BYTES = 64 * 1024;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const SQLITE_HEADER = new TextEncoder().encode("SQLite format 3\0");
 
 export interface EmscriptenFsStat {
@@ -56,7 +56,7 @@ function cipherPath(id: string): string {
 }
 
 function validCipherPath(path: string): boolean {
-  return path.startsWith(`${CIPHER_DIRECTORY}/`) && UUID.test(path.slice(CIPHER_DIRECTORY.length + 1, -5)) && path.endsWith(".ppss");
+  return path.startsWith(`${CIPHER_DIRECTORY}/`) && CANONICAL_LOWERCASE_UUID_PATTERN.test(path.slice(CIPHER_DIRECTORY.length + 1, -5)) && path.endsWith(".ppss");
 }
 
 function copied(bytes: Uint8Array): Uint8Array {
@@ -109,7 +109,7 @@ function mediaDirectory(fs: EmscriptenFilesystem, rootEntries: Set<string>): Set
 }
 
 function checkpointIdentity(result: CoreResult): Uint8Array {
-  if (typeof result !== "object" || result === null || Array.isArray(result)) throw invalid();
+  if (!isRecord(result)) throw invalid();
   const wrappedIdentity = (result as { wrappedIdentity?: unknown }).wrappedIdentity;
   if (typeof wrappedIdentity !== "string") throw invalid();
   const bytes = new TextEncoder().encode(wrappedIdentity);
@@ -118,9 +118,9 @@ function checkpointIdentity(result: CoreResult): Uint8Array {
 }
 
 function attachmentIds(result: CoreResult, after: string | undefined): string[] {
-  if (typeof result !== "object" || result === null || Array.isArray(result)) throw invalid();
+  if (!isRecord(result)) throw invalid();
   const ids = (result as { attachmentIds?: unknown }).attachmentIds;
-  if (!Array.isArray(ids) || ids.length > PAGE_LIMIT || ids.some(id => typeof id !== "string" || !UUID.test(id))) throw invalid();
+  if (!Array.isArray(ids) || ids.length > PAGE_LIMIT || ids.some(id => typeof id !== "string" || !CANONICAL_LOWERCASE_UUID_PATTERN.test(id))) throw invalid();
   let previous = after;
   for (const id of ids) {
     if (previous !== undefined && id <= previous) throw invalid();
@@ -201,7 +201,7 @@ export function restoreFilesystemCheckpoint(checkpoint: LoadedCheckpoint, fs: Em
 
 /** Lazily materializes a single immutable ciphertext object without decrypting it. */
 export async function hydrateCipher(id: string, expectedGeneration: number, store: CipherCheckpointStore, fs: EmscriptenFilesystem): Promise<void> {
-  if (!UUID.test(id) || !Number.isSafeInteger(expectedGeneration) || expectedGeneration < 1) throw invalid();
+  if (!CANONICAL_LOWERCASE_UUID_PATTERN.test(id) || !Number.isSafeInteger(expectedGeneration) || expectedGeneration < 1) throw invalid();
   const path = cipherPath(id);
   const bytes = copied(await store.readCipher(path, expectedGeneration));
   if (bytes.byteLength === 0) throw invalid();
@@ -219,7 +219,7 @@ export async function hydrateCipher(id: string, expectedGeneration: number, stor
 
 /** Checks worker-local ciphertext residency without reading the generation-bound checkpoint blob. */
 export function hasHydratedCipher(id: string, fs: EmscriptenFilesystem): boolean {
-  if (!UUID.test(id)) throw invalid();
+  if (!CANONICAL_LOWERCASE_UUID_PATTERN.test(id)) throw invalid();
   ensureCipherDirectory(fs);
   return directoryEntries(fs, child(ROOT, CIPHER_DIRECTORY)).has(`${id}.ppss`);
 }

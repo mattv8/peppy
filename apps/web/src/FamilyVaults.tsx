@@ -75,6 +75,7 @@ export function FamilyVaults({ bridge }: { bridge: FamilyVaultsBridge }) {
   const delay = useRef(INITIAL_RECONNECT_DELAY_MS);
   const active = useRef(true);
   const inviteCreationInFlight = useRef(false);
+  const copiedResetTimer = useRef<number | undefined>(undefined);
 
   const refresh = useCallback(async () => {
     const [nextInvites, nextRequests, nextVaults] = await Promise.all([
@@ -148,6 +149,8 @@ export function FamilyVaults({ bridge }: { bridge: FamilyVaultsBridge }) {
     };
   }, [closeSource, connect, refresh]);
 
+  useEffect(() => () => window.clearTimeout(copiedResetTimer.current), []);
+
   useEffect(() => {
     if (!invite) {
       setQr("");
@@ -185,7 +188,11 @@ export function FamilyVaults({ bridge }: { bridge: FamilyVaultsBridge }) {
     try {
       await navigator.clipboard.writeText(invite.inviteLink);
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 2_000);
+      window.clearTimeout(copiedResetTimer.current);
+      copiedResetTimer.current = window.setTimeout(() => {
+        copiedResetTimer.current = undefined;
+        setCopied(false);
+      }, 2_000);
     } catch (error) {
       setError(actionError("copy the invite link", error));
     }

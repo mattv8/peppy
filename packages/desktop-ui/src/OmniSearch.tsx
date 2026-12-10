@@ -1,36 +1,31 @@
 import type { ChangeEvent, CSSProperties, KeyboardEvent } from "react";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, MessageSquarePlus, X } from "lucide-react";
-import type { HistorySearchSnapshot, HistorySearchState, LocalSearchHit, LocalSearchPage, LocalSearchRequest, SearchKind } from "./bridge-contracts";
-import { contactSeed } from "./avatar";
-import { ContactAvatar } from "./ContactAvatar";
-import { formatDateTime } from "./datetime";
+import type { HistorySearchSnapshot, LocalSearchHit, LocalSearchPage, LocalSearchRequest } from "./bridge-contracts";
 import { formatPhoneNumber, normalizePhoneNumber } from "./phone";
+import type { CategoryKind, ContactHit, HistoryIntent, OmniNotificationHit, SearchAction, SelectableItem } from "./OmniSearchHelpers";
+import { addressId, categories, categoryLabel, contactAccessibleName, contactDisplayTitle, contactRow, historyActionCopy, historyPresentation, hitKey, selectableItems, selectableKey, subtitle } from "./OmniSearchHelpers";
+import { ContactHitCopy, NotificationHitContent } from "./OmniSearchRows";
+import { useContactStartFlow } from "./useContactStartFlow";
+import { useOmniSearchQuery, useOmniSearchQueryEffects } from "./useOmniSearchQuery";
+
+export type { HistoryIntent, HistoryPresentation, OmniNotificationHit, OmniTextSegment } from "./OmniSearchHelpers";
+export { historyPresentation } from "./OmniSearchHelpers";
 
 export type OmniContactNumber = { address: string; display: string; label?: string };
 export type OmniConversationStartOutcome = boolean | "deferred";
-export type OmniTextSegment = { text: string; match: boolean };
+
 export type OmniSearchScope = {
   label: string;
   placeholder: string;
   onExit(): void;
 } & ({ mode?: "filter"; query: string; onQueryChange(query: string): void } | { mode: "results" });
-export type OmniNotificationHit = {
-  key: string;
-  appName: string;
-  sourceName?: string;
-  iconPngBase64?: string;
-  title: OmniTextSegment[];
-  snippet: OmniTextSegment[];
-  timeLabel?: string;
-  timeTitle?: string;
-};
+
 export type OmniNotificationResults = {
   search(query: string): { hits: OmniNotificationHit[]; total: number };
   onActivate(key: string): void;
   onShowAll(query: string): void;
 };
-type ContactHit = Extract<LocalSearchHit, { kind: "contact" }>;
 
 export type OmniSearchProps = {
   onSearch(request: LocalSearchRequest): Promise<LocalSearchPage>;
@@ -50,205 +45,6 @@ export type OmniSearchProps = {
   showContactBook?: boolean;
 };
 
-type ContactRow = {
-  title: string;
-  seed: string;
-  photoDataUrl?: string;
-  phone?: string;
-  moreCount: number;
-  organization?: string;
-  book?: string;
-  match?: { field: string; snippet: string; segments: OmniTextSegment[] };
-};
-
-type CategoryKind = Exclude<SearchKind, "all">;
-type SearchAction =
-  | { kind: "more"; category: CategoryKind }
-  | { kind: "retry" }
-  | { kind: "return" }
-  | { kind: "retry-start" }
-  | { kind: "retry-contact" }
-  | { kind: "return-chooser" }
-  | { kind: "history"; intent: HistoryIntent };
-type SelectableItem =
-  | { kind: "hit"; hit: LocalSearchHit }
-  | { kind: "contact-action"; hit: ContactHit }
-  | { kind: "candidate"; address: string }
-  | { kind: "action"; action: SearchAction }
-  | { kind: "notification"; hit: OmniNotificationHit }
-  | { kind: "notifications-all" };
-
-const SEARCH_DEBOUNCE_MS = 100;
-const INDEXING_REFRESH_INTERVAL_MS = 1_000;
-const INITIAL_GROUP_LIMIT = 6;
-const MAX_CATEGORY_PAGE_LIMIT = 50;
-const categories: CategoryKind[] = ["conversation", "message", "contact"];
-
-export type HistoryIntent = "search" | "cancel" | "retry";
-export type HistoryPresentation = { status: string; intent: HistoryIntent | null; state: HistorySearchState };
-const historyActionCopy: Record<HistoryIntent, { label: string; ariaLabel?: string }> = {
-  search: { label: "Search further back" },
-  cancel: { label: "Cancel", ariaLabel: "Cancel searching further back" },
-  retry: { label: "Retry", ariaLabel: "Retry loading history" },
-};
-type HistoryPresentationInput = {
-  snapshot: HistorySearchSnapshot;
-  indexing: boolean;
-  hasMatches: boolean;
-  queryCurrent: boolean;
-  hasCancel: boolean;
-  startFailed: boolean;
-};
-
-export function historyPresentation({ snapshot, indexing, hasMatches, queryCurrent, hasCancel, startFailed }: HistoryPresentationInput): HistoryPresentation | null {
-  const retry = snapshot.canSearchFurther ? "retry" : null;
-  const search = snapshot.canSearchFurther ? "search" : null;
-  if (startFailed) return { status: "Couldn't load history", intent: search ? "retry" : null, state: "failed" };
-  if (snapshot.state === "catchingUp") return { status: "Loading older history…", intent: hasCancel ? "cancel" : null, state: snapshot.state };
-  if (snapshot.state === "waitingForPhone") return { status: "Waiting for phone…", intent: hasCancel ? "cancel" : null, state: snapshot.state };
-  if (snapshot.state === "indexing") return { status: "Indexing…", intent: hasCancel ? "cancel" : null, state: snapshot.state };
-  if (snapshot.state === "blocked" || snapshot.state === "failed") {
-    if (snapshot.reason === "unsupported") return hasMatches || !queryCurrent ? null : { status: "No matches", intent: search, state: snapshot.state };
-    if (snapshot.reason === "permission") return { status: "Phone needs permission", intent: retry, state: snapshot.state };
-    if (snapshot.reason === "capacity" || snapshot.reason === "needsUnlock") return { status: "History paused", intent: retry, state: snapshot.state };
-    if (snapshot.reason === "offline" || snapshot.reason === "timeout") return { status: "Phone offline", intent: retry, state: snapshot.state };
-    return { status: "Couldn't load history", intent: retry, state: snapshot.state };
-  }
-  if (!queryCurrent || hasMatches) return snapshot.state === "idle" && indexing ? { status: "Indexing…", intent: null, state: snapshot.state } : null;
-  if (snapshot.state === "partial") return { status: "No matches yet", intent: search, state: snapshot.state };
-  if (snapshot.state === "cancelled") return { status: "Search stopped", intent: search, state: snapshot.state };
-  if (snapshot.state === "completed") return { status: "No matches found", intent: search, state: snapshot.state };
-  if (indexing) return { status: "Indexing…", intent: null, state: snapshot.state };
-  return { status: "No matches", intent: search, state: snapshot.state };
-}
-
-function hitKey(hit: LocalSearchHit): string {
-  return hit.kind === "conversation" ? `conversation-${hit.conversationId}` : hit.kind === "message" ? `message-${hit.conversationId}-${hit.messageId}` : `contact-${hit.bookId}-${hit.contactId}`;
-}
-
-function categoryLabel(category: CategoryKind): string {
-  return category === "conversation" ? "Conversations" : category === "message" ? "Messages" : "Contacts";
-}
-
-function subtitle(hit: LocalSearchHit): string {
-  if (hit.kind !== "message") return hit.subtitle;
-  const timestamp = formatDateTime(hit.timestamp);
-  return timestamp ? `${hit.snippet} · ${timestamp}` : hit.snippet;
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function highlightSegments(text: string, query: string): OmniTextSegment[] {
-  if (!query) return [{ text, match: false }];
-  return text.split(new RegExp(`(${escapeRegExp(query)})`, "giu"))
-    .map((part, index) => ({ text: part, match: index % 2 === 1 }))
-    .filter((segment) => segment.text.length > 0);
-}
-
-function moreNumbersText(count: number): string {
-  return `and ${count} more ${count === 1 ? "number" : "numbers"}`;
-}
-
-function contactDisplayTitle(hit: ContactHit): string {
-  const organization = hit.organization?.trim() || undefined;
-  const firstPhone = hit.phones[0] ? formatPhoneNumber(hit.phones[0]) : undefined;
-  return hit.title.trim() || organization || firstPhone || "Unnamed contact";
-}
-
-function contactRow(hit: ContactHit, query: string, showContactBook: boolean): ContactRow {
-  const organization = hit.organization?.trim() || undefined;
-  const firstPhone = hit.phones[0] ? formatPhoneNumber(hit.phones[0]) : undefined;
-  const title = contactDisplayTitle(hit);
-  const match = hit.matchField ? { field: hit.matchField, snippet: hit.matchSnippet ?? "" } : undefined;
-  return {
-    title,
-    seed: contactSeed(hit.phones.map((number) => ({ number })), hit.contactId),
-    photoDataUrl: hit.avatarUrl,
-    phone: firstPhone && firstPhone !== title ? firstPhone : undefined,
-    moreCount: match ? 0 : Math.max(0, hit.phoneCount - 1),
-    organization: !match && organization !== title ? organization : undefined,
-    book: showContactBook ? hit.bookLabel : undefined,
-    match: match && { ...match, segments: highlightSegments(match.snippet, query) },
-  };
-}
-
-function contactAccessibleName(row: ContactRow): string {
-  const moreNumbers = row.moreCount > 0 ? moreNumbersText(row.moreCount) : undefined;
-  const match = row.match ? `${row.match.field}: ${row.match.snippet}` : undefined;
-  return [row.title, row.phone, moreNumbers, match, row.organization, row.book].filter(Boolean).join(", ");
-}
-
-function ContactHitCopy({ row }: { row: ContactRow }) {
-  return <>
-    <ContactAvatar seed={row.seed} name={row.title} photoDataUrl={row.photoDataUrl} size={24} />
-    <div className="omni-search-contact-text" data-omni-contact-text>
-      <b>{row.title}</b>
-      <div className="omni-search-contact-copy" data-omni-contact-copy>
-        {row.phone && <span data-omni-contact-phone>{row.phone}</span>}
-        {row.moreCount > 0 && <span data-omni-contact-more><span aria-hidden="true">+{row.moreCount} more</span><span className="sr-only">{moreNumbersText(row.moreCount)}</span></span>}
-        {row.organization && <span data-omni-contact-org>{row.organization}</span>}
-        {row.book && <span data-omni-contact-book>{row.book}</span>}
-        {row.match && <>
-          <span data-omni-match-field>{row.match.field}</span>
-          <span data-omni-match-snippet>{row.match.segments.map((segment, index) => segment.match ? <mark key={index}>{segment.text}</mark> : segment.text)}</span>
-        </>}
-      </div>
-    </div>
-  </>;
-}
-
-function appendUnique(items: LocalSearchHit[], additions: LocalSearchHit[]): LocalSearchHit[] {
-  const seen = new Set(items.map(hitKey));
-  return [...items, ...additions.filter((item) => !seen.has(hitKey(item)))];
-}
-
-function selectableKey(item: SelectableItem): string {
-  if (item.kind === "hit") return hitKey(item.hit);
-  if (item.kind === "contact-action") return `start-${hitKey(item.hit)}`;
-  if (item.kind === "candidate") return `candidate-${item.address}`;
-  if (item.kind === "notification") return `notification-${encodeURIComponent(item.hit.key)}`;
-  if (item.kind === "notifications-all") return "notifications-all";
-  return item.action.kind === "more" ? `more-${item.action.category}` : item.action.kind;
-}
-
-function addressId(address: string): string {
-  return encodeURIComponent(address);
-}
-
-function selectableItems(page: LocalSearchPage | null, category: CategoryKind | null, error: boolean, candidate: string | null, supportsContactActions: boolean, hasRetryStart: boolean, hasRetryContact: boolean, historyIntent: HistoryIntent | null, notifications: { hits: OmniNotificationHit[]; total: number } | null): SelectableItem[] {
-  const items: SelectableItem[] = [];
-  if (!category && candidate) items.push({ kind: "candidate", address: candidate });
-  if (page) {
-    if (category) {
-      page.items.forEach((hit) => {
-        items.push({ kind: "hit", hit });
-        if (supportsContactActions && hit.kind === "contact") items.push({ kind: "contact-action", hit });
-      });
-      if (page.hasMore[category]) items.push({ kind: "action", action: { kind: "more", category } });
-      items.push({ kind: "action", action: { kind: "return" } });
-    } else {
-      categories.forEach((kind) => {
-        page.items.filter((hit) => hit.kind === kind).forEach((hit) => {
-          items.push({ kind: "hit", hit });
-          if (supportsContactActions && hit.kind === "contact") items.push({ kind: "contact-action", hit });
-        });
-        if (page.hasMore[kind]) items.push({ kind: "action", action: { kind: "more", category: kind } });
-      });
-    }
-  }
-  if (!category && notifications?.hits.length) {
-    notifications.hits.slice(0, 3).forEach((hit) => items.push({ kind: "notification", hit }));
-    items.push({ kind: "notifications-all" });
-  }
-  if (historyIntent) items.push({ kind: "action", action: { kind: "history", intent: historyIntent } });
-  if (error) items.push({ kind: "action", action: { kind: "retry" } });
-  if (hasRetryStart) items.push({ kind: "action", action: { kind: "retry-start" } });
-  if (hasRetryContact) items.push({ kind: "action", action: { kind: "retry-contact" } });
-  return items;
-}
-
 export function OmniSearch({ onSearch, onActivate, sessionKey, disabled = false, keyboardShortcut = true, refreshKey, resolveContactNumbers, onStartConversation, historySearch, onSearchFurtherBack, onCancelHistorySearch, onOpenChange, scope, notificationResults, showContactBook = false }: OmniSearchProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const rootRef = useRef<HTMLElement>(null);
@@ -257,27 +53,12 @@ export function OmniSearch({ onSearch, onActivate, sessionKey, disabled = false,
   const onActivateRef = useRef(onActivate);
   const onOpenChangeRef = useRef(onOpenChange);
   const reportedOpenRef = useRef(false);
-  const requestSequenceRef = useRef(0);
-  const requestPendingRef = useRef(false);
-  const pendingRefreshRef = useRef(false);
-  const backgroundRefreshRef = useRef(false);
-  const backgroundRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const userRequestScheduledRef = useRef(false);
-  const lastRequestCompletedAtRef = useRef(0);
-  const requestedPrefixRef = useRef(INITIAL_GROUP_LIMIT);
-  const rebaseAttemptsRef = useRef(0);
-  const refreshKeyRef = useRef(refreshKey);
-  const historyIndexVersionRef = useRef(historySearch?.indexVersion);
   const historyIntentRef = useRef<HistoryIntent | null>(null);
   const historyActionPendingRef = useRef(false);
   const historyActionSequenceRef = useRef(0);
   const pendingHistoryIndexRefreshRef = useRef(false);
   const selectedItemKeyRef = useRef<string | undefined>(undefined);
   const compositionRef = useRef(false);
-  const recipientAbortRef = useRef<AbortController | null>(null);
-  const recipientSequenceRef = useRef(0);
-  const recipientPendingRef = useRef(false);
-  const chooserRef = useRef<OmniContactNumber[] | null>(null);
   const filterScope = scope?.mode !== "results" ? scope : undefined;
   const resultsScope = scope?.mode === "results";
   const wasScopedRef = useRef(Boolean(scope));
@@ -290,23 +71,19 @@ export function OmniSearch({ onSearch, onActivate, sessionKey, disabled = false,
   const componentId = useId();
   const listId = `omni-search-results-${componentId}`;
   const [query, setQuery] = useState("");
-  const [page, setPage] = useState<LocalSearchPage | null>(null);
+  const search = useOmniSearchQuery(refreshKey, historySearch?.indexVersion);
+  const { page, loading, error, setRetry, abortQuery, resetQueryState, clearQueryResults, loadMore } = search;
   const [category, setCategory] = useState<CategoryKind | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState(false);
-  const [retry, setRetry] = useState(0);
-  const [refreshEpoch, setRefreshEpoch] = useState(0);
   const [queryRevision, setQueryRevision] = useState(0);
   const [activeIndex, setActiveIndex] = useState(0);
   const [open, setOpen] = useState(false);
   const [composing, setComposing] = useState(false);
   const [popoverStyle, setPopoverStyle] = useState<CSSProperties>();
-  const [chooser, setChooser] = useState<OmniContactNumber[] | null>(null);
-  const [recipientPending, setRecipientPending] = useState(false);
-  const [recipientError, setRecipientError] = useState<string | null>(null);
-  const [retryAddress, setRetryAddress] = useState<string | null>(null);
-  const [retryContact, setRetryContact] = useState<ContactHit | null>(null);
-  const [chooserContact, setChooserContact] = useState<ContactHit | null>(null);
+  const { chooser, chooserRef, chooserContact, recipientPending, recipientError, retryAddress, retryContact, abortPendingStart, abortCleanup, cancelPendingStart, clearChooser, resetContactFlow, resetRecipientPending, startConversation, startContactConversation } = useContactStartFlow({
+    resolveContactNumbers, onStartConversation,
+    onConversationStarted: () => { setQuery(""); setCategory(null); close(); },
+    onChooserOpened: () => setActiveIndex(0),
+  });
   const [historyActionPending, setHistoryActionPending] = useState(false);
   const [startFailed, setStartFailed] = useState(false);
   const [failedNotificationIcons, setFailedNotificationIcons] = useState<ReadonlySet<string>>(() => new Set());
@@ -335,53 +112,19 @@ export function OmniSearch({ onSearch, onActivate, sessionKey, disabled = false,
     })
     : null;
   historyIntentRef.current = history?.intent ?? null;
-  chooserRef.current = chooser;
 
-  const clearBackgroundRefresh = () => {
-    if (backgroundRefreshTimerRef.current === undefined) return;
-    clearTimeout(backgroundRefreshTimerRef.current);
-    backgroundRefreshTimerRef.current = undefined;
-  };
-  const scheduleBackgroundRefresh = () => {
-    if (backgroundRefreshTimerRef.current !== undefined) return;
-    const elapsed = Date.now() - lastRequestCompletedAtRef.current;
-    const delay = Math.max(0, INDEXING_REFRESH_INTERVAL_MS - elapsed);
-    backgroundRefreshTimerRef.current = setTimeout(() => {
-      backgroundRefreshTimerRef.current = undefined;
-      if (requestPendingRef.current || userRequestScheduledRef.current) {
-        pendingRefreshRef.current = true;
-        return;
-      }
-      backgroundRefreshRef.current = true;
-      setRefreshEpoch((value) => value + 1);
-    }, delay);
-  };
   const reset = () => {
-    recipientAbortRef.current?.abort();
-    recipientAbortRef.current = null;
-    recipientSequenceRef.current += 1;
-    requestSequenceRef.current += 1;
-    requestPendingRef.current = false;
-    pendingRefreshRef.current = false;
-    backgroundRefreshRef.current = false;
-    userRequestScheduledRef.current = false;
-    clearBackgroundRefresh();
-    requestedPrefixRef.current = INITIAL_GROUP_LIMIT;
-    rebaseAttemptsRef.current = 0;
+    abortPendingStart();
+    resetQueryState();
     historyActionSequenceRef.current += 1;
     historyActionPendingRef.current = false;
     pendingHistoryIndexRefreshRef.current = false;
-    recipientPendingRef.current = false;
-    setPage(null); setLoading(false); setError(false); setActiveIndex(0); setChooser(null); setChooserContact(null); setRecipientPending(false); setRecipientError(null); setRetryAddress(null); setRetryContact(null); setHistoryActionPending(false); setStartFailed(false);
+    resetRecipientPending();
+    clearQueryResults(); setActiveIndex(0); resetContactFlow(); setHistoryActionPending(false); setStartFailed(false);
   };
   useEffect(() => () => {
-    recipientAbortRef.current?.abort();
-    requestSequenceRef.current += 1;
-    requestPendingRef.current = false;
-    pendingRefreshRef.current = false;
-    backgroundRefreshRef.current = false;
-    userRequestScheduledRef.current = false;
-    clearBackgroundRefresh();
+    abortCleanup();
+    abortQuery();
   }, []);
   useEffect(() => {
     reset(); setCategory(null); openerRef.current = null;
@@ -419,105 +162,17 @@ export function OmniSearch({ onSearch, onActivate, sessionKey, disabled = false,
     onOpenChangeRef.current?.(open);
   }, [open]);
 
-  useEffect(() => {
-    if (filterScope || !open || disabled || composing || !trimmedQuery) { reset(); return; }
-    const sequence = ++requestSequenceRef.current;
-    const backgroundRefresh = backgroundRefreshRef.current;
-    backgroundRefreshRef.current = false;
-    const startRequest = () => {
-      userRequestScheduledRef.current = false;
-      if (sequence !== requestSequenceRef.current) return;
-      requestPendingRef.current = true;
-      if (!backgroundRefresh) { setLoading(true); setError(false); }
-      let completedPage: LocalSearchPage | undefined;
-      const loadPrefix = async () => {
-        const requestedPrefix = category ? requestedPrefixRef.current : INITIAL_GROUP_LIMIT;
-        let remaining = requestedPrefix;
-        let cursor: string | undefined;
-        let prefix: LocalSearchHit[] = [];
-        let next: LocalSearchPage;
-        do {
-          next = await onSearchRef.current({ query: trimmedQuery, kind: category ?? "all", cursor, limit: Math.min(MAX_CATEGORY_PAGE_LIMIT, remaining) });
-          if (sequence !== requestSequenceRef.current || next.query !== trimmedQuery) return;
-          prefix = appendUnique(prefix, next.items);
-          remaining -= next.items.length;
-          cursor = next.nextCursor;
-        } while (category && requestedPrefix > MAX_CATEGORY_PAGE_LIMIT && remaining > 0 && cursor);
-        if (sequence !== requestSequenceRef.current) return;
-        const received = category ? { ...next!, items: prefix } : next!;
-        const merged = resultsScope ? { ...received, items: received.items.filter((hit) => hit.kind !== "contact"), hasMore: { ...received.hasMore, contact: false } } : received;
-        completedPage = merged;
-        rebaseAttemptsRef.current = 0;
-        setPage(merged);
-        if (merged.indexState === "ready" && !pendingHistoryIndexRefreshRef.current) {
-          pendingRefreshRef.current = false;
-          clearBackgroundRefresh();
-        }
-        if (chooserRef.current) return;
-        const selectedItemKey = page ? selectedItemKeyRef.current : undefined;
-        const selectedIndex = selectedItemKey
-          ? selectableItems(merged, category, false, candidate, supportsContactActions, Boolean(retryAddress), Boolean(retryContact), historyIntentRef.current, notificationSearchRef.current).findIndex((item) => selectableKey(item) === selectedItemKey)
-          : -1;
-        setActiveIndex(selectedIndex < 0 ? 0 : selectedIndex);
-      };
-      void loadPrefix().catch(() => {
-        if (!backgroundRefresh && sequence === requestSequenceRef.current) setError(true);
-      }).finally(() => {
-        if (sequence !== requestSequenceRef.current) return;
-        requestPendingRef.current = false;
-        lastRequestCompletedAtRef.current = Date.now();
-        if (!backgroundRefresh) setLoading(false);
-        const refreshRequested = pendingRefreshRef.current;
-        pendingRefreshRef.current = false;
-        if (refreshRequested && (completedPage?.indexState === "indexing" || pendingHistoryIndexRefreshRef.current)) {
-          pendingHistoryIndexRefreshRef.current = false;
-          scheduleBackgroundRefresh();
-        }
-      });
-    };
-    if (backgroundRefresh) {
-      startRequest();
-      return;
-    }
-    clearBackgroundRefresh();
-    userRequestScheduledRef.current = true;
-    const timer = setTimeout(startRequest, SEARCH_DEBOUNCE_MS);
-    return () => {
-      clearTimeout(timer);
-      userRequestScheduledRef.current = false;
-    };
-  }, [candidate, category, composing, disabled, open, queryRevision, refreshEpoch, retry, retryAddress, retryContact, scope, sessionKey, supportsContactActions, trimmedQuery]);
-
-  useEffect(() => {
-    const refreshChanged = refreshKeyRef.current !== refreshKey;
-    refreshKeyRef.current = refreshKey;
-    const indexVersionChanged = historyEnabled && historyIndexVersionRef.current !== historySearch?.indexVersion;
-    historyIndexVersionRef.current = historySearch?.indexVersion;
-    if (!refreshChanged && !indexVersionChanged) return;
-    if (filterScope || !open || disabled || composing || !trimmedQuery) return;
-    if (indexVersionChanged) {
-      if (requestPendingRef.current) {
-        pendingHistoryIndexRefreshRef.current = true;
-        pendingRefreshRef.current = true;
-        return;
-      }
-      if (category && page) requestedPrefixRef.current = Math.max(requestedPrefixRef.current, page.items.length);
-      scheduleBackgroundRefresh();
-      return;
-    }
-    if (page?.indexState === "ready") {
-      pendingRefreshRef.current = false;
-      clearBackgroundRefresh();
-      return;
-    }
-    if (requestPendingRef.current) {
-      pendingRefreshRef.current = true;
-      return;
-    }
-    if (page?.indexState !== "indexing") return;
-    if (category) requestedPrefixRef.current = Math.max(requestedPrefixRef.current, page.items.length);
-    scheduleBackgroundRefresh();
-  }, [composing, disabled, historyEnabled, historySearch?.indexVersion, open, page, refreshKey, scope, trimmedQuery]);
+  useOmniSearchQueryEffects({
+    query: search, onSearchRef, open, disabled, composing, trimmedQuery, category, filterScope, resultsScope, scope, refreshKey, historyEnabled, historySearch, chooserRef, pendingHistoryIndexRefreshRef, reset,
+    candidate, queryRevision, retryAddress, retryContact, sessionKey, supportsContactActions,
+    onPageSettled: (merged) => {
+      const selectedItemKey = page ? selectedItemKeyRef.current : undefined;
+      const selectedIndex = selectedItemKey
+        ? selectableItems(merged, category, false, candidate, supportsContactActions, Boolean(retryAddress), Boolean(retryContact), historyIntentRef.current, notificationSearchRef.current).findIndex((item) => selectableKey(item) === selectedItemKey)
+        : -1;
+      setActiveIndex(selectedIndex < 0 ? 0 : selectedIndex);
+    },
+  });
 
   useEffect(() => {
     if (!keyboardShortcut || disabled) return;
@@ -589,8 +244,7 @@ export function OmniSearch({ onSearch, onActivate, sessionKey, disabled = false,
   const returnToSearchResults = () => {
     const originKey = chooserContact && hitKey(chooserContact);
     const searchItems = selectableItems(page, category, error, candidate, supportsContactActions, Boolean(retryAddress), Boolean(retryContact), history?.intent ?? null, notificationSearch);
-    setChooser(null);
-    setChooserContact(null);
+    clearChooser();
     setActiveIndex(originKey ? Math.max(0, searchItems.findIndex((item) => item.kind === "contact-action" && hitKey(item.hit) === originKey)) : 0);
   };
   const activateAction = (action: SearchAction) => {
@@ -617,101 +271,7 @@ export function OmniSearch({ onSearch, onActivate, sessionKey, disabled = false,
     if (action.kind === "return") { reset(); setCategory(null); return; }
     if (action.kind === "retry") { reset(); setRetry((value) => value + 1); return; }
     if (!category) { reset(); setCategory(action.category); return; }
-    if (!page?.nextCursor || loading) return;
-    clearBackgroundRefresh();
-    pendingRefreshRef.current = false;
-    const sequence = ++requestSequenceRef.current;
-    requestPendingRef.current = true;
-    setLoading(true); setError(false);
-    let completedPage: LocalSearchPage | undefined;
-    void onSearchRef.current({ query: trimmedQuery, kind: category, cursor: page.nextCursor, limit: INITIAL_GROUP_LIMIT }).then((next) => {
-      completedPage = next;
-      if (sequence !== requestSequenceRef.current || next.query !== trimmedQuery) return;
-      const mergedItems = appendUnique(page.items, resultsScope ? next.items.filter((hit) => hit.kind !== "contact") : next.items);
-      requestedPrefixRef.current = Math.max(requestedPrefixRef.current, mergedItems.length);
-      setPage({ ...next, items: mergedItems });
-      if (next.indexState === "ready") {
-        pendingRefreshRef.current = false;
-        clearBackgroundRefresh();
-      }
-    }).catch((failure: unknown) => {
-      const code = typeof failure === "object" && failure !== null && "code" in failure ? failure.code : undefined;
-      if (sequence !== requestSequenceRef.current) return;
-      if (code === "invalid-request" && rebaseAttemptsRef.current === 0) {
-        rebaseAttemptsRef.current += 1;
-        requestedPrefixRef.current = page.items.length + INITIAL_GROUP_LIMIT;
-        pendingRefreshRef.current = false;
-        setRefreshEpoch((value) => value + 1);
-        return;
-      }
-      setError(true);
-    }).finally(() => {
-      if (sequence !== requestSequenceRef.current) return;
-      requestPendingRef.current = false;
-      lastRequestCompletedAtRef.current = Date.now();
-      setLoading(false);
-      const refreshRequested = pendingRefreshRef.current;
-      pendingRefreshRef.current = false;
-      if (refreshRequested && completedPage?.indexState === "indexing") scheduleBackgroundRefresh();
-    });
-  };
-  const startConversation = (address: string) => {
-    if (!onStartConversation || recipientPendingRef.current) return;
-    recipientAbortRef.current?.abort();
-    const controller = new AbortController();
-    const sequence = ++recipientSequenceRef.current;
-    recipientAbortRef.current = controller;
-    recipientPendingRef.current = true;
-    setRecipientPending(true);
-    setRecipientError(null);
-    setRetryAddress(null);
-    setRetryContact(null);
-    void onStartConversation(address, controller.signal).then((outcome) => {
-      if (controller.signal.aborted || sequence !== recipientSequenceRef.current) return;
-      if (outcome === true || outcome === "deferred") { setQuery(""); setCategory(null); close(); }
-    }).catch(() => {
-      if (controller.signal.aborted || sequence !== recipientSequenceRef.current) return;
-      setRecipientError("Could not start the conversation.");
-      setRetryAddress(address);
-    }).finally(() => {
-      if (sequence === recipientSequenceRef.current) { recipientPendingRef.current = false; setRecipientPending(false); }
-    });
-  };
-  const startContactConversation = (hit: ContactHit) => {
-    if (!resolveContactNumbers || !onStartConversation || recipientPendingRef.current) return;
-    recipientAbortRef.current?.abort();
-    const controller = new AbortController();
-    const sequence = ++recipientSequenceRef.current;
-    recipientAbortRef.current = controller;
-    recipientPendingRef.current = true;
-    setRecipientPending(true);
-    setRecipientError(null);
-    setRetryAddress(null);
-    setRetryContact(null);
-    void resolveContactNumbers(hit, controller.signal).then((numbers) => {
-      if (controller.signal.aborted || sequence !== recipientSequenceRef.current) return;
-      const uniqueNumbers = Array.from(new Map(numbers.filter((number) => number.address.trim()).map((number) => [number.address, number])).values());
-      if (!uniqueNumbers.length) {
-        setRecipientError("This contact has no phone numbers.");
-        return;
-      }
-      if (uniqueNumbers.length === 1) {
-        recipientPendingRef.current = false;
-        startConversation(uniqueNumbers[0].address);
-      }
-      else {
-        setChooser(uniqueNumbers);
-        setChooserContact(hit);
-        setActiveIndex(0);
-      }
-    }).catch((failure: unknown) => {
-      if (controller.signal.aborted || sequence !== recipientSequenceRef.current) return;
-      const code = typeof failure === "object" && failure !== null && "code" in failure ? failure.code : undefined;
-      setRecipientError(code === "contact-unavailable" ? "This contact is no longer available." : code === "contact-oversized" ? "This contact book is too large to search." : "Could not load contact phone numbers.");
-      setRetryContact(hit);
-    }).finally(() => {
-      if (sequence === recipientSequenceRef.current) { recipientPendingRef.current = false; setRecipientPending(false); }
-    });
+    loadMore({ category, onSearchRef, resultsScope, trimmedQuery });
   };
   const activate = (item: SelectableItem) => {
     if (item.kind === "notification") {
@@ -749,11 +309,7 @@ export function OmniSearch({ onSearch, onActivate, sessionKey, disabled = false,
     else if (event.key === "Escape") {
       event.preventDefault();
       if (chooser) {
-        recipientAbortRef.current?.abort();
-        recipientAbortRef.current = null;
-        recipientSequenceRef.current += 1;
-        recipientPendingRef.current = false;
-        setRecipientPending(false);
+        cancelPendingStart();
         returnToSearchResults();
       }
       else close(true);
@@ -961,15 +517,7 @@ export function OmniSearch({ onSearch, onActivate, sessionKey, disabled = false,
               data-omni-notification-hit
               onClick={() => activate({ kind: "notification", hit })}
             >
-              {hit.iconPngBase64 && !failedNotificationIcons.has(hit.key)
-                ? <img src={`data:image/png;base64,${hit.iconPngBase64}`} alt="" onError={() => setFailedNotificationIcons((keys) => new Set(keys).add(hit.key))} />
-                : <span className="omni-search-notification-avatar" aria-hidden>{Array.from(hit.appName)[0]?.toUpperCase()}</span>}
-              <span className="omni-search-notification-copy">
-                <span className="omni-search-notification-meta"><span>{hit.appName}</span>{hit.sourceName && <span className="omni-search-notification-source">{hit.sourceName}</span>}</span>
-                <b>{hit.title.map((segment, index) => segment.match ? <mark key={index}>{segment.text}</mark> : segment.text)}</b>
-                <span>{hit.snippet.map((segment, index) => segment.match ? <mark key={index}>{segment.text}</mark> : segment.text)}</span>
-              </span>
-              {hit.timeLabel && <time title={hit.timeTitle}>{hit.timeLabel}</time>}
+              <NotificationHitContent hit={hit} iconFailed={failedNotificationIcons.has(hit.key)} onIconError={() => setFailedNotificationIcons((keys) => new Set(keys).add(hit.key))} />
             </div>)}
             <div
               id={`${componentId}-notifications-all`}

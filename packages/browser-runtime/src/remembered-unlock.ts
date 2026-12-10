@@ -1,3 +1,4 @@
+import { isRecord, utf8ByteLength } from "./validation.js";
 const CACHE_DATABASE_SUFFIX = "-remembered-unlock-v1";
 const DATABASE_VERSION = 2;
 const RECORD_VERSION = 3;
@@ -52,7 +53,7 @@ function validBytes(value: unknown, length?: number): value is ArrayBuffer {
 }
 
 function validRecovery(value: unknown): value is StoredRecovery {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  if (!isRecord(value)) return false;
   const recovery = value as Partial<StoredRecovery>;
   return recovery.version === RECORD_VERSION && typeof recovery.vaultId === "string" && UUID.test(recovery.vaultId)
     && typeof recovery.origin === "string" && validBytes(recovery.identityDigest, 32)
@@ -61,12 +62,12 @@ function validRecovery(value: unknown): value is StoredRecovery {
 }
 
 function parseWrappedIdentity(value: string): WrappedIdentity | undefined {
-  if (new TextEncoder().encode(value).byteLength > MAX_WRAPPED_IDENTITY_BYTES) return undefined;
+  if (utf8ByteLength(value) > MAX_WRAPPED_IDENTITY_BYTES) return undefined;
   try {
     const parsed: unknown = JSON.parse(value);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    if (!isRecord(parsed)) return undefined;
     const metadata = (parsed as { metadata?: unknown }).metadata;
-    if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return undefined;
+    if (!isRecord(metadata)) return undefined;
     const vaultId = (metadata as { vaultId?: unknown }).vaultId;
     return typeof vaultId === "string" && UUID.test(vaultId) ? { vaultId } : undefined;
   } catch {
