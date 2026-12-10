@@ -131,7 +131,11 @@ fn old_message_stays_unread_without_a_banner_while_fresh_unknown_and_future_mess
         .capture_incoming(incoming("unknown", "age-unknown"))
         .unwrap();
     phone
-        .capture_incoming_broadcast(incoming("future", "age-future"), None, Some(now_ms() + 1))
+        .capture_incoming_broadcast(
+            incoming("future", "age-future"),
+            None,
+            Some(now_ms() + 60_000),
+        )
         .unwrap();
     server.upload(&phone);
     server.sync(&desktop);

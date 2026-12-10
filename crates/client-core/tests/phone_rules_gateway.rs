@@ -755,7 +755,12 @@ fn an_extreme_clock_does_not_panic_the_message_pass() {
         p.gateway.run_phone_rules(i64::MIN, 0),
         Err(peppy_client_core::Error::InvalidRequest(_))
     ));
-    let _ = p.gateway.run_phone_rules(i64::MAX, 0);
+    let report = p
+        .gateway
+        .run_phone_rules(i64::MAX, 0)
+        .expect("extreme clock is valid");
+    assert_eq!(report.messages_scanned, 1);
+    assert_eq!(report.messages_matched, 0);
 }
 
 #[test]

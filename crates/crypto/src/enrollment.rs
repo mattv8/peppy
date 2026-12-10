@@ -802,15 +802,21 @@ mod tests {
         let secret = [7; 32];
         let authenticator = phone_claim_authenticator(&secret, &input).unwrap();
         assert!(verify_phone_claim_authenticator(&secret, &input, &authenticator).unwrap());
-        let changed = PhoneClaimMacInput {
-            recipient_transfer_public_key: &[8; 32],
-            ..input
-        };
-        assert!(!verify_phone_claim_authenticator(&secret, &changed, &authenticator).unwrap());
-        let changed = PhoneClaimMacInput {
-            credential_digest: &[9; 32],
-            ..input
-        };
-        assert!(!verify_phone_claim_authenticator(&secret, &changed, &authenticator).unwrap());
+        let mutations: [fn(&mut PhoneClaimMacInput<'_>); 9] = [
+            |v| v.canonical_origin = "https://other.test",
+            |v| v.invitation_token_digest = &[8; 32],
+            |v| v.owner_transfer_public_key = &[8; 32],
+            |v| v.recipient_transfer_public_key = &[8; 32],
+            |v| v.recipient_signing_public_key = &[8; 32],
+            |v| v.device_id = Uuid::from_u128(8),
+            |v| v.credential_digest = &[8; 32],
+            |v| v.client_kind = "ios",
+            |v| v.device_name = "Other phone",
+        ];
+        for mutate in mutations {
+            let mut changed = PhoneClaimMacInput { ..input };
+            mutate(&mut changed);
+            assert!(!verify_phone_claim_authenticator(&secret, &changed, &authenticator).unwrap());
+        }
     }
 }

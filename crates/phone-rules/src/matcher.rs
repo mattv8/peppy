@@ -429,8 +429,8 @@ mod tests {
 
     #[test]
     fn every_condition_must_hold() {
-        let both = rule(
-            Trigger::MessageReceived,
+        let mut both = rule(
+            Trigger::SendDispatch,
             vec![
                 Condition::BodyContains {
                     any_of: vec!["code".into()],
@@ -440,7 +440,26 @@ mod tests {
                 },
             ],
         );
-        assert!(!holds_from(&both, &[], "code here"));
+        both.actions = vec![Action::RefuseSend];
+        assert!(crate::validate::validate_rule_set(&crate::model::RuleSet {
+            rules: vec![both.clone()],
+        })
+        .is_ok());
+        let sms = MessageFacts {
+            trigger: Trigger::SendDispatch,
+            ..incoming(&[], "code here")
+        };
+        assert!(!rule_matches(&both, &sms, &PhoneFacts::default()));
+        let rcs = MessageFacts {
+            transport: RuleTransport::Rcs,
+            ..sms
+        };
+        assert!(rule_matches(&both, &rcs, &PhoneFacts::default()));
+        let wrong_body = MessageFacts {
+            body: "hello",
+            ..rcs
+        };
+        assert!(!rule_matches(&both, &wrong_body, &PhoneFacts::default()));
     }
 
     #[test]

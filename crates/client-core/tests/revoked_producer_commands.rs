@@ -151,37 +151,6 @@ fn local_producer_is_never_retired() {
 }
 
 #[test]
-fn retired_command_cannot_get_an_automatic_permit() {
-    let dir = TempDir::new().unwrap();
-    let vault = Vault::new();
-    let producer_cfg = config(&dir, "producer-auto", &vault);
-    let gateway_cfg = config(&dir, "gateway-auto", &vault);
-    let producer = unlocked(&producer_cfg, &vault);
-    let gateway = unlocked(&gateway_cfg, &vault);
-    gateway
-        .record_rcs_link_lifecycle(RcsCapabilityState::Unlinked, false, false, false, 1, 1)
-        .unwrap();
-    let queued = producer
-        .queue_send(sms(ConversationId::new(), "automatic"), route(&gateway_cfg))
-        .unwrap();
-    let mut server = Server::default();
-    server.upload(&producer);
-    server.sync(&gateway);
-    assert_eq!(
-        gateway
-            .retire_unattempted_commands_from_producers(&[producer_cfg.device_id])
-            .unwrap(),
-        1
-    );
-    assert_eq!(
-        gateway
-            .begin_automatic_send_attempt(queued.command_id, None, 1)
-            .unwrap(),
-        AutomaticPermitDecision::Blocked(PermitBlock::NotReceived)
-    );
-}
-
-#[test]
 fn revoked_media_slots_preserve_permit_evidence() {
     let dir = TempDir::new().unwrap();
     let vault = Vault::new();

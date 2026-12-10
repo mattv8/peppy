@@ -807,6 +807,34 @@ mod tests {
             claimant.computer_status_request().is_ok(),
             "a rejected response cannot consume local state"
         );
+        let zero_lifetime = ComputerEnrollmentStatus {
+            expires_in_seconds: 0,
+            ..status
+        };
+        let json = serde_json::to_string(&zero_lifetime).unwrap();
+        assert!(matches!(
+            claimant.computer_claimant_view(json.clone()),
+            Err(HostedClientError::InvalidRequest)
+        ));
+        assert!(matches!(
+            claimant.confirm_computer_enrollment(json),
+            Err(HostedClientError::InvalidRequest)
+        ));
+        let expired = ComputerEnrollmentStatus {
+            state: EnrollmentState::Expired,
+            expires_in_seconds: 0,
+            ..zero_lifetime
+        };
+        let json = serde_json::to_string(&expired).unwrap();
+        let view = claimant.computer_claimant_view(json.clone()).unwrap();
+        assert_eq!(view.state, EnrollmentState::Expired);
+        assert_eq!(view.expires_in_seconds, 0);
+        assert!(view.sas.is_none());
+        assert!(matches!(
+            claimant.confirm_computer_enrollment(json),
+            Err(HostedClientError::InvalidRequest)
+        ));
+        assert!(claimant.computer_status_request().is_ok());
     }
 
     #[test]

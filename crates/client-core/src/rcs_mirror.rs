@@ -16,6 +16,8 @@ const MIRRORED_ROW_PREFIX: &str = "proto:";
 const GOOGLE_MESSAGES_PACKAGE: &str = "com.google.android.apps.messaging.";
 const MAX_MIRROR_ID_BYTES: usize = 128;
 const LENGTH_DELIMITED: u64 = 2;
+const LINK_ALIASES_SQL: &str = "SELECT i.mirror_id, EXISTS(SELECT 1 FROM rcs_mirror_ids c WHERE c.mirror_id=i.mirror_id AND c.conversation_id=i.conversation_id AND c.conflicted=1)
+         FROM rcs_mirror_ids i WHERE i.conversation_id=? AND i.source='link' AND i.message_id=?";
 
 pub(crate) fn initialize(conn: &Connection) -> Result<(), Error> {
     conn.execute_batch(
@@ -126,10 +128,7 @@ pub(crate) fn captured_counterpart_for_link(
     let Some(link_id) = link_id else {
         return Ok(None);
     };
-    let mut statement = conn.prepare(
-        "SELECT i.mirror_id, EXISTS(SELECT 1 FROM rcs_mirror_ids c WHERE c.mirror_id=i.mirror_id AND c.conversation_id=i.conversation_id AND c.conflicted=1)
-         FROM rcs_mirror_ids i WHERE i.conversation_id=? AND i.source='link' AND i.message_id=?",
-    )?;
+    let mut statement = conn.prepare(LINK_ALIASES_SQL)?;
     let aliases = statement.query_map(params![conversation, link_id], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
     })?;
@@ -452,9 +451,7 @@ pub(crate) mod tests {
         let (conversation, message_id) = (ConversationId::new(), MessageId::new());
 
         let mut statement = conn
-            .prepare(
-                "EXPLAIN QUERY PLAN SELECT mirror_id FROM rcs_mirror_ids WHERE conversation_id=? AND source='link' AND message_id=?",
-            )
+            .prepare(&format!("EXPLAIN QUERY PLAN {LINK_ALIASES_SQL}"))
             .unwrap();
         let details: Vec<String> = statement
             .query_map(

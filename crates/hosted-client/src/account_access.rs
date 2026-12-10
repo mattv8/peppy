@@ -531,6 +531,7 @@ mod tests {
             assert_eq!(notice.severity, NoticeSeverity::Error);
             assert!(!notice.dismissible);
             assert_eq!(notice.snooze_key, format!("{snake}:none"));
+            assert_eq!(notice.deadline, None);
         }
     }
 
@@ -542,23 +543,9 @@ mod tests {
             Some(AccountAccessReason::PastDue),
             None,
         );
-        let notice = notice(&contradictory);
-        assert_eq!(notice.kind, AccountNoticeKind::ReadOnlyPastDue);
-        assert_eq!(notice.severity, NoticeSeverity::Error);
-    }
-
-    #[test]
-    fn immediate_cancellation_is_a_non_dismissible_read_only_notice() {
-        let notice = notice(&read_only(Some(AccountAccessReason::Canceled)));
-        assert_eq!(notice.kind, AccountNoticeKind::ReadOnlyCanceled);
-        assert_eq!(notice.severity, NoticeSeverity::Error);
-        assert_eq!(notice.deadline, None);
-        assert!(!notice.dismissible);
-        assert_eq!(notice.snooze_key, "read_only_canceled:none");
-    }
-
-    #[test]
-    fn read_only_cancellation_wins_over_a_stale_scheduled_ending() {
+        let contradictory_notice = notice(&contradictory);
+        assert_eq!(contradictory_notice.kind, AccountNoticeKind::ReadOnlyPastDue);
+        assert_eq!(contradictory_notice.severity, NoticeSeverity::Error);
         let deadline = NOW + 5 * SECONDS_PER_DAY;
         let response = response(
             AccountAccessLevel::ReadOnly,
@@ -566,15 +553,11 @@ mod tests {
             Some(AccountAccessReason::Canceled),
             Some(deadline),
         );
-        let notice = notice(&response);
-        assert_eq!(notice.kind, AccountNoticeKind::ReadOnlyCanceled);
-        assert_eq!(notice.severity, NoticeSeverity::Error);
-        assert_ne!(notice.kind, AccountNoticeKind::EndingScheduled);
-        assert_eq!(notice.deadline, Some(deadline));
-    }
-
-    #[test]
-    fn immediate_cancellation_replaces_a_scheduled_ending_snooze_key() {
+        let stale_notice = notice(&response);
+        assert_eq!(stale_notice.kind, AccountNoticeKind::ReadOnlyCanceled);
+        assert_eq!(stale_notice.severity, NoticeSeverity::Error);
+        assert_ne!(stale_notice.kind, AccountNoticeKind::EndingScheduled);
+        assert_eq!(stale_notice.deadline, Some(deadline));
         let ending = notice(&read_write(
             AccountAccessState::EndingScheduled,
             Some(NOW + 5 * SECONDS_PER_DAY),
@@ -584,14 +567,6 @@ mod tests {
         assert_eq!(canceled.kind, AccountNoticeKind::ReadOnlyCanceled);
         assert_ne!(ending.snooze_key, canceled.snooze_key);
         assert!(!canceled.dismissible);
-    }
-
-    #[test]
-    fn resubscribing_clears_a_read_only_cancellation_notice() {
-        assert_eq!(
-            account_notice(&read_write(AccountAccessState::Ok, None), NOW, &trusted(),),
-            None
-        );
     }
 
     #[test]

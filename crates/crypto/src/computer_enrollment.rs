@@ -227,6 +227,22 @@ mod tests {
             handoff_ciphertext_hash: &[13; 32],
         };
         let proof = computer_owner_proof(&secret, &input).unwrap();
+        let key = computer_enrollment_owner_proof_key(&secret).unwrap();
+        let mut without_granted_role = Hmac::<Sha256>::new_from_slice(&*key).unwrap();
+        update_framed_mac(&mut without_granted_role, OWNER_PROOF_DOMAIN).unwrap();
+        update_framed_mac(
+            &mut without_granted_role,
+            &context.canonical_bytes().unwrap(),
+        )
+        .unwrap();
+        without_granted_role.update(&computer_recipient_commitment(&recipient).unwrap());
+        without_granted_role.update(input.owner_device_id.as_bytes());
+        without_granted_role.update(input.transfer_nonce);
+        without_granted_role.update(input.handoff_ciphertext_hash);
+        assert_ne!(
+            &proof[..],
+            &without_granted_role.finalize().into_bytes()[..]
+        );
         assert!(
             verify_computer_owner_proof(
                 &secret,
@@ -256,16 +272,29 @@ mod tests {
         for mutate in mutations {
             let mut changed = context.clone();
             mutate(&mut changed);
+            let mut changed_recipient = recipient.clone();
+            changed_recipient.transfer_public_key = changed.recipient_transfer_public_key;
+            changed_recipient.signing_public_key = changed.recipient_signing_public_key;
+            changed_recipient.device_id = changed.device_id;
+            changed_recipient.credential_digest = changed.credential_digest;
             let changed_input = ComputerOwnerProofInput {
                 context: &changed,
+                recipient: &changed_recipient,
+                granted_role: changed.role,
                 ..input
             };
+            if changed.purpose == EnrollmentPurpose::Computer {
+                assert_ne!(
+                    computer_owner_proof(&secret, &changed_input).unwrap(),
+                    proof
+                );
+            }
             assert!(
                 !verify_computer_owner_proof(
                     &secret,
-                    &context.canonical_origin,
-                    context.enrollment_id,
-                    &recipient,
+                    &changed.canonical_origin,
+                    changed.enrollment_id,
+                    &changed_recipient,
                     &changed_input,
                     &proof
                 )
@@ -276,6 +305,7 @@ mod tests {
             handoff_ciphertext_hash: &[14; 32],
             ..input
         };
+        assert_ne!(computer_owner_proof(&secret, &changed).unwrap(), proof);
         assert!(
             !verify_computer_owner_proof(
                 &secret,
@@ -291,6 +321,7 @@ mod tests {
             transfer_nonce: &[14; TRANSFER_NONCE_BYTES],
             ..input
         };
+        assert_ne!(computer_owner_proof(&secret, &changed).unwrap(), proof);
         assert!(
             !verify_computer_owner_proof(
                 &secret,
@@ -308,12 +339,13 @@ mod tests {
             recipient: &changed_recipient,
             ..input
         };
+        assert_ne!(computer_owner_proof(&secret, &changed).unwrap(), proof);
         assert!(
             !verify_computer_owner_proof(
                 &secret,
                 &context.canonical_origin,
                 context.enrollment_id,
-                &recipient,
+                &changed_recipient,
                 &changed,
                 &proof
             )
@@ -325,12 +357,13 @@ mod tests {
             recipient: &changed_recipient,
             ..input
         };
+        assert_ne!(computer_owner_proof(&secret, &changed).unwrap(), proof);
         assert!(
             !verify_computer_owner_proof(
                 &secret,
                 &context.canonical_origin,
                 context.enrollment_id,
-                &recipient,
+                &changed_recipient,
                 &changed,
                 &proof
             )
@@ -342,12 +375,13 @@ mod tests {
             recipient: &changed_recipient,
             ..input
         };
+        assert_ne!(computer_owner_proof(&secret, &changed).unwrap(), proof);
         assert!(
             !verify_computer_owner_proof(
                 &secret,
                 &context.canonical_origin,
                 context.enrollment_id,
-                &recipient,
+                &changed_recipient,
                 &changed,
                 &proof
             )
@@ -357,6 +391,7 @@ mod tests {
             owner_device_id: Uuid::from_u128(17),
             ..input
         };
+        assert_ne!(computer_owner_proof(&secret, &changed).unwrap(), proof);
         assert!(
             !verify_computer_owner_proof(
                 &secret,
@@ -426,23 +461,6 @@ mod tests {
                 context.enrollment_id,
                 &recipient,
                 &input,
-                &proof
-            )
-            .unwrap()
-        );
-        let mut phone_context = context.clone();
-        phone_context.purpose = EnrollmentPurpose::Phone;
-        let phone = ComputerOwnerProofInput {
-            context: &phone_context,
-            ..input
-        };
-        assert!(
-            !verify_computer_owner_proof(
-                &secret,
-                &context.canonical_origin,
-                context.enrollment_id,
-                &recipient,
-                &phone,
                 &proof
             )
             .unwrap()

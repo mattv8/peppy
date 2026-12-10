@@ -368,23 +368,12 @@ mod tests {
     }
 
     #[test]
-    fn canonical_origin_allows_only_https_or_loopback_http() {
-        assert_eq!(
-            canonical_credential_origin(" HTTP://127.0.0.2:8080/ ").unwrap(),
-            "http://127.0.0.2:8080"
-        );
-        assert_eq!(
-            canonical_credential_origin("http://example.test").unwrap_err(),
-            OriginError::Insecure
-        );
-    }
-
-    #[test]
     fn canonical_origin_matches_desktop_loopback_and_rejection_policy() {
         for (input, expected) in [
             (" HTTPS://Example.TEST:443/ ", "https://example.test"),
             ("https://example.test:8443/", "https://example.test:8443"),
             ("http://127.0.0.1", "http://127.0.0.1"),
+            (" HTTP://127.0.0.2:8080/ ", "http://127.0.0.2:8080"),
             (
                 "http://127.255.255.255:8080/",
                 "http://127.255.255.255:8080",

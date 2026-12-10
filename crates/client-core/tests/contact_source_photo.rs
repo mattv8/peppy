@@ -119,6 +119,12 @@ fn text_only_rescan_keeps_photo_revision_and_private_hash_explicit_null_removes(
             &json!({"schema_version": 1, "envelope_id": r["envelope_id"], "attachment_id": r["attachment_id"]}).to_string(),
         ));
     }
+    let outbox = decrypted_outbox(&owner, &vault);
+    assert!(!outbox.is_empty());
+    for payload in outbox {
+        let plaintext = payload.to_string();
+        assert!(!plaintext.contains("feedface") && !plaintext.contains("photo_source_hash"));
+    }
     server.upload(&owner);
     assert_eq!(server.sync(&peer).quarantined, 0);
     let peer_view = view(&peer);
@@ -135,9 +141,6 @@ fn text_only_rescan_keeps_photo_revision_and_private_hash_explicit_null_removes(
             "{text}"
         );
     }
-    let wire = serde_json::to_string(&server.log).unwrap();
-    assert!(!wire.contains("feedface"));
-
     // Explicit null removes the photo (new revision) and clears the fingerprint.
     let removed = capture(&owner, &owner_cfg, entry(json!({"photo": null}), None));
     assert_eq!(removed["revision"], "3");

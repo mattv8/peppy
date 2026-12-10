@@ -663,13 +663,19 @@ mod tests {
             "test device",
         )
         .expect("valid local preparation");
+        let grant = format!("pgr_{}", "a".repeat(64));
+        prepared
+            .accept_grant(serde_json::json!({"grant": grant, "expires_in_seconds": 60}).to_string())
+            .unwrap();
         let bytes = checkpoint(&prepared).expect("checkpoint serializes");
         let mut restored: Checkpoint = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(restored.signing_seed.len(), 32);
         assert!(!restored.token.is_empty());
+        assert_eq!(restored.grant.as_deref(), Some(grant.as_str()));
         restored.zeroize_secrets();
         assert!(restored.token.is_empty());
         assert!(restored.signing_seed.is_empty());
+        assert_eq!(restored.grant.as_deref(), Some(""));
     }
 
     #[test]
@@ -1049,6 +1055,12 @@ mod tests {
             restore(nil_json, ORIGIN, account.clone()).is_err(),
             "nil vault UUID should be rejected"
         );
+        value.vault_id = prepared.vault_id.to_string();
+        value.device_id = "not-a-uuid".into();
+        assert!(matches!(
+            restore(serde_json::to_vec(&value).unwrap(), ORIGIN, account),
+            Err(HostedClientError::InvalidRequest)
+        ));
     }
 
     #[test]

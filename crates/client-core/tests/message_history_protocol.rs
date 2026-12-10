@@ -125,11 +125,51 @@ fn wire_and_capability_values_are_strict() {
 
 #[test]
 fn progress_rejects_unbounded_reasons_and_non_canonical_receipts() {
+    use peppy_client_core::{HistorySearchReplayProof, HistorySearchSyncFacts, HistorySearchWork};
     let directory = TempDir::new().unwrap();
     let vault = Vault::new();
-    let client = unlocked(&config(&directory, "progress-strict", &vault), &vault);
+    let config = config(&directory, "progress-strict", &vault);
+    let client = unlocked(&config, &vault);
+    client.set_server_compaction_state(true, true).unwrap();
+    for _ in 0..16 {
+        let report: Value =
+            serde_json::from_str(&client.compaction_backfill_step_json(100).unwrap()).unwrap();
+        if report["state"] == "ready" {
+            break;
+        }
+    }
+    client
+        .publish_message_history_source(&source("1", true))
+        .unwrap();
+    let attempt = client
+        .start_history_search(uuid::Uuid::new_v4())
+        .unwrap()
+        .attempt_id
+        .unwrap();
+    let context = client.history_search_sync_context().unwrap();
+    client
+        .observe_history_search_sync(
+            attempt,
+            HistorySearchSyncFacts {
+                proof: Some(HistorySearchReplayProof {
+                    context,
+                    high_water_cursor: "0".into(),
+                    next_after_present: true,
+                    terminal_next_after: true,
+                }),
+            },
+        )
+        .unwrap();
+    let HistorySearchWork::RequestPhone {
+        request_id,
+        target_device_id,
+    } = client.history_search_work(attempt).unwrap()
+    else {
+        panic!("expected pending history request");
+    };
+    assert_eq!(target_device_id, config.device_id.to_string());
     let base = |state: &str, reason: Value, receipts: Value| {
-        json!({"schema_version":1,"request_id":uuid::Uuid::new_v4().to_string(),"target":"not-this-device","generation":"1","key_epoch":1,"state":state,"reason":reason,"receipts":receipts}).to_string()
+        json!({"schema_version":1,"request_id":request_id,"target":target_device_id,"generation":"1","key_epoch":1,"state":state,"reason":reason,"receipts":receipts}).to_string()
     };
     let message_id = uuid::Uuid::new_v4().to_string();
     let receipt = json!({"messageId": message_id, "revision": "1"});
@@ -159,6 +199,10 @@ fn progress_rejects_unbounded_reasons_and_non_canonical_receipts() {
             "{input}"
         );
     }
+    assert_eq!(
+        value(client.record_message_history_progress(&base("running", Value::Null, json!([]))))["state"],
+        "running"
+    );
 }
 
 #[test]

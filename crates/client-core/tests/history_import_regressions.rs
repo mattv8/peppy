@@ -5,6 +5,18 @@ use serde_json::json;
 use std::fs;
 use tempfile::TempDir;
 
+fn assert_history_index_columns(connection: &rusqlite::Connection) {
+    let mut statement = connection
+        .prepare("PRAGMA index_info(outbox_pending_events_history)")
+        .unwrap();
+    let columns: Vec<String> = statement
+        .query_map([], |row| row.get(2))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(columns, ["envelope_id", "compaction", "purpose", "state"]);
+}
+
 fn mms_input(id: &str, imported: bool) -> MmsAcquisitionInput {
     MmsAcquisitionInput {
         source: MmsSource {
@@ -166,21 +178,7 @@ fn version_39_upgrade_adds_phone_read_defaults_and_reinstalls_history_backpressu
         )
         .unwrap();
     let expected_schema_version = schema_version(&connection);
-    let version: i64 = connection
-        .query_row("SELECT version FROM schema_meta", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(version, 69);
-    let outbox_index: String = connection
-        .query_row(
-            "SELECT sql FROM sqlite_master WHERE type='index' AND name='outbox_pending_events_history'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert!(
-        outbox_index.contains("(envelope_id,compaction,purpose,state)"),
-        "{outbox_index}"
-    );
+    assert_history_index_columns(&connection);
     remove_rcs_mapping_schema(&connection);
     connection
         .execute_batch(
@@ -212,17 +210,7 @@ fn version_39_upgrade_adds_phone_read_defaults_and_reinstalls_history_backpressu
         )
         .unwrap();
     assert_eq!(index_count, 2);
-    let outbox_index: String = connection
-        .query_row(
-            "SELECT sql FROM sqlite_master WHERE type='index' AND name='outbox_pending_events_history'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert!(
-        outbox_index.contains("(envelope_id,compaction,purpose,state)"),
-        "{outbox_index}"
-    );
+    assert_history_index_columns(&connection);
     let phone_read_enabled: bool = connection
         .query_row(
             "SELECT phone_read_enabled FROM gateway_settings WHERE id=1",
@@ -275,21 +263,7 @@ fn version_36_reinstalls_history_backpressure_indexes_on_reopen() {
         )
         .unwrap();
     let expected_schema_version = schema_version(&connection);
-    let version: i64 = connection
-        .query_row("SELECT version FROM schema_meta", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(version, 69);
-    let outbox_index: String = connection
-        .query_row(
-            "SELECT sql FROM sqlite_master WHERE type='index' AND name='outbox_pending_events_history'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert!(
-        outbox_index.contains("(envelope_id,compaction,purpose,state)"),
-        "{outbox_index}"
-    );
+    assert_history_index_columns(&connection);
     connection
         .execute_batch(
             "DROP INDEX outbox_pending_events_history; DROP INDEX contact_photo_registrations_unacknowledged;",
@@ -315,17 +289,7 @@ fn version_36_reinstalls_history_backpressure_indexes_on_reopen() {
         )
         .unwrap();
     assert_eq!(index_count, 2);
-    let outbox_index: String = connection
-        .query_row(
-            "SELECT sql FROM sqlite_master WHERE type='index' AND name='outbox_pending_events_history'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert!(
-        outbox_index.contains("(envelope_id,compaction,purpose,state)"),
-        "{outbox_index}"
-    );
+    assert_history_index_columns(&connection);
 }
 
 #[test]

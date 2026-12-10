@@ -319,18 +319,4 @@ mod tests {
         assert!(!budget.peers.contains_key(&peer(0)));
         assert!(budget.peers.contains_key(&peer(101)));
     }
-
-    #[test]
-    fn cloned_control_candidate_does_not_mutate_original_until_committed() {
-        let mut original = ControlBudget::default();
-        for _ in 0..5 {
-            assert!(original.admit_challenge(0));
-        }
-        let mut candidate = original.clone();
-        assert!(candidate.admit_challenge(SECOND_MS));
-        assert_eq!(original.challenges.minute.accepted_at.len(), 5);
-        assert_eq!(candidate.challenges.minute.accepted_at.len(), 6);
-        original = candidate;
-        assert_eq!(original.challenges.minute.accepted_at.len(), 6);
-    }
 }

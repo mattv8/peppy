@@ -157,11 +157,11 @@ fn re_pair_inherits_book_and_does_not_duplicate_contacts_for_observer() {
             .iter()
             .any(|envelope| envelope.producer_device_id == b_cfg.device_id)
     );
-    assert!(b_events.iter().all(|envelope| {
-        !serde_json::to_string(envelope)
-            .unwrap()
-            .contains("reinstall-stable")
-    }));
+    assert!(
+        decrypted_outbox(&b, &vault)
+            .iter()
+            .all(|payload| !payload.to_string().contains("reinstall-stable"))
+    );
     let books: Value = serde_json::from_str(&b.list_contact_books_json().unwrap()).unwrap();
     assert_eq!(books["books"].as_array().unwrap().len(), 1);
     assert_eq!(

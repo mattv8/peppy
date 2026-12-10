@@ -717,11 +717,29 @@ mod tests {
     }
     #[test]
     fn invalid_and_wrong_version_input_is_recoverable_welcome() {
-        for input in ["{}", "x", &"x".repeat(super::super::MAX_SNAPSHOT_BYTES + 1)] {
+        for input in [
+            "{}",
+            "x",
+            &"x".repeat(super::super::MAX_SNAPSHOT_BYTES + 1),
+        ] {
             let output = resume(input);
             assert_eq!(field(&output, "screen"), "welcome");
             assert_eq!(field(&output, "rejected"), true);
         }
+        let mut snapshot: Value = serde_json::from_str(&start("returning")).unwrap();
+        snapshot["version"] = 3.into();
+        let output = resume(&snapshot.to_string());
+        assert_eq!(field(&output, "screen"), "welcome");
+        assert_eq!(field(&output, "rejected"), true);
+    }
+    #[test]
+    fn resume_locks_a_previously_unlocked_v2_snapshot() {
+        let existing = step(checked("signed_in"), "account_existing_active");
+        let unlocked = step(step(existing, "approval_granted"), "unlock_succeeded");
+        assert_eq!(field(&unlocked, "unlocked"), true);
+        let resumed = resume(&unlocked);
+        assert_eq!(field(&resumed, "rejected"), false);
+        assert_eq!(field(&resumed, "unlocked"), false);
     }
     #[test]
     fn vocabulary_is_closed_and_emitted_states_validate() {

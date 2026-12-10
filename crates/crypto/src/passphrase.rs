@@ -109,6 +109,22 @@ mod tests {
         assert!(passphrase_acceptable(
             "alpha bravo charlie delta echo foxtrot"
         ));
+        assert!(passphrase_acceptable("alpha bravo cedar walnut"));
+        assert!(!passphrase_acceptable("alpha bravo cedar hazel"));
+        assert!(!passphrase_acceptable("alpha bravo cedarwalnut"));
+        assert!(!passphrase_acceptable("  \t  "));
+        assert!(!passphrase_acceptable("123456 234567 345678 456789"));
+        for word in ["battery", "correct", "password", "staple"] {
+            assert!(!passphrase_acceptable(&format!(
+                "{word} willow canyon lantern meadow orchard"
+            )));
+        }
+        assert!(!passphrase_acceptable(
+            "willow canyon willow lantern meadow orchard"
+        ));
+        assert!(!passphrase_acceptable(
+            "mango mango mango mango mango mango"
+        ));
     }
 
     #[test]

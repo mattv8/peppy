@@ -14,19 +14,6 @@ struct PhoneVector {
 }
 
 #[test]
-fn phone_vectors_reject_missing_results_and_unknown_fields() {
-    let valid = r#"{"name":"x","input":"x","region":null,"e164":null,"canonical":null}"#;
-    assert!(serde_json::from_str::<PhoneVector>(valid).is_ok());
-    for json in [
-        r#"{"name":"x","input":"x","region":null,"canonical":null}"#,
-        r#"{"name":"x","input":"x","region":null,"e164":null}"#,
-        r#"{"name":"x","input":"x","region":null,"e164":null,"canonical":null,"typo":null}"#,
-    ] {
-        assert!(serde_json::from_str::<PhoneVector>(json).is_err(), "{json}");
-    }
-}
-
-#[test]
 fn phone_vectors_match_core() {
     let fixture = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),

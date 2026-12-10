@@ -180,6 +180,11 @@ const LIMITS: Limits = Limits {
     recovery_records: crate::RECOVERY_RECORD_BUDGET - RECOVERY_RECORD_RESERVE,
     recovery_bytes: crate::MAX_SNAPSHOT_BYTES - RECOVERY_BYTE_RESERVE,
 };
+const PENDING_ACQUISITIONS_SQL: &str = "SELECT acquisition_id,conversation_id,input,state,reason FROM sms_acquisitions WHERE state='pending' AND acquisition_id>? ORDER BY acquisition_id LIMIT ?";
+const BROADCAST_DUPLICATE_SQL: &str = "SELECT a.message_id,m.payload FROM sms_acquisitions a JOIN messages m ON m.id=a.message_id
+         WHERE a.evidence_time_ms=? AND a.direction='incoming' AND a.state='complete' AND m.source_device_id=?
+           AND NOT EXISTS (SELECT 1 FROM sms_broadcast_aliases b WHERE b.message_id=a.message_id)
+         ORDER BY m.local_order";
 
 pub(crate) fn initialize(conn: &Connection) -> Result<(), Error> {
     conn.execute_batch(
@@ -580,7 +585,7 @@ impl Client {
         let guard = self.lock()?;
         let after = after.unwrap_or("");
         // Keep literal state='pending': a bound parameter would defeat the partial index.
-        let mut statement = guard.conn.prepare("SELECT acquisition_id,conversation_id,input,state,reason FROM sms_acquisitions WHERE state='pending' AND acquisition_id>? ORDER BY acquisition_id LIMIT ?")?;
+        let mut statement = guard.conn.prepare(PENDING_ACQUISITIONS_SQL)?;
         let rows: Vec<_> = statement
             .query_map(
                 params![after, limit.min(MAX_PENDING_SMS_ACQUISITIONS) as i64],
@@ -1379,12 +1384,7 @@ pub(crate) fn broadcast_duplicate(
         return Ok(None);
     };
     let sender = canonical_counterpart(conn, &sms.sender_address)?;
-    let mut statement = conn.prepare(
-        "SELECT a.message_id,m.payload FROM sms_acquisitions a JOIN messages m ON m.id=a.message_id
-         WHERE a.evidence_time_ms=? AND a.direction='incoming' AND a.state='complete' AND m.source_device_id=?
-           AND NOT EXISTS (SELECT 1 FROM sms_broadcast_aliases b WHERE b.message_id=a.message_id)
-         ORDER BY m.local_order",
-    )?;
+    let mut statement = conn.prepare(BROADCAST_DUPLICATE_SQL)?;
     let rows = statement
         .query_map(params![smsc, device.to_string()], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -2152,7 +2152,7 @@ mod tests {
         let guard = client.lock().unwrap();
         for (sql, index) in [
             (
-                "SELECT a.message_id FROM sms_acquisitions a JOIN messages m ON m.id=a.message_id WHERE a.evidence_time_ms=1 AND a.direction='incoming' AND a.state='complete'",
+                BROADCAST_DUPLICATE_SQL,
                 "sms_acquisitions_incoming_evidence",
             ),
             (
@@ -2163,16 +2163,20 @@ mod tests {
                 "SELECT 1 FROM sms_acquisitions x WHERE x.message_id='m' AND x.state='complete'",
                 "sms_acquisitions_message",
             ),
+            // NOTE(PD-01): This checks the index alone, not outgoing_match, which scans commands.
             (
                 "SELECT 1 FROM attempts a WHERE a.attempted_at_ms BETWEEN 1 AND 2",
                 "attempts_time",
             ),
         ] {
-            let plan: Vec<String> = guard
+            let mut statement = guard
                 .conn
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-                .unwrap()
-                .query_map([], |r| r.get::<_, String>(3))
+                .unwrap();
+            let params =
+                rusqlite::params_from_iter(std::iter::repeat_n(1, statement.parameter_count()));
+            let plan: Vec<String> = statement
+                .query_map(params, |r| r.get::<_, String>(3))
                 .unwrap()
                 .collect::<Result<_, _>>()
                 .unwrap();
@@ -2204,7 +2208,7 @@ mod tests {
             .lock()
             .unwrap()
             .conn
-            .prepare("EXPLAIN QUERY PLAN SELECT acquisition_id,conversation_id,input,state,reason FROM sms_acquisitions WHERE state='pending' AND acquisition_id>? ORDER BY acquisition_id LIMIT ?")
+            .prepare(&format!("EXPLAIN QUERY PLAN {PENDING_ACQUISITIONS_SQL}"))
             .unwrap()
             .query_map(params!["", 10], |row| row.get(3))
             .unwrap()

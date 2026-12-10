@@ -2291,7 +2291,8 @@ mod tests {
         let mut value: serde_json::Value = serde_json::from_slice(&checkpoint).unwrap();
         value["version"] = serde_json::json!(2);
         value.as_object_mut().unwrap().remove("vault_request");
-        assert!(EnrollmentClient::restore(serde_json::to_vec(&value).unwrap()).is_ok());
+        let restored = EnrollmentClient::restore(serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(restored.pending_vault_request().is_none());
         value["version"] = serde_json::json!(99);
         assert!(EnrollmentClient::restore(serde_json::to_vec(&value).unwrap()).is_err());
         assert!(EnrollmentClient::restore(br#"{"version":2,"version":3}"#.to_vec()).is_err());
@@ -3306,15 +3307,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn checkpoint_v2_restores_without_a_vault_request() {
-        let client =
-            EnrollmentClient::new(ORIGIN.into(), ClientKind::Desktop, "desktop".into()).unwrap();
-        let mut checkpoint: serde_json::Value =
-            serde_json::from_slice(&client.checkpoint().unwrap()).unwrap();
-        checkpoint["version"] = serde_json::json!(2);
-        checkpoint.as_object_mut().unwrap().remove("vault_request");
-        let restored = EnrollmentClient::restore(serde_json::to_vec(&checkpoint).unwrap()).unwrap();
-        assert!(restored.pending_vault_request().is_none());
-    }
 }

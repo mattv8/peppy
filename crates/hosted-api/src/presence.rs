@@ -26,15 +26,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn serializes_the_frozen_snake_case_contract() {
-        let value = serde_json::to_value(DevicePresence {
-            state: PresenceState::Connected,
-            last_seen_age_seconds: Some(30),
-        })
+    fn unknown_future_state_decodes_conservatively() {
+        let presence: DevicePresence = serde_json::from_value(serde_json::json!({
+            "state": "future_state",
+            "last_seen_age_seconds": null
+        }))
         .unwrap();
-        assert_eq!(
-            value,
-            serde_json::json!({"state":"connected","last_seen_age_seconds":30})
-        );
+        assert_eq!(presence.state, PresenceState::Unknown);
+        assert_eq!(presence.last_seen_age_seconds, None);
     }
 }

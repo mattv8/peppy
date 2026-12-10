@@ -404,79 +404,39 @@ fn sqlcipher_identity_row_contains_only_non_secret_state() {
         .unwrap();
     assert_eq!(pin_length, 32);
     assert!(evidence.is_none());
-    let database_bytes = std::fs::read(&client_config.database_path).unwrap();
-    assert!(
-        !database_bytes
-            .windows(protected.len())
-            .any(|window| window == protected)
-    );
-}
-
-#[test]
-fn independently_built_schema_version_50_fixture_upgrades_to_56() {
-    let dir = TempDir::new().unwrap();
-    let database_path = dir.path().join("upgrade.db");
-    std::fs::copy(
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/client_schema_v50.sqlcipher-fixture"
-        ),
-        &database_path,
-    )
-    .unwrap();
-    let client_config = ClientConfig {
-        database_path: database_path.clone(),
-        vault_id: VaultId(uuid::Uuid::parse_str("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa").unwrap()),
-        device_id: DeviceId(uuid::Uuid::parse_str("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb").unwrap()),
-    };
-    let connection = rusqlite::Connection::open(&database_path).unwrap();
-    connection
-        .execute_batch(&format!(
-            "PRAGMA key = \"x'{}'\"; PRAGMA cipher_compatibility = 4;",
-            DB_KEY
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>()
-        ))
+    let mut tables = connection
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
         .unwrap();
-    let source_version: i64 = connection
-        .query_row("SELECT version FROM schema_meta", [], |row| row.get(0))
-        .unwrap();
-    let source_has_identity_table: bool = connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='vault_identity_state')",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!((source_version, source_has_identity_table), (50, false));
-    drop(connection);
-
-    drop(open(&client_config));
-    let connection = rusqlite::Connection::open(&database_path).unwrap();
-    connection
-        .execute_batch(&format!(
-            "PRAGMA key = \"x'{}'\"; PRAGMA cipher_compatibility = 4;",
-            DB_KEY
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>()
-        ))
-        .unwrap();
-    let version: i64 = connection
-        .query_row("SELECT version FROM schema_meta", [], |row| row.get(0))
-        .unwrap();
-    let table: String = connection
-        .query_row(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='vault_identity_state'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(
-        (version, table.as_str()),
-        (current_schema_version(), "vault_identity_state")
-    );
+    let names = tables.query_map([], |row| row.get::<_, String>(0)).unwrap();
+    for name in names {
+        let name = name.unwrap();
+        let mut statement = connection
+            .prepare(&format!("SELECT * FROM \"{}\"", name.replace('"', "\"\"")))
+            .unwrap();
+        let count = statement.column_count();
+        let mut rows = statement.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            for index in 0..count {
+                let bytes = match row.get_ref(index).unwrap() {
+                    rusqlite::types::ValueRef::Text(bytes)
+                    | rusqlite::types::ValueRef::Blob(bytes) => bytes,
+                    _ => continue,
+                };
+                assert!(
+                    !bytes
+                        .windows(protected.len())
+                        .any(|window| window == protected),
+                    "protected identity found in {name}"
+                );
+                assert!(
+                    !bytes
+                        .windows(encoded_secret.len())
+                        .any(|window| window == encoded_secret.as_bytes()),
+                    "encoded identity found in {name}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

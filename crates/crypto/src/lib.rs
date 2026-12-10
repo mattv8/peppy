@@ -672,11 +672,19 @@ mod tests {
             KeyPurpose::VaultIdentityRecovery,
         ];
         let mut ids = std::collections::BTreeSet::new();
+        let mut keys = std::collections::BTreeSet::new();
+        let root = super::RootKey::from_bytes(&[42; 32]).unwrap();
+        let profile = super::KeyProfile::new(Uuid::from_u128(1), 1).unwrap();
         for purpose in purposes {
             assert!(
                 ids.insert(purpose.id()),
                 "duplicate key purpose {}",
                 purpose.id()
+            );
+            let key = super::derive_purpose_key(&root, &profile, purpose).unwrap();
+            assert!(
+                keys.insert(key.as_bytes().to_vec()),
+                "duplicate key for {purpose:?}"
             );
         }
         assert_eq!(KeyPurpose::Draft.id(), 7);

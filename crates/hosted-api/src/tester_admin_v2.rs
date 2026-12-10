@@ -255,11 +255,36 @@ pub mod routes {
 mod tests {
     use super::*;
     #[test]
-    fn v2_constants_are_fixed() {
-        assert_eq!(VERSION, 2);
-        assert_eq!(ALGORITHM, "xchacha20poly1305-ietf");
-        assert_eq!(NONCE_BYTES, 24);
+    fn ciphertext_rejects_unsupported_version_and_algorithm() {
+        let mut value = serde_json::json!({
+            "version": 2, "algorithm": "xchacha20poly1305-ietf",
+            "keyId": Uuid::nil(), "nonce": "nonce", "ciphertext": "ciphertext"
+        });
+        assert!(serde_json::from_value::<CiphertextV2>(value.clone()).is_ok());
+        value["version"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<CiphertextV2>(value.clone()).is_err());
+        value["version"] = serde_json::json!(2);
+        value["algorithm"] = serde_json::json!("unsupported");
+        assert!(serde_json::from_value::<CiphertextV2>(value).is_err());
     }
+    #[test]
+    fn registry_rejects_invalid_revision_and_encryption_version() {
+        let mut value = serde_json::json!({
+            "registry_id": Uuid::nil(), "revision": "0", "initialized": false,
+            "encryption_version": 0, "binding": null, "key_id": null,
+            "vault_check_header": null, "entries": [], "legacy_accounts": []
+        });
+        for version in 0..=2 {
+            value["encryption_version"] = serde_json::json!(version);
+            assert!(serde_json::from_value::<TesterRegistryResponseV2>(value.clone()).is_ok());
+        }
+        value["encryption_version"] = serde_json::json!(3);
+        assert!(serde_json::from_value::<TesterRegistryResponseV2>(value.clone()).is_err());
+        value["encryption_version"] = serde_json::json!(2);
+        value["revision"] = serde_json::json!("01");
+        assert!(serde_json::from_value::<TesterRegistryResponseV2>(value).is_err());
+    }
+
     #[test]
     fn v2_routes_are_separate_from_v1() {
         assert_eq!(

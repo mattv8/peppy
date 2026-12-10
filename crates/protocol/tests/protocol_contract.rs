@@ -609,6 +609,23 @@ fn malformed_base64_is_rejected_before_large_decode() {
     let mut value = serde_json::to_value(envelope()).unwrap();
     value["ciphertext"] =
         serde_json::Value::String("A".repeat(peppy_protocol::MAX_BASE64_CIPHERTEXT_CHARS + 1));
+    assert_eq!(
+        serde_json::from_value::<Envelope>(value).unwrap_err().to_string(),
+        "ciphertext base64 exceeds limit"
+    );
+    let mut value = serde_json::to_value(envelope()).unwrap();
+    value["ciphertext"] = serde_json::Value::String(
+        base64::engine::general_purpose::STANDARD
+            .encode(vec![0; peppy_protocol::MAX_BASE64_CIPHERTEXT_CHARS]),
+    );
+    assert!(serde_json::from_value::<Envelope>(value).is_err());
+    let mut value = serde_json::to_value(envelope()).unwrap();
+    value["ciphertext"] =
+        serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(vec![
+            0;
+            peppy_protocol::MAX_CIPHERTEXT_BYTES
+                + 1
+        ]));
     assert!(serde_json::from_value::<Envelope>(value).is_err());
 }
 
@@ -683,6 +700,12 @@ fn event_envelope_conflict_is_scoped_to_vault_producer_and_envelope_id() {
     let mut changed = first.clone();
     changed.ciphertext.push(9);
     assert!(first.event_conflicts_with(&changed).unwrap());
+    let mut other = changed.clone();
+    other.vault_id = VaultId::new();
+    assert!(!first.event_conflicts_with(&other).unwrap());
+    other = changed.clone();
+    other.producer_device_id = DeviceId::new();
+    assert!(!first.event_conflicts_with(&other).unwrap());
     changed.envelope_id = EnvelopeId::new();
     assert!(!first.event_conflicts_with(&changed).unwrap());
 }

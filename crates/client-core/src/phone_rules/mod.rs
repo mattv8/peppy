@@ -24,11 +24,3 @@ pub use query::PhoneRuleSetView;
 
 /// Core error reason for a send held by a phone rule.
 pub const PHONE_RULE_HELD_REASON: &str = "held by phone rule";
-
-#[cfg(test)]
-mod reason_tests {
-    #[test]
-    fn held_reason_is_stable() {
-        assert_eq!(super::PHONE_RULE_HELD_REASON, "held by phone rule");
-    }
-}

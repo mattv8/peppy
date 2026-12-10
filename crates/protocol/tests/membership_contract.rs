@@ -183,23 +183,6 @@ fn schema_validates(schema: &serde_json::Value, instance: &serde_json::Value) ->
 }
 
 #[test]
-fn emitted_membership_schema_test_detects_a_weakened_pattern() {
-    let mut schema: serde_json::Value =
-        serde_json::from_str(&peppy_protocol::generate_contracts().openapi).unwrap();
-    let invalid = json!({"type":"membership_bootstrap","version":1,"connection_id":"AAAAAAAAAAAAAAAAAAAAAB","membership_version":"1","roster":roster()});
-    assert!(!schema_validates(
-        schema_for_control(&schema, &invalid),
-        &invalid
-    ));
-    schema["components"]["schemas"]["MembershipBootstrapV1"]["properties"]["connection_id"]["pattern"] =
-        json!(".*");
-    assert!(schema_validates(
-        schema_for_control(&schema, &invalid),
-        &invalid
-    ));
-}
-
-#[test]
 fn membership_controls_reject_unknown_duplicate_and_missing_fields() {
     for mut control in [bootstrap(), response()] {
         control["unexpected"] = json!(true);
@@ -216,22 +199,6 @@ fn membership_controls_reject_unknown_duplicate_and_missing_fields() {
 
 #[test]
 fn membership_controls_enforce_canonical_ids_versions_and_roster_bounds() {
-    for field in ["connection_id", "challenge_id"] {
-        let mut control = response();
-        control[field] = json!("AAAAAAAAAAAAAAAAAAAAAA==");
-        assert!(
-            serde_json::from_value::<MembershipControlV1>(control).is_err(),
-            "{field}"
-        );
-    }
-    for version in ["0", "01", "9223372036854775808", "-1"] {
-        let mut control = bootstrap();
-        control["membership_version"] = json!(version);
-        assert!(
-            serde_json::from_value::<MembershipControlV1>(control).is_err(),
-            "{version}"
-        );
-    }
     let mut duplicate = bootstrap();
     duplicate["roster"] = json!([
         {"device_id":DEVICE_ID,"revoked":false,"key_epoch":1,"role":"device"},

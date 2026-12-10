@@ -122,6 +122,7 @@ mod tests {
         ] {
             let json = serde_json::to_string(&state).unwrap();
             assert_eq!(json, format!("\"{}\"", state.code()));
+            assert_eq!(RcsMediaSyncState::from_code(state.code()), Some(state));
         }
         for reason in [
             RcsMediaNotSentReason::NotAllowedMime,
@@ -131,14 +132,27 @@ mod tests {
         ] {
             let json = serde_json::to_string(&reason).unwrap();
             assert_eq!(json, format!("\"{}\"", reason.code()));
+            assert_eq!(
+                RcsMediaNotSentReason::from_code(reason.code()),
+                Some(reason)
+            );
         }
+        assert_eq!(RcsMediaSyncState::from_code("unknown"), None);
+        assert_eq!(RcsMediaNotSentReason::from_code("unknown"), None);
     }
 
     #[test]
     fn incoming_and_outgoing_vocabularies_are_disjoint() {
         assert!(RcsMediaSyncState::Stored.is_incoming());
+        assert!(RcsMediaSyncState::Downloading.is_incoming());
+        assert!(RcsMediaSyncState::TooLarge.is_incoming());
+        assert!(RcsMediaSyncState::QuotaFull.is_incoming());
+        assert!(RcsMediaSyncState::Failed.is_incoming());
         assert!(RcsMediaSyncState::Expired.is_incoming());
         assert!(!RcsMediaSyncState::Sending.is_incoming());
+        assert!(!RcsMediaSyncState::Sent.is_incoming());
+        assert!(!RcsMediaSyncState::NotSent.is_incoming());
+        assert!(!RcsMediaSyncState::OutcomeUnknown.is_incoming());
         assert!(!RcsMediaSyncState::MembersChanged.is_incoming());
         assert!(!RcsMediaSyncState::SendFailed.is_incoming());
     }
