@@ -1,5 +1,6 @@
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -20,7 +21,7 @@ use peppy_server::{
     config::{Config, S3Config},
 };
 use sha2::{Digest, Sha256};
-use sqlx::postgres::PgPoolOptions;
+use sqlx::{Connection, PgConnection, postgres::PgPoolOptions};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use url::Url;
@@ -53,14 +54,16 @@ async fn run_owner_enrollment_smoke() {
         .execute(&admin)
         .await
         .unwrap();
-    let _schema_guard = SchemaGuard {
+    let mut schema_guard = SchemaGuard {
         database_url: database_url.clone(),
         schema: schema.clone(),
+        cleaned: false,
     };
     let mut database: Url = database_url.parse().unwrap();
-    database
-        .query_pairs_mut()
-        .append_pair("options", &format!("-csearch_path={schema}"));
+    database.query_pairs_mut().append_pair(
+        "options",
+        &format!("-csearch_path={schema} -capplication_name={schema}"),
+    );
     let pool = PgPoolOptions::new()
         .max_connections(8)
         .connect(database.as_str())
@@ -765,42 +768,98 @@ async fn run_owner_enrollment_smoke() {
     .await;
     assert_ne!(reenabled.operation_id, prepared.operation_id);
 
-    server_task.abort();
     worker.stop();
-    pool.close().await;
-    maintenance_pool.close().await;
+    server_task.abort();
+    let _ = server_task.await;
+    drop(server);
+    tokio::task::yield_now().await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), pool.close()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), maintenance_pool.close()).await;
+    schema_guard.cleanup(&admin).await;
+    admin.close().await;
 }
 
 /// Drops the per-run schema on success, failure, or timeout. Drop is synchronous, so the
-/// cleanup runs on a dedicated thread with its own runtime and is joined before returning.
+/// fallback cleanup runs on a dedicated thread with bounded timeouts instead of blocking
+/// the single-threaded test runtime indefinitely.
 struct SchemaGuard {
     database_url: String,
     schema: String,
+    cleaned: bool,
+}
+
+impl SchemaGuard {
+    async fn cleanup(&mut self, admin: &sqlx::PgPool) {
+        let mut conn = admin
+            .acquire()
+            .await
+            .expect("acquire admin connection for schema cleanup");
+        sqlx::query("SET lock_timeout = '10s'")
+            .execute(&mut *conn)
+            .await
+            .expect("set lock_timeout for schema cleanup");
+        sqlx::query(
+            "SELECT pg_terminate_backend(pid, 10000) FROM pg_stat_activity WHERE application_name = $1 AND pid <> pg_backend_pid()",
+        )
+        .bind(&self.schema)
+        .execute(&mut *conn)
+        .await
+        .expect("terminate per-run MCP schema backends");
+        sqlx::query(&format!("DROP SCHEMA IF EXISTS {} CASCADE", self.schema))
+            .execute(&mut *conn)
+            .await
+            .expect("drop per-run MCP schema");
+        self.cleaned = true;
+    }
 }
 
 impl Drop for SchemaGuard {
     fn drop(&mut self) {
+        if self.cleaned {
+            return;
+        }
         let database_url = self.database_url.clone();
         let schema = self.schema.clone();
-        let cleanup = std::thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new().spawn(move || {
+            let result = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("schema cleanup runtime")
-                .block_on(async move {
-                    let admin = PgPoolOptions::new()
-                        .max_connections(1)
-                        .connect(&database_url)
+                .map_err(|error| error.to_string())
+                .and_then(|runtime| {
+                    runtime.block_on(async move {
+                        tokio::time::timeout(Duration::from_secs(15), async move {
+                            let mut conn = PgConnection::connect(&database_url).await?;
+                            sqlx::query("SET lock_timeout = '5s'")
+                                .execute(&mut conn)
+                                .await?;
+                            sqlx::query(
+                                "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE application_name = $1 AND pid <> pg_backend_pid()",
+                            )
+                            .bind(&schema)
+                            .execute(&mut conn)
+                            .await?;
+                            sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+                                .execute(&mut conn)
+                                .await?;
+                            Ok::<(), sqlx::Error>(())
+                        })
                         .await
-                        .expect("connect for schema cleanup");
-                    sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
-                        .execute(&admin)
-                        .await
-                        .expect("drop per-run MCP schema");
+                        .map_err(|error| error.to_string())?
+                        .map_err(|error| error.to_string())
+                    })
                 });
+            let _ = tx.send(result);
         });
-        if cleanup.join().is_err() {
-            eprintln!("per-run MCP schema cleanup failed; drop peppy_mcp_e2e_* manually");
+        let result = match spawned {
+            Ok(_) => rx
+                .recv_timeout(Duration::from_secs(20))
+                .map_err(|error| error.to_string())
+                .and_then(|result| result),
+            Err(error) => Err(error.to_string()),
+        };
+        if let Err(error) = result {
+            eprintln!("per-run MCP schema cleanup failed; drop peppy_mcp_e2e_* manually: {error}");
         }
     }
 }
