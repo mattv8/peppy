@@ -10,6 +10,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -99,22 +100,52 @@ class LiveTypingHostTest {
     fun `throwing network unregister still notifies disabled and releases the shared client`() {
         val initial = LiveTypingHost.defaultClientStateForTest()
         assertEquals(0, initial.first)
+        val factory = Factory()
         val listener = Listener()
         val failure = RuntimeException("unregister failure")
         val host = LiveTypingHost.createForDefaultClientTest(
-            Factory()::create,
+            factory::create,
             Scheduler(),
             Executor(Runnable::run),
             registerNetwork = {},
             unregisterNetwork = { throw failure },
         )
         host.start(LiveTypingCredentials("https://example.test", "secret", local), listener)
+        val socket = factory.sockets.single()
+        val callback = factory.listeners.single()
+        callback.onMessage(socket, bootstrap(device(local)))
+        val challenge = Regex("\\\"challenge_id\\\":\\\"([^\\\"]+)\\\"").find(socket.sent.single())!!.groupValues[1]
+        callback.onMessage(socket, "{\"type\":\"membership_response\",\"version\":1,\"connection_id\":\"$connectionId\",\"challenge_id\":\"$challenge\",\"membership_version\":\"1\",\"roster\":[${device(local)}]}")
+        assertTrue(listener.enabledLatch.await(1, TimeUnit.SECONDS))
+        val publication = listener.enabled.single().publication
+        assertTrue(host.send("{}", publication))
         assertEquals(failure, runCatching { host.stop() }.exceptionOrNull())
         assertEquals(listOf(LiveTypingDisabledReason.STOPPED), listener.disabled)
-        assertFalse(host.send("{}", 0L))
+        assertFalse(host.send("{}", publication))
         assertEquals(0 to initial.second + 1, LiveTypingHost.defaultClientStateForTest())
         host.stop()
         assertEquals(listOf(LiveTypingDisabledReason.STOPPED), listener.disabled)
+        assertEquals(0 to initial.second + 1, LiveTypingHost.defaultClientStateForTest())
+    }
+
+    @Test
+    fun `failed connect preserves startup failure when cleanup unregister also throws`() {
+        val initial = LiveTypingHost.defaultClientStateForTest()
+        assertEquals(0, initial.first)
+        val startupFailure = RuntimeException("connect failure")
+        val cleanupFailure = RuntimeException("unregister failure")
+        val host = LiveTypingHost.createForDefaultClientTest(
+            { _, _ -> throw startupFailure },
+            Scheduler(),
+            Executor(Runnable::run),
+            registerNetwork = {},
+            unregisterNetwork = { throw cleanupFailure },
+        )
+        val thrown = runCatching {
+            host.start(LiveTypingCredentials("https://example.test", "secret", local), Listener())
+        }.exceptionOrNull()
+        assertSame(startupFailure, thrown)
+        assertEquals(listOf(cleanupFailure), startupFailure.suppressed.toList())
         assertEquals(0 to initial.second + 1, LiveTypingHost.defaultClientStateForTest())
     }
 

@@ -1,11 +1,18 @@
 package dev.peppy.mobile
 
 import android.content.Context
+import androidx.lifecycle.LiveData
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.Configuration
+import androidx.work.Operation
+import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.testing.SynchronousExecutor
 import androidx.work.testing.WorkManagerTestInitHelper
+import com.google.common.util.concurrent.SettableFuture
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Assert.assertEquals
@@ -237,6 +244,76 @@ class GatewayWorkTest {
             ),
             causes,
         )
+    }
+
+    @Test fun pendingPeriodicRegistrationDeduplicatesRetriesAsyncFailureAndIgnoresStaleFailure() {
+        val context = testContext()
+        val first = WorkManager.getInstance(context)
+        val enqueues = AtomicInteger()
+        val futures = java.util.concurrent.CopyOnWriteArrayList<SettableFuture<Operation.State.SUCCESS>>()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val registration = PeriodicWorkRegistration(
+            "pending-registration-test",
+            enqueue = { _, _, _, _ ->
+                if (enqueues.incrementAndGet() == 1) {
+                    entered.countDown()
+                    check(release.await(10, TimeUnit.SECONDS)) { "release timed out" }
+                }
+                val future = SettableFuture.create<Operation.State.SUCCESS>()
+                futures += future
+                fakeOperation(future)
+            },
+        ) { PeriodicWorkRequestBuilder<MmsCaptureWorker>(15, TimeUnit.MINUTES).build() }
+
+        // 1. A blocked in-flight enqueue dedupes a concurrent caller and a later caller while pending.
+        var blockedFailure: Throwable? = null
+        val blocked = Thread {
+            try { registration.ensure(first) } catch (t: Throwable) { blockedFailure = t }
+        }
+        blocked.start()
+        try {
+            assertTrue(entered.await(10, TimeUnit.SECONDS))
+            registration.ensure(first)
+            assertEquals(1, enqueues.get())
+        } finally {
+            release.countDown()
+            blocked.join(10_000)
+        }
+        assertFalse(blocked.isAlive)
+        assertNull(blockedFailure)
+        registration.ensure(first)
+        assertEquals(1, enqueues.get())
+
+        // 2. An async failure clears the claim so the next ensure re-registers.
+        futures[0].setException(IllegalStateException("async failure"))
+        registration.ensure(first)
+        assertEquals(2, enqueues.get())
+        val future2 = futures[1]
+
+        // 3. A stale failure from the replaced WorkManager must not clear the current claim.
+        WorkManagerTestInitHelper.initializeTestWorkManager(
+            context,
+            Configuration.Builder().setExecutor(SynchronousExecutor()).build(),
+        )
+        val second = WorkManager.getInstance(context)
+        assertNotSame(first, second)
+        registration.ensure(second)
+        assertEquals(3, enqueues.get())
+        future2.setException(IllegalStateException("late old failure"))
+        registration.ensure(second)
+        assertEquals(3, enqueues.get())
+
+        // 4. A successful async result keeps the registration deduplicated.
+        futures[2].set(Operation.SUCCESS)
+        registration.ensure(second)
+        assertEquals(3, enqueues.get())
+    }
+
+    private fun fakeOperation(future: SettableFuture<Operation.State.SUCCESS>): Operation = object : Operation {
+        private val state = object : LiveData<Operation.State>() {}
+        override fun getState(): LiveData<Operation.State> = state
+        override fun getResult(): com.google.common.util.concurrent.ListenableFuture<Operation.State.SUCCESS> = future
     }
 
     @After fun finishCoalescedPass() {

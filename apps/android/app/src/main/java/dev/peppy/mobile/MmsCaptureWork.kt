@@ -7,6 +7,7 @@ import androidx.work.Data
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
 import androidx.work.ListenableWorker
+import androidx.work.Operation
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.PeriodicWorkRequest
@@ -56,6 +57,10 @@ internal fun interface MmsCaptureRunner {
 
 internal class PeriodicWorkRegistration(
     private val workName: String,
+    // Sits before buildRequest so trailing-lambda callers still bind to buildRequest.
+    private val enqueue: (WorkManager, String, ExistingPeriodicWorkPolicy, PeriodicWorkRequest) -> Operation = {
+        workManager, name, policy, request -> workManager.enqueueUniquePeriodicWork(name, policy, request)
+    },
     private val buildRequest: () -> PeriodicWorkRequest,
 ) {
     private class Claim(val workManager: WorkManager)
@@ -67,19 +72,19 @@ internal class PeriodicWorkRegistration(
             if (current?.workManager === workManager) return
             Claim(workManager).also { current = it }
         }
-        val operation = try {
-            workManager.enqueueUniquePeriodicWork(workName, ExistingPeriodicWorkPolicy.KEEP, buildRequest())
+        try {
+            val operation = enqueue(workManager, workName, ExistingPeriodicWorkPolicy.KEEP, buildRequest())
+            operation.result.addListener({
+                try {
+                    operation.result.get()
+                } catch (_: Throwable) {
+                    synchronized(lock) { if (current === claim) current = null }
+                }
+            }, DIRECT_EXECUTOR)
         } catch (t: Throwable) {
             synchronized(lock) { if (current === claim) current = null }
             throw t
         }
-        operation.result.addListener({
-            try {
-                operation.result.get()
-            } catch (_: Throwable) {
-                synchronized(lock) { if (current === claim) current = null }
-            }
-        }, DIRECT_EXECUTOR)
     }
 
     private companion object {
