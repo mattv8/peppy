@@ -585,7 +585,7 @@ impl GoReceiveRecord {
                     media_type: attachment.mime,
                     display_name: attachment.name,
                     plaintext_bytes: attachment.size,
-                    too_large: attachment.too_large || attachment.size > 32 * 1024 * 1024,
+                    too_large: attachment.too_large,
                     media_ref: attachment.media_ref,
                 })
             })

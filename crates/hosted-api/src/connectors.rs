@@ -87,10 +87,32 @@ pub struct LoginStartResponse {
 }
 
 /// Values for the fields of a `user_input` step, keyed by field id.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LoginInputRequest {
     pub fields: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for LoginInputRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginInputRequest")
+            .field("fields", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn login_debug_redacts_secrets() {
+    let input = LoginInputRequest {
+        fields: [("password".into(), "secret-value".into())].into(),
+    };
+    assert!(!format!("{input:?}").contains("secret-value"));
+    let step = LoginStep::DisplayQr {
+        data: "secret-value".into(),
+        expires_at: "tomorrow".into(),
+    };
+    assert!(!format!("{step:?}").contains("secret-value"));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -115,7 +137,7 @@ pub struct LoginField {
 }
 
 /// One sign-in step. Codes and QR data are secrets: never log them.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 #[ts(tag = "type", rename_all = "snake_case")]
 pub enum LoginStep {
@@ -155,6 +177,43 @@ pub enum LoginStep {
     },
     /// Empty on purpose: any other key, such as `message`, is refused.
     Cancelled {},
+}
+
+impl std::fmt::Debug for LoginStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DisplayQr { expires_at, .. } => f
+                .debug_struct("DisplayQr")
+                .field("data", &"[REDACTED]")
+                .field("expires_at", expires_at)
+                .finish(),
+            Self::DisplayCode { expires_at, .. } => f
+                .debug_struct("DisplayCode")
+                .field("code", &"[REDACTED]")
+                .field("expires_at", expires_at)
+                .finish(),
+            Self::UserInput { .. } => f
+                .debug_struct("UserInput")
+                .field("fields", &"[REDACTED]")
+                .field("submit_label", &"[REDACTED]")
+                .finish(),
+            Self::Wait { message } => f.debug_struct("Wait").field("message", message).finish(),
+            Self::Complete {
+                account_id,
+                display_name,
+            } => f
+                .debug_struct("Complete")
+                .field("account_id", account_id)
+                .field("display_name", display_name)
+                .finish(),
+            Self::Failed { code, message } => f
+                .debug_struct("Failed")
+                .field("code", code)
+                .field("message", message)
+                .finish(),
+            Self::Cancelled {} => f.debug_struct("Cancelled").finish(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -353,13 +412,24 @@ pub struct ConnectorWorkerLoginStartResponse {
     pub login_id: Uuid,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectorWorkerLoginInputRequest {
     pub vault_id: Uuid,
     pub device_id: Uuid,
     pub login_id: Uuid,
     pub fields: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for ConnectorWorkerLoginInputRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectorWorkerLoginInputRequest")
+            .field("vault_id", &self.vault_id)
+            .field("device_id", &self.device_id)
+            .field("login_id", &self.login_id)
+            .field("fields", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

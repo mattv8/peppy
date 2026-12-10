@@ -45,27 +45,8 @@ impl BrowserCore {
     /// Production paths are serialized worker-owned MEMFS slots; tests use disposable directories.
     pub(super) fn store_plugin_archive(&self, args: Value) -> Result<Value, Failure> {
         let input: Input = serde_json::from_value(args).map_err(|_| invalid())?;
-        if input.sha256.len() != 64
-            || !input
-                .sha256
-                .bytes()
-                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-        {
-            return Err(invalid());
-        }
-        let mut digest = [0u8; 32];
-        let (pairs, _) = input.sha256.as_bytes().as_chunks::<2>();
-        for (i, pair) in pairs.iter().enumerate() {
-            let nibble = |value: u8| {
-                if value <= b'9' {
-                    value - b'0'
-                } else {
-                    value - b'a' + 10
-                }
-            };
-            digest[i] = nibble(pair[0]) * 16 + nibble(pair[1]);
-        }
-        let official = input.plugin_id == "pro.peppy.whatsapp";
+        let digest = crate::parse::hex_digest_32(&input.sha256)?;
+        let official = peppy_client_core::is_bundled_first_party_plugin(&input.plugin_id);
         let key_pem = publisher_key_for(official, input.signing.publisher_key.as_deref())?;
         let publisher = PublisherKey::from_pem(key_pem).map_err(|_| invalid())?;
         if publisher.fingerprint() != input.signing.signer

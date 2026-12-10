@@ -293,6 +293,7 @@ pub fn prepare_hosted_provisioning(
     client_kind: NativeHostedClientKind,
     device_name: String,
 ) -> Result<std::sync::Arc<NativeHostedProvisioning>, MobileBindingsError> {
+    let passphrase = Zeroizing::new(passphrase);
     let provisioning = hc::prepare(
         &origin,
         &account_id,
@@ -440,6 +441,7 @@ impl NativeHostedProvisioning {
     }
 
     pub fn passphrase_matches(&self, passphrase: String) -> Result<bool, MobileBindingsError> {
+        let passphrase = Zeroizing::new(passphrase);
         let inner = self.inner.lock().map_err(|_| MobileBindingsError::Crypto)?;
         inner.passphrase_matches(&passphrase).map_err(convert_error)
     }

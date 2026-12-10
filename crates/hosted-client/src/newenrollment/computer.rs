@@ -27,13 +27,29 @@ pub(super) enum ComputerFlow {
         confirm: Zeroizing<String>,
     },
     OwnerScanned {
-        qr: ComputerPairingQr,
+        qr: OwnerScannedQr,
         binding: ComputerRecipientBinding,
         transfer: TransferKeypair,
         server_nonce: Option<[u8; 32]>,
         owner_device_id: Uuid,
         approval: Option<Zeroizing<Vec<u8>>>,
     },
+}
+
+pub(super) struct OwnerScannedQr(ComputerPairingQr);
+
+impl std::ops::Deref for OwnerScannedQr {
+    type Target = ComputerPairingQr;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for OwnerScannedQr {
+    fn drop(&mut self) {
+        self.0.invitation_secret.zeroize();
+    }
 }
 
 /// Presentation-neutral local status. `awaiting_owner` includes a server 404,
@@ -212,7 +228,7 @@ impl EnrollmentClient {
         .map_err(|_| HostedClientError::Crypto)?;
         let claim_token =
             computer_enrollment_claim_token(secret).map_err(|_| HostedClientError::Crypto)?;
-        let device_signature = sign_device_proof(&self.device_secret_key()?, &context)
+        let device_signature = sign_device_proof(&*self.device_secret_key()?, &context)
             .map_err(|_| HostedClientError::Crypto)?;
         let admission_signature = handoff
             .sign_admission_context(&context)
@@ -242,7 +258,7 @@ impl EnrollmentClient {
         {
             return Err(HostedClientError::InvalidRequest);
         }
-        let qr: ComputerPairingQr = parse(&qr_json)?;
+        let qr = OwnerScannedQr(parse(&qr_json)?);
         if qr.version != COMPUTER_ENROLLMENT_VERSION
             || qr.purpose != COMPUTER_ENROLLMENT_PURPOSE
             || qr.origin != self.origin
@@ -255,7 +271,7 @@ impl EnrollmentClient {
         {
             return Err(HostedClientError::InvalidRequest);
         }
-        let secret = decode_b64_32(&qr.invitation_secret)?;
+        let secret = Zeroizing::new(decode_b64_32(&qr.invitation_secret)?);
         let transfer_public_key = decode_b64_32(&qr.recipient_transfer_public_key)?;
         let binding = computer_binding(&qr.recipient, transfer_public_key)?;
         if URL_SAFE_NO_PAD
@@ -356,7 +372,7 @@ impl EnrollmentClient {
             transfer_nonce: &encrypted.nonce,
             handoff_ciphertext_hash: &Sha256::digest(&encrypted.ciphertext).into(),
         };
-        let secret = decode_b64_32(&qr.invitation_secret)?;
+        let secret = Zeroizing::new(decode_b64_32(&qr.invitation_secret)?);
         let proof =
             computer_owner_proof(&secret, &proof_input).map_err(|_| HostedClientError::Crypto)?;
         let request = serde_json::to_string(&ApproveComputerEnrollmentRequest {
@@ -533,16 +549,10 @@ impl EnrollmentClient {
 
     /// Abandons every locally retained computer enrollment secret and pending handoff.
     pub fn cancel_computer_flow(&mut self) -> Result<(), HostedClientError> {
-        let mut flow = self
+        let _flow = self
             .computer
             .take()
             .ok_or(HostedClientError::InvalidRequest)?;
-        if let ComputerFlow::OwnerScanned { qr, approval, .. } = &mut flow {
-            qr.invitation_secret.zeroize();
-            if let Some(bytes) = approval {
-                bytes.zeroize();
-            }
-        }
         Ok(())
     }
 }

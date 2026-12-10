@@ -416,21 +416,17 @@ pub fn restore_for_identity(
     }
     let vault_id = canonical_non_nil_uuid(expected_vault_id.as_ref())?;
     let device_id = canonical_non_nil_uuid(expected_device_id.as_ref())?;
-    let account_id = checkpoint_account_id(&checkpoint_bytes)?;
-    let provisioning = restore_validated(&checkpoint_bytes, &origin, &account_id)?;
-    if provisioning.vault_id != vault_id || provisioning.device_id != device_id {
-        return invalid();
-    }
-    Ok(provisioning)
-}
-
-fn checkpoint_account_id(checkpoint_bytes: &[u8]) -> Result<String, HostedClientError> {
     if checkpoint_bytes.is_empty() || checkpoint_bytes.len() > MAX_CHECKPOINT {
         return invalid();
     }
     let value: Checkpoint =
-        serde_json::from_slice(checkpoint_bytes).map_err(|_| HostedClientError::InvalidRequest)?;
-    Ok(value.account_id.clone())
+        serde_json::from_slice(&checkpoint_bytes).map_err(|_| HostedClientError::InvalidRequest)?;
+    let account = uuid(&value.account_id)?;
+    let provisioning = restore_checkpoint(value, origin, account)?;
+    if provisioning.vault_id != vault_id || provisioning.device_id != device_id {
+        return invalid();
+    }
+    Ok(provisioning)
 }
 
 fn canonical_non_nil_uuid(value: &str) -> Result<Uuid, HostedClientError> {
@@ -451,8 +447,16 @@ fn restore_validated(
     }
     let origin = canonical_origin(expected_origin)?;
     let account = uuid(expected_account_id)?;
-    let mut value: Checkpoint =
+    let value: Checkpoint =
         serde_json::from_slice(checkpoint_bytes).map_err(|_| HostedClientError::InvalidRequest)?;
+    restore_checkpoint(value, origin, account)
+}
+
+fn restore_checkpoint(
+    mut value: Checkpoint,
+    origin: String,
+    account: Uuid,
+) -> Result<HostedProvisioning, HostedClientError> {
     if value.version != 2
         || value.origin != origin
         || value.account_id != account.to_string()
@@ -477,11 +481,13 @@ fn restore_validated(
     let operation_id = uuid(&value.operation_id)?;
     let vault_id = uuid(&value.vault_id)?;
     let device_id = uuid(&value.device_id)?;
-    let signing_seed: [u8; 32] = value
-        .signing_seed
-        .as_slice()
-        .try_into()
-        .map_err(|_| HostedClientError::InvalidRequest)?;
+    let signing_seed: Zeroizing<[u8; 32]> = Zeroizing::new(
+        value
+            .signing_seed
+            .as_slice()
+            .try_into()
+            .map_err(|_| HostedClientError::InvalidRequest)?,
+    );
     // Validate canonical UUID strings match parsed UUIDs (no nil UUIDs)
     if operation_id.to_string() != value.operation_id
         || vault_id.to_string() != value.vault_id
@@ -511,7 +517,7 @@ fn restore_validated(
         header: value.header.clone(),
         client_kind: value.client_kind,
         device_name: value.device_name.clone(),
-        signing_seed: Zeroizing::new(signing_seed),
+        signing_seed,
         admission_public_key: value.admission_public_key.clone(),
         grant: Mutex::new(value.grant.take().map(Zeroizing::new)),
     })

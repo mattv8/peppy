@@ -4,7 +4,7 @@
 //! presentation. These functions only build the relative request and turn a
 //! raw response into the shared notice decision.
 
-use crate::attachment_retention::{NativeAttachmentRetentionRequest, request_view};
+use crate::attachment_retention::{NativeAttachmentRetentionRequest, map_variants, request_view};
 use peppy_hosted_client::account_access::{
     self as codec, AccountAccessOutcome, AccountNotice, AccountNoticeKind, NoticeSeverity,
 };
@@ -82,10 +82,7 @@ pub fn is_account_policy_denial(status: u16, body: String) -> bool {
 fn notice_view(notice: AccountNotice) -> NativeAccountNotice {
     NativeAccountNotice {
         kind: native_kind(notice.kind),
-        severity: match notice.severity {
-            NoticeSeverity::Warning => NativeNoticeSeverity::Warning,
-            NoticeSeverity::Error => NativeNoticeSeverity::Error,
-        },
+        severity: native_severity(notice.severity),
         deadline: notice.deadline,
         manage_url: notice.manage_url,
         dismissible: notice.dismissible,
@@ -93,25 +90,22 @@ fn notice_view(notice: AccountNotice) -> NativeAccountNotice {
     }
 }
 
-fn native_kind(kind: AccountNoticeKind) -> NativeAccountNoticeKind {
-    match kind {
-        AccountNoticeKind::PaymentFailedGrace => NativeAccountNoticeKind::PaymentFailedGrace,
-        AccountNoticeKind::EndingScheduled => NativeAccountNoticeKind::EndingScheduled,
-        AccountNoticeKind::ReadOnlyPastDue => NativeAccountNoticeKind::ReadOnlyPastDue,
-        AccountNoticeKind::ReadOnlyCanceled => NativeAccountNoticeKind::ReadOnlyCanceled,
-        AccountNoticeKind::ReadOnlyIncomplete => NativeAccountNoticeKind::ReadOnlyIncomplete,
-        AccountNoticeKind::ReadOnlyNoSubscription => {
-            NativeAccountNoticeKind::ReadOnlyNoSubscription
-        }
-        AccountNoticeKind::ReadOnlyTesterIneligible => {
-            NativeAccountNoticeKind::ReadOnlyTesterIneligible
-        }
-        AccountNoticeKind::ReadOnlyAccountDeleting => {
-            NativeAccountNoticeKind::ReadOnlyAccountDeleting
-        }
-        AccountNoticeKind::ReadOnlyOther => NativeAccountNoticeKind::ReadOnlyOther,
-    }
-}
+map_variants!(native_kind(value: AccountNoticeKind) -> NativeAccountNoticeKind {
+    PaymentFailedGrace,
+    EndingScheduled,
+    ReadOnlyPastDue,
+    ReadOnlyCanceled,
+    ReadOnlyIncomplete,
+    ReadOnlyNoSubscription,
+    ReadOnlyTesterIneligible,
+    ReadOnlyAccountDeleting,
+    ReadOnlyOther,
+});
+
+map_variants!(native_severity(value: NoticeSeverity) -> NativeNoticeSeverity {
+    Warning,
+    Error,
+});
 
 #[cfg(test)]
 mod tests {

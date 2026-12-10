@@ -1,6 +1,6 @@
 //! Vault-bound tester administration v2 wire contracts.
 
-use crate::tester_admin::{LegacyTesterMapping, TesterStatus, valid_revision};
+use crate::tester_admin::{LegacyTesterMapping, TesterStatus, deserialize_revision as revision};
 use peppy_crypto::{EncryptedEnvelope, KeyProfile, VaultCheckHeader};
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
 use uuid::Uuid;
@@ -120,12 +120,6 @@ fn algorithm<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Er
     (value == ALGORITHM)
         .then_some(value)
         .ok_or_else(|| D::Error::custom("unsupported envelope algorithm"))
-}
-fn revision<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
-    let value = String::deserialize(deserializer)?;
-    valid_revision(&value)
-        .then_some(value)
-        .ok_or_else(|| D::Error::custom("invalid registry revision"))
 }
 fn encryption_version<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
     let value = u8::deserialize(deserializer)?;

@@ -436,14 +436,15 @@ impl BrowserCore {
             "_worker_enrollment_finish_owner" => {
                 let mut input: FinishAdmission =
                     serde_json::from_str(raw.get()).map_err(|_| invalid())?;
-                let passphrase = std::mem::take(&mut *input.passphrase.0);
+                let mut passphrase = Zeroizing::new(std::mem::take(&mut *input.passphrase.0));
                 let identity = self
                     .enrollment
                     .as_mut()
                     .ok_or_else(unavailable)?
-                    .finish_owner_admission(input.response_json, passphrase.clone())
+                    .finish_owner_admission(input.response_json, (*passphrase).clone())
                     .map_err(|_| invalid())?;
-                let result = self.install_enrollment_identity(identity, passphrase);
+                let result =
+                    self.install_enrollment_identity(identity, std::mem::take(&mut *passphrase));
                 if result.is_ok() {
                     self.enrollment = None;
                 }
@@ -452,14 +453,15 @@ impl BrowserCore {
             "_worker_enrollment_finish_manual" => {
                 let mut input: FinishAdmission =
                     serde_json::from_str(raw.get()).map_err(|_| invalid())?;
-                let passphrase = std::mem::take(&mut *input.passphrase.0);
+                let mut passphrase = Zeroizing::new(std::mem::take(&mut *input.passphrase.0));
                 let identity = self
                     .enrollment
                     .as_mut()
                     .ok_or_else(unavailable)?
-                    .finish_manual_admission(input.response_json, passphrase.clone())
+                    .finish_manual_admission(input.response_json, (*passphrase).clone())
                     .map_err(|_| invalid())?;
-                let result = self.install_enrollment_identity(identity, passphrase);
+                let result =
+                    self.install_enrollment_identity(identity, std::mem::take(&mut *passphrase));
                 if result.is_ok() {
                     self.enrollment = None;
                 }
@@ -728,10 +730,7 @@ impl BrowserCore {
 }
 
 fn empty_new_enrollment(raw: &RawValue) -> Result<(), Failure> {
-    match serde_json::from_str::<serde_json::Map<String, Value>>(raw.get()) {
-        Ok(value) if value.is_empty() => Ok(()),
-        _ => Err(invalid()),
-    }
+    crate::parse::empty_object_raw(raw)
 }
 
 #[cfg(test)]

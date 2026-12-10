@@ -1,4 +1,8 @@
 use super::*;
+use crate::parse::{
+    canonical_decimal, canonical_u64 as parse_u64, hex_digest_32 as hex_digest, json_result,
+    require_empty,
+};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use peppy_client_core::{
     Cursor, DraftPushOutcome, DraftReviewCandidate, DraftTerminalReasonCore, EnvelopeId,
@@ -25,14 +29,6 @@ fn draft_id(args: &Value) -> Result<DraftId, Failure> {
     required_string(args, "draftId")?
         .parse()
         .map_err(|_| invalid())
-}
-
-fn require_empty(args: Value) -> Result<(), Failure> {
-    if args.as_object().is_some_and(|value| value.is_empty()) {
-        Ok(())
-    } else {
-        Err(invalid())
-    }
 }
 
 fn draft_timestamp_ms(value: &str) -> Result<i64, Failure> {
@@ -953,24 +949,6 @@ fn parse_u32(value: &str) -> Result<u32, Failure> {
     canonical_decimal(value)?.parse().map_err(|_| invalid())
 }
 
-fn parse_u64(value: &str) -> Result<u64, Failure> {
-    canonical_decimal(value)?.parse().map_err(|_| invalid())
-}
-
-fn canonical_decimal(value: &str) -> Result<&str, Failure> {
-    if value.is_empty()
-        || (value.len() > 1 && value.starts_with('0'))
-        || !value.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return Err(invalid());
-    }
-    Ok(value)
-}
-
-fn json_result(value: String) -> Result<Value, Failure> {
-    serde_json::from_str(&value).map_err(|_| core(peppy_client_core::Error::Database))
-}
-
 fn ingest_result_view(result: IngestResult) -> Value {
     match result {
         IngestResult::Journaled => json!({"state": "journaled"}),
@@ -991,26 +969,6 @@ fn snapshot_progress_view(progress: SnapshotProgress) -> Value {
         "serverCompactionGeneration": progress.server_compaction_generation.map(|value| value.to_string(),),
         "manifest": progress.manifest,
     })
-}
-
-fn hex_digest(value: &str) -> Result<[u8; 32], Failure> {
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return Err(invalid());
-    }
-    let mut digest = [0; 32];
-    let (pairs, []) = value.as_bytes().as_chunks::<2>() else {
-        return Err(invalid());
-    };
-    for (index, pair) in pairs.iter().enumerate() {
-        let high = (pair[0] as char).to_digit(16).ok_or_else(invalid)?;
-        let low = (pair[1] as char).to_digit(16).ok_or_else(invalid)?;
-        digest[index] = ((high << 4) | low) as u8;
-    }
-    Ok(digest)
 }
 
 #[cfg(test)]

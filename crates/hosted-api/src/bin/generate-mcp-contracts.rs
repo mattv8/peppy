@@ -7,12 +7,10 @@ use peppy_hosted_api::mcp::{
 use std::{env, fs, path::Path};
 use ts_rs::TS;
 
+mod contract_export;
+
 fn exported_declaration<T: TS>() -> String {
-    let declaration = T::decl(&ts_rs::Config::new());
-    let declaration = declaration
-        .strip_prefix("type ")
-        .expect("ts-rs MCP declaration must begin with `type `");
-    format!("export type {declaration}")
+    contract_export::export_declaration(&T::decl(&ts_rs::Config::new()))
 }
 
 fn contracts() -> String {

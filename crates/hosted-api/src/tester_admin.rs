@@ -108,7 +108,9 @@ pub fn valid_revision(value: &str) -> bool {
         && value.parse::<i64>().is_ok()
 }
 
-fn deserialize_revision<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+pub(crate) fn deserialize_revision<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
     let value = String::deserialize(deserializer)?;
     if !valid_revision(&value) {
         return Err(D::Error::custom("invalid registry revision"));

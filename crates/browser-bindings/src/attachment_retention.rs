@@ -1,4 +1,5 @@
 use super::*;
+use crate::parse::deserialize_empty as require_empty;
 use peppy_desktop_api::{
     AttachmentRetentionAttachmentInput, AttachmentRetentionBeginInput,
     AttachmentRetentionCapabilityInput, AttachmentRetentionOperationsDto,
@@ -309,16 +310,6 @@ fn hosted_attachment_use_kind(
 fn parse_attachment_id(value: &str) -> Result<AttachmentId, Failure> {
     value.parse().map_err(|_| invalid())
 }
-
-fn require_empty(args: Value) -> Result<(), Failure> {
-    serde_json::from_value::<EmptyArgs>(args)
-        .map(|_| ())
-        .map_err(|_| invalid())
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EmptyArgs {}
 
 #[cfg(test)]
 mod tests {
