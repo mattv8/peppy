@@ -58,7 +58,7 @@ function MediaViewerShell({ state, close, retry }: { state: ViewerState; close: 
     (state === "error" ? retryRef.current ?? closeRef.current : closeRef.current)?.focus();
   }, [state]);
   const content = state === "loading"
-    ? <div data-lightbox-loading role="status"><Loader2 className="lightbox-spinner" size={28} aria-hidden="true" /><span className="visually-hidden">Loading media</span></div>
+    ? <div data-lightbox-loading role="status"><Loader2 className="lightbox-spinner" data-motion="live" size={28} aria-hidden="true" /><span className="visually-hidden">Loading media</span></div>
     : state === "error"
       ? <div data-lightbox-failure role="alert"><ImageOff size={28} aria-hidden="true" /><span>Couldn&apos;t open this media</span>{retry && <button ref={retryRef} id="lightbox-retry-btn" type="button" onClick={retry}><RotateCw size={14} aria-hidden="true" />Retry</button>}</div>
       : <p role="status">This media is no longer available.</p>;

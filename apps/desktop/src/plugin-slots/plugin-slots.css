@@ -139,8 +139,3 @@
 }
 
 .composer-plugin-actions-menu .message-actions-group-label { padding: 6px 8px 2px; }
-
-
-@media (prefers-reduced-motion: reduce) {
-  .message-action-spinner { animation: none; }
-}

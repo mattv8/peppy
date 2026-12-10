@@ -76,7 +76,7 @@ export function StartupScreen({ variant, progress, error }: StartupScreenProps) 
       <p id="startup-detail">{error.message}</p>
       <button id="startup-retry" className="primary-button" type="button" onClick={() => { screenRef.current?.focus(); error.onRetry(); }}>Try again</button>
     </div> : <div id="startup-content" className="startup-stack">
-      <Loader2 className="busy-indicator-icon startup-spinner" size={24} aria-hidden />
+      <Loader2 className="busy-indicator-icon startup-spinner" data-motion="live" size={24} aria-hidden />
       <p id="startup-title">{title}</p>
       {updating && update && update.total > 0 && <>
         <progress id="startup-progress" aria-labelledby="startup-title" value={update.completed} max={update.total} />
@@ -88,7 +88,7 @@ export function StartupScreen({ variant, progress, error }: StartupScreenProps) 
           <Check size={14} strokeWidth={1.75} aria-hidden />{labels[step.phase]}<span>{formatDuration(step.durationMs)}</span>
         </li>)}
         {!progress!.steps.some(step => step.phase === phase) && <li id={`startup-step-${phase}`} aria-current="step" className="startup-step-current">
-          <Loader2 size={14} strokeWidth={1.75} className="busy-indicator-icon" aria-hidden />{labels[phase]}<span>{formatDuration(Math.max(0, elapsed - completedDuration))}</span>
+          <Loader2 size={14} strokeWidth={1.75} className="busy-indicator-icon" data-motion="live" aria-hidden />{labels[phase]}<span>{formatDuration(Math.max(0, elapsed - completedDuration))}</span>
         </li>}
       </ul>}
     </div>}

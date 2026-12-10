@@ -200,7 +200,7 @@ export function MediaLightbox({ items: initialItems, initialAttachmentId, initia
       <span id="lightbox-position-label" className="visually-hidden" aria-live="polite">{positionLabel}</span>
       <span data-lightbox-counter aria-hidden="true">{index + 1} / {items.length}</span>
       <div data-lightbox-actions {...drag}>
-        <button id="lightbox-save-btn" type="button" aria-label={saveLabel} title={saveLabel} disabled={saving || savePending} aria-disabled={saving || savePending || undefined} aria-busy={saving || savePending || undefined} onClick={() => void save()}>{saving || savePending ? <Loader2 className="lightbox-spinner" size={18} aria-hidden="true" /> : <Download size={18} aria-hidden="true" />}</button>
+        <button id="lightbox-save-btn" type="button" aria-label={saveLabel} title={saveLabel} disabled={saving || savePending} aria-disabled={saving || savePending || undefined} aria-busy={saving || savePending || undefined} onClick={() => void save()}>{saving || savePending ? <Loader2 className="lightbox-spinner" data-motion="live" size={18} aria-hidden="true" /> : <Download size={18} aria-hidden="true" />}</button>
         {actions?.canShareLink && <button id="lightbox-link-btn" type="button" aria-label={linkLabel} title={linkLabel} onClick={() => actions.shareLink(item.attachment)}><Link size={18} aria-hidden="true" /></button>}
         {canCopyImage && <button id="lightbox-copy-btn" type="button" aria-label="Copy image" title="Copy image" onClick={() => actions.copyImage(item.attachment)}><Copy size={18} aria-hidden="true" /></button>}
         <button ref={closeButtonRef} id="lightbox-close-btn" type="button" aria-label="Close media viewer" title="Close" onClick={onDismiss}><X size={18} aria-hidden="true" /></button>
@@ -212,8 +212,8 @@ export function MediaLightbox({ items: initialItems, initialAttachmentId, initia
         {url && state === "ready-image" && <img src={url} alt={item.attachment.name || "Image"} />}
         {url && state === "ready-video" && <video controls preload="none" src={url} aria-label={item.attachment.name || "Video"} />}
         {url && state === "ready-audio" && <audio controls preload="none" src={url} aria-label={item.attachment.name || "Audio"} />}
-        {showPending && <>{imagePreviewUrl && <img className="lightbox-backdrop" src={imagePreviewUrl} alt="" aria-hidden="true" />}<div data-lightbox-pending data-has-backdrop={imagePreviewUrl ? true : undefined} role="status"><Loader2 className="lightbox-spinner" size={28} aria-hidden="true" /><span>Downloading from phone…</span>{stillWaiting && <small>Still waiting — make sure your phone is online.</small>}</div></>}
-        {showLoading && <div data-lightbox-loading><Loader2 className="lightbox-spinner" size={28} aria-label="Loading image" /></div>}
+        {showPending && <>{imagePreviewUrl && <img className="lightbox-backdrop" src={imagePreviewUrl} alt="" aria-hidden="true" />}<div data-lightbox-pending data-has-backdrop={imagePreviewUrl ? true : undefined} role="status"><Loader2 className="lightbox-spinner" data-motion="live" size={28} aria-hidden="true" /><span>Downloading from phone…</span>{stillWaiting && <small>Still waiting — make sure your phone is online.</small>}</div></>}
+        {showLoading && <div data-lightbox-loading><Loader2 className="lightbox-spinner" data-motion="live" size={28} aria-label="Loading image" /></div>}
         {failed && <div data-lightbox-failure><ImageOff size={28} aria-hidden="true" /><span>Couldn't load this image</span><button ref={retryButtonRef} id="lightbox-retry-btn" type="button" onClick={() => void request()}><RotateCw size={14} aria-hidden="true" />Retry</button></div>}
         {(state === "unsupported" || state === "preview-unavailable") && <p role="status">Preview unavailable. Save the original to view it in another app.</p>}
       </div>

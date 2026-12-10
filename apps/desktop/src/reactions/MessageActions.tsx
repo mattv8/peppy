@@ -199,7 +199,7 @@ export function MessageActions(props: MessageActionsProps) {
             aria-disabled={running && !busy ? true : undefined}
             onClick={() => void run(plugin, entry)}
           >
-            {busy ? <span className="message-action-spinner" aria-hidden /> : <Icon size={16} strokeWidth={1.75} aria-hidden />}
+            {busy ? <span className="message-action-spinner" data-motion="live" aria-hidden /> : <Icon size={16} strokeWidth={1.75} aria-hidden />}
             <span>{entry.title}</span>
           </button>;
         })}

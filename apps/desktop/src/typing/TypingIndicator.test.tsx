@@ -11,6 +11,7 @@ it("renders a direct typing bubble without a sender avatar", () => {
   expect(indicator).toHaveAttribute("aria-hidden", "true");
   expect(indicator).toHaveAttribute("data-typing-row");
   expect(indicator).toHaveAttribute("data-typing-scope", "direct");
+  expect(container.querySelector("#typing-indicator-dots")).toHaveAttribute("data-motion", "live");
   expect(container.querySelector("[data-sender-avatar]")).toBeNull();
   expect(container.querySelector("[data-typing-bubble]")).toHaveAttribute("data-peppy-tone");
   expect(container.querySelector("#typing-indicator-label")).toBeNull();

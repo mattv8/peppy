@@ -183,7 +183,7 @@
 #contacts-sort-menu [role="menuitemradio"]:focus-visible { background: var(--peppy-surface-hover); outline: none; }
 .contacts-sync-icon { animation: contacts-sync-spin 1s linear infinite; }
 @keyframes contacts-sync-spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .contacts-sync-icon { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .contacts-sync-icon { animation-duration: var(--peppy-motion-live-spin, 1600ms); } }
 
 #contacts-unsaved-changes,
 #contacts-notice,

@@ -70,7 +70,7 @@
 .connected-apps-inline > p { margin: 0; }
 .connected-apps-spinning { animation: connected-apps-spin 1s linear infinite; }
 @keyframes connected-apps-spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .connected-apps-spinning { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .connected-apps-spinning { animation-duration: var(--peppy-motion-live-spin, 1600ms); } }
 @media (pointer: coarse) {
   #settings-view .connected-network-header > button, #settings-view .connected-account-actions > button, #settings-view #connected-apps-help-open, #settings-view #connected-apps-refresh { min-height: 44px; }
 }

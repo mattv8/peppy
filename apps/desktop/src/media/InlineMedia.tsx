@@ -172,7 +172,7 @@ export function InlineMedia({ attachment, requestOriginal, checkOriginal, releas
   const isBusy = loading || pending;
   const buttonLabel = isBusy ? `Downloading ${mediaKind}: ${attachment.name || mediaKind}` : `Play ${mediaKind}: ${attachment.name || mediaKind}`;
   return <div data-inline-media data-media-kind={mediaKind} data-attachment-id={attachment.id}>
-    <button type="button" className={mediaKind === "video" ? "media-play-trigger" : "secondary-button"} data-media-play-trigger data-media-kind={mediaKind} data-attachment-id={attachment.id} aria-busy={isBusy || undefined} aria-label={buttonLabel} onClick={handlePlay}>{isBusy ? "Downloading…" : `Play ${mediaKind}`}</button>
+    <button type="button" className={mediaKind === "video" ? "media-play-trigger" : "secondary-button"} data-media-play-trigger data-media-kind={mediaKind} data-motion={mediaKind === "video" && isBusy ? "live" : undefined} data-attachment-id={attachment.id} aria-busy={isBusy || undefined} aria-label={buttonLabel} onClick={handlePlay}>{isBusy ? "Downloading…" : `Play ${mediaKind}`}</button>
     {mediaDuration && <span data-media-duration>{mediaDuration}</span>}
     {error && <p role="alert">{error}</p>}
     {removedWithLocalCopy && <p data-attachment-storage-local-copy role="status">{attachmentStorageRemovalText(true, peppyCopy).body}</p>}

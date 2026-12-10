@@ -1042,7 +1042,7 @@ function RcsAttachmentStatus({ attachment, visible }: { attachment: AttachmentVi
       : attachment.rcsSendStatus === "outcome_unknown" ? peppyCopy.rcs_media_state_unknown
         : attachment.rcsSendStatus === "send_failed" ? peppyCopy.rcs_media_state_send_failed
         : peppyCopy.rcs_media_state_not_sent;
-  const icon = attachment.rcsSendStatus === "sending" ? <Loader2 className="tile-action-spinner" size={12} aria-hidden />
+  const icon = attachment.rcsSendStatus === "sending" ? <Loader2 className="tile-action-spinner" data-motion="live" size={12} aria-hidden />
     : attachment.rcsSendStatus === "sent" ? <Check size={12} aria-hidden />
       : attachment.rcsSendStatus === "outcome_unknown" || attachment.rcsSendStatus === "send_failed" ? <TriangleAlert size={12} aria-hidden />
         : <X size={12} aria-hidden />;
@@ -1702,8 +1702,8 @@ function MessageList({
         <button id="history-go-latest-button" className="secondary-button" type="button" disabled={Boolean(detachedHistory.pendingLoad)} onClick={onGoToLatest}>Go to latest</button>
       </section>}
       {(historyLoading || historyError || hasOlderMessages || detachedHistory?.pendingLoad === "newer") && <div id="history-load-band" className="history-load-band" tabIndex={-1} data-history-state={historyLoading || detachedHistory?.pendingLoad === "newer" ? "loading" : historyError ? "error" : "idle"}>
-        {historyLoading && !historyError && <span id="history-load-indicator" className="history-load-indicator" role="status">Loading older messages…</span>}
-        {detachedHistory?.pendingLoad === "newer" && <span id="history-load-newer-indicator" className="history-load-indicator" role="status">Loading newer messages…</span>}
+        {historyLoading && !historyError && <span id="history-load-indicator" className="history-load-indicator" data-motion="live" role="status">Loading older messages…</span>}
+        {detachedHistory?.pendingLoad === "newer" && <span id="history-load-newer-indicator" className="history-load-indicator" data-motion="live" role="status">Loading newer messages…</span>}
         {historyError && <div id="history-load-error" className="history-load-error" role="alert">Couldn&apos;t load {historyErrorDirection} messages. <button id="history-retry-button" className="history-divider-action" type="button" aria-label={`Retry loading ${historyErrorDirection} messages`} disabled={historyLoading || Boolean(detachedHistory?.pendingLoad)} onClick={historyErrorDirection === "newer" ? (event) => onLoadNewer(event.currentTarget) : (event) => onLoadOlder(event.currentTarget)}>Retry</button></div>}
         {!historyLoading && !historyError && hasOlderMessages && <button id="history-load-button" className="history-divider-action" type="button" onClick={(event) => onLoadOlder(event.currentTarget)}>Load older messages</button>}
       </div>}
