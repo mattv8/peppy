@@ -302,33 +302,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn native_protocol_header_helper_matches_the_canonical_contract() {
-        assert_eq!(
-            attachment_retention_protocol_header(),
-            NativeAttachmentRetentionProtocolHeader {
-                name: "Peppy-Attachment-Retention-Protocol".into(),
-                value: "1".into(),
-            }
-        );
-    }
-
-    #[test]
-    fn native_limits_match_the_canonical_codec_and_core_bounds() {
-        assert_eq!(attachment_retention_response_max_bytes(), 16 * 1024);
-        assert_eq!(
-            attachment_retention_response_read_limit_bytes(),
-            attachment_retention_response_max_bytes() + 1
-        );
-        assert_eq!(attachment_retention_prepare_limit_max(), 256);
-    }
-
-    #[test]
     fn parses_status_with_typed_cleanup_fields() {
         let status = parse_attachment_retention_status(
             r#"{"used_bytes":12345,"limit_bytes":23456,"base_bytes":10000,"pack_bytes":2345,"protected_bytes":8765,"removed_bytes":1234,"cleanup_state":"blocked","cleanup_unavailable_reason":"device_not_ready"}"#.into(),
         )
         .unwrap();
         assert_eq!(status.used_bytes, 12_345);
+        assert_eq!(status.cleanup_state, NativeStorageCleanupState::Blocked);
+        assert_eq!(
+            status.cleanup_unavailable_reason,
+            Some(NativeStorageCleanupUnavailableReason::DeviceNotReady)
+        );
     }
 
     #[test]

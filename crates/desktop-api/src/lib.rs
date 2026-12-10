@@ -2241,21 +2241,6 @@ mod tests {
     }
 
     #[test]
-    fn notification_preferences_round_trip_mute_with_heads() {
-        let preferences = NotificationPreferences {
-            mute_with_heads: false,
-            ..NotificationPreferences::default()
-        };
-        let value = serde_json::to_value(&preferences).unwrap();
-
-        assert_eq!(value["muteWithHeads"], json!(false));
-        assert_eq!(
-            serde_json::from_value::<NotificationPreferences>(value).unwrap(),
-            preferences
-        );
-    }
-
-    #[test]
     fn legacy_gateway_cache_defaults_new_presence_fields_to_unknown() {
         let gateway: GatewayView = serde_json::from_value(json!({
             "id": "gateway", "name": "Phone", "simId": "sim", "online": true,

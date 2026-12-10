@@ -417,10 +417,10 @@ mod tests {
         MessagePayload, MessageRecord, OutgoingMms, SourceSequence, VaultId,
     };
 
-    fn client() -> Client {
+    fn client() -> (tempfile::TempDir, Client) {
         let directory = tempfile::TempDir::new().unwrap();
-        let path = directory.keep().join("rcs-view.db");
-        Client::open(
+        let path = directory.path().join("rcs-view.db");
+        let client = Client::open(
             ClientConfig {
                 database_path: path,
                 vault_id: peppy_client_core::VaultId::new(),
@@ -428,7 +428,8 @@ mod tests {
             },
             DatabaseKey::new(&[7; 32]).unwrap(),
         )
-        .unwrap()
+        .unwrap();
+        (directory, client)
     }
 
     #[test]
@@ -465,7 +466,7 @@ mod tests {
 
     #[test]
     fn incoming_history_without_cancellation_remains_a_valid_view() {
-        let client = client();
+        let (_directory, client) = client();
         let mut message = rcs_message(None);
         message.payload.direction = Direction::Incoming;
 
@@ -476,7 +477,7 @@ mod tests {
 
     #[test]
     fn reaction_facts_survive_the_rcs_projection() {
-        let client = client();
+        let (_directory, client) = client();
         let mut message = rcs_message(None);
         message.reactions = vec![peppy_client_core::MessageReaction {
             emoji: "👍".into(),
@@ -543,7 +544,7 @@ mod tests {
 
     #[test]
     fn rcs_without_a_status_row_preserves_m2_send_state() {
-        let client = client();
+        let (_directory, client) = client();
         for (state, expected) in [
             (
                 peppy_client_core::SendState::QueuedLocal,
@@ -621,7 +622,7 @@ mod tests {
 
     #[test]
     fn a_sent_again_link_is_top_level_while_the_original_is_in_recovery() {
-        let client = client();
+        let (_directory, client) = client();
         let (message, copy) = sent_again_sms(peppy_client_core::SendState::FailedBeforeSubmission);
 
         let view = message_view(&client, &message, vec![], &HashSet::new()).unwrap();
@@ -637,7 +638,7 @@ mod tests {
 
     #[test]
     fn a_sent_again_link_outlives_the_recovery_state() {
-        let client = client();
+        let (_directory, client) = client();
         for state in [
             peppy_client_core::SendState::SubmittedToOs,
             peppy_client_core::SendState::Sent,
@@ -656,7 +657,7 @@ mod tests {
 
     #[test]
     fn a_message_displayed_as_rcs_has_no_sent_again_link() {
-        let client = client();
+        let (_directory, client) = client();
         let mut message = rcs_message(Some(peppy_client_core::SendState::Delivered));
         message.sent_again_message_id = Some(peppy_client_core::MessageId::new());
 
@@ -674,7 +675,8 @@ mod tests {
 
     #[test]
     fn outgoing_mms_without_rcs_media_status_stays_mms() {
-        let view = message_view(&client(), &mms_message(), vec![], &HashSet::new()).unwrap();
+        let (_directory, client) = client();
+        let view = message_view(&client, &mms_message(), vec![], &HashSet::new()).unwrap();
 
         assert_eq!(view.transport, Some(MessageTransport::Mms));
         assert!(!view.rcs_reported);

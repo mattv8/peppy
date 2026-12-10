@@ -118,53 +118,6 @@ fn queue_sms(client: &Client, device: DeviceId, body: &str) -> (ConversationId, 
     (conversation, queued.message_id)
 }
 
-#[test]
-fn an_sms_stranded_on_a_removed_phone_is_copied_to_a_second_phone_once() {
-    let fixture = fixture();
-    let removed = DeviceId::new();
-    let second = DeviceId::new();
-    let (conversation, original) = queue_sms(&fixture.client, removed, "stranded");
-    let roster = revoked(&[removed]);
-    let phones = [phone(second, GatewayAvailability::Connected, false)];
-
-    let copy = compose::send_again(
-        &fixture.client,
-        &copy_input(original, second),
-        Some(&phones),
-        &roster,
-    )
-    .ok()
-    .unwrap();
-
-    let copied = fixture
-        .client
-        .message_by_id(MessageId::from_str(&copy.message_id).unwrap())
-        .unwrap()
-        .unwrap();
-    assert_eq!(copied.payload.body, "stranded");
-    assert_eq!(copied.payload.transport, Transport::Sms);
-    assert_eq!(copied.payload.record.conversation_id, conversation);
-    assert_eq!(copied.target_gateway_id, Some(second));
-    let original_view = fixture.client.message_by_id(original).unwrap().unwrap();
-    let recovery = send_recovery_view(&fixture.client, &original_view, &roster)
-        .unwrap()
-        .unwrap();
-    assert!(!recovery.can_send_again);
-    assert_eq!(
-        recovery.sent_again.map(|copy| copy.message_id),
-        Some(copy.message_id.clone())
-    );
-    assert_eq!(
-        expect_error(compose::send_again(
-            &fixture.client,
-            &copy_input(original, second),
-            Some(&phones),
-            &roster,
-        )),
-        "already-sent-again"
-    );
-}
-
 /// The sending device's half of the flow: the original is offered a copy once its phone is
 /// removed, the copy goes to a second phone, and the original then shows the copy and no button.
 /// Other devices see the copy as an ordinary message (R16); they are not covered here.
@@ -211,6 +164,16 @@ fn the_sending_device_offers_one_copy_after_its_phone_is_removed() {
     assert_eq!(copies.len(), 1);
     assert_eq!(copies[0].target_gateway_id, Some(second));
     assert_eq!(copies[0].payload.body, "flow");
+    assert_eq!(copies[0].payload.transport, Transport::Sms);
+    assert_eq!(
+        expect_error(compose::send_again(
+            &fixture.client,
+            &copy_input(original, second),
+            Some(&phones),
+            &roster,
+        )),
+        "already-sent-again"
+    );
 }
 
 #[test]

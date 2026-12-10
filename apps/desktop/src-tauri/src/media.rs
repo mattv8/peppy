@@ -48,9 +48,7 @@ pub fn reencode_public(bytes: &[u8]) -> BridgeResult<PublicImage> {
 
 #[cfg(test)]
 pub mod tests {
-    use super::*;
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
-    use image::{codecs::jpeg::JpegEncoder, DynamicImage, ImageFormat};
+    use image::{DynamicImage, ImageFormat};
     use std::io::Cursor;
 
     pub fn sample_png(width: u32, height: u32) -> Vec<u8> {
@@ -64,92 +62,11 @@ pub mod tests {
         bytes
     }
 
-    fn jpeg_with_exif() -> Vec<u8> {
-        let mut jpeg = Vec::new();
-        DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
-            40,
-            30,
-            image::Rgb([200, 10, 10]),
-        ))
-        .write_with_encoder(JpegEncoder::new_with_quality(&mut jpeg, 90))
-        .unwrap();
-        let payload = b"Exif\0\0GPS-SECRET-LOCATION-MARKER";
-        let mut segment = vec![0xff, 0xe1];
-        segment.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
-        segment.extend_from_slice(payload);
-        let mut out = jpeg[..2].to_vec();
-        out.extend_from_slice(&segment);
-        out.extend_from_slice(&jpeg[2..]);
-        out
-    }
-
-    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-        haystack
-            .windows(needle.len())
-            .any(|window| window == needle)
-    }
-
     #[test]
-    fn public_copy_is_reencoded_without_source_metadata() {
-        let source = jpeg_with_exif();
-        assert!(contains(&source, b"GPS-SECRET"));
-        assert!(preview_data_url(&source).is_some());
-        let public = reencode_public(&source).unwrap();
-        assert_eq!(public.extension, "jpg");
-        assert!(!contains(&public.bytes, b"GPS-SECRET"));
-        assert!(!contains(&public.bytes, b"Exif"));
-        assert_eq!(
-            image::guess_format(&public.bytes).unwrap(),
-            ImageFormat::Jpeg
-        );
-
-        let png = reencode_public(&sample_png(3000, 20)).unwrap();
-        assert_eq!(png.extension, "png");
-        let decoded = image::load_from_memory(&png.bytes).unwrap();
-        assert_eq!(decoded.width(), 2048);
-    }
-
-    #[test]
-    fn non_raster_and_oversized_inputs_are_refused() {
-        assert_eq!(
-            reencode_public(
-                b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>"
-            )
+    fn svg_public_copy_reports_unsupported() {
+        let error = super::reencode_public(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>")
             .err()
-            .unwrap()
-            .code,
-            "public-copy-unsupported"
-        );
-        assert!(reencode_public(b"<html><body>x</body></html>").is_err());
-        assert!(preview_data_url(b"%PDF-1.7 not an image").is_none());
-        assert!(preview_data_url(&sample_png(8193, 2)).is_none());
-    }
-
-    #[test]
-    fn avatars_are_bounded_jpeg_data_urls() {
-        let url = avatar_data_url(&sample_png(256, 256), 128, 16 * 1024).unwrap();
-        let encoded = url.strip_prefix("data:image/jpeg;base64,").unwrap();
-        let bytes = STANDARD.decode(encoded).unwrap();
-        assert!(bytes.len() <= 16 * 1024);
-        let decoded = image::load_from_memory(&bytes).unwrap();
-        assert_eq!((decoded.width(), decoded.height()), (128, 128));
-        assert!(avatar_data_url(b"<svg/>", 128, 16 * 1024).is_none());
-    }
-
-    #[test]
-    fn previews_are_png_data_urls_and_names_are_sanitized() {
-        let preview = preview_data_url(&sample_png(900, 600)).unwrap();
-        assert!(preview.starts_with("data:image/png;base64,"));
-        let decoded = image::load_from_memory(
-            &STANDARD
-                .decode(&preview["data:image/png;base64,".len()..])
-                .unwrap(),
-        )
-        .unwrap();
-        assert!(decoded.width() <= 320 && decoded.height() <= 320);
-        assert_eq!(sniff_media_type(&sample_png(2, 2)), "image/png");
-        assert_eq!(sniff_media_type(b"<svg"), "application/octet-stream");
-        assert_eq!(public_name("../My Photo (1).HEIC", "jpg"), "MyPhoto1.jpg");
-        assert_eq!(public_name("???", "png"), "image.png");
+            .unwrap();
+        assert_eq!(error.code, "public-copy-unsupported");
     }
 }

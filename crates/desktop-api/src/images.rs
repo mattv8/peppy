@@ -199,6 +199,78 @@ mod tests {
     use super::*;
     use image::{Rgba, RgbaImage};
 
+    fn sample_png(width: u32, height: u32) -> Vec<u8> {
+        let image = DynamicImage::ImageRgba8(RgbaImage::from_fn(width, height, |x, y| {
+            Rgba([(x % 255) as u8, (y % 255) as u8, 90, 255])
+        }));
+        let mut bytes = Vec::new();
+        image.write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png).unwrap();
+        bytes
+    }
+
+    fn jpeg_with_exif() -> Vec<u8> {
+        let mut jpeg = Vec::new();
+        DynamicImage::ImageRgb8(image::RgbImage::from_pixel(40, 30, image::Rgb([200, 10, 10])))
+            .write_with_encoder(JpegEncoder::new_with_quality(&mut jpeg, 90))
+            .unwrap();
+        let payload = b"Exif\0\0GPS-SECRET-LOCATION-MARKER";
+        let mut segment = vec![0xff, 0xe1];
+        segment.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+        segment.extend_from_slice(payload);
+        let mut out = jpeg[..2].to_vec();
+        out.extend_from_slice(&segment);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    #[test]
+    fn public_copy_is_reencoded_without_source_metadata() {
+        let source = jpeg_with_exif();
+        assert!(source.windows(b"GPS-SECRET".len()).any(|w| w == b"GPS-SECRET"));
+        assert!(preview_data_url(&source).is_some());
+        let public = reencode_public(&source).unwrap();
+        assert_eq!(public.extension, "jpg");
+        assert!(!public.bytes.windows(b"GPS-SECRET".len()).any(|w| w == b"GPS-SECRET"));
+        assert!(!public.bytes.windows(b"Exif".len()).any(|w| w == b"Exif"));
+        assert_eq!(image::guess_format(&public.bytes).unwrap(), ImageFormat::Jpeg);
+        let png = reencode_public(&sample_png(3000, 20)).unwrap();
+        assert_eq!(png.extension, "png");
+        assert_eq!(image::load_from_memory(&png.bytes).unwrap().width(), 2048);
+    }
+
+    #[test]
+    fn non_raster_and_oversized_inputs_are_refused() {
+        assert!(matches!(
+            reencode_public(b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>"),
+            Err(SharedImageError::Unsupported)
+        ));
+        assert!(reencode_public(b"<html><body>x</body></html>").is_err());
+        assert!(preview_data_url(b"%PDF-1.7 not an image").is_none());
+        assert!(preview_data_url(&sample_png(8193, 2)).is_none());
+    }
+
+    #[test]
+    fn avatars_are_bounded_jpeg_data_urls() {
+        let url = avatar_data_url(&sample_png(256, 256), 128, 16 * 1024).unwrap();
+        let bytes = STANDARD.decode(url.strip_prefix("data:image/jpeg;base64,").unwrap()).unwrap();
+        assert!(bytes.len() <= 16 * 1024);
+        let decoded = image::load_from_memory(&bytes).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (128, 128));
+        assert!(avatar_data_url(b"<svg/>", 128, 16 * 1024).is_none());
+    }
+
+    #[test]
+    fn previews_are_png_data_urls_and_names_are_sanitized() {
+        let preview = preview_data_url(&sample_png(900, 600)).unwrap();
+        let encoded = preview.strip_prefix("data:image/png;base64,").unwrap();
+        let decoded = image::load_from_memory(&STANDARD.decode(encoded).unwrap()).unwrap();
+        assert!(decoded.width() <= 320 && decoded.height() <= 320);
+        assert_eq!(sniff_media_type(&sample_png(2, 2)), "image/png");
+        assert_eq!(sniff_media_type(b"<svg"), "application/octet-stream");
+        assert_eq!(public_name("../My Photo (1).HEIC", "jpg"), "MyPhoto1.jpg");
+        assert_eq!(public_name("???", "png"), "image.png");
+    }
+
     fn transparent_non_square_png() -> Vec<u8> {
         let image = RgbaImage::from_pixel(160, 96, Rgba([12, 34, 56, 0]));
         let mut bytes = Vec::new();

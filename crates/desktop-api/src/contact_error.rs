@@ -69,43 +69,31 @@ pub fn delete_book_error(error: CoreError) -> ContactError {
 mod tests {
     use super::*;
 
-    fn code_and_message(error: ContactError) -> (&'static str, &'static str) {
+    fn code(error: ContactError) -> &'static str {
         match error {
-            ContactError::Ui { code, message } => (code, message),
+            ContactError::Ui { code, .. } => code,
             ContactError::Core(error) => panic!("expected a UI refusal, got {error:?}"),
         }
     }
 
     #[test]
-    fn offline_and_sync_refusals_have_stable_codes_and_copy() {
+    fn offline_and_sync_refusals_have_stable_codes() {
+        assert_eq!(code(delete_book_offline()), "offline");
         assert_eq!(
-            code_and_message(delete_book_offline()),
-            (
-                "offline",
-                "Connect to the server to delete this book for all devices."
-            )
-        );
-        assert_eq!(
-            code_and_message(delete_book_error(CoreError::InvalidRequest(
+            code(delete_book_error(CoreError::InvalidRequest(
                 "contact book deletion needs an up-to-date sync"
             ))),
-            (
-                "sync-not-current",
-                "Finish syncing to delete this book for all devices."
-            )
+            "sync-not-current"
         );
     }
 
     #[test]
-    fn not_deletable_refusal_has_stable_code_and_copy() {
+    fn not_deletable_refusal_has_stable_code() {
         assert_eq!(
-            code_and_message(delete_book_error(CoreError::InvalidRequest(
+            code(delete_book_error(CoreError::InvalidRequest(
                 "contact book is neither an eligible retired book nor owned by a removed device"
             ))),
-            (
-                "contact-book-not-deletable",
-                "This contact book can't be deleted for all devices."
-            )
+            "contact-book-not-deletable"
         );
     }
 

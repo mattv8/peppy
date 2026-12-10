@@ -81,6 +81,7 @@ mod tests {
     #[test]
     fn generated_status_numbers_match_json_transport() {
         let declarations = contracts();
+        assert_eq!(declarations, include_str!("../../../../packages/generated/src/attachment-retention.ts"));
         assert!(declarations.contains("usedBytes: number"));
         assert!(
             declarations

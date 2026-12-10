@@ -2104,9 +2104,51 @@ mod tests {
     #[test]
     fn apply_pending_reports_superseded_rows_for_the_scheduler() {
         let mut fixture = open_core();
+        let vault = peppy_client_core::VaultId::new();
+        let client = Client::open(
+            ClientConfig {
+                database_path: fixture._root.path().join("superseded.db"),
+                vault_id: vault,
+                device_id: peppy_client_core::DeviceId::new(),
+            },
+            DatabaseKey::new(&[7; 32]).unwrap(),
+        )
+        .unwrap();
+        let profile = KeyProfile::new(vault.0, 1).unwrap();
+        let header = create_vault_check_header(
+            &derive_root_key("passphrase", &profile).unwrap(),
+            profile.clone(),
+        )
+        .unwrap();
+        client.unlock(&profile, &header, "passphrase").unwrap();
+        client.set_server_compaction_state(true, true).unwrap();
+        client
+            .set_app_muted(
+                &peppy_client_core::DeviceId::new().to_string(),
+                "pkg",
+                "App",
+                true,
+            )
+            .unwrap();
+        let envelope = client
+            .pending_outbox()
+            .unwrap()
+            .into_iter()
+            .find(|envelope| envelope.compaction.is_some())
+            .unwrap();
+        client
+            .ingest(&envelope, peppy_client_core::Cursor(1))
+            .unwrap();
+        let db = rusqlite::Connection::open(fixture._root.path().join("superseded.db")).unwrap();
+        db.execute_batch(
+            "PRAGMA key = \"x'0707070707070707070707070707070707070707070707070707070707070707'\";
+             UPDATE journal SET status='pending',reason=NULL WHERE cursor=1;
+             INSERT INTO projection_generations(generation,high_water,state) VALUES(1,1,'promoted');",
+        ).unwrap();
+        fixture.core.client = Some(client);
         let result = response(&mut fixture.core, "apply_pending", json!({"limit": 10}));
         assert_eq!(result["ok"], true, "{result}");
-        assert_eq!(result["value"]["superseded"], 0, "{result}");
+        assert_eq!(result["value"]["superseded"], 1, "{result}");
     }
 
     #[test]

@@ -485,6 +485,31 @@ fn candidate_snapshot(google_conversation_id: &str, recipient: &str) -> String {
 }
 
 #[test]
+fn gmlink_candidate_snapshot_classifies_the_golden_target() {
+    let golden: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../packages/contracts/fixtures/gmlink-replies/candidate-snapshot.json"
+    )))
+    .unwrap();
+    let fixture = carrier_fixture_with_google_conversation_id_and_peer(
+        "synthetic-conversation",
+        "+12025550102",
+    );
+    assert_eq!(
+        gateway_classify_rcs_target(
+            fixture.gateway.clone(),
+            fixture.conversation_id.to_string(),
+            "+12025550102".into(),
+            golden["snapshot"].to_string(),
+            1_000,
+        )
+        .unwrap(),
+        // The fixture's participant facts omit required identifiers, so it is not proof.
+        NativeRcsTargetDecision::Unknown
+    );
+}
+
+#[test]
 fn factory_facts_and_begin_use_the_real_stored_mapping_and_core_projection() {
     let fixture = fixture();
     let expected_facts = with_client(&fixture.gateway.client, |core| {
@@ -1205,92 +1230,48 @@ fn target_verdict_exports_fixed_reasons_without_content() {
     assert!(absent.reasons.is_empty());
 }
 
-// Test-only access to the SQLCipher already linked by core. The bindings crate
-// intentionally has no direct rusqlite dependency; keep this read-only inspector
-// here rather than adding a production/test API or changing the dependency surface.
 mod persisted {
-    use std::ffi::{CStr, CString, c_char, c_int, c_void};
+    use rusqlite::OpenFlags;
     use std::path::Path;
-    use std::ptr;
 
-    unsafe extern "C" {
-        fn sqlite3_open_v2(
-            path: *const c_char,
-            db: *mut *mut c_void,
-            flags: c_int,
-            vfs: *const c_char,
-        ) -> c_int;
-        fn sqlite3_get_table(
-            db: *mut c_void,
-            sql: *const c_char,
-            result: *mut *mut *mut c_char,
-            rows: *mut c_int,
-            columns: *mut c_int,
-            error: *mut *mut c_char,
-        ) -> c_int;
-        fn sqlite3_free_table(result: *mut *mut c_char);
-        fn sqlite3_close(db: *mut c_void) -> c_int;
-    }
-
-    pub struct Connection(*mut c_void);
+    pub struct Connection(rusqlite::Connection);
 
     impl Connection {
         pub fn open(path: &Path) -> Self {
-            let path = CString::new(path.to_str().unwrap()).unwrap();
-            let mut db = ptr::null_mut();
-            // SAFETY: valid NUL-terminated path and writable output pointer; flags=READONLY.
-            let code = unsafe { sqlite3_open_v2(path.as_ptr(), &mut db, 1, ptr::null()) };
-            let connection = Self(db);
-            assert_eq!(code, 0, "open read-only fixture database");
+            let connection = Self(
+                rusqlite::Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .unwrap(),
+            );
             // Match core's raw-key syntax, not SQLCipher passphrase derivation.
-            connection.query(&format!("PRAGMA key = \"x'{}'\"", "07".repeat(32)));
+            connection
+                .0
+                .execute_batch(&format!("PRAGMA key = \"x'{}'\"", "07".repeat(32)))
+                .unwrap();
             connection
         }
 
         pub fn query(&self, sql: &str) -> Vec<Vec<Option<String>>> {
-            let sql = CString::new(sql).unwrap();
-            let mut result = ptr::null_mut();
-            let mut rows = 0;
-            let mut columns = 0;
-            // SAFETY: live database, valid SQL, and writable outputs. No error allocation requested.
-            let code = unsafe {
-                sqlite3_get_table(
-                    self.0,
-                    sql.as_ptr(),
-                    &mut result,
-                    &mut rows,
-                    &mut columns,
-                    ptr::null_mut(),
-                )
-            };
-            assert_eq!(code, 0, "fixture query: {sql:?}");
-            // sqlite3_get_table owns a rectangular array, preceded by one header row.
-            // Copy every value before freeing that array; SQL NULL is a null pointer.
-            let values = (0..rows as usize)
-                .map(|row| {
-                    (0..columns as usize)
+            let mut statement = self.0.prepare(sql).unwrap();
+            let columns = statement.column_count();
+            statement
+                .query_map([], |row| {
+                    (0..columns)
                         .map(|column| {
-                            // SAFETY: row/column are within the successful get_table result.
-                            let value =
-                                unsafe { *result.add((row + 1) * columns as usize + column) };
-                            if value.is_null() {
-                                None
-                            } else {
-                                // SAFETY: SQLite supplies a NUL-terminated string for each non-NULL cell.
-                                Some(
-                                    unsafe { CStr::from_ptr(value) }
-                                        .to_str()
-                                        .unwrap()
-                                        .to_owned(),
-                                )
-                            }
+                            use rusqlite::types::ValueRef;
+                            Ok(match row.get_ref(column)? {
+                                ValueRef::Null => None,
+                                ValueRef::Integer(value) => Some(value.to_string()),
+                                ValueRef::Real(value) => Some(value.to_string()),
+                                ValueRef::Text(value) | ValueRef::Blob(value) => {
+                                    Some(std::str::from_utf8(value).unwrap().to_owned())
+                                }
+                            })
                         })
                         .collect()
                 })
-                .collect();
-            // SAFETY: result was allocated by the successful sqlite3_get_table call above.
-            unsafe { sqlite3_free_table(result) };
-            values
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
         }
 
         pub fn send_rows(&self) -> Vec<Vec<Vec<Option<String>>>> {
@@ -1313,13 +1294,6 @@ mod persisted {
                 self.query(&format!("SELECT {columns} FROM {table} ORDER BY rowid"))
             })
             .collect()
-        }
-    }
-
-    impl Drop for Connection {
-        fn drop(&mut self) {
-            // SAFETY: this helper uniquely owns the connection; get_table leaves no statements.
-            unsafe { sqlite3_close(self.0) };
         }
     }
 }

@@ -781,7 +781,7 @@ mod tests {
         core
     }
 
-    fn browser_computer_completion_fixture() -> (BrowserCore, String, PathBuf) {
+    fn browser_computer_completion_fixture() -> (BrowserCore, String, tempfile::TempDir) {
         let vault_id = Uuid::new_v4();
         let owner_device_id = Uuid::new_v4();
         let profile = KeyProfile::new(vault_id, 3).unwrap();
@@ -817,12 +817,10 @@ mod tests {
             )
             .unwrap();
 
-        let owner_directory =
-            std::env::temp_dir().join(format!("peppy-browser-owner-computer-{}", Uuid::new_v4()));
-        std::fs::create_dir(&owner_directory).unwrap();
+        let owner_directory = tempfile::tempdir().unwrap();
         let owner_client = Client::open(
             ClientConfig {
-                database_path: owner_directory.join("owner.db"),
+                database_path: owner_directory.path().join("owner.db"),
                 vault_id: VaultId(vault_id),
                 device_id: DeviceId(owner_device_id),
             },
@@ -871,10 +869,8 @@ mod tests {
             },
         };
 
-        let browser_root =
-            std::env::temp_dir().join(format!("peppy-browser-computer-retry-{}", Uuid::new_v4()));
-        std::fs::create_dir(&browser_root).unwrap();
-        let mut core = BrowserCore::new(browser_root.clone());
+        let browser_root = tempfile::tempdir().unwrap();
+        let mut core = BrowserCore::new(browser_root.path().to_path_buf());
         value(&dispatch(
             &mut core,
             "_worker_initialize",
@@ -905,7 +901,7 @@ mod tests {
     #[test]
     fn computer_finish_retries_same_completion_after_real_open_failure() {
         let (mut core, complete_json, root) = browser_computer_completion_fixture();
-        let existing_directory = root.join("client.db");
+        let existing_directory = root.path().join("client.db");
         std::fs::create_dir(&existing_directory).unwrap();
         let marker = existing_directory.join("user-data");
         std::fs::write(&marker, b"preserve me").unwrap();
@@ -927,6 +923,7 @@ mod tests {
             dispatch(&mut core, "_worker_checkpoint_identity", "{}")["ok"],
             true
         );
+        drop(core);
     }
 
     #[cfg(unix)]
@@ -935,9 +932,9 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let (mut core, complete_json, root) = browser_computer_completion_fixture();
-        let external = root.join("external-user.db");
+        let external = root.path().join("external-user.db");
         std::fs::write(&external, b"existing user database").unwrap();
-        let database_link = root.join("client.db");
+        let database_link = root.path().join("client.db");
         symlink(&external, &database_link).unwrap();
         let args = json!({"completeJson": complete_json}).to_string();
 
@@ -955,12 +952,13 @@ mod tests {
         let second = dispatch(&mut core, "_worker_enrollment_finish_computer", &args);
         assert_eq!(second["ok"], true, "{second}");
         assert_eq!(std::fs::read(&external).unwrap(), b"existing user database");
+        drop(core);
     }
 
     #[test]
     fn computer_finish_cleans_only_database_files_created_by_partial_open() {
         let (mut core, complete_json, root) = browser_computer_completion_fixture();
-        let media_blocker = root.join("client.db.media");
+        let media_blocker = root.path().join("client.db.media");
         std::fs::write(&media_blocker, b"external blocker").unwrap();
         let args = json!({"completeJson": complete_json}).to_string();
 
@@ -968,7 +966,7 @@ mod tests {
         assert_eq!(first["ok"], false);
         assert!(core.prepared_enrollment_identity.is_some());
         assert!(
-            !root.join("client.db").exists(),
+            !root.path().join("client.db").exists(),
             "a database created by the failed open must be removed for retry"
         );
         assert_eq!(std::fs::read(&media_blocker).unwrap(), b"external blocker");
@@ -976,6 +974,7 @@ mod tests {
         std::fs::remove_file(media_blocker).unwrap();
         let second = dispatch(&mut core, "_worker_enrollment_finish_computer", &args);
         assert_eq!(second["ok"], true, "{second}");
+        drop(core);
     }
 
     #[test]
