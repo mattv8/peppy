@@ -105,11 +105,7 @@ impl EnrollmentContext {
 pub fn sas_matches(expected: &str, provided: &str) -> bool {
     expected.len() == 6
         && provided.len() == 6
-        && expected
-            .bytes()
-            .zip(provided.bytes())
-            .fold(0u8, |difference, (left, right)| difference | (left ^ right))
-            == 0
+        && libsodium_rs::utils::memcmp(expected.as_bytes(), provided.as_bytes())
 }
 
 /// Immutable, recipient-supplied values authenticated with the QR-only invitation secret.
@@ -129,6 +125,16 @@ pub fn phone_claim_authenticator(
     invitation_secret: &[u8; 32],
     input: &PhoneClaimMacInput<'_>,
 ) -> Result<[u8; 32], CryptoError> {
+    Ok(phone_claim_mac(invitation_secret, input)?
+        .finalize()
+        .into_bytes()
+        .into())
+}
+
+fn phone_claim_mac(
+    invitation_secret: &[u8; 32],
+    input: &PhoneClaimMacInput<'_>,
+) -> Result<Hmac<Sha256>, CryptoError> {
     let origin = input.canonical_origin.as_bytes();
     if origin.is_empty()
         || origin.len() > MAX_CANONICAL_ORIGIN_BYTES
@@ -149,7 +155,7 @@ pub fn phone_claim_authenticator(
     mac.update(input.credential_digest);
     update_framed_mac(&mut mac, input.client_kind.as_bytes())?;
     update_framed_mac(&mut mac, input.device_name.as_bytes())?;
-    Ok(mac.finalize().into_bytes().into())
+    Ok(mac)
 }
 
 pub fn verify_phone_claim_authenticator(
@@ -157,8 +163,9 @@ pub fn verify_phone_claim_authenticator(
     input: &PhoneClaimMacInput<'_>,
     authenticator: &[u8; 32],
 ) -> Result<bool, CryptoError> {
-    let expected = phone_claim_authenticator(invitation_secret, input)?;
-    Ok(constant_time_equal(&expected, authenticator))
+    Ok(phone_claim_mac(invitation_secret, input)?
+        .verify_slice(authenticator)
+        .is_ok())
 }
 
 pub struct AdmissionKeypair(crypto_sign::KeyPair);
@@ -425,7 +432,7 @@ fn encode_package(package: &HandoffRootPackage) -> Result<Zeroizing<Vec<u8>>, Cr
     ));
     out.push(HANDOFF_VERSION);
     out.extend_from_slice(&package.root.0);
-    encode_profile(&mut out, &package.profile);
+    crate::vault_identity::encode_profile(&package.profile, &mut out);
     out.extend_from_slice(&package.header.check.nonce);
     framed(&mut out, &package.header.check.ciphertext)?;
     if out.len() > HANDOFF_MAX_BYTES {
@@ -468,7 +475,10 @@ fn decode_package(bytes: &[u8]) -> Result<HandoffRootPackage, CryptoError> {
         return Err(CryptoError::InvalidEnrollment);
     }
     let root = RootKey::from_bytes(&bytes[1..33])?;
-    let (profile, at) = decode_profile(bytes, 33)?;
+    let mut at = 33;
+    let profile = crate::vault_identity::decode_profile(bytes, &mut at)
+        .map_err(|_| CryptoError::InvalidEnrollment)?;
+    profile.validate()?;
     let nonce: [u8; 24] = bytes
         .get(at..at + 24)
         .ok_or(CryptoError::InvalidEnrollment)?
@@ -490,61 +500,17 @@ fn decode_package(bytes: &[u8]) -> Result<HandoffRootPackage, CryptoError> {
         },
     )
 }
-fn encode_profile(out: &mut Vec<u8>, profile: &KeyProfile) {
-    out.extend_from_slice(&profile.crypto_suite.to_be_bytes());
-    out.extend_from_slice(&profile.salt);
-    out.extend_from_slice(profile.vault_id.as_bytes());
-    out.extend_from_slice(&profile.key_epoch.to_be_bytes());
-}
-fn decode_profile(bytes: &[u8], at: usize) -> Result<(KeyProfile, usize), CryptoError> {
-    let end = at.checked_add(38).ok_or(CryptoError::InvalidEnrollment)?;
-    let fields = bytes.get(at..end).ok_or(CryptoError::InvalidEnrollment)?;
-    let crypto_suite = u16::from_be_bytes(
-        fields[..2]
-            .try_into()
-            .map_err(|_| CryptoError::InvalidEnrollment)?,
-    );
-    let salt = fields[2..18]
-        .try_into()
-        .map_err(|_| CryptoError::InvalidEnrollment)?;
-    let vault_id = Uuid::from_bytes(
-        fields[18..34]
-            .try_into()
-            .map_err(|_| CryptoError::InvalidEnrollment)?,
-    );
-    let key_epoch = u32::from_be_bytes(
-        fields[34..38]
-            .try_into()
-            .map_err(|_| CryptoError::InvalidEnrollment)?,
-    );
-    let profile = KeyProfile {
-        crypto_suite,
-        salt,
-        vault_id,
-        key_epoch,
-    };
-    profile.validate()?;
-    Ok((profile, end))
-}
-fn framed(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), CryptoError> {
+pub(crate) fn framed(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), CryptoError> {
     let len = u32::try_from(bytes.len()).map_err(|_| CryptoError::InvalidEnrollment)?;
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(bytes);
     Ok(())
 }
-fn update_framed_mac(mac: &mut Hmac<Sha256>, bytes: &[u8]) -> Result<(), CryptoError> {
+pub(crate) fn update_framed_mac(mac: &mut Hmac<Sha256>, bytes: &[u8]) -> Result<(), CryptoError> {
     let length = u32::try_from(bytes.len()).map_err(|_| CryptoError::InvalidEnrollment)?;
     mac.update(&length.to_be_bytes());
     mac.update(bytes);
     Ok(())
-}
-fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .fold(0u8, |difference, (l, r)| difference | (l ^ r))
-            == 0
 }
 fn split_framed(bytes: &[u8]) -> Result<(&[u8], &[u8]), CryptoError> {
     let (first, end) = read_framed(bytes, 0)?;

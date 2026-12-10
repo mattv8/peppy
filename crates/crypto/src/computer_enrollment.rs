@@ -1,5 +1,6 @@
 //! Purpose-separated computer QR enrollment proofs.
 
+use crate::enrollment::{framed, update_framed_mac};
 use crate::{
     CryptoError,
     enrollment::{EnrollmentContext, EnrollmentRole, TRANSFER_NONCE_BYTES},
@@ -159,18 +160,6 @@ fn framed_text(out: &mut Vec<u8>, value: &str) -> Result<(), CryptoError> {
         return Err(CryptoError::InvalidEnrollment);
     }
     framed(out, value.as_bytes())
-}
-fn framed(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), CryptoError> {
-    let length = u32::try_from(bytes.len()).map_err(|_| CryptoError::InvalidEnrollment)?;
-    out.extend_from_slice(&length.to_be_bytes());
-    out.extend_from_slice(bytes);
-    Ok(())
-}
-fn update_framed_mac(mac: &mut Hmac<Sha256>, bytes: &[u8]) -> Result<(), CryptoError> {
-    let length = u32::try_from(bytes.len()).map_err(|_| CryptoError::InvalidEnrollment)?;
-    mac.update(&length.to_be_bytes());
-    mac.update(bytes);
-    Ok(())
 }
 #[cfg(test)]
 mod tests {

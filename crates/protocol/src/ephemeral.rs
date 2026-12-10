@@ -160,30 +160,38 @@ impl<'de> Deserialize<'de> for EphemeralSignalV2 {
 
 impl EphemeralSignalV2 {
     pub fn validate(&self) -> Result<(), EphemeralSignalError> {
+        self.validated_fields().map(|_| ())
+    }
+
+    fn validated_fields(&self) -> Result<([u8; 16], u64, u64, u64), EphemeralSignalError> {
         if self.protocol_version != EPHEMERAL_V2_PROTOCOL_VERSION {
             return Err(EphemeralSignalError::UnsupportedVersion);
         }
         if self.key_epoch == 0 {
             return Err(EphemeralSignalError::InvalidKeyEpoch);
         }
-        parse_session_id(&self.session_id)?;
+        let session_id = parse_session_id(&self.session_id)?;
         let sent = parse_decimal(&self.sent_at_ms)?;
         let expires = parse_decimal(&self.expires_at_ms)?;
-        if parse_decimal(&self.sequence)? == 0 {
+        let sequence = parse_decimal(&self.sequence)?;
+        if sequence == 0 {
             return Err(EphemeralSignalError::InvalidSequence);
         }
         if expires <= sent || !(1..=MAX_EPHEMERAL_TTL_MS).contains(&(expires - sent)) {
             return Err(EphemeralSignalError::InvalidTtl);
         }
+        if self.ciphertext_b64.len() > self.kind.ciphertext_limit().div_ceil(3) * 4 {
+            return Err(EphemeralSignalError::CiphertextTooLarge);
+        }
         let ciphertext = decode_standard(&self.ciphertext_b64)?;
         if ciphertext.is_empty() || ciphertext.len() > self.kind.ciphertext_limit() {
             return Err(EphemeralSignalError::CiphertextTooLarge);
         }
-        Ok(())
+        Ok((session_id, sent, expires, sequence))
     }
 
     pub fn aad_bytes(&self, vault_id: VaultId) -> Result<Vec<u8>, EphemeralSignalError> {
-        self.validate()?;
+        let (session_id, sent, expires, sequence) = self.validated_fields()?;
         let mut aad = Vec::with_capacity(
             AAD_V2_DOMAIN_SEPARATOR.len()
                 + 16
@@ -202,10 +210,10 @@ impl EphemeralSignalV2 {
         aad.extend_from_slice(self.kind.as_str().as_bytes());
         aad.extend_from_slice(self.sender_device_id.0.as_bytes());
         aad.extend_from_slice(&self.key_epoch.to_be_bytes());
-        aad.extend_from_slice(&parse_session_id(&self.session_id)?);
-        aad.extend_from_slice(&parse_decimal(&self.sent_at_ms)?.to_be_bytes());
-        aad.extend_from_slice(&parse_decimal(&self.expires_at_ms)?.to_be_bytes());
-        aad.extend_from_slice(&parse_decimal(&self.sequence)?.to_be_bytes());
+        aad.extend_from_slice(&session_id);
+        aad.extend_from_slice(&sent.to_be_bytes());
+        aad.extend_from_slice(&expires.to_be_bytes());
+        aad.extend_from_slice(&sequence.to_be_bytes());
         Ok(aad)
     }
 }
@@ -495,7 +503,12 @@ fn parse_uuid(value: &str) -> Result<uuid::Uuid, EphemeralSignalError> {
 }
 
 fn parse_device_id(value: &str) -> Result<DeviceId, EphemeralSignalError> {
-    Ok(DeviceId(parse_uuid(value)?))
+    parse_canonical_device_id(value).ok_or(EphemeralSignalError::InvalidCanonicalEncoding)
+}
+
+pub(crate) fn parse_canonical_device_id(value: &str) -> Option<DeviceId> {
+    let device_id = value.parse::<DeviceId>().ok()?;
+    (device_id.to_string() == value).then_some(device_id)
 }
 
 #[derive(Default)]
@@ -553,7 +566,7 @@ pub struct TypingPlaintextV2 {
     pub state: TypingStateV2,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gateway_device_id: Option<DeviceId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub participant: Option<String>,
 }
 
@@ -757,6 +770,10 @@ impl JsonSchema for SessionAckPlaintextV2 {
 
 impl EphemeralSignalV1 {
     pub fn validate(&self) -> Result<(), EphemeralSignalError> {
+        self.validated_fields().map(|_| ())
+    }
+
+    fn validated_fields(&self) -> Result<(u64, u64, u64), EphemeralSignalError> {
         if self.protocol_version != EPHEMERAL_PROTOCOL_VERSION {
             return Err(EphemeralSignalError::UnsupportedVersion);
         }
@@ -768,21 +785,22 @@ impl EphemeralSignalV1 {
         }
         let sent_at_ms = parse_decimal(&self.sent_at_ms)?;
         let expires_at_ms = parse_decimal(&self.expires_at_ms)?;
-        parse_decimal(&self.sequence)?;
-        if !(1..=MAX_EPHEMERAL_TTL_MS).contains(&expires_at_ms.saturating_sub(sent_at_ms))
-            || expires_at_ms <= sent_at_ms
-        {
+        let sequence = parse_decimal(&self.sequence)?;
+        if !(1..=MAX_EPHEMERAL_TTL_MS).contains(&expires_at_ms.saturating_sub(sent_at_ms)) {
             return Err(EphemeralSignalError::InvalidTtl);
+        }
+        if self.ciphertext_b64.len() > MAX_EPHEMERAL_CIPHERTEXT_BYTES.div_ceil(3) * 4 {
+            return Err(EphemeralSignalError::CiphertextTooLarge);
         }
         let ciphertext = decode_standard(&self.ciphertext_b64)?;
         if ciphertext.is_empty() || ciphertext.len() > MAX_EPHEMERAL_CIPHERTEXT_BYTES {
             return Err(EphemeralSignalError::CiphertextTooLarge);
         }
-        Ok(())
+        Ok((sent_at_ms, expires_at_ms, sequence))
     }
 
     pub fn aad_bytes(&self, vault_id: VaultId) -> Result<Vec<u8>, EphemeralSignalError> {
-        self.validate()?;
+        let (sent_at_ms, expires_at_ms, sequence) = self.validated_fields()?;
         let mut aad = Vec::with_capacity(AAD_DOMAIN_SEPARATOR.len() + 16 + 2 + 1 + 6 + 16 + 4 + 24);
         aad.extend_from_slice(AAD_DOMAIN_SEPARATOR);
         aad.extend_from_slice(vault_id.0.as_bytes());
@@ -791,21 +809,23 @@ impl EphemeralSignalV1 {
         aad.extend_from_slice(self.kind.as_bytes());
         aad.extend_from_slice(self.sender_device_id.0.as_bytes());
         aad.extend_from_slice(&self.key_epoch.to_be_bytes());
-        aad.extend_from_slice(&parse_decimal(&self.sent_at_ms)?.to_be_bytes());
-        aad.extend_from_slice(&parse_decimal(&self.expires_at_ms)?.to_be_bytes());
-        aad.extend_from_slice(&parse_decimal(&self.sequence)?.to_be_bytes());
+        aad.extend_from_slice(&sent_at_ms.to_be_bytes());
+        aad.extend_from_slice(&expires_at_ms.to_be_bytes());
+        aad.extend_from_slice(&sequence.to_be_bytes());
         Ok(aad)
     }
 }
 
 fn parse_decimal(value: &str) -> Result<u64, EphemeralSignalError> {
+    parse_canonical_u64(value).ok_or(EphemeralSignalError::InvalidDecimal)
+}
+
+pub(crate) fn parse_canonical_u64(value: &str) -> Option<u64> {
     if value.is_empty()
         || !value.bytes().all(|byte| byte.is_ascii_digit())
         || (value.len() > 1 && value.starts_with('0'))
     {
-        return Err(EphemeralSignalError::InvalidDecimal);
+        return None;
     }
-    value
-        .parse()
-        .map_err(|_| EphemeralSignalError::InvalidDecimal)
+    value.parse().ok()
 }

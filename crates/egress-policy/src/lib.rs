@@ -228,17 +228,14 @@ fn is_blocked_for_resolution(ip: IpAddr, permit_loopback: bool) -> bool {
 }
 
 fn blocked_v4(ip: Ipv4Addr, permit_loopback: bool) -> bool {
-    let [a, b, c, d] = ip.octets();
-    let always_blocked = (!permit_loopback && a == 127)
-        || (a == 0 && b == 0 && c == 0 && d == 0)
+    let [a, b, c, _] = ip.octets();
+    (!permit_loopback && a == 127)
         || (224..=239).contains(&a)
         || (a == 169 && b == 254)
         || (a == 192 && b == 0 && c == 2)
         || (a == 192 && b == 0 && c == 0)
         || (a == 198 && b == 51 && c == 100)
         || (a == 203 && b == 0 && c == 113)
-        || (a == 255 && b == 255 && c == 255 && d == 255);
-    always_blocked
         || a == 10
         || (a == 172 && (16..=31).contains(&b))
         || (a == 192 && b == 168)

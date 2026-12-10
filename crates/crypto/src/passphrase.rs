@@ -19,13 +19,13 @@ fn denylist() -> &'static BTreeSet<&'static str> {
 }
 
 fn word_at(index: usize) -> &'static str {
-    include_str!("../assets/eff_large_wordlist.txt")
-        .lines()
-        .nth(index)
-        .expect("maintained EFF word list")
-        .split_once('\t')
-        .expect("EFF word list format")
-        .1
+    static WORDS: OnceLock<Vec<&'static str>> = OnceLock::new();
+    WORDS.get_or_init(|| {
+        include_str!("../assets/eff_large_wordlist.txt")
+            .lines()
+            .map(|line| line.split_once('\t').expect("EFF word list format").1)
+            .collect()
+    })[index]
 }
 
 fn random_word_index() -> usize {
@@ -88,12 +88,7 @@ pub fn passphrase_acceptable(passphrase: &str) -> bool {
     }) {
         return false;
     }
-    lowered.windows(2).all(|pair| pair[0] != pair[1])
-        && lowered
-            .iter()
-            .collect::<std::collections::BTreeSet<_>>()
-            .len()
-            == lowered.len()
+    lowered.iter().collect::<BTreeSet<_>>().len() == lowered.len()
 }
 
 #[cfg(test)]

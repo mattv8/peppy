@@ -8,7 +8,7 @@ use peppy_crypto::{
     verify_vault_check_header,
 };
 use peppy_hosted_api::tester_admin_v2::{ALGORITHM, CiphertextV2, VERSION, VaultBindingV2};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -24,18 +24,23 @@ const AAD_PREFIX: &[u8] = b"peppy-tester-vault-v2\0";
 
 struct Session {
     binding: VaultBindingV2,
+    fingerprint_bytes: [u8; 32],
     key: Box<PurposeKey>,
     beta_keypair: BetaSeatKeypair,
 }
 impl Drop for Session {
     fn drop(&mut self) {
         self.binding.profile_fingerprint.zeroize();
+        self.fingerprint_bytes.zeroize();
     }
 }
 #[derive(Default)]
 pub struct TesterCryptoWorker {
     sessions: HashMap<Uuid, Session>,
 }
+
+/// Serialized `value` JSON of a successful command, or a complete failure envelope.
+type Reply = Result<Zeroizing<String>, String>;
 
 #[derive(Deserialize)]
 struct Request<'a> {
@@ -100,6 +105,11 @@ struct Failure {
     code: &'static str,
     message: &'static str,
 }
+/// Borrowed so that decrypted text is serialized without an intermediate `Value` copy.
+#[derive(Serialize)]
+struct PlaintextValue<'a> {
+    plaintext: &'a str,
+}
 struct SecretString(Zeroizing<String>);
 impl<'de> Deserialize<'de> for SecretString {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -115,15 +125,28 @@ impl SecretString {
 fn failure(code: &'static str, message: &'static str) -> String {
     json!({"ok":false,"error":Failure { code, message }}).to_string()
 }
+fn parse_args<T: DeserializeOwned>(
+    args: Option<&serde_json::value::RawValue>,
+) -> Result<T, String> {
+    serde_json::from_str(
+        args.ok_or_else(|| failure("invalid-request", "The request is invalid."))?
+            .get(),
+    )
+    .map_err(|_| failure("invalid-request", "The request is invalid."))
+}
+fn value_reply(value: Value) -> Zeroizing<String> {
+    Zeroizing::new(value.to_string())
+}
+fn plaintext_reply(plaintext: &str) -> Zeroizing<String> {
+    Zeroizing::new(
+        serde_json::to_string(&PlaintextValue { plaintext }).expect("plaintext serializes"),
+    )
+}
 fn crypto_failure(error: CryptoError) -> String {
     match error {
         CryptoError::AuthenticationFailed => failure(
             "authentication-failed",
             "The encrypted tester entry does not match this vault context.",
-        ),
-        CryptoError::SurroundingWhitespace | CryptoError::InvalidProfile => failure(
-            "unlock-failed",
-            "The vault phrase did not unlock this vault.",
         ),
         _ => failure(
             "unlock-failed",
@@ -134,14 +157,22 @@ fn crypto_failure(error: CryptoError) -> String {
 
 impl TesterCryptoWorker {
     pub fn dispatch(&mut self, input: &str) -> String {
-        if input.len() > MAX_REQUEST_BYTES {
-            return failure("invalid-request", "The request is invalid.");
+        let mut output = self.dispatch_zeroizing(input);
+        std::mem::take(&mut *output)
+    }
+    fn dispatch_zeroizing(&mut self, input: &str) -> Zeroizing<String> {
+        match self.respond(input) {
+            Ok(value) => Zeroizing::new(format!(r#"{{"ok":true,"value":{}}}"#, value.as_str())),
+            Err(error) => Zeroizing::new(error),
         }
-        let request: Request<'_> = match serde_json::from_str(input) {
-            Ok(value) => value,
-            Err(_) => return failure("invalid-request", "The request is invalid."),
-        };
-        let value = match request.command.as_str() {
+    }
+    fn respond(&mut self, input: &str) -> Reply {
+        if input.len() > MAX_REQUEST_BYTES {
+            return Err(failure("invalid-request", "The request is invalid."));
+        }
+        let request: Request<'_> = serde_json::from_str(input)
+            .map_err(|_| failure("invalid-request", "The request is invalid."))?;
+        match request.command.as_str() {
             "unlock" => self.unlock(request.args),
             "encrypt" => self.encrypt(request.args),
             "decrypt" => self.decrypt(request.args),
@@ -150,18 +181,10 @@ impl TesterCryptoWorker {
             "betaReseal" => self.beta_reseal(request.args),
             "close" => self.close(request.args),
             _ => Err(failure("invalid-request", "The request is invalid.")),
-        };
-        match value {
-            Ok(value) => json!({"ok":true,"value":value}).to_string(),
-            Err(error) => error,
         }
     }
-    fn unlock(&mut self, args: Option<&serde_json::value::RawValue>) -> Result<Value, String> {
-        let request: UnlockRequest = serde_json::from_str(
-            args.ok_or_else(|| failure("invalid-request", "The request is invalid."))?
-                .get(),
-        )
-        .map_err(|_| failure("invalid-request", "The request is invalid."))?;
+    fn unlock(&mut self, args: Option<&serde_json::value::RawValue>) -> Reply {
+        let request: UnlockRequest = parse_args(args)?;
         let profile: peppy_crypto::KeyProfile = request.binding.profile.clone().into();
         let header: peppy_crypto::VaultCheckHeader = request.vault_check_header.into();
         if request.binding.vault_id != profile.vault_id
@@ -189,6 +212,7 @@ impl TesterCryptoWorker {
                 "Close an existing vault session before unlocking another.",
             ));
         }
+        let fingerprint_bytes = profile_fingerprint_bytes(&profile).map_err(crypto_failure)?;
         let key = Box::new(
             derive_purpose_key(&root, &profile, KeyPurpose::TesterRegistry)
                 .map_err(crypto_failure)?,
@@ -202,18 +226,15 @@ impl TesterCryptoWorker {
             handle,
             Session {
                 binding: request.binding,
+                fingerprint_bytes,
                 key,
                 beta_keypair,
             },
         );
-        Ok(json!({"handle":handle}))
+        Ok(value_reply(json!({"handle":handle})))
     }
-    fn encrypt(&self, args: Option<&serde_json::value::RawValue>) -> Result<Value, String> {
-        let request: EncryptRequest = serde_json::from_str(
-            args.ok_or_else(|| failure("invalid-request", "The request is invalid."))?
-                .get(),
-        )
-        .map_err(|_| failure("invalid-request", "The request is invalid."))?;
+    fn encrypt(&self, args: Option<&serde_json::value::RawValue>) -> Reply {
+        let request: EncryptRequest = parse_args(args)?;
         let session = self
             .sessions
             .get(&request.handle)
@@ -225,22 +246,21 @@ impl TesterCryptoWorker {
             &session.key,
             &aad(
                 &session.binding,
+                &session.fingerprint_bytes,
                 request.registry_id,
                 request.entry_id,
                 request.key_id,
-            )?,
+            ),
             request.plaintext.as_str().as_bytes(),
         )
         .map_err(crypto_failure)?;
-        Ok(serde_json::to_value(ciphertext(request.key_id, envelope))
-            .expect("ciphertext serializes"))
+        Ok(value_reply(
+            serde_json::to_value(ciphertext(request.key_id, envelope))
+                .expect("ciphertext serializes"),
+        ))
     }
-    fn decrypt(&self, args: Option<&serde_json::value::RawValue>) -> Result<Value, String> {
-        let request: DecryptRequest = serde_json::from_str(
-            args.ok_or_else(|| failure("invalid-request", "The request is invalid."))?
-                .get(),
-        )
-        .map_err(|_| failure("invalid-request", "The request is invalid."))?;
+    fn decrypt(&self, args: Option<&serde_json::value::RawValue>) -> Reply {
+        let request: DecryptRequest = parse_args(args)?;
         if request.ciphertext.key_id != request.key_id {
             return Err(failure(
                 "authentication-failed",
@@ -251,54 +271,47 @@ impl TesterCryptoWorker {
             .sessions
             .get(&request.handle)
             .ok_or_else(|| failure("locked", "Unlock the vault before decrypting testers."))?;
-        let plaintext = decrypt(
-            &session.key,
-            &aad(
-                &session.binding,
-                request.registry_id,
-                request.entry_id,
-                request.key_id,
-            )?,
-            &envelope(&request.ciphertext)?,
-        )
-        .map_err(crypto_failure)?;
-        let plaintext = String::from_utf8(plaintext).map_err(|_| {
+        let plaintext = Zeroizing::new(
+            decrypt(
+                &session.key,
+                &aad(
+                    &session.binding,
+                    &session.fingerprint_bytes,
+                    request.registry_id,
+                    request.entry_id,
+                    request.key_id,
+                ),
+                &envelope(&request.ciphertext)?,
+            )
+            .map_err(crypto_failure)?,
+        );
+        let text = std::str::from_utf8(&plaintext).map_err(|_| {
             failure(
                 "authentication-failed",
                 "The encrypted tester entry is invalid.",
             )
         })?;
-        Ok(json!({"plaintext":plaintext}))
+        Ok(plaintext_reply(text))
     }
-    fn close(&mut self, args: Option<&serde_json::value::RawValue>) -> Result<Value, String> {
-        let request: CloseRequest = serde_json::from_str(
-            args.ok_or_else(|| failure("invalid-request", "The request is invalid."))?
-                .get(),
-        )
-        .map_err(|_| failure("invalid-request", "The request is invalid."))?;
+    fn close(&mut self, args: Option<&serde_json::value::RawValue>) -> Reply {
+        let request: CloseRequest = parse_args(args)?;
         if let Some(mut session) = self.sessions.remove(&request.handle) {
             session.key.zeroize();
         }
-        Ok(json!({}))
+        Ok(value_reply(json!({})))
     }
-    fn beta_public_key(&self, args: Option<&serde_json::value::RawValue>) -> Result<Value, String> {
-        let request: BetaPublicKeyRequest = serde_json::from_str(
-            args.ok_or_else(|| failure("invalid-request", "The request is invalid."))?
-                .get(),
-        )
-        .map_err(|_| failure("invalid-request", "The request is invalid."))?;
+    fn beta_public_key(&self, args: Option<&serde_json::value::RawValue>) -> Reply {
+        let request: BetaPublicKeyRequest = parse_args(args)?;
         let session = self
             .sessions
             .get(&request.handle)
             .ok_or_else(|| failure("locked", "Unlock the vault before using beta seats."))?;
-        Ok(json!({"publicKey":URL_SAFE_NO_PAD.encode(session.beta_keypair.public_key())}))
+        Ok(value_reply(
+            json!({"publicKey":URL_SAFE_NO_PAD.encode(session.beta_keypair.public_key())}),
+        ))
     }
-    fn beta_open(&self, args: Option<&serde_json::value::RawValue>) -> Result<Value, String> {
-        let request: BetaOpenRequest = serde_json::from_str(
-            args.ok_or_else(|| failure("invalid-request", "The request is invalid."))?
-                .get(),
-        )
-        .map_err(|_| failure("invalid-request", "The request is invalid."))?;
+    fn beta_open(&self, args: Option<&serde_json::value::RawValue>) -> Reply {
+        let request: BetaOpenRequest = parse_args(args)?;
         let sealed = decode_sealed_email(request.sealed_email.as_str())?;
         let session = self
             .sessions
@@ -313,14 +326,10 @@ impl TesterCryptoWorker {
             &sealed,
         )
         .map_err(beta_failure)?;
-        Ok(json!({"plaintext":plaintext.as_str()}))
+        Ok(plaintext_reply(plaintext.as_str()))
     }
-    fn beta_reseal(&self, args: Option<&serde_json::value::RawValue>) -> Result<Value, String> {
-        let request: BetaResealRequest = serde_json::from_str(
-            args.ok_or_else(|| failure("invalid-request", "The request is invalid."))?
-                .get(),
-        )
-        .map_err(|_| failure("invalid-request", "The request is invalid."))?;
+    fn beta_reseal(&self, args: Option<&serde_json::value::RawValue>) -> Reply {
+        let request: BetaResealRequest = parse_args(args)?;
         let sealed = decode_sealed_email(request.sealed_email.as_str())?;
         let from_session = self
             .sessions
@@ -342,7 +351,9 @@ impl TesterCryptoWorker {
             plaintext.as_str(),
         )
         .map_err(beta_failure)?;
-        Ok(json!({"sealedEmail":URL_SAFE_NO_PAD.encode(sealed)}))
+        Ok(value_reply(
+            json!({"sealedEmail":URL_SAFE_NO_PAD.encode(sealed)}),
+        ))
     }
 }
 
@@ -363,21 +374,20 @@ fn decode_sealed_email(value: &str) -> Result<Vec<u8>, String> {
 }
 fn aad(
     binding: &VaultBindingV2,
+    fingerprint: &[u8; 32],
     registry_id: Uuid,
     entry_id: Uuid,
     key_id: Uuid,
-) -> Result<Vec<u8>, String> {
-    let profile: peppy_crypto::KeyProfile = binding.profile.clone().into();
-    let fingerprint = profile_fingerprint_bytes(&profile).map_err(crypto_failure)?;
+) -> Vec<u8> {
     let mut result = Vec::with_capacity(AAD_PREFIX.len() + 16 * 4 + 32 + 4);
     result.extend_from_slice(AAD_PREFIX);
     result.extend_from_slice(binding.account_id.as_bytes());
     result.extend_from_slice(registry_id.as_bytes());
     result.extend_from_slice(entry_id.as_bytes());
     result.extend_from_slice(key_id.as_bytes());
-    result.extend_from_slice(&fingerprint);
+    result.extend_from_slice(fingerprint);
     result.extend_from_slice(&binding.key_epoch.to_be_bytes());
-    Ok(result)
+    result
 }
 fn ciphertext(key_id: Uuid, value: EncryptedEnvelope) -> CiphertextV2 {
     CiphertextV2 {
@@ -434,9 +444,9 @@ pub unsafe extern "C" fn peppy_tester_crypto_dispatch(
     request: *const u8,
     length: usize,
 ) -> *mut u8 {
-    let output = std::panic::catch_unwind(|| {
+    let mut output = std::panic::catch_unwind(|| {
         if request.is_null() || length > MAX_REQUEST_BYTES {
-            return failure("invalid-request", "The request is invalid.");
+            return Zeroizing::new(failure("invalid-request", "The request is invalid."));
         }
         let bytes = unsafe { std::slice::from_raw_parts(request, length) };
         let request = std::str::from_utf8(bytes).unwrap_or("");
@@ -444,12 +454,13 @@ pub unsafe extern "C" fn peppy_tester_crypto_dispatch(
             .get_or_init(|| Mutex::new(TesterCryptoWorker::default()))
             .lock()
             .map_or_else(
-                |_| failure("locked", "The worker is unavailable."),
-                |mut worker| worker.dispatch(request),
+                |_| Zeroizing::new(failure("locked", "The worker is unavailable.")),
+                |mut worker| worker.dispatch_zeroizing(request),
             )
     })
-    .unwrap_or_else(|_| failure("locked", "The worker is unavailable."));
-    std::ffi::CString::new(output)
+    .unwrap_or_else(|_| Zeroizing::new(failure("locked", "The worker is unavailable.")));
+    // Move the response bytes out so the CString owns (and later zeroizes) them.
+    std::ffi::CString::new(std::mem::take(&mut *output))
         .map_or(std::ptr::null_mut(), std::ffi::CString::into_raw)
         .cast()
 }
@@ -556,6 +567,7 @@ mod tests {
             vault_id: Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap(),
             key_epoch: 9,
         };
+        let fingerprint = profile_fingerprint_bytes(&profile).unwrap();
         let binding = VaultBindingV2 {
             account_id: Uuid::parse_str("22222222-2222-2222-2222-222222222222").unwrap(),
             vault_id: profile.vault_id,
@@ -565,11 +577,11 @@ mod tests {
         };
         let actual = aad(
             &binding,
+            &fingerprint,
             Uuid::parse_str("33333333-3333-3333-3333-333333333333").unwrap(),
             Uuid::parse_str("44444444-4444-4444-4444-444444444444").unwrap(),
             Uuid::parse_str("55555555-5555-5555-5555-555555555555").unwrap(),
-        )
-        .unwrap();
+        );
         assert_eq!(
             hex::encode(actual),
             "70657070792d7465737465722d7661756c742d763200222222222222222222222222222222223333333333333333333333333333333344444444444444444444444444444444555555555555555555555555555555551c0196d5cf53ba1d8abb470de26c1a91a280cbff8250d826ad5b6bd98511263c00000009"
@@ -829,5 +841,243 @@ mod tests {
         );
         let fields: Vec<&String> = resealed["value"].as_object().unwrap().keys().collect();
         assert_eq!(fields, vec!["sealedEmail"]);
+    }
+
+    fn encrypt_entry(
+        worker: &mut TesterCryptoWorker,
+        handle: Uuid,
+        ids: (Uuid, Uuid, Uuid),
+        plaintext: &str,
+    ) -> Value {
+        let (registry_id, entry_id, key_id) = ids;
+        dispatch_value(
+            worker,
+            json!({"command":"encrypt","args":{"handle":handle,"registryId":registry_id,"entryId":entry_id,"keyId":key_id,"plaintext":plaintext}}),
+        )
+    }
+
+    #[test]
+    fn close_response_uses_the_exact_wire_shape() {
+        let (binding, header) = fixture();
+        let mut worker = TesterCryptoWorker::default();
+        let handle = unlock(&mut worker, &binding, &header);
+        let closed =
+            worker.dispatch(&json!({"command":"close","args":{"handle":handle}}).to_string());
+        assert_eq!(closed.as_str(), r#"{"ok":true,"value":{}}"#);
+    }
+
+    #[test]
+    fn ninth_unlock_is_rejected_until_a_session_closes() {
+        let (binding, header) = fixture();
+        let mut worker = TesterCryptoWorker::default();
+        let handles: Vec<Uuid> = (0..MAX_SESSIONS)
+            .map(|_| unlock(&mut worker, &binding, &header))
+            .collect();
+        let rejected = dispatch_value(
+            &mut worker,
+            json!({"command":"unlock","args":{"passphrase":"café","binding":binding,"vaultCheckHeader":header}}),
+        );
+        assert_eq!(rejected["error"]["code"], "locked");
+
+        dispatch_value(
+            &mut worker,
+            json!({"command":"close","args":{"handle":handles[0]}}),
+        );
+        unlock(&mut worker, &binding, &header);
+    }
+
+    #[test]
+    fn encrypt_enforces_the_plaintext_bound() {
+        let (binding, header) = fixture();
+        let mut worker = TesterCryptoWorker::default();
+        let handle = unlock(&mut worker, &binding, &header);
+        let ids = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+
+        let at_limit = encrypt_entry(&mut worker, handle, ids, &"x".repeat(MAX_PLAINTEXT_BYTES));
+        assert!(at_limit["ok"].as_bool().unwrap());
+
+        let over_limit = encrypt_entry(
+            &mut worker,
+            handle,
+            ids,
+            &"x".repeat(MAX_PLAINTEXT_BYTES + 1),
+        );
+        assert_eq!(over_limit["error"]["code"], "invalid-request");
+        assert_eq!(
+            over_limit["error"]["message"],
+            "The tester entry is too large."
+        );
+    }
+
+    #[test]
+    fn decrypt_rejects_out_of_bounds_ciphertext_lengths() {
+        let (binding, header) = fixture();
+        let mut worker = TesterCryptoWorker::default();
+        let handle = unlock(&mut worker, &binding, &header);
+        let ids = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let encrypted =
+            encrypt_entry(&mut worker, handle, ids, "tester@example.test")["value"].clone();
+        let decrypt_with_length = |worker: &mut TesterCryptoWorker, length: usize| {
+            let mut ciphertext = encrypted.clone();
+            ciphertext["ciphertext"] = json!(URL_SAFE_NO_PAD.encode(vec![0_u8; length]));
+            dispatch_value(
+                worker,
+                json!({"command":"decrypt","args":{"handle":handle,"registryId":ids.0,"entryId":ids.1,"keyId":ids.2,"ciphertext":ciphertext}}),
+            )
+        };
+
+        for length in [0, 15, MAX_PLAINTEXT_BYTES + 17] {
+            let response = decrypt_with_length(&mut worker, length);
+            assert_eq!(response["error"]["code"], "invalid-request");
+            assert_eq!(
+                response["error"]["message"],
+                "The encrypted tester entry is invalid."
+            );
+        }
+        for length in [16, MAX_PLAINTEXT_BYTES + 16] {
+            let response = decrypt_with_length(&mut worker, length);
+            assert_ne!(response["error"]["code"], "invalid-request");
+        }
+    }
+
+    #[test]
+    fn decrypt_rejects_a_key_id_that_differs_from_the_ciphertext() {
+        let (binding, header) = fixture();
+        let mut worker = TesterCryptoWorker::default();
+        let handle = unlock(&mut worker, &binding, &header);
+        let ids = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let encrypted = encrypt_entry(&mut worker, handle, ids, "tester@example.test");
+
+        let response = dispatch_value(
+            &mut worker,
+            json!({"command":"decrypt","args":{"handle":handle,"registryId":ids.0,"entryId":ids.1,"keyId":Uuid::new_v4(),"ciphertext":encrypted["value"]}}),
+        );
+        assert_eq!(response["error"]["code"], "authentication-failed");
+        assert_eq!(
+            response["error"]["message"],
+            "The encrypted tester entry does not match this registry."
+        );
+    }
+
+    #[test]
+    fn unlock_rejects_inconsistent_vault_bindings() {
+        let (binding, header) = fixture();
+        let (other_binding, other_header) = fixture();
+        let mut mismatched_vault = binding.clone();
+        mismatched_vault.vault_id = Uuid::new_v4();
+        let mut mismatched_epoch = binding.clone();
+        mismatched_epoch.key_epoch = mismatched_epoch.key_epoch.wrapping_add(1);
+        let mut mismatched_fingerprint = binding.clone();
+        mismatched_fingerprint.profile_fingerprint = other_binding.profile_fingerprint.clone();
+        let mut mismatched_profile = binding.clone();
+        mismatched_profile.profile = other_binding.profile.clone();
+        let cases = [
+            (mismatched_vault, header.clone()),
+            (mismatched_epoch, header.clone()),
+            (mismatched_fingerprint, header.clone()),
+            (mismatched_profile, header.clone()),
+            (binding.clone(), other_header),
+        ];
+
+        let mut worker = TesterCryptoWorker::default();
+        for (candidate, candidate_header) in cases {
+            let response = dispatch_value(
+                &mut worker,
+                json!({"command":"unlock","args":{"passphrase":"café","binding":candidate,"vaultCheckHeader":candidate_header}}),
+            );
+            assert_eq!(response["error"]["code"], "unlock-failed");
+            assert_eq!(
+                response["error"]["message"],
+                "The vault context is inconsistent."
+            );
+        }
+    }
+
+    /// Copies `request` into an FFI allocation, dispatches it, and returns the response text.
+    fn ffi_dispatch_text(request: &[u8]) -> String {
+        let request_pointer = peppy_tester_crypto_alloc(request.len());
+        assert!(!request_pointer.is_null());
+        unsafe {
+            std::ptr::copy_nonoverlapping(request.as_ptr(), request_pointer, request.len());
+            let response = peppy_tester_crypto_dispatch(request_pointer, request.len());
+            peppy_tester_crypto_free_request(request_pointer, request.len());
+            take_ffi_response(response)
+        }
+    }
+    /// Reads and frees a response returned by `peppy_tester_crypto_dispatch`.
+    fn take_ffi_response(response: *mut u8) -> String {
+        assert!(!response.is_null());
+        let text = unsafe { std::ffi::CStr::from_ptr(response.cast()) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { peppy_tester_crypto_free_response(response) };
+        text
+    }
+    fn ffi_dispatch_value(request: Value) -> Value {
+        serde_json::from_str(&ffi_dispatch_text(request.to_string().as_bytes())).unwrap()
+    }
+
+    #[test]
+    fn ffi_alloc_enforces_the_request_bound() {
+        assert!(peppy_tester_crypto_alloc(MAX_REQUEST_BYTES + 1).is_null());
+        let at_bound = peppy_tester_crypto_alloc(MAX_REQUEST_BYTES);
+        assert!(!at_bound.is_null());
+        unsafe { peppy_tester_crypto_free_request(at_bound, MAX_REQUEST_BYTES) };
+    }
+
+    #[test]
+    fn ffi_zero_length_alloc_and_free_are_valid() {
+        let pointer = peppy_tester_crypto_alloc(0);
+        assert!(!pointer.is_null());
+        unsafe { peppy_tester_crypto_free_request(pointer, 0) };
+    }
+
+    #[test]
+    fn ffi_null_pointers_are_no_ops_or_fail_closed() {
+        let response = unsafe { peppy_tester_crypto_dispatch(std::ptr::null(), 0) };
+        let value: Value = serde_json::from_str(&take_ffi_response(response)).unwrap();
+        assert_eq!(value["error"]["code"], "invalid-request");
+
+        unsafe {
+            peppy_tester_crypto_free_request(std::ptr::null_mut(), 0);
+            peppy_tester_crypto_free_request(std::ptr::null_mut(), 16);
+            peppy_tester_crypto_free_response(std::ptr::null_mut());
+        }
+    }
+
+    #[test]
+    fn ffi_invalid_utf8_fails_closed() {
+        let value: Value = serde_json::from_str(&ffi_dispatch_text(&[0xff, 0xfe, 0xfd])).unwrap();
+        assert_eq!(value["error"]["code"], "invalid-request");
+    }
+
+    #[test]
+    fn ffi_dispatch_rejects_requests_over_the_bound_without_reading_them() {
+        let oversized = vec![b' '; MAX_REQUEST_BYTES + 1];
+        let response = unsafe { peppy_tester_crypto_dispatch(oversized.as_ptr(), oversized.len()) };
+        let value: Value = serde_json::from_str(&take_ffi_response(response)).unwrap();
+        assert_eq!(value["error"]["code"], "invalid-request");
+    }
+
+    #[test]
+    fn ffi_dispatch_round_trips_a_session_lifecycle() {
+        let (binding, header) = fixture();
+        let unlocked = ffi_dispatch_value(
+            json!({"command":"unlock","args":{"passphrase":"café","binding":binding,"vaultCheckHeader":header}}),
+        );
+        let handle = unlocked["value"]["handle"].clone();
+        let closed = ffi_dispatch_value(json!({"command":"close","args":{"handle":handle}}));
+        assert!(closed["ok"].as_bool().unwrap());
+        let unknown = ffi_dispatch_value(json!({"command":"unknown"}));
+        assert_eq!(unknown["error"]["code"], "invalid-request");
+    }
+
+    #[test]
+    fn rust_dispatch_preserves_owned_string_return_signature() {
+        let mut worker = TesterCryptoWorker::default();
+        let response: String = worker.dispatch(r#"{"command":"unknown"}"#);
+        let value: Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(value["error"]["code"], "invalid-request");
     }
 }

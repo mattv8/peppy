@@ -16,14 +16,9 @@ pub struct MembershipVersionV1(String);
 
 impl MembershipVersionV1 {
     pub fn parse(value: &str) -> Result<Self, MembershipControlError> {
-        if value.is_empty()
-            || !value.bytes().all(|byte| byte.is_ascii_digit())
-            || (value.len() > 1 && value.starts_with('0'))
-            || value
-                .parse::<u64>()
-                .ok()
-                .filter(|value| (1..=MAX_MEMBERSHIP_VERSION).contains(value))
-                .is_none()
+        if crate::ephemeral::parse_canonical_u64(value)
+            .filter(|value| (1..=MAX_MEMBERSHIP_VERSION).contains(value))
+            .is_none()
         {
             return Err(MembershipControlError::InvalidMembershipVersion);
         }
@@ -467,24 +462,30 @@ fn membership_schema_value(
 }
 
 fn validate_challenge(wire: &MembershipChallengeWire) -> Result<(), MembershipControlError> {
-    if wire.version != MEMBERSHIP_PROTOCOL_VERSION {
+    validate_challenge_fields(wire.version, &wire.connection_id, &wire.challenge_id)
+}
+
+fn validate_challenge_fields(
+    version: u8,
+    connection_id: &str,
+    challenge_id: &str,
+) -> Result<(), MembershipControlError> {
+    if version != MEMBERSHIP_PROTOCOL_VERSION {
         return Err(MembershipControlError::InvalidVersion);
     }
-    validate_id(&wire.connection_id)?;
-    validate_id(&wire.challenge_id)
+    validate_id(connection_id)?;
+    validate_id(challenge_id)
 }
 
 fn validate_response(wire: &MembershipResponseWire) -> Result<(), MembershipControlError> {
-    validate_challenge(&MembershipChallengeWire {
-        kind: wire.kind.clone(),
-        version: wire.version,
-        connection_id: wire.connection_id.clone(),
-        challenge_id: wire.challenge_id.clone(),
-    })?;
+    validate_challenge_fields(wire.version, &wire.connection_id, &wire.challenge_id)?;
     validate_roster(&wire.roster)
 }
 
 fn validate_id(value: &str) -> Result<(), MembershipControlError> {
+    if value.len() != 22 {
+        return Err(MembershipControlError::InvalidId);
+    }
     let Ok(decoded) = URL_SAFE_NO_PAD.decode(value) else {
         return Err(MembershipControlError::InvalidId);
     };
@@ -501,7 +502,7 @@ fn validate_roster(roster: &[MembershipDeviceV1]) -> Result<(), MembershipContro
     let mut device_ids = BTreeSet::new();
     if roster
         .iter()
-        .any(|device| !device_ids.insert(device.device_id.to_string()))
+        .any(|device| !device_ids.insert(device.device_id))
     {
         return Err(MembershipControlError::DuplicateDevice);
     }
@@ -509,13 +510,8 @@ fn validate_roster(roster: &[MembershipDeviceV1]) -> Result<(), MembershipContro
 }
 
 fn parse_device_id(value: &str) -> Result<DeviceId, MembershipControlError> {
-    let device_id = value
-        .parse::<DeviceId>()
-        .map_err(|_| MembershipControlError::InvalidDeviceId)?;
-    if device_id.to_string() != value {
-        return Err(MembershipControlError::InvalidDeviceId);
-    }
-    Ok(device_id)
+    crate::ephemeral::parse_canonical_device_id(value)
+        .ok_or(MembershipControlError::InvalidDeviceId)
 }
 
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
