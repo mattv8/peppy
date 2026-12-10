@@ -270,6 +270,7 @@ pub fn network_message_view(view: &NetworkMessageView) -> MessageView {
         body: view.body.clone(),
         one_time_code: None,
         timestamp: view.sent_at_ms.to_string(),
+        ordered_at: None,
         status,
         status_at: None,
         group_hint: None,

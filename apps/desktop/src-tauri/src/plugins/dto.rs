@@ -273,6 +273,7 @@ pub(in crate::plugins) mod redaction_tests {
             body: format!("Your verification code is {CODE}. Don't share it."),
             one_time_code: Some(CODE.into()),
             timestamp: "1767517200000".into(),
+            ordered_at: None,
             status: None,
             status_at: None,
             group_hint: None,
@@ -289,6 +290,17 @@ pub(in crate::plugins) mod redaction_tests {
             reactable: None,
             reply_to: None,
         }
+    }
+
+    #[test]
+    fn ordering_time_is_not_exposed_to_plugins() {
+        let mut view = view_with_code();
+        view.timestamp.clear();
+        view.ordered_at = Some("1700000000000".into());
+        let plugin = PluginSafeMessage::from_view("conversation", &view).into_plugin();
+        let json = serde_json::to_value(&plugin).unwrap();
+        assert_eq!(json["sentAt"], "");
+        assert!(json.get("orderedAt").is_none());
     }
 
     #[test]
