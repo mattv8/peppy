@@ -32,7 +32,12 @@ import dev.peppy.mobile.diagnostics.recordGoogleMessagesLinkCount
 import dev.peppy.mobile.gateway.NativeGateway
 import dev.peppy.mobile.telephony.SimRoutes
 import java.util.concurrent.Executor
-import java.util.concurrent.Executors
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import uniffi.peppy_mobile_bindings.NativeCarrierCommand
@@ -44,12 +49,25 @@ import dev.peppy.mobile.gateway.cachedProducerRetirement
 import dev.peppy.mobile.gateway.revocationCheckedCandidates
 import uniffi.peppy_mobile_bindings.rcsCanonicalizerRevision
 
-internal val DEFAULT_NOTIFICATION_EXECUTOR = Executors.newSingleThreadExecutor()
-internal val DEFAULT_CLOSE_EXECUTOR = Executors.newSingleThreadExecutor()
-internal val DEFAULT_RCS_RECEIVE_EXECUTOR = Executors.newSingleThreadExecutor()
-internal val DEFAULT_RCS_BOOTSTRAP_EXECUTOR = Executors.newSingleThreadExecutor()
-internal val DEFAULT_RCS_ELIGIBILITY_EXECUTOR = Executors.newSingleThreadExecutor()
-internal val DEFAULT_TYPING_EXECUTOR = Executors.newSingleThreadExecutor()
+private fun daemonFactory(name: String) = ThreadFactory { task -> Thread(task, name).apply { isDaemon = true } }
+
+private fun idleTimeoutSingleThreadExecutor(name: String): ExecutorService =
+    ThreadPoolExecutor(1, 1, 60L, TimeUnit.SECONDS, LinkedBlockingQueue(), daemonFactory(name)).apply {
+        allowCoreThreadTimeOut(true)
+    }
+
+private fun idleTimeoutScheduledExecutor(name: String): ScheduledExecutorService =
+    ScheduledThreadPoolExecutor(1, daemonFactory(name)).apply {
+        setKeepAliveTime(60L, TimeUnit.SECONDS)
+        allowCoreThreadTimeOut(true)
+    }
+
+internal val DEFAULT_NOTIFICATION_EXECUTOR = idleTimeoutSingleThreadExecutor("peppy-notification")
+internal val DEFAULT_CLOSE_EXECUTOR = idleTimeoutSingleThreadExecutor("peppy-close")
+internal val DEFAULT_RCS_RECEIVE_EXECUTOR = idleTimeoutSingleThreadExecutor("peppy-rcs-receive")
+internal val DEFAULT_RCS_BOOTSTRAP_EXECUTOR = idleTimeoutSingleThreadExecutor("peppy-rcs-bootstrap")
+internal val DEFAULT_RCS_ELIGIBILITY_EXECUTOR = idleTimeoutSingleThreadExecutor("peppy-rcs-eligibility")
+internal val DEFAULT_TYPING_EXECUTOR = idleTimeoutSingleThreadExecutor("peppy-typing")
 
 private data class ReceiveSweepRequest(
     val serviceGeneration: Long,
@@ -1379,9 +1397,9 @@ class GoogleMessagesLinkService : Service() {
         private const val INDEX_OUTCOME_FAILED = 4L
         private val REACTION_PASS = RcsNativeCommand("reactions", "", "")
         private val GROUP_MEMBER_PASS = RcsNativeCommand("group_members", "", "")
-        private val NATIVE_RCS_SEND_EXECUTOR = Executors.newSingleThreadExecutor()
-        private val BLOCKED_SEND_RETRY_SCHEDULER = Executors.newSingleThreadScheduledExecutor()
+        private val NATIVE_RCS_SEND_EXECUTOR = idleTimeoutSingleThreadExecutor("peppy-rcs-send")
+        private val BLOCKED_SEND_RETRY_SCHEDULER = idleTimeoutScheduledExecutor("peppy-rcs-retry")
         /** Never run Go media I/O on a gmlink callback thread. Shared with future receive transfers. */
-        private val NATIVE_RCS_MEDIA_EXECUTOR = Executors.newSingleThreadExecutor()
+        private val NATIVE_RCS_MEDIA_EXECUTOR = idleTimeoutSingleThreadExecutor("peppy-rcs-media")
     }
 }

@@ -113,8 +113,12 @@ class GatewayStateStore(context: Context) {
 
     /** Setup progress is a bootstrap-only concept: stale fields left by an older build are dropped once LIVE or recovered. */
     fun clearStaleSetupProgress() = synchronized(LOCK) {
-        if (!phase.isBootstrapPhase()) commit { clearSetupFields() }
+        if (!phase.isBootstrapPhase() && hasSetupFields()) commit { clearSetupFields() }
     }
+
+    private fun hasSetupFields() =
+        prefs.contains(P_SETUP_PHASE) || prefs.contains(P_SETUP_STAGED) ||
+            prefs.contains(P_SETUP_EXPECTED) || prefs.contains(P_SETUP_REMAINING)
 
     fun requireRecovery(reason: RecoveryReason) = commit {
         putString(P_PHASE, SyncPhase.RECOVERY_REQUIRED.name).putString(P_RECOVERY, reason.name).clearSetupFields()

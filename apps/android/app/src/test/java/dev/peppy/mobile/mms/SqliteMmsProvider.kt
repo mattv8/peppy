@@ -20,7 +20,7 @@ class SqliteMmsProvider : ContentProvider() {
     override fun query(uri: Uri, projection: Array<out String>?, selection: String?, selectionArgs: Array<out String>?, sortOrder: String?): Cursor? {
         val db = checkNotNull(database) { "database not set" }
         val segments = uri.pathSegments
-        if (segments.isEmpty() && projection.orEmpty().any { it in OPTIONAL_COLUMNS }) optionalProbes++
+        if (segments.isEmpty() && selection == "1=0" && projection.orEmpty().any { it in OPTIONAL_COLUMNS }) optionalProbes++
         return when {
             segments.isEmpty() -> db.query(PDU, projection, selection, selectionArgs, null, null, sortOrder)
             segments.first() == "part" -> db.query(PART, projection, selection, selectionArgs, null, null, sortOrder)

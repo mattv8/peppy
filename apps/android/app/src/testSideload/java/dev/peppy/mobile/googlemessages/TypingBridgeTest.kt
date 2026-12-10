@@ -39,6 +39,26 @@ import uniffi.peppy_mobile_bindings.NativeTypingState
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class TypingBridgeTest {
+    @Test fun `default executor preserves start stop restart ordering`() {
+        val calls = CopyOnWriteArrayList<String>()
+        val finished = CountDownLatch(1)
+        val transport = object : TypingTransport {
+            override fun start(credentials: LiveTypingCredentials, listener: LiveTypingListener) {
+                calls += "start"
+                if (calls.size == 3) finished.countDown()
+            }
+            override fun stop() { calls += "stop" }
+            override fun send(frameJson: String) = true
+        }
+        val bridge = TypingBridge(ApplicationProvider.getApplicationContext(), host = transport, client = { null })
+        bridge.start(credentials())
+        bridge.stop()
+        bridge.start(credentials(2))
+        assertTrue(finished.await(2, TimeUnit.SECONDS))
+        assertEquals(listOf("start", "stop", "start"), calls)
+        bridge.stop()
+    }
+
     @Test fun `enable applies core sharing then activates ordered outbound delivery`() {
         val calls = mutableListOf<String>()
         val core = FakeCore(calls)

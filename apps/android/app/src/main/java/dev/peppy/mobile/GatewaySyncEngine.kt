@@ -134,6 +134,7 @@ class GatewaySync internal constructor(
     private val state = transport.state
     private val deviceId = transport.deviceId
     private val capabilities = transport.capabilities
+    private val capabilitiesProvider = transport.capabilitiesProvider
     private val dispatch = effects.dispatch
     private val media = effects.media
     private val contacts = effects.contacts
@@ -884,7 +885,7 @@ class GatewaySync internal constructor(
     private fun capabilitiesForPhase(): JSONObject = when (state.phase) {
         SyncPhase.BOOTSTRAP, SyncPhase.BOOTSTRAP_DRAINING ->
             SimRoutes.capabilityReport(emptyList(), sendPermissionGranted = false, setupState = "importing")
-        SyncPhase.LIVE -> JSONObject(capabilities.toString()).apply {
+        SyncPhase.LIVE -> JSONObject((capabilitiesProvider?.invoke() ?: capabilities).toString()).apply {
             getJSONObject("capabilities").put("setup", JSONObject().put("state", "ready"))
         }
         SyncPhase.RECOVERY_REQUIRED -> SimRoutes.capabilityReport(emptyList(), sendPermissionGranted = false)
@@ -913,6 +914,7 @@ internal class SyncTransport(
     val state: GatewayStateStore,
     val deviceId: String,
     val capabilities: JSONObject,
+    val capabilitiesProvider: (() -> JSONObject)? = null,
 )
 
 /** Host effects run by the pass's phases; the production caller or a test supplies each one. */

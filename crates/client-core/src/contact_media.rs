@@ -1015,18 +1015,38 @@ pub(crate) fn present(conn: &Connection, mut contact: Value) -> Value {
 // Native work queue
 // ---------------------------------------------------------------------------------------
 
-fn materialize_reclaims(conn: &Connection, now: i64) -> Result<(), Error> {
-    conn.execute(
+macro_rules! reclaim_candidates {
+    ($prefix:literal, $suffix:literal) => {
         concat!(
-            "INSERT OR IGNORE INTO contact_photo_reclaims(attachment_id,remote_object_id,state,attempts,next_due_at)
-         SELECT a.attachment_id, a.remote_object_id, 'pending', 0, ?1
+            $prefix,
+            "
          FROM contact_photo_attachments t JOIN attachments a ON a.attachment_id=t.attachment_id
          WHERE a.remote_object_id IS NOT NULL
            AND NOT EXISTS(SELECT 1 FROM attachment_remote_state rs WHERE rs.attachment_id=a.attachment_id AND rs.removed_by_storage_policy=1)
            AND NOT EXISTS(SELECT 1 FROM contact_photo_references r WHERE r.attachment_id=a.attachment_id AND (r.retain_until IS NULL OR r.retain_until>?1))
            AND NOT EXISTS(SELECT 1 FROM contact_photo_registrations g WHERE g.attachment_id=a.attachment_id AND g.acknowledged=0)
+           AND NOT EXISTS(SELECT 1 FROM contact_photo_reclaims rc WHERE rc.attachment_id=a.attachment_id)
            AND NOT ",
-            held_by_outbox!("a.attachment_id")
+            held_by_outbox!("a.attachment_id"),
+            $suffix
+        )
+    };
+}
+
+fn materialize_reclaims(conn: &Connection, now: i64) -> Result<(), Error> {
+    let has_candidates: bool = conn.query_row(
+        reclaim_candidates!("SELECT EXISTS(SELECT 1", ")"),
+        [now],
+        |row| row.get(0),
+    )?;
+    if !has_candidates {
+        return Ok(());
+    }
+    conn.execute(
+        reclaim_candidates!(
+            "INSERT OR IGNORE INTO contact_photo_reclaims(attachment_id,remote_object_id,state,attempts,next_due_at)
+         SELECT a.attachment_id, a.remote_object_id, 'pending', 0, ?1",
+            ""
         ),
         [now],
     )?;
@@ -1608,6 +1628,37 @@ mod tests {
             assert_eq!(reclaim["release_after_cursor"], Value::Null);
             assert_eq!(reclaim["references"], json!([]));
         }
+    }
+
+    #[test]
+    fn empty_transfer_state_avoids_writer_lock_and_candidate_is_materialized() {
+        let fixture = crate::phone_read::idle_lock_test::Fixture::new();
+        fixture.idle(|| {
+            let state: Value =
+                serde_json::from_str(&fixture.client.contact_photo_transfer_state_json().unwrap())
+                    .unwrap();
+            assert_eq!(state["reclaims"], json!([]));
+        });
+        let dir = tempfile::TempDir::new().unwrap();
+        let id = photo(&fixture.client, &dir);
+        exec(
+            &fixture.client,
+            "UPDATE attachments SET state='uploaded',remote_object_id=attachment_id WHERE attachment_id=?",
+            id,
+        );
+        let before = fixture.version();
+        let state: Value =
+            serde_json::from_str(&fixture.client.contact_photo_transfer_state_json().unwrap())
+                .unwrap();
+        assert_ne!(fixture.version(), before);
+        assert_eq!(state["reclaims"][0]["attachment_id"], id.to_string());
+        // Once queued, a repeat call must not take the writer lock again.
+        fixture.idle(|| {
+            let repeat: Value =
+                serde_json::from_str(&fixture.client.contact_photo_transfer_state_json().unwrap())
+                    .unwrap();
+            assert_eq!(repeat["reclaims"][0]["attachment_id"], id.to_string());
+        });
     }
 
     /// Two vault members, authenticated envelopes relayed by hand.

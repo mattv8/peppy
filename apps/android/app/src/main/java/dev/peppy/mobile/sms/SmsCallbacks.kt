@@ -173,21 +173,18 @@ class SmsCallbackStore(context: Context, private val now: () -> Long = System::c
     fun purgeOlderThan(maxAgeMillis: Long) = synchronized(LOCK) {
         val cutoff = now() - maxAgeMillis
         val editor = prefs.edit()
+        var removed = false
         prefs.all.forEach { (name, value) ->
-            val created = (value as? String)?.let {
-                try { JSONObject(it).optLong("created", 0L) } catch (_: JSONException) { 0L }
+            val text = value as? String
+            val record = text?.let { try { JSONObject(it) } catch (_: JSONException) { null } }
+            val created = if (text == null) null else record?.optLong("created", 0L) ?: 0L
+            val hasOwedResult = record?.let { it.has(OWED_PREFIX + SENT) || it.has(OWED_PREFIX + DELIVERED) } == true
+            if (name.startsWith(PREFIX) && !hasOwedResult && (created == null || created < cutoff)) {
+                editor.remove(name)
+                removed = true
             }
-            val hasOwedResult = (value as? String)?.let {
-                try {
-                    val record = JSONObject(it)
-                    record.has(OWED_PREFIX + SENT) || record.has(OWED_PREFIX + DELIVERED)
-                } catch (_: JSONException) {
-                    false
-                }
-            } == true
-            if (name.startsWith(PREFIX) && !hasOwedResult && (created == null || created < cutoff)) editor.remove(name)
         }
-        editor.commit()
+        if (removed) editor.commit()
     }
 
     /** Removes a record once nothing is owed and no further callback can change a claim. */

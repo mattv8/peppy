@@ -21,6 +21,8 @@ import com.google.mlkit.vision.barcode.BarcodeScannerOptions
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
 import java.util.concurrent.Executors
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** CameraX viewfinder that owns and closes its analyzer when it leaves composition. */
@@ -41,6 +43,7 @@ internal fun QRScanner(modifier: Modifier = Modifier, onCode: (String) -> Unit, 
     DisposableEffect(cameraProvider, lifecycleOwner, previewView) {
         val disposed = AtomicBoolean(false)
         val analyzerExecutor = Executors.newSingleThreadExecutor()
+        var boundAnalysis: ImageAnalysis? = null
         val listener = Runnable {
             if (disposed.get()) return@Runnable
             try {
@@ -49,6 +52,7 @@ internal fun QRScanner(modifier: Modifier = Modifier, onCode: (String) -> Unit, 
                 val analysis = ImageAnalysis.Builder()
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .build()
+                boundAnalysis = analysis
                 analysis.setAnalyzer(analyzerExecutor) { image ->
                     if (disposed.get()) {
                         image.close()
@@ -77,10 +81,11 @@ internal fun QRScanner(modifier: Modifier = Modifier, onCode: (String) -> Unit, 
         }
         cameraProvider.addListener(listener, mainExecutor)
         onDispose {
-            disposed.set(true)
-            if (cameraProvider.isDone) runCatching { cameraProvider.get().unbindAll() }
-            analyzerExecutor.shutdown()
-            scanner.close()
+            disposeAnalyzer(disposed, analyzerExecutor, { boundAnalysis?.clearAnalyzer() }, {
+                if (cameraProvider.isDone) {
+                    try { cameraProvider.get().unbindAll() } catch (_: Exception) {}
+                }
+            }) { scanner.close() }
         }
     }
 
@@ -88,4 +93,22 @@ internal fun QRScanner(modifier: Modifier = Modifier, onCode: (String) -> Unit, 
         factory = { previewView },
         modifier = modifier.testTag("qr-viewfinder"),
     )
+}
+
+internal fun disposeAnalyzer(
+    disposed: AtomicBoolean,
+    executor: ExecutorService,
+    clearAnalyzer: () -> Unit,
+    unbind: () -> Unit,
+    closeScanner: () -> Unit,
+) {
+    disposed.set(true)
+    clearAnalyzer()
+    unbind()
+    try {
+        executor.execute { try { closeScanner() } catch (_: Exception) {} }
+    } catch (_: RejectedExecutionException) {
+        try { closeScanner() } catch (_: Exception) {}
+    }
+    executor.shutdown()
 }

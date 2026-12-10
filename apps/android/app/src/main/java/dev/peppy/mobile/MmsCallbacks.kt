@@ -69,14 +69,19 @@ class MmsCallbackStore(
     /** Removes settled files immediately and pending/unknown files only after the required retention. */
     fun cleanup() = synchronized(LOCK) {
         val cutoff = now() - RETAIN_MILLIS
-        prefs.all.keys.filter { it.startsWith(PREFIX) }.forEach { name ->
+        val entries = prefs.all
+        val editor = prefs.edit()
+        val removed = mutableSetOf<String>()
+        entries.keys.filter { it.startsWith(PREFIX) }.forEach { name ->
             val id = name.removePrefix(PREFIX); val record = load(id) ?: return@forEach
             if (!valid(id) || record.optBoolean("owed")) return@forEach
             val state = record.optString("state")
             if (state == "settled" || (state in setOf("pending", "unknown") && maxOf(record.optLong("created"), record.optLong("activity")) < cutoff)) {
-                file(id).delete(); trial(id).delete(); fitted(id).deleteRecursively(); prefs.edit().remove(name).commit()
+                file(id).delete(); trial(id).delete(); fitted(id).deleteRecursively()
+                editor.remove(name); removed.add(name)
             }
         }
+        if (removed.isNotEmpty()) editor.commit()
         pduDir.listFiles()?.forEach { candidate ->
             val commandId = when {
                 candidate.name.matches(TEMP) -> null
@@ -86,11 +91,13 @@ class MmsCallbackStore(
             }
             if (candidate.lastModified() < cutoff && (commandId == null || !prefs.contains(key(commandId)))) candidate.delete()
         }
+        val fitCandidates = fitDir.listFiles()?.filter { it.isDirectory && valid(it.name) }.orEmpty()
+        if (fitCandidates.isEmpty()) return@synchronized
         val pending = pendingCommandIds() ?: return@synchronized
-        val inFlight = prefs.all.keys.asSequence().filter { it.startsWith(PREFIX) }.map { it.removePrefix(PREFIX) }.toSet()
-        fitDir.listFiles()?.asSequence()?.filter { candidate ->
-            candidate.isDirectory && valid(candidate.name) && candidate.name !in pending && candidate.name !in inFlight
-        }?.take(MAX_FIT_DIRECTORIES)?.forEach { candidate ->
+        val inFlight = entries.keys.asSequence().filter { it.startsWith(PREFIX) && it !in removed }.map { it.removePrefix(PREFIX) }.toSet()
+        fitCandidates.asSequence().filter { candidate ->
+            candidate.name !in pending && candidate.name !in inFlight
+        }.take(MAX_FIT_DIRECTORIES).forEach { candidate ->
             candidate.deleteRecursively()
         }
     }

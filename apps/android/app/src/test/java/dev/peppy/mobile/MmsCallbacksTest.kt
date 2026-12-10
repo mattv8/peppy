@@ -31,6 +31,44 @@ import uniffi.peppy_mobile_bindings.NativeSendResult
 @Config(sdk = [34])
 class MmsCallbacksTest : GatewayTestBase() {
 
+    @Test fun cleanupBatchesRemovalsAndSkipsEmptyCommit() {
+        val prefs = context.getSharedPreferences("peppy-mms-callbacks", android.content.Context.MODE_PRIVATE)
+        var commits = 0
+        val wrapped = object : android.content.ContextWrapper(context) {
+            override fun getSharedPreferences(name: String, mode: Int): android.content.SharedPreferences {
+                val original = super.getSharedPreferences(name, mode)
+                return object : android.content.SharedPreferences by original {
+                    override fun edit(): android.content.SharedPreferences.Editor {
+                        val editor = original.edit()
+                        return object : android.content.SharedPreferences.Editor by editor {
+                            override fun commit(): Boolean { commits++; return editor.commit() }
+                        }
+                    }
+                }
+            }
+        }
+        val store = MmsCallbackStore(wrapped, now = { TimeUnit.DAYS.toMillis(10) }, pendingCommandIds = { emptySet() })
+        store.cleanup()
+        assertEquals(0, commits)
+        val ids = List(2) { UUID.randomUUID().toString() }
+        ids.forEach { id -> prefs.edit().putString("command:$id", """{"created":1,"activity":1,"state":"pending"}""").commit() }
+        store.cleanup()
+        store.cleanup()
+        assertEquals(1, commits)
+        ids.forEach { assertFalse(store.contains(it)) }
+    }
+
+    @Test fun cleanupSkipsPendingLookupWithoutValidFitDirectories() {
+        File(context.noBackupFilesDir, "mms-fit").deleteRecursively()
+        var lookups = 0
+        val store = MmsCallbackStore(context, pendingCommandIds = { lookups++; emptySet() })
+        store.cleanup()
+        assertEquals(0, lookups)
+        fit(UUID.randomUUID().toString()).mkdirs()
+        store.cleanup()
+        assertEquals(1, lookups)
+    }
+
     private class RecordingMmsCarrier : MmsCarrier {
         val calls = mutableListOf<Unit>()
         override fun send(subscriptionId: Int, pdu: android.net.Uri, sent: android.app.PendingIntent) {

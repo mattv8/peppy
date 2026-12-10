@@ -2989,6 +2989,9 @@ impl Client {
     /// Hosts call this only after restored pending retention work has been reconciled.
     pub fn mark_attachment_retention_reconciled(&self) -> Result<(), Error> {
         let mut store = self.lock()?;
+        if !attachment_retention::reconciliation_pending(&store.conn)? {
+            return Ok(());
+        }
         let tx = store
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -3591,6 +3594,27 @@ impl Client {
     pub fn retire_swallowed_commands(&self) -> Result<u32, Error> {
         let mut guard = self.lock()?;
         let (conn, ctx) = guard.parts();
+        let blocked = restore_guarded(conn)? || active_generation(conn)?.is_some();
+        let more = get_meta(conn, SWALLOWED_RETIREMENT_MORE)?;
+        if more.as_deref() == Some("0") {
+            if blocked {
+                return Ok(0);
+            }
+            let position = match get_meta(conn, SWALLOWED_SCAN_POSITION)? {
+                Some(value) => value.parse::<i64>().map_err(|_| Error::Database)?,
+                None => 0,
+            };
+            let mut query = conn.prepare(SWALLOWED_SCAN_SQL)?;
+            let mut rows = query.query(params![
+                ctx.device_id.to_string(),
+                position,
+                to_i64(RETIRE_SWALLOWED_SCAN as u64)?,
+                rcs_group::SEND_REASON_PREFIX
+            ])?;
+            if rows.next()?.is_none() {
+                return Ok(0);
+            }
+        }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if restore_guarded(&tx)? || active_generation(&tx)?.is_some() {
             set_meta(&tx, SWALLOWED_RETIREMENT_MORE, "0")?;
@@ -3662,6 +3686,21 @@ impl Client {
             .map(ToString::to_string)
             .collect();
         if producers.is_empty() {
+            return Ok(0);
+        }
+        let mut work = false;
+        for producer in &producers {
+            let found: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM command_ledger l JOIN commands c ON c.command_id=l.command_id JOIN messages m ON m.id=c.message_id WHERE l.retired=0 AND l.historical=0 AND m.source_device_id=?1 AND (NOT EXISTS(SELECT 1 FROM attempts a WHERE a.command_id=l.command_id) OR EXISTS(SELECT 1 FROM rcs_media_send_ledger r WHERE r.command_id=l.command_id))) OR EXISTS(SELECT 1 FROM phone_rule_sets WHERE gateway_device_id=?2 AND writer_device_id=?1)",
+                params![producer, ctx.device_id.to_string()],
+                |row| row.get(0),
+            )?;
+            if found {
+                work = true;
+                break;
+            }
+        }
+        if !work {
             return Ok(0);
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -4097,6 +4136,11 @@ impl Client {
     /// producer events are fail-closed until this has been set to `true`.
     pub fn set_server_compaction_supported(&self, supported: bool) -> Result<(), Error> {
         let s = self.lock()?;
+        if get_meta(&s.conn, "server_compaction_supported")?.as_deref()
+            == Some(if supported { "1" } else { "0" })
+        {
+            return Ok(());
+        }
         set_meta(
             &s.conn,
             "server_compaction_supported",
@@ -4113,6 +4157,11 @@ impl Client {
     /// Records whether the trusted server accepts message-origin tags.
     pub fn set_server_origin_tags_supported(&self, supported: bool) -> Result<(), Error> {
         let s = self.lock()?;
+        if get_meta(&s.conn, "server_origin_tags_supported")?.as_deref()
+            == Some(if supported { "1" } else { "0" })
+        {
+            return Ok(());
+        }
         set_meta(
             &s.conn,
             "server_origin_tags_supported",
@@ -4131,6 +4180,14 @@ impl Client {
     ) -> Result<String, Error> {
         let mut guard = self.lock()?;
         let (conn, ctx) = guard.parts();
+        if get_meta(conn, "server_compaction_supported")?.as_deref()
+            == Some(if supported { "1" } else { "0" })
+            && get_meta(conn, "server_compaction_active")?.as_deref()
+                == Some(if active { "1" } else { "0" })
+            && !compaction_backfill_has_work(conn, &ctx)?
+        {
+            return Ok(compaction_readiness(conn, &ctx)?.to_string());
+        }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         set_meta(
             &tx,
@@ -6342,6 +6399,44 @@ impl Client {
             .map(u32::to_string)
             .collect::<Vec<_>>()
             .join(",");
+        let exempt = snapshot_reuse_source_for_gc(conn)?.unwrap_or(i64::MIN);
+        let dead_generation = conn
+            .query_row(snapshot_sql::DEAD_GENERATION, [exempt], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if !dead_generation
+            && !snapshot_projection::has_garbage(conn)?
+            && active_generation(conn)?.filter(|g| g.published).is_none()
+            && !snapshot_projection::has_active_advance(conn)?
+            && (epochs.is_empty()
+                || !conn.query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM journal INDEXED BY journal_apply_eligible WHERE status='pending' AND reason IS NOT 'snapshot_rcs_isolated' AND cursor<=?1 AND key_epoch IN ({epochs}))"),
+                    params![frontier],
+                    |row| row.get::<_, bool>(0),
+                )?)
+            && (limit == 0 || !snapshot_projection::has_rcs_metadata_supersede_work(conn)?)
+            && !exists(conn, "SELECT 1 FROM contact_book_deletion_completion LIMIT 1")?
+            && !exists(conn, "SELECT 1 FROM contact_book_deletion_completion_contacts LIMIT 1")?
+            && get_meta(conn, PROCESSED_CURSOR_META)?.as_deref()
+                == Some(frontier.to_string().as_str())
+            && !attachment_retention::has_staging_restores(conn)?
+        {
+            let waiting: i64 = conn.query_row(
+                &format!("SELECT COUNT(*) FROM journal WHERE status='pending' AND reason IS NOT 'snapshot_rcs_isolated' AND cursor<=?1 AND key_epoch NOT IN ({epochs})"),
+                params![frontier],
+                |row| row.get(0),
+            )?;
+            let report = ApplyReport {
+                waiting_for_keys: usize::try_from(waiting).map_err(|_| Error::Database)?,
+                ..ApplyReport::default()
+            };
+            if get_meta(conn, "conversation_merge_dirty")?.as_deref() != Some("0")
+                || conversation_merge::has_work(conn)?
+            {
+                conversation_merge::converge(conn, 8)?;
+            }
+            return Ok(report);
+        }
         let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut report = ApplyReport::default();
         collect_snapshot_garbage(&tx)?;
@@ -6798,8 +6893,14 @@ impl Client {
     pub fn publish_send_cancellation_capability(&self, supported: bool) -> Result<(), Error> {
         let mut store = self.lock()?;
         let (conn, ctx) = store.parts();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let epoch = ctx.active_epoch.ok_or(Error::KeysUnavailable)?;
+        let previous: Option<bool> = conn.query_row(
+            "SELECT supported FROM send_cancellation_capabilities WHERE device_id=? AND key_epoch=?", params![ctx.device_id.to_string(), epoch], |row| row.get(0),
+        ).optional()?;
+        if previous == Some(supported) {
+            return Ok(());
+        }
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let previous: Option<bool> = tx.query_row(
             "SELECT supported FROM send_cancellation_capabilities WHERE device_id=? AND key_epoch=?", params![ctx.device_id.to_string(), epoch], |row| row.get(0),
         ).optional()?;
@@ -6827,6 +6928,14 @@ impl Client {
         let mut store = self.lock()?;
         ensure_recovery_complete(&store)?;
         let (conn, ctx) = store.parts();
+        let pending: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM send_cancellations WHERE target_gateway_id=? AND state='requested')",
+            [ctx.device_id.to_string()],
+            |row| row.get(0),
+        )?;
+        if !pending {
+            return Ok(false);
+        }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let rows = tx.prepare("SELECT message_id,command_id FROM send_cancellations WHERE target_gateway_id=? AND state='requested'")?
             .query_map([ctx.device_id.to_string()], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
@@ -17190,6 +17299,37 @@ fn backfill_wire(
 /// retries queued rows whose epoch is now unlocked (bounded, never a whole-history rescan), and
 /// a row leaves the queue only once learned or definitively rejected. The backfill is complete
 /// once both scans reached their end; compaction is ready only while the queue is also empty.
+fn compaction_backfill_has_work(conn: &Connection, ctx: &Ctx) -> Result<bool, Error> {
+    if get_meta(conn, "compaction_backfill_complete")?.as_deref() != Some("1") {
+        return Ok(true);
+    }
+    let epochs = ctx
+        .keys
+        .keys()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    if !epochs.is_empty()
+        && conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM compaction_backfill_skipped WHERE key_epoch IN ({epochs}))"),
+            [],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Ok(true);
+    }
+    let cursor = |key: &str| -> Result<i64, Error> {
+        Ok(get_meta(conn, key)?
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0))
+    };
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM outbox WHERE seq>?1) OR EXISTS(SELECT 1 FROM journal WHERE cursor>?2 AND status!='quarantined')",
+        params![cursor("compaction_backfill_outbox")?, cursor("compaction_backfill_journal")?],
+        |row| row.get(0),
+    )?)
+}
+
 fn compaction_backfill(conn: &Connection, ctx: &Ctx, limit: usize) -> Result<usize, Error> {
     let own = ctx.device_id.to_string();
     let cursor = |key: &str| -> Result<i64, Error> {

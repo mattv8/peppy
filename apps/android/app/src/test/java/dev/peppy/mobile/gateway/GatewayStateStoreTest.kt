@@ -23,6 +23,36 @@ class GatewayStateStoreTest {
     private val SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000L
     private val PREFS_NAME = "peppy-gateway-state"
 
+    @Test fun staleSetupCleanupCommitsOnlyWhenFieldsExist() {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().clear().putString("phase.v1", "LIVE").commit()
+        var commits = 0
+        val wrapped = object : android.content.ContextWrapper(context) {
+            override fun getSharedPreferences(name: String, mode: Int): android.content.SharedPreferences {
+                val original = super.getSharedPreferences(name, mode)
+                return object : android.content.SharedPreferences by original {
+                    override fun edit(): android.content.SharedPreferences.Editor {
+                        val editor = original.edit()
+                        return object : android.content.SharedPreferences.Editor by editor {
+                            override fun remove(key: String): android.content.SharedPreferences.Editor {
+                                editor.remove(key)
+                                return this
+                            }
+                            override fun commit(): Boolean { commits++; return editor.commit() }
+                        }
+                    }
+                }
+            }
+        }
+        val store = GatewayStateStore(wrapped)
+        store.clearStaleSetupProgress()
+        assertEquals(0, commits)
+        prefs.edit().putString("setup-phase.v1", "DOWNLOADING").commit()
+        store.clearStaleSetupProgress()
+        store.clearStaleSetupProgress()
+        assertEquals(1, commits)
+    }
+
     @Test
     fun softRejectionKeepsFirstSeenAcrossAttemptsAndRestartsOnCodeChangeOrClockStep() {
         assertEquals(SoftRejection("http_403", 5_000L, 1), state.recordSoftRejection("http_403", 5_000L))

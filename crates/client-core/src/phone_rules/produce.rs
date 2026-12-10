@@ -159,6 +159,9 @@ impl Client {
         let Ok(epoch) = active_epoch(&ctx) else {
             return Ok(false);
         };
+        if !capability_due(conn, &ctx, epoch, now_ms)? {
+            return Ok(false);
+        }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if !capability_due(&tx, &ctx, epoch, now_ms)? {
             return Ok(false);

@@ -23,6 +23,107 @@ import dev.peppy.mobile.diagnostics.SyncTraceField
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class GatewayWorkTest {
+    @Test fun drainingCapabilitiesStayLazyUntilBootstrapFinishes() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val state = dev.peppy.mobile.gateway.GatewayStateStore(context)
+        state.startBootstrap()
+        state.advance(dev.peppy.mobile.gateway.SyncPhase.BOOTSTRAP_DRAINING)
+        var remaining = true
+        var elapsed = 0L
+        val client = java.lang.reflect.Proxy.newProxyInstance(
+            uniffi.peppy_mobile_bindings.NativeClientInterface::class.java.classLoader,
+            arrayOf(uniffi.peppy_mobile_bindings.NativeClientInterface::class.java),
+        ) { _, method, _ ->
+            check(method.name == "applyPending" || method.name.startsWith("applyPending-")) { method.name }
+            if (remaining) elapsed = GatewaySync.SNAPSHOT_DRAIN_BUDGET_MS + 1
+            uniffi.peppy_mobile_bindings.NativeApplyReport(0uL, 0uL, 0uL, 0uL, if (remaining) 1uL else 0uL, 0uL)
+        } as uniffi.peppy_mobile_bindings.NativeClientInterface
+        var calls = 0
+        val supplied = org.json.JSONObject("""{"capabilities":{"setup":{"state":"original"}}}""")
+        LoopbackHttpServer { LoopbackHttpServer.Response(204) }.use { server ->
+            val sync = GatewaySync(
+                SyncTransport(client, dev.peppy.mobile.gateway.GatewayHttp(server.origin, "token"), state, "device",
+                    org.json.JSONObject(), { calls++; supplied }),
+                SyncEffectRunners(
+                    { dev.peppy.mobile.sms.DispatchSummary(0, 0, 0, false) },
+                    { dev.peppy.mobile.mms.MmsTransferResult(false, 0, 0, emptyList()) },
+                    { false }, { false }, {}, {}, { false }, { false }, {}, {}, { false },
+                ),
+                SyncCallbacks({ true }, { commit -> commit(); true }, { true }, { 0L }, { elapsed }),
+            )
+            val capabilities = GatewaySync::class.java.getDeclaredMethod("capabilitiesForPhase").apply { isAccessible = true }
+            val finish = GatewaySync::class.java.getDeclaredMethod("finishBootstrap").apply { isAccessible = true }
+            capabilities.invoke(sync)
+            assertEquals(true, finish.invoke(sync))
+            assertEquals(0, calls)
+            assertEquals(dev.peppy.mobile.gateway.SyncPhase.BOOTSTRAP_DRAINING, state.phase)
+            remaining = false
+            elapsed = 0L
+            assertEquals(false, finish.invoke(sync))
+            assertEquals(dev.peppy.mobile.gateway.SyncPhase.LIVE, state.phase)
+            assertEquals(1, calls)
+            assertEquals("original", supplied.getJSONObject("capabilities").getJSONObject("setup").getString("state"))
+        }
+    }
+
+    @Test fun callbackReplayReopensAfterSmsRetiresClient() {
+        class Client(var retired: Boolean = false)
+        val first = Client()
+        val replacement = Client()
+        var current = first
+        var opens = 0
+        var mmsReplayed = false
+        replaySmsAndMmsCallbacks(
+            openClient = { opens++; current },
+            replaySms = { it.retired = true; current = replacement },
+            replayMms = { check(!it.retired); mmsReplayed = it === replacement },
+        )
+        assertEquals(2, opens)
+        assertTrue(mmsReplayed)
+    }
+
+    @Test fun failedPeriodicRegistrationRetriesAndNewManagerRegisters() {
+        val context = testContext()
+        val first = WorkManager.getInstance(context)
+        var builds = 0
+        val registration = PeriodicWorkRegistration("registration-retry-test") {
+            builds++
+            if (builds == 1) throw IllegalStateException("request failed")
+            androidx.work.PeriodicWorkRequestBuilder<MmsCaptureWorker>(15, java.util.concurrent.TimeUnit.MINUTES).build()
+        }
+        try {
+            registration.ensure(first)
+            fail("expected request failure")
+        } catch (_: IllegalStateException) {}
+        registration.ensure(first)
+        assertEquals(2, builds)
+        assertEquals(1, first.getWorkInfosForUniqueWork("registration-retry-test").get().size)
+        WorkManagerTestInitHelper.initializeTestWorkManager(
+            context,
+            Configuration.Builder().setExecutor(SynchronousExecutor()).build(),
+        )
+        val second = WorkManager.getInstance(context)
+        assertNotSame(first, second)
+        registration.ensure(second)
+        assertEquals(3, builds)
+        assertEquals(1, second.getWorkInfosForUniqueWork("registration-retry-test").get().size)
+    }
+
+    @Test fun capturePeriodicRegistrationIsDeduplicatedForCurrentWorkManager() {
+        val context = testContext()
+        val manager = WorkManager.getInstance(context)
+        MmsCaptureWork.ensurePeriodic(context)
+        SmsCaptureWork.ensurePeriodic(context)
+        manager.cancelUniqueWork(MmsCaptureWork.PERIODIC_NAME).result.get()
+        manager.cancelUniqueWork(SmsCaptureWork.PERIODIC_NAME).result.get()
+        MmsCaptureWork.ensurePeriodic(context)
+        SmsCaptureWork.ensurePeriodic(context)
+        assertEquals(1, manager.getWorkInfosForUniqueWork(MmsCaptureWork.PERIODIC_NAME).get().size)
+        assertEquals(1, manager.getWorkInfosForUniqueWork(SmsCaptureWork.PERIODIC_NAME).get().size)
+        assertEquals(androidx.work.WorkInfo.State.CANCELLED, manager.getWorkInfosForUniqueWork(MmsCaptureWork.PERIODIC_NAME).get().single().state)
+        assertEquals(androidx.work.WorkInfo.State.CANCELLED, manager.getWorkInfosForUniqueWork(SmsCaptureWork.PERIODIC_NAME).get().single().state)
+    }
+
     @Test fun productionCoalescerAppendsOnlyOneSuccessorForAnActivePass() {
         val coalescer = GatewaySyncCoalescer()
         coalescer.begin()

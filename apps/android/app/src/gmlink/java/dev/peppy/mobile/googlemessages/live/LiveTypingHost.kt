@@ -7,9 +7,9 @@ import android.os.SystemClock
 import dev.peppy.mobile.diagnostics.recordGoogleMessagesLinkEvent
 import java.security.SecureRandom
 import java.util.Base64
-import java.util.concurrent.Executors
 import java.util.concurrent.Executor
 import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -54,7 +54,10 @@ class LiveTypingHost private constructor(
     private val connectivity: ConnectivityManager?,
     private val scheduler: LiveScheduler,
     private val clock: LiveClock,
-    private val executor: Executor = Executors.newSingleThreadScheduledExecutor(),
+    private val executor: Executor = executorForScheduler(),
+    private val usesSharedDefaultClient: Boolean = false,
+    private val registerNetwork: (ConnectivityManager.NetworkCallback) -> Unit = { connectivity?.registerDefaultNetworkCallback(it) },
+    private val unregisterNetwork: (ConnectivityManager.NetworkCallback) -> Unit = { connectivity?.unregisterNetworkCallback(it) },
 ) {
     private val random = SecureRandom()
     private var socket: WebSocket? = null
@@ -75,23 +78,33 @@ class LiveTypingHost private constructor(
     private var disabledNotified = false
     @Volatile private var stopped = true
     private var networkRegistered = false
+    private var defaultClientActive = false
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) = execute(::networkChanged)
         override fun onLost(network: Network) = execute(::networkChanged)
     }
 
-    constructor(context: Context) : this(defaultSocketFactory(), context.getSystemService(ConnectivityManager::class.java), ExecutorScheduler(executorForScheduler()), ElapsedClock)
+    constructor(context: Context) : this(defaultSocketFactory(), context.getSystemService(ConnectivityManager::class.java), ExecutorScheduler(executorForScheduler()), ElapsedClock, usesSharedDefaultClient = true)
 
     fun start(credentials: LiveTypingCredentials, listener: LiveTypingListener) = execute {
-        stopLocked(LiveTypingDisabledReason.STOPPED, notify = false)
-        this.credentials = credentials
-        this.listener = listener
-        stopped = false
-        protocolRejections = 0
-        resetDisableNotification()
-        registerNetworkCallback()
-        connect()
+        try {
+            stopLocked(LiveTypingDisabledReason.STOPPED, notify = false, retainDefaultClient = defaultClientActive)
+            if (usesSharedDefaultClient && !defaultClientActive) {
+                synchronized(defaultClientLock) { activeDefaultClients++ }
+                defaultClientActive = true
+            }
+            this.credentials = credentials
+            this.listener = listener
+            stopped = false
+            protocolRejections = 0
+            resetDisableNotification()
+            registerNetworkCallback()
+            connect()
+        } catch (failure: Throwable) {
+            stopLocked(LiveTypingDisabledReason.STOPPED, notify = false)
+            throw failure
+        }
     }
 
     fun stop() = execute { stopLocked(LiveTypingDisabledReason.STOPPED, notify = true) }
@@ -324,22 +337,50 @@ class LiveTypingHost private constructor(
         return (socketIncarnation shl PUBLICATION_BITS) or membershipPublication
     }
 
-    private fun stopLocked(reason: LiveTypingDisabledReason, notify: Boolean) {
+    private fun stopLocked(reason: LiveTypingDisabledReason, notify: Boolean, retainDefaultClient: Boolean = false) {
         retry?.cancel()
         retry = null
         val wasActive = !stopped
         stopped = true
-        retireSocket()
-        connection?.retire()
-        connection = null
-        bootstrapConnectionId = null
-        credentials = null
-        if (networkRegistered) {
-            connectivity?.unregisterNetworkCallback(networkCallback)
-            networkRegistered = false
+        try {
+            var firstError: Throwable? = null
+            try {
+                retireSocket()
+                connection?.retire()
+            } catch (t: Throwable) {
+                firstError = t
+            } finally {
+                connection = null
+                bootstrapConnectionId = null
+                credentials = null
+            }
+            if (networkRegistered) {
+                networkRegistered = false
+                try {
+                    unregisterNetwork(networkCallback)
+                } catch (t: Throwable) {
+                    if (firstError == null) firstError = t else firstError.addSuppressed(t)
+                }
+            }
+            try {
+                if (notify && wasActive) markDisabled(reason) else clearReadyWithoutNotification()
+            } catch (t: Throwable) {
+                if (firstError == null) firstError = t else firstError.addSuppressed(t)
+            }
+            if (firstError != null) throw firstError
+        } finally {
+            listener = null
+            if (defaultClientActive && !retainDefaultClient) {
+                synchronized(defaultClientLock) {
+                    defaultClientActive = false
+                    activeDefaultClients--
+                    if (activeDefaultClients == 0) {
+                        sharedDefaultClient.connectionPool.evictAll()
+                        defaultClientEvictions++
+                    }
+                }
+            }
         }
-        if (notify && wasActive) markDisabled(reason) else clearReadyWithoutNotification()
-        listener = null
     }
 
     private fun retireSocket() {
@@ -355,8 +396,8 @@ class LiveTypingHost private constructor(
     }
 
     private fun registerNetworkCallback() {
-        if (!networkRegistered && connectivity != null) {
-            connectivity.registerDefaultNetworkCallback(networkCallback)
+        if (!networkRegistered) {
+            registerNetwork(networkCallback)
             networkRegistered = true
         }
     }
@@ -377,6 +418,12 @@ class LiveTypingHost private constructor(
         private const val PUBLICATION_MASK = 0xffff_ffffL
         private val ElapsedClock = object : LiveClock { override fun elapsedRealtime(): Long = SystemClock.elapsedRealtime() }
         private val TestClock = object : LiveClock { override fun elapsedRealtime(): Long = 0L }
+        private val defaultClientLock = Any()
+        private var activeDefaultClients = 0
+        private var defaultClientEvictions = 0
+        private val sharedDefaultClient by lazy {
+            OkHttpClient.Builder().pingInterval(25, TimeUnit.SECONDS).followRedirects(false).build()
+        }
 
         fun requestFor(credentials: LiveTypingCredentials): Request {
             val origin = java.net.URI(credentials.origin)
@@ -393,17 +440,37 @@ class LiveTypingHost private constructor(
             factory: (Request, WebSocketListener) -> WebSocket,
             scheduler: LiveScheduler = ExecutorScheduler(executorForScheduler()),
             clock: LiveClock = TestClock,
-            executor: Executor = Executors.newSingleThreadScheduledExecutor(),
+            executor: Executor = executorForScheduler(),
         ) = LiveTypingHost(factory, null, scheduler, clock, executor)
+
+        internal fun createForDefaultClientTest(
+            factory: (Request, WebSocketListener) -> WebSocket,
+            scheduler: LiveScheduler,
+            executor: Executor,
+            registerNetwork: (ConnectivityManager.NetworkCallback) -> Unit = {},
+            unregisterNetwork: (ConnectivityManager.NetworkCallback) -> Unit = {},
+        ) = LiveTypingHost(
+            factory, null, scheduler, TestClock, executor,
+            usesSharedDefaultClient = true,
+            registerNetwork = registerNetwork,
+            unregisterNetwork = unregisterNetwork,
+        )
+
+        internal fun defaultClientStateForTest() = synchronized(defaultClientLock) {
+            activeDefaultClients to defaultClientEvictions
+        }
 
         fun isOutboundFrame(frameJson: String) = utf8Bytes(frameJson) <= LiveTransport.MAX_TEXT_BYTES
 
-        private fun defaultSocketFactory(): (Request, WebSocketListener) -> WebSocket {
-            val client = OkHttpClient.Builder().pingInterval(25, TimeUnit.SECONDS).followRedirects(false).build()
-            return { request, listener -> client.newWebSocket(request, listener) }
-        }
+        private fun defaultSocketFactory(): (Request, WebSocketListener) -> WebSocket =
+            { request, listener -> sharedDefaultClient.newWebSocket(request, listener) }
 
-        private fun executorForScheduler() = Executors.newSingleThreadScheduledExecutor()
+        private fun executorForScheduler() = ScheduledThreadPoolExecutor(1, { task ->
+            Thread(task, "peppy-live-typing").apply { isDaemon = true }
+        }).apply {
+            setKeepAliveTime(60L, TimeUnit.SECONDS)
+            allowCoreThreadTimeOut(true)
+        }
 
         private fun utf8Bytes(value: String) = value.toByteArray(Charsets.UTF_8).size
     }

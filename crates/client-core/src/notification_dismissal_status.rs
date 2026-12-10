@@ -111,6 +111,48 @@ fn should_publish(
         || (status.is_some() && !changed && max_pending > watermark)
 }
 
+struct PendingPublication {
+    status: Option<NotificationDismissalBlockReason>,
+    code: Option<&'static str>,
+    max_pending: i64,
+}
+
+/// The publication decision read from `conn`, shared by the preflight check and the transactional
+/// recheck so both use the same predicates. Returns `Some(PendingPublication)` when this phone
+/// should publish now, and `None` otherwise.
+fn pending_publication(
+    conn: &Connection,
+    device: &str,
+    epoch: u32,
+    platform: GatewayPlatform,
+    facts: GatewayHostFacts,
+) -> Result<Option<PendingPublication>, Error> {
+    let settings = crate::gateway_settings::load(conn)?;
+    let capabilities = Client::gateway_capabilities(platform, facts);
+    let status =
+        crate::gateway_settings::notification_policy_block(&settings, &capabilities, facts);
+    let (pending, max_pending): (i64, i64) =
+        conn.query_row(PENDING_OWN_DISMISSALS_SQL, params![device, epoch], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+    let stored: Option<(Option<String>, i64)> = conn
+        .query_row(
+            "SELECT blocked_reason,dismissal_watermark FROM notification_dismissal_statuses WHERE device_id=?",
+            [device],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let code = status.map(NotificationDismissalBlockReason::code);
+    if !should_publish(stored.as_ref(), code, pending, max_pending) {
+        return Ok(None);
+    }
+    Ok(Some(PendingPublication {
+        status,
+        code,
+        max_pending,
+    }))
+}
+
 impl Client {
     /// Publishes this phone's dismissal availability when a computer needs to know it. Android only:
     /// any other platform returns `Ok(false)` and writes nothing. Returns whether an event was queued.
@@ -136,26 +178,18 @@ impl Client {
             .filter(|epoch| ctx.keys.contains_key(epoch))
             .ok_or(Error::KeysUnavailable)?;
         let device = ctx.device_id.to_string();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let settings = crate::gateway_settings::load(&tx)?;
-        let capabilities = Client::gateway_capabilities(platform, facts);
-        let status =
-            crate::gateway_settings::notification_policy_block(&settings, &capabilities, facts);
-        let (pending, max_pending): (i64, i64) =
-            tx.query_row(PENDING_OWN_DISMISSALS_SQL, params![device, epoch], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })?;
-        let stored: Option<(Option<String>, i64)> = tx
-            .query_row(
-                "SELECT blocked_reason,dismissal_watermark FROM notification_dismissal_statuses WHERE device_id=?",
-                [&device],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        let code = status.map(NotificationDismissalBlockReason::code);
-        if !should_publish(stored.as_ref(), code, pending, max_pending) {
+        if pending_publication(conn, &device, epoch, platform, facts)?.is_none() {
             return Ok(false);
         }
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(PendingPublication {
+            status,
+            code,
+            max_pending,
+        }) = pending_publication(&tx, &device, epoch, platform, facts)?
+        else {
+            return Ok(false);
+        };
         let payload = PrivatePayload::NotificationDismissalStatus {
             source_device_id: ctx.device_id,
             blocked: status,
@@ -607,6 +641,49 @@ mod tests {
         assert!(!publish(&fixture, android_facts()));
         assert_eq!(outbox(&fixture), 0);
         assert_eq!(own_row(&fixture), None);
+    }
+
+    #[test]
+    fn idle_status_does_not_acquire_writer_lock_but_pending_dismissal_publishes() {
+        let fixture = crate::phone_read::idle_lock_test::Fixture::new();
+        let facts = android_facts();
+        fixture.idle(|| {
+            assert!(
+                !fixture
+                    .client
+                    .publish_notification_dismissal_status(GatewayPlatform::Android, facts, 1000)
+                    .unwrap()
+            );
+        });
+        {
+            let store = fixture.client.lock().unwrap();
+            let device = store.config.device_id.to_string();
+            store.conn.execute("INSERT INTO notifications(source_device_id,notification_key,lifetime,instance,package_name,app_name,title,text,posted_at,dismissible,seen,removed,source_sequence) VALUES(?,'k','life','inst','com.example','Example','t','x',1,1,0,0,1)", [&device]).unwrap();
+            store.conn.execute("INSERT INTO notification_dismissals(id,source_device_id,notification_key,lifetime,instance,historical,completed,key_epoch) VALUES(?,?,'k','life','inst',0,0,1)", params![uuid::Uuid::new_v4().to_string(), device]).unwrap();
+            store
+                .conn
+                .execute(
+                    "UPDATE gateway_settings SET mirroring_enabled=0 WHERE id=1",
+                    [],
+                )
+                .unwrap();
+        }
+        let before = fixture.version();
+        assert!(
+            fixture
+                .client
+                .publish_notification_dismissal_status(GatewayPlatform::Android, facts, 1000)
+                .unwrap()
+        );
+        assert_ne!(fixture.version(), before);
+        fixture.idle(|| {
+            assert!(
+                !fixture
+                    .client
+                    .publish_notification_dismissal_status(GatewayPlatform::Android, facts, 1000)
+                    .unwrap()
+            );
+        });
     }
 
     #[test]
