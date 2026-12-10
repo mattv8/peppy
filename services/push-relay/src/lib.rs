@@ -56,10 +56,10 @@ const CHALLENGE_SEND_PROVIDER_LIMIT: usize = 32;
 pub struct AppState {
     pool: PgPool,
     provider: Arc<dyn PushProvider>,
-    admissions: Arc<Mutex<HashMap<String, Admission>>>,
-    challenge_admissions: Arc<Mutex<HashMap<Vec<u8>, Admission>>>,
-    wake_admissions: Arc<Mutex<HashMap<String, Admission>>>,
-    management_admissions: Arc<Mutex<HashMap<String, Admission>>>,
+    admissions: Arc<Mutex<FixedWindowLimiter>>,
+    challenge_admissions: Arc<Mutex<SlidingTtlLimiter>>,
+    wake_admissions: Arc<Mutex<FixedWindowLimiter>>,
+    management_admissions: Arc<Mutex<FixedWindowLimiter>>,
     global_challenge_sends: Arc<Semaphore>,
     apns_challenge_sends: Arc<Semaphore>,
     fcm_challenge_sends: Arc<Semaphore>,
@@ -72,11 +72,102 @@ struct Admission {
     count: u32,
 }
 
+#[derive(Default)]
+struct FixedWindowLimiter {
+    current_window: Option<SystemTime>,
+    max_window: Option<SystemTime>,
+    entries: HashMap<String, Admission>,
+}
+
+impl FixedWindowLimiter {
+    fn admit(&mut self, key: String, window: SystemTime, limit: u32) -> Result<(), AdmissionError> {
+        if self.current_window == Some(window) && self.max_window == Some(window) {
+            // Every retained entry belongs to this window.
+        } else if self.max_window.is_some_and(|max| {
+            window
+                .duration_since(max)
+                .is_ok_and(|elapsed| elapsed >= ADMISSION_WINDOW)
+        }) {
+            self.entries.clear();
+            self.current_window = Some(window);
+            self.max_window = Some(window);
+        } else {
+            self.entries.retain(|_, value| {
+                window
+                    .duration_since(value.window)
+                    .map(|elapsed| elapsed < ADMISSION_WINDOW)
+                    .unwrap_or(true)
+            });
+            self.current_window = Some(window);
+            self.max_window = Some(
+                self.entries
+                    .values()
+                    .map(|value| value.window)
+                    .max()
+                    .unwrap_or(window)
+                    .max(window),
+            );
+        }
+        increment_bounded_entry(&mut self.entries, key, window, limit)
+    }
+}
+
+#[derive(Default)]
+struct SlidingTtlLimiter {
+    min_window: Option<SystemTime>,
+    entries: HashMap<Vec<u8>, Admission>,
+}
+
+impl SlidingTtlLimiter {
+    fn admit(&mut self, key: Vec<u8>, now: SystemTime) -> Result<(), AdmissionError> {
+        if self.min_window.is_some_and(|min| {
+            now.duration_since(min)
+                .is_ok_and(|elapsed| elapsed >= CHALLENGE_TTL)
+        }) {
+            self.entries.retain(|_, value| {
+                now.duration_since(value.window)
+                    .map(|elapsed| elapsed < CHALLENGE_TTL)
+                    .unwrap_or(true)
+            });
+            self.min_window = self.entries.values().map(|value| value.window).min();
+        }
+        let is_new = !self.entries.contains_key(&key);
+        let result = increment_bounded_entry(&mut self.entries, key, now, 3);
+        if is_new && result.is_ok() {
+            self.min_window = Some(self.min_window.map_or(now, |min| min.min(now)));
+        }
+        result
+    }
+}
+
+fn increment_bounded_entry<K: Eq + std::hash::Hash>(
+    entries: &mut HashMap<K, Admission>,
+    key: K,
+    window: SystemTime,
+    limit: u32,
+) -> Result<(), AdmissionError> {
+    if entries.len() >= ADMISSION_MAP_CAP && !entries.contains_key(&key) {
+        return Err(AdmissionError::RateLimited);
+    }
+    let entry = entries.entry(key).or_insert(Admission { window, count: 0 });
+    if entry.count >= limit {
+        return Err(AdmissionError::RateLimited);
+    }
+    entry.count += 1;
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
-enum AdmissionKind {
+enum PrefilterKind {
     Registration,
     Wake,
     Management,
+}
+
+#[derive(Clone, Copy)]
+enum DurableAdmissionKind {
+    Registration,
+    Wake,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -85,12 +176,11 @@ enum AdmissionError {
     DatabaseUnavailable,
 }
 
-impl AdmissionKind {
+impl DurableAdmissionKind {
     fn name(self) -> &'static str {
         match self {
             Self::Registration => "registration",
             Self::Wake => "wake",
-            Self::Management => "management",
         }
     }
 }
@@ -256,10 +346,22 @@ type ApiResult<T> = Result<(StatusCode, Json<T>), (StatusCode, Json<ApiError>)>;
 
 impl AppState {
     pub fn new(pool: PgPool) -> Self {
-        Self::with_provider(pool, Arc::new(UnconfiguredProvider))
+        Self::with_provider_proxy_cidrs_and_wake_limit(
+            pool,
+            Arc::new(UnconfiguredProvider),
+            Vec::new(),
+            "unknown".into(),
+            WAKE_ADMISSION_LIMIT.into(),
+        )
     }
     pub fn with_provider(pool: PgPool, provider: Arc<dyn PushProvider>) -> Self {
-        Self::with_provider_and_proxy_cidrs(pool, provider, Vec::new(), "unknown".into())
+        Self::with_provider_proxy_cidrs_and_wake_limit(
+            pool,
+            provider,
+            Vec::new(),
+            "unknown".into(),
+            WAKE_ADMISSION_LIMIT.into(),
+        )
     }
     pub fn with_provider_and_proxy_cidrs(
         pool: PgPool,
@@ -285,10 +387,10 @@ impl AppState {
         Self {
             pool,
             provider,
-            admissions: Arc::new(Mutex::new(HashMap::new())),
-            challenge_admissions: Arc::new(Mutex::new(HashMap::new())),
-            wake_admissions: Arc::new(Mutex::new(HashMap::new())),
-            management_admissions: Arc::new(Mutex::new(HashMap::new())),
+            admissions: Arc::new(Mutex::new(FixedWindowLimiter::default())),
+            challenge_admissions: Arc::new(Mutex::new(SlidingTtlLimiter::default())),
+            wake_admissions: Arc::new(Mutex::new(FixedWindowLimiter::default())),
+            management_admissions: Arc::new(Mutex::new(FixedWindowLimiter::default())),
             global_challenge_sends: Arc::new(Semaphore::new(CHALLENGE_SEND_GLOBAL_LIMIT)),
             apns_challenge_sends: Arc::new(Semaphore::new(CHALLENGE_SEND_PROVIDER_LIMIT)),
             fcm_challenge_sends: Arc::new(Semaphore::new(CHALLENGE_SEND_PROVIDER_LIMIT)),
@@ -302,32 +404,15 @@ impl AppState {
     }
     async fn admit_registration(&self, ip: SocketAddr) -> Result<(), AdmissionError> {
         let source = self
-            .prefilter_admit(AdmissionKind::Registration, ip)
+            .prefilter_admit(PrefilterKind::Registration, ip)
             .await?;
-        self.admit_durable(AdmissionKind::Registration, source)
+        self.admit_durable(DurableAdmissionKind::Registration, source)
             .await
     }
     async fn admit_challenge(&self, provider: Provider, token: &str) -> Result<(), AdmissionError> {
         let key = digest(&format!("{}:{token}", provider_name(provider)));
         let now = SystemTime::now();
-        let mut entries = self.challenge_admissions.lock().await;
-        entries.retain(|_, value| {
-            now.duration_since(value.window)
-                .map(|elapsed| elapsed < CHALLENGE_TTL)
-                .unwrap_or(true)
-        });
-        if entries.len() >= ADMISSION_MAP_CAP && !entries.contains_key(&key) {
-            return Err(AdmissionError::RateLimited);
-        }
-        let entry = entries.entry(key).or_insert(Admission {
-            window: now,
-            count: 0,
-        });
-        if entry.count >= 3 {
-            return Err(AdmissionError::RateLimited);
-        }
-        entry.count += 1;
-        Ok(())
+        self.challenge_admissions.lock().await.admit(key, now)
     }
     /// Takes a non-waiting permit for one provider challenge send. Saturation is rejected
     /// with the source throttle's response, so the provider is never called.
@@ -353,7 +438,7 @@ impl AppState {
         transaction: &mut Transaction<'_, Postgres>,
     ) -> Result<(), AdmissionError> {
         self.admit_durable_with(
-            AdmissionKind::Wake,
+            DurableAdmissionKind::Wake,
             route_id.to_string(),
             &mut **transaction,
         )
@@ -365,7 +450,7 @@ impl AppState {
         transaction: &mut Transaction<'_, Postgres>,
     ) -> Result<(), AdmissionError> {
         self.admit_durable_with(
-            AdmissionKind::Wake,
+            DurableAdmissionKind::Wake,
             format!("management:{route_id}"),
             &mut **transaction,
         )
@@ -373,14 +458,14 @@ impl AppState {
     }
     async fn admit_durable(
         &self,
-        kind: AdmissionKind,
+        kind: DurableAdmissionKind,
         source: String,
     ) -> Result<(), AdmissionError> {
         self.admit_durable_with(kind, source, &self.pool).await
     }
     async fn admit_durable_with<'executor, E>(
         &self,
-        kind: AdmissionKind,
+        kind: DurableAdmissionKind,
         source: String,
         executor: E,
     ) -> Result<(), AdmissionError>
@@ -388,9 +473,8 @@ impl AppState {
         E: Executor<'executor, Database = Postgres>,
     {
         let limit = match kind {
-            AdmissionKind::Registration => u32::from(ADMISSION_LIMIT),
-            AdmissionKind::Wake => self.wake_admission_limit,
-            AdmissionKind::Management => self.wake_admission_limit,
+            DurableAdmissionKind::Registration => u32::from(ADMISSION_LIMIT),
+            DurableAdmissionKind::Wake => self.wake_admission_limit,
         };
         let admitted: bool = sqlx::query_scalar(
             "WITH admitted AS (INSERT INTO relay_admissions(admission_kind,source,window_started_at,attempts) VALUES($1,$2,date_trunc('minute', statement_timestamp()),1) ON CONFLICT(admission_kind,source,window_started_at) DO UPDATE SET attempts=relay_admissions.attempts+1 WHERE relay_admissions.attempts < $3 RETURNING attempts) SELECT EXISTS(SELECT 1 FROM admitted)",
@@ -408,45 +492,29 @@ impl AppState {
     }
     async fn prefilter_admit(
         &self,
-        kind: AdmissionKind,
+        kind: PrefilterKind,
         ip: SocketAddr,
     ) -> Result<String, AdmissionError> {
         self.prefilter_admit_at(kind, ip, SystemTime::now()).await
     }
     async fn prefilter_admit_at(
         &self,
-        kind: AdmissionKind,
+        kind: PrefilterKind,
         ip: SocketAddr,
         now: SystemTime,
     ) -> Result<String, AdmissionError> {
         let window = admission_window(now);
         let key = match kind {
-            AdmissionKind::Registration => admission_source(ip.ip()),
-            AdmissionKind::Wake => canonical_source(ip.ip()),
-            AdmissionKind::Management => canonical_source(ip.ip()),
+            PrefilterKind::Registration => admission_source(ip.ip()),
+            PrefilterKind::Wake => canonical_source(ip.ip()),
+            PrefilterKind::Management => canonical_source(ip.ip()),
         };
         let (entries, limit) = match kind {
-            AdmissionKind::Registration => (&self.admissions, u32::from(ADMISSION_LIMIT)),
-            AdmissionKind::Wake => (&self.wake_admissions, self.wake_admission_limit),
-            AdmissionKind::Management => (&self.management_admissions, self.wake_admission_limit),
+            PrefilterKind::Registration => (&self.admissions, u32::from(ADMISSION_LIMIT)),
+            PrefilterKind::Wake => (&self.wake_admissions, self.wake_admission_limit),
+            PrefilterKind::Management => (&self.management_admissions, self.wake_admission_limit),
         };
-        let mut entries = entries.lock().await;
-        entries.retain(|_, value| {
-            window
-                .duration_since(value.window)
-                .map(|elapsed| elapsed < ADMISSION_WINDOW)
-                .unwrap_or(true)
-        });
-        if entries.len() >= ADMISSION_MAP_CAP && !entries.contains_key(&key) {
-            return Err(AdmissionError::RateLimited);
-        }
-        let entry = entries
-            .entry(key.clone())
-            .or_insert(Admission { window, count: 0 });
-        if entry.count >= limit {
-            return Err(AdmissionError::RateLimited);
-        }
-        entry.count += 1;
+        entries.lock().await.admit(key.clone(), window, limit)?;
         Ok(key)
     }
     async fn admit_request(
@@ -461,7 +529,7 @@ impl AppState {
         peer: SocketAddr,
         headers: &HeaderMap,
     ) -> Result<(), AdmissionError> {
-        self.prefilter_admit(AdmissionKind::Wake, self.client_ip(peer, headers))
+        self.prefilter_admit(PrefilterKind::Wake, self.client_ip(peer, headers))
             .await
             .map(|_| ())
     }
@@ -470,7 +538,7 @@ impl AppState {
         peer: SocketAddr,
         headers: &HeaderMap,
     ) -> Result<(), AdmissionError> {
-        self.prefilter_admit(AdmissionKind::Management, self.client_ip(peer, headers))
+        self.prefilter_admit(PrefilterKind::Management, self.client_ip(peer, headers))
             .await
             .map(|_| ())
     }
@@ -2191,11 +2259,11 @@ mod tests {
         let attacker: SocketAddr = "[2001:db8:1:2::1]:443".parse().unwrap();
         let authorized: SocketAddr = "[2001:db8:1:2::2]:443".parse().unwrap();
         state
-            .prefilter_admit(AdmissionKind::Wake, attacker)
+            .prefilter_admit(PrefilterKind::Wake, attacker)
             .await
             .unwrap();
         state
-            .prefilter_admit(AdmissionKind::Wake, authorized)
+            .prefilter_admit(PrefilterKind::Wake, authorized)
             .await
             .unwrap();
         admit_route_wake_in_transaction(&state, &pool, Uuid::new_v4())
@@ -2768,7 +2836,7 @@ mod tests {
         {
             let mut entries = state.challenge_admissions.lock().await;
             for index in 0..ADMISSION_MAP_CAP - 1 {
-                entries.insert(
+                entries.entries.insert(
                     digest(&format!("fcm:current-{index}")),
                     Admission {
                         window: now,
@@ -2776,17 +2844,19 @@ mod tests {
                     },
                 );
             }
-            entries.insert(
+            entries.entries.insert(
                 expired_key.clone(),
                 Admission {
                     window: now - CHALLENGE_TTL - Duration::from_secs(1),
                     count: 3,
                 },
             );
+            entries.min_window = Some(now - CHALLENGE_TTL - Duration::from_secs(1));
         }
 
         assert!(state.admit_challenge(Provider::Fcm, "new").await.is_ok());
-        let entries = state.challenge_admissions.lock().await;
+        let limiter = state.challenge_admissions.lock().await;
+        let entries = &limiter.entries;
         assert_eq!(entries.len(), ADMISSION_MAP_CAP);
         assert!(!entries.contains_key(&expired_key));
         assert_eq!(entries[&digest("fcm:new")].count, 1);
@@ -2803,7 +2873,7 @@ mod tests {
         {
             let mut entries = state.challenge_admissions.lock().await;
             for index in 0..ADMISSION_MAP_CAP {
-                entries.insert(
+                entries.entries.insert(
                     digest(&format!("fcm:token-{index}")),
                     Admission {
                         window: now,
@@ -2811,6 +2881,7 @@ mod tests {
                     },
                 );
             }
+            entries.min_window = Some(now);
         }
 
         assert!(matches!(
@@ -2831,12 +2902,57 @@ mod tests {
             state.admit_challenge(Provider::Fcm, "token-1").await,
             Err(AdmissionError::RateLimited)
         ));
-        let entries = state.challenge_admissions.lock().await;
+        let limiter = state.challenge_admissions.lock().await;
+        let entries = &limiter.entries;
         assert_eq!(entries.len(), ADMISSION_MAP_CAP);
         assert!(!entries.contains_key(&digest("fcm:new")));
         assert_eq!(entries[&digest("fcm:token-0")].count, 3);
         assert_eq!(entries[&digest("fcm:token-1")].count, 3);
         assert!(entries.values().all(|entry| entry.count == 3));
+    }
+
+    #[test]
+    fn limiter_fixed_preserves_future_entries_across_clock_jumps() {
+        let base = SystemTime::UNIX_EPOCH;
+        let mut limiter = FixedWindowLimiter::default();
+        let future = base + Duration::from_secs(600);
+        limiter.admit("a".into(), future, 2).unwrap();
+        limiter.admit("a".into(), future, 2).unwrap();
+        assert!(limiter.admit("a".into(), future, 2).is_err());
+        limiter
+            .admit("b".into(), base + Duration::from_secs(480), 2)
+            .unwrap();
+        limiter
+            .admit("c".into(), base + Duration::from_secs(540), 2)
+            .unwrap();
+        assert!(!limiter.entries.contains_key("b"));
+        assert!(
+            limiter
+                .admit("a".into(), base + Duration::from_secs(540), 2)
+                .is_err()
+        );
+        limiter
+            .admit("d".into(), future + ADMISSION_WINDOW, 2)
+            .unwrap();
+        assert_eq!(limiter.entries.len(), 1);
+    }
+
+    #[test]
+    fn limiter_challenge_expires_before_clock_reversal() {
+        let base = SystemTime::UNIX_EPOCH;
+        let mut limiter = SlidingTtlLimiter::default();
+        for _ in 0..3 {
+            limiter.admit(vec![1], base).unwrap();
+        }
+        limiter
+            .admit(vec![2], base + CHALLENGE_TTL + Duration::from_secs(1))
+            .unwrap();
+        assert!(
+            limiter
+                .admit(vec![1], base + Duration::from_secs(1))
+                .is_ok()
+        );
+        assert_eq!(limiter.entries[&vec![1]].count, 1);
     }
 
     /// Mid-window, so filling the map and the checks after it never straddle a window boundary.
@@ -2853,7 +2969,7 @@ mod tests {
         for segment in 0..ADMISSION_MAP_CAP as u16 {
             state
                 .prefilter_admit_at(
-                    AdmissionKind::Registration,
+                    PrefilterKind::Registration,
                     ipv6_prefix_source(segment),
                     now,
                 )
@@ -2872,13 +2988,13 @@ mod tests {
         fill_registration_admissions_at(&state, now).await;
         assert!(
             state
-                .prefilter_admit_at(AdmissionKind::Registration, ipv6_prefix_source(0), now)
+                .prefilter_admit_at(PrefilterKind::Registration, ipv6_prefix_source(0), now)
                 .await
                 .is_ok()
         );
         assert!(
             state
-                .prefilter_admit_at(AdmissionKind::Registration, ipv6_prefix_source(4096), now)
+                .prefilter_admit_at(PrefilterKind::Registration, ipv6_prefix_source(4096), now)
                 .await
                 .is_err()
         );
@@ -2895,7 +3011,7 @@ mod tests {
         assert!(
             state
                 .prefilter_admit_at(
-                    AdmissionKind::Registration,
+                    PrefilterKind::Registration,
                     ipv6_prefix_source(4096),
                     now + ADMISSION_WINDOW,
                 )

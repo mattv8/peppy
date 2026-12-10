@@ -117,6 +117,21 @@ struct LogoutWaiter {
     sender: oneshot::Sender<Result<(), BridgeError>>,
 }
 
+/// Removes a logout's `tracking.logouts` entry when its `BridgeHandle::logout` future ends,
+/// including when the future is dropped mid-await.
+struct LogoutSlot<'a> {
+    tracking: &'a Mutex<Tracking>,
+    id: Uuid,
+}
+
+impl Drop for LogoutSlot<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut tracking) = self.tracking.lock() {
+            tracking.logouts.remove(&self.id);
+        }
+    }
+}
+
 struct Outbound {
     bytes: Vec<u8>,
     done: oneshot::Sender<Result<(), BridgeError>>,
@@ -151,6 +166,34 @@ impl ConnectionLifecycle {
             return Err(std::io::Error::other("bridge connection closed"));
         }
         unlink()
+    }
+}
+
+#[cfg(test)]
+mod logout_cancel_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_a_logout_mid_await_removes_its_waiter() {
+        let (outbound, _outbound_rx) = mpsc::channel(4);
+        let tracking = Arc::new(Mutex::new(Tracking::default()));
+        let handle = BridgeHandle {
+            outbound,
+            tracking: Arc::clone(&tracking),
+            tasks: Arc::new(Tasks {
+                lifecycle: Arc::new(ConnectionLifecycle {
+                    cancel: CancellationToken::new(),
+                    transition: Mutex::new(()),
+                }),
+                joins: Mutex::new(Some(Vec::new())),
+            }),
+        };
+
+        // No writer replies, so the logout stays pending until the outer timeout drops it.
+        let outcome = timeout(Duration::from_secs(1), handle.logout("whatsapp", "acct1")).await;
+
+        assert!(outcome.is_err(), "logout should still be pending");
+        assert!(tracking.lock().unwrap().logouts.is_empty());
     }
 }
 
@@ -705,6 +748,10 @@ impl BridgeHandle {
                     sender: waiter,
                 },
             );
+        let _slot = LogoutSlot {
+            tracking: &self.tracking,
+            id,
+        };
         let frame = Frame {
             id,
             reply_to: None,
@@ -713,18 +760,14 @@ impl BridgeHandle {
                 account_id: account_id.to_owned(),
             }),
         };
-        let outcome = match send_now(&self.outbound, frame).await {
+        match send_now(&self.outbound, frame).await {
             Ok(()) => match timeout(LOGOUT_TIMEOUT, confirmed).await {
                 Ok(Ok(result)) => result,
                 Ok(Err(_)) => Err(BridgeError::Closed),
                 Err(_) => Err(BridgeError::Timeout),
             },
             Err(error) => Err(error),
-        };
-        if let Ok(mut tracking) = self.tracking.lock() {
-            tracking.logouts.remove(&id);
         }
-        outcome
     }
 
     pub async fn pause(&self) -> Result<(), BridgeError> {

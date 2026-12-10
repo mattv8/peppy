@@ -112,72 +112,89 @@ func (s *session) logout(replyTo protocol.WireUUID, body protocol.Logout) {
 	s.logouts.Add(1)
 	go func() {
 		defer s.logouts.Done()
-		var confirmationReady chan struct{}
-		defer func() {
-			release(s.logoutCalls)
-			if confirmationReady != nil {
-				close(confirmationReady)
-			}
-		}()
-		finalized := false
-		defer func() {
-			if !finalized {
-				s.accountWork.finishLogout(key, false)
-			}
-		}()
-		fail := func() {
-			s.accountWork.finishLogout(key, false)
-			finalized = true
-			s.replyError(replyTo, "logout_failed")
+		ready := s.runLogout(replyTo, module, body, key, done)
+		release(s.logoutCalls)
+		if ready != nil {
+			close(ready)
 		}
-		waitCtx, cancelWait := context.WithTimeout(context.WithoutCancel(s.ctx), cleanupTimeout)
-		defer cancelWait()
-		select {
-		case <-done:
-		case <-waitCtx.Done():
-			fail()
-			return
-		}
-		if waitCtx.Err() != nil {
-			fail()
-			return
-		}
-		s.accountWork.setProviderCall(key, true)
-		networkErr := func() error {
-			defer s.accountWork.setProviderCall(key, false)
-			return module.Logout(s.ctx, body.AccountID)
-		}()
-		// An unknown account means the network already lost it, so the network step succeeded.
-		if errors.Is(networkErr, network.ErrUnknownAccount) {
-			networkErr = nil
-		}
-		if networkErr != nil {
-			log.Printf("bridge: logout incomplete on %s", body.Network)
-			fail()
-			return
-		}
-		purgeCtx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), cleanupTimeout)
-		defer cancel()
-		purgeErr := s.stores.Host.PurgeAccount(purgeCtx, body.Network, body.AccountID)
-		storeErr := s.stores.Accounts.DeleteAccount(purgeCtx, body.Network, body.AccountID)
-		if purgeErr != nil || storeErr != nil {
-			category := "purge_failed"
-			if errors.Is(purgeErr, network.ErrCloseUnconfirmed) || errors.Is(storeErr, network.ErrCloseUnconfirmed) {
-				category = "close_unconfirmed"
-			}
-			log.Printf("bridge: logout %s on %s", category, body.Network)
-			fail()
-			return
-		}
-		s.accountWork.markLogoutSuccess(key)
-		confirmationReady = make(chan struct{})
-		s.logoutConfirmed(replyTo, body, confirmationReady)
-		if s.afterLogoutConfirmation != nil {
-			s.afterLogoutConfirmation()
-		}
-		s.accountWork.finishLogout(key, true)
-		finalized = true
 	}()
+}
+
+// runLogout performs the logout steps for an admitted account. It returns the channel that holds
+// the logged_out confirmation until the caller has released the logout slot, or nil when the
+// logout failed. Every failure finishes the logout unsuccessfully and replies logout_failed.
+func (s *session) runLogout(replyTo protocol.WireUUID, module Network, body protocol.Logout, key accountKey, done <-chan struct{}) chan struct{} {
+	waitCtx, cancelWait := context.WithTimeout(context.WithoutCancel(s.ctx), cleanupTimeout)
+	defer cancelWait()
+	if !awaitLogoutTurn(waitCtx, done) {
+		s.failLogout(replyTo, key)
+		return nil
+	}
+	if err := s.logoutOnNetwork(module, body.AccountID, key); err != nil {
+		log.Printf("bridge: logout incomplete on %s", body.Network)
+		s.failLogout(replyTo, key)
+		return nil
+	}
+	if err := s.eraseAccount(body.Network, body.AccountID); err != nil {
+		log.Printf("bridge: logout %s on %s", logoutFailureCategory(err), body.Network)
+		s.failLogout(replyTo, key)
+		return nil
+	}
+	s.accountWork.markLogoutSuccess(key)
+	ready := make(chan struct{})
+	s.logoutConfirmed(replyTo, body, ready)
+	if s.afterLogoutConfirmation != nil {
+		s.afterLogoutConfirmation()
+	}
+	s.accountWork.finishLogout(key, true)
+	return ready
+}
+
+// awaitLogoutTurn waits for the account's earlier work to finish. It reports false when ctx ends
+// first.
+func awaitLogoutTurn(ctx context.Context, done <-chan struct{}) bool {
+	select {
+	case <-done:
+	case <-ctx.Done():
+		return false
+	}
+	return ctx.Err() == nil
+}
+
+// logoutOnNetwork asks the network to close the account while the account is marked as a provider
+// call. An unknown account means the network already lost it, so that counts as success.
+func (s *session) logoutOnNetwork(module Network, accountID string, key accountKey) error {
+	s.accountWork.setProviderCall(key, true)
+	defer s.accountWork.setProviderCall(key, false)
+	err := module.Logout(s.ctx, accountID)
+	if errors.Is(err, network.ErrUnknownAccount) {
+		return nil
+	}
+	return err
+}
+
+// eraseAccount deletes the account's host records and its account store entry. The result joins
+// both errors.
+func (s *session) eraseAccount(networkID, accountID string) error {
+	purgeCtx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), cleanupTimeout)
+	defer cancel()
+	purgeErr := s.stores.Host.PurgeAccount(purgeCtx, networkID, accountID)
+	storeErr := s.stores.Accounts.DeleteAccount(purgeCtx, networkID, accountID)
+	return errors.Join(purgeErr, storeErr)
+}
+
+// logoutFailureCategory names an erase failure for the log without its details.
+func logoutFailureCategory(err error) string {
+	if errors.Is(err, network.ErrCloseUnconfirmed) {
+		return "close_unconfirmed"
+	}
+	return "purge_failed"
+}
+
+// failLogout finishes the account's logout unsuccessfully and replies logout_failed.
+func (s *session) failLogout(replyTo protocol.WireUUID, key accountKey) {
+	s.accountWork.finishLogout(key, false)
+	s.replyError(replyTo, "logout_failed")
 }
 
 // logoutConfirmed replies to the logout frame with the account's logged_out state. It is sent only

@@ -224,6 +224,7 @@ func (c *Conn) writeLoop() {
 // write starts is skipped here, whether or not its Call is still scheduled to withdraw it. Once
 // the state reads writing, the frame may reach the peer, and the outcome is unknown.
 func (c *Conn) writeOne(it *outgoing) {
+	defer clear(it.frame)
 	if it.ctx != nil && it.ctx.Err() != nil {
 		withdraw(it)
 		return
@@ -438,6 +439,7 @@ func notSent(cause error) error {
 
 // encodeFrame returns the complete frame for e, checking the envelope shape and the size limit.
 func encodeFrame(e Envelope) ([]byte, error) {
+	defer clear(e.B)
 	var buf bytes.Buffer
 	if err := WriteFrame(&buf, e); err != nil {
 		return nil, err
@@ -453,6 +455,7 @@ func marshalBody(in any) (json.RawMessage, error) {
 }
 
 func decodeReply(rep Envelope, out any) error {
+	defer clear(rep.B)
 	if rep.E != nil {
 		return ErrorOf(rep.E.Code, rep.E.Message)
 	}

@@ -362,11 +362,12 @@ impl WebhookEngine {
         let state = self.state(vault, runtime.device_id().0).await?;
         let mut state = state.lock().await?;
         let mut candidate = Self::cloned_state(&state);
-        let hook = candidate
+        let index = candidate
             .webhooks
-            .iter_mut()
-            .find(|hook| hook.id == id)
+            .iter()
+            .position(|hook| hook.id == id)
             .ok_or(WebhookError::Missing)?;
+        let hook = &mut candidate.webhooks[index];
         let changed_delivery_target = hook.url != input.url
             || hook.filter_mode != input.filter_mode
             || hook.filter != input.filter;
@@ -376,25 +377,10 @@ impl WebhookEngine {
         hook.filter_mode = input.filter_mode;
         hook.filter = input.filter;
         hook.paused = input.paused;
-        let snapshot = StoredWebhook {
-            id: hook.id,
-            name: hook.name.clone(),
-            url: hook.url.clone(),
-            events: hook.events.clone(),
-            filter_mode: hook.filter_mode.clone(),
-            filter: hook.filter.clone(),
-            paused: hook.paused,
-            secret: String::new(),
-            created_at_ms: hook.created_at_ms,
-            last_delivery_state: hook.last_delivery_state.clone(),
-            last_delivery_at_ms: hook.last_delivery_at_ms,
-            last_status_code: hook.last_status_code,
-            last_error: hook.last_error.clone(),
-        };
         if changed_delivery_target {
             candidate.queue.retain(|delivery| delivery.webhook_id != id);
         }
-        let result = view(&snapshot, &candidate);
+        let result = view(&candidate.webhooks[index], &candidate);
         self.save(vault, &candidate)?;
         *state = candidate;
         Ok(result)

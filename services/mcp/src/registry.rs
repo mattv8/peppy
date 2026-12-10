@@ -1,7 +1,8 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     future::Future,
+    hash::Hash,
     io,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
@@ -74,7 +75,7 @@ struct RuntimeIdentity {
     revoked: bool,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 struct RevokedFence {
     vault_id: Uuid,
     device_id: Uuid,
@@ -82,11 +83,52 @@ struct RevokedFence {
 
 /// A grant the host revoked. Its tombstone is durable, so writes stay refused
 /// across restarts, including when the vault has no runtime at all.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 pub struct RevokedGrant {
     pub vault_id: Uuid,
     pub device_id: Uuid,
     pub grant_id: Uuid,
+}
+
+/// Insertion-ordered set with O(1) membership. The `ordered` vector is the
+/// persisted form, so on-disk JSON arrays keep their historical order.
+#[derive(Clone, Debug)]
+pub(crate) struct OrderedSet<T> {
+    ordered: Vec<T>,
+    index: HashSet<T>,
+}
+
+impl<T> Default for OrderedSet<T> {
+    fn default() -> Self {
+        Self {
+            ordered: Vec::new(),
+            index: HashSet::new(),
+        }
+    }
+}
+
+impl<T: Clone + Eq + Hash> OrderedSet<T> {
+    fn from_ordered(ordered: Vec<T>) -> Self {
+        let index = ordered.iter().cloned().collect();
+        Self { ordered, index }
+    }
+
+    pub(crate) fn contains(&self, item: &T) -> bool {
+        self.index.contains(item)
+    }
+
+    /// Appends `item` unless it is already present. Returns whether it was added.
+    pub(crate) fn insert(&mut self, item: T) -> bool {
+        if !self.index.insert(item.clone()) {
+            return false;
+        }
+        self.ordered.push(item);
+        true
+    }
+
+    pub(crate) fn iter(&self) -> std::slice::Iter<'_, T> {
+        self.ordered.iter()
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -117,8 +159,8 @@ struct RegistryContext {
     custody: Arc<Custody>,
     webhooks: Arc<crate::webhooks::engine::WebhookEngine>,
     identities: Arc<Mutex<HashMap<Uuid, RuntimeIdentity>>>,
-    revoked_fences: Arc<Mutex<Vec<RevokedFence>>>,
-    revoked_grants: Arc<Mutex<Vec<RevokedGrant>>>,
+    revoked_fences: Arc<Mutex<OrderedSet<RevokedFence>>>,
+    revoked_grants: Arc<Mutex<OrderedSet<RevokedGrant>>>,
     runtimes: Arc<Mutex<HashMap<Uuid, Arc<Runtime>>>>,
     tasks: Arc<Mutex<HashMap<Uuid, SyncTask>>>,
     cleanup_task: Arc<Mutex<Option<JoinHandle<()>>>>,
@@ -164,7 +206,9 @@ impl RuntimeRegistry {
                 identities: Vec::new(),
                 revoked_fences: Vec::new(),
             });
-        let revoked_grants = Arc::new(Mutex::new(load_revoked_grants(&custody)?));
+        let revoked_grants = Arc::new(Mutex::new(OrderedSet::from_ordered(load_revoked_grants(
+            &custody,
+        )?)));
         let mut runtimes = HashMap::new();
         let mut identity_map = HashMap::new();
         for identity in record.identities {
@@ -201,7 +245,9 @@ impl RuntimeRegistry {
                 custody,
                 webhooks,
                 identities: Arc::new(Mutex::new(identity_map)),
-                revoked_fences: Arc::new(Mutex::new(record.revoked_fences)),
+                revoked_fences: Arc::new(Mutex::new(OrderedSet::from_ordered(
+                    record.revoked_fences,
+                ))),
                 revoked_grants,
                 runtimes: Arc::new(Mutex::new(runtimes)),
                 tasks: Arc::new(Mutex::new(HashMap::new())),
@@ -282,8 +328,7 @@ impl RuntimeRegistry {
         {
             if existing.cleanup_pending
                 || (!existing.revoked && existing.device_id != identity.device_id)
-                || (existing.device_id == identity.device_id
-                    && (existing.cleanup_pending || existing.revoked))
+                || (existing.device_id == identity.device_id && existing.revoked)
             {
                 return Err(RuntimeError::IdentityMismatch);
             }
@@ -303,11 +348,9 @@ impl RuntimeRegistry {
         let mut identities = self.context.identities.lock().await;
         let mut next = identities.clone();
         next.insert(identity.vault_id, identity);
-        persist_identities(
-            &self.context.custody,
-            &next,
-            &self.context.revoked_fences.lock().await,
-        )?;
+        let fences = self.context.revoked_fences.lock().await;
+        persist_identities(&self.context.custody, &next, &fences)?;
+        drop(fences);
         *identities = next;
         drop(identities);
         self.context
@@ -372,7 +415,7 @@ impl RuntimeRegistry {
             let mut grants = self.context.revoked_grants.lock().await;
             if !grants.contains(&grant) {
                 let mut next = grants.clone();
-                next.push(grant);
+                next.insert(grant);
                 if let Err(error) = persist_revoked_grants(&self.context.custody, &next) {
                     tracing::warn!(
                         category = "revoke_grant",
@@ -463,28 +506,33 @@ impl RuntimeRegistry {
                     biased;
                     _ = shutdown.changed() => break,
                     _ = stop_requested.changed() => break,
-                    _ = runtime.sync_requested() => {
-                        if !supervise_sync(runtime.clone(), vault_id, &mut shutdown, &mut stop_requested).await {
-                            if let Err(error) = revoke_registered_without_stopping(&context, vault_id, device_id).await {
-                                log_failure("cleanup", vault_id, &error);
-                            }
-                            break;
-                        }
-                        if !is_stop_requested(&shutdown, &stop_requested) {
-                            run_webhooks_until_stopped(&webhooks, &runtime, vault_id, &mut shutdown, &mut stop_requested).await;
-                        }
+                    _ = runtime.sync_requested() => {}
+                    _ = interval.tick() => {}
+                }
+                if !supervise_sync(
+                    runtime.clone(),
+                    vault_id,
+                    &mut shutdown,
+                    &mut stop_requested,
+                )
+                .await
+                {
+                    if let Err(error) =
+                        revoke_registered_without_stopping(&context, vault_id, device_id).await
+                    {
+                        log_failure("cleanup", vault_id, &error);
                     }
-                    _ = interval.tick() => {
-                        if !supervise_sync(runtime.clone(), vault_id, &mut shutdown, &mut stop_requested).await {
-                            if let Err(error) = revoke_registered_without_stopping(&context, vault_id, device_id).await {
-                                log_failure("cleanup", vault_id, &error);
-                            }
-                            break;
-                        }
-                        if !is_stop_requested(&shutdown, &stop_requested) {
-                            run_webhooks_until_stopped(&webhooks, &runtime, vault_id, &mut shutdown, &mut stop_requested).await;
-                        }
-                    }
+                    break;
+                }
+                if !is_stop_requested(&shutdown, &stop_requested) {
+                    run_webhooks_until_stopped(
+                        &webhooks,
+                        &runtime,
+                        vault_id,
+                        &mut shutdown,
+                        &mut stop_requested,
+                    )
+                    .await;
                 }
             }
             let mut tasks = context.tasks.lock().await;
@@ -720,9 +768,7 @@ async fn revoke_registered_inner(
         vault_id,
         device_id,
     };
-    if !fences.contains(&fence) {
-        fences.push(fence);
-    }
+    fences.insert(fence);
     if identity.is_some_and(|identity| identity.device_id != device_id) {
         // This is a stale revoke for a replaced binding. Its exact denial is
         // durable, but the current device exclusively owns the vault state.
@@ -782,11 +828,11 @@ async fn stop_task(tasks: &Arc<Mutex<HashMap<Uuid, SyncTask>>>, vault_id: Uuid, 
 fn persist_identities(
     custody: &Custody,
     identities: &HashMap<Uuid, RuntimeIdentity>,
-    revoked_fences: &[RevokedFence],
+    revoked_fences: &OrderedSet<RevokedFence>,
 ) -> Result<(), RuntimeError> {
     let record = RegistryRecord {
         identities: identities.values().copied().collect(),
-        revoked_fences: revoked_fences.to_vec(),
+        revoked_fences: revoked_fences.ordered.clone(),
     };
     let bytes = serde_json::to_vec(&record).map_err(|_| RuntimeError::Core)?;
     custody.store(REGISTRY_RECORD, REGISTRY_AAD, &bytes)?;
@@ -804,8 +850,11 @@ fn load_revoked_grants(custody: &Custody) -> Result<Vec<RevokedGrant>, RuntimeEr
         .map_err(|_| RuntimeError::NeedsApproval)
 }
 
-fn persist_revoked_grants(custody: &Custody, grants: &[RevokedGrant]) -> Result<(), RuntimeError> {
-    let bytes = serde_json::to_vec(grants).map_err(|_| RuntimeError::Core)?;
+fn persist_revoked_grants(
+    custody: &Custody,
+    grants: &OrderedSet<RevokedGrant>,
+) -> Result<(), RuntimeError> {
+    let bytes = serde_json::to_vec(&grants.ordered).map_err(|_| RuntimeError::Core)?;
     custody.store(REVOKED_GRANTS_RECORD, REVOKED_GRANTS_AAD, &bytes)?;
     Ok(())
 }
@@ -836,7 +885,7 @@ mod tests {
     };
 
     use super::{
-        RevokedFence, RevokedGrant, RuntimeIdentity, RuntimeRegistry, StateLock,
+        OrderedSet, RevokedFence, RevokedGrant, RuntimeIdentity, RuntimeRegistry, StateLock,
         await_webhook_work, is_stop_requested, outcome_category, persist_identities,
         vault_state_dir,
     };
@@ -1231,7 +1280,12 @@ mod tests {
             revoked: false,
         };
         let identities = HashMap::from([(vault_id, identity)]);
-        persist_identities(&registry.context.custody, &identities, &[]).unwrap();
+        persist_identities(
+            &registry.context.custody,
+            &identities,
+            &OrderedSet::default(),
+        )
+        .unwrap();
         *registry.context.identities.lock().await = identities;
         fs::create_dir_all(
             vault_state_dir(&registry.context.state_dir, vault_id).join("vault.sqlite"),
@@ -1300,7 +1354,7 @@ mod tests {
         persist_identities(
             &registry.context.custody,
             &identities,
-            &registry.context.revoked_fences.lock().await,
+            &*registry.context.revoked_fences.lock().await,
         )
         .unwrap();
         *registry.context.identities.lock().await = identities;

@@ -7,12 +7,12 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	pluginwire "github.com/mattv8/peppy/services/connector/bridge/plugin/wire"
 	"io"
 	"log"
 	"net"
 	"os"
 	"sort"
-	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -157,7 +157,7 @@ func enabledNetworks(networks map[string]Network, requested *[]string) (map[stri
 	sort.Strings(ids)
 	descriptors := make([]protocol.NetworkDescriptor, 0, len(ids))
 	for _, id := range ids {
-		descriptors = append(descriptors, descriptorOf(enabled[id]))
+		descriptors = append(descriptors, pluginwire.DescriptorToWire(enabled[id].Descriptor()))
 	}
 	return enabled, descriptors, nil
 }
@@ -214,32 +214,11 @@ func readBootToken(dir string, peerUID uint32) ([]byte, error) {
 	return data, nil
 }
 
-// digestSet remembers up to limit digests and forgets the oldest first.
-type digestSet struct {
-	mu    sync.Mutex
-	limit int
-	seen  map[[sha256.Size]byte]struct{}
-	order [][sha256.Size]byte
-}
+// digestSet remembers up to limit token digests and forgets the oldest first.
+type digestSet = boundedSet[[sha256.Size]byte]
 
 func newDigestSet(limit int) *digestSet {
-	return &digestSet{limit: limit, seen: make(map[[sha256.Size]byte]struct{}, limit)}
-}
-
-// add records digest and reports false when it was already present.
-func (d *digestSet) add(digest [sha256.Size]byte) bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if _, ok := d.seen[digest]; ok {
-		return false
-	}
-	if len(d.order) >= d.limit {
-		delete(d.seen, d.order[0])
-		d.order = d.order[1:]
-	}
-	d.order = append(d.order, digest)
-	d.seen[digest] = struct{}{}
-	return true
+	return newBoundedSet[[sha256.Size]byte](limit)
 }
 
 // decodeStoreKey decodes the 32-byte store key into a new slice. The decoded buffer is zeroed.

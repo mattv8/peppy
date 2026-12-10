@@ -22,8 +22,6 @@ pub enum ConfigError {
     InvalidPrivateApiUrl,
     #[error("PEPPY_MCP_BIND_ADDR must be a socket address")]
     InvalidBindAddress,
-    #[error("PEPPY_MCP_STATE_DIR is required")]
-    MissingStateDir,
 }
 
 impl WorkerConfig {

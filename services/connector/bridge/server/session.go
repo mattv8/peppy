@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/mattv8/peppy/services/connector/bridge/network"
+	pluginwire "github.com/mattv8/peppy/services/connector/bridge/plugin/wire"
 	"github.com/mattv8/peppy/services/connector/bridge/protocol"
 )
 
@@ -44,35 +45,6 @@ var (
 	errAckWithoutID   = errors.New("ack must name the event it acknowledges in replyTo")
 	errUnjoinedStart  = errors.New("bridge: network startup did not stop")
 )
-
-// ackHistory remembers the sequence of up to limit acknowledged events, forgetting the oldest
-// first. It makes a repeated ack idempotent and bounds the memory a connection keeps.
-type ackHistory struct {
-	limit int
-	seqs  map[protocol.WireUUID]uint64
-	order []protocol.WireUUID
-}
-
-func newAckHistory(limit int) *ackHistory {
-	return &ackHistory{limit: limit, seqs: make(map[protocol.WireUUID]uint64, limit)}
-}
-
-func (h *ackHistory) add(id protocol.WireUUID, seq uint64) {
-	if _, ok := h.seqs[id]; ok {
-		return
-	}
-	if len(h.order) >= h.limit {
-		delete(h.seqs, h.order[0])
-		h.order = h.order[1:]
-	}
-	h.order = append(h.order, id)
-	h.seqs[id] = seq
-}
-
-func (h *ackHistory) seq(id protocol.WireUUID) (uint64, bool) {
-	seq, ok := h.seqs[id]
-	return seq, ok
-}
 
 // outbound is one encoded frame waiting for the writer. A media chunk frame holds fetched bytes,
 // so the writer zeroes it once the write has finished, whether or not the write succeeded.
@@ -126,7 +98,7 @@ type session struct {
 	mu         sync.Mutex
 	eventIDs   map[protocol.WireUUID]uint64 // delivered event frame id -> seq, not yet acknowledged
 	delivered  uint64
-	acked      *ackHistory // acknowledged event frame id -> seq, bounded
+	acked      *boundedRing[protocol.WireUUID, uint64] // acknowledged event frame id -> seq, bounded
 	fetches    map[string]context.CancelFunc
 	rustPaused bool
 	storeFull  bool
@@ -154,7 +126,7 @@ func newSession(parent context.Context, srv *Server, conn net.Conn, stores Store
 		logoutCalls:  make(chan struct{}, maxLogoutCalls),
 		sendSlots:    make(chan struct{}, maxSendsInFlight),
 		eventIDs:     make(map[protocol.WireUUID]uint64),
-		acked:        newAckHistory(protocol.MaxReplayIDs),
+		acked:        newBoundedRing[protocol.WireUUID, uint64](protocol.MaxReplayIDs),
 		fetches:      make(map[string]context.CancelFunc),
 	}
 }
@@ -280,7 +252,7 @@ func (s *session) acknowledge(frame protocol.Frame, body protocol.Ack) error {
 			s.mu.Unlock()
 			return errUnmatchedReply
 		}
-	} else if acked, ok := s.acked.seq(*frame.ReplyTo); ok {
+	} else if acked, ok := s.acked.get(*frame.ReplyTo); ok {
 		s.mu.Unlock()
 		if acked != seq {
 			return errUnmatchedReply
@@ -678,7 +650,7 @@ func (s *session) Event(ctx context.Context, ev network.Event) error {
 		return errAccountFenced
 	}
 	defer s.accountWork.finish(key)
-	body, err := protocol.CanonicalEvent(eventOf(ev))
+	body, err := protocol.CanonicalEvent(pluginwire.EventToWire(ev))
 	if err != nil {
 		return err
 	}
@@ -706,7 +678,7 @@ func (s *session) AccountState(ctx context.Context, state network.AccountState) 
 		return errAccountFenced
 	}
 	defer s.accountWork.finish(key)
-	return s.enqueue(ctx, protocol.Frame{ID: newWireID(), Body: accountStateOf(state)})
+	return s.enqueue(ctx, protocol.Frame{ID: newWireID(), Body: pluginwire.AccountStateToWire(state)})
 }
 
 // admitCall takes one slot of slots for a send, login or logout call. It refuses the call when the

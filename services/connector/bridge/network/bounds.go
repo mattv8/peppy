@@ -5,9 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"unicode/utf8"
 
-	"github.com/google/uuid"
+	"github.com/mattv8/peppy/services/connector/bridge/internal/validate"
 	"github.com/mattv8/peppy/services/connector/bridge/protocol"
 )
 
@@ -42,8 +41,7 @@ func invalid(field string) error {
 
 // checkText requires valid UTF-8 without NUL whose length in characters lies in min..max.
 func checkText(field, value string, min, max int) error {
-	chars := utf8.RuneCountInString(value)
-	if !utf8.ValidString(value) || chars < min || chars > max || strings.IndexByte(value, 0) >= 0 {
+	if !validate.Text(value, min, max) {
 		return invalid(field)
 	}
 	return nil
@@ -59,36 +57,23 @@ func checkOptionalText(field, value string, max int) error {
 
 // checkSnakeID requires 1 to max bytes of [a-z0-9_].
 func checkSnakeID(field, value string, max int) error {
-	if len(value) < 1 || len(value) > max {
+	if !validate.SnakeID(value, max) {
 		return invalid(field)
-	}
-	for i := 0; i < len(value); i++ {
-		c := value[i]
-		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_') {
-			return invalid(field)
-		}
 	}
 	return nil
 }
 
 // checkNetworkID requires 1 to 32 bytes of [a-z0-9-].
 func checkNetworkID(field, value string) error {
-	if len(value) < 1 || len(value) > 32 {
+	if !validate.NetworkID(value) {
 		return invalid(field)
-	}
-	for i := 0; i < len(value); i++ {
-		c := value[i]
-		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
-			return invalid(field)
-		}
 	}
 	return nil
 }
 
 // checkUUID requires the canonical lowercase hyphenated form.
 func checkUUID(field, value string) error {
-	id, err := uuid.Parse(value)
-	if err != nil || id.String() != value {
+	if !validate.UUID(value) {
 		return invalid(field)
 	}
 	return nil
@@ -107,10 +92,5 @@ func checkJSONObject(field string, raw json.RawMessage) error {
 }
 
 func oneOf[T ~string](value T, allowed ...T) bool {
-	for _, candidate := range allowed {
-		if value == candidate {
-			return true
-		}
-	}
-	return false
+	return validate.OneOf(value, allowed...)
 }

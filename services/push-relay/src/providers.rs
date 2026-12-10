@@ -201,7 +201,17 @@ impl ConfiguredProvider {
             return Err(ProviderError::InvalidToken);
         }
         let jwt = self.apns_jwt(c).await?;
-        let response = self.client.post(format!("{}{}", c.endpoint, token)).header("authorization", format!("bearer {jwt}")).header("apns-topic", &c.bundle_id).header("apns-push-type", "background").header("apns-priority", "5").json(&serde_json::json!({"aps":{"content-available":1},"peppy":{"kind":kind,"value":value}})).send().await.map_err(|_| ProviderError::Retryable)?;
+        let response = self
+            .client
+            .post(format!("{}{}", c.endpoint, token))
+            .header("authorization", format!("bearer {jwt}"))
+            .header("apns-topic", &c.bundle_id)
+            .header("apns-push-type", "background")
+            .header("apns-priority", "5")
+            .json(&serde_json::json!({"aps":{"content-available":1},"peppy":{"kind":kind,"value":value}}))
+            .send()
+            .await
+            .map_err(|_| ProviderError::Retryable)?;
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
         let result = classify_apns(status, &body);
@@ -357,9 +367,7 @@ impl ConfiguredProvider {
                 result = Err(ProviderError::RetryAfter(seconds));
             }
         }
-        if matches!(result, Err(ProviderError::Retryable))
-            && (status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN)
-        {
+        if matches!(result, Err(ProviderError::Retryable)) && status == StatusCode::UNAUTHORIZED {
             let mut cache = self.fcm_token.lock().await;
             if cache.as_ref().is_some_and(|token| {
                 token.value == access.value && token.expires_at == access.expires_at

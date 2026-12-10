@@ -43,6 +43,8 @@ const LOGIN_EXPIRY_TICK: Duration = Duration::from_secs(30);
 const STORE_KEY_BYTES: usize = 32;
 const MEDIA_DEADLINE: Duration = Duration::from_secs(120);
 const MEDIA_IDLE: Duration = Duration::from_secs(30);
+/// Pre-allocation cap for a media buffer; it grows toward `max_bytes` as chunks arrive.
+const MEDIA_INITIAL_CAPACITY: u64 = 64 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum MediaFetchError {
@@ -466,7 +468,9 @@ impl BridgeSupervisor {
         let fetch_id = Uuid::new_v4();
         let waiter = Arc::new(MediaWaiter {
             assembly: Mutex::new(Assembly {
-                buffer: Zeroizing::new(Vec::with_capacity(max_bytes as usize)),
+                buffer: Zeroizing::new(Vec::with_capacity(
+                    max_bytes.min(MEDIA_INITIAL_CAPACITY) as usize
+                )),
                 max_bytes,
                 state: AssemblyState::Open,
             }),
@@ -503,13 +507,11 @@ impl BridgeSupervisor {
         loop {
             let notified = waiter.notify.notified();
             {
-                let mut shared = self.shared();
                 let mut assembly = waiter
                     .assembly
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 if !matches!(assembly.state, AssemblyState::Open) {
-                    shared.pending_media.remove(&fetch_id);
                     match std::mem::replace(&mut assembly.state, AssemblyState::Open) {
                         AssemblyState::Done => {
                             slot.finished = true;
@@ -698,7 +700,25 @@ impl BridgeSupervisor {
                     {
                         Err(MediaFetchError::TooLarge)
                     } else {
-                        assembly.buffer.extend_from_slice(&data);
+                        let needed = assembly.buffer.len() + data.len();
+                        if needed > assembly.buffer.capacity() {
+                            // Growing via `extend_from_slice` would free the old heap buffer
+                            // without zeroizing it; assigning a fresh `Zeroizing` buffer drops
+                            // (and zeroizes) the previous one.
+                            let new_cap = (assembly
+                                .buffer
+                                .capacity()
+                                .max(MEDIA_INITIAL_CAPACITY as usize)
+                                * 2)
+                            .max(needed)
+                            .min(assembly.max_bytes as usize);
+                            let mut next = Zeroizing::new(Vec::with_capacity(new_cap));
+                            next.extend_from_slice(&assembly.buffer);
+                            next.extend_from_slice(&data);
+                            assembly.buffer = next;
+                        } else {
+                            assembly.buffer.extend_from_slice(&data);
+                        }
                         Ok(())
                     }
                 })

@@ -5,6 +5,7 @@ use peppy_hosted_api::mcp::{
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     custody::{Custody, CustodyError},
@@ -48,6 +49,12 @@ pub(crate) struct StoredWebhook {
     pub last_delivery_at_ms: Option<i64>,
     pub last_status_code: Option<u16>,
     pub last_error: Option<String>,
+}
+
+impl Drop for StoredWebhook {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -107,7 +114,7 @@ pub(crate) fn save(
     vault_id: Uuid,
     state: &WebhookState,
 ) -> Result<(), RuntimeError> {
-    let bytes = serde_json::to_vec(state).map_err(|_| RuntimeError::Core)?;
+    let bytes = Zeroizing::new(serde_json::to_vec(state).map_err(|_| RuntimeError::Core)?);
     custody.store(
         &record_name(vault_id),
         &aad(vault_id, state.device_id),

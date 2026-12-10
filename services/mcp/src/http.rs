@@ -21,7 +21,10 @@ use peppy_hosted_api::mcp::{
     McpWorkerWebhookRequest,
 };
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::{
+    sync::{Mutex, watch},
+    task::JoinHandle,
+};
 
 use crate::{
     config::WorkerConfig,
@@ -40,32 +43,49 @@ pub struct WorkerHttp {
     token: Arc<str>,
     enrollments: Arc<Mutex<EnrollmentManager>>,
     runtimes: Arc<RuntimeRegistry>,
+    sweep_stop: Arc<watch::Sender<bool>>,
+    sweep_task: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
 impl WorkerHttp {
     pub fn new(config: WorkerConfig) -> Result<Self, std::io::Error> {
         let token = load_or_create_control_token(&config.worker_token_file)?;
         let runtimes = RuntimeRegistry::open(config.clone()).map_err(std::io::Error::other)?;
+        let (sweep_stop, _) = watch::channel(false);
         Ok(Self {
             token: Arc::from(token.trim()),
             enrollments: Arc::new(Mutex::new(EnrollmentManager::new(config))),
             runtimes: Arc::new(runtimes),
+            sweep_stop: Arc::new(sweep_stop),
+            sweep_task: Arc::new(Mutex::new(None)),
         })
     }
 
     pub async fn start_sync(&self) {
         self.runtimes.start_sync().await;
         let enrollments = self.enrollments.clone();
-        tokio::spawn(async move {
+        let mut stop = self.sweep_stop.subscribe();
+        let mut task = self.sweep_task.lock().await;
+        // A stop sent before this subscription is never observed by `changed()`.
+        if *stop.borrow() || task.is_some() {
+            return;
+        }
+        *task = Some(tokio::spawn(async move {
             let mut interval = tokio::time::interval(CLAIM_SWEEP_INTERVAL);
             loop {
-                interval.tick().await;
-                enrollments.lock().await.sweep_expired(Instant::now());
+                tokio::select! {
+                    _ = stop.changed() => return,
+                    _ = interval.tick() => enrollments.lock().await.sweep_expired(Instant::now()),
+                }
             }
-        });
+        }));
     }
 
     pub async fn shutdown(&self) {
+        self.sweep_stop.send_replace(true);
+        if let Some(task) = self.sweep_task.lock().await.take() {
+            let _ = task.await;
+        }
         self.runtimes.shutdown().await;
     }
 
@@ -168,13 +188,9 @@ fn authorize(headers: &HeaderMap, state: &WorkerHttp) -> Result<(), StatusCode> 
     }
 }
 
+/// Constant-time comparison (`sodium_memcmp`); unequal lengths compare unequal.
 fn subtle_eq(left: &[u8], right: &[u8]) -> bool {
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .fold(0_u8, |difference, (a, b)| difference | (a ^ b))
-            == 0
+    libsodium_rs::utils::memcmp(left, right)
 }
 
 async fn prepare(

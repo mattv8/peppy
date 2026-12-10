@@ -85,6 +85,7 @@ func ReadFrame(r io.Reader) (Envelope, error) {
 		return e, errors.New("wire: oversized frame")
 	}
 	body := make([]byte, n)
+	defer clear(body)
 	if _, err := io.ReadFull(r, body); err != nil {
 		return e, err
 	}
@@ -108,7 +109,9 @@ func WriteFrame(w io.Writer, e Envelope) error {
 	if len(body) > MaxFrame {
 		return errors.New("wire: oversized frame")
 	}
+	defer clear(body)
 	frame := make([]byte, 4+len(body))
+	defer clear(frame)
 	binary.BigEndian.PutUint32(frame, uint32(len(body)))
 	copy(frame[4:], body)
 	n, err := w.Write(frame)

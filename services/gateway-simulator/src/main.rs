@@ -1,7 +1,6 @@
 //! Developer-only, deliberately SIMULATED gateway command line.
 use std::{
     env, fs,
-    fs::OpenOptions,
     io::{self, BufRead, Write},
     path::{Path, PathBuf},
     sync::mpsc,
@@ -15,9 +14,11 @@ use peppy_client_core::{
 use peppy_domain::{DeviceId, VaultId};
 use peppy_gateway_simulator::{
     BOOTSTRAP_FILE, CREDENTIAL_FILE, DESKTOP_IMPORT_FILE, DEVELOPER_KEY_FILE, SimulatorError,
-    SimulatorState, bootstrap_snapshot, declare_compaction_capability, drain_media, effects_path,
-    http_client, publish_capabilities, read_bounded_json, read_or_create_route, read_state,
-    run_one_carrier_effect_for_route, sync_http, upload_pending, write_state,
+    SimulatorState, bootstrap_snapshot, create_private_file,
+    declare_compaction_capability_with_transport, drain_media_with_transport, effects_path,
+    http_client, public_http_transport, publish_capabilities_with_transport, read_bounded_json,
+    read_or_create_route, read_state, run_one_carrier_effect_for_route, sync_http_with_transport,
+    upload_pending_with_transport, write_state,
 };
 use peppy_hosted_api::enrollment::AdmissionChallenge;
 use peppy_hosted_client::newenrollment::{ClientKind, EnrollmentClient};
@@ -55,16 +56,8 @@ fn usage() {
     );
 }
 fn protected(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(path)
-        .map_err(|_| format!("refusing to replace {}", path.display()))?;
+    let mut file =
+        create_private_file(path).map_err(|_| format!("refusing to replace {}", path.display()))?;
     file.write_all(bytes)
         .map_err(|_| "SIMULATED file write failed".to_string())?;
     file.sync_all()
@@ -383,7 +376,10 @@ async fn run(dir: PathBuf) -> Result<(), String> {
     client
         .unlock(&bootstrap.profile, &bootstrap.header, &phrase()?)
         .map_err(|_| "SIMULATED unlock failed")?;
-    let _ = declare_compaction_capability(&state.origin, &state.device_token)
+    // One validated transport serves every sync tick, so TLS roots and connection pools are reused.
+    let transport = public_http_transport(&state.origin)
+        .map_err(|_| "SIMULATED compaction capability declaration failed")?;
+    let _ = declare_compaction_capability_with_transport(&transport, &state.device_token)
         .await
         .map_err(|_| "SIMULATED compaction capability declaration failed")?;
     if bootstrap_state == DatabaseBootstrap::FirstStart {
@@ -400,7 +396,7 @@ async fn run(dir: PathBuf) -> Result<(), String> {
             }
         }
     });
-    publish_capabilities(&state.origin, &state.device_token, &route.subscription_id)
+    publish_capabilities_with_transport(&transport, &state.device_token, &route.subscription_id)
         .await
         .map_err(|_| "SIMULATED capability publish failed")?;
     println!(
@@ -471,20 +467,24 @@ async fn run(dir: PathBuf) -> Result<(), String> {
         }
         if !paused {
             eprintln!("SIMULATED phase=sync");
-            publish_capabilities(&state.origin, &state.device_token, &route.subscription_id)
-                .await
-                .map_err(|_| "SIMULATED capability publish failed")?;
-            let _ = declare_compaction_capability(&state.origin, &state.device_token)
+            publish_capabilities_with_transport(
+                &transport,
+                &state.device_token,
+                &route.subscription_id,
+            )
+            .await
+            .map_err(|_| "SIMULATED capability publish failed")?;
+            let _ = declare_compaction_capability_with_transport(&transport, &state.device_token)
                 .await
                 .map_err(|_| "SIMULATED compaction capability declaration failed")?;
-            sync_http(&client, &state.origin, &state.device_token)
+            sync_http_with_transport(&client, &transport, &state.device_token)
                 .await
                 .map_err(|_| "SIMULATED sync failed")?;
             eprintln!("SIMULATED phase=media");
-            drain_media(&client, &state.origin, &state.device_token, &dir)
+            drain_media_with_transport(&client, &transport, &state.device_token, &dir)
                 .await
                 .map_err(|_| "SIMULATED media transfer failed")?;
-            upload_pending(&client, &state.origin, &state.device_token)
+            upload_pending_with_transport(&client, &transport, &state.device_token)
                 .await
                 .map_err(|error| runtime_error("upload failed", error))?;
             let _ = run_one_carrier_effect_for_route(
@@ -494,7 +494,7 @@ async fn run(dir: PathBuf) -> Result<(), String> {
                 false,
             )
             .map_err(|_| "SIMULATED effect failed")?;
-            upload_pending(&client, &state.origin, &state.device_token)
+            upload_pending_with_transport(&client, &transport, &state.device_token)
                 .await
                 .map_err(|error| runtime_error("upload failed", error))?;
         }

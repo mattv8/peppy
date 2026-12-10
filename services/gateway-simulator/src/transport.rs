@@ -27,6 +27,11 @@ pub(crate) fn transport_for_validated_origin(
     })
 }
 
+/// Builds the public HTTPS transport for a persisted or configured simulator origin.
+pub fn public_http_transport(api_origin: &str) -> Result<HttpTransport, SimulatorError> {
+    transport_for_validated_origin(crate::canonical_origin(api_origin)?)
+}
+
 /// Builds the worker's fixed private API transport. Unlike public simulator origins, a private
 /// service endpoint may use HTTP for a Compose network, but it still cannot contain credentials
 /// or URL components that would change the request destination.
@@ -55,15 +60,30 @@ fn private_origin(origin: &str) -> Result<String, SimulatorError> {
     let parsed = url::Url::parse(origin).map_err(|_| SimulatorError::Response)?;
     if !matches!(parsed.scheme(), "http" | "https")
         || parsed.host().is_none()
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.path() != "/"
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
+        || !has_bare_origin_shape(&parsed)
     {
         return Err(SimulatorError::Response);
     }
     Ok(parsed.origin().ascii_serialization())
+}
+
+/// True when a URL has no credentials, no path below the root, and no query or fragment.
+pub(crate) fn has_bare_origin_shape(url: &url::Url) -> bool {
+    url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
+/// True when the URL host is `localhost` or a loopback IP address.
+pub(crate) fn is_loopback_host(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        None => false,
+    }
 }
 
 fn private_http_client(origin: &str) -> Result<reqwest::Client, SimulatorError> {
@@ -117,18 +137,8 @@ fn http_client_builder(
 }
 
 fn loopback_https(origin: &str) -> bool {
-    let Ok(origin) = url::Url::parse(origin) else {
-        return false;
-    };
-    if origin.scheme() != "https" {
-        return false;
-    }
-    match origin.host() {
-        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
-        Some(url::Host::Ipv4(address)) => address.is_loopback(),
-        Some(url::Host::Ipv6(address)) => address.is_loopback(),
-        None => false,
-    }
+    url::Url::parse(origin)
+        .is_ok_and(|origin| origin.scheme() == "https" && is_loopback_host(&origin))
 }
 
 #[cfg(test)]

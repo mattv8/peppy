@@ -10,7 +10,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     custody::{Custody, CustodyError},
-    registry::RevokedGrant,
+    registry::{OrderedSet, RevokedGrant},
 };
 
 const RECORD_NAME: &str = "runtime";
@@ -93,13 +93,13 @@ pub struct Runtime {
     sync_notify: Arc<Notify>,
     /// Registry-owned tombstones. Shared, so a revoke-grant applies to every
     /// runtime without taking the registry mutation lock on the write path.
-    grant_fence: Arc<Mutex<Vec<RevokedGrant>>>,
+    grant_fence: Arc<Mutex<OrderedSet<RevokedGrant>>>,
     #[cfg(test)]
     panic_next_sync: std::sync::atomic::AtomicBool,
 }
 
 impl Runtime {
-    pub(crate) fn attach_grant_fence(&mut self, grants: Arc<Mutex<Vec<RevokedGrant>>>) {
+    pub(crate) fn attach_grant_fence(&mut self, grants: Arc<Mutex<OrderedSet<RevokedGrant>>>) {
         self.grant_fence = grants;
     }
 

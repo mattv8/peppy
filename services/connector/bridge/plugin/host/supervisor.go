@@ -328,6 +328,9 @@ func (s *Supervisor) next() (func(), bool) {
 			f := s.queue[0]
 			s.queue[0] = nil
 			s.queue = s.queue[1:]
+			if len(s.queue) == 0 {
+				s.queue = s.queue[:0]
+			}
 			s.mu.Unlock()
 			return f, true
 		}
