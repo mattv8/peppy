@@ -14,6 +14,150 @@ use peppy_domain::ConversationId;
 use std::sync::MutexGuard;
 use uuid::Uuid;
 
+/// A linked gateway and its two-member conversation, for cross-client tests.
+pub struct LinkedReplyFixture {
+    pub gateway: Client,
+    pub conversation_id: ConversationId,
+}
+
+impl LinkedReplyFixture {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        peer: &Client,
+        profile: &peppy_crypto::KeyProfile,
+        header: &peppy_crypto::VaultCheckHeader,
+        passphrase: &str,
+        database_key: crate::DatabaseKey,
+        database_path: std::path::PathBuf,
+        gateway_device_id: DeviceId,
+        own_number: Option<&str>,
+    ) -> Result<Self, Error> {
+        let gateway = Client::open(
+            crate::ClientConfig {
+                database_path,
+                vault_id: peppy_domain::VaultId(profile.vault_id),
+                device_id: gateway_device_id,
+            },
+            database_key,
+        )?;
+        gateway.set_server_compaction_state(true, true)?;
+        gateway.unlock(profile, header, passphrase)?;
+        let now = crate::notifications::now_ms();
+        gateway.publish_rcs_capability(
+            &crate::RcsLinkStatusEvent {
+                gateway_device_id,
+                state: crate::RcsCapabilityState::Linked,
+                availability: true,
+                health: true,
+                phone_responsive: true,
+                observed_at_ms: now,
+                capability_revision: 1,
+                feature_bits: 1,
+                linked_since_ms: Some(now),
+            },
+            &[],
+            now,
+        )?;
+        gateway.record_rcs_link_lifecycle(
+            crate::RcsCapabilityState::Linked,
+            true,
+            true,
+            true,
+            now,
+            now,
+        )?;
+        gateway.lock()?.conn.execute(
+            "INSERT INTO metadata(k,v) VALUES('rcs_mapping_context_v1',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+            [serde_json::json!({"link_generation": 1, "session_generation": 1, "context_revision": 1, "link_state": 0}).to_string()],
+        )?;
+        if let Some(number) = own_number {
+            gateway.set_mms_own_address("sim-1", number)?;
+        }
+        let participants = ["+14155550100", "+14155552671", "+14155552672"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, number)| {
+                serde_json::json!({
+                    "participant_id": format!("p-{number}"), "identifier_type": 1,
+                    "raw_number": number, "formatted_number": number,
+                    "participant_id_present": true, "number_present": true, "visible": true,
+                    "self": index == 0, "canonical_address": number,
+                    "canonical_address_present": true, "display_name": "",
+                })
+            })
+            .collect::<Vec<_>>();
+        let snapshot = serde_json::json!({
+            "code": "conversation_candidate_snapshot", "snapshot_token": "1:2:1",
+            "generation": 1, "stream_epoch": 2, "revision": 1, "run_incarnation": "run",
+            "pairing_evidence_id": "pairing", "complete": true,
+            "conversations": [{
+                "google_conversation_id": "g-weekend", "conversation_type": 2,
+                "conversation_status": 1, "classification": "eligible", "group": true,
+                "visible_non_self_count": 2, "last_message_ms": now, "participants": participants,
+                "name": "Weekend", "is_group_chat": true, "read_only": false,
+                "invisible_participant_count": 0, "member_digest": "digest-2",
+            }],
+        });
+        gateway.ingest_group_candidates(&snapshot.to_string(), now)?;
+        let context = gateway
+            .rcs_receive_context("g-weekend")?
+            .ok_or(Error::NotFound)?;
+        gateway.ingest_rcs_receive_observation(
+            context.conversation_id,
+            context.ownership_generation,
+            crate::RcsProjectedRecord {
+                google_message_id: "link-message".into(),
+                google_conversation_id: "g-weekend".into(),
+                direction: crate::Direction::Incoming,
+                body: "link history".into(),
+                sent_at_ms: Some(now),
+                tmp_id: None,
+                rcs_reported: true,
+                e2ee_reported: None,
+                alternate_message_ids: Vec::new(),
+                attachments: Vec::new(),
+            },
+            Some(crate::RcsGroupSender::Address("+14155552671".into())),
+            crate::RcsObservationProvenance::Live,
+        )?;
+        replay_linked_reply(&gateway, peer)?;
+        Ok(Self {
+            gateway,
+            conversation_id: context.conversation_id,
+        })
+    }
+
+    pub fn replay_peer(&self, peer: &Client) -> Result<(), Error> {
+        replay_linked_reply(peer, &self.gateway)
+    }
+
+    pub fn pending_commands(&self) -> Result<Vec<crate::PendingAutomaticCommand>, Error> {
+        self.gateway.pending_automatic_commands()
+    }
+
+    pub fn stored_group_fields(
+        &self,
+        command: crate::CommandId,
+    ) -> Result<(Option<u64>, bool), Error> {
+        let fields = crate::rcs_group::send_fields(&self.gateway.lock()?.conn, command)?;
+        Ok((
+            fields.expected_member_revision,
+            fields.group_create.is_some(),
+        ))
+    }
+}
+
+fn replay_linked_reply(sender: &Client, receiver: &Client) -> Result<(), Error> {
+    let mut cursor = receiver.receive_cursor()?.0;
+    for envelope in sender.pending_outbox()? {
+        cursor += 1;
+        receiver.ingest(&envelope, Cursor(cursor))?;
+    }
+    receiver.observe_replay_head(Cursor(cursor))?;
+    receiver.apply_pending(100)?;
+    Ok(())
+}
+
 #[doc(hidden)]
 pub struct StoreLockForTest<'a>(MutexGuard<'a, Store>);
 

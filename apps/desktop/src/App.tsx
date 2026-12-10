@@ -258,7 +258,7 @@ type ActionNotice = Omit<AppNotice, "source">;
 type CloseOutcome = SaveOutcome | { ok: false; reason: CloseWaitReason };
 type CloseNotices = Record<Exclude<CloseWaitReason, "send-unsent">, string> & { "send-unsent"?: string };
 const CLOSE_SEND_NOTICES: CloseNotices = { "still-sending": "Your message is still sending. You can close this window again once it finishes.", "send-unknown": "The window stayed open while the message status is uncertain.", "reaction-still-sending": "Your reaction is still sending. You can close this window again once it finishes.", "reaction-unsent": "Your reaction wasn't sent, so the window stayed open. You can close it again now." };
-type ComposerFeedback = { key: string; message: string; severity: AppNotice["severity"]; kind?: "attachment-feedback" | "send-unconfirmed" | "send-review" };
+type ComposerFeedback = { key: string; message: string; severity: AppNotice["severity"]; kind?: "attachment-feedback" | "send-unconfirmed" | "send-review" | "send-route" };
 type LocalCancellationState = "requested" | "too-late" | "unknown" | "failed";
 type CancellationState = NonNullable<MessageView["sendCancellation"]>["state"];
 export type PendingSend = {
@@ -806,7 +806,7 @@ function HeadRoutePill({ content, gateways, accountReadOnly = false, rcsBlock = 
 type RowRegistry = (id: string, row: HTMLElement | null) => void;
 
 /** Per-send options the group refusal actions use. Omitted = the latest group revision, no duplicate confirmation. */
-type GroupSendOptions = { expectedMemberRevision?: string; groupCreateConfirmDuplicate?: boolean };
+type GroupSendOptions = { expectedMemberRevision?: string; groupCreateConfirmDuplicate?: boolean; reviewedMembers?: readonly string[] };
 
 function messageMetaFacts(source: MessageView, resend?: ResendChain, storeSentAgain?: string) {
   const message = rcsOutcomeStatus(source);
@@ -5055,6 +5055,9 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       setComposerNotice(slotKey, UPDATE_SEND_FAILURE, "warning");
       return;
     }
+    const reviewedMembers = options.reviewedMembers
+      ?? (groupNotice?.kind === "members-changed" && groupNotice.key === slotKey ? groupNotice.members : undefined);
+    if (reviewedMembers) void store.edit(slotKey, { recipientIds: [...reviewedMembers] });
     autoAcknowledgeDraftSyncNotice();
     const session = currentSearchSessionKey();
     const sendComposeSessionId = composeSessionRef.current?.id;
@@ -5071,7 +5074,6 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     const inFlightSend = createInFlightSend();
     inFlightSendRef.current = inFlightSend;
     setSending(true);
-    setGroupNotice(null);
     setComposerNotice(slotKey, "");
     setDraftNotice((notice) => notice?.key === slotKey && notice.event === "stale-send" ? undefined : notice);
     draftNoticesRef.current.delete(slotKey);
@@ -5132,8 +5134,8 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
         return setComposerNotice(current.key, UPDATE_SEND_FAILURE, "warning");
       // A group projection makes the send a group send even when the row carries no MMS participants (an RCS-only group).
       const groupSend = sendContent.recipientIds.length > 1 || (latestConversation?.participants?.length ?? 0) > 1 || Boolean(latestConversation?.group);
-      // The proof is the revision captured at activation, and only for the conversation it was captured on.
-      const expectedMemberRevision = groupSend && current.conversationId === sendConversationId ? sendRevision : undefined;
+      // For a newly resolved group, the host proves this roster by comparing the recipients with it.
+      const expectedMemberRevision = groupSend ? current.conversationId === sendConversationId ? sendRevision : latestConversation?.group?.memberRevision : undefined;
       // A change to this group that began during the flush holds the send too. The draft is still here: nothing was cleared.
       const heldNow = latestConversation?.group?.memberChangeSettling || latestConversation?.group?.memberChanges.some((change) => change.state === "sending");
       if (heldNow) return setComposerNotice(current.key, peppyCopy.composer_status_member_change_sending, "warning");
@@ -5153,6 +5155,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       pendingSendId = pendingSend.id;
       setPendingSends((sends) => [...sends, pendingSend]);
       if (!detachedHistoryRef.current) nearBottom.current = true;
+      setGroupNotice(null);
       store.hold(current.key);
       store.clearForSend(current.key);
       const sentSlot = store.get(current.key);
@@ -5177,6 +5180,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
         });
         if (!mountedRef.current || session !== currentSearchSessionKey() || !store.get(current.key)) return;
         if (!result.accepted) {
+          if (result.revision) store.adoptRevision(current.key, result.revision);
           restoreUnsent();
           if (result.refusedAttachmentIds?.length) {
             const refused = new Set(result.refusedAttachmentIds);
@@ -5198,7 +5202,13 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
         }
         const postSendSlot = store.get(current.key);
         const postSendContent = postSendSlot && postSendSlot.generation > sentGeneration ? postSendSlot.content : undefined;
-        store.markSent(current.key, sentGeneration, result.revision, postSendContent);
+        store.markSent(
+          current.key,
+          sentGeneration,
+          result.revision,
+          postSendContent,
+          Boolean(latestConversation?.group && latestConversation.group.state !== "unlinked"),
+        );
         inFlightSend.settle("sent");
         if (reply) clearReplyTarget(reply.selection);
         if (composeSessionRef.current?.id === sendComposeSessionId) {
@@ -5294,6 +5304,8 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
           return setComposerNotice(current.key, "Not sent: Reconnect to check this draft before sending.");
         if (code === "draft-sync-rejected")
           return setComposerNotice(current.key, "Not sent: the server rejected this draft.");
+        if (code === "group-route-not-owner")
+          return setComposerNotice(current.key, `Not sent: ${errorText(error)}`, "error", "send-route");
         // The target is gone: drop the chip so the user is not stuck, keep the draft text, and show the core's message.
         if (code === "reply-unavailable") {
           if (reply) clearReplyTarget(reply.selection);
@@ -6321,7 +6333,10 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
   } else if (retainedTextAvailable) {
     noticeCandidates.push({ kind: "remote-update", sequence: -1, retainedTextAvailable: true });
   }
-  if (composerFeedback?.key === slotKey) noticeCandidates.push({ kind: composerFeedback.kind ?? "send-failed", detail: composerFeedback.message, sequence: draftNoticeSequence.current + 1 });
+  if (composerFeedback?.key === slotKey) {
+    const feedbackKind = !composerFeedback.kind || composerFeedback.kind === "send-route" ? "send-failed" : composerFeedback.kind;
+    noticeCandidates.push({ kind: feedbackKind, detail: composerFeedback.message, sequence: draftNoticeSequence.current + 1 });
+  }
   if (closeRefusal?.key === slotKey) noticeCandidates.push({ kind: "close-refused", detail: closeRefusal.message, sequence: draftNoticeSequence.current + 1 });
   const visibleDraftNotice = selectDraftNotice(noticeCandidates);
   const localSaveState = slotKey ? store.saveState(slotKey) : "idle";
@@ -6336,6 +6351,7 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
     displayName: (address) => displayAddressName(address, resolution),
     canResend: active?.group?.state === "live" || active?.group?.state === "paused",
     checking: active?.group?.state === "paused",
+    sending,
     writesPaused: isWritesPaused(snapshot),
     memberChangeHold: memberSendHold,
     memberChanges: active?.group ? {
@@ -6343,7 +6359,12 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
       failed: groupMemberChanges.flatMap(change => change.state === "sending" ? [] : [{ member: change.member, action: change.action, state: change.state }]),
     } : undefined,
     onReviewMembers: !composerConversation && active?.group ? () => openGroupDetails(false) : undefined,
-    onResend: () => void send({ expectedMemberRevision: composerGroupNotice?.kind === "members-changed" ? composerGroupNotice.memberRevision : undefined }),
+    onResend: () => {
+      void send({
+        expectedMemberRevision: composerGroupNotice?.kind === "members-changed" ? composerGroupNotice.memberRevision : undefined,
+        reviewedMembers: composerGroupNotice?.kind === "members-changed" ? composerGroupNotice.members : undefined,
+      });
+    },
     onReview: () => openGroupDetails(false),
     onCreateAgain: () => void send({ groupCreateConfirmDuplicate: true }),
     onStartNewMms: () => void startGroupMmsDraft(active ? groupMembers(active) : []),
@@ -6685,9 +6706,14 @@ export function App({ hostKind = "native", fixedOrigin, accountUrl, hostedDeploy
             content={content}
             problem={unavailableReason}
             rcsBlock={rcsBlock}
-            onSelect={(gateway) =>
-              edit({ gatewayId: gateway.id, simId: gateway.simId })
-            }
+            onSelect={(gateway) => {
+              setComposerFeedback((feedback) => {
+                if (feedback?.kind !== "send-route") return feedback;
+                if (!slotKey || store.resolve(feedback.key) !== store.resolve(slotKey)) return feedback;
+                return undefined;
+              });
+              edit({ gatewayId: gateway.id, simId: gateway.simId });
+            }}
           />
         )) : null}
       />

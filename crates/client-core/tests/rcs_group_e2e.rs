@@ -21,6 +21,502 @@ const SAM: &str = "+14155552672";
 const LEE: &str = "+14155552673";
 const SUBSCRIPTION: &str = "android-subscription-7";
 
+#[test]
+fn former_owner_holds_pretransfer_native_reaction() {
+    group_reaction_attempt(true, false);
+}
+
+#[test]
+fn current_owner_permits_native_group_reaction() {
+    group_reaction_attempt(false, false);
+}
+
+#[test]
+fn former_owner_holds_reaction_with_mismatched_request_conversation() {
+    group_reaction_attempt(true, true);
+}
+
+fn group_reaction_attempt(transfer: bool, mismatched_request: bool) {
+    let directory = tempfile::tempdir().unwrap();
+    let vault = Vault::new();
+    let a_config = config(&directory, "reaction-former", &vault);
+    let b_config = config(&directory, "reaction-holder", &vault);
+    let a = unlocked(&a_config, &vault);
+    let b = unlocked(&b_config, &vault);
+    let desktop = unlocked(&config(&directory, "reaction-desktop", &vault), &vault);
+    let mut server = Server::default();
+    let now = now_ms();
+    a.record_rcs_link_lifecycle(RcsCapabilityState::Linked, true, true, true, now, now)
+        .unwrap();
+    gateway_connection(&a_config.database_path)
+        .execute(
+            "INSERT INTO metadata(k,v) VALUES('rcs_mapping_context_v1',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+            [json!({"link_generation": 1, "session_generation": 1, "context_revision": 1, "link_state": 0}).to_string()],
+        )
+        .unwrap();
+    a.publish_reaction_capability(true).unwrap();
+    let original = snapshot(vec![group_at(GOOGLE, &[ALEX, SAM], now)]);
+    a.ingest_group_candidates(&original, now).unwrap();
+    let context = a.rcs_receive_context(GOOGLE).unwrap().unwrap();
+    a.ingest_rcs_receive_observation(
+        context.conversation_id,
+        context.ownership_generation,
+        RcsProjectedRecord {
+            google_message_id: "reaction-message".into(),
+            google_conversation_id: GOOGLE.into(),
+            direction: Direction::Incoming,
+            body: "hello".into(),
+            sent_at_ms: Some(now),
+            tmp_id: None,
+            rcs_reported: true,
+            e2ee_reported: None,
+            alternate_message_ids: Vec::new(),
+            attachments: Vec::new(),
+        },
+        Some(RcsGroupSender::Address(ALEX.into())),
+        RcsObservationProvenance::Live,
+    )
+    .unwrap();
+    server.upload(&a);
+    server.sync(&desktop);
+    server.sync(&b);
+    let message = desktop
+        .latest_message(context.conversation_id)
+        .unwrap()
+        .unwrap();
+    let submitted = desktop
+        .react_to_message(
+            message.payload.record.message_id,
+            Some("👍".into()),
+            true,
+            None,
+        )
+        .unwrap();
+    assert!(submitted.accepted, "{submitted:?}");
+    let request = submitted.request_id.unwrap();
+    server.upload(&desktop);
+    server.sync(&a);
+    assert!(
+        a.pending_reaction_jobs()
+            .unwrap()
+            .iter()
+            .any(|job| job.request_id == request)
+    );
+    if !transfer {
+        assert!(matches!(
+            a.begin_reaction_attempt(request).unwrap(),
+            ReactionAttemptDecision::Permit {
+                google_conversation_id,
+                google_message_id,
+                ..
+            } if google_conversation_id == GOOGLE && google_message_id == "reaction-message"
+        ));
+        return;
+    }
+    let report = b.ingest_group_candidates(&original, now + 1).unwrap();
+    assert_eq!(report.linked, 1, "{report:?}");
+    server.upload(&b);
+    server.sync(&a);
+    let db = gateway_connection(&a_config.database_path);
+    let (writer, state): (String, String) = db
+        .query_row(
+            "SELECT link_writer_device_id,link_state FROM conversation_group_meta WHERE conversation_id=?",
+            [context.conversation_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (writer, state),
+        (b_config.device_id.to_string(), "live".into())
+    );
+    if mismatched_request {
+        db.execute(
+            "UPDATE reaction_requests SET conversation_id=? WHERE request_id=?",
+            [ConversationId::new().to_string(), request.to_string()],
+        )
+        .unwrap();
+    }
+    let before = decrypted_outbox(&a, &vault);
+    assert!(matches!(
+        a.begin_reaction_attempt(request).unwrap(),
+        ReactionAttemptDecision::Refused { .. }
+    ));
+    assert_eq!(decrypted_outbox(&a, &vault), before);
+    let count: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM reaction_attempts WHERE request_id=?",
+            [request.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+    assert!(
+        a.pending_reaction_jobs()
+            .unwrap()
+            .iter()
+            .any(|job| job.request_id == request)
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn linked_reply_fixture_replays_real_group_history() {
+    let directory = tempfile::tempdir().unwrap();
+    let vault = Vault::new();
+    let peer = open(&config(&directory, "peer", &vault));
+    peer.unlock(&vault.profile, &vault.header, PASSPHRASE)
+        .unwrap();
+    let gateway_id = DeviceId::new();
+    let fixture = peppy_client_core::LinkedReplyFixture::new(
+        &peer,
+        &vault.profile,
+        &vault.header,
+        PASSPHRASE,
+        DatabaseKey::new(&DB_KEY).unwrap(),
+        directory.path().join("fixture-gateway.db"),
+        gateway_id,
+        Some(SELF),
+    )
+    .unwrap();
+    let group = peer.linked_group(fixture.conversation_id).unwrap().unwrap();
+    assert_eq!(group.members, [ALEX, SAM]);
+    assert_eq!(group.owner_device_id, Some(gateway_id));
+    assert!(
+        peer.latest_message(fixture.conversation_id)
+            .unwrap()
+            .is_some()
+    );
+    assert!(fixture.pending_commands().unwrap().is_empty());
+}
+
+#[test]
+fn former_gateway_cannot_publish_after_another_gateway_claims() {
+    let directory = tempfile::tempdir().unwrap();
+    let vault = Vault::new();
+    let a_config = config(&directory, "former", &vault);
+    let b_config = config(&directory, "holder", &vault);
+    let a = unlocked(&a_config, &vault);
+    let b = unlocked(&b_config, &vault);
+    let desktop = unlocked(&config(&directory, "desktop", &vault), &vault);
+    let mut server = Server::default();
+    let now = now_ms();
+    let original = snapshot(vec![group_at(GOOGLE, &[ALEX, SAM], now)]);
+    a.ingest_group_candidates(&original, now).unwrap();
+    let db = gateway_connection(&a_config.database_path);
+    let id: String = db
+        .query_row("SELECT conversation_id FROM rcs_group_mapping", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let conversation: ConversationId = id.parse().unwrap();
+    server.upload(&a);
+    server.sync(&b);
+    b.ingest_group_candidates(&original, now + 1).unwrap();
+    server.upload(&b);
+    server.sync(&a);
+    server.sync(&desktop);
+    let expected = desktop.linked_group(conversation).unwrap().unwrap();
+    assert_eq!(expected.owner_device_id, Some(b_config.device_id));
+    let a_command = desktop
+        .queue_send(sms(ConversationId::new(), "reconcile a"), route(&a_config))
+        .unwrap()
+        .command_id;
+    let b_command = desktop
+        .queue_send(sms(ConversationId::new(), "reconcile b"), route(&b_config))
+        .unwrap()
+        .command_id;
+    server.upload(&desktop);
+    server.sync(&a);
+    server.sync(&b);
+    let divergent = snapshot(vec![group_at(GOOGLE, &[ALEX, LEE], now)]);
+    a.ingest_group_candidates(&divergent, now + 2).unwrap();
+    assert!(matches!(
+        a.begin_send_attempt_at(a_command, now + 3).unwrap(),
+        PermitDecision::Permit(_)
+    ));
+    let emitted = decrypted_outbox(&a, &vault);
+    assert!(
+        emitted
+            .iter()
+            .all(|event| event["kind"] != "conversation_group_metadata"),
+        "{emitted:?}"
+    );
+    server.upload(&a);
+    server.sync(&b);
+    server.upload(&b);
+    server.sync(&a);
+    b.ingest_group_candidates(&original, now + 3).unwrap();
+    assert!(matches!(
+        b.begin_send_attempt_at(b_command, now + 4).unwrap(),
+        PermitDecision::Permit(_)
+    ));
+    let holder = b.linked_group(conversation).unwrap().unwrap();
+    assert_eq!(holder.owner_device_id, Some(b_config.device_id));
+    assert_eq!(holder.members, expected.members);
+    assert_eq!(holder.member_revision, expected.member_revision);
+    server.upload(&b);
+    server.sync(&desktop);
+    let actual = desktop.linked_group(conversation).unwrap().unwrap();
+    assert_eq!(actual.owner_device_id, Some(b_config.device_id));
+    assert_eq!(actual.members, expected.members);
+    assert_eq!(actual.member_revision, expected.member_revision);
+}
+
+struct MediaTransfer {
+    _directory: tempfile::TempDir,
+    vault: Vault,
+    a: Client,
+    b: Client,
+    a_config: ClientConfig,
+    server: Server,
+    command: CommandId,
+    snapshot: String,
+    now: i64,
+}
+
+impl MediaTransfer {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let vault = Vault::new();
+        let a_config = config(&directory, "media-former", &vault);
+        let b_config = config(&directory, "media-holder", &vault);
+        let a = unlocked(&a_config, &vault);
+        let b = unlocked(&b_config, &vault);
+        let sender = unlocked(&config(&directory, "media-sender", &vault), &vault);
+        let mut server = Server::default();
+        let now = now_ms();
+        a.record_rcs_link_lifecycle(RcsCapabilityState::Linked, true, true, true, now, now)
+            .unwrap();
+        let snapshot = snapshot(vec![group_at(GOOGLE, &[ALEX, SAM], now)]);
+        a.ingest_group_candidates(&snapshot, now).unwrap();
+        server.upload(&a);
+        server.sync(&b);
+        server.sync(&sender);
+        let picture = directory.path().join("transfer.png");
+        fs::write(
+            &picture,
+            [b"\x89PNG\r\n\x1a\n".as_slice(), &[1; 256]].concat(),
+        )
+        .unwrap();
+        let attachment = sender
+            .prepare_attachment(&picture, "image/png", "transfer.png")
+            .unwrap();
+        let draft = sender
+            .save_new_compose_draft(ComposeDraftUpdate {
+                group_name: None,
+                text: "media".into(),
+                recipients: vec![ALEX.into(), SAM.into()],
+                attachment_ids: vec![attachment.attachment_id],
+                route: Some(route(&a_config)),
+            })
+            .unwrap();
+        let command = sender
+            .send_compose_draft_for_group(
+                draft.draft_id,
+                draft.revision,
+                GroupDraftSend {
+                    group_name: None,
+                    expected_member_revision: Some(1),
+                    group_create_confirm_duplicate: false,
+                },
+            )
+            .unwrap()
+            .command_id;
+        let mut objects = Objects::default();
+        objects.upload_all(&sender);
+        server.upload(&sender);
+        server.sync(&a);
+        for download in a.pending_downloads().unwrap() {
+            let path = directory.path().join("media-download");
+            objects.download_to(&download, &path);
+            a.install_downloaded_attachment(download.attachment_id, &path)
+                .unwrap();
+        }
+        Self {
+            _directory: directory,
+            vault,
+            a,
+            b,
+            a_config,
+            server,
+            command,
+            snapshot,
+            now,
+        }
+    }
+
+    fn transfer(&mut self) {
+        self.b
+            .ingest_group_candidates(&self.snapshot, self.now + 1)
+            .unwrap();
+        self.server.upload(&self.b);
+        self.server.sync(&self.a);
+    }
+}
+
+#[test]
+fn former_owner_cannot_authorize_prelisted_group_media() {
+    let mut fixture = MediaTransfer::new();
+    assert!(
+        fixture
+            .a
+            .pending_rcs_media_commands(fixture.now)
+            .unwrap()
+            .iter()
+            .any(|c| c.command_id == fixture.command)
+    );
+    let attachment = fixture
+        .a
+        .next_rcs_media_attachment(fixture.command, fixture.now)
+        .unwrap()
+        .unwrap();
+    fixture.transfer();
+    let before = decrypted_outbox(&fixture.a, &fixture.vault);
+    assert!(matches!(
+        fixture
+            .a
+            .mark_rcs_media_uploading(fixture.command, attachment.attachment_index),
+        Err(Error::InvalidRequest(GROUP_LINK_HELD_REASON))
+    ));
+    let state: String = gateway_connection(&fixture.a_config.database_path)
+        .query_row(
+            "SELECT state FROM rcs_media_send_ledger WHERE command_id=?",
+            [fixture.command.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "pending");
+    assert_eq!(decrypted_outbox(&fixture.a, &fixture.vault), before);
+}
+
+#[test]
+fn former_owner_does_not_list_previously_materialized_group_media() {
+    let mut fixture = MediaTransfer::new();
+    assert!(
+        fixture
+            .a
+            .pending_rcs_media_commands(fixture.now)
+            .unwrap()
+            .iter()
+            .any(|c| c.command_id == fixture.command)
+    );
+    fixture.transfer();
+    assert!(
+        !fixture
+            .a
+            .pending_rcs_media_commands(fixture.now)
+            .unwrap()
+            .iter()
+            .any(|c| c.command_id == fixture.command)
+    );
+    assert!(
+        fixture
+            .a
+            .next_rcs_media_attachment(fixture.command, fixture.now)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn former_owner_does_not_reset_expired_group_media_reference() {
+    let mut fixture = MediaTransfer::new();
+    fixture.a.pending_rcs_media_commands(fixture.now).unwrap();
+    let attachment = fixture
+        .a
+        .next_rcs_media_attachment(fixture.command, fixture.now)
+        .unwrap()
+        .unwrap();
+    fixture
+        .a
+        .mark_rcs_media_uploading(fixture.command, attachment.attachment_index)
+        .unwrap();
+    let reference = json!({
+        "media_id": "media",
+        "key": format!("{}=", "A".repeat(43)),
+        "mime": "image/png",
+        "size": 264,
+        "name": "transfer.png",
+    })
+    .to_string();
+    fixture
+        .a
+        .mark_rcs_media_reference_ready(
+            fixture.command,
+            attachment.attachment_index,
+            &reference,
+            fixture.now,
+        )
+        .unwrap();
+    fixture.transfer();
+    assert!(
+        fixture
+            .a
+            .next_rcs_media_attachment(fixture.command, fixture.now + 365 * 24 * 60 * 60 * 1000)
+            .unwrap()
+            .is_none()
+    );
+    let state: String = gateway_connection(&fixture.a_config.database_path)
+        .query_row(
+            "SELECT state FROM rcs_media_send_ledger WHERE command_id=?",
+            [fixture.command.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "reference_ready");
+}
+
+#[test]
+fn former_owner_does_not_discover_or_materialize_group_media() {
+    let mut fixture = MediaTransfer::new();
+    fixture.transfer();
+    assert!(
+        !fixture
+            .a
+            .pending_rcs_media_commands(fixture.now)
+            .unwrap()
+            .iter()
+            .any(|c| c.command_id == fixture.command)
+    );
+    assert!(
+        fixture
+            .a
+            .next_rcs_media_attachment(fixture.command, fixture.now)
+            .unwrap()
+            .is_none()
+    );
+    let count: i64 = gateway_connection(&fixture.a_config.database_path)
+        .query_row(
+            "SELECT COUNT(*) FROM rcs_media_send_ledger WHERE command_id=?",
+            [fixture.command.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn current_owner_can_authorize_group_media() {
+    let fixture = MediaTransfer::new();
+    assert!(
+        fixture
+            .a
+            .pending_rcs_media_commands(fixture.now)
+            .unwrap()
+            .iter()
+            .any(|c| c.command_id == fixture.command)
+    );
+    let attachment = fixture
+        .a
+        .next_rcs_media_attachment(fixture.command, fixture.now)
+        .unwrap()
+        .unwrap();
+    fixture
+        .a
+        .mark_rcs_media_uploading(fixture.command, attachment.attachment_index)
+        .unwrap();
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

@@ -941,15 +941,31 @@ export class DraftStore {
     this.events.changed();
   }
 
+  adoptRevision(key: string, revision: string): void {
+    if (!/^\d+$/.test(revision)) return;
+    const slot = this.get(key);
+    if (!slot) return;
+    if (/^\d+$/.test(slot.revision) && BigInt(revision) < BigInt(slot.revision)) return;
+    slot.revision = revision;
+  }
+
   /** The host cleared the sent draft; edits typed during the send stay as fresh content on the same draft id. */
-  markSent(key: string, sentGeneration: number, revision?: string, postSendContent?: Partial<DraftContent>) {
+  markSent(key: string, sentGeneration: number, revision?: string, postSendContent?: Partial<DraftContent>, clearRecipients = false) {
     const slot = this.get(key);
     if (!slot) return;
     slot.recoveredCaptionSources.clear();
+    const cleared: DraftContent = {
+      ...slot.content,
+      text: "",
+      attachmentIds: [],
+      ...(clearRecipients ? { recipientIds: [] } : {}),
+    };
+    const mergedPostSend = postSendContent
+      ? { ...cleared, ...postSendContent, ...(clearRecipients ? { recipientIds: [] } : {}) }
+      : undefined;
     if (!revision) {
       slot.held = true;
-      const cleared = { ...slot.content, text: "", attachmentIds: [] };
-      slot.content = postSendContent ? { ...cleared, ...postSendContent } : cleared;
+      slot.content = mergedPostSend ?? cleared;
       if (postSendContent && slot.generation <= sentGeneration) slot.generation = sentGeneration + 1;
       slot.acknowledgedContent = cleared;
       slot.savedGeneration = sentGeneration;
@@ -964,12 +980,13 @@ export class DraftStore {
       error: undefined,
     });
     slot.acknowledgedAt = ++this.acknowledgementCounter;
-    slot.acknowledgedContent = { ...slot.content, text: "", attachmentIds: [] };
+    slot.acknowledgedContent = cleared;
     if (slot.generation > sentGeneration) {
-      if (postSendContent) slot.content = { ...slot.acknowledgedContent, ...postSendContent };
+      if (mergedPostSend) slot.content = mergedPostSend;
+      else if (clearRecipients) slot.content = { ...slot.content, recipientIds: [] };
       void this.enqueue(slot);
     } else {
-      slot.content = { ...slot.content, text: "", attachmentIds: [] };
+      slot.content = cleared;
       slot.savedGeneration = slot.generation;
       slot.acknowledgedContent = slot.content;
     }

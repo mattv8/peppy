@@ -1,16 +1,15 @@
 //! Shared local draft composition policy for native and browser hosts.
 use crate::{
-    DraftView, GatewayAvailability, GatewayView, SendRecoveryKind, SendResultView, draft_view,
-    group::GroupRefusalView,
-    group_refusal_view,
+    DraftView, GatewayAvailability, GatewayView, GroupRefusalView, SendRecoveryKind,
+    SendResultView, draft_view, group_refusal_view,
     mms_plan::{MmsImage, MmsPlan, MmsPlanError, plan_mms},
     send_recovery_view,
 };
 use peppy_client_core::{
     AttachmentId, Client, CommandId, ComposeDraft, ComposeDraftUpdate, ComposeSendOptions,
     ConversationId, DeviceId, Direction, DraftId, DraftSendParts, Error as CoreError, GatewayRoute,
-    GroupDraftSend, GroupLinkState, Message, MessageId, SendRefusalReason, Transport,
-    compose_transport,
+    GroupDraftSend, GroupLinkState, LinkedGroupRefusal, Message, MessageId, SendRefusalReason,
+    Transport, compose_transport,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -458,35 +457,16 @@ pub fn send_draft(
     input: &DraftInput,
     gateways: Option<&[GatewayView]>,
 ) -> Result<SendResultView, ComposeError> {
-    let (prepared, roster_check) = prepare_draft_send_with_roster(client, input, gateways)?;
-    if let RosterCheck::Stale(roster) = roster_check {
-        let group = GroupRefusalView {
-            members: roster.members,
-            member_revision: roster.member_revision.to_string(),
-        };
-        return Ok(members_changed_refusal(
-            revision(&prepared.expected_revision)?,
-            Some(group),
-        ));
-    }
+    let prepared = match prepare_draft_send(client, input, gateways)? {
+        PreparedDraftSend::Ready(prepared) => prepared,
+        PreparedDraftSend::Refused(view) => return Ok(view),
+    };
     queue_prepared_draft_send(client, &prepared, gateways)
 }
 
-/// A live group's roster and the member revision it was read at, from one group view.
-struct GroupRoster {
-    members: Vec<String>,
-    member_revision: u64,
-}
-
-/// What a draft send did with a live group's roster.
-enum RosterCheck {
-    /// No live mapped group, a compose intent, or no member expectation: recipients are unchanged.
-    NotApplied,
-    /// The expectation equals the roster read in this call, which replaces the recipients.
-    Substituted(GroupRoster),
-    /// The expectation differs from the roster read in this call: recipients are unchanged, and a
-    /// local send refuses with this roster.
-    Stale(GroupRoster),
+pub enum PreparedDraftSend {
+    Ready(DraftInput),
+    Refused(SendResultView),
 }
 
 /// Input of the explicit "Send again" command: the original message and the route to copy it to.
@@ -656,27 +636,20 @@ pub fn send_draft_accepted(
     })
 }
 
-/// Validates a stored draft and persists canonical route/recipient fields before a host creates
-/// a remote send intent. The returned input must be used for both intent creation and acceptance.
-/// For a live group with a non-compose draft, the outcome depends on `expected_member_revision`:
-/// matching the group's current revision uses the current roster; a different one keeps the
-/// stored recipients (or the derived ones when none are stored) and the local send refuses with
-/// `members_changed`; an absent one keeps them too, with no refusal. A malformed expectation is an
-/// error. The remote path gets only the recipients and the expectation, never a refusal.
+fn invalid_group_recipients() -> ComposeError {
+    ui(
+        "invalid-recipient",
+        "The recipients are not valid for sending.",
+    )
+}
+
+/// Validates a stored draft and persists route/recipient fields before a host creates a remote
+/// send intent. A ready input must be used for both intent creation and acceptance.
 pub fn prepare_draft_send(
     client: &Client,
     input: &DraftInput,
     gateways: Option<&[GatewayView]>,
-) -> Result<DraftInput, ComposeError> {
-    prepare_draft_send_with_roster(client, input, gateways).map(|(prepared, _)| prepared)
-}
-
-/// Prepares a send and reports what it did with the group roster.
-fn prepare_draft_send_with_roster(
-    client: &Client,
-    input: &DraftInput,
-    gateways: Option<&[GatewayView]>,
-) -> Result<(DraftInput, RosterCheck), ComposeError> {
+) -> Result<PreparedDraftSend, ComposeError> {
     let draft_id = DraftId::from_str(&input.id)
         .map_err(|_| ui("invalid-draft", "Save the draft before sending it."))?;
     let expected = revision(&input.expected_revision)?;
@@ -727,32 +700,132 @@ fn prepare_draft_send_with_roster(
         }));
     }
     let route = parse_route(gateway_id, sim_id)?;
-    let (derived_recipients, latest_transport) =
-        conversation_context(client, stored.conversation_id)?;
+    let implicit_reply = !client
+        .compose_draft_is_new(draft_id)
+        .map_err(ComposeError::Core)?;
     let group = client
         .group_view(stored.conversation_id)
         .map_err(ComposeError::Core)?;
     let mapped_group = group
         .as_ref()
         .is_some_and(|group| is_group_route_live(group.state));
-    let roster_check = match group.as_ref() {
-        Some(group)
-            if mapped_group
-                && !client
-                    .compose_draft_is_new(draft_id)
-                    .map_err(ComposeError::Core)? =>
-        {
-            check_roster(group, input.expected_member_revision.as_deref())?
+    let route_gateway = match &route {
+        GatewayRoute::Carrier {
+            gateway_device_id, ..
         }
-        _ => RosterCheck::NotApplied,
+        | GatewayRoute::RcsLink { gateway_device_id } => *gateway_device_id,
     };
-    let recipients = match &roster_check {
-        RosterCheck::Substituted(roster) => roster.members.clone(),
-        RosterCheck::NotApplied | RosterCheck::Stale(_) if stored.recipients.is_empty() => {
-            derived_recipients
+    let member_revision = input
+        .expected_member_revision
+        .as_deref()
+        .map(revision)
+        .transpose()?;
+    let roster = group.as_ref().filter(|group| {
+        mapped_group && implicit_reply && member_revision == Some(group.member_revision)
+    });
+    let linked = client
+        .check_linked_group_send(
+            stored.conversation_id,
+            roster.map_or(&stored.recipients, |group| &group.members),
+            implicit_reply,
+            member_revision,
+            route_gateway,
+        )
+        .map_err(|error| match error {
+            CoreError::InvalidRequest(_) => invalid_group_recipients(),
+            other => ComposeError::Core(other),
+        })?;
+    if let Some(check) = &linked {
+        match check.refusal {
+            Some(LinkedGroupRefusal::Withdrawn) => {
+                return Ok(PreparedDraftSend::Refused(SendResultView {
+                    accepted: false,
+                    status: "failed-before-submit",
+                    reason: Some(SendRefusalReason::Withdrawn.code().to_owned()),
+                    revision: Some(expected.to_string()),
+                    parts: None,
+                    group: None,
+                    refused_attachment_ids: None,
+                }));
+            }
+            Some(LinkedGroupRefusal::NotLinkOwner) => {
+                let message = check
+                    .group
+                    .owner_device_id
+                    .and_then(|owner| {
+                        gateways
+                            .iter()
+                            .find(|gateway| gateway.id == owner.to_string())
+                    })
+                    .filter(|owner| !owner.name.trim().is_empty())
+                    .map(|owner| format!("choose {} to message this group.", owner.name))
+                    .unwrap_or_else(|| {
+                        "the phone linked to this group isn't available.".to_owned()
+                    });
+                return Err(ComposeError::Ui {
+                    code: "group-route-not-owner",
+                    message,
+                });
+            }
+            Some(LinkedGroupRefusal::MembersChanged) if !implicit_reply => {
+                return Err(invalid_group_recipients());
+            }
+            Some(LinkedGroupRefusal::MembersChanged) => {
+                return Ok(PreparedDraftSend::Refused(SendResultView {
+                    accepted: false,
+                    status: "failed-before-submit",
+                    reason: Some(SendRefusalReason::MembersChanged.code().to_owned()),
+                    revision: Some(expected.to_string()),
+                    parts: None,
+                    group: Some(GroupRefusalView {
+                        members: check.group.members.clone(),
+                        member_revision: check.group.member_revision.to_string(),
+                    }),
+                    refused_attachment_ids: None,
+                }));
+            }
+            None => {}
         }
-        RosterCheck::NotApplied | RosterCheck::Stale(_) => stored.recipients.clone(),
+    }
+    let (derived_recipients, latest_transport) =
+        conversation_context(client, stored.conversation_id)?;
+    let recipients = if let Some(group) = roster {
+        group.members.clone()
+    } else if !stored.recipients.is_empty() {
+        stored.recipients.clone()
+    } else {
+        derived_recipients
     };
+    if linked.is_some()
+        && roster.is_none()
+        && stored.recipients.is_empty()
+        && let Some(check) = client
+            .check_linked_group_send(
+                stored.conversation_id,
+                &recipients,
+                false,
+                member_revision,
+                route_gateway,
+            )
+            .map_err(|error| match error {
+                CoreError::InvalidRequest(_) => invalid_group_recipients(),
+                other => ComposeError::Core(other),
+            })?
+        && check.refusal == Some(LinkedGroupRefusal::MembersChanged)
+    {
+        return Ok(PreparedDraftSend::Refused(SendResultView {
+            accepted: false,
+            status: "failed-before-submit",
+            reason: Some(SendRefusalReason::MembersChanged.code().to_owned()),
+            revision: Some(expected.to_string()),
+            parts: None,
+            group: Some(GroupRefusalView {
+                members: check.group.members,
+                member_revision: check.group.member_revision.to_string(),
+            }),
+            refused_attachment_ids: None,
+        }));
+    }
     if recipients.is_empty() {
         return Err(ui(
             "invalid-recipient",
@@ -791,7 +864,9 @@ fn prepare_draft_send_with_roster(
     check_attachments(client, &attachment_ids)?;
     let rcs_media_route = !attachment_info.is_empty()
         && (latest_transport == Some(Transport::Rcs)
-            || mapped_group
+            || group
+                .as_ref()
+                .is_some_and(|group| is_active_group_link(group.state))
             || group_creation_media_route(
                 client,
                 group.as_ref(),
@@ -876,43 +951,20 @@ fn prepare_draft_send_with_roster(
     client
         .resolve_compose_draft_for_send(draft_id, revision)
         .map_err(ComposeError::Core)?;
-    Ok((
-        DraftInput {
-            id: draft_id.to_string(),
-            conversation_id: stored.conversation_id.to_string(),
-            text: stored.text,
-            recipient_ids: recipients,
-            attachment_ids,
-            gateway_id: Some(gateway_id.to_owned()),
-            sim_id: Some(sim_id.to_owned()),
-            expected_revision: revision.to_string(),
-            group_name: input.group_name.clone(),
-            expected_member_revision: input.expected_member_revision.clone(),
-            group_create_confirm_duplicate: input.group_create_confirm_duplicate,
-            reply_to: input.reply_to.clone(),
-        },
-        roster_check,
-    ))
-}
-
-/// Compares the caller's member expectation with the roster read in this call. An absent
-/// expectation or a non-matching one never substitutes; a malformed one is an error.
-fn check_roster(
-    group: &peppy_client_core::GroupView,
-    expected: Option<&str>,
-) -> Result<RosterCheck, ComposeError> {
-    let Some(expected) = expected else {
-        return Ok(RosterCheck::NotApplied);
-    };
-    let roster = GroupRoster {
-        members: group.members.clone(),
-        member_revision: group.member_revision,
-    };
-    if revision(expected)? == roster.member_revision {
-        Ok(RosterCheck::Substituted(roster))
-    } else {
-        Ok(RosterCheck::Stale(roster))
-    }
+    Ok(PreparedDraftSend::Ready(DraftInput {
+        id: draft_id.to_string(),
+        conversation_id: stored.conversation_id.to_string(),
+        text: stored.text,
+        recipient_ids: recipients,
+        attachment_ids,
+        gateway_id: Some(gateway_id.to_owned()),
+        sim_id: Some(sim_id.to_owned()),
+        expected_revision: revision.to_string(),
+        group_name: input.group_name.clone(),
+        expected_member_revision: input.expected_member_revision.clone(),
+        group_create_confirm_duplicate: input.group_create_confirm_duplicate,
+        reply_to: input.reply_to.clone(),
+    }))
 }
 
 fn queue_prepared_draft_send(
@@ -993,19 +1045,23 @@ fn queue_prepared_draft_send(
     })
 }
 
-/// Whether a group's RCS route is live or paused, the states where core blocks carrier media.
-fn group_route_live(
+/// Whether a group's RCS route is active, including while proof is pending.
+fn has_active_group_link(
     client: &Client,
     conversation_id: ConversationId,
 ) -> Result<bool, ComposeError> {
     Ok(client
-        .group_view(conversation_id)
+        .linked_group(conversation_id)
         .map_err(ComposeError::Core)?
-        .is_some_and(|view| is_group_route_live(view.state)))
+        .is_some_and(|view| is_active_group_link(view.state)))
 }
 
 fn is_group_route_live(state: GroupLinkState) -> bool {
     matches!(state, GroupLinkState::Live | GroupLinkState::Paused)
+}
+
+fn is_active_group_link(state: GroupLinkState) -> bool {
+    is_group_route_live(state) || state == GroupLinkState::Proving
 }
 
 /// Advisory compose policy only. The gateway still owns the one-use create and send permits.
@@ -1084,7 +1140,7 @@ pub fn prepared_draft_send_parts(
     }
     if let Ok(conversation) = ConversationId::from_str(&input.conversation_id) {
         let (_, transport) = conversation_context(client, conversation)?;
-        if transport == Some(Transport::Rcs) || group_route_live(client, conversation)? {
+        if transport == Some(Transport::Rcs) || has_active_group_link(client, conversation)? {
             return Ok(None);
         }
     }
@@ -1881,9 +1937,10 @@ mod tests {
             .unwrap();
     }
 
-    fn prepared(result: Result<DraftInput, ComposeError>) -> DraftInput {
+    fn prepared(result: Result<PreparedDraftSend, ComposeError>) -> DraftInput {
         match result {
-            Ok(input) => input,
+            Ok(PreparedDraftSend::Ready(input)) => input,
+            Ok(PreparedDraftSend::Refused(_)) => panic!("draft preflight was refused"),
             Err(ComposeError::Ui { code, .. }) => panic!("draft preflight should succeed: {code}"),
             Err(_) => panic!("draft preflight should succeed with a core error"),
         }
@@ -2380,6 +2437,971 @@ mod tests {
         assert!(refused.group.is_none());
     }
 
+    fn linked_reply_clients(
+        direction: Direction,
+    ) -> (tempfile::TempDir, Client, Client, ConversationId) {
+        use peppy_client_core::{
+            GroupLinkState, RcsCapabilityState, RcsGroupSender, RcsLinkStatusEvent,
+            RcsObservationProvenance, RcsProjectedRecord, RcsReceiveOutcome,
+        };
+        use serde_json::json;
+
+        let directory = tempfile::tempdir().unwrap();
+        let vault_id = VaultId::new();
+        let profile = KeyProfile::new(vault_id.0, 1).unwrap();
+        let root = derive_root_key(PASSPHRASE, &profile).unwrap();
+        let header = create_vault_check_header(&root, profile.clone()).unwrap();
+        let open = |name, device_id| {
+            let client = Client::open(
+                ClientConfig {
+                    database_path: directory.path().join(name),
+                    vault_id,
+                    device_id,
+                },
+                DatabaseKey::new(&[7; 32]).unwrap(),
+            )
+            .unwrap();
+            client.set_server_compaction_state(true, true).unwrap();
+            client.unlock(&profile, &header, PASSPHRASE).unwrap();
+            client
+        };
+        let device = GATEWAY_ID.parse().unwrap();
+        let phone = open("gateway.db", device);
+        let desktop = open("desktop.db", DeviceId::new());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        phone
+            .publish_rcs_capability(
+                &RcsLinkStatusEvent {
+                    gateway_device_id: device,
+                    state: RcsCapabilityState::Linked,
+                    availability: true,
+                    health: true,
+                    phone_responsive: true,
+                    observed_at_ms: now,
+                    capability_revision: 1,
+                    feature_bits: 1,
+                    linked_since_ms: Some(now),
+                },
+                &[],
+                now,
+            )
+            .unwrap();
+        phone
+            .record_rcs_link_lifecycle(RcsCapabilityState::Linked, true, true, true, now, now)
+            .unwrap();
+        linked_reply_gateway_database(&directory)
+            .execute(
+                "INSERT INTO metadata(k,v) VALUES('rcs_mapping_context_v1',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                [json!({"link_generation": 1, "session_generation": 1, "context_revision": 1, "link_state": 0}).to_string()],
+            )
+            .unwrap();
+        let participants = ["+14155550100", "+14155552671", "+14155552672"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, number)| {
+                json!({
+                    "participant_id": format!("p-{number}"), "identifier_type": 1,
+                    "raw_number": number, "formatted_number": number,
+                    "participant_id_present": true, "number_present": true,
+                    "visible": true, "self": index == 0, "canonical_address": number,
+                    "canonical_address_present": true, "display_name": "",
+                })
+            })
+            .collect::<Vec<_>>();
+        let snapshot = json!({
+            "code": "conversation_candidate_snapshot", "snapshot_token": "1:2:1",
+            "generation": 1, "stream_epoch": 2, "revision": 1, "run_incarnation": "run",
+            "pairing_evidence_id": "pairing", "complete": true,
+            "conversations": [{
+                "google_conversation_id": "g-weekend", "conversation_type": 2,
+                "conversation_status": 1, "classification": "eligible", "group": true,
+                "visible_non_self_count": 2, "last_message_ms": now, "participants": participants,
+                "name": "Weekend", "is_group_chat": true, "read_only": false,
+                "invisible_participant_count": 0, "member_digest": "digest-2",
+            }],
+        });
+        phone
+            .ingest_group_candidates(&snapshot.to_string(), now)
+            .unwrap();
+        let context = phone.rcs_receive_context("g-weekend").unwrap().unwrap();
+        let (sender, expected_ingest, sender_address) = match direction {
+            Direction::Incoming => (
+                RcsGroupSender::Address("+14155552671".into()),
+                RcsReceiveOutcome::Inserted,
+                Some("+14155552671"),
+            ),
+            Direction::Outgoing => (
+                RcsGroupSender::SelfSent,
+                RcsReceiveOutcome::UnmatchedOutgoing,
+                None,
+            ),
+        };
+        assert_eq!(
+            phone
+                .ingest_rcs_receive_observation(
+                    context.conversation_id,
+                    context.ownership_generation,
+                    RcsProjectedRecord {
+                        google_message_id: "link-message".into(),
+                        google_conversation_id: "g-weekend".into(),
+                        direction,
+                        body: "link history".into(),
+                        sent_at_ms: Some(now),
+                        tmp_id: None,
+                        rcs_reported: true,
+                        e2ee_reported: None,
+                        alternate_message_ids: Vec::new(),
+                        attachments: Vec::new(),
+                    },
+                    Some(sender),
+                    RcsObservationProvenance::Live,
+                )
+                .unwrap(),
+            expected_ingest,
+        );
+        replay_linked_reply_outbox(&phone, &desktop);
+        let view = desktop
+            .group_view(context.conversation_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(view.state, GroupLinkState::Live);
+        assert_eq!(view.members, ["+14155552671", "+14155552672"]);
+        assert!(view.member_revision > 0);
+        let latest = desktop
+            .latest_message(context.conversation_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.payload.direction, direction);
+        assert_eq!(latest.payload.transport, Transport::Rcs);
+        assert!(latest.payload.recipients.is_empty());
+        assert_eq!(latest.payload.sender_address.as_deref(), sender_address);
+        assert!(matches!(
+            desktop.mms_reply_context(context.conversation_id),
+            Err(CoreError::NotFound)
+        ));
+        (directory, desktop, phone, context.conversation_id)
+    }
+
+    fn linked_reply_gateway_database(directory: &tempfile::TempDir) -> rusqlite::Connection {
+        let connection = rusqlite::Connection::open(directory.path().join("gateway.db")).unwrap();
+        connection.execute_batch(
+            "PRAGMA key = \"x'0707070707070707070707070707070707070707070707070707070707070707'\";",
+        ).unwrap();
+        connection
+    }
+
+    fn replay_linked_reply_outbox(sender: &Client, receiver: &Client) {
+        use peppy_client_core::Cursor;
+
+        let mut cursor = receiver.receive_cursor().unwrap().0;
+        for envelope in sender.pending_outbox().unwrap() {
+            cursor += 1;
+            receiver.ingest(&envelope, Cursor(cursor)).unwrap();
+        }
+        receiver.observe_replay_head(Cursor(cursor)).unwrap();
+        receiver.apply_pending(100).unwrap();
+    }
+
+    fn linked_reply_draft(client: &Client, conversation: ConversationId) -> DraftInput {
+        let draft = client.create_compose_draft(Some(conversation)).unwrap();
+        let draft = client
+            .save_compose_draft(
+                draft.draft_id,
+                draft.revision,
+                ComposeDraftUpdate {
+                    text: "reply".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut request = input(&draft);
+        request.expected_member_revision = Some(
+            client
+                .group_view(conversation)
+                .unwrap()
+                .unwrap()
+                .member_revision
+                .to_string(),
+        );
+        request
+    }
+
+    #[test]
+    fn linked_reply_wrong_gateway_is_refused_before_save() {
+        let (_directory, desktop, phone, conversation) = linked_reply_clients(Direction::Incoming);
+        let mut request = linked_reply_draft(&desktop, conversation);
+        let original_revision = request.expected_revision.clone();
+        let mut wrong = gateway(GatewayAvailability::Connected);
+        wrong.id = DeviceId::new().to_string();
+        request.gateway_id = Some(wrong.id.clone());
+        let owner = gateway(GatewayAvailability::Connected);
+        match prepare_draft_send(&desktop, &request, Some(&[wrong, owner])) {
+            Err(ComposeError::Ui { code, message }) => {
+                assert_eq!(code, "group-route-not-owner");
+                assert_eq!(message, "choose Gateway to message this group.");
+            }
+            _ => panic!("expected owner refusal"),
+        }
+        let mut wrong = gateway(GatewayAvailability::Connected);
+        wrong.id = request.gateway_id.clone().unwrap();
+        match prepare_draft_send(&desktop, &request, Some(&[wrong])) {
+            Err(ComposeError::Ui { code, message }) => {
+                assert_eq!(code, "group-route-not-owner");
+                assert_eq!(message, "the phone linked to this group isn't available.");
+            }
+            _ => panic!("expected owner refusal without a reported owner"),
+        }
+        let mut wrong = gateway(GatewayAvailability::Connected);
+        wrong.id = request.gateway_id.clone().unwrap();
+        let mut owner = gateway(GatewayAvailability::Connected);
+        owner.name = "  \t".to_owned();
+        match prepare_draft_send(&desktop, &request, Some(&[wrong, owner])) {
+            Err(ComposeError::Ui { code, message }) => {
+                assert_eq!(code, "group-route-not-owner");
+                assert_eq!(message, "the phone linked to this group isn't available.");
+            }
+            _ => panic!("expected owner refusal with a blank owner name"),
+        }
+        assert_eq!(
+            desktop
+                .compose_draft(request.id.parse().unwrap())
+                .unwrap()
+                .unwrap()
+                .revision
+                .to_string(),
+            original_revision
+        );
+        replay_linked_reply_outbox(&desktop, &phone);
+        assert!(phone.pending_automatic_commands().unwrap().is_empty());
+    }
+
+    #[test]
+    fn stale_member_revision_refuses_before_saving_reply() {
+        let (_directory, desktop, phone, conversation) = linked_reply_clients(Direction::Incoming);
+        let mut request = linked_reply_draft(&desktop, conversation);
+        request.expected_member_revision = Some("0".into());
+        let gateways = [gateway(GatewayAvailability::Connected)];
+        let refusal = match prepare_draft_send(&desktop, &request, Some(&gateways)) {
+            Ok(PreparedDraftSend::Refused(view)) => view,
+            _ => panic!("expected stale members refusal"),
+        };
+        assert_eq!(refusal.reason.as_deref(), Some("members_changed"));
+        assert_eq!(
+            refusal.revision.as_deref(),
+            Some(request.expected_revision.as_str())
+        );
+        assert_eq!(
+            desktop
+                .compose_draft(request.id.parse().unwrap())
+                .unwrap()
+                .unwrap()
+                .revision
+                .to_string(),
+            request.expected_revision
+        );
+        let group = refusal.group.unwrap();
+        let draft = desktop
+            .compose_draft(request.id.parse().unwrap())
+            .unwrap()
+            .unwrap();
+        let reviewed = desktop
+            .save_compose_draft(
+                draft.draft_id,
+                draft.revision,
+                ComposeDraftUpdate {
+                    text: draft.text,
+                    recipients: group.members,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut reviewed_request = input(&reviewed);
+        reviewed_request.expected_member_revision = Some(group.member_revision);
+        assert!(
+            matches!(send_draft(&desktop, &reviewed_request, Some(&gateways)), Ok(result) if result.accepted)
+        );
+        replay_linked_reply_outbox(&desktop, &phone);
+        assert_eq!(phone.pending_automatic_commands().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn linked_reply_accepts_national_recipients_and_own_number() {
+        let (_directory, desktop, phone, conversation) = linked_reply_clients(Direction::Incoming);
+        phone.set_mms_own_address("sim", "+14155550100").unwrap();
+        replay_linked_reply_outbox(&phone, &desktop);
+        let request = linked_reply_draft(&desktop, conversation);
+        let draft = desktop
+            .compose_draft(request.id.parse().unwrap())
+            .unwrap()
+            .unwrap();
+        let recipients = vec![
+            "4155552671".into(),
+            "4155552672".into(),
+            "+14155550100".into(),
+        ];
+        let draft = desktop
+            .save_compose_draft(
+                draft.draft_id,
+                draft.revision,
+                ComposeDraftUpdate {
+                    text: draft.text,
+                    recipients: recipients.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut request = input(&draft);
+        request.expected_member_revision = Some(
+            desktop
+                .linked_group(conversation)
+                .unwrap()
+                .unwrap()
+                .member_revision
+                .to_string(),
+        );
+        let gateways = [gateway(GatewayAvailability::Connected)];
+        let prepared = prepared(prepare_draft_send(&desktop, &request, Some(&gateways)));
+        assert_eq!(prepared.recipient_ids, ["+14155552671", "+14155552672"]);
+        assert_eq!(prepared.conversation_id, conversation.to_string());
+        assert!(
+            matches!(queue_prepared_draft_send(&desktop, &prepared, Some(&gateways)), Ok(sent) if sent.accepted)
+        );
+        replay_linked_reply_outbox(&desktop, &phone);
+        assert_eq!(
+            phone.pending_automatic_commands().unwrap()[0]
+                .message
+                .recipients,
+            prepared.recipient_ids
+        );
+    }
+
+    #[test]
+    fn linked_reply_own_number_only_is_members_changed() {
+        let (_directory, desktop, phone, conversation) = linked_reply_clients(Direction::Incoming);
+        phone.set_mms_own_address("sim", "+14155550100").unwrap();
+        replay_linked_reply_outbox(&phone, &desktop);
+        let request = linked_reply_draft(&desktop, conversation);
+        let draft = desktop
+            .compose_draft(request.id.parse().unwrap())
+            .unwrap()
+            .unwrap();
+        let draft = desktop
+            .save_compose_draft(
+                draft.draft_id,
+                draft.revision,
+                ComposeDraftUpdate {
+                    text: draft.text,
+                    recipients: vec!["+14155550100".into()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let result = prepare_draft_send(
+            &desktop,
+            &input(&draft),
+            Some(&[gateway(GatewayAvailability::Connected)]),
+        );
+        assert!(
+            matches!(result, Ok(PreparedDraftSend::Refused(view)) if view.reason.as_deref() == Some("members_changed"))
+        );
+    }
+
+    #[test]
+    fn linked_new_draft_with_own_number_stays_in_group() {
+        let (directory, desktop, phone, conversation) = linked_reply_clients(Direction::Incoming);
+        phone.set_mms_own_address("sim", "+14155550100").unwrap();
+        replay_linked_reply_outbox(&phone, &desktop);
+        let request = linked_reply_draft(&desktop, conversation);
+        let draft = desktop
+            .compose_draft(request.id.parse().unwrap())
+            .unwrap()
+            .unwrap();
+        let recipients = vec![
+            "+14155552671".into(),
+            "+14155552672".into(),
+            "+14155550100".into(),
+        ];
+        let draft = desktop
+            .save_compose_draft(
+                draft.draft_id,
+                draft.revision,
+                ComposeDraftUpdate {
+                    text: draft.text,
+                    recipients: recipients.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let db = rusqlite::Connection::open(directory.path().join("desktop.db")).unwrap();
+        db.execute_batch(
+            "PRAGMA key = \"x'0707070707070707070707070707070707070707070707070707070707070707'\";",
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE compose_drafts SET draft_only=1 WHERE draft_id=?",
+            [draft.draft_id.to_string()],
+        )
+        .unwrap();
+        let mut request = input(&draft);
+        request.expected_member_revision = Some(
+            desktop
+                .linked_group(conversation)
+                .unwrap()
+                .unwrap()
+                .member_revision
+                .to_string(),
+        );
+        let gateways = [gateway(GatewayAvailability::Connected)];
+        let prepared = prepared(prepare_draft_send(&desktop, &request, Some(&gateways)));
+        assert_eq!(prepared.conversation_id, conversation.to_string());
+        assert_eq!(prepared.recipient_ids, recipients);
+        assert!(
+            matches!(queue_prepared_draft_send(&desktop, &prepared, Some(&gateways)), Ok(sent) if sent.accepted)
+        );
+        replay_linked_reply_outbox(&desktop, &phone);
+        assert_eq!(
+            phone.pending_automatic_commands().unwrap()[0]
+                .message
+                .record
+                .conversation_id,
+            conversation
+        );
+    }
+
+    #[test]
+    fn proving_group_with_mms_history_does_not_plan_split() {
+        let (directory, _desktop, phone, conversation) = linked_reply_clients(Direction::Incoming);
+        linked_reply_gateway_database(&directory)
+            .execute(
+                "UPDATE rcs_group_mapping SET state='proving' WHERE conversation_id=?",
+                [conversation.to_string()],
+            )
+            .unwrap();
+        phone
+            .capture_incoming_mms(peppy_client_core::IncomingMms {
+                conversation_id: Some(conversation),
+                sender_address: "+14155552671".into(),
+                body: "MMS".into(),
+                provider_message_id: Some("proving-mms".into()),
+                imported: false,
+                attachment_ids: vec![],
+                recipients: vec!["+14155552672".into()],
+                subject: None,
+            })
+            .unwrap();
+        let mut request = linked_reply_draft(&phone, conversation);
+        request.attachment_ids = vec![AttachmentId::new().to_string()];
+        assert!(matches!(
+            prepared_draft_send_parts(
+                &phone,
+                &request,
+                Some(&[gateway(GatewayAvailability::Connected)])
+            ),
+            Ok(None)
+        ));
+    }
+
+    #[test]
+    fn group_reply_after_link_message_uses_the_roster() {
+        let (directory, desktop, phone, conversation) = linked_reply_clients(Direction::Incoming);
+        let request = linked_reply_draft(&desktop, conversation);
+        let gateways = [gateway(GatewayAvailability::Connected)];
+        let prepared = prepared(prepare_draft_send(&desktop, &request, Some(&gateways)));
+        let result = queue_prepared_draft_send(&desktop, &prepared, Some(&gateways));
+        assert!(matches!(result, Ok(sent) if sent.accepted));
+        replay_linked_reply_outbox(&desktop, &phone);
+        let commands = phone.pending_automatic_commands().unwrap();
+        assert_eq!(commands.len(), 1);
+        let command = &commands[0];
+        assert_eq!(command.message.record.conversation_id, conversation);
+        let fields = linked_reply_gateway_database(&directory).query_row(
+            "SELECT v FROM metadata WHERE k=?",
+            [format!("rcs_group_send_v1/{}", command.command_id)],
+            |row| row.get::<_, String>(0),
+        );
+        let fields: serde_json::Value = match fields {
+            Ok(value) => serde_json::from_str(&value).unwrap(),
+            Err(rusqlite::Error::QueryReturnedNoRows) => serde_json::Value::Null,
+            Err(error) => panic!("group fields query failed: {error}"),
+        };
+        assert!(
+            fields
+                .get("group_create")
+                .is_none_or(serde_json::Value::is_null)
+        );
+        let carrier_decision = phone.begin_send_attempt(command.command_id).unwrap();
+        assert_eq!(
+            carrier_decision,
+            peppy_client_core::PermitDecision::Blocked(
+                peppy_client_core::PermitBlock::CarrierOnlyProofUnavailable
+            )
+        );
+        assert_eq!(
+            (
+                command.message.recipients.as_slice(),
+                command.message.transport,
+                fields
+                    .get("expected_member_revision")
+                    .and_then(serde_json::Value::as_u64)
+            ),
+            (
+                &["+14155552671".to_owned(), "+14155552672".to_owned()][..],
+                Transport::Mms,
+                request
+                    .expected_member_revision
+                    .as_deref()
+                    .map(|value| value.parse().unwrap())
+            ),
+            "group reply fields: {fields}; carrier admission: {carrier_decision:?}",
+        );
+    }
+
+    #[test]
+    fn group_reply_after_own_link_message_uses_the_roster() {
+        let (directory, desktop, phone, conversation) = linked_reply_clients(Direction::Outgoing);
+        let request = linked_reply_draft(&desktop, conversation);
+        let gateways = [gateway(GatewayAvailability::Connected)];
+        let prepared = prepared(prepare_draft_send(&desktop, &request, Some(&gateways)));
+        assert_eq!(prepared.recipient_ids, ["+14155552671", "+14155552672"]);
+        let result = queue_prepared_draft_send(&desktop, &prepared, Some(&gateways));
+        assert!(matches!(result, Ok(sent) if sent.accepted));
+        replay_linked_reply_outbox(&desktop, &phone);
+        let commands = phone.pending_automatic_commands().unwrap();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].message.recipients, prepared.recipient_ids);
+        assert_eq!(commands[0].message.transport, Transport::Mms);
+        let fields: String = linked_reply_gateway_database(&directory)
+            .query_row(
+                "SELECT v FROM metadata WHERE k=?",
+                [format!("rcs_group_send_v1/{}", commands[0].command_id)],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let fields: serde_json::Value = serde_json::from_str(&fields).unwrap();
+        assert!(
+            fields
+                .get("group_create")
+                .is_none_or(serde_json::Value::is_null)
+        );
+        assert_eq!(
+            fields["expected_member_revision"].as_u64(),
+            request
+                .expected_member_revision
+                .as_deref()
+                .map(|value| value.parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn group_reply_after_link_message_without_revision_is_reviewed_not_sent() {
+        let (_directory, desktop, phone, conversation) = linked_reply_clients(Direction::Incoming);
+        let mut request = linked_reply_draft(&desktop, conversation);
+        request.expected_member_revision = None;
+        let gateways = [gateway(GatewayAvailability::Connected)];
+        let draft_id: DraftId = request.id.parse().unwrap();
+        let before = desktop.compose_draft(draft_id).unwrap().unwrap();
+        let group = desktop.linked_group(conversation).unwrap().unwrap();
+        // Without a proved revision the host refuses before saving or creating a send intent.
+        let refusal = match prepare_draft_send(&desktop, &request, Some(&gateways)) {
+            Ok(PreparedDraftSend::Refused(view)) => view,
+            _ => panic!("expected members-changed refusal"),
+        };
+        assert!(!refusal.accepted);
+        assert_eq!(refusal.reason.as_deref(), Some("members_changed"));
+        assert_eq!(
+            refusal.revision.as_deref(),
+            Some(request.expected_revision.as_str())
+        );
+        let view = refusal.group.expect("the current roster");
+        assert_eq!(view.members, group.members);
+        assert_eq!(view.member_revision, group.member_revision.to_string());
+        let after = desktop.compose_draft(draft_id).unwrap().unwrap();
+        assert_eq!(after.revision, before.revision);
+        assert!(after.recipients.is_empty());
+        replay_linked_reply_outbox(&desktop, &phone);
+        assert!(phone.pending_automatic_commands().unwrap().is_empty());
+    }
+
+    #[test]
+    fn linked_new_compose_with_subset_is_invalid() {
+        let (directory, desktop, phone, conversation) = linked_reply_clients(Direction::Incoming);
+        let request = linked_reply_draft(&desktop, conversation);
+        let draft = desktop
+            .compose_draft(DraftId::from_str(&request.id).unwrap())
+            .unwrap()
+            .unwrap();
+        let draft = desktop
+            .save_compose_draft(
+                draft.draft_id,
+                draft.revision,
+                ComposeDraftUpdate {
+                    text: draft.text,
+                    recipients: vec!["+14155552671".into()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let db = rusqlite::Connection::open(directory.path().join("desktop.db")).unwrap();
+        db.execute_batch(
+            "PRAGMA key = \"x'0707070707070707070707070707070707070707070707070707070707070707'\";",
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE compose_drafts SET draft_only=1 WHERE draft_id=?",
+            [draft.draft_id.to_string()],
+        )
+        .unwrap();
+        assert!(desktop.compose_draft_is_new(draft.draft_id).unwrap());
+        let mut request = input(&draft);
+        request.expected_member_revision = Some(
+            desktop
+                .linked_group(conversation)
+                .unwrap()
+                .unwrap()
+                .member_revision
+                .to_string(),
+        );
+        let gateways = [gateway(GatewayAvailability::Connected)];
+        assert!(matches!(
+            send_draft(&desktop, &request, Some(&gateways)),
+            Err(ComposeError::Ui {
+                code: "invalid-recipient",
+                ..
+            })
+        ));
+        assert_eq!(
+            desktop
+                .compose_draft(draft.draft_id)
+                .unwrap()
+                .unwrap()
+                .revision,
+            draft.revision
+        );
+        replay_linked_reply_outbox(&desktop, &phone);
+        assert!(phone.pending_automatic_commands().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reviewed_prepare_refuses_a_stale_reply_and_accepts_an_implicit_reply() {
+        let (_directory, desktop, _phone, conversation) = linked_reply_clients(Direction::Incoming);
+        let request = linked_reply_draft(&desktop, conversation);
+        let draft = desktop
+            .compose_draft(DraftId::from_str(&request.id).unwrap())
+            .unwrap()
+            .unwrap();
+        let draft = desktop
+            .save_compose_draft(
+                draft.draft_id,
+                draft.revision,
+                ComposeDraftUpdate {
+                    text: draft.text,
+                    recipients: vec!["+14155552671".into()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let request = input(&draft);
+        let gateways = [gateway(GatewayAvailability::Connected)];
+        let refusal = match prepare_draft_send(&desktop, &request, Some(&gateways)) {
+            Ok(PreparedDraftSend::Refused(view)) => view,
+            _ => panic!("expected members-changed refusal"),
+        };
+        assert_eq!(refusal.reason.as_deref(), Some("members_changed"));
+        assert_eq!(
+            refusal.revision.as_deref(),
+            Some(request.expected_revision.as_str())
+        );
+        assert_eq!(
+            refusal.group.unwrap().members,
+            ["+14155552671", "+14155552672"]
+        );
+        assert_eq!(
+            desktop
+                .compose_draft(draft.draft_id)
+                .unwrap()
+                .unwrap()
+                .revision,
+            draft.revision
+        );
+        let reviewed = desktop
+            .save_compose_draft(
+                draft.draft_id,
+                draft.revision,
+                ComposeDraftUpdate {
+                    text: draft.text,
+                    recipients: vec![],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut reviewed_input = input(&reviewed);
+        reviewed_input.expected_member_revision = Some(
+            desktop
+                .linked_group(conversation)
+                .unwrap()
+                .unwrap()
+                .member_revision
+                .to_string(),
+        );
+        let ready = prepared(prepare_draft_send(
+            &desktop,
+            &reviewed_input,
+            Some(&gateways),
+        ));
+        assert_eq!(ready.recipient_ids, ["+14155552671", "+14155552672"]);
+    }
+
+    #[test]
+    fn linked_reply_subset_with_stale_revision_is_refused_and_reviewed_resend_succeeds() {
+        let (directory, desktop, phone, conversation) = linked_reply_clients(Direction::Incoming);
+        let request = linked_reply_draft(&desktop, conversation);
+        let draft = desktop
+            .compose_draft(DraftId::from_str(&request.id).unwrap())
+            .unwrap()
+            .unwrap();
+        let draft = desktop
+            .save_compose_draft(
+                draft.draft_id,
+                draft.revision,
+                ComposeDraftUpdate {
+                    text: draft.text,
+                    recipients: vec!["+14155552671".into()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut request = input(&draft);
+        request.expected_member_revision = Some("0".into());
+        let gateways = [gateway(GatewayAvailability::Connected)];
+        let refusal = send_draft(&desktop, &request, Some(&gateways))
+            .unwrap_or_else(|_| panic!("expected members-changed result"));
+        assert_eq!(refusal.reason.as_deref(), Some("members_changed"));
+        assert!(!refusal.accepted);
+        let current = desktop.compose_draft(draft.draft_id).unwrap().unwrap();
+        assert_eq!(current.revision, draft.revision);
+        replay_linked_reply_outbox(&desktop, &phone);
+        assert!(phone.pending_automatic_commands().unwrap().is_empty());
+        let reviewed = desktop
+            .save_compose_draft(
+                current.draft_id,
+                current.revision,
+                ComposeDraftUpdate {
+                    text: current.text,
+                    recipients: desktop.linked_group(conversation).unwrap().unwrap().members,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        request = input(&reviewed);
+        request.expected_member_revision = Some(
+            desktop
+                .linked_group(conversation)
+                .unwrap()
+                .unwrap()
+                .member_revision
+                .to_string(),
+        );
+        assert!(
+            matches!(send_draft(&desktop, &request, Some(&gateways)), Ok(sent) if sent.accepted)
+        );
+        replay_linked_reply_outbox(&desktop, &phone);
+        let commands = phone.pending_automatic_commands().unwrap();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].message.transport, Transport::Mms);
+        assert_eq!(commands[0].message.recipients, reviewed.recipients);
+        let fields: String = linked_reply_gateway_database(&directory)
+            .query_row(
+                "SELECT v FROM metadata WHERE k=?",
+                [format!("rcs_group_send_v1/{}", commands[0].command_id)],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let fields: serde_json::Value = serde_json::from_str(&fields).unwrap();
+        assert!(
+            fields
+                .get("group_create")
+                .is_none_or(serde_json::Value::is_null)
+        );
+        assert_eq!(
+            fields["expected_member_revision"].as_u64(),
+            request
+                .expected_member_revision
+                .as_deref()
+                .map(|value| value.parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn linked_reply_subset_with_current_revision_sends_to_roster() {
+        let (directory, desktop, phone, conversation) = linked_reply_clients(Direction::Incoming);
+        let request = linked_reply_draft(&desktop, conversation);
+        let draft = desktop
+            .compose_draft(request.id.parse().unwrap())
+            .unwrap()
+            .unwrap();
+        let draft = desktop
+            .save_compose_draft(
+                draft.draft_id,
+                draft.revision,
+                ComposeDraftUpdate {
+                    text: draft.text,
+                    recipients: vec!["+14155552671".into()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let group = desktop.linked_group(conversation).unwrap().unwrap();
+        let mut request = input(&draft);
+        request.expected_member_revision = Some(group.member_revision.to_string());
+        let gateways = [gateway(GatewayAvailability::Connected)];
+        assert!(
+            matches!(send_draft(&desktop, &request, Some(&gateways)), Ok(sent) if sent.accepted)
+        );
+        replay_linked_reply_outbox(&desktop, &phone);
+        let commands = phone.pending_automatic_commands().unwrap();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].message.recipients, group.members);
+        let fields: String = linked_reply_gateway_database(&directory)
+            .query_row(
+                "SELECT v FROM metadata WHERE k=?",
+                [format!("rcs_group_send_v1/{}", commands[0].command_id)],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let fields: serde_json::Value = serde_json::from_str(&fields).unwrap();
+        assert_eq!(
+            fields["expected_member_revision"].as_u64(),
+            Some(group.member_revision)
+        );
+        assert!(
+            fields
+                .get("group_create")
+                .is_none_or(serde_json::Value::is_null)
+        );
+    }
+
+    #[test]
+    fn stale_link_group_revision_is_refused_before_queueing() {
+        let (_directory, desktop, phone, conversation) = linked_reply_clients(Direction::Incoming);
+        let request = linked_reply_draft(&desktop, conversation);
+        let gateways = [gateway(GatewayAvailability::Connected)];
+        let prepared = prepared(prepare_draft_send(&desktop, &request, Some(&gateways)));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let participants = ["+14155550100", "+14155552672", "+14155552673"].into_iter().enumerate().map(|(index, number)| serde_json::json!({
+            "participant_id": format!("p-{number}"), "identifier_type": 1,
+            "raw_number": number, "formatted_number": number, "participant_id_present": true,
+            "number_present": true, "visible": true, "self": index == 0,
+            "canonical_address": number, "canonical_address_present": true, "display_name": ""
+        })).collect::<Vec<_>>();
+        let snapshot = serde_json::json!({
+            "code": "conversation_candidate_snapshot", "snapshot_token": "1:2:2",
+            "generation": 1, "stream_epoch": 2, "revision": 2, "run_incarnation": "run",
+            "pairing_evidence_id": "pairing", "complete": true,
+            "conversations": [{
+                "google_conversation_id": "g-weekend", "conversation_type": 2, "conversation_status": 1,
+                "classification": "eligible", "group": true, "visible_non_self_count": 2,
+                "last_message_ms": now, "participants": participants, "name": "Weekend",
+                "is_group_chat": true, "read_only": false, "invisible_participant_count": 0,
+                "member_digest": "digest-3"
+            }]
+        });
+        phone
+            .ingest_group_candidates(&snapshot.to_string(), now)
+            .unwrap();
+        replay_linked_reply_outbox(&phone, &desktop);
+        assert_ne!(
+            desktop
+                .linked_group(conversation)
+                .unwrap()
+                .unwrap()
+                .member_revision
+                .to_string(),
+            request.expected_member_revision.clone().unwrap()
+        );
+        let result = queue_prepared_draft_send(&desktop, &prepared, Some(&gateways))
+            .unwrap_or_else(|_| panic!("expected refusal result"));
+        assert!(!result.accepted);
+        assert_eq!(result.reason.as_deref(), Some("members_changed"));
+        replay_linked_reply_outbox(&desktop, &phone);
+        assert!(phone.pending_automatic_commands().unwrap().is_empty());
+    }
+
+    #[test]
+    fn unlinked_carrier_mms_reply_keeps_mms_context() {
+        use peppy_client_core::IncomingMms;
+        let fixture = fixture();
+        let captured = fixture
+            .client
+            .capture_incoming_mms(IncomingMms {
+                conversation_id: None,
+                sender_address: "+14155552671".into(),
+                body: "carrier message".into(),
+                provider_message_id: Some("carrier-only".into()),
+                imported: false,
+                attachment_ids: vec![],
+                recipients: vec!["+14155552672".into()],
+                subject: None,
+            })
+            .unwrap();
+        assert!(
+            fixture
+                .client
+                .linked_group(captured.conversation_id)
+                .unwrap()
+                .is_none()
+        );
+        let expected = fixture
+            .client
+            .mms_reply_context(captured.conversation_id)
+            .unwrap()
+            .recipients;
+        let actual = conversation_context(&fixture.client, captured.conversation_id)
+            .unwrap_or_else(|_| panic!("MMS context"));
+        assert_eq!(actual, (expected, Some(Transport::Mms)));
+    }
+
+    #[test]
+    fn linked_group_reply_uses_roster_after_carrier_mms() {
+        use peppy_client_core::IncomingMms;
+
+        let (_directory, desktop, _phone, conversation) = linked_reply_clients(Direction::Incoming);
+        desktop
+            .capture_incoming_mms(IncomingMms {
+                conversation_id: Some(conversation),
+                sender_address: "+14155552671".into(),
+                body: "carrier message".into(),
+                provider_message_id: Some("carrier-message".into()),
+                imported: false,
+                attachment_ids: vec![],
+                recipients: vec!["+14155552673".into()],
+                subject: None,
+            })
+            .unwrap();
+        let latest = desktop.latest_message(conversation).unwrap().unwrap();
+        assert_eq!(latest.payload.transport, Transport::Mms);
+        let expected = desktop.mms_reply_context(conversation).unwrap().recipients;
+        assert_ne!(
+            expected,
+            desktop.group_view(conversation).unwrap().unwrap().members
+        );
+        let request = linked_reply_draft(&desktop, conversation);
+        let prepared = prepared(prepare_draft_send(
+            &desktop,
+            &request,
+            Some(&[gateway(GatewayAvailability::Connected)]),
+        ));
+        assert_eq!(
+            prepared.recipient_ids,
+            desktop.linked_group(conversation).unwrap().unwrap().members
+        );
+    }
+
     #[test]
     fn group_send_writes_the_roster_and_queues_one_command() {
         let fixture = fixture();
@@ -2523,13 +3545,27 @@ mod tests {
     }
 
     #[test]
-    fn absent_member_revision_keeps_the_stored_recipients() {
+    fn absent_member_revision_refuses_stale_stored_recipients() {
         let (fixture, conversation, draft) = stale_roster_draft();
         let client = &fixture.client;
         let gateways = [gateway(GatewayAvailability::Connected)];
 
-        let prepared = prepared(prepare_draft_send(client, &input(&draft), Some(&gateways)));
-        assert_eq!(prepared.recipient_ids, OLD_ROSTER);
+        let refusal = match prepare_draft_send(client, &input(&draft), Some(&gateways)) {
+            Ok(PreparedDraftSend::Refused(view)) => view,
+            _ => panic!("expected members-changed refusal"),
+        };
+        let group = client.group_view(conversation).unwrap().unwrap();
+        assert_eq!(refusal.reason.as_deref(), Some("members_changed"));
+        let refused_group = refusal.group.unwrap();
+        assert_eq!(refused_group.members, NEW_ROSTER);
+        assert_eq!(
+            refused_group.member_revision,
+            group.member_revision.to_string()
+        );
+        assert_eq!(
+            refusal.revision.as_deref(),
+            Some(draft.revision.to_string().as_str())
+        );
         assert_eq!(
             client
                 .compose_draft(draft.draft_id)
@@ -2539,31 +3575,37 @@ mod tests {
             OLD_ROSTER
         );
 
-        let stored = client.compose_draft(draft.draft_id).unwrap().unwrap();
-        let sent = send_draft(client, &input(&stored), Some(&gateways))
-            .ok()
-            .unwrap();
-        assert!(sent.accepted);
-        assert_eq!(sent.reason, None);
-        assert_eq!(sent_reply_recipients(client, conversation), OLD_ROSTER);
+        assert!(
+            client
+                .messages(conversation)
+                .unwrap()
+                .iter()
+                .all(|message| message.payload.body != "reply")
+        );
     }
 
     #[test]
-    fn prepare_passes_a_stale_member_revision_through_for_gateway_admission() {
+    fn prepare_refuses_a_stale_member_revision_before_gateway_admission() {
         let (fixture, conversation, draft) = stale_roster_draft();
         let client = &fixture.client;
         let mut stale = input(&draft);
         stale.expected_member_revision = Some("0".into());
 
-        let prepared = prepared(prepare_draft_send(
+        let refusal = match prepare_draft_send(
             client,
             &stale,
             Some(&[gateway(GatewayAvailability::Connected)]),
-        ));
+        ) {
+            Ok(PreparedDraftSend::Refused(view)) => view,
+            _ => panic!("expected members-changed refusal"),
+        };
 
-        assert_eq!(prepared.conversation_id, conversation.to_string());
-        assert_eq!(prepared.recipient_ids, OLD_ROSTER);
-        assert_eq!(prepared.expected_member_revision.as_deref(), Some("0"));
+        assert_eq!(refusal.reason.as_deref(), Some("members_changed"));
+        assert_eq!(refusal.group.unwrap().members, NEW_ROSTER);
+        assert_eq!(
+            client.group_view(conversation).unwrap().unwrap().members,
+            NEW_ROSTER
+        );
         assert_eq!(
             client
                 .compose_draft(draft.draft_id)
@@ -2813,12 +3855,175 @@ mod tests {
         let fresh = prepared(prepare_draft_send(client, &current, Some(&gateways)));
         assert_eq!(fresh.recipient_ids, NEW_ROSTER);
 
-        // Absent expectation: no substitution. The draft has no stored recipients, so production
-        // derives them from the conversation's history (the last message's recipients, i.e. the
-        // roster the history was sent to), not from the current group roster.
+        // Absent expectation: no substitution, and derived history recipients (`OLD_ROSTER`) do
+        // not match `NEW_ROSTER`, so prepare refuses before mutating or queueing the draft.
         let draft = empty_reply(client, conversation);
-        let absent = prepared(prepare_draft_send(client, &input(&draft), Some(&gateways)));
-        assert_eq!(absent.recipient_ids, OLD_ROSTER);
-        assert_ne!(absent.recipient_ids, NEW_ROSTER);
+        let refusal = match prepare_draft_send(client, &input(&draft), Some(&gateways)) {
+            Ok(PreparedDraftSend::Refused(view)) => view,
+            _ => panic!("expected members-changed refusal"),
+        };
+        assert!(!refusal.accepted);
+        assert_eq!(refusal.reason.as_deref(), Some("members_changed"));
+        let view = refusal.group.expect("the current roster");
+        assert_eq!(view.members, NEW_ROSTER);
+        assert_eq!(view.member_revision, shown.member_revision.to_string());
+        assert_eq!(
+            client
+                .compose_draft(draft.draft_id)
+                .unwrap()
+                .unwrap()
+                .revision,
+            draft.revision
+        );
+    }
+
+    #[test]
+    fn withdrawn_linked_group_is_refused_before_saving_or_falling_back() {
+        let (_directory, desktop, phone, conversation) = linked_reply_clients(Direction::Incoming);
+        let request = linked_reply_draft(&desktop, conversation);
+        let draft_id: DraftId = request.id.parse().unwrap();
+        let original_draft = desktop.compose_draft(draft_id).unwrap().unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let participants = ["+14155550100", "+14155552671", "+14155552672"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, number)| {
+                serde_json::json!({
+                    "participant_id": format!("p-{number}"), "identifier_type": 1,
+                    "raw_number": number, "formatted_number": number,
+                    "participant_id_present": true, "number_present": true,
+                    "visible": true, "self": index == 0,
+                    "canonical_address": number, "canonical_address_present": true,
+                    "display_name": ""
+                })
+            })
+            .collect::<Vec<_>>();
+        let snapshot = serde_json::json!({
+            "code": "conversation_candidate_snapshot", "snapshot_token": "1:2:2",
+            "generation": 1, "stream_epoch": 2, "revision": 2, "run_incarnation": "run",
+            "pairing_evidence_id": "pairing", "complete": true,
+            "conversations": [{
+                "google_conversation_id": "g-weekend", "conversation_type": 2,
+                "conversation_status": 1, "classification": "eligible", "group": true,
+                "visible_non_self_count": 2, "last_message_ms": now,
+                "participants": participants, "name": "Weekend", "is_group_chat": true,
+                "read_only": true, "invisible_participant_count": 0,
+                "member_digest": "digest-2"
+            }]
+        });
+        phone
+            .ingest_group_candidates(&snapshot.to_string(), now)
+            .unwrap();
+        replay_linked_reply_outbox(&phone, &desktop);
+        assert_eq!(
+            desktop.group_view(conversation).unwrap().unwrap().state,
+            GroupLinkState::Withdrawn
+        );
+
+        let gateways = [gateway(GatewayAvailability::Connected)];
+        let refusal = match prepare_draft_send(&desktop, &request, Some(&gateways)) {
+            Ok(PreparedDraftSend::Refused(view)) => view,
+            _ => panic!("expected withdrawn refusal"),
+        };
+        assert!(!refusal.accepted);
+        assert_eq!(refusal.status, "failed-before-submit");
+        assert_eq!(refusal.reason.as_deref(), Some("withdrawn"));
+        assert_eq!(
+            refusal.revision.as_deref(),
+            Some(request.expected_revision.as_str())
+        );
+        assert!(refusal.group.is_none());
+        assert_eq!(
+            desktop.compose_draft(draft_id).unwrap().unwrap(),
+            original_draft
+        );
+        replay_linked_reply_outbox(&desktop, &phone);
+        assert!(phone.pending_automatic_commands().unwrap().is_empty());
+    }
+
+    #[test]
+    fn linked_group_send_clears_draft_recipients_for_next_reply_after_roster_change() {
+        let (_directory, desktop, phone, conversation) = linked_reply_clients(Direction::Incoming);
+        let first_request = linked_reply_draft(&desktop, conversation);
+        let draft_id: DraftId = first_request.id.parse().unwrap();
+        let gateways = [gateway(GatewayAvailability::Connected)];
+
+        let sent = send_draft(&desktop, &first_request, Some(&gateways))
+            .ok()
+            .expect("first linked group send succeeds");
+        assert!(sent.accepted);
+        replay_linked_reply_outbox(&desktop, &phone);
+        assert_eq!(phone.pending_automatic_commands().unwrap().len(), 1);
+
+        let cleared = desktop.compose_draft(draft_id).unwrap().unwrap();
+        assert!(cleared.text.is_empty());
+        assert!(cleared.recipients.is_empty());
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let updated_members = ["+14155552672", "+14155552673"];
+        let participants = ["+14155550100", "+14155552672", "+14155552673"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, number)| {
+                serde_json::json!({
+                    "participant_id": format!("p-{number}"), "identifier_type": 1,
+                    "raw_number": number, "formatted_number": number,
+                    "participant_id_present": true, "number_present": true,
+                    "visible": true, "self": index == 0,
+                    "canonical_address": number, "canonical_address_present": true,
+                    "display_name": ""
+                })
+            })
+            .collect::<Vec<_>>();
+        let snapshot = serde_json::json!({
+            "code": "conversation_candidate_snapshot", "snapshot_token": "1:2:2",
+            "generation": 1, "stream_epoch": 2, "revision": 2, "run_incarnation": "run",
+            "pairing_evidence_id": "pairing", "complete": true,
+            "conversations": [{
+                "google_conversation_id": "g-weekend", "conversation_type": 2,
+                "conversation_status": 1, "classification": "eligible", "group": true,
+                "visible_non_self_count": 2, "last_message_ms": now,
+                "participants": participants, "name": "Weekend", "is_group_chat": true,
+                "read_only": false, "invisible_participant_count": 0,
+                "member_digest": "digest-3"
+            }]
+        });
+        phone
+            .ingest_group_candidates(&snapshot.to_string(), now)
+            .unwrap();
+        replay_linked_reply_outbox(&phone, &desktop);
+        let updated_group = desktop.group_view(conversation).unwrap().unwrap();
+        assert_eq!(updated_group.members, updated_members);
+
+        let next_draft = desktop
+            .save_compose_draft(
+                cleared.draft_id,
+                cleared.revision,
+                ComposeDraftUpdate {
+                    text: "second reply".into(),
+                    recipients: cleared.recipients,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut next_request = input(&next_draft);
+        next_request.expected_member_revision = Some(updated_group.member_revision.to_string());
+
+        let prepared = prepared(prepare_draft_send(&desktop, &next_request, Some(&gateways)));
+        assert_eq!(prepared.recipient_ids, updated_members);
+        let second_sent = queue_prepared_draft_send(&desktop, &prepared, Some(&gateways))
+            .ok()
+            .expect("second linked group send succeeds");
+        assert!(second_sent.accepted);
+        replay_linked_reply_outbox(&desktop, &phone);
+        let commands = phone.pending_automatic_commands().unwrap();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[1].message.recipients, updated_members);
     }
 }

@@ -620,6 +620,123 @@ fn outgoing_mirrored_group_echo_order_preserves_existing_risk() {
     }
 }
 
+/// A linked group of ALEX and SAM whose newest message is a link row from ALEX.
+fn linked_group_after_a_link_message()
+-> (tempfile::TempDir, Client, ClientConfig, RcsReceiveContext) {
+    let (directory, client, config, context) = linked_group(&[ALEX, SAM]);
+    let outcome = client
+        .ingest_rcs_receive_observation(
+            context.conversation_id,
+            context.ownership_generation,
+            incoming(&"a".repeat(36), "hello"),
+            Some(RcsGroupSender::Address(ALEX.into())),
+            RcsObservationProvenance::Live,
+        )
+        .unwrap();
+    assert_eq!(outcome, RcsReceiveOutcome::Inserted);
+    (directory, client, config, context)
+}
+
+fn new_message_to(client: &Client, recipients: &[&str]) -> ComposeDraft {
+    client
+        .save_new_compose_draft(ComposeDraftUpdate {
+            text: "hi".into(),
+            recipients: recipients.iter().map(|r| r.to_string()).collect(),
+            ..Default::default()
+        })
+        .unwrap()
+}
+
+#[test]
+fn new_message_to_metadata_only_linked_group_uses_its_roster() {
+    let (_directory, client, _config, context) = linked_group(&[ALEX, SAM]);
+    assert!(client.messages(context.conversation_id).unwrap().is_empty());
+    let draft = new_message_to(&client, &[SAM, ALEX]);
+    assert_eq!(draft.conversation_id, context.conversation_id);
+}
+
+#[test]
+fn new_message_to_metadata_only_withdrawn_group_starts_elsewhere() {
+    let (_directory, client, config, context) = linked_group(&[ALEX, SAM]);
+    assert!(client.messages(context.conversation_id).unwrap().is_empty());
+    sqlcipher(&config.database_path)
+        .execute("UPDATE rcs_group_mapping SET state='withdrawn'", [])
+        .unwrap();
+    let draft = new_message_to(&client, &[SAM, ALEX]);
+    assert_ne!(draft.conversation_id, context.conversation_id);
+}
+
+#[test]
+fn new_message_to_the_last_sender_is_not_filed_into_the_group() {
+    let (_directory, client, _config, context) = linked_group_after_a_link_message();
+    let private = new_message_to(&client, &[ALEX]);
+    assert_ne!(private.conversation_id, context.conversation_id);
+}
+
+#[test]
+fn new_message_to_the_last_sender_ignores_a_stale_draft_in_the_group() {
+    let (_directory, client, _config, context) = linked_group_after_a_link_message();
+    // An earlier reply left one guessed recipient on the group's own draft.
+    let reply = client
+        .create_compose_draft(Some(context.conversation_id))
+        .unwrap();
+    let stale = client
+        .save_compose_draft(
+            reply.draft_id,
+            reply.revision,
+            ComposeDraftUpdate {
+                recipients: vec![ALEX.into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(stale.conversation_id, context.conversation_id);
+    let private = new_message_to(&client, &[ALEX]);
+    assert_ne!(private.conversation_id, context.conversation_id);
+}
+
+#[test]
+fn new_message_to_the_whole_roster_is_filed_into_the_linked_group() {
+    let (_directory, client, _config, context) = linked_group_after_a_link_message();
+    let group_message = new_message_to(&client, &[SAM, ALEX]);
+    assert_eq!(group_message.conversation_id, context.conversation_id);
+}
+
+#[test]
+fn new_message_to_the_roster_of_a_withdrawn_group_starts_elsewhere() {
+    let (_directory, client, config, context) = linked_group_after_a_link_message();
+    sqlcipher(&config.database_path)
+        .execute("UPDATE rcs_group_mapping SET state='withdrawn'", [])
+        .unwrap();
+    let after_withdrawal = new_message_to(&client, &[SAM, ALEX]);
+    assert_ne!(after_withdrawal.conversation_id, context.conversation_id);
+}
+
+#[test]
+fn reply_recipients_refuses_a_linked_group_message() {
+    let (_directory, client, _config, context) = linked_group(&[ALEX, SAM]);
+    let outcome = client
+        .ingest_rcs_receive_observation(
+            context.conversation_id,
+            context.ownership_generation,
+            incoming(&"a".repeat(36), "hello"),
+            Some(RcsGroupSender::Address(ALEX.into())),
+            RcsObservationProvenance::Live,
+        )
+        .unwrap();
+    assert_eq!(outcome, RcsReceiveOutcome::Inserted);
+    let message = client
+        .messages(context.conversation_id)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(message.payload.sender_address.as_deref(), Some(ALEX));
+    assert!(matches!(
+        client.reply_recipients(message.payload.record.message_id),
+        Err(peppy_client_core::Error::InvalidRequest("group reply"))
+    ));
+}
+
 #[test]
 fn live_group_resolves_a_receive_context_and_joins_history_recovery() {
     let (_directory, client, _config, context) = linked_group(&[ALEX, SAM]);
@@ -1138,6 +1255,11 @@ fn live_group_typing_flows_between_gateway_and_desktop() {
         [conversation.to_string()],
     )
     .unwrap();
+    conn.execute(
+        "UPDATE conversation_group_meta SET link_logical_revision=1, link_writer_device_id=?, link_state='live', link_create_state='none' WHERE conversation_id=?",
+        [gateway_config.device_id.to_string(), conversation.to_string()],
+    )
+    .unwrap();
     let first = seal(&desktop, TypingOriginV2::VaultDevice, None, 3_002);
     let challenge = gateway
         .open_typing_signal_v2(&first, clock(3_002))
@@ -1161,6 +1283,35 @@ fn live_group_typing_flows_between_gateway_and_desktop() {
         gateway.open_typing_signal_v2(&second, clock(6_002)).unwrap().action,
         Some(LiveAction::GatewayTypingIntent { conversation_id, .. }) if conversation_id == conversation
     ));
+    // Simulate replay of a newer active register from another gateway, while A remains responsive.
+    conn.execute(
+        "UPDATE conversation_group_meta SET link_logical_revision=99, link_writer_device_id=?, link_state='live', link_create_state='none' WHERE conversation_id=?",
+        [desktop_config.device_id.to_string(), conversation.to_string()],
+    )
+    .unwrap();
+    let inbound = seal(&gateway, TypingOriginV2::GoogleContact, Some(ALEX), 9_002);
+    assert!(matches!(
+        desktop.open_typing_signal_v2(&inbound, clock(9_002)).unwrap().action,
+        Some(LiveAction::Display { participant: Some(member), .. }) if member == ALEX
+    ));
+    let before = gateway.live_typing_counters().unwrap();
+    let former_owner_intent = seal(&desktop, TypingOriginV2::VaultDevice, None, 9_003);
+    let outcome = gateway
+        .open_typing_signal_v2(&former_owner_intent, clock(9_003))
+        .unwrap();
+    assert!(
+        outcome.action.is_none() && outcome.reply.is_none() && outcome.session_update.is_none()
+    );
+    let after = gateway.live_typing_counters().unwrap();
+    for cause in [LiveTypingCause::FrameReceived, LiveTypingCause::NotEligible] {
+        let count = |counters: &Vec<(LiveTypingCause, u64)>| {
+            counters
+                .iter()
+                .find(|(key, _)| *key == cause)
+                .map_or(0, |(_, count)| *count)
+        };
+        assert_eq!(count(&after), count(&before) + 1);
+    }
     assert!(
         gateway
             .seal_typing_signal_v2(
@@ -1169,7 +1320,7 @@ fn live_group_typing_flows_between_gateway_and_desktop() {
                 TypingOriginV2::VaultDevice,
                 None,
                 TypingStateV2::Started,
-                clock(6_003),
+                clock(9_004),
             )
             .unwrap()
             .is_none(),
@@ -1177,6 +1328,12 @@ fn live_group_typing_flows_between_gateway_and_desktop() {
     );
     conn.execute_batch(
         "INSERT OR REPLACE INTO rcs_link_eligibility_projection SELECT * FROM saved_projection",
+    )
+    .unwrap();
+    // Restore the local authority so only the paused mapping can reject the next intent.
+    conn.execute(
+        "UPDATE conversation_group_meta SET link_logical_revision=1, link_writer_device_id=?, link_state='live', link_create_state='none' WHERE conversation_id=?",
+        [gateway_config.device_id.to_string(), conversation.to_string()],
     )
     .unwrap();
     gateway
@@ -1190,16 +1347,16 @@ fn live_group_typing_flows_between_gateway_and_desktop() {
         .unwrap();
     assert_eq!(
         gateway
-            .rcs_eligibility_projection(conversation, gateway_config.device_id, now + 9_002)
+            .rcs_eligibility_projection(conversation, gateway_config.device_id, now + 12_003)
             .unwrap()
             .unwrap()
             .eligibility,
         RcsEligibility::Eligible,
         "the stale eligible projection must not override the paused mapping"
     );
-    let paused = seal(&desktop, TypingOriginV2::VaultDevice, None, 9_002);
+    let paused = seal(&desktop, TypingOriginV2::VaultDevice, None, 12_003);
     let outcome = gateway
-        .open_typing_signal_v2(&paused, clock(9_002))
+        .open_typing_signal_v2(&paused, clock(12_003))
         .unwrap();
     assert!(
         outcome.action.is_none() && outcome.reply.is_none() && outcome.session_update.is_none()

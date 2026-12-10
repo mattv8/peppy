@@ -6,8 +6,9 @@
 
 use crate::{
     AttachmentId, AttachmentState, CipherObject, Client, CommandId, ComposeDraft, ConversationId,
-    DraftId, DraftSendParts, Error, GatewayRoute, GroupDraftSend, MessageId, PurposeKey, Store,
-    VaultId, attachment_retention, attachment_row, conversation_match, decode, media,
+    DraftId, DraftSendParts, Error, GatewayRoute, GroupDraftSend, LinkedGroupRefusal, MessageId,
+    PurposeKey, Store, VaultId, attachment_retention, attachment_row, conversation_match, decode,
+    media,
 };
 use peppy_crypto::{FileKey, decrypt, encrypt};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -1416,6 +1417,45 @@ impl Client {
             return Err(Error::StaleDraft {
                 current_revision: draft.revision,
             });
+        }
+        if let Some(route) = draft.route.as_ref() {
+            let gateway = match route {
+                GatewayRoute::Carrier {
+                    gateway_device_id, ..
+                }
+                | GatewayRoute::RcsLink { gateway_device_id } => *gateway_device_id,
+            };
+            if let Some(check) = crate::rcs_group::check_linked_group_send(
+                &store.conn,
+                draft.conversation_id,
+                &draft.recipients,
+                false,
+                group.as_ref().and_then(|g| g.expected_member_revision),
+                gateway,
+            )? {
+                match check.refusal {
+                    Some(LinkedGroupRefusal::Withdrawn) => {
+                        return Err(Error::InvalidRequest("group withdrawn"));
+                    }
+                    Some(LinkedGroupRefusal::NotLinkOwner) => {
+                        return Err(Error::InvalidRequest("group route"));
+                    }
+                    Some(LinkedGroupRefusal::MembersChanged) => {
+                        return Err(Error::GroupMembersChanged);
+                    }
+                    None => {}
+                }
+                if parts.is_some() {
+                    return Err(Error::InvalidRequest("group split"));
+                }
+            }
+        } else if let Some(linked) =
+            crate::rcs_group::linked_group(&store.conn, draft.conversation_id)?
+        {
+            if linked.state == crate::GroupLinkState::Withdrawn {
+                return Err(Error::InvalidRequest("group withdrawn"));
+            }
+            return Err(Error::InvalidRequest("route"));
         }
         if let Some(parts) = parts.as_ref() {
             crate::validate_draft_send_parts(&draft, parts)?;
@@ -3589,5 +3629,135 @@ mod tests {
         let decoded: SendIntentSnapshot =
             serde_json::from_slice(&serde_json::to_vec(&parsed).unwrap()).unwrap();
         assert_eq!(decoded.reply_to, Some(target));
+    }
+
+    #[test]
+    fn begin_draft_send_for_group_with_reply_refuses_stale_revision_and_withdrawn_group() {
+        use crate::{
+            Client, ClientConfig, ComposeDraftUpdate, DatabaseKey, DeviceId, Error, GatewayRoute,
+            GroupDraftSend, KeyProfile, VaultId, derive_root_key,
+        };
+        use peppy_crypto::create_vault_check_header;
+        use rusqlite::params;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let vault_id = VaultId::new();
+        let device_id = DeviceId::new();
+        let profile = KeyProfile::new(vault_id.0, 1).unwrap();
+        let root = derive_root_key("correct horse battery staple", &profile).unwrap();
+        let header = create_vault_check_header(&root, profile.clone()).unwrap();
+        let client = Client::open(
+            ClientConfig {
+                database_path: dir.path().join("draft-sync-group-gate.db"),
+                vault_id,
+                device_id,
+            },
+            DatabaseKey::new(&[88; 32]).unwrap(),
+        )
+        .unwrap();
+        client
+            .unlock(&profile, &header, "correct horse battery staple")
+            .unwrap();
+
+        let draft = client
+            .save_new_compose_draft(ComposeDraftUpdate {
+                text: "hello".into(),
+                recipients: vec!["+15555550101".into(), "+15555550102".into()],
+                attachment_ids: Vec::new(),
+                route: Some(GatewayRoute::Carrier {
+                    gateway_device_id: device_id,
+                    subscription_id: "sim-1".into(),
+                }),
+                group_name: None,
+            })
+            .unwrap();
+        let conversation_id = draft.conversation_id;
+        {
+            let store = client.lock().unwrap();
+            store
+                .conn
+                .execute(
+                    "INSERT INTO rcs_group_mapping(conversation_id,google_conversation_id,gateway_device_id,state,proved_member_revision,member_set_digest,proof_observed_at_ms,snapshot_token,created_at_ms,updated_at_ms) VALUES(?,?,?,'live',1,'digest',1000,'1:1:1',1000,1000)",
+                    params![
+                        conversation_id.to_string(),
+                        "google-draft-sync",
+                        device_id.to_string()
+                    ],
+                )
+                .unwrap();
+            store
+                .conn
+                .execute(
+                    "INSERT INTO conversation_group_meta(conversation_id,name,name_logical_revision,name_writer_device_id,members_logical_revision,members_writer_device_id,member_revision,observed_at_ms,source) VALUES(?,NULL,0,'',1,?,1,1000,'rcs')",
+                    params![conversation_id.to_string(), device_id.to_string()],
+                )
+                .unwrap();
+            for member in ["+15555550101", "+15555550102"] {
+                store
+                    .conn
+                    .execute(
+                        "INSERT INTO conversation_group_members(conversation_id,canonical_address) VALUES(?,?)",
+                        params![conversation_id.to_string(), member],
+                    )
+                    .unwrap();
+            }
+            store
+                .conn
+                .execute(
+                    "UPDATE draft_sync SET accepted_revision_id=?,pending_revision_id=NULL,authored_dirty=0 WHERE draft_id=?",
+                    params![uuid::Uuid::new_v4().to_string(), draft.draft_id.to_string()],
+                )
+                .unwrap();
+        }
+
+        let stale_result = client.begin_draft_send_for_group_with_reply(
+            draft.draft_id,
+            draft.revision,
+            None,
+            Some(GroupDraftSend {
+                group_name: None,
+                expected_member_revision: Some(2),
+                group_create_confirm_duplicate: false,
+            }),
+            None,
+        );
+        assert!(matches!(stale_result, Err(Error::GroupMembersChanged)));
+
+        client
+            .lock()
+            .unwrap()
+            .conn
+            .execute(
+                "UPDATE rcs_group_mapping SET state='withdrawn' WHERE conversation_id=?",
+                params![conversation_id.to_string()],
+            )
+            .unwrap();
+        let withdrawn_result = client.begin_draft_send_for_group_with_reply(
+            draft.draft_id,
+            draft.revision,
+            None,
+            Some(GroupDraftSend {
+                group_name: None,
+                expected_member_revision: Some(1),
+                group_create_confirm_duplicate: false,
+            }),
+            None,
+        );
+        assert!(matches!(
+            withdrawn_result,
+            Err(Error::InvalidRequest("group withdrawn"))
+        ));
+
+        let intent_count: i64 = client
+            .lock()
+            .unwrap()
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM draft_send_intents WHERE draft_id=?",
+                params![draft.draft_id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(intent_count, 0);
     }
 }

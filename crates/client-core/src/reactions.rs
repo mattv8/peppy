@@ -279,11 +279,23 @@ impl Client {
             tx.commit()?;
             return Ok(ReactionAttemptDecision::Refused { reason });
         }
-        let identity: (String, String) = tx.query_row(
-            "SELECT google_conversation_id,google_message_id FROM rcs_message_identities WHERE message_id=? LIMIT 1",
+        let identity: (String, String, String) = tx.query_row(
+            "SELECT google_conversation_id,google_message_id,conversation_id FROM rcs_message_identities WHERE message_id=? LIMIT 1",
             [&message],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
+        let conversation_id = parse(&identity.2)?;
+        if crate::group_metadata::link_held_elsewhere(
+            &tx,
+            conversation_id,
+            crate::rcs_group::group_mapping(&tx, conversation_id)?
+                .map(|mapping| mapping.gateway_device_id),
+        )? {
+            // Refusal leaves the request pending until it expires.
+            return Ok(ReactionAttemptDecision::Refused {
+                reason: ReactionRefusal::Busy,
+            });
+        }
         tx.execute(
             "INSERT INTO reaction_attempts(request_id,begun_at_ms) VALUES(?,?)",
             params![request, now],

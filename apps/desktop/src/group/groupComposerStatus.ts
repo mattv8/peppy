@@ -23,6 +23,7 @@ export type GroupComposerStatusInput = {
   displayName(address: string): string;
   canResend: boolean;
   checking: boolean;
+  sending?: boolean;
   writesPaused?: boolean;
   /** A change to the group is in flight or settling: the actions that would queue a message wait for it. */
   memberChangeHold?: boolean;
@@ -116,7 +117,7 @@ export function groupComposerStatusItems(input: GroupComposerStatusInput): Inlin
           id: "group-send-updated",
           label: input.checking ? peppyCopy.composer_status_group_checking : peppyCopy.composer_status_group_resend,
           ariaLabel: peppyCopy.composer_status_group_resend_label,
-          disabled: Boolean(input.checking || input.writesPaused || input.memberChangeHold),
+          disabled: Boolean(input.checking || input.writesPaused || input.memberChangeHold || input.sending),
           ...actionWait(input),
           onAction: input.onResend,
         }] : []),
@@ -142,7 +143,7 @@ export function groupComposerStatusItems(input: GroupComposerStatusInput): Inlin
       actions: [{
         id: "group-create-again",
         label: peppyCopy.composer_status_create_again,
-        disabled: Boolean(input.writesPaused || input.memberChangeHold),
+        disabled: Boolean(input.writesPaused || input.memberChangeHold || input.sending),
         ...actionWait(input),
         onAction: input.onCreateAgain,
         confirm: {

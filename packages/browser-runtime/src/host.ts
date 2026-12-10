@@ -252,7 +252,7 @@ type Invocation = { coreCommand: string; mutation: boolean };
 
 /** Rejection codes the renderer may see; any other core or server code is reported as `unavailable`. */
 export const BROWSER_ERROR_CODES: ReadonlySet<string> = new Set([
-  "already-open", "attachment-invalid", "attachment-local", "busy", "core", "database-key-mismatch", "gateway-offline", "gateway-unavailable", "gateway-unsupported", "gateways-unknown", "invalid-request", "locked", "not-found", "request-too-large", "stale-draft", "draft-moved", "draft-not-discardable", "recipientless-draft-exists", "draft-merge-overflow", "unknown-command", "unlock-failed", "update-in-progress", "invalid-contact-edit", "contact-book-read-only", "contact-book-deleted", "contact-book-not-deletable", "contact-field-read-only", "contact-photo-invalid", "identity-exists", "identity-unavailable", "epoch-mismatch", "invalid-rotation", "unavailable", "invalid-draft", "invalid-route", "invalid-recipient", "invalid-attachment", "empty-message", "message-too-long", "already-sent-again", "route-unavailable", "attachments-unavailable", "mms-unsupported", "mms-too-many-recipients", "mms-too-large", "media-pending", "public-copy-unsupported", "public-copy-too-large", "host-state", "device-revoked", "unsupported", "http-401", "http-403", "invalid_setup_token", "instance_already_claimed", "setup_window_closed",
+  "already-open", "attachment-invalid", "attachment-local", "busy", "core", "database-key-mismatch", "gateway-offline", "gateway-unavailable", "gateway-unsupported", "gateways-unknown", "group-route-not-owner", "invalid-request", "locked", "not-found", "request-too-large", "stale-draft", "draft-moved", "draft-not-discardable", "recipientless-draft-exists", "draft-merge-overflow", "unknown-command", "unlock-failed", "update-in-progress", "invalid-contact-edit", "contact-book-read-only", "contact-book-deleted", "contact-book-not-deletable", "contact-field-read-only", "contact-photo-invalid", "identity-exists", "identity-unavailable", "epoch-mismatch", "invalid-rotation", "unavailable", "invalid-draft", "invalid-route", "invalid-recipient", "invalid-attachment", "empty-message", "message-too-long", "already-sent-again", "route-unavailable", "attachments-unavailable", "mms-unsupported", "mms-too-many-recipients", "mms-too-large", "media-pending", "public-copy-unsupported", "public-copy-too-large", "host-state", "device-revoked", "unsupported", "http-401", "http-403", "invalid_setup_token", "instance_already_claimed", "setup_window_closed",
 ]);
 
 /** Renderer command table; exported so the bridge allowlist test can check it against the bridge's calls. */
@@ -424,7 +424,10 @@ function errorFor(error: unknown): RpcError {
   if (typeof error === "object" && error !== null && "code" in error && typeof error.code === "string") {
     const details = errorDetails(error);
     const code = BROWSER_ERROR_CODES.has(error.code) ? error.code : "unavailable";
-    return { code, message: "Browser operation failed.", ...details };
+    const message = error instanceof CoreRejectedError && code === "group-route-not-owner"
+      ? error.details?.uiMessage ?? "Browser operation failed."
+      : "Browser operation failed.";
+    return { code, message, ...details };
   }
   return { code: "unavailable", message: "Browser operation failed." };
 }
@@ -2047,6 +2050,7 @@ export async function sendBrowserDraft(options: {
   const input = object(args.input);
   draftReplyTo(input);
   const prepared = object(await session.mutate("_worker_draft_prepare_send", { input }));
+  if (prepared.accepted === false) return prepared;
   const draftId = requiredId(prepared);
   const expectedRevision = requiredString(prepared.expectedRevision);
   const revisionChanged = expectedRevision !== requiredString(input.expectedRevision);

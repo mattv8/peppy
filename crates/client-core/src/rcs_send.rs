@@ -167,10 +167,25 @@ pub(crate) fn carrier_admission_with_route(
     route_current: Option<bool>,
     diagnostic: bool,
 ) -> Result<CarrierAdmission, Error> {
+    let mapping = rcs_group::group_mapping(conn, conversation_id)?;
+    // Hold without a mapping or when another gateway replaced a former owner's link.
+    if crate::group_metadata::link_held_elsewhere(
+        conn,
+        conversation_id,
+        mapping.as_ref().map(|mapping| mapping.gateway_device_id),
+    )? {
+        return Ok(CarrierAdmission::Blocked);
+    }
+    if mapping.is_none()
+        && crate::group_metadata::synced_link(conn, conversation_id)?
+            .is_some_and(|link| link.state == crate::group_metadata::GroupLinkSync::Withdrawn)
+    {
+        return Ok(CarrierAdmission::GroupRefused(SendRefusalReason::Withdrawn));
+    }
     if rcs_mapping::has_live_mapping(conn, conversation_id)? {
         return Ok(CarrierAdmission::Blocked);
     }
-    if let Some(mapping) = rcs_group::group_mapping(conn, conversation_id)? {
+    if let Some(mapping) = mapping {
         if crate::group_member_change::conversation_is_fenced(conn, conversation_id)? {
             // Only a linked stream can run the full scan that releases the fence. After an
             // explicit unlink none will, so the command ends here rather than waiting forever.
@@ -927,6 +942,294 @@ mod tests {
     use rusqlite::{Connection, OptionalExtension, params};
 
     const GOOGLE_CONVERSATION: &str = "google-conversation";
+
+    fn synced_group_store(state: &str) -> (Connection, ConversationId) {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE rcs_conversation_mappings(peppy_conversation_id TEXT, invalidated_at_ms INTEGER);
+             CREATE TABLE rcs_group_mapping(conversation_id TEXT, google_conversation_id TEXT, gateway_device_id TEXT, state TEXT, proved_member_revision INTEGER, member_set_digest TEXT, proof_observed_at_ms INTEGER, snapshot_token TEXT);
+             CREATE TABLE conversation_group_meta(conversation_id TEXT, name TEXT, name_logical_revision INTEGER, name_writer_device_id TEXT, members_logical_revision INTEGER, members_writer_device_id TEXT, member_revision INTEGER, link_logical_revision INTEGER, link_writer_device_id TEXT, link_state TEXT, link_create_state TEXT);
+             CREATE TABLE conversation_group_members(conversation_id TEXT, canonical_address TEXT);
+             CREATE TABLE group_member_change_requests(request_id TEXT, conversation_id TEXT);
+             CREATE TABLE group_member_change_attempts(request_id TEXT, finished_at_ms INTEGER, commit_seq INTEGER, fence_released_at_ms INTEGER);
+             CREATE TABLE metadata(k TEXT PRIMARY KEY, v TEXT NOT NULL);",
+        ).unwrap();
+        let id = ConversationId::new();
+        let writer = crate::DeviceId::new().to_string();
+        conn.execute(
+            "INSERT INTO conversation_group_meta VALUES(?,NULL,1,?,1,?,1,1,?,?, 'none')",
+            params![id.to_string(), writer, writer, writer, state],
+        )
+        .unwrap();
+        (conn, id)
+    }
+
+    #[test]
+    fn unmapped_synced_active_group_holds_carrier() {
+        for state in ["live", "paused", "proving"] {
+            let (conn, id) = synced_group_store(state);
+            assert!(
+                matches!(
+                    super::carrier_admission_with_route(
+                        &conn,
+                        id,
+                        &[],
+                        crate::Transport::Mms,
+                        false,
+                        "sub",
+                        1,
+                        None,
+                        Some(true),
+                        false
+                    )
+                    .unwrap(),
+                    super::CarrierAdmission::Blocked
+                ),
+                "{state}"
+            );
+        }
+    }
+
+    #[test]
+    fn unmapped_synced_withdrawn_group_refuses_carrier() {
+        let (conn, id) = synced_group_store("withdrawn");
+        assert!(matches!(
+            super::carrier_admission_with_route(
+                &conn,
+                id,
+                &[],
+                crate::Transport::Mms,
+                false,
+                "sub",
+                1,
+                None,
+                Some(true),
+                false
+            )
+            .unwrap(),
+            super::CarrierAdmission::GroupRefused(crate::SendRefusalReason::Withdrawn)
+        ));
+    }
+
+    #[test]
+    fn synced_withdrawal_is_refused_even_with_a_one_to_one_mapping() {
+        let (conn, id) = synced_group_store("withdrawn");
+        conn.execute(
+            "INSERT INTO rcs_conversation_mappings VALUES(?,NULL)",
+            [id.to_string()],
+        )
+        .unwrap();
+        assert!(matches!(
+            super::carrier_admission_with_route(
+                &conn,
+                id,
+                &[],
+                crate::Transport::Mms,
+                false,
+                "sub",
+                1,
+                None,
+                Some(true),
+                false
+            )
+            .unwrap(),
+            super::CarrierAdmission::GroupRefused(crate::SendRefusalReason::Withdrawn)
+        ));
+    }
+
+    #[test]
+    fn mapped_owner_still_requires_a_reviewed_revision() {
+        let (conn, id) = synced_group_store("live");
+        conn.execute(
+            "INSERT INTO rcs_group_mapping SELECT conversation_id, 'google', link_writer_device_id, 'live', 1, 'digest', 1, 'token' FROM conversation_group_meta WHERE conversation_id=?",
+            [id.to_string()],
+        )
+        .unwrap();
+        assert!(matches!(
+            super::carrier_admission_with_route(
+                &conn,
+                id,
+                &[],
+                crate::Transport::Mms,
+                false,
+                "sub",
+                1,
+                None,
+                Some(true),
+                false
+            )
+            .unwrap(),
+            super::CarrierAdmission::GroupRefused(crate::SendRefusalReason::UpdateRequired)
+        ));
+    }
+
+    #[test]
+    fn mapped_intentional_unlink_still_allows_reviewed_carrier() {
+        let (conn, id) = synced_group_store("live");
+        conn.execute_batch("CREATE TABLE contact_books(body TEXT, forgotten INTEGER); CREATE TABLE mms_own_addresses(address TEXT);").unwrap();
+        conn.execute(
+            "INSERT INTO rcs_group_mapping SELECT conversation_id, 'google', link_writer_device_id, 'live', 1, 'digest', 1, 'token' FROM conversation_group_meta WHERE conversation_id=?",
+            [id.to_string()],
+        )
+        .unwrap();
+        let recipients = vec!["+14155552671".to_owned(), "+14155552672".to_owned()];
+        for member in &recipients {
+            conn.execute(
+                "INSERT INTO conversation_group_members VALUES(?,?)",
+                params![id.to_string(), member],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO metadata VALUES('rcs_link_lifecycle_v1','\"unlinked\"')",
+            [],
+        )
+        .unwrap();
+        super::record_intentional_unlink(&conn, None, 0).unwrap();
+        assert!(matches!(
+            super::carrier_admission_with_route(
+                &conn,
+                id,
+                &recipients,
+                crate::Transport::Mms,
+                false,
+                "sub",
+                1,
+                Some(1),
+                Some(true),
+                false
+            )
+            .unwrap(),
+            super::CarrierAdmission::Permitted
+        ));
+    }
+
+    #[test]
+    fn former_owner_intentional_unlink_holds_carrier() {
+        let (conn, id) = synced_group_store("live");
+        conn.execute_batch("CREATE TABLE contact_books(body TEXT, forgotten INTEGER); CREATE TABLE mms_own_addresses(address TEXT);").unwrap();
+        conn.execute(
+            "INSERT INTO rcs_group_mapping VALUES(?, 'google', ?, 'live', 1, 'digest', 1, 'token')",
+            params![id.to_string(), crate::DeviceId::new().to_string()],
+        )
+        .unwrap();
+        let recipients = vec!["+14155552671".to_owned(), "+14155552672".to_owned()];
+        for member in &recipients {
+            conn.execute(
+                "INSERT INTO conversation_group_members VALUES(?,?)",
+                params![id.to_string(), member],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO metadata VALUES('rcs_link_lifecycle_v1','\"unlinked\"')",
+            [],
+        )
+        .unwrap();
+        super::record_intentional_unlink(&conn, None, 0).unwrap();
+        assert!(matches!(
+            super::carrier_admission_with_route(
+                &conn,
+                id,
+                &recipients,
+                crate::Transport::Mms,
+                false,
+                "sub",
+                1,
+                Some(1),
+                Some(true),
+                false
+            )
+            .unwrap(),
+            super::CarrierAdmission::Blocked
+        ));
+    }
+
+    #[test]
+    fn retained_unlinked_mapping_holds_when_another_gateway_is_active() {
+        let (conn, id) = synced_group_store("live");
+        conn.execute("INSERT INTO rcs_group_mapping VALUES(?, 'google', ?, 'unlinked', 1, 'digest', 1, 'token')", params![id.to_string(), crate::DeviceId::new().to_string()]).unwrap();
+        assert!(matches!(
+            super::carrier_admission_with_route(
+                &conn,
+                id,
+                &[],
+                crate::Transport::Mms,
+                false,
+                "sub",
+                1,
+                None,
+                Some(true),
+                false
+            )
+            .unwrap(),
+            super::CarrierAdmission::Blocked
+        ));
+        conn.execute(
+            "UPDATE conversation_group_meta SET link_state='unlinked'",
+            [],
+        )
+        .unwrap();
+        assert!(matches!(
+            super::carrier_admission_with_route(
+                &conn,
+                id,
+                &[],
+                crate::Transport::Mms,
+                false,
+                "sub",
+                1,
+                None,
+                Some(true),
+                false
+            )
+            .unwrap(),
+            super::CarrierAdmission::Permitted
+        ));
+    }
+
+    #[test]
+    fn withdrawn_mapping_holds_for_another_active_gateway() {
+        let (conn, id) = synced_group_store("live");
+        conn.execute("INSERT INTO rcs_group_mapping VALUES(?, 'google', ?, 'withdrawn', 1, 'digest', 1, 'token')", params![id.to_string(), crate::DeviceId::new().to_string()]).unwrap();
+        assert!(matches!(
+            super::carrier_admission_with_route(
+                &conn,
+                id,
+                &[],
+                crate::Transport::Mms,
+                false,
+                "sub",
+                1,
+                None,
+                Some(true),
+                false
+            )
+            .unwrap(),
+            super::CarrierAdmission::Blocked
+        ));
+        conn.execute(
+            "UPDATE conversation_group_meta SET link_state='withdrawn'",
+            [],
+        )
+        .unwrap();
+        assert!(matches!(
+            super::carrier_admission_with_route(
+                &conn,
+                id,
+                &[],
+                crate::Transport::Mms,
+                false,
+                "sub",
+                1,
+                None,
+                Some(true),
+                false
+            )
+            .unwrap(),
+            super::CarrierAdmission::GroupRefused(crate::SendRefusalReason::Withdrawn)
+        ));
+    }
 
     fn reply_store() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
