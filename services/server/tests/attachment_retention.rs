@@ -3,6 +3,8 @@ use sqlx::postgres::PgPoolOptions;
 use url::Url;
 use uuid::Uuid;
 
+mod support;
+
 #[tokio::test]
 async fn status_keeps_unpurged_removal_debt_and_reports_protection() {
     let database_url = std::env::var("TEST_DATABASE_URL")
@@ -61,26 +63,9 @@ async fn status_keeps_unpurged_removal_debt_and_reports_protection() {
 async fn vault_lock_serializes_readiness_with_destructive_selection() {
     let database_url = std::env::var("TEST_DATABASE_URL")
         .expect("TEST_DATABASE_URL is required for retention integration tests");
-    let admin = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&database_url)
-        .await
-        .unwrap();
-    let schema = format!("peppy_retention_lock_test_{}", Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
-        .execute(&admin)
-        .await
-        .unwrap();
-    let mut isolated: Url = database_url.parse().unwrap();
-    isolated
-        .query_pairs_mut()
-        .append_pair("options", &format!("-csearch_path={schema}"));
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(isolated.as_str())
-        .await
-        .unwrap();
-    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    let fixture =
+        support::SchemaFixture::new(&database_url, "peppy_retention_lock_test_", 2, 2, false).await;
+    let pool = fixture.pool().clone();
 
     let vault = Uuid::new_v4();
     let device = Uuid::new_v4();
@@ -92,6 +77,10 @@ async fn vault_lock_serializes_readiness_with_destructive_selection() {
         .bind(vault).bind(device).execute(&pool).await.unwrap();
 
     let mut selection = pool.begin().await.unwrap();
+    let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *selection)
+        .await
+        .unwrap();
     sqlx::query("SELECT 1 FROM vaults WHERE vault_id=$1 FOR UPDATE")
         .bind(vault)
         .execute(&mut *selection)
@@ -112,15 +101,13 @@ async fn vault_lock_serializes_readiness_with_destructive_selection() {
         .unwrap();
         tx.commit().await.unwrap();
     });
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(100), async {
-            while !withdrawal.is_finished() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .is_err()
-    );
+    support::wait_blocked_by(
+        &fixture.admin,
+        holder_pid,
+        Some("SELECT 1 FROM vaults"),
+        std::time::Duration::from_secs(5),
+    )
+    .await;
     selection.commit().await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(2), withdrawal)
         .await
@@ -131,11 +118,7 @@ async fn vault_lock_serializes_readiness_with_destructive_selection() {
         .bind(vault).bind(device).fetch_one(&pool).await.unwrap();
     assert_eq!(state, (false, true));
 
-    pool.close().await;
-    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
-        .execute(&admin)
-        .await
-        .unwrap();
+    fixture.cleanup().await;
 }
 
 #[tokio::test]

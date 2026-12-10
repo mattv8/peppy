@@ -36,10 +36,6 @@ impl SchemaFixture {
             "options",
             &format!("-csearch_path={schema} -capplication_name={schema}"),
         );
-        sqlx::query(&format!("CREATE SCHEMA {schema}"))
-            .execute(&admin)
-            .await
-            .unwrap();
         let mut fixture = Self {
             admin,
             pool: None,
@@ -49,6 +45,10 @@ impl SchemaFixture {
             retry_deadlock,
             cleaned: false,
         };
+        sqlx::query(&format!("CREATE SCHEMA {}", fixture.schema))
+            .execute(&fixture.admin)
+            .await
+            .unwrap();
         fixture.pool = Some(
             PgPoolOptions::new()
                 .max_connections(pool_connections)

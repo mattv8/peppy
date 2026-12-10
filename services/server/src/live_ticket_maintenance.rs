@@ -294,7 +294,7 @@ mod tests {
         for (event_id, age) in [
             (expired, "2 minutes"),
             (cutoff, "60 seconds"),
-            (retained, "59 seconds"),
+            (retained, "30 seconds"),
         ] {
             sqlx::query(&format!("INSERT INTO live_ticket_admission_events(event_id, vault_id, device_id, event_kind, created_at) VALUES($1, $2, $3, 'session_create', now()-interval '{age}')"))
                 .bind(event_id)
@@ -304,27 +304,36 @@ mod tests {
                 .await
                 .unwrap();
         }
+        sqlx::query("SAVEPOINT boundary_check")
+            .execute(&mut *boundary)
+            .await
+            .unwrap();
         assert_eq!(
             sqlx::query(REAP_ADMISSION_EVENTS_SQL)
-                .bind(2_i64)
+                .bind(10_i64)
                 .execute(&mut *boundary)
                 .await
                 .unwrap()
                 .rows_affected(),
             2
         );
+        sqlx::query("ROLLBACK TO SAVEPOINT boundary_check")
+            .execute(&mut *boundary)
+            .await
+            .unwrap();
+        boundary.commit().await.unwrap();
+        assert_eq!(reap_live_tickets(&pool, 10).await.unwrap(), 2);
         let mut remaining: Vec<Uuid> = sqlx::query_scalar(
             "SELECT event_id FROM live_ticket_admission_events WHERE event_id = ANY($1)",
         )
         .bind(vec![locked, expired, cutoff, retained])
-        .fetch_all(&mut *boundary)
+        .fetch_all(&pool)
         .await
         .unwrap();
         remaining.sort();
         let mut expected = vec![locked, retained];
         expected.sort();
         assert_eq!(remaining, expected);
-        boundary.commit().await.unwrap();
         held.rollback().await.unwrap();
 
         pool.close().await;

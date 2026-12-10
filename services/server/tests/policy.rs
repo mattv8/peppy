@@ -22,9 +22,11 @@ use peppy_server::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
+
+mod support;
 
 #[derive(Default)]
 struct Policy {
@@ -128,8 +130,7 @@ impl AccessPolicy for CleanupPolicy {
 
 struct TestServer {
     pool: PgPool,
-    admin: PgPool,
-    schema: String,
+    fixture: support::SchemaFixture,
     router: axum::Router,
 }
 
@@ -152,32 +153,50 @@ impl TestServer {
         max_connections: u32,
         push_config: PushConfigAdvertisement,
     ) -> Self {
+        Self::start_configured(policy, max_connections, push_config, true).await
+    }
+
+    async fn start_configured(
+        policy: Arc<dyn AccessPolicy>,
+        max_connections: u32,
+        push_config: PushConfigAdvertisement,
+        storage: bool,
+    ) -> Self {
         let database_url = std::env::var("TEST_DATABASE_URL")
             .expect("TEST_DATABASE_URL is required; integration tests never silently skip");
-        let admin = PgPoolOptions::new()
-            .max_connections(2)
-            .connect(&database_url)
-            .await
-            .unwrap();
-        let schema = format!("peppy_policy_test_{}", Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE SCHEMA {schema}"))
-            .execute(&admin)
-            .await
-            .unwrap();
-        let mut isolated_url: url::Url = database_url.parse().unwrap();
-        isolated_url
-            .query_pairs_mut()
-            .append_pair("options", &format!("-csearch_path={schema}"));
-        let pool = PgPoolOptions::new()
-            .max_connections(max_connections)
-            .connect(isolated_url.as_str())
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let fixture = support::SchemaFixture::new(
+            &database_url,
+            "peppy_policy_test_",
+            2,
+            max_connections,
+            false,
+        )
+        .await;
+        let pool = fixture.pool().clone();
 
-        let mut config = Config::from_env().expect("complete S3 test configuration is required");
+        let mut config = if storage {
+            Config::from_env().expect("complete S3 test configuration is required")
+        } else {
+            Config {
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                database_url: fixture.url.to_string(),
+                release_identity: "policy-test".into(),
+                s3: None,
+                public_api_url: None,
+                vault_attachment_quota_bytes: 512 * 1024 * 1024,
+                trusted_proxy_cidrs: Vec::new(),
+                replay_retention: Duration::from_secs(86_400),
+                relay_url: None,
+                mcp_worker_url: None,
+                mcp_worker_token_file: None,
+                connector_worker_url: None,
+                connector_worker_token_file: None,
+                web_client: None,
+                web_live_trusted_origin: None,
+            }
+        };
         config.bind_addr = "127.0.0.1:0".parse::<SocketAddr>().unwrap();
-        config.database_url = isolated_url.to_string();
+        config.database_url = fixture.url.to_string();
         config.release_identity = "policy-test".into();
         config.replay_retention = Duration::from_secs(86_400);
         let server = ServerBuilder::new(config, pool.clone())
@@ -189,8 +208,7 @@ impl TestServer {
 
         Self {
             pool,
-            admin,
-            schema,
+            fixture,
             router: server.router(),
         }
     }
@@ -300,12 +318,7 @@ impl TestServer {
     }
 
     async fn shutdown(self) {
-        self.pool.close().await;
-        sqlx::query(&format!("DROP SCHEMA {} CASCADE", self.schema))
-            .execute(&self.admin)
-            .await
-            .unwrap();
-        self.admin.close().await;
+        self.fixture.cleanup().await;
     }
 }
 
@@ -685,7 +698,9 @@ async fn rename_device_policy_denial_uses_revoke_operation() {
 #[tokio::test]
 async fn wake_routes_use_sync_and_revoke_policy_and_delete_matching_jobs() {
     let policy = Arc::new(Policy::allowing([Operation::Sync, Operation::Revoke]));
-    let server = TestServer::start(policy.clone()).await;
+    let server =
+        TestServer::start_configured(policy.clone(), 5, PushConfigAdvertisement::default(), false)
+            .await;
     let owner = server.owner().await;
     let route_id = Uuid::new_v4();
 
@@ -757,7 +772,7 @@ async fn push_config_and_wake_routes_require_device_auth_and_honor_route_fences(
         Operation::Sync,
         Operation::Revoke,
     ]));
-    let server = TestServer::start_with_policy_and_push_config(
+    let server = TestServer::start_configured(
         policy.clone(),
         5,
         PushConfigAdvertisement {
@@ -765,6 +780,7 @@ async fn push_config_and_wake_routes_require_device_auth_and_honor_route_fences(
             providers: vec![PushProvider::Fcm, PushProvider::Apns],
             apns_environment: Some(ApnsEnvironment::Production),
         },
+        false,
     )
     .await;
     let first = server.owner().await;
@@ -918,7 +934,9 @@ async fn push_config_and_wake_routes_require_device_auth_and_honor_route_fences(
 #[tokio::test]
 async fn default_push_config_is_unavailable_and_uses_sync_policy() {
     let policy = Arc::new(Policy::allowing([Operation::Sync]));
-    let server = TestServer::start(policy.clone()).await;
+    let server =
+        TestServer::start_configured(policy.clone(), 5, PushConfigAdvertisement::default(), false)
+            .await;
     let owner = server.owner().await;
 
     let (status, config) = server

@@ -1056,7 +1056,57 @@ mod tests {
 
     const DAY: f64 = 86_400.0;
 
-    async fn cleanup_pool() -> PgPool {
+    struct CleanupSchema {
+        admin: PgPool,
+        schema: String,
+    }
+
+    impl Drop for CleanupSchema {
+        fn drop(&mut self) {
+            let options = (*self.admin.connect_options()).clone();
+            let schema = self.schema.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let spawned = std::thread::Builder::new().spawn(move || {
+                let result = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| error.to_string())
+                    .and_then(|runtime| {
+                        runtime.block_on(async {
+                            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                                let admin = PgPoolOptions::new()
+                                    .max_connections(1)
+                                    .connect_with(options)
+                                    .await?;
+                                sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+                                    .execute(&admin)
+                                    .await?;
+                                Ok::<(), sqlx::Error>(())
+                            })
+                            .await
+                            .map_err(|error| error.to_string())?
+                            .map_err(|error| error.to_string())
+                        })
+                    });
+                let _ = tx.send(result);
+            });
+            let result = match spawned {
+                Ok(_) => rx
+                    .recv_timeout(std::time::Duration::from_secs(15))
+                    .map_err(|error| error.to_string())
+                    .and_then(|result| result),
+                Err(error) => Err(error.to_string()),
+            };
+            if let Err(error) = result {
+                eprintln!("failed to clean schema {}: {error}", self.schema);
+                if !std::thread::panicking() {
+                    panic!("schema cleanup failed");
+                }
+            }
+        }
+    }
+
+    async fn cleanup_pool() -> (PgPool, CleanupSchema) {
         let database_url =
             std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is required");
         let admin = PgPoolOptions::new()
@@ -1064,21 +1114,24 @@ mod tests {
             .connect(&database_url)
             .await
             .unwrap();
-        let schema = format!("peppy_cleanup_test_{}", Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE SCHEMA {schema}"))
-            .execute(&admin)
+        let guard = CleanupSchema {
+            admin,
+            schema: format!("peppy_cleanup_test_{}", Uuid::new_v4().simple()),
+        };
+        sqlx::query(&format!("CREATE SCHEMA {}", guard.schema))
+            .execute(&guard.admin)
             .await
             .unwrap();
         let mut url: url::Url = database_url.parse().unwrap();
         url.query_pairs_mut()
-            .append_pair("options", &format!("-csearch_path={schema}"));
+            .append_pair("options", &format!("-csearch_path={}", guard.schema));
         let pool = PgPoolOptions::new()
             .max_connections(4)
             .connect(url.as_str())
             .await
             .unwrap();
         crate::MIGRATOR.run(&pool).await.unwrap();
-        pool
+        (pool, guard)
     }
 
     async fn seed_owner(pool: &PgPool) -> (Uuid, Uuid) {
@@ -1144,7 +1197,7 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_removes_retired_rows_past_grace_and_keeps_live_or_recent_approvals() {
-        let pool = cleanup_pool().await;
+        let (pool, _schema) = cleanup_pool().await;
         let seed = seed_owner(&pool).await;
         let old_approved =
             insert_enrollment(&pool, seed, "approved", -31.0 * DAY, 31.0 * DAY + 300.0).await;
@@ -1169,7 +1222,7 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_deletes_at_most_one_batch_per_call() {
-        let pool = cleanup_pool().await;
+        let (pool, _schema) = cleanup_pool().await;
         let seed = seed_owner(&pool).await;
         for _ in 0..5 {
             insert_enrollment(&pool, seed, "approved", -31.0 * DAY, 31.0 * DAY + 300.0).await;

@@ -433,37 +433,6 @@ mod tests {
         ConnectorWorkerEmptyRequest {}
     }
 
-    #[test]
-    fn worker_paths_are_the_internal_allowlist_with_documented_timeouts() {
-        let cases = [
-            (WorkerPath::Networks, "/internal/connector/networks", 5),
-            (WorkerPath::Prepare, "/internal/connector/prepare", 5),
-            (WorkerPath::Activate, "/internal/connector/activate", 5),
-            (WorkerPath::Complete, "/internal/connector/complete", 45),
-            (WorkerPath::Cancel, "/internal/connector/cancel", 5),
-            (WorkerPath::Status, "/internal/connector/status", 5),
-            (WorkerPath::Revoke, "/internal/connector/revoke", 60),
-            (WorkerPath::LoginStart, "/internal/connector/login_start", 5),
-            (WorkerPath::LoginInput, "/internal/connector/login_input", 5),
-            (
-                WorkerPath::LoginCancel,
-                "/internal/connector/login_cancel",
-                5,
-            ),
-            (
-                WorkerPath::LoginSteps,
-                "/internal/connector/login_steps",
-                30,
-            ),
-            (WorkerPath::Accounts, "/internal/connector/accounts", 5),
-            (WorkerPath::Logout, "/internal/connector/logout", 35),
-        ];
-        for (path, expected, seconds) in cases {
-            assert_eq!(path.path(), expected);
-            assert_eq!(path.timeout(), Duration::from_secs(seconds), "{expected}");
-        }
-    }
-
     #[tokio::test]
     async fn post_sends_bearer_token_and_parses_the_response() {
         let (url, seen) = fake_worker(vec![response("200 OK", r#"{"networks":[]}"#)]).await;

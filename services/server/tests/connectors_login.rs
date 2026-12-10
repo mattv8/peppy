@@ -7,15 +7,14 @@ use axum::{
     routing::any,
 };
 use http_body_util::BodyExt;
-use peppy_server::api::router;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::PgPool;
 use std::{
     collections::HashMap,
     os::unix::fs::PermissionsExt,
     sync::{
-        Arc, Mutex as StdMutex, OnceLock,
+        Arc, Mutex as StdMutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -23,23 +22,18 @@ use std::{
 use tempfile::NamedTempFile;
 use tokio::{net::TcpListener, sync::Mutex};
 use tower::ServiceExt;
-use url::Url;
 use uuid::Uuid;
+
+mod support;
 
 const LOGIN_ID: &str = "7d2c1f7e-3b1a-4f5e-9a57-0c8e2a1b9d10";
 const QR_SENTINEL: &str = "QR-SENTINEL-7f3a";
 const INPUT_SENTINEL: &str = "INPUT-SENTINEL-91bc";
 const CODE_SENTINEL: &str = "CODE-SENTINEL-2e6d";
 
-fn worker_config_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
 struct Fixture {
-    admin: PgPool,
+    schema_fixture: support::SchemaFixture,
     pool: PgPool,
-    schema: String,
     vault: Uuid,
     device: Uuid,
     owner_token: String,
@@ -49,25 +43,9 @@ struct Fixture {
 impl Fixture {
     async fn new() -> Self {
         let database_url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL required");
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&database_url)
-            .await
-            .unwrap();
-        let schema = format!("peppy_connectors_login_{}", Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE SCHEMA {schema}"))
-            .execute(&admin)
-            .await
-            .unwrap();
-        let mut url: Url = database_url.parse().unwrap();
-        url.query_pairs_mut()
-            .append_pair("options", &format!("-csearch_path={schema}"));
-        let pool = PgPoolOptions::new()
-            .max_connections(5)
-            .connect(url.as_str())
-            .await
-            .unwrap();
-        peppy_server::MIGRATOR.run(&pool).await.unwrap();
+        let schema_fixture =
+            support::SchemaFixture::new(&database_url, "peppy_connectors_login_", 1, 5, true).await;
+        let pool = schema_fixture.pool().clone();
         let vault = Uuid::new_v4();
         let owner = Uuid::new_v4();
         let device = Uuid::new_v4();
@@ -87,9 +65,8 @@ impl Fixture {
             .unwrap();
         }
         Self {
-            admin,
+            schema_fixture,
             pool,
-            schema,
             vault,
             device,
             owner_token,
@@ -107,20 +84,7 @@ impl Fixture {
     }
 
     async fn cleanup(self) {
-        self.pool.close().await;
-        let drop = format!("DROP SCHEMA {} CASCADE", self.schema);
-        // Parallel fixtures migrate and drop schemas concurrently; retry deadlock victims.
-        for attempt in 1.. {
-            match sqlx::query(&drop).execute(&self.admin).await {
-                Ok(_) => return,
-                Err(sqlx::Error::Database(error))
-                    if error.code().as_deref() == Some("40P01") && attempt < 5 =>
-                {
-                    tokio::time::sleep(Duration::from_millis(50 * attempt)).await;
-                }
-                Err(error) => panic!("drop test schema: {error}"),
-            }
-        }
+        self.schema_fixture.cleanup().await;
     }
 }
 
@@ -248,20 +212,31 @@ async fn handle_worker_request(State(state): State<WorkerState>, request: AxumRe
     (status, axum::Json(value)).into_response()
 }
 
-/// Builds the public router with the fake worker configured. The router reads the worker
-/// environment while it is built, so the process-wide lock is held for that step only.
+/// Builds the public router with the fake worker configured.
 async fn router_for(pool: PgPool, worker: &FakeWorker) -> Router {
-    let _guard = worker_config_lock().lock().await;
-    unsafe {
-        std::env::set_var("PEPPY_CONNECTOR_WORKER_URL", &worker.url);
-        std::env::set_var("PEPPY_CONNECTOR_WORKER_TOKEN_FILE", worker.token.path());
-    }
-    let router = router(pool);
-    unsafe {
-        std::env::remove_var("PEPPY_CONNECTOR_WORKER_URL");
-        std::env::remove_var("PEPPY_CONNECTOR_WORKER_TOKEN_FILE");
-    }
-    router
+    let config = peppy_server::config::Config {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        database_url: String::new(),
+        release_identity: "connector-login-test".into(),
+        s3: None,
+        public_api_url: None,
+        vault_attachment_quota_bytes: 1,
+        trusted_proxy_cidrs: vec![],
+        replay_retention: Duration::from_secs(1),
+        relay_url: None,
+        mcp_worker_url: None,
+        mcp_worker_token_file: None,
+        connector_worker_url: Some(worker.url.parse().unwrap()),
+        connector_worker_token_file: Some(worker.token.path().to_owned()),
+        web_client: None,
+        web_live_trusted_origin: None,
+    };
+    let mut server = peppy_server::ServerBuilder::new(config, pool)
+        .build()
+        .await
+        .unwrap();
+    server.start_maintenance().unwrap();
+    server.router()
 }
 
 struct Reply {

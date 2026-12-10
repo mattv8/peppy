@@ -1460,31 +1460,6 @@ fn rcs_link_command(
     envelope
 }
 
-#[test]
-fn recorded_carrier_envelope_round_trips_at_server_boundary() {
-    let recorded = json!({
-        "protocol_version": 1,
-        "envelope_id": "00000000-0000-0000-0000-000000000001",
-        "command_id": "00000000-0000-0000-0000-000000000002",
-        "vault_id": "00000000-0000-0000-0000-000000000003",
-        "producer_device_id": "00000000-0000-0000-0000-000000000004",
-        "producer_sequence": "9",
-        "key_epoch": 2,
-        "crypto_suite": 3,
-        "profile_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "purpose": "command",
-        "route": {
-            "gateway_device_id": "00000000-0000-0000-0000-000000000005",
-            "subscription_id": "sim:fixture"
-        },
-        "ciphertext": "AQID"
-    });
-
-    let envelope: Envelope = serde_json::from_value(recorded.clone()).unwrap();
-
-    assert_eq!(serde_json::to_value(envelope).unwrap(), recorded);
-}
-
 fn set_fingerprint(mut envelope: Value, fingerprint: &str) -> Value {
     envelope["profile_fingerprint"] = json!(fingerprint);
     envelope

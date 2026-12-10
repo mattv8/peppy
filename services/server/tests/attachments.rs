@@ -27,7 +27,7 @@ use reqwest::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Row, postgres::PgPoolOptions};
+use sqlx::{PgPool, Row};
 use tokio::{net::TcpListener, task::JoinHandle};
 use url::Url;
 use uuid::Uuid;
@@ -41,8 +41,7 @@ static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct TestServer {
     pool: PgPool,
-    admin: PgPool,
-    schema: String,
+    fixture: support::SchemaFixture,
     base_url: String,
     task: JoinHandle<()>,
     owner_token: String,
@@ -84,27 +83,10 @@ impl TestServer {
         )
         .await
         .unwrap();
-        let admin = PgPoolOptions::new()
-            .max_connections(2)
-            .connect(&database_url)
-            .await
-            .unwrap();
-        let schema = format!("peppy_attachment_test_{}", Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE SCHEMA {schema}"))
-            .execute(&admin)
-            .await
-            .unwrap();
-        let mut isolated_url: Url = database_url.parse().unwrap();
-        isolated_url
-            .query_pairs_mut()
-            .append_pair("options", &format!("-csearch_path={schema}"));
-        let pool = PgPoolOptions::new()
-            .max_connections(5)
-            .connect(isolated_url.as_str())
-            .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-        config.database_url = isolated_url.to_string();
+        let fixture =
+            support::SchemaFixture::new(&database_url, "peppy_attachment_test_", 2, 5, false).await;
+        let pool = fixture.pool().clone();
+        config.database_url = fixture.url.to_string();
         let builder = ServerBuilder::community(config, pool.clone())
             .storage_cleanup_interval(Duration::from_millis(200));
         let mut server = match policy {
@@ -129,8 +111,7 @@ impl TestServer {
         });
         Self {
             pool,
-            admin,
-            schema,
+            fixture,
             base_url: format!("http://{addr}"),
             task,
             owner_token: owner.device_token,
@@ -269,12 +250,7 @@ impl TestServer {
         }
         self.task.abort();
         let _ = self.task.await;
-        self.pool.close().await;
-        sqlx::query(&format!("DROP SCHEMA {} CASCADE", self.schema))
-            .execute(&self.admin)
-            .await
-            .unwrap();
-        self.admin.close().await;
+        self.fixture.cleanup().await;
     }
 }
 
@@ -355,7 +331,7 @@ async fn hold_vault_lock(server: &TestServer) -> (sqlx::Transaction<'static, sql
 
 async fn wait_for_reserve_to_block(server: &TestServer, holder_pid: i32) {
     support::wait_blocked_by(
-        &server.admin,
+        &server.fixture.admin,
         holder_pid,
         Some("SELECT vault_id FROM vaults"),
         Duration::from_secs(5),
@@ -575,10 +551,10 @@ async fn finalize_rejects_a_credential_revoked_between_lookup_and_commit() {
     });
     wait_until(5, "finalize lookup blocked on readiness", || async {
         sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE '%attachment_retention_devices%')")
-            .bind(readiness_pid).fetch_one(&server.admin).await.unwrap()
+            .bind(readiness_pid).fetch_one(&server.fixture.admin).await.unwrap()
     }).await;
     let lookup_pid: i32 = sqlx::query_scalar("SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE '%attachment_retention_devices%'")
-        .bind(readiness_pid).fetch_one(&server.admin).await.unwrap();
+        .bind(readiness_pid).fetch_one(&server.fixture.admin).await.unwrap();
     let pool = server.pool.clone();
     let vault = server.vault;
     let vault_holder = tokio::spawn(async move {
@@ -993,9 +969,43 @@ async fn size_hash_and_missing_object_failures_are_typed() {
 #[tokio::test]
 async fn vault_response_identifies_the_owner_credential() {
     let _guard = TEST_LOCK.lock().await;
-    let server = TestServer::start().await;
-    let vault: Value = server
-        .auth(Client::new().get(format!("{}/v1/vault", server.base_url)))
+    let database_url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is required");
+    let fixture =
+        support::SchemaFixture::new(&database_url, "peppy_attachment_test_", 2, 5, false).await;
+    let pool = fixture.pool().clone();
+    let config = Config {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        database_url: fixture.url.to_string(),
+        release_identity: "attachment-test".into(),
+        s3: None,
+        public_api_url: None,
+        vault_attachment_quota_bytes: 512 * 1024 * 1024,
+        trusted_proxy_cidrs: Vec::new(),
+        replay_retention: Duration::from_secs(86_400),
+        relay_url: None,
+        mcp_worker_url: None,
+        mcp_worker_token_file: None,
+        connector_worker_url: None,
+        connector_worker_token_file: None,
+        web_client: None,
+        web_live_trusted_origin: None,
+    };
+    let server = ServerBuilder::community(config, pool.clone())
+        .build()
+        .await
+        .unwrap();
+    let (profile, fingerprint) = profile(Uuid::new_v4());
+    let owner = create_owner(&pool, profile, vec![1, 2, 3], fingerprint, 1)
+        .await
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, server.router()).await.unwrap();
+    });
+    let vault: Value = Client::new()
+        .get(format!("http://{addr}/v1/vault"))
+        .bearer_auth(&owner.device_token)
         .send()
         .await
         .unwrap()
@@ -1011,13 +1021,15 @@ async fn vault_response_identifies_the_owner_credential() {
         sqlx::query_scalar::<_, Uuid>(
             "SELECT device_id FROM device_credentials WHERE token_digest=$1"
         )
-        .bind(Sha256::digest(server.owner_token.as_bytes()).as_slice())
-        .fetch_one(&server.pool)
+        .bind(Sha256::digest(owner.device_token.as_bytes()).as_slice())
+        .fetch_one(&pool)
         .await
         .unwrap()
     );
     assert_eq!(vault["role"], "owner");
-    server.shutdown().await;
+    task.abort();
+    let _ = task.await;
+    fixture.cleanup().await;
 }
 
 #[tokio::test]
@@ -1570,7 +1582,7 @@ async fn public_copy_revalidates_the_exact_bearer_after_its_body_and_vault_lock(
     polled.await.unwrap();
     release.send(()).unwrap();
     support::wait_blocked_by(
-        &server.admin,
+        &server.fixture.admin,
         holder_pid,
         Some("SELECT vault_id FROM vaults"),
         Duration::from_secs(5),
@@ -2153,9 +2165,19 @@ async fn deletion_queue_never_deletes_referenced_objects_and_retries_failures() 
     let failed_removal = Uuid::new_v4();
     sqlx::query("INSERT INTO attachment_removals(vault_id,attachment_id,object_key,ciphertext_bytes) VALUES($1,$2,$3,1)")
         .bind(server.vault).bind(failed_removal).bind(&invalid).execute(&server.pool).await.unwrap();
-    sqlx::query("UPDATE storage_deletions SET reason='retention_cleanup',not_before=now() WHERE object_key=$1")
+    sqlx::query("UPDATE storage_deletions SET reason='retention_cleanup',not_before=now(),attempts=0 WHERE object_key=$1")
         .bind(&invalid).execute(&server.pool).await.unwrap();
-    wait_until(10, "failed retention deletion to retain debt", || async {
+    wait_until(10, "retention deletion to be attempted", || async {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT attempts > 0 FROM storage_deletions WHERE object_key=$1",
+        )
+        .bind(&invalid)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+    })
+    .await;
+    assert!(
         sqlx::query_scalar::<_, bool>(
             "SELECT purged_at IS NULL FROM attachment_removals WHERE attachment_id=$1",
         )
@@ -2163,8 +2185,7 @@ async fn deletion_queue_never_deletes_referenced_objects_and_retries_failures() 
         .fetch_one(&server.pool)
         .await
         .unwrap()
-    })
-    .await;
+    );
 
     // Successful deletion clears debt only with durable SQL completion.
     let purged_attachment = server.finalized_attachment(b"retention purge").await;
@@ -2724,7 +2745,16 @@ async fn private_attachment_downloads_validate_and_serve_single_byte_ranges() {
 
 #[tokio::test]
 async fn put_file_rejects_spool_length_mismatch() {
-    let config = Config::from_env().unwrap().s3.unwrap();
+    let config = S3Config {
+        endpoint: "http://127.0.0.1:1".parse().unwrap(),
+        bucket: "unused".into(),
+        access_key: "unused".into(),
+        secret_key: "unused".into(),
+        signing_region: "us-east-1".into(),
+        precreated_bucket: true,
+        readiness_timeout: Duration::from_secs(1),
+        startup_contract: peppy_server::config::S3StartupContract::Quick,
+    };
     let storage = peppy_server::storage::Storage::new(&config);
     let path = std::env::temp_dir().join(format!("peppy-length-test-{}", Uuid::new_v4()));
     std::fs::write(&path, b"abc").unwrap();

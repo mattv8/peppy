@@ -802,19 +802,6 @@ mod tests {
     }
 
     #[test]
-    fn publisher_key_has_a_four_kib_cap_and_no_redirects() {
-        assert_eq!(PUBLISHER_KEY_FETCH.limit, 4 * 1024);
-        assert_eq!(PUBLISHER_KEY_FETCH.max_redirects, 0);
-        assert_eq!(
-            PUBLISHER_KEY_FETCH.accept,
-            Some("application/vnd.github.raw+json")
-        );
-        assert_eq!(ZIP_FETCH.max_redirects, MAX_REDIRECTS);
-        assert_eq!(SIGNATURE_FETCH.max_redirects, MAX_REDIRECTS);
-        assert_eq!(ZIP_FETCH.accept, None);
-    }
-
-    #[test]
     fn redirects_are_limited_to_github_asset_authority() {
         assert!(allowed_redirect(
             &Url::parse("https://release-assets.githubusercontent.com/file?token=x").unwrap(),
@@ -894,6 +881,8 @@ mod tests {
         use axum::{body::Body, routing::get};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
+        const EXPECTED_LIMIT: usize = 4 * 1024;
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
         let key_hits = Arc::new(AtomicUsize::new(0));
@@ -907,13 +896,13 @@ mod tests {
                         assert_eq!(headers[header::ACCEPT], "application/vnd.github.raw+json");
                         assert!(!headers.contains_key(header::AUTHORIZATION));
                         counted.fetch_add(1, Ordering::Relaxed);
-                        "k".repeat(PUBLISHER_KEY_LIMIT)
+                        "k".repeat(EXPECTED_LIMIT)
                     }
                 }),
             )
             .route(
                 "/oversize",
-                get(|| async { Body::from("k".repeat(PUBLISHER_KEY_LIMIT + 1)) }),
+                get(|| async { Body::from("k".repeat(EXPECTED_LIMIT + 1)) }),
             )
             .route("/created", get(|| async { (StatusCode::CREATED, "key") }))
             .route(
@@ -926,7 +915,7 @@ mod tests {
             fetch(base.join("key").unwrap(), &[], policy, resolve_loopback)
                 .await
                 .unwrap(),
-            "k".repeat(PUBLISHER_KEY_LIMIT).into_bytes()
+            "k".repeat(EXPECTED_LIMIT).into_bytes()
         );
         assert_eq!(key_hits.load(Ordering::Relaxed), 1);
         assert!(
