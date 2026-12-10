@@ -444,16 +444,7 @@ fn decode_session(bytes: &[u8]) -> Option<HostedSessionRecord> {
         expires_at_unix: wire.expires_at_unix,
     })
 }
-fn http(origin: &str) -> BridgeResult<reqwest::Client> {
-    crate::tls::http_builder(origin)?
-        .redirect(reqwest::redirect::Policy::none())
-        .https_only(!crate::origin::is_loopback_http(origin))
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(20))
-        .user_agent("Peppy-Desktop")
-        .build()
-        .map_err(|_| BridgeError::new("network", "Could not create the native network client."))
-}
+use crate::net::origin_http_client as http;
 async fn read_response(response: reqwest::Response) -> Result<Vec<u8>, NetError> {
     if !response.status().is_success() {
         return Err(NetError::Status {
@@ -1228,34 +1219,24 @@ where
             post_bearer_status(client, base, routes::PROVISIONING_COMPLETE, bearer, body?).await
         }
     };
-    request_grant(
+    let grant_request = GrantRequest {
         store,
         hosted,
         origin,
-        &client,
-        &base,
-        &session,
-        &key,
-        &provisioning,
-    )
-    .await?;
+        client: &client,
+        base: &base,
+        session: &session,
+        key: &key,
+        provisioning: &provisioning,
+    };
+    request_grant(&grant_request).await?;
     let done = match complete(&provisioning).await {
         Ok(done) => done,
         // An expired or replaced grant is rejected as unauthorized or conflicting. Retry once
         // with a fresh grant for the same operation and material; never more than once.
         Err((401 | 409 | 410, _)) if !replaying => {
             provisioning.clear_grant().map_err(client_error)?;
-            request_grant(
-                store,
-                hosted,
-                origin,
-                &client,
-                &base,
-                &session,
-                &key,
-                &provisioning,
-            )
-            .await?;
+            request_grant(&grant_request).await?;
             complete(&provisioning).await.map_err(|(_, error)| error)?
         }
         Err((_, error)) => return Err(error),
@@ -1407,17 +1388,28 @@ fn tombstone_if_matching_checkpoint(
 
 /// Requests a grant when the operation has none and records it in the durable checkpoint. A
 /// rejected bearer means the hosted session ended, so it is discarded and sign-in is required.
-#[allow(clippy::too_many_arguments)]
-async fn request_grant(
-    store: &dyn SecretStore,
-    hosted: &HostedState,
-    origin: &str,
-    client: &reqwest::Client,
-    base: &str,
-    session: &HostedSessionRecord,
-    key: &str,
-    provisioning: &HostedProvisioning,
-) -> BridgeResult<()> {
+struct GrantRequest<'a> {
+    store: &'a dyn SecretStore,
+    hosted: &'a HostedState,
+    origin: &'a str,
+    client: &'a reqwest::Client,
+    base: &'a str,
+    session: &'a HostedSessionRecord,
+    key: &'a str,
+    provisioning: &'a HostedProvisioning,
+}
+
+async fn request_grant(request: &GrantRequest<'_>) -> BridgeResult<()> {
+    let GrantRequest {
+        store,
+        hosted,
+        origin,
+        client,
+        base,
+        session,
+        key,
+        provisioning,
+    } = *request;
     if provisioning.has_grant() {
         return Ok(());
     }

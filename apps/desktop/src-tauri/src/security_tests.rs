@@ -347,6 +347,14 @@ fn app_acl_restricts_composer_windows_to_conversation_operations() {
     let purchases = include_str!("purchases.rs");
     let enrollment = include_str!("enrollment.rs");
     let computer_enrollment = include_str!("enrollment/computer.rs");
+    let enrollment_owner = include_str!("enrollment/owner.rs");
+    let enrollment_phone = include_str!("enrollment/phone.rs");
+    let enrollment_secrets = include_str!("enrollment/secrets.rs");
+    let enrollment_view = include_str!("enrollment/view.rs");
+    let commands_app_lock = include_str!("commands/app_lock.rs");
+    let commands_compose = include_str!("commands/compose.rs");
+    let commands_contacts = include_str!("commands/contacts.rs");
+    let commands_media = include_str!("commands/media.rs");
     let mcp = include_str!("mcp.rs");
     let connectors = include_str!("connectors.rs");
     let history_search = include_str!("search_history.rs");
@@ -371,6 +379,14 @@ fn app_acl_restricts_composer_windows_to_conversation_operations() {
                     purchases,
                     enrollment,
                     computer_enrollment,
+                    enrollment_owner,
+                    enrollment_phone,
+                    enrollment_secrets,
+                    enrollment_view,
+                    commands_app_lock,
+                    commands_compose,
+                    commands_contacts,
+                    commands_media,
                     mcp,
                     connectors,
                     history_search,
@@ -779,6 +795,7 @@ fn connector_commands_are_not_on_the_locked_allowlist() {
 #[test]
 fn compose_intent_and_group_member_commands_require_unlocked_admitted_session() {
     let lib = include_str!("lib.rs");
+    let compose = include_str!("commands/compose.rs");
     let start = lib.find("let allowed = matches!(").unwrap();
     let end = start + lib[start..].find(");").unwrap();
     let allowlist = &lib[start..end];
@@ -789,7 +806,7 @@ fn compose_intent_and_group_member_commands_require_unlocked_admitted_session() 
         "dismiss_group_member_change",
     ] {
         assert!(!allowlist.contains(&format!("\"{command}\"")));
-        let definition = lib
+        let definition = compose
             .split(&format!("async fn {command}("))
             .nth(1)
             .unwrap()

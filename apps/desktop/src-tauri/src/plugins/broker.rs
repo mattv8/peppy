@@ -20,7 +20,7 @@ use peppy_plugin_api::{
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::time::Instant;
 use tokio::runtime::Handle;
@@ -108,21 +108,27 @@ pub(crate) const MAX_DISCLOSED_CONVERSATIONS: usize = 10_000;
 pub(crate) struct Disclosed {
     sequence: u64,
     ids: HashMap<String, u64>,
+    order: VecDeque<(u64, String)>,
 }
 
 impl Disclosed {
     pub(crate) fn insert(&mut self, conversation_id: &str) {
         self.sequence += 1;
-        self.ids.insert(conversation_id.to_owned(), self.sequence);
-        if self.ids.len() > MAX_DISCLOSED_CONVERSATIONS {
-            let oldest = self
-                .ids
-                .iter()
-                .min_by_key(|(_, sequence)| **sequence)
-                .map(|(id, _)| id.clone());
-            if let Some(oldest) = oldest {
-                self.ids.remove(&oldest);
+        if !self.ids.contains_key(conversation_id) && self.ids.len() == MAX_DISCLOSED_CONVERSATIONS
+        {
+            while let Some((sequence, id)) = self.order.pop_front() {
+                if self.ids.get(&id).copied() == Some(sequence) {
+                    self.ids.remove(&id);
+                    break;
+                }
             }
+        }
+        let id = conversation_id.to_owned();
+        self.ids.insert(id.clone(), self.sequence);
+        self.order.push_back((self.sequence, id));
+        // Repeated updates of existing ids leave stale queue entries; drop them once they dominate.
+        if self.order.len() > self.ids.len().saturating_mul(2).max(64) {
+            self.order.retain(|(seq, id)| self.ids.get(id) == Some(seq));
         }
     }
 
@@ -713,6 +719,34 @@ mod tests {
 
     const PLUGIN: &str = "com.example.notes";
     const HTTPS_ORIGIN: &str = "https://api.example.com";
+
+    #[test]
+    fn disclosure_refresh_preserves_lru_eviction_order() {
+        let mut disclosed = Disclosed::default();
+        for index in 0..MAX_DISCLOSED_CONVERSATIONS {
+            disclosed.insert(&index.to_string());
+        }
+        disclosed.insert("0");
+        disclosed.insert("new");
+        assert!(disclosed.contains("0"));
+        assert!(!disclosed.contains("1"));
+        assert!(disclosed.contains("new"));
+        assert_eq!(disclosed.len(), MAX_DISCLOSED_CONVERSATIONS);
+    }
+
+    #[test]
+    fn disclosure_refresh_keeps_queue_bounded() {
+        let mut disclosed = Disclosed::default();
+        disclosed.insert("a");
+        disclosed.insert("b");
+        for _ in 0..1_000 {
+            disclosed.insert("a");
+            disclosed.insert("b");
+            assert!(disclosed.order.len() <= 64);
+        }
+        assert_eq!(disclosed.len(), 2);
+        assert!(disclosed.contains("a") && disclosed.contains("b"));
+    }
 
     fn identity() -> Identity {
         Identity {

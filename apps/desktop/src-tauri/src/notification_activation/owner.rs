@@ -222,24 +222,24 @@ type DeliveredNotification = (
     Option<PopupActions>,
 );
 
+pub(super) struct NativePostRequest<'a> {
+    pub(super) id: &'a str,
+    pub(super) presentation_generation: u64,
+    pub(super) title: &'a str,
+    pub(super) body: &'a str,
+    pub(super) sound: bool,
+    pub(super) icon: Option<&'a crate::notification_icon::Icon>,
+    pub(super) actions: ActionAvailability,
+    pub(super) signal: Signal,
+}
+
 trait Backend {
     type Item;
     fn ensure_authorized(&mut self) -> Result<(), PostError>;
     fn ensure_replacement_authorized(&mut self) -> Result<(), PostError> {
         self.ensure_authorized()
     }
-    #[allow(clippy::too_many_arguments)]
-    fn post(
-        &mut self,
-        id: &str,
-        presentation_generation: u64,
-        title: &str,
-        body: &str,
-        sound: bool,
-        icon: Option<&crate::notification_icon::Icon>,
-        actions: ActionAvailability,
-        signal: Signal,
-    ) -> Result<Self::Item, PostError>;
+    fn post(&mut self, request: NativePostRequest<'_>) -> Result<Self::Item, PostError>;
     fn remove(&mut self, item: &Self::Item) -> bool;
     /// Drops callbacks for an item superseded by a freshly posted replacement.
     /// Windows must not remove history for this path because its tag is shared.
@@ -250,29 +250,8 @@ trait Backend {
 
 impl Backend for platform::Backend {
     type Item = platform::Item;
-    #[allow(clippy::too_many_arguments)]
-    fn post(
-        &mut self,
-        id: &str,
-        presentation_generation: u64,
-        title: &str,
-        body: &str,
-        sound: bool,
-        icon: Option<&crate::notification_icon::Icon>,
-        actions: ActionAvailability,
-        signal: Signal,
-    ) -> Result<Self::Item, PostError> {
-        platform::Backend::post(
-            self,
-            id,
-            presentation_generation,
-            title,
-            body,
-            sound,
-            icon,
-            actions,
-            signal,
-        )
+    fn post(&mut self, request: NativePostRequest<'_>) -> Result<Self::Item, PostError> {
+        platform::Backend::post(self, request)
     }
     fn ensure_authorized(&mut self) -> Result<(), PostError> {
         platform::Backend::ensure_authorized(self)
@@ -350,14 +329,14 @@ impl<B: Backend> Registry<B> {
             sequence: self.sequence.clone(),
             wake: self.wake.clone(),
         };
-        let handle = self.backend.post(
-            &version.request_id,
-            version.presentation_generation,
-            &post.title,
-            &post.body,
-            post.sound,
-            post.icon.as_ref(),
-            ActionAvailability {
+        let handle = self.backend.post(NativePostRequest {
+            id: &version.request_id,
+            presentation_generation: version.presentation_generation,
+            title: &post.title,
+            body: &post.body,
+            sound: post.sound,
+            icon: post.icon.as_ref(),
+            actions: ActionAvailability {
                 copy: post.copy.is_some(),
                 mark_read: post.mark_read.is_some(),
                 report_dismiss: post.dismiss.is_some(),
@@ -370,8 +349,8 @@ impl<B: Backend> Registry<B> {
                     .as_ref()
                     .is_some_and(|actions| actions.enabled() && actions.reply),
             },
-            signal.clone(),
-        )?;
+            signal: signal.clone(),
+        })?;
         self.entries.push_back(Entry {
             version,
             revealing: false,
@@ -721,18 +700,17 @@ mod tests {
             self.replacement_authorization_checks += 1;
             self.replacement_authorization_error.map_or(Ok(()), Err)
         }
-        #[allow(clippy::too_many_arguments)]
-        fn post(
-            &mut self,
-            id: &str,
-            _: u64,
-            title: &str,
-            body: &str,
-            sound: bool,
-            icon: Option<&crate::notification_icon::Icon>,
-            actions: ActionAvailability,
-            signal: Signal,
-        ) -> Result<TestItem, PostError> {
+        fn post(&mut self, request: NativePostRequest<'_>) -> Result<TestItem, PostError> {
+            let NativePostRequest {
+                id,
+                title,
+                body,
+                sound,
+                icon,
+                actions,
+                signal,
+                ..
+            } = request;
             self.post_attempts.fetch_add(1, Ordering::AcqRel);
             self.copy_actions.push(actions.copy);
             self.popup_actions.push(actions);

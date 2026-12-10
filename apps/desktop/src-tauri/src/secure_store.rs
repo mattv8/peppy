@@ -621,7 +621,6 @@ pub const PLUGIN_STORAGE_ROOT_ACCOUNT: &str = "plugins.storage-root.v1";
 /// Serializes creation of the root record. Held only around the create-if-absent sequence.
 static PLUGIN_STORAGE_ROOT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-#[allow(dead_code)] // wired by the plugin lifecycle lane
 /// Returns the 32-byte root that derives every plugin's storage key, creating it on first use.
 /// The first read is lock-free; a miss takes the account lock and reads again, so only one caller
 /// creates the record and every other caller reads back that same record. A present but malformed
@@ -647,7 +646,6 @@ pub fn plugin_storage_root(store: &dyn SecretStore) -> BridgeResult<Zeroizing<[u
     plugin_storage_root_from_record(&stored)
 }
 
-#[allow(dead_code)] // wired by the plugin lifecycle lane
 fn plugin_storage_root_from_record(record: &[u8]) -> BridgeResult<Zeroizing<[u8; 32]>> {
     let bytes: [u8; 32] = record
         .try_into()

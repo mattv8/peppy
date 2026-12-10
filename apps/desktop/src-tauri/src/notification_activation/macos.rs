@@ -400,18 +400,20 @@ impl Backend {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn post(
         &mut self,
-        id: &str,
-        presentation_generation: u64,
-        title: &str,
-        body: &str,
-        sound: bool,
-        icon: Option<&Icon>,
-        actions: ActionAvailability,
-        signal: Signal,
+        request: super::owner::NativePostRequest<'_>,
     ) -> Result<Item, PostError> {
+        let super::owner::NativePostRequest {
+            id,
+            presentation_generation,
+            title,
+            body,
+            sound,
+            icon,
+            actions,
+            signal,
+        } = request;
         // UN owns completion blocks until posting finishes. Removing a request
         // does not guarantee its completion has run, so bound this lifetime too.
         reserve_completion(&self.in_flight).map_err(|_| PostError::Failed)?;
