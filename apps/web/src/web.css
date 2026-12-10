@@ -133,3 +133,9 @@ dialog[data-browser-screen] form { gap: 16px; }
 }
 
 @keyframes browser-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .browser-boot-spinner { animation-duration: var(--peppy-motion-live-spin, 1600ms); }
+}
+@media (forced-colors: active) {
+  .browser-boot-spinner { border-color: CanvasText; border-right-color: Canvas; }
+}
