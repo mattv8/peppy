@@ -210,13 +210,7 @@ mod tests {
                 input.participants.as_deref(),
                 input.recipientless,
             );
-            assert_eq!(
-                avatar,
-                ConversationAvatar {
-                    seed: seed.into(),
-                    kind
-                }
-            );
+            assert_eq!(avatar, ConversationAvatar { seed, kind });
             assert_eq!(palette_index(&avatar.seed), index);
         }
     }

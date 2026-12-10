@@ -306,16 +306,6 @@ impl LiveHub {
     }
 
     #[cfg(test)]
-    pub(crate) fn register_ticket(
-        &self,
-        vault_id: VaultId,
-        device_id: DeviceId,
-        session_id: [u8; 16],
-    ) -> LiveRegistration {
-        self.register_with_session(vault_id, device_id, Some(session_id))
-    }
-
-    #[cfg(test)]
     pub(crate) fn register_ticket_with_identity(
         &self,
         vault_id: VaultId,
@@ -413,23 +403,6 @@ impl LiveHub {
             generation,
             receiver,
             cancellation,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn cancel_exact(
-        &self,
-        vault_id: VaultId,
-        device_id: DeviceId,
-        session_id: [u8; 16],
-        socket_generation: u64,
-    ) {
-        let mut state = self.inner.state.lock().expect("live hub lock poisoned");
-        let key = (vault_id, device_id);
-        if state.sinks.get(&key).is_some_and(|sink| {
-            sink.session_id == Some(session_id) && sink.generation == socket_generation
-        }) {
-            Self::remove_sink(&mut state, key);
         }
     }
 
