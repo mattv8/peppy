@@ -3767,12 +3767,21 @@ mod tests {
         let count = |size| {
             STATEMENTS.store(0, Ordering::Relaxed);
             let refs: Vec<_> = messages[..size].iter().collect();
-            client.page_rcs_projection(&refs).unwrap();
+            let projection = client.page_rcs_projection(&refs).unwrap();
+            assert_eq!(projection.outgoing_media_statuses.len(), size);
+            for message in refs {
+                let slot = &projection.outgoing_media_statuses[&(message.record.message_id, 0)];
+                assert_eq!(
+                    slot.attachment_id,
+                    message.record.attachments[0].attachment_id
+                );
+            }
             STATEMENTS.load(Ordering::Relaxed)
         };
         let small = count(10);
         let large = count(50);
         client.lock().unwrap().conn.trace(None);
+        assert!(small > 0);
         assert_eq!(small, large);
 
         let mut changed = messages[0].clone();

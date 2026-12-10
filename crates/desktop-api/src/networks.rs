@@ -762,7 +762,7 @@ mod tests {
     }
 
     #[test]
-    fn network_conversations_attaches_preloaded_accounts_in_one_batch() {
+    fn network_conversations_projects_account_state_and_label() {
         let directory = tempfile::TempDir::new().unwrap();
         let db_path = directory.path().join("networks-batch.db");
         let client = Client::open(

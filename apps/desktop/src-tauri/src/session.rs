@@ -5957,6 +5957,8 @@ mod tests {
 
         cache.insert(first, Some("first".into()));
         cache.insert(second, Some("second".into()));
+        // Reading the oldest entry does not refresh its eviction order.
+        assert_eq!(cache.get(&first), Some(Some("first".into())));
         cache.insert(third, Some("third".into()));
 
         assert_eq!(cache.get(&first), None);
@@ -6328,29 +6330,6 @@ mod activity_order_tests {
             &activity,
         );
         assert_eq!(networks, vec!["network-smaller-id", "network-larger-id"]);
-    }
-
-    #[test]
-    fn bounded_cache_evicts_oldest_inserted_entry_and_avatar_capacity_is_2048() {
-        assert_eq!(MAX_AVATAR_CACHE, 2048);
-        let mut cache = BoundedCache::new(3);
-        let a = AttachmentId::new();
-        let b = AttachmentId::new();
-        let c = AttachmentId::new();
-        let d = AttachmentId::new();
-
-        cache.insert(a, Some("a".into()));
-        cache.insert(b, Some("b".into()));
-        cache.insert(c, Some("c".into()));
-
-        // Reading `a` does not protect it: it is still the oldest inserted entry.
-        assert_eq!(cache.get(&a), Some(Some("a".into())));
-        cache.insert(d, Some("d".into()));
-
-        assert_eq!(cache.get(&a), None);
-        assert_eq!(cache.get(&b), Some(Some("b".into())));
-        assert_eq!(cache.get(&c), Some(Some("c".into())));
-        assert_eq!(cache.get(&d), Some(Some("d".into())));
     }
 
     #[test]

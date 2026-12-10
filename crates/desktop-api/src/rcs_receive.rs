@@ -743,12 +743,13 @@ mod tests {
                 },
             )
             .unwrap();
-        let message = client
+        let mut message = client
             .messages(conversation_id)
             .unwrap()
             .into_iter()
             .find(|message| message.payload.record.message_id == queued.message_id)
             .unwrap();
+        message.status_at_ms = Some(1_000);
         OutgoingMedia {
             _directory: directory,
             client,
@@ -981,10 +982,12 @@ mod tests {
             let view = media.project(Transport::Mms);
             assert_eq!(view.transport, Some(MessageTransport::Rcs));
             assert_eq!(view.status, Some(expected), "receipt rank {rank}");
+            let base_status_at = media.base().status_at;
+            assert!(base_status_at.is_some());
             if expected == MessageStatus::Read {
                 assert_eq!(view.status_at, None);
             } else {
-                assert_eq!(view.status_at, media.base().status_at);
+                assert_eq!(view.status_at, base_status_at);
             }
         }
     }

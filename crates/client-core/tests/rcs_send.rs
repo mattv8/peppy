@@ -3380,6 +3380,36 @@ fn assert_media_caption_echo_settles(outcome: &str, capture_first: bool) {
     gateway
         .record_rcs_media_caption_outcome(queued.command_id, outcome, 1_060)
         .unwrap();
+    {
+        use rusqlite::OptionalExtension as _;
+        let conn = encrypted_connection(&gateway_config);
+        let state: String = conn
+            .query_row(
+                "SELECT state FROM rcs_media_caption_ledger WHERE command_id=?",
+                [queued.command_id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let marker: Option<String> = conn
+            .query_row(
+                "SELECT v FROM metadata WHERE k=?",
+                [format!("rcs-media-caption-confirm:{}", queued.command_id)],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        match outcome {
+            "ok" => {
+                assert_eq!(state, "accepted");
+                assert_eq!(marker.as_deref(), Some("1050"));
+            }
+            "timeout" => {
+                assert_eq!(state, "outcome_unknown");
+                assert_eq!(marker, None);
+            }
+            other => panic!("unexpected caption outcome in test: {other}"),
+        }
+    }
     assert_eq!(gateway.rcs_message_status(queued.message_id).unwrap(), None);
     assert!(
         !gateway
