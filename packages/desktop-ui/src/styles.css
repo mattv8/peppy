@@ -977,7 +977,7 @@ select:focus-visible {
   to { transform: rotate(360deg); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .busy-indicator-icon { animation: none; }
+  .busy-indicator-icon { animation-duration: var(--peppy-motion-live-spin, 1600ms); }
 }
 #sync-progress {
   display: flex;
@@ -1470,7 +1470,7 @@ select:focus-visible {
 .attachment-storage-refresh-icon { animation: busy-indicator-spin 1s linear infinite; }
 
 @media (prefers-reduced-motion: reduce) {
-  .attachment-storage-refresh-icon { animation: none; }
+  .attachment-storage-refresh-icon { animation-duration: var(--peppy-motion-live-spin, 1600ms); }
 }
 
 @media (pointer: coarse) {

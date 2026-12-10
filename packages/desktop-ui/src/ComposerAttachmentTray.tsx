@@ -39,16 +39,16 @@ function formatBytes(bytes: number): string {
 function attachmentStatus(attachment: Attachment): AttachmentStatus {
   const state = attachment.draftState ?? attachment.state;
   switch (state) {
-    case "saving": return { text: "Saving image…", icon: <Loader aria-hidden size={12} className="busy-indicator-icon" />, retryable: false };
+    case "saving": return { text: "Saving image…", icon: <Loader aria-hidden size={12} className="busy-indicator-icon" data-motion="live" />, retryable: false };
     case "local": return { text: "Image not saved", icon: <CircleAlert aria-hidden size={12} />, retryable: true };
     case "waiting":
     case "pending": return { text: "Waiting for connection", icon: <Clock aria-hidden size={12} />, retryable: false };
-    case "uploading": return { text: "Uploading…", icon: <Loader aria-hidden size={12} className="busy-indicator-icon" />, retryable: false };
+    case "uploading": return { text: "Uploading…", icon: <Loader aria-hidden size={12} className="busy-indicator-icon" data-motion="live" />, retryable: false };
     case "uploaded":
     case "ready": return { text: "Uploaded", icon: <Check aria-hidden size={12} />, retryable: false };
     case "download-failed": return { text: "Download failed", icon: <CircleAlert aria-hidden size={12} />, retryable: true };
     case "unavailable": return { text: "Image unavailable", icon: <CircleAlert aria-hidden size={12} />, retryable: false };
-    case "downloading": return { text: "Loading image…", icon: <Loader aria-hidden size={12} className="busy-indicator-icon" />, retryable: false };
+    case "downloading": return { text: "Loading image…", icon: <Loader aria-hidden size={12} className="busy-indicator-icon" data-motion="live" />, retryable: false };
     case "upload-failed":
     case "failed": return { text: "Upload failed", icon: <CircleAlert aria-hidden size={12} />, retryable: true };
   }

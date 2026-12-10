@@ -66,6 +66,7 @@
   --peppy-duration-fast: 80ms;
   --peppy-duration-base: 150ms;
   --peppy-duration-slow: 250ms;
+  --peppy-motion-live-spin: 1600ms;
   --peppy-ease-out: cubic-bezier(0, 0, 0.2, 1);
   --peppy-ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
   --peppy-backdrop-blur: 18px;
@@ -276,6 +277,10 @@
   *::after {
     scroll-behavior: auto !important;
     transition: none !important;
+  }
+  :not([data-motion="live"]):not([data-motion="live"] *),
+  :not([data-motion="live"]):not([data-motion="live"] *)::before,
+  :not([data-motion="live"]):not([data-motion="live"] *)::after {
     animation: none !important;
   }
 }

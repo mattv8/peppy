@@ -1430,7 +1430,7 @@ function ConversationRowInner({
           <ContactAvatar {...(c.avatar ?? conversationAvatar({ id: c.id, name: c.name }))} size={36} className="avatar" />
           <span className="conversation-copy">
             <b title={c.name} className={isDeleteConfirmation ? "sr-only" : undefined}>{isPinPending
-              ? <span className="conversation-pin-marker" data-conversation-pending="pin" role="img" aria-label="Saving pin"><Loader className="busy-indicator-icon" size={12} aria-hidden /></span>
+              ? <span className="conversation-pin-marker" data-conversation-pending="pin" role="img" aria-label="Saving pin"><Loader className="busy-indicator-icon" data-motion="live" size={12} aria-hidden /></span>
               : c.pinned && !c.draftOnly && <span className="conversation-pin-marker" role="img" aria-label="Pinned" title="Pinned"><Pin size={12} aria-hidden /></span>}{c.source && <span className="conversation-network-marker" data-network-marker={c.source.network} role="img" aria-label={c.source.label} title={c.source.label}><NetworkGlyph network={c.source.network} /></span>}{c.name}</b>
             {isDeleteConfirmation ? (
               <small id={resolvedDeleteWarningId} className="conversation-delete-warning" role="status">Deleting this draft permanently removes its text and attachments.</small>
@@ -1443,7 +1443,7 @@ function ConversationRowInner({
           )}
         </button>
         {(hasMenu || canPopout || hasDeleteDraft || isFolderPending) && <div data-conversation-actions>
-          {isFolderPending && <span className="conversation-pending" data-conversation-pending="folder" role="img" aria-label={`Saving change to ${c.name}`}><Loader className="busy-indicator-icon" size={15} aria-hidden /></span>}
+          {isFolderPending && <span className="conversation-pending" data-conversation-pending="folder" role="img" aria-label={`Saving change to ${c.name}`}><Loader className="busy-indicator-icon" data-motion="live" size={15} aria-hidden /></span>}
           {hasMenu && <button
             type="button"
             ref={setMoreRef}
@@ -1481,7 +1481,7 @@ function ConversationRowInner({
               onDelete(c.id);
             }}
           >
-            {isDeleting ? <Loader size={15} aria-hidden /> : <Trash2 size={16} aria-hidden />}
+            {isDeleting ? <Loader className="busy-indicator-icon" data-motion="live" size={15} aria-hidden /> : <Trash2 size={16} aria-hidden />}
           </button>}
           {canPopout && <button type="button" className="conversation-popout" data-popout-conversation-id={c.id} aria-label={popoutMode === "bubble" ? "Open as chat bubble" : "Open in new window"} title={`Open ${c.name} ${popoutMode === "bubble" ? "as chat bubble" : "in new window"}`} onClick={() => onPopout(c.id)}><ExternalLink size={15} aria-hidden /></button>}
         </div>}

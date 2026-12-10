@@ -186,7 +186,7 @@ export function SyncProgress({ progress }: SyncProgressProps): ReactElement {
         ? <Clock className="sync-progress-icon" size={14} strokeWidth={1.75} aria-hidden />
         : displayedPhase === "blocked"
         ? <TriangleAlert className="sync-progress-icon" size={14} strokeWidth={1.75} aria-hidden />
-        : <LoaderCircle className="busy-indicator-icon sync-progress-icon" size={14} strokeWidth={1.75} aria-hidden />}
+        : <LoaderCircle className="busy-indicator-icon sync-progress-icon" data-motion="live" size={14} strokeWidth={1.75} aria-hidden />}
       <div className="sync-progress-main">
         <p className="sync-progress-title" data-sync-title>{complete ? displayedPhase === "updating" ? UPDATE_COMPLETE_TITLE : "History is up to date" : TITLES[displayedPhase]}</p>
         {!complete && displayedPhase === "receiving" && counts && <progress id="sync-progress-bar" aria-label="Loading your history" value={counts.done} max={counts.total} />}

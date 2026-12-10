@@ -611,5 +611,5 @@ button.plugin-ui-list-item:hover {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .plugin-frame .busy-indicator-icon { animation: none; }
+  .plugin-frame .busy-indicator-icon { animation-duration: var(--peppy-motion-live-spin, 1600ms); }
 }
