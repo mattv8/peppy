@@ -99,18 +99,16 @@ elif [[ $bump == auto ]]; then
         base_version=$(semver_bump "$last_stable_version" patch)
         resolved_bump=none-patch
     else
-        IFS=. read -r old_major old_minor old_patch <<EOF
+        IFS=. read -r old_major old_minor _ <<EOF
 $last_stable_version
 EOF
-        IFS=. read -r new_major new_minor new_patch <<EOF
+        IFS=. read -r new_major new_minor _ <<EOF
 $base_version
 EOF
         if [[ $new_major != "$old_major" ]]; then
             resolved_bump=major
         elif [[ $new_minor != "$old_minor" ]]; then
             resolved_bump=minor
-        elif [[ $new_patch != "$old_patch" ]]; then
-            resolved_bump='patch'
         else
             resolved_bump='patch'
         fi
@@ -141,7 +139,6 @@ if [[ ! $base_version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] 
     release_die "version cannot be represented by Android/WiX" 5
 fi
 if ((10#$major > 209 || 10#$minor > 99 || 10#$patch > 99)) || { [[ $channel != stable ]] && ((10#$sequence > 998)); }; then release_die "version cannot be represented by Android/WiX" 5; fi
-if ((10#$major > 255)); then release_die "version cannot be represented by WiX" 5; fi
 android_version_code=$((10#$major * 10000000 + 10#$minor * 100000 + 10#$patch * 1000 + 10#$sequence))
 printf 'version=%s\ntag=%s%s\nbase_version=%s\nchannel=%s\nbump=%s\nlast_stable=%s\ncommits_since=%s\nhead_released=%s\nandroid_version_code=%s\nwix_version=%s.%s.%s.%s\n' "$version" "$prefix" "$version" "$base_version" "$channel" "$resolved_bump" "$last_stable" "$commits_since" "$head_released" "$android_version_code" "$major" "$minor" "$patch" "$sequence"
 if [[ $component == android ]]; then

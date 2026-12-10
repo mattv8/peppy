@@ -15,7 +15,6 @@ PROJECT_ROOT = ASSET_DIRECTORY.parents[2]
 SOURCE_FONT = PROJECT_ROOT / "packages/desktop-ui/src/fonts/DroidSans.ttf"
 SVG = ASSET_DIRECTORY / "background.svg"
 TIFF = ASSET_DIRECTORY / "background.tiff"
-PREVIEW = ASSET_DIRECTORY / "background-preview.png"
 FONT_SHA256 = "f51b88945f4c1b236f44b8d55a2d304316869127e95248c435c23f1e4142a7db"
 CONTENT_WIDTH = 700
 CONTENT_HEIGHT = 410

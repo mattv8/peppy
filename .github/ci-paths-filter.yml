@@ -145,7 +145,6 @@ unclassified:
   - '!crates/plugin-runtime/**'
   - '!crates/plugin-signature/**'
   - '!crates/browser-bindings/**'
-  - '!crates/plugin-browser/**'
   - '!crates/hosted-onboarding/**'
   - '!crates/tester-crypto/**'
   - '!services/server/**'

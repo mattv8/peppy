@@ -9,6 +9,50 @@ import struct
 import sys
 import zipfile
 from pathlib import Path
+from typing import Any
+
+
+ULEB128_CONTINUATION_BIT = 128
+ULEB128_PAYLOAD_MASK = 127
+ULEB128_SHIFT_STEP = 7
+ULEB128_MAX_BYTES = 5
+ULEB128_FINAL_SHIFT = 28
+ULEB128_FINAL_BYTE_MAX = 15
+
+JVM_CLASS_MAGIC = 0xCAFEBABE
+JVM_CLASS_VERSION_SIZE = 4
+JVM_CONSTANT_UTF8 = 1
+JVM_CONSTANT_CLASS = 7
+JVM_CONSTANT_LONG = 5
+JVM_CONSTANT_DOUBLE = 6
+# Fixed payload size in bytes for each constant-pool tag (JVMS 4.4); UTF8 is length-prefixed.
+JVM_CONSTANT_PAYLOAD_SIZES = {3: 4, 4: 4, 5: 8, 6: 8, 8: 2, 9: 4, 10: 4, 11: 4,
+                              12: 4, 15: 3, 16: 2, 17: 4, 18: 4, 19: 2, 20: 2}
+JVM_INTERFACE_INDEX_SIZE = 2
+JVM_FIELD_HEADER_SIZE = 6
+JVM_ACC_PRIVATE = 0x0002
+
+DEX_HEADER_SIZE = 112
+DEX_MAGIC_PATTERN = rb"dex\n0[0-9][0-9]\0"
+DEX_FILE_SIZE_OFFSET = 32
+DEX_ENDIAN_TAG = 0x12345678
+DEX_NO_INDEX = 0xFFFFFFFF
+DEX_STRING_IDS_OFFSET = 56
+DEX_TYPE_IDS_OFFSET = 64
+DEX_PROTO_IDS_OFFSET = 72
+DEX_METHOD_IDS_OFFSET = 88
+DEX_CLASS_DEFS_OFFSET = 96
+DEX_STRING_ID_SIZE = 4
+DEX_TYPE_ID_SIZE = 4
+DEX_PROTO_ID_SIZE = 12
+DEX_METHOD_ID_SIZE = 8
+DEX_CLASS_DEF_SIZE = 32
+DEX_TABLE_FORMATS = {
+    DEX_STRING_ID_SIZE: "I",
+    DEX_PROTO_ID_SIZE: "III",
+    DEX_METHOD_ID_SIZE: "HHI",
+    DEX_CLASS_DEF_SIZE: "IIIIIIII",
+}
 
 
 class MemberAccessError(ValueError):
@@ -43,12 +87,12 @@ class Reader:
 
     def uleb(self) -> int:
         result = 0
-        for shift in range(0, 35, 7):
+        for shift in range(0, ULEB128_MAX_BYTES * ULEB128_SHIFT_STEP, ULEB128_SHIFT_STEP):
             byte = self.u1()
-            if shift == 28 and byte > 15:
+            if shift == ULEB128_FINAL_SHIFT and byte > ULEB128_FINAL_BYTE_MAX:
                 raise MemberAccessError("invalid uleb128")
-            result |= (byte & 127) << shift
-            if not byte & 128:
+            result |= (byte & ULEB128_PAYLOAD_MASK) << shift
+            if not byte & ULEB128_CONTINUATION_BIT:
                 return result
         raise MemberAccessError("invalid uleb128")
 
@@ -64,32 +108,58 @@ def mutf8(data: bytes) -> str:
     return text.encode("utf-16", "surrogatepass").decode("utf-16")
 
 
-def class_file(data: bytes, expected: str) -> set[tuple[str, str]]:
-    r = Reader(data, ">")
-    if r.u4() != 0xCAFEBABE:
-        raise MemberAccessError("invalid class magic")
-    r.take(4)
-    count = r.u2()
-    pool = [None] * count
+def parse_constant_pool(r: Reader, count: int) -> list[str | int | None]:
+    pool: list[str | int | None] = [None] * count
     index = 1
-    sizes = {3: 4, 4: 4, 5: 8, 6: 8, 8: 2, 9: 4, 10: 4, 11: 4,
-             12: 4, 15: 3, 16: 2, 17: 4, 18: 4, 19: 2, 20: 2}
     while index < count:
         tag = r.u1()
-        if tag == 1:
+        if tag == JVM_CONSTANT_UTF8:
             pool[index] = mutf8(r.take(r.u2()))
-        elif tag == 7:
+        elif tag == JVM_CONSTANT_CLASS:
             pool[index] = r.u2()
-        elif tag in sizes:
-            r.take(sizes[tag])
-            if tag in (5, 6):
+        elif tag in JVM_CONSTANT_PAYLOAD_SIZES:
+            r.take(JVM_CONSTANT_PAYLOAD_SIZES[tag])
+            if tag in (JVM_CONSTANT_LONG, JVM_CONSTANT_DOUBLE):
                 index += 1
                 if index >= count:
                     raise MemberAccessError("invalid constant pool")
         else:
             raise MemberAccessError(f"unknown constant pool tag {tag}")
         index += 1
-    r.u2()
+    return pool
+
+
+def skip_attributes(r: Reader) -> None:
+    for _ in range(r.u2()):
+        r.u2()
+        r.take(r.u4())
+
+
+def skip_fields(r: Reader) -> None:
+    for _ in range(r.u2()):
+        r.take(JVM_FIELD_HEADER_SIZE)
+        skip_attributes(r)
+
+
+def parse_private_methods(r: Reader, pool: list[str | int | None]) -> set[tuple[str, str]]:
+    private: set[tuple[str, str]] = set()
+    for _ in range(r.u2()):
+        flags, method_name, descriptor = r.u2(), r.u2(), r.u2()
+        if not isinstance(pool[method_name], str) or not isinstance(pool[descriptor], str):
+            raise MemberAccessError("invalid method name or descriptor")
+        if flags & JVM_ACC_PRIVATE:
+            private.add((pool[method_name], pool[descriptor]))
+        skip_attributes(r)
+    return private
+
+
+def class_file(data: bytes, expected: str) -> set[tuple[str, str]]:
+    r = Reader(data, ">")
+    if r.u4() != JVM_CLASS_MAGIC:
+        raise MemberAccessError("invalid class magic")
+    r.take(JVM_CLASS_VERSION_SIZE)
+    pool = parse_constant_pool(r, r.u2())
+    r.u2()  # access_flags
     this_class = r.u2()
     super_class = r.u2()
     name = pool[pool[this_class]]
@@ -98,60 +168,42 @@ def class_file(data: bytes, expected: str) -> set[tuple[str, str]]:
     if super_class:
         if not isinstance(pool[pool[super_class]], str):
             raise MemberAccessError("invalid superclass")
-    r.take(r.u2() * 2)
-
-    def skip_attributes() -> None:
-        for _ in range(r.u2()):
-            r.u2()
-            r.take(r.u4())
-
-    for _ in range(r.u2()):
-        r.take(6)
-        skip_attributes()
-    private = set()
-    for _ in range(r.u2()):
-        flags, method_name, descriptor = r.u2(), r.u2(), r.u2()
-        if not isinstance(pool[method_name], str) or not isinstance(pool[descriptor], str):
-            raise MemberAccessError("invalid method name or descriptor")
-        if flags & 2:
-            private.add((pool[method_name], pool[descriptor]))
-        skip_attributes()
-    skip_attributes()
+    r.take(r.u2() * JVM_INTERFACE_INDEX_SIZE)
+    skip_fields(r)
+    private = parse_private_methods(r, pool)
+    skip_attributes(r)
     if r.pos != len(data):
         raise MemberAccessError("trailing class data")
     return private
 
 
-def dex_file(data: bytes) -> dict[str, set[tuple[str, str]]]:
-    r = Reader(data, "<")
-    if len(data) < 112 or not re.fullmatch(rb"dex\n0[0-9][0-9]\0", data[:8]):
+def check_dex_header(data: bytes) -> None:
+    if len(data) < DEX_HEADER_SIZE or not re.fullmatch(DEX_MAGIC_PATTERN, data[:8]):
         raise MemberAccessError("invalid or truncated dex header")
-    r.seek(32)
-    if r.u4() != len(data) or r.u4() != 112 or r.u4() != 0x12345678:
-        raise MemberAccessError("invalid dex size, header, or endian tag")
 
-    def table(offset: int, width: int) -> list[tuple[int, ...]]:
-        r.seek(offset)
-        size, start = r.u4(), r.u4()
-        if size and (start < 112 or start + size * width > len(data)):
-            raise MemberAccessError("dex table outside data")
-        fmt = {4: "I", 8: "HHI", 12: "III", 32: "IIIIIIII"}[width]
-        return list(struct.iter_unpack("<" + fmt, data[start:start + size * width]))
 
-    string_ids = table(56, 4)
-    type_ids = table(64, 4)
-    proto_ids = table(72, 12)
-    method_ids = table(88, 8)
-    class_defs = table(96, 32)
+def read_table(r: Reader, offset: int, width: int) -> list[tuple[int, ...]]:
+    r.seek(offset)
+    size, start = r.u4(), r.u4()
+    if size and (start < DEX_HEADER_SIZE or start + size * width > len(r.data)):
+        raise MemberAccessError("dex table outside data")
+    fmt = DEX_TABLE_FORMATS[width]
+    return list(struct.iter_unpack("<" + fmt, r.data[start:start + size * width]))
+
+
+def read_strings(r: Reader, string_ids: list[tuple[int, ...]]) -> list[str]:
     strings = []
     for (offset,) in string_ids:
         r.seek(offset)
         r.uleb()
-        end = data.find(b"\0", r.pos)
+        end = r.data.find(b"\0", r.pos)
         if end < 0:
             raise MemberAccessError("unterminated dex string")
-        strings.append(mutf8(data[r.pos:end]))
-    types = [strings[index] for (index,) in type_ids]
+        strings.append(mutf8(r.data[r.pos:end]))
+    return strings
+
+
+def read_protos(r: Reader, types: list[str], proto_ids: list[tuple[int, ...]]) -> list[str]:
     protos = []
     for _, return_type, params in proto_ids:
         parameters = []
@@ -160,35 +212,59 @@ def dex_file(data: bytes) -> dict[str, set[tuple[str, str]]]:
             count = r.u4()
             parameters = [types[r.u2()] for _ in range(count)]
         protos.append("(" + "".join(parameters) + ")" + types[return_type])
+    return protos
+
+
+def parse_virtual_methods(r: Reader, class_data: int, descriptor: str,
+                          methods: list[tuple[str, str, str]]) -> set[tuple[str, str]]:
+    virtual: set[tuple[str, str]] = set()
+    if not class_data:
+        return virtual
+    r.seek(class_data)
+    static_fields, instance_fields, direct_methods, virtual_methods = (
+        r.uleb(), r.uleb(), r.uleb(), r.uleb())
+    for _ in range(static_fields + instance_fields):
+        r.uleb()
+        r.uleb()
+    for count, is_virtual in ((direct_methods, False), (virtual_methods, True)):
+        index = 0
+        for _ in range(count):
+            index += r.uleb()
+            r.uleb()
+            r.uleb()
+            owner, method, proto = methods[index]
+            if owner != descriptor:
+                raise MemberAccessError("dex method belongs to another class")
+            if is_virtual:
+                virtual.add((method, proto))
+    return virtual
+
+
+def dex_file(data: bytes) -> dict[str, set[tuple[str, str]]]:
+    r = Reader(data, "<")
+    check_dex_header(data)
+    r.seek(DEX_FILE_SIZE_OFFSET)
+    if r.u4() != len(data) or r.u4() != DEX_HEADER_SIZE or r.u4() != DEX_ENDIAN_TAG:
+        raise MemberAccessError("invalid dex size, header, or endian tag")
+    string_ids = read_table(r, DEX_STRING_IDS_OFFSET, DEX_STRING_ID_SIZE)
+    type_ids = read_table(r, DEX_TYPE_IDS_OFFSET, DEX_TYPE_ID_SIZE)
+    proto_ids = read_table(r, DEX_PROTO_IDS_OFFSET, DEX_PROTO_ID_SIZE)
+    method_ids = read_table(r, DEX_METHOD_IDS_OFFSET, DEX_METHOD_ID_SIZE)
+    class_defs = read_table(r, DEX_CLASS_DEFS_OFFSET, DEX_CLASS_DEF_SIZE)
+    strings = read_strings(r, string_ids)
+    types = [strings[index] for (index,) in type_ids]
+    protos = read_protos(r, types, proto_ids)
     methods = [(types[owner], strings[name], protos[proto])
                for owner, proto, name in method_ids]
-    result = {}
+    result: dict[str, set[tuple[str, str]]] = {}
     for cls, _, superclass, _, _, _, class_data, _ in class_defs:
         descriptor = types[cls]
         if not descriptor.startswith("L") or not descriptor.endswith(";"):
             raise MemberAccessError("invalid class descriptor")
-        if superclass != 0xFFFFFFFF and superclass >= len(types):
+        if superclass != DEX_NO_INDEX and superclass >= len(types):
             raise MemberAccessError("invalid superclass index")
         name = descriptor[1:-1]
-        virtual = set()
-        if class_data:
-            r.seek(class_data)
-            static_fields, instance_fields, direct_methods, virtual_methods = (
-                r.uleb(), r.uleb(), r.uleb(), r.uleb())
-            for _ in range(static_fields + instance_fields):
-                r.uleb()
-                r.uleb()
-            for count, is_virtual in ((direct_methods, False), (virtual_methods, True)):
-                index = 0
-                for _ in range(count):
-                    index += r.uleb()
-                    r.uleb()
-                    r.uleb()
-                    owner, method, proto = methods[index]
-                    if owner != descriptor:
-                        raise MemberAccessError("dex method belongs to another class")
-                    if is_virtual:
-                        virtual.add((method, proto))
+        virtual = parse_virtual_methods(r, class_data, descriptor, methods)
         if name in result:
             raise MemberAccessError(f"duplicate dex class {name}")
         result[name] = virtual
@@ -218,9 +294,9 @@ def read_dex(paths: list[Path]) -> dict[str, set[tuple[str, str]]]:
     return classes
 
 
-def input_classes(paths: list[Path], dex_names: set[str]) -> tuple[set[str], dict]:
+def input_classes(paths: list[Path], dex_names: set[str]) -> tuple[set[str], dict[str, Any]]:
     names = set()
-    parsed = {}
+    parsed: dict[str, Any] = {}
 
     def process(name: str, load) -> None:
         if not name.endswith(".class") or name.startswith("META-INF/versions/"):

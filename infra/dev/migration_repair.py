@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Safely reconcile the local development database before starting it."""
 
+from __future__ import annotations
+
 import argparse
 import contextlib
 import fcntl
@@ -14,7 +16,7 @@ import tempfile
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator, Optional, Sequence
+from typing import Iterator, Sequence
 
 
 ADVISORY_MULTIPLIER = 0x3D32AD9E
@@ -38,7 +40,7 @@ class MigrationFile:
     version: int
     name: str
     up: bytes
-    down: Optional[bytes]
+    down: bytes | None
     provenance: str
 
     @property
@@ -59,7 +61,7 @@ def plan_repair(applied: Sequence[AppliedMigration], target: Sequence[MigrationF
     return RepairPlan(tuple(find_exact_candidate(entry, candidates) for entry in required))
 
 
-def first_mismatched_version(applied: Sequence[AppliedMigration], target: Sequence[MigrationFile]) -> Optional[int]:
+def first_mismatched_version(applied: Sequence[AppliedMigration], target: Sequence[MigrationFile]) -> int | None:
     applied_by_version = checked_history(applied)
     target_by_version = {migration.version: migration for migration in target}
     if len(target_by_version) != len(target):
@@ -143,7 +145,7 @@ def branch_migrations(root: Path, branch: str) -> list[MigrationFile]:
     return entries
 
 
-def git_file(root: Path, revision: str, path: str) -> Optional[bytes]:
+def git_file(root: Path, revision: str, path: str) -> bytes | None:
     result = subprocess.run(["git", "-C", str(root), "show", f"{revision}:{path}"], capture_output=True)
     return result.stdout if result.returncode == 0 else None
 
@@ -301,7 +303,7 @@ def advisory_key(database_name: str) -> int:
     return ADVISORY_MULTIPLIER * (zlib.crc32(database_name.encode()) & 0xFFFFFFFF)
 
 
-def backup_database(root: Path) -> Optional[Path]:
+def backup_database(root: Path) -> Path | None:
     directory = root / ".opencode/dev/db-backups"
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     directory.chmod(0o700)
@@ -336,7 +338,7 @@ def restore_command(root: Path, backup: Path) -> str:
     return f"{shlex.join(command)} < {shlex.quote(str(backup))}"
 
 
-def repair(root: Path, plan: RepairPlan, applied: Sequence[AppliedMigration], database_name: str) -> Optional[Path]:
+def repair(root: Path, plan: RepairPlan, applied: Sequence[AppliedMigration], database_name: str) -> Path | None:
     if not plan.reversions:
         return None
     for migration in plan.reversions:

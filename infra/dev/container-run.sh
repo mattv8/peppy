@@ -6,18 +6,23 @@ usage() {
   exit 64
 }
 
-sync_source() {
-  local source_root=${PEPPY_SOURCE_ROOT:-/source}
+require_writable_caches() {
   local workspace=${PEPPY_WORKSPACE:-/workspace}
-  test -d "$source_root" || { echo "$source_root read-only mount is required" >&2; exit 73; }
-  test -f "$source_root/infra/dev/source-excludes.txt" || { echo "source exclusion list is required" >&2; exit 73; }
-  mkdir -p "$workspace/target"
   for path in "$workspace" "$workspace/target" "$CARGO_HOME" "$PNPM_HOME" "$COREPACK_HOME"; do
     if [[ ! -w "$path" ]]; then
       echo "development cache $path is not writable by uid $(id -u); remove only the matching peppy-dev cache volumes or rebuild with your current DEV_UID/DEV_GID" >&2
       exit 73
     fi
   done
+}
+
+sync_source() {
+  local source_root=${PEPPY_SOURCE_ROOT:-/source}
+  local workspace=${PEPPY_WORKSPACE:-/workspace}
+  test -d "$source_root" || { echo "$source_root read-only mount is required" >&2; exit 73; }
+  test -f "$source_root/infra/dev/source-excludes.txt" || { echo "source exclusion list is required" >&2; exit 73; }
+  mkdir -p "$workspace/target"
+  require_writable_caches
   find "$workspace" -mindepth 1 -maxdepth 1 ! -name target ! -name node_modules -exec rm -rf {} +
   (cd "$source_root" && tar -X infra/dev/source-excludes.txt -cf - .) | (cd "$workspace" && tar -xmf -)
   if [[ -f "$source_root/.env.example" ]]; then cp "$source_root/.env.example" "$workspace/.env.example"; fi
@@ -30,12 +35,7 @@ run_with_workspace_lock() {
     exit 64
   fi
   mkdir -p "$workspace/target"
-  for path in "$workspace" "$workspace/target" "$CARGO_HOME" "$PNPM_HOME" "$COREPACK_HOME"; do
-    if [[ ! -w "$path" ]]; then
-      echo "development cache $path is not writable by uid $(id -u); remove only the matching peppy-dev cache volumes or rebuild with your current DEV_UID/DEV_GID" >&2
-      exit 73
-    fi
-  done
+  require_writable_caches
   exec 9>"$workspace/target/.peppy-run.lock"
   if ! flock -w "$lock_timeout" 9; then
     echo "timed out after ${lock_timeout}s waiting for the persistent development workspace; wait for the existing run to finish" >&2
