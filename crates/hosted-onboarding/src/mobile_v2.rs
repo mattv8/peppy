@@ -717,11 +717,7 @@ mod tests {
     }
     #[test]
     fn invalid_and_wrong_version_input_is_recoverable_welcome() {
-        for input in [
-            "{}",
-            "x",
-            &"x".repeat(super::super::MAX_SNAPSHOT_BYTES + 1),
-        ] {
+        for input in ["{}", "x", &"x".repeat(super::super::MAX_SNAPSHOT_BYTES + 1)] {
             let output = resume(input);
             assert_eq!(field(&output, "screen"), "welcome");
             assert_eq!(field(&output, "rejected"), true);

@@ -544,7 +544,10 @@ mod tests {
             None,
         );
         let contradictory_notice = notice(&contradictory);
-        assert_eq!(contradictory_notice.kind, AccountNoticeKind::ReadOnlyPastDue);
+        assert_eq!(
+            contradictory_notice.kind,
+            AccountNoticeKind::ReadOnlyPastDue
+        );
         assert_eq!(contradictory_notice.severity, NoticeSeverity::Error);
         let deadline = NOW + 5 * SECONDS_PER_DAY;
         let response = response(
