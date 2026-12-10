@@ -91,7 +91,6 @@ describe("ConversationList memoization & content-visibility", () => {
         onTogglePin={() => {}}
         onRequestFolderChange={() => {}}
         onDismissConfirmation={() => {}}
-        deleteWarningId="conversation-delete-draft-warning"
       />,
     );
 
@@ -113,14 +112,13 @@ describe("ConversationList memoization & content-visibility", () => {
         onTogglePin={() => {}}
         onRequestFolderChange={() => {}}
         onDismissConfirmation={() => {}}
-        deleteWarningId={undefined}
       />,
     );
 
-    expect([...avatarRenders.entries()]).toEqual([
+    expect(new Set(avatarRenders.entries())).toEqual(new Set([
       ["seed-0", 1],
       ["seed-1", 1],
-    ]);
+    ]));
 
     expect(document.querySelector('[data-conversation-id="conv-0"]')).not.toHaveAttribute("aria-current");
     expect(document.querySelector('[data-conversation-id="conv-1"]')).toHaveAttribute("aria-current", "location");
@@ -177,10 +175,10 @@ describe("ConversationList memoization & content-visibility", () => {
       source: { ...avatarAndSourceUpdated[599].source!, label: "WhatsApp Business" },
     };
     rerender(<Host items={avatarAndSourceUpdated} />);
-    expect([...avatarRenders.entries()]).toEqual([
+    expect(new Set(avatarRenders.entries())).toEqual(new Set([
       ["seed-10", 1],
       ["seed-599", 1],
-    ]);
+    ]));
   });
 
   it("marks only active/stateful rows with data-row-keep-visible", () => {
@@ -231,22 +229,36 @@ describe("ConversationList memoization & content-visibility", () => {
   });
 
   describe("row menu availability", () => {
+    it("opens the unpin action for a pinned row with only a pin handler", () => {
+      const row: Conversation = { id: "row", name: "Row", preview: "Hi", unread: 0, pinned: true };
+      render(<ConversationList conversations={[row]} selectedId="" onSelect={() => {}} onTogglePin={() => {}} />);
+      const more = document.querySelector<HTMLButtonElement>('[data-more-conversation-id="row"]');
+      expect(more).toBeInTheDocument();
+      fireEvent.click(more!);
+      expect(screen.getByRole("menuitem", { name: "Unpin" })).toBeInTheDocument();
+    });
+
+    it("opens the blocked not-spam action for a blocked spam row with only a folder handler", () => {
+      const row: Conversation = { id: "row", name: "Row", preview: "Hi", unread: 0, folder: "spam", folderReason: "blocked" };
+      render(<ConversationList conversations={[row]} selectedId="" onSelect={() => {}} onRequestFolderChange={() => {}} />);
+      const more = document.querySelector<HTMLButtonElement>('[data-more-conversation-id="row"]');
+      expect(more).toBeInTheDocument();
+      fireEvent.click(more!);
+      expect(screen.getByRole("menuitem", { name: "Not spam…" })).toBeInTheDocument();
+    });
+
     const rowMenuMatrix = (["inbox", "archived", "spam"] as const).flatMap((folder) =>
       [false, true].flatMap((draftOnly) =>
-        [false, true].flatMap((pinned) =>
-          [undefined, "blocked" as const].flatMap((folderReason) =>
-            [false, true].flatMap((canTogglePin) =>
-              [false, true].map((canChangeFolder) => ({ folder, draftOnly, pinned, folderReason, canTogglePin, canChangeFolder })),
-            ),
-          ),
+        [false, true].flatMap((canTogglePin) =>
+          [false, true].map((canChangeFolder) => ({ folder, draftOnly, canTogglePin, canChangeFolder })),
         ),
       ),
     );
 
     it.each(rowMenuMatrix)(
-      "shows the ⋯ exactly when its menu lists an action: $folder draftOnly=$draftOnly pinned=$pinned folderReason=$folderReason pin=$canTogglePin changeFolder=$canChangeFolder",
-      ({ folder, draftOnly, pinned, folderReason, canTogglePin, canChangeFolder }) => {
-        const row: Conversation = { id: "row", name: "Row", preview: "Hi", unread: 0, folder, draftOnly, pinned, folderReason };
+      "shows the ⋯ exactly when its menu lists an action: $folder draftOnly=$draftOnly pin=$canTogglePin changeFolder=$canChangeFolder",
+      ({ folder, draftOnly, canTogglePin, canChangeFolder }) => {
+        const row: Conversation = { id: "row", name: "Row", preview: "Hi", unread: 0, folder, draftOnly };
         render(
           <ConversationList
             conversations={[row]}

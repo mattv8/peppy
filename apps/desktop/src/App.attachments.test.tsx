@@ -208,6 +208,7 @@ describe("composer pasted attachments", () => {
     expect(await screen.findByText("scope-photo.png")).toBeInTheDocument();
     const incoming: Draft = {
       ...draft, revision: "2",
+      attachments: [{ ...draft.attachments![0], name: "replacement-photo.png" }],
       sync: { state: "synced", expiresAt: null, conflicts: [{ branchId: "other", text: "other", recipientIds: [], attachmentIds: [] }], notice: null, sendRequiresConnection: false },
     };
     vi.mocked(bridge.load_state).mockResolvedValueOnce({
@@ -215,8 +216,9 @@ describe("composer pasted attachments", () => {
       sessionScopeId: "new-scope", draft: incoming,
     });
     await act(async () => stateListener?.());
-    expect(await screen.findByText("scope-photo.png")).toBeInTheDocument();
     await screen.findByRole("button", { name: "Review" });
+    expect(screen.getByText("replacement-photo.png")).toBeInTheDocument();
+    expect(screen.queryByText("scope-photo.png")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
   });
 
@@ -245,6 +247,8 @@ describe("composer pasted attachments", () => {
     expect(textarea).not.toHaveAttribute("readonly");
     expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
     await act(async () => resolution.resolve({ ...conflicted, sync: { ...conflicted.sync!, conflicts: [] } }));
+    expect(screen.getByLabelText("Message")).toHaveValue("new account draft");
+    expect(screen.queryByDisplayValue("old draft")).not.toBeInTheDocument();
   });
 
   it("renders and persists the attachment preview setting", async () => {

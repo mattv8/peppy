@@ -52,12 +52,12 @@ describe("createPreviewHydrator", () => {
     const hydrate = vi.fn().mockReturnValueOnce(old.promise).mockReturnValueOnce(fresh.promise);
     const hydrator = createPreviewHydrator(hydrate, 1);
     const controller = new AbortController();
-    hydrator("message-1", "image-1", controller.signal);
+    const abandoned = hydrator("message-1", "image-1", controller.signal);
     controller.abort();
     const next = hydrator("message-1", "image-1");
     expect(hydrate).toHaveBeenCalledTimes(1);
     old.resolve(nativeOriginal({ originalUrl: "blob:old" }));
-    await flush();
+    await abandoned;
     expect(hydrate).toHaveBeenCalledTimes(2);
     fresh.resolve(nativeOriginal({ originalUrl: "blob:new" }));
     expect(await next).toEqual({ status: "settled", view: nativeOriginal({ originalUrl: "blob:new" }) });
@@ -79,9 +79,8 @@ describe("createPreviewHydrator", () => {
     expect(hydrate).toHaveBeenCalledTimes(1);
     running.resolve(nativeOriginal());
     expect(await first).toEqual(await second);
-    expect(await third).toEqual(await second);
-    await flush();
     expect(hydrate).toHaveBeenCalledTimes(1);
+    expect(await third).toEqual(await second);
   });
   it("deduplicates in-flight requests for one message's attachment", async () => {
     const gate = deferred<AttachmentView>();

@@ -202,7 +202,7 @@ describe("bridge subscriptions", () => {
     expect(eventMock.stop).toHaveBeenCalledOnce();
   });
 
-  it("forwards conversationOnly and metadataOnly options through tauriBridge.load_state and supports conversationOnly in fixtureBridge", async () => {
+  it("forwards conversationOnly and metadataOnly options through tauriBridge.load_state", async () => {
     invokeMock.mockResolvedValueOnce({});
     await tauriBridge.load_state("conv-aurora", "message-aurora-1", { conversationOnly: true, metadataOnly: true });
     expect(invokeMock).toHaveBeenCalledWith("load_state", {
@@ -211,7 +211,9 @@ describe("bridge subscriptions", () => {
       metadataOnly: true,
       conversationOnly: true,
     });
+  });
 
+  it("scopes fixtureBridge reads to the requested conversation", async () => {
     const scoped = await fixtureBridge.load_state("conv-river", undefined, { conversationOnly: true });
     expect(scoped.activeConversationId).toBe("conv-river");
     expect(scoped.conversations.map((item) => item.id)).toEqual(["conv-river"]);

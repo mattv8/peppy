@@ -83,13 +83,12 @@ const makeConversation = (
 describe("App conversation switching performance & caching", () => {
   let baseSnapshot: DesktopSnapshot;
   let stateListener: (() => void) | undefined;
+  let hydratePreviewDescriptor: PropertyDescriptor | undefined;
 
   beforeEach(async () => {
     vi.restoreAllMocks();
-    Object.defineProperty(document, "visibilityState", {
-      configurable: true,
-      value: "visible",
-    });
+    hydratePreviewDescriptor = Object.getOwnPropertyDescriptor(bridge, "hydrate_media_preview");
+    vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
     const raw = structuredClone(await fixtureBridge.load_state());
     const convA = makeConversation(
       "conv-a",
@@ -165,6 +164,8 @@ describe("App conversation switching performance & caching", () => {
     localStorage.clear();
     window.history.replaceState({}, "", "/");
     vi.restoreAllMocks();
+    if (hydratePreviewDescriptor) Object.defineProperty(bridge, "hydrate_media_preview", hydratePreviewDescriptor);
+    else Reflect.deleteProperty(bridge, "hydrate_media_preview");
     vi.unstubAllGlobals();
   });
 
@@ -245,11 +246,20 @@ describe("App conversation switching performance & caching", () => {
     expect(merged.conversations[0].messages.map((message) => message.id)).toEqual(["msg-a-2", "msg-a-3"]);
   });
 
-  it("indexes previous messages only once for an anchored merge", () => {
+  it("reads message keys within a linear bound for an anchored merge", () => {
     const previous = buildFullSnapshot();
-    const index = vi.spyOn(previous.conversations[0].messages, "map");
-    mergeConversationOnlySnapshot(previous, buildScopedPartial("conv-a", "msg-a-1"), "msg-a-1", "conv-a");
-    expect(index).toHaveBeenCalledTimes(1);
+    let keyReads = 0;
+    previous.conversations[0].messages = Array.from({ length: 100 }, (_, i) => {
+      const message = makeMessage(`msg-${i}`, `Message ${i}`);
+      return { ...message, get id() { keyReads++; return message.id; } };
+    });
+    const partial = buildScopedPartial("conv-a");
+    partial.conversations[0].messages = Array.from({ length: 100 }, (_, i) => {
+      const message = makeMessage(`msg-${i}`, `Message ${i}`);
+      return { ...message, get id() { keyReads++; return message.id; } };
+    });
+    mergeConversationOnlySnapshot(previous, partial, "msg-0", "conv-a");
+    expect(keyReads).toBeLessThanOrEqual(4 * previous.conversations[0].messages.length);
   });
 
   it.each([false, true])("drops inactive windows from the partial merge (multiple rows: %s)", (multiple) => {
@@ -600,7 +610,6 @@ describe("App conversation switching performance & caching", () => {
   it("uses conversationOnly partial merge on uncached switch, renders cached revisits in 0 ms without aria-busy, and purges on lock", async () => {
     const switchToB = deferred<DesktopSnapshot>();
     const revalidateA = deferred<DesktopSnapshot>();
-    const postLockLoadA = deferred<DesktopSnapshot>();
     let lockedMode = false;
 
     vi.spyOn(bridge, "load_state").mockImplementation(async (conversationId, historyFromMessageId, options) => {
@@ -616,9 +625,6 @@ describe("App conversation switching performance & caching", () => {
       if (options?.conversationOnly) {
         if (conversationId === "conv-b") return switchToB.promise;
         if (conversationId === "conv-a") return revalidateA.promise;
-      }
-      if (conversationId === "conv-a" && postLockLoadA) {
-        // Initial load vs post-unlock load
       }
       return buildFullSnapshot(conversationId ?? "conv-a");
     });
@@ -697,7 +703,6 @@ describe("App conversation switching performance & caching", () => {
       postUnlockSwitchB.resolve(buildScopedPartial("conv-b"));
     });
     await messageLog().findByText("Hello from Bob");
-    void postLockLoadA;
   });
 
   it("caches hydrated media previews across MessageList remounts in 0 ms and purges them on app lock", async () => {
@@ -732,7 +737,7 @@ describe("App conversation switching performance & caching", () => {
         },
       },
     }));
-    (bridge as DesktopSnapshot & typeof bridge).hydrate_media_preview = hydratePreview;
+    bridge.hydrate_media_preview = hydratePreview;
     vi.spyOn(bridge, "load_state").mockImplementation(async (conversationId, anchor, options) => {
       if (options?.conversationOnly && conversationId) return buildScopedPartial(conversationId, anchor);
       return buildFullSnapshot(conversationId ?? "conv-a");
@@ -813,14 +818,17 @@ describe("App conversation switching performance & caching", () => {
     await screen.findByText("First message from Alice");
 
     // Start a slow background full refresh for Conv A
+    const callsBeforeRefresh = vi.mocked(bridge.load_state).mock.calls.length;
     vi.mocked(bridge.load_state).mockImplementationOnce(async () => slowBackgroundA.promise);
     await act(async () => {
       stateListener?.();
     });
+    expect(bridge.load_state).toHaveBeenCalledTimes(callsBeforeRefresh + 1);
     expect(bridge.load_state).toHaveBeenLastCalledWith("conv-a", "msg-a-1");
 
     // Click Conv B while slowBackgroundA is STILL pending: must fire immediately!
     fireEvent.click(screen.getByRole("button", { name: /^Bob Baker/ }));
+    expect(bridge.load_state).toHaveBeenCalledTimes(callsBeforeRefresh + 2);
     expect(bridge.load_state).toHaveBeenLastCalledWith("conv-b", undefined, { conversationOnly: true });
 
     await act(async () => {
@@ -882,10 +890,7 @@ describe("App conversation switching performance & caching", () => {
     await screen.findByText("First message from Alice");
     const callsAfterMount = vi.mocked(bridge.load_state).mock.calls.length;
 
-    Object.defineProperty(document, "visibilityState", {
-      configurable: true,
-      value: "hidden",
-    });
+    vi.mocked(vi.spyOn(document, "visibilityState", "get")).mockReturnValue("hidden");
 
     await act(async () => {
       stateListener?.();
@@ -894,10 +899,7 @@ describe("App conversation switching performance & caching", () => {
     });
     expect(bridge.load_state).toHaveBeenCalledTimes(callsAfterMount);
 
-    Object.defineProperty(document, "visibilityState", {
-      configurable: true,
-      value: "visible",
-    });
+    vi.mocked(vi.spyOn(document, "visibilityState", "get")).mockReturnValue("visible");
     await act(async () => {
       document.dispatchEvent(new Event("visibilitychange"));
     });
@@ -1104,6 +1106,8 @@ describe("App conversation switching performance & caching", () => {
 
   it("clears data-revalidating when a concurrent peppy://state refresh or not-found fallback supersedes revalidation", async () => {
     const revalidateA = deferred<DesktopSnapshot>();
+    const revalidateB = deferred<DesktopSnapshot>();
+    const fallbackB = deferred<DesktopSnapshot>();
     let failCachedBWithNotFound = false;
 
     vi.spyOn(bridge, "load_state").mockImplementation(async (conversationId, anchor, options) => {
@@ -1111,8 +1115,9 @@ describe("App conversation switching performance & caching", () => {
         return revalidateA.promise;
       }
       if (options?.conversationOnly && conversationId === "conv-b" && failCachedBWithNotFound) {
-        throw { code: "not-found", message: "Conversation missing in scoped read" };
+        return revalidateB.promise;
       }
+      if (!options?.conversationOnly && conversationId === "conv-b" && failCachedBWithNotFound) return fallbackB.promise;
       if (options?.conversationOnly && conversationId) {
         return buildScopedPartial(conversationId, anchor);
       }
@@ -1144,8 +1149,14 @@ describe("App conversation switching performance & caching", () => {
     // 2. Switch to cached Conv B when conversationOnly rejects with not-found -> fallback full refresh must also clear data-revalidating
     failCachedBWithNotFound = true;
     fireEvent.click(screen.getByRole("button", { name: /^Bob Baker/ }));
+    expect(document.getElementById("message-list")).toHaveAttribute("data-revalidating", "true");
+    await act(async () => revalidateB.reject({ code: "not-found", message: "Conversation missing in scoped read" }));
     await waitFor(() => expect(bridge.load_state).toHaveBeenCalledWith("conv-b"));
     await waitFor(() => expect(document.getElementById("message-list")).not.toHaveAttribute("data-revalidating"));
+    const fallback = buildFullSnapshot("conv-b");
+    fallback.conversations[1].messages.push(makeMessage("fallback-only", "Fallback-only message"));
+    await act(async () => fallbackB.resolve(fallback));
+    await waitForMessageInList("Fallback-only message");
   });
 
   it("preserves active conversation hasOlderMessages when an out-of-order explicit refresh settles for another conversation", async () => {

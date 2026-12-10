@@ -1685,6 +1685,9 @@ describe("lazy conversation history", () => {
     });
     fireEvent.click(result);
     fireEvent.click(await screen.findByRole("button", { name: "Load newer messages" }));
+    await waitFor(() => expect(bridge.load_message_window).toHaveBeenCalledWith({
+      direction: "newer", conversationId: conversation.id, messageId: target.id,
+    }));
     const replacement = host.load(conversation.id);
     replacement.sessionScopeId = "replacement-scope";
     replacement.conversations = replacement.conversations.map(item => item.id === conversation.id ? { ...item, messages: [] } : item);
@@ -1692,6 +1695,8 @@ describe("lazy conversation history", () => {
     await act(async () => hint?.());
     await waitFor(() => expect(bridge.load_state).toHaveBeenLastCalledWith(conversation.id));
     await act(async () => newer.resolve({ conversationId: conversation.id, messages: [{ ...target, id: "old-newer", body: "Old newer page" }], hasOlder: true, hasNewer: false }));
+    expect(screen.queryByText("Old newer page")).not.toBeInTheDocument();
+    expect(screen.queryByText(target.body)).not.toBeInTheDocument();
     await act(async () => latest.reject(new Error("offline")));
     expect(screen.queryByText("Old newer page")).not.toBeInTheDocument();
     expect(screen.queryByText(target.body)).not.toBeInTheDocument();
@@ -3693,28 +3698,6 @@ describe("floating conversation actions", () => {
 });
 
 describe("conversation selection", () => {
-  it("dispatches an explicit selection load immediately without queueing behind an in-flight state refresh", async () => {
-    const inFlight = deferred<DesktopSnapshot>();
-    const selectedLoad = deferred<DesktopSnapshot>();
-    render(<App />);
-    await screen.findByText("Hello from Aurora");
-    const callsBeforeRefresh = vi.mocked(bridge.load_state).mock.calls.length;
-    vi.mocked(bridge.load_state)
-      .mockReturnValueOnce(inFlight.promise)
-      .mockReturnValueOnce(selectedLoad.promise);
-
-    await act(async () => hint?.());
-    await waitFor(() => expect(bridge.load_state).toHaveBeenCalledTimes(callsBeforeRefresh + 1));
-    fireEvent.click(screen.getByRole("button", { name: /^River/ }));
-    expect(bridge.load_state).toHaveBeenCalledTimes(callsBeforeRefresh + 2);
-    expect(bridge.load_state).toHaveBeenLastCalledWith("river", undefined, { conversationOnly: true });
-
-    await act(async () => selectedLoad.resolve(host.load("river")));
-    await screen.findByText("Hello from River");
-    await act(async () => inFlight.resolve(host.load("aurora")));
-    expect(screen.getByText("Hello from River")).toBeInTheDocument();
-  });
-
   it("loads the selected conversation's messages and stored draft from the host", async () => {
     host.drafts.set("river", {
       id: "draft-river",

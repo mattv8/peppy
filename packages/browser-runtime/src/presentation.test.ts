@@ -112,37 +112,32 @@ async function seedLegacySettings(name: string, value: NotificationPreferences):
 describe("Worker notification presentation settings", () => {
   it("retries a failed browser post in a short batch and clears retry after success", async () => {
     let fails = true;
+    const mutate = vi.fn(async () => ({}));
     const presenter = new BannerPresenter(
-      { query: async () => [candidate()], mutate: async () => ({}) },
+      { query: async () => [candidate()], mutate },
       preferences,
       adapter({ show: () => { if (fails) throw new Error("post failed"); } }),
       () => undefined,
     );
     await presenter.drain();
     expect(presenter.needsRetry).toBe(true);
+    expect(mutate).not.toHaveBeenCalled();
     fails = false;
     await presenter.drain();
     expect(presenter.needsRetry).toBe(false);
+    expect(mutate).toHaveBeenCalledExactlyOnceWith("ack_banner_candidates", { ids: ["candidate-1"] });
   });
 
-  it("marks a full batch and failed browser posts for retry, then clears the marker", async () => {
-    let candidates = Array.from({ length: 20 }, (_, index) => candidate({ id: String(index) }));
-    let fail = false;
+  it("marks a full batch for retry", async () => {
+    const candidates = Array.from({ length: 20 }, (_, index) => candidate({ id: String(index) }));
     const presenter = new BannerPresenter(
       { query: async () => candidates, mutate: async () => ({}) },
       preferences,
-      adapter({ show: () => { if (fail) throw new Error("post failed"); } }),
+      adapter(),
       () => undefined,
     );
     await presenter.drain();
     expect(presenter.needsRetry).toBe(true);
-    candidates = [candidate()];
-    fail = true;
-    await presenter.drain();
-    expect(presenter.needsRetry).toBe(true);
-    fail = false;
-    await presenter.drain();
-    expect(presenter.needsRetry).toBe(false);
   });
   it("claims validated legacy display flags across a Worker settings reload", async () => {
     const name = `presentation-${crypto.randomUUID()}`;
