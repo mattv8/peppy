@@ -54,6 +54,15 @@ class NotificationExtractionTest {
         assertEquals("x", NotificationExtraction.utf8Truncate("x\uD800", 10))
     }
 
+    @Test fun utf8TruncationRespectsCodePointBoundariesAndSkipsLoneSurrogates() {
+        val value = "A\u0080\u0800😀Z"
+        val expected = listOf("", "A", "A", "A\u0080", "A\u0080", "A\u0080", "A\u0080\u0800",
+            "A\u0080\u0800", "A\u0080\u0800", "A\u0080\u0800", "A\u0080\u0800😀", value)
+        expected.forEachIndexed { limit, result -> assertEquals(result, NotificationExtraction.utf8Truncate(value, limit)) }
+        assertEquals("AB😀C", NotificationExtraction.utf8Truncate("A\uD800B\uDC00😀C\uD800", 20))
+        assertEquals("", NotificationExtraction.utf8Truncate("😀", 3))
+    }
+
     @Test fun excludesOngoingGroupSummaryAndEmptyNotifications() {
         assertNull(NotificationExtraction.extract(context, sbn(Notification.Builder(context, "test").setOngoing(true).setContentText("x").build())))
         assertNull(NotificationExtraction.extract(context, sbn(Notification.Builder(context, "test").setGroupSummary(true).setContentText("x").build())))

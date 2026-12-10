@@ -23,10 +23,10 @@ internal object NotificationAppMetadata {
     }
 
     fun resolve(packageManager: PackageManager, packageName: String): ResolvedNotificationAppMetadata? = try {
-        val applicationInfo = packageManager.getApplicationInfo(packageName, 0)
+        val packageInfo = runCatching { packageManager.getPackageInfo(packageName, 0) }.getOrNull()
+        val applicationInfo = packageInfo?.applicationInfo ?: packageManager.getApplicationInfo(packageName, 0)
         val label = displayLabel(packageManager, applicationInfo, packageName)
-        val icon = runCatching { PackageInfoCompat.getLongVersionCode(packageManager.getPackageInfo(packageName, 0)) }
-            .getOrNull()
+        val icon = packageInfo?.let { runCatching { PackageInfoCompat.getLongVersionCode(it) }.getOrNull() }
             ?.let { versionCode ->
                 cachedIcon(packageName, versionCode) {
                     runCatching { packageManager.getApplicationIcon(packageName) }

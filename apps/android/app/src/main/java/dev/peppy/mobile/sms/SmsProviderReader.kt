@@ -56,7 +56,7 @@ class SmsProviderReader(context: Context) {
             query(SMS, arrayOf("_id"), null, null, "_id DESC LIMIT 1") { cursor ->
                 if (cursor.moveToFirst()) {
                     rows = 1
-                    cursor.long("_id") ?: 0L
+                    cursor.longAt(cursor.getColumnIndex("_id")) ?: 0L
                 } else 0L
             }
         }
@@ -69,11 +69,12 @@ class SmsProviderReader(context: Context) {
         var through = afterId
         diagnosedQuery(rows = { records.size.toLong() }) {
             query(SMS, COLUMNS, "_id > ?", arrayOf(afterId.toString()), "_id ASC LIMIT $capped") { cursor ->
+                val columns = SmsColumns(cursor)
                 while (cursor.moveToNext() && records.size < capped) {
-                    val id = cursor.long("_id") ?: throw SmsProviderException("provider row has no id")
+                    val id = cursor.longAt(columns.id) ?: throw SmsProviderException("provider row has no id")
                     if (id <= afterId) continue
                     through = id
-                    records += record(cursor, id)
+                    records += record(cursor, columns, id)
                 }
             }
         }
@@ -93,10 +94,11 @@ class SmsProviderReader(context: Context) {
         val minimum = floor ?: 0L
         diagnosedQuery(rows = { records.size.toLong() }) {
             query(SMS, COLUMNS, selection, arrayOf(ceiling.toString(), minimum.toString()), "_id DESC LIMIT $capped") { providerCursor ->
+                val columns = SmsColumns(providerCursor)
                 while (providerCursor.moveToNext() && records.size < capped) {
-                    val id = providerCursor.long("_id") ?: throw SmsProviderException("provider row has no id")
+                    val id = providerCursor.longAt(columns.id) ?: throw SmsProviderException("provider row has no id")
                     if (id <= minimum || id > ceiling) continue
-                    records += record(providerCursor, id)
+                    records += record(providerCursor, columns, id)
                 }
             }
         }
@@ -107,29 +109,31 @@ class SmsProviderReader(context: Context) {
         require(id > 0)
         return diagnosedQuery(rows = { row: SmsProviderRecord? -> if (row == null) 0 else 1 }) {
             query(Uri.withAppendedPath(SMS, id.toString()), COLUMNS, null, null, null) { cursor ->
-                if (cursor.moveToFirst()) record(cursor, id) else null
+                if (cursor.moveToFirst()) record(cursor, SmsColumns(cursor), id) else null
             }
         }
     }
 
-    private fun record(cursor: android.database.Cursor, id: Long) = SmsProviderRecord(
+    private fun record(cursor: android.database.Cursor, columns: SmsColumns, id: Long) = SmsProviderRecord(
         id = id,
-        threadId = cursor.long("thread_id"),
-        subscriptionId = cursor.long("sub_id")?.toInt()?.takeIf { it >= 0 },
-        address = cursor.string("address")?.bounded(),
-        body = cursor.string("body")?.bounded(),
+        threadId = cursor.longAt(columns.threadId),
+        subscriptionId = cursor.longAt(columns.subId)?.toInt()?.takeIf { it >= 0 },
+        address = cursor.stringAt(columns.address)?.bounded(),
+        body = cursor.stringAt(columns.body)?.bounded(),
         // Android's SMS provider stores milliseconds, unlike the MMS provider's seconds field.
         // Zero (Android writes date_sent=0 for sends) or negative means unknown, never 1970.
-        dateMs = cursor.long("date")?.takeIf { it > 0 },
-        dateSentMs = cursor.long("date_sent")?.takeIf { it > 0 },
-        type = cursor.long("type")?.toInt(),
-        read = cursor.long("read")?.let { it != 0L },
-        seen = cursor.long("seen")?.let { it != 0L },
-        status = cursor.long("status")?.toInt(),
-        creator = cursor.string("creator")?.bounded(),
+        dateMs = cursor.longAt(columns.date)?.takeIf { it > 0 },
+        dateSentMs = cursor.longAt(columns.dateSent)?.takeIf { it > 0 },
+        type = cursor.longAt(columns.type)?.toInt(),
+        read = cursor.longAt(columns.read)?.let { it != 0L },
+        seen = cursor.longAt(columns.seen)?.let { it != 0L },
+        status = cursor.longAt(columns.status)?.toInt(),
+        creator = cursor.stringAt(columns.creator)?.bounded(),
     )
 
-    private fun String.bounded(): String? = takeIf { it.toByteArray(Charsets.UTF_8).size <= MAX_STRING }
+    /** UTF-16 code units encode to at most three UTF-8 bytes, so short values skip the encoder. */
+    private fun String.bounded(): String? =
+        takeIf { it.length <= MAX_STRING / 3 || it.toByteArray(Charsets.UTF_8).size <= MAX_STRING }
 
     private fun <T> query(
         uri: Uri,
@@ -188,11 +192,27 @@ class SmsProviderReader(context: Context) {
         }
     }
 
-    private fun android.database.Cursor.string(name: String): String? =
-        getColumnIndex(name).takeIf { it >= 0 && !isNull(it) }?.let(::getString)
+    private fun android.database.Cursor.stringAt(index: Int): String? =
+        index.takeIf { it >= 0 && !isNull(it) }?.let(::getString)
 
-    private fun android.database.Cursor.long(name: String): Long? =
-        getColumnIndex(name).takeIf { it >= 0 && !isNull(it) }?.let(::getLong)
+    private fun android.database.Cursor.longAt(index: Int): Long? =
+        index.takeIf { it >= 0 && !isNull(it) }?.let(::getLong)
+
+    /** Column indices resolved once per provider cursor; -1 when the provider omits a column. */
+    private class SmsColumns(cursor: android.database.Cursor) {
+        val id = cursor.getColumnIndex("_id")
+        val threadId = cursor.getColumnIndex("thread_id")
+        val subId = cursor.getColumnIndex("sub_id")
+        val address = cursor.getColumnIndex("address")
+        val body = cursor.getColumnIndex("body")
+        val date = cursor.getColumnIndex("date")
+        val dateSent = cursor.getColumnIndex("date_sent")
+        val type = cursor.getColumnIndex("type")
+        val read = cursor.getColumnIndex("read")
+        val seen = cursor.getColumnIndex("seen")
+        val status = cursor.getColumnIndex("status")
+        val creator = cursor.getColumnIndex("creator")
+    }
 
     companion object {
         private val SMS = Uri.parse("content://sms")

@@ -24,6 +24,27 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class RemoteMessagingProtocolTest {
+    @Test fun parsedFramesMatchExistingProtocolSeams() {
+        val device = "device-abc"
+        val frames = listOf(
+            """{"type":"ready","keepalive":{"interval_ms":20000,"peers":true}}""",
+            """{"type":"keepalive","interval_ms":50000,"peers":false}""",
+            """{"type":"event","envelope":{"producer_device_id":"device-abc"}}""",
+            """{"type":"event","envelope":{"producer_device_id":"DEVICE-ABC"}}""",
+            """{"type":"event","envelope":{"producer_device_id":"other"}}""",
+            """{"type":"event","envelope":{"producer_device_id":"device-abc"},"padding":"${"x".repeat(70_000)}"}""",
+            """{"type":"resync_required"}""",
+            "x".repeat(RemoteMessagingProtocol.MAX_FRAME_BYTES + 1),
+            "{",
+        )
+        for (frame in frames) {
+            val parsed = RemoteMessagingProtocol.parseFrame(frame, device)
+            assertEquals(RemoteMessagingProtocol.frameType(frame), parsed?.type)
+            assertEquals(RemoteMessagingProtocol.keepalive(frame), parsed?.keepalive)
+            assertEquals(RemoteMessagingProtocol.isOwnEvent(frame, device), parsed?.ownEvent ?: false)
+        }
+    }
+
     @Test fun onlyKnownBoundedServerHintsTriggerSync() {
         assertTrue(RemoteMessagingProtocol.shouldSync("{\"type\":\"ready\"}"))
         assertTrue(RemoteMessagingProtocol.shouldSync("""{"frame_types":["event"],"high_water_cursor":"43","protocol_version":1,"replay_floor_cursor":"1","resume_cursor":"42","type":"ready"}"""))

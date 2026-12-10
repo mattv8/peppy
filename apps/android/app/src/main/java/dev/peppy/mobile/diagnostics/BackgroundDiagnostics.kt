@@ -51,6 +51,7 @@ internal object BackgroundDiagnostics {
     }
 
     fun mmsCleanup(marked: Long, unlinked: Long, pending: Long) {
+        if (!SyncDiagnostics.enabled) return
         SyncDiagnostics.record(
             SyncTraceEvent.GATEWAY_PROGRESS,
             SyncTraceField.PHASE to MMS_CLEANUP_PHASE,

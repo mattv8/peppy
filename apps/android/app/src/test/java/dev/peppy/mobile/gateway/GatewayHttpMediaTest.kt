@@ -17,6 +17,21 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class GatewayHttpMediaTest {
+    @Test fun successfulUploadsIgnoreResponseBodies() {
+        val source = Files.createTempFile("cipher", ".bin").toFile().apply { writeText("cipher") }
+        try {
+            for ((code, body) in listOf(200 to "ok", 204 to "")) {
+                LoopbackHttpServer { LoopbackHttpServer.Response(code, body) }.use { server ->
+                    val result = GatewayHttp(server.origin, "token").putFile("/v1/attachments/abc/upload", source, 6)
+                    assertEquals(code, result.code)
+                    assertNull(result.body)
+                }
+            }
+        } finally {
+            source.delete()
+        }
+    }
+
     @Test fun streamsFixedLengthUploadAndBoundedDownload() {
         val uploaded = mutableListOf<LoopbackHttpServer.Request>()
         LoopbackHttpServer { request ->

@@ -228,8 +228,10 @@ internal fun NotificationAppFiltersScreen(
                         .testTag("notification-filter-load-error"),
                 )
                 is NotificationAppFilterLoadResult.Ready -> {
-                    val filtered = state.apps.filter { app ->
-                        query.isBlank() || app.label.contains(query, ignoreCase = true) || app.packageName.contains(query, ignoreCase = true)
+                    val filtered = remember(state.apps, query) {
+                        state.apps.filter { app ->
+                            query.isBlank() || app.label.contains(query, ignoreCase = true) || app.packageName.contains(query, ignoreCase = true)
+                        }
                     }
                     when {
                         state.apps.isEmpty() -> Text(

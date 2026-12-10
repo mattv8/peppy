@@ -1,14 +1,15 @@
 //! The gateway's local side of phone rules: the switches, the read-only overview, the one-time
 //! notices, the state record it publishes, and the pass that runs everything once per call.
 
-use super::bookkeeping::{advance_cursor, utc_day};
-use super::evaluate::{MASTER_KEY, UTC_OFFSET_KEY, active_entries, master_enabled};
+use super::bookkeeping::{advance_cursor, stored_cursor, utc_day};
+use super::evaluate::{MASTER_KEY, SendRules, UTC_OFFSET_KEY, active_entries, master_enabled};
 use super::messages;
 use super::payload::{PhoneRuleStateEntry, PhoneRuleStateRecord, plugin_id_ok};
 use super::produce::{PHONE_RULES_REPUBLISH_FLOOR_MS, enqueue_state};
 use super::settle::{Settlement, settle};
 use crate::{
-    Client, Ctx, DeviceId, Error, Store, ensure_recovery_complete, get_meta, set_meta, to_i64,
+    Client, Ctx, DeviceId, Error, Store, ensure_recovery_complete, get_meta, restore_guarded,
+    set_meta, to_i64,
 };
 use peppy_phone_rules::{Action, Rule, RuleSet};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
@@ -82,6 +83,13 @@ pub(crate) struct EntryRow {
     pub(crate) rule_set_json: String,
     pub(crate) send_power_opened: bool,
     pub(crate) changed_at_ms: Option<i64>,
+    seen_revision: Option<i64>,
+}
+
+impl EntryRow {
+    fn needs_revision_sync(&self) -> Result<bool, Error> {
+        Ok(self.seen_revision != Some(to_i64(self.revision)?))
+    }
 }
 
 /// What was last published, so an unchanged state is not published again.
@@ -131,7 +139,7 @@ fn set_local_flag(
 pub(crate) fn entry_rows(conn: &Connection, gateway: DeviceId) -> Result<Vec<EntryRow>, Error> {
     let mut statement = conn.prepare(
         "SELECT s.plugin_id,s.plugin_name,s.writer_device_id,s.logical_revision,s.valid,COALESCE(l.enabled,1),\
-         s.rule_set_json,COALESCE(l.send_power_opened,0),l.changed_at_ms \
+         s.rule_set_json,COALESCE(l.send_power_opened,0),l.changed_at_ms,l.seen_revision \
          FROM phone_rule_sets s LEFT JOIN phone_rule_local l \
          ON l.plugin_id=s.plugin_id AND l.writer_device_id=s.writer_device_id \
          WHERE s.gateway_device_id=?1 AND s.withdrawn=0 ORDER BY s.plugin_id,s.writer_device_id",
@@ -148,6 +156,7 @@ pub(crate) fn entry_rows(conn: &Connection, gateway: DeviceId) -> Result<Vec<Ent
                 row.get::<_, String>(6)?,
                 row.get::<_, bool>(7)?,
                 row.get::<_, Option<i64>>(8)?,
+                row.get::<_, Option<i64>>(9)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -163,6 +172,7 @@ pub(crate) fn entry_rows(conn: &Connection, gateway: DeviceId) -> Result<Vec<Ent
                 rule_set_json: row.6,
                 send_power_opened: row.7,
                 changed_at_ms: row.8,
+                seen_revision: row.9,
             })
         })
         .collect()
@@ -190,8 +200,11 @@ pub(crate) fn statuses(master: bool, rows: &[EntryRow]) -> Vec<&'static str> {
 
 /// Records, for each row, the revision the gateway last saw and when it changed. Creates the local
 /// row when it is missing.
-fn sync_revisions(conn: &Connection, gateway: DeviceId, now_ms: i64) -> Result<(), Error> {
-    for row in entry_rows(conn, gateway)? {
+fn sync_revisions_rows(conn: &Connection, rows: &[EntryRow], now_ms: i64) -> Result<(), Error> {
+    for row in rows {
+        if !row.needs_revision_sync()? {
+            continue;
+        }
         conn.execute(
             "INSERT INTO phone_rule_local(plugin_id,writer_device_id,seen_revision,changed_at_ms) VALUES(?1,?2,?3,?4) \
              ON CONFLICT(plugin_id,writer_device_id) DO UPDATE SET seen_revision=excluded.seen_revision,\
@@ -208,21 +221,23 @@ fn parse_rules(json: &str) -> Vec<Rule> {
         .unwrap_or_default()
 }
 
-fn week_total(conn: &Connection, row: &EntryRow, today: i64, column: &str) -> Result<u64, Error> {
-    let total: i64 = conn.query_row(
-        &format!(
-            "SELECT COALESCE(SUM({column}),0) FROM phone_rule_counts \
-             WHERE plugin_id=?1 AND writer_device_id=?2 AND utc_day BETWEEN ?3 AND ?4"
-        ),
+fn week_totals(conn: &Connection, row: &EntryRow, today: i64) -> Result<(u64, u64, u64), Error> {
+    let totals: (i64, i64, i64) = conn.query_row(
+        "SELECT COALESCE(SUM(organized),0),COALESCE(SUM(held),0),COALESCE(SUM(refused),0) FROM phone_rule_counts \
+         WHERE plugin_id=?1 AND writer_device_id=?2 AND utc_day BETWEEN ?3 AND ?4",
         params![
             row.plugin_id,
             row.writer.to_string(),
             today - (WEEK_DAYS - 1),
             today
         ],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
-    u64::try_from(total).map_err(|_| Error::Database)
+    Ok((
+        u64::try_from(totals.0).map_err(|_| Error::Database)?,
+        u64::try_from(totals.1).map_err(|_| Error::Database)?,
+        u64::try_from(totals.2).map_err(|_| Error::Database)?,
+    ))
 }
 
 fn entry_view(
@@ -240,9 +255,7 @@ fn entry_view(
     let gates = rules.iter().any(|rule| {
         rule.actions.contains(&Action::HoldSend) || rule.actions.contains(&Action::RefuseSend)
     });
-    let organized_7d = week_total(conn, &row, today, "organized")?;
-    let held_7d = week_total(conn, &row, today, "held")?;
-    let refused_7d = week_total(conn, &row, today, "refused")?;
+    let (organized_7d, held_7d, refused_7d) = week_totals(conn, &row, today)?;
     Ok(PhoneRuleEntryView {
         organized_7d,
         held_7d,
@@ -272,16 +285,33 @@ fn state_entries(rows: &[EntryRow], statuses: &[&'static str]) -> Vec<PhoneRuleS
         .collect()
 }
 
-/// Publishes this gateway's state when it changed, or when entries exist and the last publication
-/// is at least the republish floor old. True when a record was published.
-fn publish_state_if_due(tx: &Transaction<'_>, ctx: &Ctx, now_ms: i64) -> Result<bool, Error> {
-    let gateway = ctx.device_id;
-    let master = master_enabled(tx)?;
-    let rows = entry_rows(tx, gateway)?;
+fn build_overview(
+    conn: &Connection,
+    rows: Vec<EntryRow>,
+    now_ms: i64,
+) -> Result<PhoneRulesOverview, Error> {
+    let master = master_enabled(conn)?;
     let statuses = statuses(master, &rows);
-    let entries = state_entries(&rows, &statuses);
+    let mut entries = Vec::with_capacity(rows.len());
+    for (row, status) in rows.into_iter().zip(statuses) {
+        entries.push(entry_view(conn, row, status, now_ms)?);
+    }
+    Ok(PhoneRulesOverview {
+        master_enabled: master,
+        entries,
+    })
+}
+
+/// Computes the next state when changed or due for republishing, without writing it.
+/// The caller publishes the returned state in a transaction.
+fn state_publication_if_due(
+    conn: &Connection,
+    master: bool,
+    entries: Vec<PhoneRuleStateEntry>,
+    now_ms: i64,
+) -> Result<Option<PublishedState>, Error> {
     let last: Option<PublishedState> =
-        get_meta(tx, STATE_PUBLISHED_KEY)?.and_then(|json| serde_json::from_str(&json).ok());
+        get_meta(conn, STATE_PUBLISHED_KEY)?.and_then(|json| serde_json::from_str(&json).ok());
     let changed = match &last {
         Some(previous) => previous.master_enabled != master || previous.entries != entries,
         None => !entries.is_empty(),
@@ -291,29 +321,32 @@ fn publish_state_if_due(tx: &Transaction<'_>, ctx: &Ctx, now_ms: i64) -> Result<
             .as_ref()
             .is_some_and(|previous| now_ms.saturating_sub(previous.at_ms) >= REPUBLISH_FLOOR_MS);
     if !changed && !due {
-        return Ok(false);
+        return Ok(None);
     }
+    Ok(Some(PublishedState {
+        master_enabled: master,
+        entries,
+        at_ms: now_ms,
+    }))
+}
+
+fn publish_state(tx: &Transaction<'_>, ctx: &Ctx, published: &PublishedState) -> Result<(), Error> {
     enqueue_state(
         tx,
         ctx,
         &PhoneRuleStateRecord {
-            gateway_device_id: gateway,
-            master_enabled: master,
-            entries: entries.clone(),
-            observed_at_ms: now_ms,
+            gateway_device_id: ctx.device_id,
+            master_enabled: published.master_enabled,
+            entries: published.entries.clone(),
+            observed_at_ms: published.at_ms,
         },
     )?;
-    let published = PublishedState {
-        master_enabled: master,
-        entries,
-        at_ms: now_ms,
-    };
     set_meta(
         tx,
         STATE_PUBLISHED_KEY,
         &serde_json::to_string(&published).map_err(|_| Error::Database)?,
     )?;
-    Ok(true)
+    Ok(())
 }
 
 /// Removes the rule sets written by revoked producers. This gateway's local switch and counts for an
@@ -404,10 +437,39 @@ impl Client {
     ) -> Result<(), Error> {
         let mut guard = self.lock()?;
         let (conn, ctx) = guard.parts();
+        let rows = entry_rows(conn, ctx.device_id)?;
+        let master = master_enabled(conn)?;
+        let needs_sync = rows.iter().try_fold(false, |needs, row| {
+            Ok::<_, Error>(row.needs_revision_sync()? || needs)
+        })?;
+        let row_statuses = statuses(master, &rows);
+        let entries = state_entries(&rows, &row_statuses);
+        let state_to_publish = state_publication_if_due(conn, master, entries, now_ms)?;
+        let send_rules = if row_statuses.contains(&"active")
+            && ctx.active_epoch.is_some()
+            && !restore_guarded(conn)?
+        {
+            let rules = SendRules::load(conn, ctx.device_id, now_ms)?;
+            (!rules.is_empty()).then_some(rules)
+        } else {
+            None
+        };
+        if !needs_sync && send_rules.is_none() && state_to_publish.is_none() {
+            return Ok(());
+        }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        sync_revisions(&tx, ctx.device_id, now_ms)?;
-        let settled: Settlement = settle(&tx, &ctx, now_ms)?;
-        let published = publish_state_if_due(&tx, &ctx, now_ms)?;
+        if needs_sync {
+            sync_revisions_rows(&tx, &rows, now_ms)?;
+        }
+        let settled: Settlement = if let Some(rules) = &send_rules {
+            settle(&tx, &ctx, now_ms, rules)?
+        } else {
+            Settlement::default()
+        };
+        let published = state_to_publish.is_some();
+        if let Some(state) = &state_to_publish {
+            publish_state(&tx, &ctx, state)?;
+        }
         tx.commit()?;
         report.sends_refused += settled.refused;
         report.sends_held += settled.held;
@@ -453,9 +515,13 @@ impl Client {
         if !stopped {
             let mut guard = self.lock()?;
             let (conn, _) = guard.parts();
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            advance_cursor(&tx, messages::CURSOR_KEY, plan.scan_end)?;
-            tx.commit()?;
+            if stored_cursor(conn, messages::CURSOR_KEY)?
+                .is_none_or(|stored| plan.scan_end > stored)
+            {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                advance_cursor(&tx, messages::CURSOR_KEY, plan.scan_end)?;
+                tx.commit()?;
+            }
         }
         Ok(())
     }
@@ -464,24 +530,21 @@ impl Client {
     pub fn phone_rules_overview(&self, now_ms: i64) -> Result<PhoneRulesOverview, Error> {
         let mut guard = self.lock()?;
         let gateway = guard.config.device_id;
-        let tx = guard
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        sync_revisions(&tx, gateway, now_ms)?;
-        let master = master_enabled(&tx)?;
-        let rows = entry_rows(&tx, gateway)?;
-        let statuses = statuses(master, &rows);
-        let mut entries = Vec::with_capacity(rows.len());
-        for (row, status) in rows.into_iter().zip(statuses) {
-            entries.push(entry_view(&tx, row, status, now_ms)?);
+        let rows = entry_rows(&guard.conn, gateway)?;
+        let needs_sync = rows.iter().try_fold(false, |needs, row| {
+            Ok::<_, Error>(row.needs_revision_sync()? || needs)
+        })?;
+        if needs_sync {
+            let tx = guard
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            sync_revisions_rows(&tx, &rows, now_ms)?;
+            let overview = build_overview(&tx, entry_rows(&tx, gateway)?, now_ms)?;
+            tx.commit()?;
+            return Ok(overview);
         }
-        tx.commit()?;
-        Ok(PhoneRulesOverview {
-            master_enabled: master,
-            entries,
-        })
+        build_overview(&guard.conn, rows, now_ms)
     }
-
     /// The master switch. Local only: works while keys are locked, and no record turns it on.
     pub fn set_phone_rules_master_enabled(&self, enabled: bool) -> Result<(), Error> {
         let guard = self.lock()?;
@@ -532,9 +595,8 @@ impl Client {
     pub fn take_phone_rules_notices(&self) -> Result<Vec<PhoneRulesNotice>, Error> {
         let mut guard = self.lock()?;
         let (conn, ctx) = guard.parts();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut notices = Vec::new();
-        for entry in active_entries(&tx, ctx.device_id)? {
+        for entry in active_entries(conn, ctx.device_id)? {
             if entry.notified || !entry.rules.gates_sends() {
                 continue;
             }
@@ -551,10 +613,16 @@ impl Client {
                 plugin_id: entry.plugin_id.clone(),
                 writer_device_id: entry.writer,
             });
+        }
+        if notices.is_empty() {
+            return Ok(notices);
+        }
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for notice in &notices {
             set_local_flag(
                 &tx,
-                &entry.plugin_id,
-                entry.writer,
+                &notice.plugin_id,
+                notice.writer_device_id,
                 LocalFlag::SendPowerNotified,
                 true,
             )?;

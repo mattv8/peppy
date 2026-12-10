@@ -17,8 +17,11 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.google.mlkit.vision.barcode.BarcodeScannerOptions
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** CameraX viewfinder that owns and closes its analyzer when it leaves composition. */
 @SuppressLint("UnsafeOptInUsageError")
@@ -26,24 +29,31 @@ import com.google.mlkit.vision.barcode.common.Barcode
 internal fun QRScanner(modifier: Modifier = Modifier, onCode: (String) -> Unit, onUnavailable: () -> Unit = {}) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val executor = remember(context) { ContextCompat.getMainExecutor(context) }
-    val scanner = remember { BarcodeScanning.getClient() }
+    val mainExecutor = remember(context) { ContextCompat.getMainExecutor(context) }
+    val scanner = remember {
+        BarcodeScanning.getClient(BarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build())
+    }
     val cameraProvider = remember { ProcessCameraProvider.getInstance(context) }
     val previewView = remember(context) { PreviewView(context) }
     val currentOnCode by rememberUpdatedState(onCode)
     val currentOnUnavailable by rememberUpdatedState(onUnavailable)
 
     DisposableEffect(cameraProvider, lifecycleOwner, previewView) {
-        var disposed = false
+        val disposed = AtomicBoolean(false)
+        val analyzerExecutor = Executors.newSingleThreadExecutor()
         val listener = Runnable {
-            if (disposed) return@Runnable
+            if (disposed.get()) return@Runnable
             try {
                 val provider = cameraProvider.get()
                 val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
                 val analysis = ImageAnalysis.Builder()
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .build()
-                analysis.setAnalyzer(executor) { image ->
+                analysis.setAnalyzer(analyzerExecutor) { image ->
+                    if (disposed.get()) {
+                        image.close()
+                        return@setAnalyzer
+                    }
                     val mediaImage = image.image
                     if (mediaImage == null) {
                         image.close()
@@ -51,9 +61,11 @@ internal fun QRScanner(modifier: Modifier = Modifier, onCode: (String) -> Unit, 
                     }
                     val input = com.google.mlkit.vision.common.InputImage.fromMediaImage(mediaImage, image.imageInfo.rotationDegrees)
                     scanner.process(input)
-                        .addOnSuccessListener { codes ->
-                            codes.firstOrNull { it.format == Barcode.FORMAT_QR_CODE && !it.rawValue.isNullOrBlank() }
-                                ?.rawValue?.let { currentOnCode(it) }
+                        .addOnSuccessListener(mainExecutor) { codes ->
+                            if (!disposed.get()) {
+                                codes.firstOrNull { it.format == Barcode.FORMAT_QR_CODE && !it.rawValue.isNullOrBlank() }
+                                    ?.rawValue?.let { currentOnCode(it) }
+                            }
                         }
                         .addOnCompleteListener { image.close() }
                 }
@@ -63,10 +75,11 @@ internal fun QRScanner(modifier: Modifier = Modifier, onCode: (String) -> Unit, 
                 currentOnUnavailable()
             }
         }
-        cameraProvider.addListener(listener, executor)
+        cameraProvider.addListener(listener, mainExecutor)
         onDispose {
-            disposed = true
+            disposed.set(true)
             if (cameraProvider.isDone) runCatching { cameraProvider.get().unbindAll() }
+            analyzerExecutor.shutdown()
             scanner.close()
         }
     }

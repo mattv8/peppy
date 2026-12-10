@@ -97,13 +97,14 @@ class MmsProviderReader(context: Context, private val optionalColumns: MmsOption
                 type !in setOf(128, 132) -> "unsupported_type"
                 else -> null
             }
-            val metadata = listOf(c.string("tr_id"), c.string("sub")); if (metadata.any { it != null && exceedsUtf8Limit(it, MAX_STRING) }) error = "metadata_overflow"
+            val trId = c.string("tr_id"); val subject = c.string("sub")
+            val metadata = listOf(trId, subject); if (metadata.any { it != null && exceedsUtf8Limit(it, MAX_STRING) }) error = "metadata_overflow"
             if (addresses.error != null) error = addresses.error
             val parts = if (error == null) parts(id) else PartResult(emptyList(), null)
             if (parts.error != null) error = parts.error
             if (error == null && parts.value.isEmpty()) error = "provider_content_pending"
             val sub = c.long("sub_id")?.toInt()?.takeIf { it >= 0 }
-            return MmsProviderRecord(id, c.long("thread_id"), sub, c.long("msg_box")?.toInt(), c.long("date")?.times(SECONDS_TO_MILLIS), bounded(c.string("tr_id")), bounded(c.string("sub")), addresses.from, addresses.to, addresses.cc, addresses.bcc, type, expiryMs, parts.value, error == null, error, c.long("restricted") == 1L, c.long("text_only") == 1L, c.long("read")?.let { it != 0L })
+            return MmsProviderRecord(id, c.long("thread_id"), sub, c.long("msg_box")?.toInt(), c.long("date")?.times(SECONDS_TO_MILLIS), bounded(trId), bounded(subject), addresses.from, addresses.to, addresses.cc, addresses.bcc, type, expiryMs, parts.value, error == null, error, c.long("restricted") == 1L, c.long("text_only") == 1L, c.long("read")?.let { it != 0L })
         }; return null
     }
     fun readPartText(part: MmsProviderPart, byteLimit: Int = MAX_TEXT): String? {
@@ -123,16 +124,21 @@ class MmsProviderReader(context: Context, private val optionalColumns: MmsOption
     private fun parts(message: Long): PartResult {
         val values = mutableListOf<MmsProviderPart>(); var error: String? = null
         (resolver.query(PART, PART_COLUMNS, "mid=?", arrayOf("$message"), "seq ASC, _id ASC")
-            ?: throw MmsProviderException("MMS provider returned no parts cursor")).use { c -> while (c.moveToNext()) {
-            if (values.size >= MAX_PARTS) { error = "too_many_parts"; break }; val id = c.long("_id") ?: continue; valid(id)
-            val name = c.string("name") ?: c.string("fn"); if (name != null && exceedsUtf8Limit(name, MAX_STRING)) { error = "metadata_overflow"; continue }
-            val text = c.string("text")
-            if (text != null && exceedsUtf8Limit(text, MAX_TEXT)) {
-                error = "part_text_overflow"
-                continue
+            ?: throw MmsProviderException("MMS provider returned no parts cursor")).use { c ->
+            val idIndex = c.getColumnIndex("_id"); val seqIndex = c.getColumnIndex("seq"); val ctIndex = c.getColumnIndex("ct")
+            val nameIndex = c.getColumnIndex("name"); val fnIndex = c.getColumnIndex("fn"); val chsetIndex = c.getColumnIndex("chset")
+            val textIndex = c.getColumnIndex("text")
+            while (c.moveToNext()) {
+                if (values.size >= MAX_PARTS) { error = "too_many_parts"; break }; val id = c.longAt(idIndex) ?: continue; valid(id)
+                val name = c.stringAt(nameIndex) ?: c.stringAt(fnIndex); if (name != null && exceedsUtf8Limit(name, MAX_STRING)) { error = "metadata_overflow"; continue }
+                val text = c.stringAt(textIndex)
+                if (text != null && exceedsUtf8Limit(text, MAX_TEXT)) {
+                    error = "part_text_overflow"
+                    continue
+                }
+                values += MmsProviderPart(id, c.longAt(seqIndex)?.toInt(), bounded(c.stringAt(ctIndex)), name, c.longAt(chsetIndex)?.toInt(), text, partUri(id))
             }
-            values += MmsProviderPart(id, c.long("seq")?.toInt(), bounded(c.string("ct")), name, c.long("chset")?.toInt(), text, partUri(id))
-        } }; return PartResult(values, error)
+        }; return PartResult(values, error)
     }
     private fun addresses(message: Long): AddressResult {
         val from = mutableListOf<String>(); val to = mutableListOf<String>(); val cc = mutableListOf<String>(); val bcc = mutableListOf<String>(); var error: String? = null; var scanned = 0
@@ -151,6 +157,7 @@ class MmsProviderReader(context: Context, private val optionalColumns: MmsOption
     private fun deleted(id: Long) = MmsProviderRecord(id,null,null,null,null,null,null,emptyList(),emptyList(),emptyList(),emptyList(),null,null,emptyList(),false,"provider_row_deleted")
     private fun valid(id: Long) { require(id > 0) }; private fun partUri(id: Long)=Uri.withAppendedPath(PART,"$id")
     private fun android.database.Cursor.string(n:String)=getColumnIndex(n).takeIf{it>=0}?.let{getString(it)}; private fun android.database.Cursor.long(n:String)=getColumnIndex(n).takeIf{it>=0&&!isNull(it)}?.let{getLong(it)}
+    private fun android.database.Cursor.stringAt(idx:Int)=if (idx>=0) getString(idx) else null; private fun android.database.Cursor.longAt(idx:Int)=if (idx>=0&&!isNull(idx)) getLong(idx) else null
     private data class AddressResult(val from:List<String>,val to:List<String>,val cc:List<String>,val bcc:List<String>,val error:String?); private data class PartResult(val value:List<MmsProviderPart>,val error:String?)
     companion object { private const val SECONDS_TO_MILLIS = 1_000L; internal val MMS=Uri.parse("content://mms"); private val PART=Uri.parse("content://mms/part"); internal val MESSAGE_BASE=arrayOf("_id","thread_id","sub_id","msg_box","date","tr_id","sub","m_type","exp"); internal val OPTIONAL_MESSAGE=arrayOf("restricted","text_only"); internal val READ_COLUMN=arrayOf("read"); private val processColumns = MmsOptionalColumns(); private val PART_COLUMNS=arrayOf("_id","seq","ct","name","fn","chset","text"); const val MAX_PAGE=50; const val MAX_PARTS=10; const val MAX_TEXT=256*1024; const val MAX_PART=32L*1024*1024; const val MAX_STRING=4096; const val MAX_ADDRESSES=100; const val MAX_ADDRESS_ROWS=MAX_ADDRESSES * 2 }
 }

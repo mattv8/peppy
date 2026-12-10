@@ -824,7 +824,7 @@ class GatewaySync(
         runCatching {
             capacityCut?.let { cut -> client.recordRecoverySnapshotCapacity(cut.getString("high_water_cursor"), cut.getString("record_count").toULong()) }
         }.onFailure {
-            SyncDiagnostics.record(SyncTraceEvent.NATIVE_CALL, SyncTraceField.PHASE to GatewayPhase.COMPACTION_CAPABILITY.code, SyncTraceField.CORE_ERROR to 1L)
+            if (SyncDiagnostics.enabled) SyncDiagnostics.record(SyncTraceEvent.NATIVE_CALL, SyncTraceField.PHASE to GatewayPhase.COMPACTION_CAPABILITY.code, SyncTraceField.CORE_ERROR to 1L)
         }
         // The returned readiness is diagnostic-only. Its parsing cannot change the capability
         // result, trigger the failure fallback above, or alter this pass's outcome.
@@ -1222,9 +1222,9 @@ class GatewaySyncWorker(context: Context, params: WorkerParameters) : CoroutineW
             applicationContext,
             Manifest.permission.RECEIVE_MMS,
         ) == PackageManager.PERMISSION_GRANTED
-        val binding = NativeGateway.reachabilityBinding(applicationContext)
+        val binding = session.reachabilityBinding()
         val gatewayHttp = GatewayHttp(session.origin, session.bearerToken) { response ->
-            binding?.let { ServerReachabilityState.recordResponse(it, response) }
+            ServerReachabilityState.recordResponse(binding, response)
         }
         val carrierDispatch = CarrierDispatchPass()
         // One `/v1/devices` read per gateway pass at most; the phone-rules phase and dispatch share it.
@@ -1324,7 +1324,7 @@ class GatewaySyncWorker(context: Context, params: WorkerParameters) : CoroutineW
             enqueueMms = { MmsCaptureWork.enqueue(applicationContext) },
         )
         if (historyControlPublished) GatewayWork.enqueueAfterCapture(applicationContext, GatewayEnqueueCause.HISTORY_CONTROL)
-        result.failure?.let { failure -> binding?.let { ServerReachabilityState.recordFailure(it, failure) } }
+        result.failure?.let { failure -> ServerReachabilityState.recordFailure(binding, failure) }
         return when {
             result.failure != null -> if (runAttemptCount < MAX_ATTEMPTS) Result.retry() else Result.failure()
             else -> {
@@ -1484,6 +1484,7 @@ internal fun postPhoneRulesNotices(notices: List<NativePhoneRulesNotice>, post: 
 }
 
 private fun recordPhoneRulesFailure(error: Throwable) {
+    if (!SyncDiagnostics.enabled) return
     SyncDiagnostics.record(
         SyncTraceEvent.GATEWAY_PHASE,
         SyncTraceField.PHASE to BackgroundDiagnostics.PHONE_RULES_PHASE,

@@ -46,10 +46,35 @@ internal object RemoteMessagingProtocol {
     private val KEEPALIVE_INTERVAL_RANGE_MS = 5_000L..600_000L
 
     data class Keepalive(val intervalMs: Long, val peers: Boolean)
+    internal data class ParsedFrame(val type: String, val keepalive: Keepalive? = null, val ownEvent: Boolean = false)
+
+    private fun exceedsUtf8Limit(value: String, limit: Int): Boolean =
+        value.length > limit / 3 && value.toByteArray(Charsets.UTF_8).size > limit
+
+    internal fun parseFrame(frame: String, ownDeviceId: String): ParsedFrame? {
+        if (exceedsUtf8Limit(frame, MAX_FRAME_BYTES)) return null
+        if (exceedsUtf8Limit(frame, SMALL_FRAME_BYTES)) {
+            return if (LARGE_EVENT.containsMatchIn(frame.take(LARGE_FRAME_PREFIX_CHARS))) ParsedFrame("event") else null
+        }
+        return try {
+            val json = JSONObject(frame)
+            val type = json.optString("type").takeIf { it.isNotEmpty() } ?: return null
+            val keepalive = when (type) {
+                "ready" -> json.optJSONObject("keepalive")?.let(::parseKeepalive)
+                "keepalive" -> parseKeepalive(json)
+                else -> null
+            }
+            val ownEvent = type == "event" && ownDeviceId.isNotBlank() &&
+                json.optJSONObject("envelope")?.optString("producer_device_id")?.equals(ownDeviceId, ignoreCase = true) == true
+            ParsedFrame(type, keepalive, ownEvent)
+        } catch (_: Exception) {
+            null
+        }
+    }
 
     fun hello(cursor: String): String = JSONObject().put("protocol_version", 1).put("resume_cursor", cursor).put("keepalive", "adaptive").toString()
     fun keepalive(frame: String): Keepalive? {
-        if (frame.toByteArray(Charsets.UTF_8).size > SMALL_FRAME_BYTES) return null
+        if (exceedsUtf8Limit(frame, SMALL_FRAME_BYTES)) return null
         return try {
             val json = JSONObject(frame)
             when (json.optString("type")) {
@@ -67,9 +92,8 @@ internal object RemoteMessagingProtocol {
         return Keepalive(intervalMs, peers).takeIf { intervalMs in KEEPALIVE_INTERVAL_RANGE_MS }
     }
     fun frameType(frame: String): String? {
-        val bytes = frame.toByteArray(Charsets.UTF_8).size
-        if (bytes > MAX_FRAME_BYTES) return null
-        if (bytes <= SMALL_FRAME_BYTES) return try {
+        if (exceedsUtf8Limit(frame, MAX_FRAME_BYTES)) return null
+        if (!exceedsUtf8Limit(frame, SMALL_FRAME_BYTES)) return try {
             JSONObject(frame).optString("type").takeIf { it.isNotEmpty() }
         } catch (_: Exception) {
             null
@@ -79,7 +103,7 @@ internal object RemoteMessagingProtocol {
         return if (LARGE_EVENT.containsMatchIn(frame.take(LARGE_FRAME_PREFIX_CHARS))) "event" else null
     }
     fun isOwnEvent(frame: String, deviceId: String): Boolean {
-        if (deviceId.isBlank() || frame.toByteArray(Charsets.UTF_8).size > SMALL_FRAME_BYTES) return false
+        if (deviceId.isBlank() || exceedsUtf8Limit(frame, SMALL_FRAME_BYTES)) return false
         return try {
             val event = JSONObject(frame)
             event.optString("type") == "event" && event.optJSONObject("envelope")
@@ -303,9 +327,10 @@ class RemoteMessagingService : Service() {
 
         override fun onMessage(webSocket: WebSocket, text: String) = serialized(token, webSocket) {
             lastInboundElapsedMs = SystemClock.elapsedRealtime()
-            when (RemoteMessagingProtocol.frameType(text)) {
+            val parsed = RemoteMessagingProtocol.parseFrame(text, session.deviceId)
+            when (parsed?.type) {
                 "ready" -> {
-                    val advertised = RemoteMessagingProtocol.keepalive(text)
+                    val advertised = parsed.keepalive
                     if (advertised != null) {
                         RemoteMessagingPreferences.setAdaptiveKeepalive(this@RemoteMessagingService, session.origin, true)
                         keepalive = advertised
@@ -333,14 +358,14 @@ class RemoteMessagingService : Service() {
                 }
                 "keepalive" -> {
                     recordFrame(SocketFrame.OTHER)
-                    RemoteMessagingProtocol.keepalive(text)?.let {
+                    parsed.keepalive?.let {
                         keepalive = it
                         observePeers(it.peers)
                     }
                 }
                 "event" -> {
                     recordFrame(SocketFrame.EVENT)
-                    if (!RemoteMessagingProtocol.isOwnEvent(text, session.deviceId)) GatewayWork.enqueueUrgent(applicationContext, GatewayEnqueueCause.SOCKET_EVENT)
+                    if (!parsed.ownEvent) GatewayWork.enqueueUrgent(applicationContext, GatewayEnqueueCause.SOCKET_EVENT)
                 }
                 "resync_required" -> {
                     recordFrame(SocketFrame.RESYNC)
@@ -489,6 +514,7 @@ class RemoteMessagingService : Service() {
             scope.cancel()
             dispatcher.close()
             client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
         }
         super.onDestroy()
     }

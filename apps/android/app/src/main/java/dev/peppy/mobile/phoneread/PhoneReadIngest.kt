@@ -290,12 +290,18 @@ internal class AndroidPhoneReadIngestProvider(context: Context) : PhoneReadInges
         Uri.withAppendedPath(SMS, candidate.row.providerMessageId), SMS_COLUMNS, null, null, null,
     )?.use { cursor ->
         if (!cursor.moveToFirst()) return PhoneReadProviderResult.MISSING
-        if (!cursor.hasColumns(SMS_COLUMNS) || cursor.long("thread_id") == null || cursor.long("date") == null ||
-            cursor.long("type") == null || cursor.long("read") == null) return PhoneReadProviderResult.MISSING
+        val idIndex = cursor.getColumnIndex("_id"); val threadIndex = cursor.getColumnIndex("thread_id")
+        val subIndex = cursor.getColumnIndex("sub_id"); val addressIndex = cursor.getColumnIndex("address")
+        val dateIndex = cursor.getColumnIndex("date"); val typeIndex = cursor.getColumnIndex("type")
+        val readIndex = cursor.getColumnIndex("read"); val creatorIndex = cursor.getColumnIndex("creator")
+        if (listOf(idIndex, threadIndex, subIndex, addressIndex, dateIndex, typeIndex, readIndex, creatorIndex).any { it < 0 }) return PhoneReadProviderResult.MISSING
+        val threadId = cursor.longAt(threadIndex); val date = cursor.longAt(dateIndex)
+        val type = cursor.longAt(typeIndex); val read = cursor.longAt(readIndex)
+        if (threadId == null || date == null || type == null || read == null) return PhoneReadProviderResult.MISSING
         val row = SmsProviderRecord(
-            candidate.row.providerMessageId.toLong(), cursor.long("thread_id"), cursor.long("sub_id")?.toInt()?.takeIf { it >= 0 },
-            cursor.string("address"), null, cursor.long("date")?.takeIf { it > 0 }, null, cursor.long("type")?.toInt(),
-            cursor.long("read")?.let { it == 1L }, null, null, cursor.string("creator"),
+            candidate.row.providerMessageId.toLong(), threadId, cursor.longAt(subIndex)?.toInt()?.takeIf { it >= 0 },
+            cursor.stringAt(addressIndex), null, date.takeIf { it > 0 }, null, type.toInt(),
+            read.let { it == 1L }, null, null, cursor.stringAt(creatorIndex),
         )
         if (row.type != SMS_INBOX || row.threadId?.toString() != candidate.row.providerThreadId || row.dateMs != candidate.row.providerDateMs ||
             (row.subscriptionId?.let(SimRoutes::routeId) ?: SmsCapture.UNKNOWN_SUBSCRIPTION) != candidate.row.subscriptionId ||
@@ -307,21 +313,25 @@ internal class AndroidPhoneReadIngestProvider(context: Context) : PhoneReadInges
         Uri.withAppendedPath(MMS, candidate.row.providerMessageId), MMS_COLUMNS, null, null, null,
     )?.use { cursor ->
         if (!cursor.moveToFirst()) return PhoneReadProviderResult.MISSING
-        if (!cursor.hasColumns(MMS_COLUMNS) || cursor.long("thread_id") == null || cursor.long("msg_box") == null ||
-            cursor.long("date") == null || cursor.long("read") == null) return PhoneReadProviderResult.MISSING
-        val seconds = cursor.long("date") ?: return PhoneReadProviderResult.MISSING
+        val idIndex = cursor.getColumnIndex("_id"); val threadIndex = cursor.getColumnIndex("thread_id")
+        val subIndex = cursor.getColumnIndex("sub_id"); val msgBoxIndex = cursor.getColumnIndex("msg_box")
+        val dateIndex = cursor.getColumnIndex("date"); val readIndex = cursor.getColumnIndex("read")
+        val trIndex = cursor.getColumnIndex("tr_id")
+        if (listOf(idIndex, threadIndex, subIndex, msgBoxIndex, dateIndex, readIndex, trIndex).any { it < 0 }) return PhoneReadProviderResult.MISSING
+        val threadId = cursor.longAt(threadIndex); val msgBox = cursor.longAt(msgBoxIndex)
+        val seconds = cursor.longAt(dateIndex); val read = cursor.longAt(readIndex)
+        if (threadId == null || msgBox == null || seconds == null || read == null) return PhoneReadProviderResult.MISSING
         val dateMs = seconds.takeIf { it in 1..Long.MAX_VALUE / 1_000L }?.times(1_000L) ?: return PhoneReadProviderResult.MISSING
-        val subscription = cursor.long("sub_id")?.toInt()?.takeIf { it >= 0 }?.let(SimRoutes::routeId)
+        val subscription = cursor.longAt(subIndex)?.toInt()?.takeIf { it >= 0 }?.let(SimRoutes::routeId)
             ?: return PhoneReadProviderResult.MISSING
-        if (cursor.long("msg_box") != MMS_INBOX || cursor.long("thread_id")?.toString() != candidate.row.providerThreadId ||
-            subscription != candidate.row.subscriptionId || dateMs != candidate.row.providerDateMs || cursor.string("tr_id") != candidate.transactionId) {
+        if (msgBox != MMS_INBOX || threadId.toString() != candidate.row.providerThreadId ||
+            subscription != candidate.row.subscriptionId || dateMs != candidate.row.providerDateMs || cursor.stringAt(trIndex) != candidate.transactionId) {
             PhoneReadProviderResult.MISSING
-        } else if (cursor.long("read") == 1L) PhoneReadProviderResult.READ else PhoneReadProviderResult.UNREAD
+        } else if (read == 1L) PhoneReadProviderResult.READ else PhoneReadProviderResult.UNREAD
     } ?: PhoneReadProviderResult.UNAVAILABLE
 
-    private fun android.database.Cursor.long(name: String) = getColumnIndex(name).takeIf { it >= 0 && !isNull(it) }?.let(::getLong)
-    private fun android.database.Cursor.string(name: String) = getColumnIndex(name).takeIf { it >= 0 && !isNull(it) }?.let(::getString)
-    private fun android.database.Cursor.hasColumns(columns: Array<String>) = columns.all { getColumnIndex(it) >= 0 }
+    private fun android.database.Cursor.longAt(index: Int) = index.takeIf { it >= 0 && !isNull(it) }?.let(::getLong)
+    private fun android.database.Cursor.stringAt(index: Int) = index.takeIf { it >= 0 && !isNull(it) }?.let(::getString)
 
     private companion object {
         val SMS: Uri = Uri.parse("content://sms")

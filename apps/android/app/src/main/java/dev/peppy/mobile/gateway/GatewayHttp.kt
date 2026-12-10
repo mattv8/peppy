@@ -157,17 +157,17 @@ class GatewayHttp(
         requireV1JsonPath(path)
         val diagnosticsEnabled = SyncDiagnostics.enabled
         val started = if (diagnosticsEnabled) SyncDiagnostics.nowMs() else 0L
-        val requestBytes = if (diagnosticsEnabled) body?.toByteArray(Charsets.UTF_8)?.size?.toLong() ?: 0L else 0L
         val connection = openConnection(path)
+        val bodyBytes = body?.toByteArray(Charsets.UTF_8)
+        val requestBytes = if (diagnosticsEnabled) bodyBytes?.size?.toLong() ?: 0L else 0L
         try {
             configureConnection(connection, method)
             applyRetentionHeader(connection, method)
-            if (body != null) {
-                val bytes = body.toByteArray(Charsets.UTF_8)
+            if (bodyBytes != null) {
                 connection.doOutput = true
-                connection.setFixedLengthStreamingMode(bytes.size)
+                connection.setFixedLengthStreamingMode(bodyBytes.size)
                 connection.setRequestProperty("Content-Type", "application/json")
-                connection.outputStream.use { it.write(bytes) }
+                connection.outputStream.use { it.write(bodyBytes) }
             }
             val code = connection.responseCode
             if (code !in 200..299) {

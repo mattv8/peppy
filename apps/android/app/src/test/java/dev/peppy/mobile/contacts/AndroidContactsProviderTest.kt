@@ -92,11 +92,28 @@ class AndroidContactsProviderTest {
     @Test fun pagingReportsContinuationAndFinalPage() {
         fake.contact(2, "Second"); fake.raw(20, contactId = 2, account = null)
         val first = contacts.scan(null, 1) as Page.Ready
+        assertEquals("2", fake.lastContactsLimit)
         assertTrue(first.hasMore)
         assertEquals(1L, first.nextAfterId)
         val last = contacts.scan(first.nextAfterId, 1) as Page.Ready
         assertEquals(2L, last.contacts.single().contactId)
         assertFalse(last.hasMore)
+        assertEquals(2L, last.nextAfterId)
+    }
+
+    @Test fun allKindsMapTheirProjectedColumns() {
+        fake.rows.clear()
+        for ((index, kind) in Kind.entries.withIndex()) {
+            assertEquals(kind, Kind.of(kind.mimeType))
+            val values = kind.columns.map { it to "${kind.name}-$it" }
+            fake.data(200L + index, 10, kind.mimeType, *values.toTypedArray())
+        }
+        assertNull(Kind.of("unknown"))
+        val fields = (contacts.scan(null, 10) as Page.Ready).contacts.single().fields.associateBy { it.kind }
+        assertEquals(Kind.entries.toSet(), fields.keys)
+        for (kind in Kind.entries) {
+            assertEquals(kind.columns.associateWith { "${kind.name}-$it" }, fields.getValue(kind).values)
+        }
     }
 
     @Test fun providerFailuresAreNeverAnEmptyTerminalPage() {
@@ -269,6 +286,7 @@ class AndroidContactsProviderTest {
         var failAfterCommit = false
         var bumpVersionBeforeBatch: Long? = null
         var rejectBatch = false
+        var lastContactsLimit: String? = null
         private var nextId = 1000L
 
         fun contact(id: Long, name: String, lookup: String? = "lookup-$id") { contacts += mutableMapOf("_id" to id, "lookup" to lookup, "display_name" to name, "contact_last_updated_timestamp" to 1L, "photo_id" to null) }
@@ -284,13 +302,15 @@ class AndroidContactsProviderTest {
         override fun query(uri: Uri, projection: Array<out String>?, selection: String?, selectionArgs: Array<out String>?, sortOrder: String?): Cursor? {
             if (denyAccess) throw SecurityException("READ_CONTACTS")
             val table = uri.pathSegments.first()
+            if (table == "contacts") lastContactsLimit = uri.getQueryParameter(ContactsContract.LIMIT_PARAM_KEY)
             if (table == nullCursorFor) return null
             val source: List<Map<String, Any?>> = when (table) { "contacts" -> contacts; "raw_contacts" -> raws; "data" -> rows; else -> emptyList() }
             val columns = projection ?: arrayOf("_id")
             columns.firstOrNull { it !in columnsFor(table) }?.let { throw IllegalArgumentException("Invalid column $it") }
             val sorted = source.filter { matches(it, selection, selectionArgs) }
                 .sortedWith(compareBy<Map<String, Any?>>({ it["raw_contact_id"] as Long? }, { it["_id"] as Long }))
-            return MatrixCursor(columns).also { c -> sorted.forEach { row -> c.addRow(columns.map { row[it] }) } }
+            val limited = if (table == "contacts") lastContactsLimit?.toIntOrNull()?.let { sorted.take(it) } ?: sorted else sorted
+            return MatrixCursor(columns).also { c -> limited.forEach { row -> c.addRow(columns.map { row[it] }) } }
         }
 
         override fun applyBatch(operations: ArrayList<ContentProviderOperation>): Array<ContentProviderResult> {

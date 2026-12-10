@@ -298,6 +298,36 @@ class MmsCaptureOrchestrationTest {
         assertFalse(PreviewDecodeAttempts(directory).begin(key))
     }
 
+    @Test fun clearingAbsentOrEmptyPreviewAttemptStateDoesNotWrite() {
+        val directory = temp()
+        val state = File(directory, "mms-preview-interrupted-decodes")
+        val attempts = PreviewDecodeAttempts(directory)
+        attempts.clear("part")
+        assertFalse(state.exists())
+        state.writeText("")
+        val modified = state.lastModified()
+        attempts.clear("part")
+        assertEquals("", state.readText())
+        assertEquals(modified, state.lastModified())
+    }
+
+    @Test fun nativeAcquisitionPartsLoadsBothMapsWithOneClientCall() {
+        var calls = 0
+        val client = java.lang.reflect.Proxy.newProxyInstance(
+            NativeClientInterface::class.java.classLoader,
+            arrayOf(NativeClientInterface::class.java),
+        ) { _, method, _ ->
+            if (method.name == "mmsAcquisitionParts") {
+                calls++
+                listOf(uniffi.peppy_mobile_bindings.NativeMmsAcquisitionPart("10", "attachment", null, null, null, null, NativeMmsPreviewState.DEFERRED, false))
+            } else error("unexpected call: ${method.name}")
+        } as NativeClientInterface
+        val snapshot = nativeCore(client).acquisitionParts("acquisition")
+        assertEquals(1, calls)
+        assertEquals(mapOf("10" to "attachment"), snapshot.mappedParts)
+        assertEquals(mapOf("10" to NativeMmsPreviewState.DEFERRED), snapshot.previewStates)
+    }
+
     @Test fun cancellingPreviewDecodeClearsItsInterruptedMarker() {
         val directory = temp()
         val key = "acquisition:part"

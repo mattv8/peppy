@@ -164,12 +164,15 @@ object MmsCaptureWork {
         if (result.more) hintScheduler.requestHint(hintScheduleSink(context))
     }
 
-    internal fun recordHintFailure(kind: Long) = SyncDiagnostics.record(
+    internal fun recordHintFailure(kind: Long) {
+        if (!SyncDiagnostics.enabled) return
+        SyncDiagnostics.record(
         SyncTraceEvent.CAPTURE_PROGRESS,
         SyncTraceField.STAGE to SyncDiagnosticStage.MMS,
         SyncTraceField.REASON to SyncDiagnosticReason.CORE_ERROR,
         SyncTraceField.COUNT to kind,
     )
+    }
 
     fun ensurePeriodic(context: Context) {
         WorkManager.getInstance(context).enqueueUniquePeriodicWork(
@@ -333,6 +336,11 @@ internal interface MmsCaptureProvider {
     fun inspectMedia(file: File, contentType: String?): MmsMediaPreviewResult = MmsMediaPreview().inspect(file, contentType)
 }
 
+internal data class MmsAcquisitionPartsSnapshot(
+    val mappedParts: Map<String, String>,
+    val previewStates: Map<String, NativeMmsPreviewState>,
+)
+
 internal interface MmsCaptureCore : MmsBackfillCore {
     val providerRouter: RcsProviderRowRouter get() = RcsProviderRowRouter.acquireAll()
     fun begin(input: NativeMmsAcquisitionInput): NativeMmsBeginOutcome
@@ -340,6 +348,7 @@ internal interface MmsCaptureCore : MmsBackfillCore {
     fun setState(id: String, state: NativeMmsAcquisitionState, reason: String?)
     fun mappedParts(id: String): Map<String, String>
     fun previewStates(id: String): Map<String, NativeMmsPreviewState>
+    fun acquisitionParts(id: String) = MmsAcquisitionPartsSnapshot(mappedParts(id), previewStates(id))
     fun pendingMediaBytes(): Long
     fun prepareAttachment(path: String, mediaType: String, name: String): String
     fun mapPart(id: String, providerPartId: String, attachmentId: String)
@@ -640,9 +649,9 @@ internal object MmsCapture {
     }
 
     private fun recoverScratch(directory: File) {
-        val scratch = Regex("(?:mms|mms-preview)-[0-9a-fA-F-]+\\.(?:part|jpg)")
+        val cutoff = System.currentTimeMillis() - SCRATCH_RETAIN_MILLIS
         directory.listFiles()?.forEach { file ->
-            if (file.isFile && scratch.matches(file.name) && file.lastModified() < System.currentTimeMillis() - SCRATCH_RETAIN_MILLIS) file.delete()
+            if (file.isFile && SCRATCH_FILE_PATTERN.matches(file.name) && file.lastModified() < cutoff) file.delete()
         }
     }
 
@@ -747,7 +756,8 @@ internal object MmsCapture {
             ProviderAcquisitionRoute.DEFER -> return ProcessResult(durable = false, followup = true)
             ProviderAcquisitionRoute.ACQUIRE -> Unit
         }
-        val placeholder = input(generation, routeId, record, imported, body = inlineText(record))
+        val orderedRecordParts = ordered(record.parts)
+        val placeholder = input(generation, routeId, record, imported, body = inlineText(orderedRecordParts))
         val acquisition = existing ?: when (val outcome = try { core.begin(placeholder) } catch (_: Exception) { return ProcessResult(false) }) {
             is NativeMmsBeginOutcome.Acquired -> outcome.acquisition
             is NativeMmsBeginOutcome.Quarantined -> return ProcessResult(true)
@@ -773,7 +783,7 @@ internal object MmsCapture {
             return if (retryable) ProcessResult(true, pending = 1) else ProcessResult(true, unavailable = 1)
         }
 
-        val fingerprint = fingerprint(record)
+        val fingerprint = fingerprint(record, orderedRecordParts)
         val postSettle = acquisition.reason in POST_SETTLE_REASONS
         if (!postSettle && acquisition.reason != "settling:$fingerprint") {
             core.setState(acquisition.acquisitionId, NativeMmsAcquisitionState.PENDING, "settling:$fingerprint")
@@ -784,12 +794,16 @@ internal object MmsCapture {
             core.setState(acquisition.acquisitionId, NativeMmsAcquisitionState.UNAVAILABLE, "provider_row_missing")
             return ProcessResult(true, unavailable = 1)
         }
-        val stableFingerprint = fingerprint(stable)
-        if (!stable.ready || stable.messageBox !in setOf(INBOX, SENT) || stableFingerprint != fingerprint || (postSettle && !mappedPartsRetained(core, acquisition.acquisitionId, stable))) {
+        val orderedStableParts = ordered(stable.parts)
+        val stableFingerprint = fingerprint(stable, orderedStableParts)
+        val preloadedParts = if (postSettle && stable.ready && stable.messageBox in setOf(INBOX, SENT) && stableFingerprint == fingerprint) {
+            try { core.acquisitionParts(acquisition.acquisitionId) } catch (_: Exception) { null }
+        } else null
+        if (!stable.ready || stable.messageBox !in setOf(INBOX, SENT) || stableFingerprint != fingerprint || (postSettle && !mappedPartsRetained(preloadedParts, stable))) {
             core.setState(acquisition.acquisitionId, NativeMmsAcquisitionState.PENDING, "settling:$stableFingerprint")
             return ProcessResult(true, pending = 1, followup = true)
         }
-        val body = try { readText(provider, stable) } catch (error: Exception) {
+        val body = try { readText(provider, orderedStableParts) } catch (error: Exception) {
             if (error is RestrictedMessageAccessRevokedException) throw error
             core.setState(acquisition.acquisitionId, NativeMmsAcquisitionState.PENDING, "text_unavailable")
             return ProcessResult(true, pending = 1)
@@ -802,14 +816,14 @@ internal object MmsCapture {
             NativeMmsAcquisitionState.COMPLETE -> ProcessResult(true, verified = true, acquisitionId = updated.acquisitionId)
             NativeMmsAcquisitionState.UNAVAILABLE -> ProcessResult(true, unavailable = 1)
             NativeMmsAcquisitionState.BLOCKED -> ProcessResult(true, pending = 1)
-            NativeMmsAcquisitionState.PENDING -> copyParts(core, provider, tempDirectory, updated, stable)
+            NativeMmsAcquisitionState.PENDING -> copyParts(core, provider, tempDirectory, updated, orderedStableParts, preloadedParts?.takeIf { updated.acquisitionId == acquisition.acquisitionId })
         }
     }
 
-    private fun mappedPartsRetained(core: MmsCaptureCore, id: String, stable: MmsProviderRecord): Boolean {
-        val mapped = try { core.mappedParts(id) } catch (_: Exception) { return false }
+    private fun mappedPartsRetained(snapshot: MmsAcquisitionPartsSnapshot?, stable: MmsProviderRecord): Boolean {
+        if (snapshot == null) return false
         val providerPartIds = stable.parts.mapTo(mutableSetOf()) { it.providerPartId.toString() }
-        return mapped.keys.all { it in providerPartIds }
+        return snapshot.mappedParts.keys.all { it in providerPartIds }
     }
 
     private fun unavailableUnknownSubscription(
@@ -825,7 +839,7 @@ internal object MmsCapture {
             ProviderAcquisitionRoute.DEFER -> return ProcessResult(durable = false, followup = true)
             ProviderAcquisitionRoute.ACQUIRE -> Unit
         }
-        val acquisition = when (val outcome = core.begin(input(generation, UNKNOWN_SUBSCRIPTION, record, imported, inlineText(record)))) {
+        val acquisition = when (val outcome = core.begin(input(generation, UNKNOWN_SUBSCRIPTION, record, imported, inlineText(ordered(record.parts))))) {
             is NativeMmsBeginOutcome.Acquired -> outcome.acquisition
             is NativeMmsBeginOutcome.Quarantined -> return ProcessResult(durable = true)
         }
@@ -836,13 +850,14 @@ internal object MmsCapture {
         return ProcessResult(durable = true, unavailable = 1)
     }
 
-    private fun copyParts(core: MmsCaptureCore, provider: MmsCaptureProvider, tempDirectory: File, acquisition: NativeMmsAcquisition, record: MmsProviderRecord): ProcessResult {
-        val existing = try { core.mappedParts(acquisition.acquisitionId) } catch (_: Exception) { return ProcessResult(true, pending = 1) }
-        val previewStates = try { core.previewStates(acquisition.acquisitionId) } catch (_: Exception) { return ProcessResult(true, pending = 1) }
+    private fun copyParts(core: MmsCaptureCore, provider: MmsCaptureProvider, tempDirectory: File, acquisition: NativeMmsAcquisition, parts: List<MmsProviderPart>, preloadedParts: MmsAcquisitionPartsSnapshot?): ProcessResult {
+        val snapshot = preloadedParts ?: try { core.acquisitionParts(acquisition.acquisitionId) } catch (_: Exception) { return ProcessResult(true, pending = 1) }
+        val existing = snapshot.mappedParts
+        val previewStates = snapshot.previewStates
         val previewAttempts = PreviewDecodeAttempts(tempDirectory)
         var binary = 0
         var hasDeferredPreview = false
-        for (part in ordered(record.parts)) {
+        for (part in parts) {
             if (part.mediaType.equals("text/plain", true) || part.mediaType.equals(SMIL_MEDIA_TYPE, true)) continue
             if (++binary > MAX_BINARY) {
                 core.setState(acquisition.acquisitionId, NativeMmsAcquisitionState.BLOCKED, "too_many_attachments")
@@ -968,25 +983,29 @@ internal object MmsCapture {
         )
     }
 
-    private fun inlineText(record: MmsProviderRecord) = ordered(record.parts)
+    private fun inlineText(parts: List<MmsProviderPart>) = parts
         .filter { it.mediaType.equals("text/plain", true) }.joinToString("") { it.text.orEmpty() }
 
-    private fun readText(provider: MmsCaptureProvider, record: MmsProviderRecord): String = buildString {
-        for (part in ordered(record.parts).filter { it.mediaType.equals("text/plain", true) }) {
-            append(provider.readPartText(part, MmsProviderReader.MAX_TEXT) ?: throw MmsProviderException("part text unavailable"))
-            if (this.toString().toByteArray().size > MmsProviderReader.MAX_TEXT) throw MmsProviderException("message text exceeds budget")
+    private fun readText(provider: MmsCaptureProvider, parts: List<MmsProviderPart>): String = buildString {
+        var totalBytes = 0
+        for (part in parts.filter { it.mediaType.equals("text/plain", true) }) {
+            val partText = provider.readPartText(part, MmsProviderReader.MAX_TEXT) ?: throw MmsProviderException("part text unavailable")
+            if (isNotEmpty() && partText.isNotEmpty() && last().isHighSurrogate() && partText.first().isLowSurrogate()) totalBytes += 2
+            append(partText)
+            totalBytes += partText.toByteArray(Charsets.UTF_8).size
+            if (totalBytes > MmsProviderReader.MAX_TEXT) throw MmsProviderException("message text exceeds budget")
         }
     }
 
     private fun ordered(parts: List<MmsProviderPart>) = parts.sortedWith(compareBy<MmsProviderPart> { it.sequence ?: Int.MAX_VALUE }.thenBy { it.providerPartId })
 
-    private fun fingerprint(record: MmsProviderRecord): String {
+    private fun fingerprint(record: MmsProviderRecord, parts: List<MmsProviderPart>): String {
         val digest = MessageDigest.getInstance("SHA-256")
         fun field(value: Any?) { val bytes = (value?.toString() ?: "<null>").toByteArray(); digest.update(bytes.size.toString().toByteArray()); digest.update(':'.code.toByte()); digest.update(bytes) }
         field(record.id); field(record.threadId); field(record.subscriptionId); field(record.messageBox); field(record.messageType)
         field(record.transactionId); field(record.subject); field(record.expiry); field(record.ready); field(record.error)
         record.sender.forEach(::field); field("to"); record.toRecipients.forEach(::field); field("cc"); record.ccRecipients.forEach(::field); field("bcc"); record.bccRecipients.forEach(::field)
-        ordered(record.parts).forEach { field(it.providerPartId); field(it.sequence); field(it.mediaType); field(it.name); field(it.charset); field(it.text) }
+        parts.forEach { field(it.providerPartId); field(it.sequence); field(it.mediaType); field(it.name); field(it.charset); field(it.text) }
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
@@ -1032,6 +1051,7 @@ internal object MmsCapture {
     private const val RETRIEVE_CONF = 132
     private const val SMIL_MEDIA_TYPE = "application/smil"
     private const val UNKNOWN_PROVIDER_DATE_MS = 0L
+    private val SCRATCH_FILE_PATTERN = Regex("(?:mms|mms-preview)-[0-9a-fA-F-]+\\.(?:part|jpg)")
     private const val UNKNOWN_SUBSCRIPTION = "android-mms-unknown-subscription"
 
     private enum class ProviderReadKind { HIGH_WATER_OR_PAGE, ROW_READ, PART_TEXT_READ, PART_COPY }
@@ -1082,7 +1102,9 @@ internal class PreviewDecodeAttempts(private val directory: File) {
 
     fun clear(partKey: String) {
         safely(Unit) {
+            if (!state.exists()) return@safely
             val attempts = load()
+            if (attempts.isEmpty) return@safely
             if (attempts.remove(digest(partKey)) != null) save(attempts)
         }
     }
@@ -1235,6 +1257,15 @@ private class NativeCore(internal val client: NativeClientInterface) : MmsCaptur
         client.mmsAcquisitionParts(id).associate { it.providerPartId to it.attachmentId }
     override fun previewStates(id: String): Map<String, NativeMmsPreviewState> =
         client.mmsAcquisitionParts(id).associate { it.providerPartId to it.previewState }
+    override fun acquisitionParts(id: String): MmsAcquisitionPartsSnapshot {
+        val mapped = mutableMapOf<String, String>()
+        val previews = mutableMapOf<String, NativeMmsPreviewState>()
+        client.mmsAcquisitionParts(id).forEach {
+            mapped[it.providerPartId] = it.attachmentId
+            previews[it.providerPartId] = it.previewState
+        }
+        return MmsAcquisitionPartsSnapshot(mapped, previews)
+    }
     override fun setPartPreviewState(id: String, providerPartId: String, state: NativeMmsPreviewState) =
         client.setMmsAcquisitionPartPreviewState(id, providerPartId, state)
     override fun discardAttachment(id: String) {

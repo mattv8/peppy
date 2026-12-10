@@ -1,6 +1,7 @@
 package gmlink
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -10,9 +11,111 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"go.mau.fi/mautrix-gmessages/pkg/libgm"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/events"
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/gmproto"
 )
+
+func TestAwaitConversationEventsApplied(t *testing.T) {
+	t.Run("empty with cancelled context", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if !new(Link).awaitConversationEventsApplied(ctx) {
+			t.Fatal("empty queue should already be drained")
+		}
+	})
+	for _, tc := range []struct {
+		name  string
+		drain func(*Link)
+	}{
+		{"event applied", nil},
+		{"invalidate", func(link *Link) {
+			link.mu.Lock()
+			defer link.mu.Unlock()
+			link.invalidateConversationIndexLocked()
+		}},
+		{"clear", func(link *Link) {
+			link.mu.Lock()
+			defer link.mu.Unlock()
+			link.clearConversationIndexLocked()
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			link := openTestLink(t, nil, &testHost{})
+			link.mu.Lock()
+			link.pendingConversationEvents = 1
+			generation, epoch := link.generation, link.streamEpoch
+			link.mu.Unlock()
+			done := make(chan bool, 2)
+			for i := 0; i < 2; i++ {
+				go func() { done <- link.awaitConversationEventsApplied(context.Background()) }()
+			}
+			awaitSafety(t, "drain waiter registration", func() bool {
+				link.mu.Lock()
+				defer link.mu.Unlock()
+				return link.conversationEventsDrained != nil
+			})
+			if tc.name == "event applied" {
+				link.recordQueuedConversationEventFor(generation, libgm.StreamSource{}, epoch, &gmproto.Conversation{ConversationID: "test"}, true)
+			} else {
+				tc.drain(link)
+			}
+			for i := 0; i < 2; i++ {
+				select {
+				case ok := <-done:
+					if !ok {
+						t.Fatal("drain returned false")
+					}
+				case <-time.After(time.Second):
+					t.Fatal("drain did not wake")
+				}
+			}
+		})
+	}
+	t.Run("cancel while pending", func(t *testing.T) {
+		link := &Link{pendingConversationEvents: 1}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if link.awaitConversationEventsApplied(ctx) {
+			t.Fatal("cancelled wait returned true")
+		}
+	})
+	t.Run("timeout while pending", func(t *testing.T) {
+		link := &Link{pendingConversationEvents: 1}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+		defer cancel()
+		if link.awaitConversationEventsApplied(ctx) {
+			t.Fatal("timed out wait returned true")
+		}
+	})
+}
+
+func TestPersistedStateWriteJSONParity(t *testing.T) {
+	auth := libgm.NewAuthData()
+	auth.SetCookies(map[string]string{"SID": "synthetic<&>"})
+	auth.Browser = &gmproto.Device{SourceID: "synthetic-browser"}
+	auth.Mobile = &gmproto.Device{SourceID: "synthetic-mobile"}
+	for _, value := range []*libgm.AuthData{nil, auth} {
+		for _, populated := range []bool{false, true} {
+			link := &Link{seq: 42, state: statePairing}
+			if populated {
+				link.pairingFrom, link.stopCode, link.pairingEvidenceID = stateUnlinked, "stop", "evidence"
+			}
+			raw, err := json.Marshal(value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			old, err := json.Marshal(persistedState{Version: stateVersion, Seq: link.seq, State: link.state, PairingFrom: link.pairingFrom, StopCode: link.stopCode, PairingEvidenceID: link.pairingEvidenceID, Auth: raw})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := json.Marshal(link.persistedStateWriteLocked(value))
+			if err != nil || string(got) != string(old) {
+				t.Fatalf("got=%s want=%s err=%v", got, old, err)
+			}
+		}
+	}
+}
 
 type testHost struct {
 	mu     sync.Mutex

@@ -112,7 +112,7 @@ class MmsImageFitterTest {
         val root = kotlin.io.path.createTempDirectory("mms-fit").toFile()
         val source = File(root, "source.jpg").apply { writeBytes(ByteArray(100_000)) }
         val fitter = MmsImageFitter(root) { _, _, _, destination -> destination.apply { writeBytes(ByteArray(100)) } }
-        val names = listOf<String?>(null, "é".repeat(200) + ".png")
+        val names = listOf<String?>(null, "é".repeat(200) + ".png", "a".repeat(300), "😀".repeat(100), "\uD800".repeat(300))
 
         names.forEachIndexed { index, name ->
             val result = fitter.fit("name-$index", "fingerprint-$index", 300, listOf(MmsFitPart(source, "image/jpeg", name))) {
@@ -122,6 +122,25 @@ class MmsImageFitterTest {
             assertTrue(result.parts.single().name!!.toByteArray(Charsets.UTF_8).size <= 255)
             assertTrue(result.parts.single().name != "null.jpg")
         }
+    }
+
+    @Test fun reusesRealDecodedBitmapAcrossLadderSteps() {
+        val root = kotlin.io.path.createTempDirectory("mms-fit").toFile()
+        val source = File(root, "source.png")
+        val bitmap = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+        source.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        bitmap.recycle()
+        source.appendBytes(ByteArray(100_000))
+        var measurements = 0
+        val result = MmsImageFitter(root).fit("command", "fingerprint", 100, listOf(MmsFitPart(source, "image/png", "source.png"))) {
+            measurements++
+            if (measurements == 1) {
+                source.delete()
+                200L
+            } else 50L
+        }
+        assertTrue(result is MmsFitResult.Fitted)
+        assertEquals(2, measurements)
     }
 
     @Test
